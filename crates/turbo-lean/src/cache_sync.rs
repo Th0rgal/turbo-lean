@@ -1,0 +1,2877 @@
+//! Rolling GitHub Pre-Release portable CAS sync (`cache push` / `cache pull`),
+//! `[cache] auto_pull` cold-checkout hydration, and `[verify] protected_paths` PR trust-tiering.
+//!
+//! Security & fail-closed invariants:
+//! - Canonical upstream `OWNER/REPO` resolution never trusts an untrusted fork override in
+//!   `pr-verify` (reads `[cache]` config strictly from `--base`, then git `upstream`/`origin`).
+//! - Anonymous public downloads follow HTTPS redirects only (no HTTPS -> HTTP downgrade) and
+//!   never attach ambient credentials. Private-repo GitHub API fallback sends tokens strictly
+//!   to `api.github.com` and drops auth before following signed blob redirects.
+//! - Every downloaded `.tlpack` archive is streaming SHA-256 verified against its manifest
+//!   `pack_sha256` before any byte is imported into CAS.
+//! - `[verify] protected_paths` is always read strictly from `--base`'s `turbo-lean.toml`
+//!   (never from the PR working tree) and evaluated against tracked + untracked deltas.
+
+use crate::db::{BlobEntry, TurboStore};
+use crate::pack;
+use crate::splitter;
+use anyhow::{Context, Result};
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+pub const CACHE_MANIFEST_SCHEMA: u32 = 1;
+pub const DEFAULT_CACHE_TAG: &str = "turbo-lean-cache";
+pub const DEFAULT_CACHE_KEEP: usize = 5;
+pub const MAX_ANCESTOR_COMMITS: usize = 30;
+const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+pub const TRUST_TIER_MECHANICAL_ONLY: &str = "mechanical_only";
+pub const TRUST_TIER_SPEC_OR_TCB_DELTA: &str = "spec_or_tcb_delta";
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum CacheCommands {
+    /// Export portable CAS bundle and upload to a rolling GitHub Pre-Release tag
+    Push {
+        /// Target GitHub repository (`OWNER/REPO`; defaults to `[cache] repo` or git `upstream`/`origin`)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Rolling GitHub Pre-Release tag name (defaults to `[cache] tag` or `turbo-lean-cache`)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Number of recent main entries to keep in `latest.json` and release assets
+        #[arg(long, default_value_t = DEFAULT_CACHE_KEEP)]
+        keep: usize,
+        /// Lean project or repository root directory
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
+    /// Pull nearest ancestor portable CAS bundle, verify SHA-256, import into CAS, and hydrate `.lake/build`
+    Pull {
+        /// Target GitHub repository (`OWNER/REPO`; defaults to `[cache] repo` or git `upstream`/`origin`)
+        #[arg(long)]
+        repo: Option<String>,
+        /// Rolling GitHub Pre-Release tag name (defaults to `[cache] tag` or `turbo-lean-cache`)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Git revision to walk first-parent ancestors from
+        #[arg(long, default_value = "HEAD")]
+        rev: String,
+        /// Lean project or repository root directory
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// CAS trust domain (`trusted` or `untrusted`; `untrusted` skips `.lake/build` hydration)
+        #[arg(long, default_value = "trusted")]
+        trust_domain: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheConfig {
+    pub auto_pull: bool,
+    pub repo: Option<String>,
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifyConfig {
+    pub protected_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheManifestEntry {
+    pub schema: u32,
+    pub tree: String,
+    #[serde(default)]
+    pub tree12: String,
+    pub commit: String,
+    pub lean_toolchain: String,
+    pub lake_manifest_sha256: String,
+    pub pack_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_asset: Option<String>,
+    #[serde(default)]
+    pub pack_size_bytes: u64,
+    #[serde(default)]
+    pub exported_actions: usize,
+    #[serde(default)]
+    pub exported_blobs: usize,
+    #[serde(default)]
+    pub created_at_unix: i64,
+}
+
+impl CacheManifestEntry {
+    pub fn resolved_tree12(&self) -> Result<String> {
+        let t = self.tree.trim();
+        anyhow::ensure!(
+            t.len() >= 12 && t.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid git tree OID `{}` in cache manifest",
+            self.tree
+        );
+        let prefix = t[..12].to_ascii_lowercase();
+        if !self.tree12.is_empty() && !self.tree12.eq_ignore_ascii_case(&prefix) {
+            anyhow::bail!(
+                "Manifest tree12 `{}` does not match tree `{}`",
+                self.tree12,
+                self.tree
+            );
+        }
+        Ok(prefix)
+    }
+
+    pub fn pack_asset_name(&self) -> Result<String> {
+        let t12 = self.resolved_tree12()?;
+        let canonical = format!("cas-{t12}.tlpack");
+        let name = self.pack_asset.clone().unwrap_or_else(|| canonical.clone());
+        validate_asset_name(&name)?;
+        anyhow::ensure!(
+            name == canonical,
+            "Non-canonical CAS pack asset name `{name}` (expected `{canonical}`)"
+        );
+        Ok(name)
+    }
+
+    pub fn manifest_asset_name(&self) -> Result<String> {
+        let t12 = self.resolved_tree12()?;
+        let canonical = format!("manifest-{t12}.json");
+        let name = self
+            .manifest_asset
+            .clone()
+            .unwrap_or_else(|| canonical.clone());
+        validate_asset_name(&name)?;
+        anyhow::ensure!(
+            name == canonical,
+            "Non-canonical manifest asset name `{name}` (expected `{canonical}`)"
+        );
+        Ok(name)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheLatestIndex {
+    pub schema: u32,
+    pub repo: String,
+    pub tag: String,
+    #[serde(default)]
+    pub updated_at_unix: i64,
+    #[serde(default)]
+    pub entries: Vec<CacheManifestEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntrySelection {
+    Ancestor {
+        entry: CacheManifestEntry,
+        distance: usize,
+        matched_commit: String,
+    },
+    NewestToolchainFallback {
+        entry: CacheManifestEntry,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HydrateCasSummary {
+    pub modules_materialized: usize,
+    pub lake_traces_written: usize,
+    pub verified_manifest_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachePushReport {
+    pub status: String,
+    pub repo: String,
+    pub tag: String,
+    pub keep: usize,
+    pub tree: String,
+    pub tree12: String,
+    pub commit: String,
+    pub lean_toolchain: String,
+    pub lake_manifest_sha256: String,
+    pub pack_asset: String,
+    pub manifest_asset: String,
+    pub pack_sha256: String,
+    pub pack_size_bytes: u64,
+    pub exported_actions: usize,
+    pub exported_blobs: usize,
+    pub indexed_entries: usize,
+    pub pruned_assets: Vec<String>,
+    pub proxy_warmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_warning: Option<String>,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachePullReport {
+    pub status: String,
+    pub repo: String,
+    pub tag: String,
+    pub source: String,
+    pub selection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestor_distance: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_commit: Option<String>,
+    pub tree: String,
+    pub tree12: String,
+    pub commit: String,
+    pub lean_toolchain: String,
+    pub pack_asset: String,
+    pub pack_sha256: String,
+    pub pack_size_bytes: u64,
+    pub imported_actions: usize,
+    pub imported_blobs: usize,
+    pub modules_materialized: usize,
+    pub lake_traces_written: usize,
+    pub verified_manifest_entries: usize,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrProtectedPathsEval {
+    pub configured_protected_paths: Vec<String>,
+    pub touched_files: Vec<String>,
+    pub touched_protected_paths: Vec<String>,
+    pub trust_tier: String,
+}
+
+// --------------------------------------------------------------------------- Validation & Config
+
+pub fn validate_owner_repo(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    let Some((owner, repo)) = trimmed.split_once('/') else {
+        anyhow::bail!("Invalid GitHub repository `{raw}`: expected `OWNER/REPO`");
+    };
+    anyhow::ensure!(
+        !repo.contains('/'),
+        "Invalid GitHub repository `{raw}`: expected `OWNER/REPO` with a single `/`"
+    );
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    anyhow::ensure!(
+        valid_part(owner) && valid_part(repo),
+        "Invalid GitHub repository `{raw}`: owner and repo must be safe ASCII identifiers"
+    );
+    Ok(format!("{owner}/{repo}"))
+}
+
+pub fn validate_tag(raw: &str) -> Result<String> {
+    let t = raw.trim();
+    anyhow::ensure!(
+        !t.is_empty()
+            && !t.starts_with('-')
+            && !t.contains("..")
+            && !t.starts_with('/')
+            && !t.ends_with('/')
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/')),
+        "Invalid release tag `{raw}`"
+    );
+    Ok(t.to_string())
+}
+
+pub fn validate_asset_name(name: &str) -> Result<&str> {
+    let t = name.trim();
+    anyhow::ensure!(
+        !t.is_empty()
+            && t == name
+            && !t.starts_with('-')
+            && !t.contains("..")
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
+        "Invalid release asset filename `{name}`"
+    );
+    Ok(t)
+}
+
+pub fn validate_sha256_hex(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    anyhow::ensure!(
+        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid SHA-256 hex digest `{raw}`"
+    );
+    Ok(s.to_ascii_lowercase())
+}
+
+pub fn parse_github_owner_repo_from_remote_url(raw_url: &str) -> Option<String> {
+    let s = raw_url.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .or_else(|| s.strip_prefix("ssh://"))
+        .or_else(|| s.strip_prefix("git://"))
+    {
+        let (host_part, path_part) = rest.split_once('/')?;
+        let host_no_user = host_part.rsplit('@').next().unwrap_or(host_part);
+        let host = host_no_user.split(':').next().unwrap_or(host_no_user);
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path_part
+    } else if let Some(rest) = s.strip_prefix("git@") {
+        let (host, path_part) = rest.split_once(':')?;
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        path_part
+    } else {
+        return None;
+    };
+    let clean = path.trim_matches('/').trim_end_matches(".git");
+    validate_owner_repo(clean).ok()
+}
+
+pub fn parse_cache_config_toml(toml_str: &str) -> Result<CacheConfig> {
+    if toml_str.trim().is_empty() {
+        return Ok(CacheConfig::default());
+    }
+    let parsed: toml::Value =
+        toml::from_str(toml_str).context("Failed to parse `turbo-lean.toml`")?;
+    let Some(table) = parsed.get("cache").and_then(|v| v.as_table()) else {
+        return Ok(CacheConfig::default());
+    };
+    let auto_pull = match table.get("auto_pull") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("`[cache] auto_pull` must be a boolean"))?,
+    };
+    let repo = match table.get("repo") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("`[cache] repo` must be a string"))?;
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(validate_owner_repo(s)?)
+            }
+        }
+    };
+    let tag = match table.get("tag") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("`[cache] tag` must be a string"))?;
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(validate_tag(s)?)
+            }
+        }
+    };
+    Ok(CacheConfig {
+        auto_pull,
+        repo,
+        tag,
+    })
+}
+
+pub fn parse_verify_config_toml(toml_str: &str) -> Result<VerifyConfig> {
+    if toml_str.trim().is_empty() {
+        return Ok(VerifyConfig::default());
+    }
+    let parsed: toml::Value =
+        toml::from_str(toml_str).context("Failed to parse `turbo-lean.toml`")?;
+    let Some(table) = parsed.get("verify").and_then(|v| v.as_table()) else {
+        return Ok(VerifyConfig::default());
+    };
+    let protected_paths = match table.get("protected_paths") {
+        None => Vec::new(),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                anyhow::anyhow!("`[verify] protected_paths` must be an array of glob strings")
+            })?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("`[verify] protected_paths` entries must be strings")
+                })?;
+                let norm = normalize_rel_path(s);
+                if !norm.is_empty() {
+                    out.push(norm);
+                }
+            }
+            out
+        }
+    };
+    Ok(VerifyConfig { protected_paths })
+}
+
+/// Resolve the Lean project directory from `--project-dir`: prefers `project_dir` itself if it
+/// contains a Lean marker (`lean-toolchain`, `lakefile.lean`, `lakefile.toml`, `lake-manifest.json`),
+/// else falls back to `<project_dir>/lean` when that subdirectory contains one (e.g. `Th0rgal/turbo-lean`).
+pub fn resolve_lean_project_dir(project_dir: &Path) -> PathBuf {
+    let canon = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let has_marker = |d: &Path| {
+        d.join("lean-toolchain").is_file()
+            || d.join("lakefile.lean").is_file()
+            || d.join("lakefile.toml").is_file()
+            || d.join("lake-manifest.json").is_file()
+    };
+    if has_marker(&canon) {
+        return canon;
+    }
+    let lean_sub = canon.join("lean");
+    if has_marker(&lean_sub) {
+        return lean_sub;
+    }
+    canon
+}
+
+fn read_cache_config(project_dir: &Path, config_rev: Option<&str>) -> Result<CacheConfig> {
+    let cfg_opt = splitter::read_project_config(project_dir, config_rev)?;
+    match cfg_opt {
+        Some(txt) => parse_cache_config_toml(&txt),
+        None => Ok(CacheConfig::default()),
+    }
+}
+
+/// Resolve canonical upstream `OWNER/REPO`:
+/// `explicit_repo` (when `allow_explicit_override`) -> `[cache] repo` in `turbo-lean.toml`
+/// (pinned to `config_rev` when provided) -> git remote `upstream` -> git remote `origin` ->
+/// `GITHUB_REPOSITORY`.
+pub fn resolve_canonical_repo(
+    explicit_repo: Option<&str>,
+    project_dir: &Path,
+    config_rev: Option<&str>,
+    allow_explicit_override: bool,
+) -> Result<String> {
+    if allow_explicit_override {
+        if let Some(raw) = explicit_repo.filter(|s| !s.trim().is_empty()) {
+            return validate_owner_repo(raw);
+        }
+    }
+    let cfg = read_cache_config(project_dir, config_rev)?;
+    if let Some(repo) = cfg.repo {
+        return Ok(repo);
+    }
+    for remote in ["upstream", "origin"] {
+        if let Ok(out) = run_git_readonly(
+            project_dir,
+            &["config", "--get", &format!("remote.{remote}.url")],
+            config_rev.is_some(),
+        ) {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                if let Some(repo) = parse_github_owner_repo_from_remote_url(&raw) {
+                    return Ok(repo);
+                }
+            }
+        }
+    }
+    if let Ok(gh_repo) = std::env::var("GITHUB_REPOSITORY") {
+        if !gh_repo.trim().is_empty() {
+            return validate_owner_repo(&gh_repo);
+        }
+    }
+    anyhow::bail!(
+        "Could not resolve canonical GitHub `OWNER/REPO` from `--repo`, `[cache] repo`, git `upstream`/`origin`, or `GITHUB_REPOSITORY`"
+    )
+}
+
+// --------------------------------------------------------------------------- Path Glob & Protected Paths
+
+fn normalize_rel_path(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_start_matches('/').to_string()
+}
+
+/// Single path-segment glob matcher (`*` matches 0+ non-`/` chars, `?` matches 1 non-`/` char).
+fn segment_glob_match(pat: &str, seg: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let s: Vec<char> = seg.chars().collect();
+    let (m, n) = (p.len(), s.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if p[i - 1] == '*' {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            dp[i][j] = match p[i - 1] {
+                '*' => dp[i - 1][j] || dp[i][j - 1],
+                '?' => dp[i - 1][j - 1],
+                c => c == s[j - 1] && dp[i - 1][j - 1],
+            };
+        }
+    }
+    dp[m][n]
+}
+
+/// Segment-aware path glob matcher supporting `**` (zero or more directory segments), `*`, and `?`.
+/// Examples:
+/// - `TRUSTED.md` matches `TRUSTED.md` only
+/// - `**/Spec/**` matches `Spec/Foo.lean`, `a/Spec/b/c.lean`
+/// - `**/Spec.lean` matches `Spec.lean`, `lean/TurboLean/Spec.lean`
+/// - `.github/**` matches `.github/workflows/ci.yml`
+pub fn path_glob_match(pattern: &str, path: &str) -> bool {
+    let norm_pat = normalize_rel_path(pattern);
+    let norm_path = normalize_rel_path(path);
+    if norm_pat.is_empty() || norm_path.is_empty() {
+        return false;
+    }
+    let pat_segs: Vec<&str> = norm_pat.split('/').filter(|s| !s.is_empty()).collect();
+    let path_segs: Vec<&str> = norm_path.split('/').filter(|s| !s.is_empty()).collect();
+    let (m, n) = (pat_segs.len(), path_segs.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if pat_segs[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            if pat_segs[i - 1] == "**" {
+                // `**` matches zero segments (`dp[i-1][j]`) or consumes one more segment (`dp[i][j-1]`).
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if segment_glob_match(pat_segs[i - 1], path_segs[j - 1]) {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn parse_nul_delimited_paths(bytes: &[u8]) -> Vec<String> {
+    bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_rel_path(&String::from_utf8_lossy(s)))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_lake_internal_path(rel_path: &str) -> bool {
+    rel_path == ".lake" || rel_path.starts_with(".lake/") || rel_path.contains("/.lake/")
+}
+
+const BUILTIN_TCB_PROTECTED_PATHS: &[&str] = &[
+    "turbo-lean.toml",
+    "**/turbo-lean.toml",
+    "lean-toolchain",
+    "**/lean-toolchain",
+    "lakefile.lean",
+    "**/lakefile.lean",
+    "lakefile.toml",
+    "**/lakefile.toml",
+    "lake-manifest.json",
+    "**/lake-manifest.json",
+    ".github/**",
+];
+
+/// Evaluate built-in TCB protected paths plus `[verify] protected_paths` (read strictly from
+/// `--base`'s `turbo-lean.toml`) against all files touched between `--base` and the current
+/// working tree (tracked diffs with `--no-renames` + untracked files), and classify `trust_tier`
+/// as `"mechanical_only"` vs `"spec_or_tcb_delta"`.
+///
+/// `"mechanical_only"` is emitted ONLY when:
+/// 1. Zero touched files match built-in TCB globs or base-pinned `[verify] protected_paths`,
+/// 2. Zero interface drift or statement-edited theorems exist, AND
+/// 3. Every touched file maps to an audited `.lean` module in `audited_lean_files` (excluding
+///    `lakefile.lean`, excluded `.lean` files, out-of-scope paths, and non-`.lean` files).
+pub fn evaluate_pr_protected_paths(
+    project_dir: &Path,
+    base: &str,
+    interface_drift: bool,
+    statement_edited_theorems: &[String],
+    audited_lean_files: &BTreeMap<String, String>,
+) -> Result<PrProtectedPathsEval> {
+    anyhow::ensure!(!base.trim().is_empty() && !base.starts_with('-'), "Invalid `--base` ref `{base}`");
+    let base_cfg_text = splitter::read_project_config(project_dir, Some(base))?;
+    let verify_cfg = match base_cfg_text {
+        Some(ref txt) => parse_verify_config_toml(txt)?,
+        None => VerifyConfig::default(),
+    };
+
+    let canon_proj = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let toplevel_out = run_git_readonly(&canon_proj, &["rev-parse", "--show-toplevel"], true)?;
+    anyhow::ensure!(
+        toplevel_out.status.success(),
+        "`git rev-parse --show-toplevel` failed in `{}`: {}",
+        canon_proj.display(),
+        String::from_utf8_lossy(&toplevel_out.stderr).trim()
+    );
+    let toplevel = PathBuf::from(String::from_utf8_lossy(&toplevel_out.stdout).trim());
+    let canon_top = toplevel.canonicalize().unwrap_or(toplevel);
+
+    // 1. Tracked changes from `<base>` to the working tree (`--no-renames` emits both old & new paths).
+    let diff_out = run_git_readonly(
+        &canon_top,
+        &["diff", "--name-only", "--no-renames", "-z", base, "--"],
+        true,
+    )?;
+    anyhow::ensure!(
+        diff_out.status.success(),
+        "`git diff --name-only --no-renames -z {base} --` failed: {}",
+        String::from_utf8_lossy(&diff_out.stderr).trim()
+    );
+    let mut touched_set: BTreeSet<String> = parse_nul_delimited_paths(&diff_out.stdout)
+        .into_iter()
+        .collect();
+
+    // 2. Untracked non-ignored files in the working tree (excluding `.lake/` build/package dirs).
+    let untracked_out = run_git_readonly(
+        &canon_top,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        true,
+    )?;
+    anyhow::ensure!(
+        untracked_out.status.success(),
+        "`git ls-files --others --exclude-standard -z` failed: {}",
+        String::from_utf8_lossy(&untracked_out.stderr).trim()
+    );
+    for rel in parse_nul_delimited_paths(&untracked_out.stdout) {
+        if !is_lake_internal_path(&rel) {
+            touched_set.insert(rel);
+        }
+    }
+
+    let proj_prefix = canon_proj
+        .strip_prefix(&canon_top)
+        .ok()
+        .map(|p| normalize_rel_path(&p.to_string_lossy()))
+        .filter(|s| !s.is_empty());
+
+    let audited_norm: HashSet<String> = audited_lean_files
+        .keys()
+        .map(|k| normalize_rel_path(k))
+        .filter(|k| !k.is_empty())
+        .collect();
+
+    let mut touched_protected: BTreeSet<String> = BTreeSet::new();
+    let mut has_unaudited_or_non_lean_delta = false;
+    for rel in &touched_set {
+        let proj_rel = proj_prefix
+            .as_deref()
+            .and_then(|pfx| rel.strip_prefix(&format!("{pfx}/")));
+        let matched_builtin = BUILTIN_TCB_PROTECTED_PATHS.iter().any(|pat| {
+            path_glob_match(pat, rel) || proj_rel.is_some_and(|pr| path_glob_match(pat, pr))
+        });
+        let matched_cfg = verify_cfg.protected_paths.iter().any(|pat| {
+            path_glob_match(pat, rel) || proj_rel.is_some_and(|pr| path_glob_match(pat, pr))
+        });
+        if matched_builtin || matched_cfg {
+            touched_protected.insert(rel.clone());
+        }
+        let mapped_rel = match proj_prefix.as_deref() {
+            Some(pfx) => rel.strip_prefix(&format!("{pfx}/")),
+            None => Some(rel.as_str()),
+        };
+        let is_audited_lean = mapped_rel.is_some_and(|mr| {
+            mr.ends_with(".lean")
+                && !path_glob_match("lakefile.lean", mr)
+                && !path_glob_match("**/lakefile.lean", mr)
+                && audited_norm.contains(mr)
+        });
+        if !is_audited_lean {
+            has_unaudited_or_non_lean_delta = true;
+        }
+    }
+
+    let touched_protected_paths: Vec<String> = touched_protected.into_iter().collect();
+    let pinned_statements_changed = interface_drift || !statement_edited_theorems.is_empty();
+    let trust_tier = if touched_protected_paths.is_empty()
+        && !pinned_statements_changed
+        && !has_unaudited_or_non_lean_delta
+    {
+        TRUST_TIER_MECHANICAL_ONLY.to_string()
+    } else {
+        TRUST_TIER_SPEC_OR_TCB_DELTA.to_string()
+    };
+
+    Ok(PrProtectedPathsEval {
+        configured_protected_paths: verify_cfg.protected_paths,
+        touched_files: touched_set.into_iter().collect(),
+        touched_protected_paths,
+        trust_tier,
+    })
+}
+
+// --------------------------------------------------------------------------- Hardened Git & `gh`
+
+fn run_git_readonly(
+    dir: &Path,
+    args: &[&str],
+    strict_min_git: bool,
+) -> Result<std::process::Output> {
+    match crate::trusted_tools::git(dir) {
+        Ok(mut cmd) => Ok(cmd
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .with_context(|| format!("Failed to run `git {:?}`", args))?),
+        Err(strict_err) => {
+            if strict_min_git {
+                return Err(strict_err);
+            }
+            let mut cmd = crate::trusted_tools::system_command("git")
+                .with_context(|| format!("Failed to locate system git ({strict_err})"))?;
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "protocol.ext.allow=never",
+                ])
+                .arg("-C")
+                .arg(dir)
+                .args(args);
+            Ok(cmd
+                .output()
+                .with_context(|| format!("Failed to run fallback `git {:?}`", args))?)
+        }
+    }
+}
+
+fn git_stdout_trimmed_with_policy(
+    dir: &Path,
+    args: &[&str],
+    strict_min_git: bool,
+) -> Result<String> {
+    let out = run_git_readonly(dir, args, strict_min_git)?;
+    anyhow::ensure!(
+        out.status.success(),
+        "`git {}` failed in `{}`: {}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn git_stdout_trimmed(dir: &Path, args: &[&str]) -> Result<String> {
+    git_stdout_trimmed_with_policy(dir, args, false)
+}
+
+fn resolve_gh_bin(project_dir: &Path) -> Result<PathBuf> {
+    if let Ok(raw) = std::env::var("TURBO_LEAN_GH_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return crate::trusted_tools::outside_checkout(Path::new(trimmed), project_dir)
+                .context("`TURBO_LEAN_GH_BIN` must be an executable outside the checkout");
+        }
+    }
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.is_absolute() && !search_dirs.contains(&dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+    for std_dir in [
+        "/usr/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+        "/run/current-system/sw/bin",
+    ] {
+        let p = PathBuf::from(std_dir);
+        if !search_dirs.contains(&p) {
+            search_dirs.push(p);
+        }
+    }
+    for dir in search_dirs {
+        let cand = dir.join("gh");
+        if let Ok(ok_path) = crate::trusted_tools::outside_checkout(&cand, project_dir) {
+            return Ok(ok_path);
+        }
+    }
+    anyhow::bail!("`gh` CLI not found outside checkout; install GitHub CLI (`gh`)")
+}
+
+fn run_gh(project_dir: &Path, args: &[&str]) -> Result<std::process::Output> {
+    let gh = resolve_gh_bin(project_dir)?;
+    Command::new(&gh)
+        .args(args)
+        .current_dir(project_dir)
+        .output()
+        .with_context(|| format!("Failed to invoke `{}` {:?}", gh.display(), args))
+}
+
+fn read_github_token() -> Option<String> {
+    for var in ["GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(val) = std::env::var(var) {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_proxy_url() -> Option<String> {
+    std::env::var("LEANCI_CACHE_PROXY_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://")))
+}
+
+fn read_proxy_token() -> Option<String> {
+    for var in ["LEANCI_CACHE_PROXY_TOKEN", "TURBO_LEAN_REMOTE_TOKEN"] {
+        if let Ok(val) = std::env::var(var) {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+// --------------------------------------------------------------------------- HTTP / Streaming I/O
+
+#[derive(Debug)]
+enum DownloadOutcome {
+    Ok { bytes: u64, sha256: String },
+    NotFound,
+}
+
+fn sha256_file(path: &Path) -> Result<(u64, String)> {
+    let mut f = fs::File::open(path)
+        .with_context(|| format!("Failed to open `{}` for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, pack::encode_hex_bytes(&hasher.finalize())))
+}
+
+fn url_host_lowercase(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains(['@', '\\']) {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        authority.split(']').next()?.trim_start_matches('[')
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str, require_https: bool) -> Result<String> {
+    let loc = location.trim();
+    anyhow::ensure!(!loc.is_empty(), "Empty HTTP redirect Location header");
+    let next = if loc.starts_with("https://") || loc.starts_with("http://") {
+        loc.to_string()
+    } else if loc.starts_with('/') {
+        let (scheme, rest) = current_url
+            .split_once("://")
+            .ok_or_else(|| anyhow::anyhow!("Invalid current URL `{current_url}`"))?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        format!("{scheme}://{authority}{loc}")
+    } else {
+        anyhow::bail!("Unsupported redirect Location `{loc}`");
+    };
+    if require_https {
+        anyhow::ensure!(
+            next.starts_with("https://"),
+            "Refusing insecure HTTPS -> non-HTTPS redirect to `{next}`"
+        );
+    }
+    Ok(next)
+}
+
+fn stream_reader_to_file_sha256(
+    reader: impl Read,
+    dest: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(u64, String)> {
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = dest.with_extension(format!("part.{}", pack::next_tmp_id()));
+    let res = (|| -> Result<(u64, String)> {
+        let mut f = fs::File::create(&tmp)?;
+        let mut limited = reader.take(max_bytes.saturating_add(1));
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = limited.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                anyhow::bail!("{label} exceeded maximum download limit ({max_bytes} bytes)");
+            }
+            f.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
+        f.flush()?;
+        drop(f);
+        fs::rename(&tmp, dest)?;
+        Ok((total, pack::encode_hex_bytes(&hasher.finalize())))
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Download a URL anonymously (zero credentials) following up to `MAX_REDIRECTS` redirects.
+/// Enforces no HTTPS -> HTTP downgrade when `require_https` is true.
+fn download_url_anonymous_to_file(
+    initial_url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
+    require_https: bool,
+) -> Result<DownloadOutcome> {
+    if require_https {
+        anyhow::ensure!(
+            initial_url.starts_with("https://"),
+            "Expected https:// URL, got `{initial_url}`"
+        );
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(connect_timeout_secs.max(1)))
+        .timeout(Duration::from_secs(read_timeout_secs.max(5)))
+        .redirects(0)
+        .build();
+    let mut url = initial_url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let call = agent
+            .get(&url)
+            .set("User-Agent", "turbo-lean-cache-sync")
+            .call();
+        match call {
+            Ok(resp) => {
+                let status = resp.status();
+                if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                    let loc = resp
+                        .header("Location")
+                        .ok_or_else(|| anyhow::anyhow!("HTTP {status} without Location header"))?;
+                    url = resolve_redirect_url(&url, loc, require_https)?;
+                    continue;
+                }
+                if status == 404 {
+                    return Ok(DownloadOutcome::NotFound);
+                }
+                if status != 200 {
+                    anyhow::bail!("GET {url} returned HTTP {status}");
+                }
+                let (bytes, sha256) =
+                    stream_reader_to_file_sha256(resp.into_reader(), dest, max_bytes, &url)?;
+                return Ok(DownloadOutcome::Ok { bytes, sha256 });
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                    let loc = resp
+                        .header("Location")
+                        .ok_or_else(|| anyhow::anyhow!("HTTP {code} without Location header"))?;
+                    url = resolve_redirect_url(&url, loc, require_https)?;
+                    continue;
+                }
+                if code == 404 {
+                    return Ok(DownloadOutcome::NotFound);
+                }
+                anyhow::bail!("GET {url} returned HTTP {code}");
+            }
+            Err(ureq::Error::Transport(e)) => {
+                anyhow::bail!("HTTP GET {url} transport error: {e}");
+            }
+        }
+    }
+    anyhow::bail!("Too many redirects (> {MAX_REDIRECTS}) while downloading {initial_url}")
+}
+
+/// Authenticated GitHub Releases API download for private repositories.
+/// Sends `Authorization: Bearer <token>` strictly to `api.github.com` and drops it before
+/// following the signed `https://` asset redirect (modeled on `orb_release.py`).
+fn download_github_api_asset_to_file(
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    token: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<DownloadOutcome> {
+    validate_asset_name(asset_name)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .redirects(0)
+        .build();
+    let release_url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+    anyhow::ensure!(
+        url_host_lowercase(&release_url).as_deref() == Some("api.github.com"),
+        "Refusing to send GitHub token to non-API host"
+    );
+    let rel_resp = match agent
+        .get(&release_url)
+        .set("Accept", "application/vnd.github+json")
+        .set("X-GitHub-Api-Version", "2022-11-28")
+        .set("User-Agent", "turbo-lean-cache-sync")
+        .set("Authorization", &format!("Bearer {token}"))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Ok(DownloadOutcome::NotFound),
+        Err(ureq::Error::Status(code, _)) => {
+            anyhow::bail!("GitHub API GET {release_url} returned HTTP {code}");
+        }
+        Err(ureq::Error::Transport(e)) => {
+            anyhow::bail!("GitHub API GET {release_url} transport error: {e}");
+        }
+    };
+    let mut rel_body = Vec::new();
+    rel_resp
+        .into_reader()
+        .take(MAX_INDEX_BYTES)
+        .read_to_end(&mut rel_body)?;
+    let rel_json: serde_json::Value =
+        serde_json::from_slice(&rel_body).context("Invalid GitHub release JSON")?;
+    let asset_id = rel_json
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| {
+            arr.iter().find_map(|a| {
+                if a.get("name").and_then(|n| n.as_str()) == Some(asset_name) {
+                    a.get("id").and_then(|id| id.as_u64())
+                } else {
+                    None
+                }
+            })
+        });
+    let Some(asset_id) = asset_id else {
+        return Ok(DownloadOutcome::NotFound);
+    };
+    let asset_api_url = format!("https://api.github.com/repos/{repo}/releases/assets/{asset_id}");
+    anyhow::ensure!(
+        url_host_lowercase(&asset_api_url).as_deref() == Some("api.github.com"),
+        "Refusing to send GitHub token to non-API host"
+    );
+    let call = agent
+        .get(&asset_api_url)
+        .set("Accept", "application/octet-stream")
+        .set("X-GitHub-Api-Version", "2022-11-28")
+        .set("User-Agent", "turbo-lean-cache-sync")
+        .set("Authorization", &format!("Bearer {token}"))
+        .call();
+    match call {
+        Ok(resp) => {
+            let status = resp.status();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let loc = resp
+                    .header("Location")
+                    .ok_or_else(|| anyhow::anyhow!("GitHub asset redirect missing Location"))?;
+                let next = resolve_redirect_url(&asset_api_url, loc, true)?;
+                return download_url_anonymous_to_file(&next, dest, max_bytes, 10, 120, true);
+            }
+            if status == 404 {
+                return Ok(DownloadOutcome::NotFound);
+            }
+            if status != 200 {
+                anyhow::bail!("GitHub asset download returned HTTP {status}");
+            }
+            let (bytes, sha256) = stream_reader_to_file_sha256(
+                resp.into_reader(),
+                dest,
+                max_bytes,
+                &asset_api_url,
+            )?;
+            Ok(DownloadOutcome::Ok { bytes, sha256 })
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            if matches!(code, 301 | 302 | 303 | 307 | 308) {
+                let loc = resp
+                    .header("Location")
+                    .ok_or_else(|| anyhow::anyhow!("GitHub asset redirect missing Location"))?;
+                let next = resolve_redirect_url(&asset_api_url, loc, true)?;
+                return download_url_anonymous_to_file(&next, dest, max_bytes, 10, 120, true);
+            }
+            if code == 404 {
+                return Ok(DownloadOutcome::NotFound);
+            }
+            anyhow::bail!("GitHub asset download returned HTTP {code}");
+        }
+        Err(ureq::Error::Transport(e)) => {
+            anyhow::bail!("GitHub asset download transport error: {e}");
+        }
+    }
+}
+
+fn proxy_asset_url(proxy_base: &str, repo: &str, tag: &str, asset_name: &str) -> String {
+    format!(
+        "{}/v1/cas/{}/{}/{}",
+        proxy_base.trim_end_matches('/'),
+        repo,
+        tag,
+        asset_name
+    )
+}
+
+fn proxy_put_file(
+    proxy_base: &str,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    src_path: &Path,
+    content_type: &str,
+) -> Result<()> {
+    validate_asset_name(asset_name)?;
+    let url = proxy_asset_url(proxy_base, repo, tag, asset_name);
+    let bytes = fs::read(src_path)?;
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout(Duration::from_secs(60))
+        .redirects(0)
+        .build();
+    let mut req = agent
+        .put(&url)
+        .set("Content-Type", content_type)
+        .set("User-Agent", "turbo-lean-cache-sync");
+    if let Some(tok) = read_proxy_token() {
+        let is_https = url.starts_with("https://");
+        let is_loopback = pack::is_loopback_http_url(&url);
+        if is_https || is_loopback {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+    match req.send_bytes(&bytes) {
+        Ok(resp) if (200..300).contains(&resp.status()) => Ok(()),
+        Ok(resp) => anyhow::bail!("PUT {url} returned HTTP {}", resp.status()),
+        Err(ureq::Error::Status(code, _)) => anyhow::bail!("PUT {url} returned HTTP {code}"),
+        Err(ureq::Error::Transport(e)) => anyhow::bail!("PUT {url} failed: {e}"),
+    }
+}
+
+fn proxy_get_file(
+    proxy_base: &str,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<DownloadOutcome> {
+    validate_asset_name(asset_name)?;
+    let url = proxy_asset_url(proxy_base, repo, tag, asset_name);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(3))
+        .timeout(Duration::from_secs(60))
+        .redirects(0)
+        .build();
+    let mut req = agent
+        .get(&url)
+        .set("User-Agent", "turbo-lean-cache-sync");
+    if let Some(tok) = read_proxy_token() {
+        let is_https = url.starts_with("https://");
+        let is_loopback = pack::is_loopback_http_url(&url);
+        if is_https || is_loopback {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+    }
+    match req.call() {
+        Ok(resp) if resp.status() == 200 => {
+            let (bytes, sha256) =
+                stream_reader_to_file_sha256(resp.into_reader(), dest, max_bytes, &url)?;
+            Ok(DownloadOutcome::Ok { bytes, sha256 })
+        }
+        Ok(resp) if resp.status() == 404 => Ok(DownloadOutcome::NotFound),
+        Ok(resp) => anyhow::bail!("GET {url} returned HTTP {}", resp.status()),
+        Err(ureq::Error::Status(404, _)) => Ok(DownloadOutcome::NotFound),
+        Err(ureq::Error::Status(code, _)) => anyhow::bail!("GET {url} returned HTTP {code}"),
+        Err(ureq::Error::Transport(e)) => anyhow::bail!("GET {url} failed: {e}"),
+    }
+}
+
+fn github_release_download_url(repo: &str, tag: &str, asset_name: &str) -> String {
+    format!("https://github.com/{repo}/releases/download/{tag}/{asset_name}")
+}
+
+fn download_via_gh_cli(
+    project_dir: &Path,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<DownloadOutcome> {
+    validate_asset_name(asset_name)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let out = run_gh(
+        project_dir,
+        &[
+            "release",
+            "download",
+            tag,
+            "--repo",
+            repo,
+            "--pattern",
+            asset_name,
+            "--output",
+            &dest.to_string_lossy(),
+            "--clobber",
+        ],
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("release not found")
+            || stderr.contains("no assets match")
+            || stderr.contains("Not Found")
+        {
+            return Ok(DownloadOutcome::NotFound);
+        }
+        anyhow::bail!("`gh release download` failed: {}", stderr.trim());
+    }
+    let meta = fs::metadata(dest)?;
+    if meta.len() > max_bytes {
+        let _ = fs::remove_file(dest);
+        anyhow::bail!(
+            "`{asset_name}` downloaded via `gh` exceeded maximum download limit ({max_bytes} bytes)"
+        );
+    }
+    let (bytes, sha256) = sha256_file(dest)?;
+    Ok(DownloadOutcome::Ok { bytes, sha256 })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PullTransport {
+    Proxy,
+    AnonymousHttps,
+    GhCli,
+    GithubApi,
+}
+
+impl PullTransport {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Proxy => "proxy",
+            Self::AnonymousHttps => "https",
+            Self::GhCli => "gh",
+            Self::GithubApi => "github_api",
+        }
+    }
+}
+
+fn fetch_asset_with_transport(
+    transport: PullTransport,
+    proxy_url: Option<&str>,
+    project_dir: &Path,
+    repo: &str,
+    tag: &str,
+    asset_name: &str,
+    dest: &Path,
+    max_bytes: u64,
+) -> Result<DownloadOutcome> {
+    validate_asset_name(asset_name)?;
+    match transport {
+        PullTransport::Proxy => {
+            let base = proxy_url.ok_or_else(|| anyhow::anyhow!("Proxy URL unavailable"))?;
+            proxy_get_file(base, repo, tag, asset_name, dest, max_bytes)
+        }
+        PullTransport::AnonymousHttps => {
+            let url = github_release_download_url(repo, tag, asset_name);
+            download_url_anonymous_to_file(&url, dest, max_bytes, 10, 120, true)
+        }
+        PullTransport::GhCli => {
+            download_via_gh_cli(project_dir, repo, tag, asset_name, dest, max_bytes)
+        }
+        PullTransport::GithubApi => {
+            let tok = read_github_token()
+                .ok_or_else(|| anyhow::anyhow!("No GITHUB_TOKEN/GH_TOKEN available"))?;
+            download_github_api_asset_to_file(repo, tag, asset_name, &tok, dest, max_bytes)
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- Ancestor Selection
+
+/// Update a rolling `latest.json` index with `entry`, deduplicating by `tree`, keeping newest first,
+/// and truncating to `keep`.
+pub fn upsert_latest_index(
+    prev: Option<CacheLatestIndex>,
+    repo: &str,
+    tag: &str,
+    entry: CacheManifestEntry,
+    keep: usize,
+    now_unix: i64,
+) -> CacheLatestIndex {
+    let keep = keep.max(1);
+    let mut entries = vec![entry.clone()];
+    if let Some(old) = prev {
+        for item in old.entries {
+            if item.schema == CACHE_MANIFEST_SCHEMA
+                && !item.tree.eq_ignore_ascii_case(&entry.tree)
+            {
+                entries.push(item);
+            }
+        }
+    }
+    entries.truncate(keep);
+    CacheLatestIndex {
+        schema: CACHE_MANIFEST_SCHEMA,
+        repo: repo.to_string(),
+        tag: tag.to_string(),
+        updated_at_unix: now_unix,
+        entries,
+    }
+}
+
+/// Select the nearest first-parent ancestor matching `local_toolchain`, falling back to the newest
+/// `local_toolchain`-matching entry in `index` for partial cone hits.
+pub fn select_cache_entry(
+    index: &CacheLatestIndex,
+    local_toolchain: &str,
+    ancestors: &[(String, String)],
+) -> Result<EntrySelection> {
+    anyhow::ensure!(
+        index.schema == CACHE_MANIFEST_SCHEMA,
+        "Unsupported cache index schema {} (expected {})",
+        index.schema,
+        CACHE_MANIFEST_SCHEMA
+    );
+    let want_tc = local_toolchain.trim();
+    let matching: Vec<&CacheManifestEntry> = index
+        .entries
+        .iter()
+        .filter(|e| e.schema == CACHE_MANIFEST_SCHEMA && e.lean_toolchain.trim() == want_tc)
+        .collect();
+    if matching.is_empty() {
+        let available: Vec<&str> = index
+            .entries
+            .iter()
+            .map(|e| e.lean_toolchain.trim())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        anyhow::bail!(
+            "No portable CAS entry in `{}` tag `{}` matches local lean_toolchain `{}` (available: {:?})",
+            index.repo,
+            index.tag,
+            want_tc,
+            available
+        );
+    }
+    let mut by_tree: HashMap<String, &CacheManifestEntry> = HashMap::new();
+    for entry in &matching {
+        by_tree
+            .entry(entry.tree.trim().to_ascii_lowercase())
+            .or_insert(*entry);
+    }
+    for (distance, (commit, tree)) in ancestors.iter().enumerate() {
+        let key = tree.trim().to_ascii_lowercase();
+        if let Some(&entry) = by_tree.get(&key) {
+            return Ok(EntrySelection::Ancestor {
+                entry: entry.clone(),
+                distance,
+                matched_commit: commit.clone(),
+            });
+        }
+    }
+    Ok(EntrySelection::NewestToolchainFallback {
+        entry: matching[0].clone(),
+    })
+}
+
+fn collect_first_parent_ancestors(
+    git_dir: &Path,
+    rev: &str,
+    strict_min_git: bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen_trees: HashSet<String> = HashSet::new();
+
+    let push_pair = |commit: String,
+                     tree: String,
+                     out: &mut Vec<(String, String)>,
+                     seen: &mut HashSet<String>| {
+        let t_norm = tree.trim().to_ascii_lowercase();
+        if !t_norm.is_empty() && seen.insert(t_norm.clone()) {
+            out.push((commit.trim().to_ascii_lowercase(), t_norm));
+        }
+    };
+
+    // Prefer `merge-base(rev, origin/main)` (or `upstream/main` / `main`), falling back to `rev`.
+    // Check `rev` itself first so exact commits on `main` (or pushed branches) hit at distance 0.
+    if let (Ok(rev_commit), Ok(rev_tree)) = (
+        git_stdout_trimmed_with_policy(git_dir, &["rev-parse", "--verify", rev], strict_min_git),
+        git_stdout_trimmed_with_policy(
+            git_dir,
+            &["rev-parse", "--verify", &format!("{rev}^{{tree}}")],
+            strict_min_git,
+        ),
+    ) {
+        push_pair(rev_commit, rev_tree, &mut out, &mut seen_trees);
+    }
+
+    let start_rev = ["origin/main", "upstream/main", "main"]
+        .iter()
+        .find_map(|base_ref| {
+            git_stdout_trimmed_with_policy(git_dir, &["merge-base", rev, base_ref], strict_min_git)
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| rev.to_string());
+
+    let max_arg = MAX_ANCESTOR_COMMITS.to_string();
+    if let Ok(raw) = git_stdout_trimmed_with_policy(
+        git_dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            "-n",
+            &max_arg,
+            "--format=%H %T",
+            &start_rev,
+        ],
+        strict_min_git,
+    ) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("commit ") || trimmed.is_empty() {
+                continue;
+            }
+            if let Some((c, t)) = trimmed.split_once(' ') {
+                if c.len() == 40 && t.len() == 40 {
+                    push_pair(c.to_string(), t.to_string(), &mut out, &mut seen_trees);
+                }
+            }
+        }
+    }
+    out
+}
+
+// --------------------------------------------------------------------------- CAS Hydration
+
+fn compute_dep_csimp_posture_for_hydration(
+    dag: &crate::module_builder::ModuleDag,
+    node: &crate::module_builder::ModuleNode,
+    active_obs: &BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
+) -> Option<String> {
+    let mut stack: Vec<&str> = node.direct_dag_deps.iter().map(String::as_str).collect();
+    for (ext_m, _) in &node.external_olean_deps {
+        stack.push(ext_m.as_str());
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut ancestor_map: BTreeMap<String, Vec<crate::kernel::CompiledCsimpObservation>> =
+        BTreeMap::new();
+    let mut any_non_empty = false;
+    while let Some(d) = stack.pop() {
+        if !visited.insert(d) {
+            continue;
+        }
+        if let Some(obs) = active_obs.get(d) {
+            if !obs.entries.is_empty() {
+                any_non_empty = true;
+            }
+            ancestor_map.insert(d.to_string(), obs.entries.clone());
+            for imp in &obs.imports {
+                if !visited.contains(imp.as_str()) {
+                    stack.push(imp.as_str());
+                }
+            }
+        }
+        if let Some(dn) = dag.nodes.get(d) {
+            for dd in &dn.direct_dag_deps {
+                if !visited.contains(dd.as_str()) {
+                    stack.push(dd.as_str());
+                }
+            }
+            for (ext_m, _) in &dn.external_olean_deps {
+                if !visited.contains(ext_m.as_str()) {
+                    stack.push(ext_m.as_str());
+                }
+            }
+        }
+    }
+    any_non_empty.then(|| {
+        crate::kernel::compute_transitive_csimp_posture_digest(&node.module_name, &ancestor_map)
+    })
+}
+
+fn outputs_stay_within_node_artifacts(
+    outputs: &[BlobEntry],
+    target_root: &Path,
+    node: &crate::module_builder::ModuleNode,
+) -> bool {
+    let mut expected: HashSet<PathBuf> = HashSet::new();
+    let norm = |p: &Path| {
+        let mut acc = PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    acc.pop();
+                }
+                other => acc.push(other.as_os_str()),
+            }
+        }
+        acc
+    };
+    expected.insert(norm(&node.olean_path));
+    expected.insert(norm(&PathBuf::from(format!(
+        "{}.server",
+        node.olean_path.display()
+    ))));
+    expected.insert(norm(&PathBuf::from(format!(
+        "{}.private",
+        node.olean_path.display()
+    ))));
+    expected.insert(norm(&node.ilean_path));
+    expected.insert(norm(&node.olean_path.with_extension("ir")));
+    expected.insert(norm(&PathBuf::from(format!(
+        "{}.sig",
+        node.olean_path.with_extension("ir").display()
+    ))));
+    expected.insert(norm(&node.c_path));
+
+    outputs
+        .iter()
+        .filter(|o| !o.rel_path.starts_with("thm:"))
+        .all(|o| {
+            !o.rel_path.contains("..")
+                && !Path::new(&o.rel_path).is_absolute()
+                && expected.contains(&norm(&target_root.join(&o.rel_path)))
+        })
+}
+
+/// Materialize matching `module_unit` CAS hits into `.lake/build` (without compiling missing
+/// modules) and write Lake `.trace`/`.hash` + `.turbo_verified_sources.json` so both
+/// `turbo-lean` and `lake build` are immediately warm.
+pub fn hydrate_lake_build_from_cas(
+    store: &mut TurboStore,
+    lean_dir: &Path,
+    trust_domain: &str,
+) -> HydrateCasSummary {
+    let mut summary = HydrateCasSummary::default();
+    let canon_dir = lean_dir
+        .canonicalize()
+        .unwrap_or_else(|_| lean_dir.to_path_buf());
+    if crate::lake_build::worktree_auto_link_disabled(&canon_dir) {
+        return summary;
+    }
+    for guard_dir in [
+        canon_dir.join(".lake"),
+        canon_dir.join(".lake/build"),
+        canon_dir.join(".lake/build/lib"),
+        canon_dir.join(".lake/build/lib/lean"),
+        canon_dir.join(".lake/build/ir"),
+    ] {
+        if fs::symlink_metadata(&guard_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return summary;
+        }
+    }
+    let Ok(cfg) = crate::module_builder::resolve_project_config(&canon_dir) else {
+        return summary;
+    };
+    if cfg.lean_bin.as_os_str().is_empty() || cfg.lean_githash == "lean-not-installed" {
+        return summary;
+    }
+    let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
+    let mut targets: Vec<String> = cfg
+        .root_pkg
+        .libs
+        .iter()
+        .map(|l| format!("@{}/{}", root_base, l.name))
+        .collect();
+    for exe in &cfg.root_pkg.exes {
+        let t = format!("@{}/{}:default", root_base, exe.name);
+        if !targets.contains(&t) {
+            targets.push(t);
+        }
+    }
+    let dag = match crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false) {
+        Ok(d) => d,
+        Err(_) => match crate::module_builder::build_module_dag(&cfg, &[]) {
+            Ok(d) => d,
+            Err(_) => return summary,
+        },
+    };
+    let project_name = canon_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "lean-project".to_string());
+
+    let mut dep_full: HashMap<String, String> = HashMap::new();
+    let mut dep_export: HashMap<String, String> = HashMap::new();
+    let mut dep_meta: HashMap<String, String> = HashMap::new();
+    let mut csimp_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
+        BTreeMap::new();
+    let mut tainted_elab_host_effect_mods: HashSet<String> = HashSet::new();
+
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            continue;
+        };
+        let dep_tainted = node
+            .expected_all_deps
+            .iter()
+            .any(|d| tainted_elab_host_effect_mods.contains(d));
+        let node_has_elab_host_effects = dep_tainted
+            || fs::read_to_string(&node.src_path)
+                .map(|src| {
+                    crate::module_builder::node_source_has_disallowed_elab_host_effects(
+                        &cfg, node, &src,
+                    )
+                })
+                .unwrap_or(true);
+        if node_has_elab_host_effects {
+            tainted_elab_host_effect_mods.insert(mod_name.clone());
+        }
+        let is_ro = !node.pkg_root.starts_with(&canon_dir)
+            || crate::lake_build::worktree_auto_link_disabled(&node.pkg_root);
+        let already_on_disk = node.olean_path.is_file() && node.ilean_path.is_file();
+        let has_symlink_ancestor = |p: &Path, root: &Path| -> bool {
+            let mut cur = p.parent();
+            while let Some(dir) = cur {
+                if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return true;
+                }
+                if dir == root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+            false
+        };
+        if !is_ro
+            && !already_on_disk
+            && !node_has_elab_host_effects
+            && !has_symlink_ancestor(&node.olean_path, &canon_dir)
+        {
+            let (vis_map, is_mod_map) =
+                crate::module_builder::compute_node_dep_visibility_map(&cfg, &dag, node);
+            let ext_map: HashMap<&str, &Path> = node
+                .external_olean_deps
+                .iter()
+                .map(|(m, p)| (m.as_str(), p.as_path()))
+                .collect();
+            let mut dep_pairs: Vec<(String, String)> = Vec::new();
+            let mut all_deps_ok = true;
+            for d in &node.expected_all_deps {
+                let vis = vis_map
+                    .get(d)
+                    .copied()
+                    .unwrap_or(crate::module_builder::DepImportVisibility::All);
+                let dep_is_mod = is_mod_map.get(d).copied().unwrap_or(false);
+                let use_tiered = node.is_module && dep_is_mod;
+                let dig_opt = if dag.nodes.contains_key(d) {
+                    match (use_tiered, vis) {
+                        (true, crate::module_builder::DepImportVisibility::PublicExport) => {
+                            dep_export.get(d).cloned()
+                        }
+                        (true, crate::module_builder::DepImportVisibility::MetaExport) => {
+                            dep_meta.get(d).cloned()
+                        }
+                        _ => dep_full.get(d).cloned(),
+                    }
+                } else if let Some(&ext_p) = ext_map.get(d.as_str()) {
+                    match (use_tiered, vis) {
+                        (true, crate::module_builder::DepImportVisibility::PublicExport) => {
+                            crate::module_builder::compute_dep_export_olean_digest(ext_p).ok()
+                        }
+                        (true, crate::module_builder::DepImportVisibility::MetaExport) => {
+                            crate::module_builder::compute_dep_meta_olean_digest(ext_p).ok()
+                        }
+                        _ => crate::module_builder::compute_olean_artifact_set_digest(ext_p).ok(),
+                    }
+                } else {
+                    None
+                };
+                if let Some(dig) = dig_opt {
+                    dep_pairs.push((d.clone(), dig));
+                } else {
+                    all_deps_ok = false;
+                    break;
+                }
+            }
+            let raw_imp_dynlibs = crate::module_builder::compute_module_raw_import_dynlibs(&dag, node);
+            let mut dynlib_digests: Vec<(String, String)> = Vec::new();
+            if all_deps_ok {
+                for dp in &raw_imp_dynlibs {
+                    let Ok(bytes) = fs::read(dp) else {
+                        all_deps_ok = false;
+                        break;
+                    };
+                    let tag = dp
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("dynlib")
+                        .to_string();
+                    dynlib_digests.push((tag, blake3::hash(&bytes).to_hex().to_string()));
+                }
+            }
+            if all_deps_ok {
+                dep_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                dep_pairs.dedup_by(|a, b| a.0 == b.0);
+                let posture = compute_dep_csimp_posture_for_hydration(&dag, node, &csimp_obs);
+                if let Ok((primary_key, fallback_c_key)) =
+                    crate::module_builder::compute_module_cas_key_pair_with_dynlibs_and_csimp(
+                        &cfg,
+                        node,
+                        &dep_pairs,
+                        node.needs_c,
+                        !node.needs_c,
+                        &dynlib_digests,
+                        posture.as_deref(),
+                    )
+                {
+                    let hit = store
+                        .get_cached_action(&primary_key, trust_domain)
+                        .ok()
+                        .flatten()
+                        .or_else(|| {
+                            fallback_c_key.as_deref().and_then(|k| {
+                                store.get_cached_action(k, trust_domain).ok().flatten()
+                            })
+                        });
+                    let target_root = if node.pkg_root.starts_with(&canon_dir) {
+                        &canon_dir
+                    } else {
+                        &node.pkg_root
+                    };
+                    if let Some(outputs) =
+                        hit.filter(|o| outputs_stay_within_node_artifacts(o, target_root, node))
+                    {
+                        if let Ok(obs_opt) =
+                            crate::zygote::read_cached_csimp_posture_blob(store, &outputs)
+                        {
+                            let checked_outputs: Vec<BlobEntry> = outputs
+                                .iter()
+                                .filter(|e| {
+                                    !e.rel_path.starts_with("thm:")
+                                        && (node.needs_c || e.kind != "c")
+                                })
+                                .cloned()
+                                .collect();
+                            if !checked_outputs.is_empty()
+                                && store
+                                    .materialize_into_worktree(
+                                        target_root,
+                                        &project_name,
+                                        &checked_outputs,
+                                    )
+                                    .is_ok()
+                            {
+                                summary.modules_materialized += 1;
+                                if let Some(obs) = obs_opt {
+                                    csimp_obs.insert(mod_name.clone(), obs);
+                                }
+                                if let Ok(actual_dig) =
+                                    crate::module_builder::compute_olean_artifact_set_digest(
+                                        &node.olean_path,
+                                    )
+                                {
+                                    if crate::module_builder::write_lake_module_hashes_and_trace(
+                                        &cfg,
+                                        &dag,
+                                        node,
+                                        &actual_dig,
+                                        Some(&actual_dig),
+                                        true,
+                                    )
+                                    .is_ok()
+                                    {
+                                        summary.lake_traces_written += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if node.olean_path.is_file() && node.ilean_path.is_file() {
+            if let Ok(dig) =
+                crate::module_builder::compute_olean_artifact_set_digest(&node.olean_path)
+            {
+                dep_full.insert(mod_name.clone(), dig);
+            }
+            if let Ok(ed) = crate::module_builder::compute_dep_export_olean_digest(&node.olean_path)
+            {
+                dep_export.insert(mod_name.clone(), ed);
+            }
+            if let Ok(md) = crate::module_builder::compute_dep_meta_olean_digest(&node.olean_path) {
+                dep_meta.insert(mod_name.clone(), md);
+            }
+        }
+    }
+
+    if let Ok(rep) = crate::module_builder::hydrate_project_traces_with_store(&canon_dir, Some(store)) {
+        summary.verified_manifest_entries = rep.entries_written;
+    }
+    summary
+}
+
+// --------------------------------------------------------------------------- `cache push` & `cache pull`
+
+struct TempStageDir(PathBuf);
+impl TempStageDir {
+    fn new(prefix: &str) -> Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let dir = base.join(format!(
+                "turbo_cache_{}_{}_{}",
+                prefix,
+                std::process::id(),
+                pack::next_tmp_id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("Failed to create exclusive temporary staging directory after 64 attempts")
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempStageDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fetch_existing_release_assets_and_latest(
+    project_dir: &Path,
+    repo: &str,
+    tag: &str,
+    stage: &Path,
+) -> Result<(bool, Vec<String>, Option<CacheLatestIndex>)> {
+    let view = run_gh(
+        project_dir,
+        &["release", "view", tag, "--repo", repo, "--json", "assets"],
+    )?;
+    if !view.status.success() {
+        let stderr = String::from_utf8_lossy(&view.stderr);
+        if stderr.contains("release not found") || stderr.contains("Not Found") {
+            return Ok((false, Vec::new(), None));
+        }
+        anyhow::bail!("`gh release view {tag} --repo {repo}` failed: {}", stderr.trim());
+    }
+    let val: serde_json::Value =
+        serde_json::from_slice(&view.stdout).context("Invalid JSON from `gh release view`")?;
+    let existing_assets: Vec<String> = val
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let prev_latest = if existing_assets.iter().any(|a| a == "latest.json") {
+        let prev_path = stage.join("prev_latest.json");
+        match download_via_gh_cli(
+            project_dir,
+            repo,
+            tag,
+            "latest.json",
+            &prev_path,
+            MAX_INDEX_BYTES,
+        ) {
+            Ok(DownloadOutcome::Ok { .. }) => fs::read(&prev_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<CacheLatestIndex>(&b).ok()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok((true, existing_assets, prev_latest))
+}
+
+pub fn run_cache_push(
+    store: &TurboStore,
+    repo_opt: Option<&str>,
+    tag_opt: Option<&str>,
+    keep: usize,
+    project_dir: &Path,
+) -> Result<CachePushReport> {
+    let t0 = Instant::now();
+    anyhow::ensure!(keep >= 1, "`--keep` must be at least 1");
+    let lean_dir = resolve_lean_project_dir(project_dir);
+    let cache_cfg = read_cache_config(project_dir, None)?;
+    let repo = resolve_canonical_repo(repo_opt, project_dir, None, true)?;
+    let tag = validate_tag(
+        tag_opt
+            .or(cache_cfg.tag.as_deref())
+            .unwrap_or(DEFAULT_CACHE_TAG),
+    )?;
+
+    let git_top = PathBuf::from(git_stdout_trimmed(project_dir, &["rev-parse", "--show-toplevel"])?);
+    let commit = git_stdout_trimmed(&git_top, &["rev-parse", "HEAD"])?;
+    let tree = git_stdout_trimmed(&git_top, &["rev-parse", "HEAD^{tree}"])?;
+    anyhow::ensure!(
+        tree.len() >= 12 && tree.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Unexpected git tree OID `{tree}`"
+    );
+    let tree12 = tree[..12].to_ascii_lowercase();
+    let lean_toolchain = crate::lake_build::detect_toolchain(&lean_dir);
+    let lake_manifest_sha256 =
+        crate::remote_prebuild::compute_project_manifest_sha256(&lean_dir).unwrap_or_default();
+
+    let stage = TempStageDir::new("push")?;
+    let pack_asset = format!("cas-{tree12}.tlpack");
+    let manifest_asset = format!("manifest-{tree12}.json");
+    let pack_path = stage.path().join(&pack_asset);
+    let manifest_path = stage.path().join(&manifest_asset);
+    let latest_path = stage.path().join("latest.json");
+
+    let empty_set = HashSet::new();
+    let (exported_actions, exported_blobs, _raw_bytes, _attestation_digest) =
+        pack::export_pack_with_delta_and_signing_key(
+            store,
+            &pack_path,
+            true,
+            &empty_set,
+            &empty_set,
+            None,
+            None,
+            None,
+            None,
+        )
+            .context("Failed to export portable CAS bundle (`export --portable-only`)")?;
+    anyhow::ensure!(
+        exported_actions > 0,
+        "No portable CAS actions found to push; run `turbo-lean build` first"
+    );
+    let (pack_size_bytes, pack_sha256) = sha256_file(&pack_path)?;
+    let now = crate::db::now_unix();
+    let entry = CacheManifestEntry {
+        schema: CACHE_MANIFEST_SCHEMA,
+        tree: tree.to_ascii_lowercase(),
+        tree12: tree12.clone(),
+        commit: commit.to_ascii_lowercase(),
+        lean_toolchain: lean_toolchain.clone(),
+        lake_manifest_sha256: lake_manifest_sha256.clone(),
+        pack_sha256: pack_sha256.clone(),
+        pack_asset: Some(pack_asset.clone()),
+        manifest_asset: Some(manifest_asset.clone()),
+        pack_size_bytes,
+        exported_actions,
+        exported_blobs,
+        created_at_unix: now,
+    };
+    fs::write(&manifest_path, serde_json::to_vec_pretty(&entry)?)?;
+
+    let (release_exists, existing_assets, prev_latest) =
+        fetch_existing_release_assets_and_latest(&git_top, &repo, &tag, stage.path())?;
+    if !release_exists {
+        let create = run_gh(
+            &git_top,
+            &[
+                "release",
+                "create",
+                &tag,
+                "--repo",
+                &repo,
+                "--prerelease",
+                "--title",
+                "turbo-lean portable CAS cache",
+                "--notes",
+                "Automated main-branch portable CAS packs",
+            ],
+        )?;
+        anyhow::ensure!(
+            create.status.success(),
+            "`gh release create {tag} --repo {repo}` failed: {}",
+            String::from_utf8_lossy(&create.stderr).trim()
+        );
+    }
+
+    let latest = upsert_latest_index(prev_latest, &repo, &tag, entry, keep, now);
+    fs::write(&latest_path, serde_json::to_vec_pretty(&latest)?)?;
+
+    // Publish pack + manifest FIRST so `latest.json` never points to missing assets.
+    let pack_str = pack_path.to_string_lossy().to_string();
+    let manifest_str = manifest_path.to_string_lossy().to_string();
+    let latest_str = latest_path.to_string_lossy().to_string();
+    let up_assets = run_gh(
+        &git_top,
+        &[
+            "release",
+            "upload",
+            &tag,
+            "--repo",
+            &repo,
+            "--clobber",
+            &pack_str,
+            &manifest_str,
+        ],
+    )?;
+    anyhow::ensure!(
+        up_assets.status.success(),
+        "`gh release upload` (pack+manifest) failed: {}",
+        String::from_utf8_lossy(&up_assets.stderr).trim()
+    );
+    let up_latest = run_gh(
+        &git_top,
+        &[
+            "release",
+            "upload",
+            &tag,
+            "--repo",
+            &repo,
+            "--clobber",
+            &latest_str,
+        ],
+    )?;
+    anyhow::ensure!(
+        up_latest.status.success(),
+        "`gh release upload` (latest.json) failed: {}",
+        String::from_utf8_lossy(&up_latest.stderr).trim()
+    );
+
+    // Prune superseded `cas-*` / `manifest-*` assets beyond `--keep`.
+    let mut retained: HashSet<String> = HashSet::new();
+    retained.insert("latest.json".to_string());
+    for item in &latest.entries {
+        if let Ok(pa) = item.pack_asset_name() {
+            retained.insert(pa);
+        }
+        if let Ok(ma) = item.manifest_asset_name() {
+            retained.insert(ma);
+        }
+    }
+    let mut pruned_assets = Vec::new();
+    for asset in existing_assets {
+        if (asset.starts_with("cas-") || asset.starts_with("manifest-"))
+            && !retained.contains(&asset)
+            && validate_asset_name(&asset).is_ok()
+        {
+            let del = run_gh(
+                &git_top,
+                &["release", "delete-asset", &tag, &asset, "--repo", &repo, "--yes"],
+            );
+            if del.is_ok_and(|o| o.status.success()) {
+                pruned_assets.push(asset);
+            }
+        }
+    }
+
+    // If `LEANCI_CACHE_PROXY_URL` is set/reachable, also push/warm there (non-fatal if unreachable).
+    let mut proxy_warmed = false;
+    let mut proxy_warning = None;
+    if let Some(proxy_base) = read_proxy_url() {
+        let warm_res = (|| -> Result<()> {
+            proxy_put_file(
+                &proxy_base,
+                &repo,
+                &tag,
+                &pack_asset,
+                &pack_path,
+                "application/octet-stream",
+            )?;
+            proxy_put_file(
+                &proxy_base,
+                &repo,
+                &tag,
+                &manifest_asset,
+                &manifest_path,
+                "application/json",
+            )?;
+            proxy_put_file(
+                &proxy_base,
+                &repo,
+                &tag,
+                "latest.json",
+                &latest_path,
+                "application/json",
+            )?;
+            Ok(())
+        })();
+        match warm_res {
+            Ok(()) => proxy_warmed = true,
+            Err(e) => {
+                proxy_warning = Some(format!("{e}"));
+                eprintln!("[turbo-lean] warning: LEANCI_CACHE_PROXY_URL warm skipped: {e}");
+            }
+        }
+    }
+
+    Ok(CachePushReport {
+        status: "pushed".to_string(),
+        repo,
+        tag,
+        keep,
+        tree: tree.to_ascii_lowercase(),
+        tree12,
+        commit: commit.to_ascii_lowercase(),
+        lean_toolchain,
+        lake_manifest_sha256,
+        pack_asset,
+        manifest_asset,
+        pack_sha256,
+        pack_size_bytes,
+        exported_actions,
+        exported_blobs,
+        indexed_entries: latest.entries.len(),
+        pruned_assets,
+        proxy_warmed,
+        proxy_warning,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cache_pull(
+    store: &mut TurboStore,
+    repo_opt: Option<&str>,
+    tag_opt: Option<&str>,
+    rev: &str,
+    project_dir: &Path,
+    config_rev: Option<&str>,
+    allow_explicit_override: bool,
+    trust_domain: &str,
+) -> Result<CachePullReport> {
+    let t0 = Instant::now();
+    anyhow::ensure!(!rev.trim().is_empty() && !rev.starts_with('-'), "Invalid `--rev` `{rev}`");
+    let lean_dir = resolve_lean_project_dir(project_dir);
+    let cache_cfg = read_cache_config(project_dir, config_rev)?;
+    let repo = resolve_canonical_repo(repo_opt, project_dir, config_rev, allow_explicit_override)?;
+    let tag = validate_tag(
+        tag_opt
+            .or(cache_cfg.tag.as_deref())
+            .unwrap_or(DEFAULT_CACHE_TAG),
+    )?;
+    let local_toolchain = crate::lake_build::detect_toolchain(&lean_dir);
+    let proxy_url = read_proxy_url();
+    let stage = TempStageDir::new("pull")?;
+
+    // Order of transports: optional LEANCI_CACHE_PROXY_URL -> anonymous public HTTPS -> gh CLI -> GITHUB_TOKEN API.
+    let mut transports: Vec<PullTransport> = Vec::new();
+    if proxy_url.is_some() {
+        transports.push(PullTransport::Proxy);
+    }
+    transports.push(PullTransport::AnonymousHttps);
+    if resolve_gh_bin(project_dir).is_ok() {
+        transports.push(PullTransport::GhCli);
+    }
+    if read_github_token().is_some() {
+        transports.push(PullTransport::GithubApi);
+    }
+
+    let latest_path = stage.path().join("latest.json");
+    let mut fetched_latest: Option<(PullTransport, CacheLatestIndex)> = None;
+    let mut transport_errors: Vec<String> = Vec::new();
+    for tr in &transports {
+        match fetch_asset_with_transport(
+            *tr,
+            proxy_url.as_deref(),
+            project_dir,
+            &repo,
+            &tag,
+            "latest.json",
+            &latest_path,
+            MAX_INDEX_BYTES,
+        ) {
+            Ok(DownloadOutcome::Ok { .. }) => {
+                let bytes = fs::read(&latest_path)?;
+                let idx: CacheLatestIndex = serde_json::from_slice(&bytes).with_context(|| {
+                    format!("Malformed `latest.json` downloaded via {}", tr.as_str())
+                })?;
+                if idx.schema != CACHE_MANIFEST_SCHEMA {
+                    transport_errors.push(format!(
+                        "{}: unsupported latest.json schema {}",
+                        tr.as_str(),
+                        idx.schema
+                    ));
+                    continue;
+                }
+                if !idx.repo.eq_ignore_ascii_case(&repo) || idx.tag != tag {
+                    transport_errors.push(format!(
+                        "{}: latest.json target mismatch (`{}@{}` != `{repo}@{tag}`)",
+                        tr.as_str(),
+                        idx.repo,
+                        idx.tag
+                    ));
+                    continue;
+                }
+                fetched_latest = Some((*tr, idx));
+                break;
+            }
+            Ok(DownloadOutcome::NotFound) => {
+                transport_errors.push(format!("{}: latest.json not found", tr.as_str()));
+            }
+            Err(e) => {
+                transport_errors.push(format!("{}: {e}", tr.as_str()));
+            }
+        }
+    }
+    let (chosen_transport, index) = fetched_latest.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Failed to fetch `latest.json` for `{repo}` tag `{tag}` ({})",
+            transport_errors.join("; ")
+        )
+    })?;
+
+    let strict_min_git = config_rev.is_some();
+    let git_top = git_stdout_trimmed_with_policy(
+        project_dir,
+        &["rev-parse", "--show-toplevel"],
+        strict_min_git,
+    )
+    .map(PathBuf::from)
+    .unwrap_or_else(|_| project_dir.to_path_buf());
+    let ancestors = collect_first_parent_ancestors(&git_top, rev, strict_min_git);
+    let selection = select_cache_entry(&index, &local_toolchain, &ancestors)?;
+    let (entry, selection_label, ancestor_distance, matched_commit) = match selection {
+        EntrySelection::Ancestor {
+            entry,
+            distance,
+            matched_commit,
+        } => (entry, "ancestor", Some(distance), Some(matched_commit)),
+        EntrySelection::NewestToolchainFallback { entry } => {
+            (entry, "newest_toolchain_fallback", None, None)
+        }
+    };
+
+    let tree12 = entry.resolved_tree12()?;
+    let pack_asset = entry.pack_asset_name()?;
+    let manifest_asset = entry.manifest_asset_name()?;
+    let index_pack_sha = validate_sha256_hex(&entry.pack_sha256)?;
+
+    let fetch_with_fallback = |asset_name: &str, dest: &Path, max_bytes: u64| -> Result<(u64, String)> {
+        let mut ordered = vec![chosen_transport];
+        for &tr in &transports {
+            if tr != chosen_transport {
+                ordered.push(tr);
+            }
+        }
+        let mut errs = Vec::new();
+        for tr in ordered {
+            match fetch_asset_with_transport(
+                tr,
+                proxy_url.as_deref(),
+                project_dir,
+                &repo,
+                &tag,
+                asset_name,
+                dest,
+                max_bytes,
+            ) {
+                Ok(DownloadOutcome::Ok { bytes, sha256 }) => return Ok((bytes, sha256)),
+                Ok(DownloadOutcome::NotFound) => {
+                    errs.push(format!("{}: `{asset_name}` not found", tr.as_str()));
+                }
+                Err(e) => {
+                    errs.push(format!("{}: {e}", tr.as_str()));
+                }
+            }
+        }
+        anyhow::bail!(
+            "Failed to fetch `{asset_name}` from `{repo}` tag `{tag}` ({})",
+            errs.join("; ")
+        )
+    };
+
+    // Fetch `manifest-<tree12>.json` and verify it agrees with `latest.json`.
+    let manifest_path = stage.path().join(&manifest_asset);
+    fetch_with_fallback(&manifest_asset, &manifest_path, MAX_INDEX_BYTES)
+        .with_context(|| format!("Manifest asset `{manifest_asset}` unavailable (fail-closed)"))?;
+    let manifest: CacheManifestEntry = serde_json::from_slice(&fs::read(&manifest_path)?)
+        .with_context(|| format!("Malformed `{manifest_asset}`"))?;
+    anyhow::ensure!(
+        manifest.schema == CACHE_MANIFEST_SCHEMA,
+        "Unsupported manifest schema {} in `{manifest_asset}`",
+        manifest.schema
+    );
+    anyhow::ensure!(
+        manifest.tree.eq_ignore_ascii_case(&entry.tree),
+        "Manifest `{manifest_asset}` tree `{}` != latest.json tree `{}`",
+        manifest.tree,
+        entry.tree
+    );
+    let manifest_tree12 = manifest.resolved_tree12()?;
+    anyhow::ensure!(
+        manifest_tree12 == tree12,
+        "Manifest `{manifest_asset}` tree12 `{manifest_tree12}` != `{tree12}`"
+    );
+    let manifest_pack_asset = manifest.pack_asset_name()?;
+    anyhow::ensure!(
+        manifest_pack_asset == pack_asset,
+        "Manifest `{manifest_asset}` pack_asset `{manifest_pack_asset}` != `{pack_asset}`"
+    );
+    let manifest_self_asset = manifest.manifest_asset_name()?;
+    anyhow::ensure!(
+        manifest_self_asset == manifest_asset,
+        "Manifest `{manifest_asset}` manifest_asset `{manifest_self_asset}` != `{manifest_asset}`"
+    );
+    anyhow::ensure!(
+        manifest.lean_toolchain.trim() == local_toolchain.trim(),
+        "Manifest `{manifest_asset}` toolchain `{}` != local `{}`",
+        manifest.lean_toolchain,
+        local_toolchain
+    );
+    let expected_pack_sha256 = validate_sha256_hex(&manifest.pack_sha256)?;
+    anyhow::ensure!(
+        expected_pack_sha256 == index_pack_sha,
+        "Manifest `{manifest_asset}` pack_sha256 `{expected_pack_sha256}` != latest.json pack_sha256 `{index_pack_sha}`"
+    );
+
+    // Fetch `cas-<tree12>.tlpack` and fail closed on any SHA-256 mismatch.
+    let pack_path = stage.path().join(&pack_asset);
+    let (pack_size_bytes, actual_pack_sha256) =
+        fetch_with_fallback(&pack_asset, &pack_path, MAX_PACK_BYTES)?;
+    if !actual_pack_sha256.eq_ignore_ascii_case(&expected_pack_sha256) {
+        let _ = fs::remove_file(&pack_path);
+        anyhow::bail!(
+            "SHA-256 integrity mismatch for `{pack_asset}`: expected {expected_pack_sha256}, got {actual_pack_sha256}"
+        );
+    }
+
+    let td_trim = trust_domain.trim();
+    let is_untrusted = td_trim == "untrusted" || td_trim.starts_with("untrusted:");
+    anyhow::ensure!(
+        td_trim == "trusted" || is_untrusted,
+        "Invalid `--trust-domain` `{trust_domain}`: expected `trusted` or `untrusted`"
+    );
+    let has_env_pubkey = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let requested_domain = if is_untrusted { "untrusted" } else { "trusted" };
+    let allow_unattested_trusted = !is_untrusted && !has_env_pubkey;
+
+    let (imported_actions, imported_blobs) = pack::import_pack_with_policy(
+        store,
+        &pack_path,
+        Some(requested_domain),
+        None,
+        allow_unattested_trusted,
+    )
+    .with_context(|| format!("Failed to import verified `{pack_asset}` into CAS"))?;
+
+    let hydrate = if is_untrusted {
+        HydrateCasSummary::default()
+    } else {
+        hydrate_lake_build_from_cas(store, &lean_dir, requested_domain)
+    };
+
+    Ok(CachePullReport {
+        status: "pulled".to_string(),
+        repo,
+        tag,
+        source: chosen_transport.as_str().to_string(),
+        selection: selection_label.to_string(),
+        ancestor_distance,
+        matched_commit,
+        tree: manifest.tree,
+        tree12,
+        commit: manifest.commit,
+        lean_toolchain: manifest.lean_toolchain,
+        pack_asset,
+        pack_sha256: actual_pack_sha256,
+        pack_size_bytes,
+        imported_actions,
+        imported_blobs,
+        modules_materialized: hydrate.modules_materialized,
+        lake_traces_written: hydrate.lake_traces_written,
+        verified_manifest_entries: hydrate.verified_manifest_entries,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+pub fn run_cache_command(
+    store: &mut TurboStore,
+    json: bool,
+    command: CacheCommands,
+) -> Result<()> {
+    match command {
+        CacheCommands::Push {
+            repo,
+            tag,
+            keep,
+            project_dir,
+        } => {
+            let rep = run_cache_push(store, repo.as_deref(), tag.as_deref(), keep, &project_dir)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "[turbo-lean] CACHE PUSHED {} to {}@{} ({} actions, {} blobs, {} bytes, sha256={}.., pruned {}, {} ms)",
+                    rep.pack_asset,
+                    rep.repo,
+                    rep.tag,
+                    rep.exported_actions,
+                    rep.exported_blobs,
+                    rep.pack_size_bytes,
+                    &rep.pack_sha256[..12],
+                    rep.pruned_assets.len(),
+                    rep.elapsed_ms
+                );
+            }
+            Ok(())
+        }
+        CacheCommands::Pull {
+            repo,
+            tag,
+            rev,
+            project_dir,
+            trust_domain,
+        } => {
+            let rep = run_cache_pull(
+                store,
+                repo.as_deref(),
+                tag.as_deref(),
+                &rev,
+                &project_dir,
+                None,
+                true,
+                &trust_domain,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "[turbo-lean] CACHE PULLED {} from {}@{} via {} ({}, {} actions, {} blobs, {} modules hydrated, {} traces, {} ms)",
+                    rep.pack_asset,
+                    rep.repo,
+                    rep.tag,
+                    rep.source,
+                    rep.selection,
+                    rep.imported_actions,
+                    rep.imported_blobs,
+                    rep.modules_materialized,
+                    rep.lake_traces_written,
+                    rep.elapsed_ms
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- `[cache] auto_pull`
+
+fn is_lake_build_cold(lean_dir: &Path) -> bool {
+    let lib_dir = lean_dir.join(".lake").join("build").join("lib").join("lean");
+    if !lib_dir.is_dir() {
+        return true;
+    }
+    for entry in walkdir::WalkDir::new(&lib_dir).into_iter().flatten() {
+        if entry.file_type().is_file()
+            && entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "olean")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Best-effort `[cache] auto_pull = true` on cold `.lake/build` directories.
+/// Never writes to stdout (preserves `--json` contracts) and never trusts working-tree
+/// `[cache]` overrides when `config_rev` is pinned (`pr-verify` / `ci-verify --base`).
+pub fn maybe_auto_pull_on_cold_build(
+    store: &mut TurboStore,
+    project_dir: &Path,
+    config_rev: Option<&str>,
+    require_pinned_rev: bool,
+    is_untrusted: bool,
+) {
+    if std::env::var("TURBO_LEAN_NO_AUTO_PULL")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return;
+    }
+    if require_pinned_rev && config_rev.is_none() {
+        return;
+    }
+    let lean_dir = resolve_lean_project_dir(project_dir);
+    if !is_lake_build_cold(&lean_dir) {
+        return;
+    }
+    let Ok(cfg) = read_cache_config(project_dir, config_rev) else {
+        return;
+    };
+    if !cfg.auto_pull {
+        return;
+    }
+    let has_env_pubkey = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let pinned_repo_trusted = if config_rev.is_some() && !is_untrusted && !has_env_pubkey {
+        cfg.repo.is_some()
+            || git_stdout_trimmed_with_policy(
+                project_dir,
+                &["remote", "get-url", "upstream"],
+                true,
+            )
+            .is_ok()
+    } else {
+        true
+    };
+    let trust_domain = if is_untrusted || !pinned_repo_trusted {
+        "untrusted"
+    } else {
+        "trusted"
+    };
+    match run_cache_pull(
+        store,
+        None,
+        cfg.tag.as_deref(),
+        "HEAD",
+        project_dir,
+        config_rev,
+        false,
+        trust_domain,
+    ) {
+        Ok(rep) => {
+            eprintln!(
+                "[turbo-lean] auto_pull: imported {} ({} actions, {} modules hydrated) from {}@{} via {} in {} ms",
+                rep.pack_asset,
+                rep.imported_actions,
+                rep.modules_materialized,
+                rep.repo,
+                rep.tag,
+                rep.source,
+                rep.elapsed_ms
+            );
+        }
+        Err(e) => {
+            eprintln!("[turbo-lean] auto_pull skipped: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_glob_matches_protected_path_examples() {
+        let pats = [
+            "TRUSTED.md",
+            "**/Spec/**",
+            "**/Spec.lean",
+            "turbo-lean.toml",
+            ".github/**",
+        ];
+        let matched = |p: &str| pats.iter().any(|pat| path_glob_match(pat, p));
+
+        assert!(matched("TRUSTED.md"));
+        assert!(!matched("docs/TRUSTED.md"));
+        assert!(!matched("UNTRUSTED.md"));
+
+        assert!(matched("Spec/Core.lean"));
+        assert!(matched("lean/Foo/Spec/Bar/Baz.lean"));
+        assert!(!matched("lean/Foo/MySpec/Bar.lean"));
+
+        assert!(matched("Spec.lean"));
+        assert!(matched("lean/TurboLean/Spec.lean"));
+        assert!(!matched("lean/TurboLean/MySpec.lean"));
+
+        assert!(matched("turbo-lean.toml"));
+        assert!(!matched("sub/turbo-lean.toml"));
+
+        assert!(matched(".github/workflows/ci.yml"));
+        assert!(matched(".github/CODEOWNERS"));
+        assert!(!matched("sub/.github/workflows/ci.yml"));
+        assert!(!matched(".github_extra/ci.yml"));
+
+        assert!(!matched("lean/TurboLean/Proofs/Impl.lean"));
+        assert!(!matched("src/main.rs"));
+    }
+
+    #[test]
+    fn parse_github_remote_urls() {
+        assert_eq!(
+            parse_github_owner_repo_from_remote_url("https://github.com/Th0rgal/turbo-lean.git"),
+            Some("Th0rgal/turbo-lean".to_string())
+        );
+        assert_eq!(
+            parse_github_owner_repo_from_remote_url("https://github.com/Th0rgal/turbo-lean"),
+            Some("Th0rgal/turbo-lean".to_string())
+        );
+        assert_eq!(
+            parse_github_owner_repo_from_remote_url("git@github.com:Th0rgal/turbo-lean.git"),
+            Some("Th0rgal/turbo-lean".to_string())
+        );
+        assert_eq!(
+            parse_github_owner_repo_from_remote_url("ssh://git@github.com/Th0rgal/turbo-lean.git"),
+            Some("Th0rgal/turbo-lean".to_string())
+        );
+        assert_eq!(
+            parse_github_owner_repo_from_remote_url("https://gitlab.com/Th0rgal/turbo-lean.git"),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_identifiers_reject_injection() {
+        assert!(validate_owner_repo("Th0rgal/turbo-lean").is_ok());
+        assert!(validate_owner_repo("-evil/repo").is_err());
+        assert!(validate_owner_repo("a/b/c").is_err());
+        assert!(validate_owner_repo("../etc").is_err());
+        assert!(validate_tag("turbo-lean-cache").is_ok());
+        assert!(validate_tag("--flag").is_err());
+        assert!(validate_tag("a/../b").is_err());
+        assert!(validate_asset_name("cas-0123456789ab.tlpack").is_ok());
+        assert!(validate_asset_name("../escape.tlpack").is_err());
+        assert!(validate_asset_name("sub/cas.tlpack").is_err());
+    }
+
+    #[test]
+    fn redirect_and_canonical_asset_binding_fail_closed() {
+        assert!(resolve_redirect_url(
+            "https://github.com/Th0rgal/turbo-lean/releases/download/t/latest.json",
+            "http://evil.example/latest.json",
+            true
+        )
+        .is_err());
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/Th0rgal/turbo-lean/releases/download/t/latest.json",
+                "https://objects.githubusercontent.com/signed",
+                true
+            )
+            .unwrap(),
+            "https://objects.githubusercontent.com/signed"
+        );
+        assert_eq!(
+            url_host_lowercase("https://api.github.com/repos/Th0rgal/turbo-lean").as_deref(),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            url_host_lowercase("https://user@api.github.com/repos/Th0rgal/turbo-lean"),
+            None
+        );
+
+        let bad_entry = CacheManifestEntry {
+            schema: 1,
+            tree: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+            tree12: "abcdef012345".to_string(),
+            commit: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+            lean_toolchain: "leanprover/lean4:v4.36.0".to_string(),
+            lake_manifest_sha256: String::new(),
+            pack_sha256: "a".repeat(64),
+            pack_asset: Some("cas-999999999999.tlpack".to_string()),
+            manifest_asset: Some("manifest-abcdef012345.json".to_string()),
+            pack_size_bytes: 10,
+            exported_actions: 1,
+            exported_blobs: 1,
+            created_at_unix: 1,
+        };
+        assert!(bad_entry.pack_asset_name().is_err());
+        assert_eq!(
+            bad_entry.manifest_asset_name().unwrap(),
+            "manifest-abcdef012345.json"
+        );
+    }
+
+    #[test]
+    fn select_cache_entry_prefers_nearest_ancestor_then_newest_toolchain() {
+        let mk = |tree: &str, commit: &str, tc: &str| CacheManifestEntry {
+            schema: 1,
+            tree: tree.to_string(),
+            tree12: tree[..12].to_string(),
+            commit: commit.to_string(),
+            lean_toolchain: tc.to_string(),
+            lake_manifest_sha256: String::new(),
+            pack_sha256: "a".repeat(64),
+            pack_asset: None,
+            manifest_asset: None,
+            pack_size_bytes: 100,
+            exported_actions: 1,
+            exported_blobs: 1,
+            created_at_unix: 10,
+        };
+        let t_new = "1111111111111111111111111111111111111111";
+        let t_old = "2222222222222222222222222222222222222222";
+        let t_other_tc = "3333333333333333333333333333333333333333";
+        let index = CacheLatestIndex {
+            schema: 1,
+            repo: "Th0rgal/turbo-lean".to_string(),
+            tag: "turbo-lean-cache".to_string(),
+            updated_at_unix: 10,
+            entries: vec![
+                mk(t_other_tc, "c0", "leanprover/lean4:v4.99.0"),
+                mk(t_new, "c1", "leanprover/lean4:v4.36.0"),
+                mk(t_old, "c2", "leanprover/lean4:v4.36.0"),
+            ],
+        };
+
+        // Ancestor at distance 1 hits `t_old` even though `t_new` is newer.
+        let anc = vec![
+            ("head".to_string(), t_other_tc.to_string()),
+            ("parent".to_string(), t_old.to_string()),
+        ];
+        match select_cache_entry(&index, "leanprover/lean4:v4.36.0", &anc).unwrap() {
+            EntrySelection::Ancestor {
+                entry,
+                distance,
+                matched_commit,
+            } => {
+                assert_eq!(entry.tree, t_old);
+                assert_eq!(distance, 1);
+                assert_eq!(matched_commit, "parent");
+            }
+            other => panic!("expected ancestor hit, got {other:?}"),
+        }
+
+        // Disjoint history falls back to newest matching toolchain (`t_new`).
+        let disjoint = vec![(
+            "unrelated".to_string(),
+            "9999999999999999999999999999999999999999".to_string(),
+        )];
+        match select_cache_entry(&index, "leanprover/lean4:v4.36.0", &disjoint).unwrap() {
+            EntrySelection::NewestToolchainFallback { entry } => {
+                assert_eq!(entry.tree, t_new);
+            }
+            other => panic!("expected toolchain fallback, got {other:?}"),
+        }
+
+        // Unmatched toolchain fails closed.
+        assert!(select_cache_entry(&index, "leanprover/lean4:v4.1.0", &disjoint).is_err());
+    }
+
+    #[test]
+    fn upsert_latest_index_deduplicates_and_truncates() {
+        let mk = |c: char| CacheManifestEntry {
+            schema: 1,
+            tree: std::iter::repeat_n(c, 40).collect(),
+            tree12: std::iter::repeat_n(c, 12).collect(),
+            commit: std::iter::repeat_n(c, 40).collect(),
+            lean_toolchain: "leanprover/lean4:v4.36.0".to_string(),
+            lake_manifest_sha256: String::new(),
+            pack_sha256: std::iter::repeat_n(c, 64).collect(),
+            pack_asset: None,
+            manifest_asset: None,
+            pack_size_bytes: 10,
+            exported_actions: 1,
+            exported_blobs: 1,
+            created_at_unix: 1,
+        };
+        let mut idx = None;
+        for c in ['a', 'b', 'c', 'd', 'e', 'f'] {
+            idx = Some(upsert_latest_index(
+                idx,
+                "Th0rgal/turbo-lean",
+                "turbo-lean-cache",
+                mk(c),
+                5,
+                100,
+            ));
+        }
+        let idx = idx.unwrap();
+        assert_eq!(idx.entries.len(), 5);
+        assert_eq!(idx.entries[0].tree12, "ffffffffffff");
+        assert_eq!(idx.entries[4].tree12, "bbbbbbbbbbbb");
+        // Re-pushing 'd' moves it to front without duplicating.
+        let idx2 = upsert_latest_index(
+            Some(idx),
+            "Th0rgal/turbo-lean",
+            "turbo-lean-cache",
+            mk('d'),
+            5,
+            200,
+        );
+        assert_eq!(idx2.entries.len(), 5);
+        assert_eq!(idx2.entries[0].tree12, "dddddddddddd");
+        assert_eq!(
+            idx2.entries
+                .iter()
+                .filter(|e| e.tree12 == "dddddddddddd")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn parse_cache_and_verify_toml() {
+        let txt = r#"
+[cache]
+auto_pull = true
+repo = "Th0rgal/turbo-lean"
+tag = "turbo-lean-cache"
+
+[verify]
+protected_paths = [
+  "TRUSTED.md",
+  "**/Spec/**",
+  "**/Spec.lean",
+  "turbo-lean.toml",
+  ".github/**",
+]
+"#;
+        let c = parse_cache_config_toml(txt).unwrap();
+        assert!(c.auto_pull);
+        assert_eq!(c.repo.as_deref(), Some("Th0rgal/turbo-lean"));
+        assert_eq!(c.tag.as_deref(), Some("turbo-lean-cache"));
+
+        let v = parse_verify_config_toml(txt).unwrap();
+        assert_eq!(
+            v.protected_paths,
+            vec![
+                "TRUSTED.md",
+                "**/Spec/**",
+                "**/Spec.lean",
+                "turbo-lean.toml",
+                ".github/**",
+            ]
+        );
+    }
+}

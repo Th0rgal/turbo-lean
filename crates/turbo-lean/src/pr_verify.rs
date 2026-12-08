@@ -15258,6 +15258,19 @@ pub fn run_pr_verify_command(
     if !active_trust_pure_elab.is_empty() {
         ver_receipt.bind_trust_pure_elab(&active_trust_pure_elab)?;
     }
+    let protected_eval = crate::cache_sync::evaluate_pr_protected_paths(
+        &canon_dir,
+        &base,
+        classification.interface_drift,
+        &classification.statement_edited_theorems,
+        &classification.per_file_interfaces,
+    )?;
+    let receipt_elapsed_ms = t0.elapsed().as_millis() as u64;
+    ver_receipt.bind_trust_tier(
+        protected_eval.trust_tier.clone(),
+        protected_eval.touched_protected_paths.clone(),
+        receipt_elapsed_ms,
+    )?;
     emit_verification_receipt_with_signing_key(
         receipt.as_deref(),
         &mut ver_receipt,
@@ -15292,6 +15305,8 @@ pub fn run_pr_verify_command(
         "base": base,
         "mode": mode,
         "trust_domain": trust_domain,
+        "trust_tier": protected_eval.trust_tier,
+        "touched_protected_paths": protected_eval.touched_protected_paths,
         "interface_drift": classification.interface_drift,
         "interface_hash": classification.current_interface_hash,
         "receipt_blake3": ver_receipt.receipt_blake3,
@@ -15324,6 +15339,8 @@ pub fn run_pr_verify_command(
             "base": base,
             "mode": mode,
             "trust_domain": trust_domain,
+            "trust_tier": protected_eval.trust_tier,
+            "touched_protected_paths": protected_eval.touched_protected_paths,
             "env_scrubbed": is_untrusted,
             "interface_drift": classification.interface_drift,
             "baseline_interface_hash": classification.baseline_interface_hash,
@@ -15385,9 +15402,10 @@ pub fn run_pr_verify_command(
         println!("{}", serde_json::to_string_pretty(&out_json)?);
     } else {
         println!(
-            "[turbo-lean] PR-VERIFY PASSED vs {} (kernel={}, {} unchanged, {} proof-edited, {} stmt-edited, interface_drift={}, fast_olean={}, cross_file={}, {:.2} ms)",
+            "[turbo-lean] PR-VERIFY PASSED vs {} (kernel={}, trust_tier={}, {} unchanged, {} proof-edited, {} stmt-edited, interface_drift={}, fast_olean={}, cross_file={}, {:.2} ms)",
             base,
             kernel_prov.kernel_engine,
+            protected_eval.trust_tier,
             classification.unchanged_theorems.len(),
             classification.proof_edited_theorems.len(),
             classification.statement_edited_theorems.len(),
