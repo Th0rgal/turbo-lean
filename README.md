@@ -154,6 +154,25 @@ External tactic accelerators and counterexample finders run out-of-process over 
 
 ---
 
+## Contribute in 60 Seconds
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor & agent guide and [`ROADMAP.md`](ROADMAP.md) (plus [`./roadmap/`](roadmap/README.md)) for active tracks, disjoint open targets, and 7-day expiring claims.
+
+```bash
+# 1. Hydrate prebuilt .olean + Lake traces from rolling release CAS (0 cold rebuild)
+turbo-lean cache pull --project-dir lean
+
+# 2. Pick a disjoint target from ROADMAP.md (outside `active-globs`) & iterate in milliseconds
+turbo-lean check lean/TurboLean/<File>.lean --decl <Full.Name> --project-dir lean --max-memory-mb 6144
+
+# 3. Verify 0 sorryAx, pinned statements, trust tier & anti-slop budget locally before opening a PR
+turbo-lean --json pr-verify --project-dir lean --base origin/main --mode untrusted
+```
+
+- **Fast-track PR routing ([`.github/workflows/pr-triage.yml`](.github/workflows/pr-triage.yml))**: Clean `tier:docs-only` and `tier:mechanical-only` PRs (`<= +400` net non-doc LOC, `<= 12` files, `0` protected paths, `0` `.lean` signature edits, `0` option/attribute escalations, `0` active overlaps) arm squash auto-merge on same-repo branches or receive `ready:fast-track` on forks; `tier:spec-or-tcb-delta` PRs require a `## Spec Brief` (`spec:bug-gap` | `spec:simplify` | `spec:relax-constraint`).
+
+---
+
 ## Repository Layout
 
 - [`lean/TurboLean/`](lean/TurboLean/) — Incremental verification specs (`Spec.lean`, `100/100` tight), C-ABI policy gates (`PolicyGates.lean`, `FastCheckCore.lean`), statement hashing, in-kernel axiom inspector (`Inspector.lean`, `Proofs/AxiomAudit.lean`), and warm `ZygoteWorker` (`turbo-zygote`).
