@@ -34,8 +34,67 @@ const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PACK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
+pub const TRUST_TIER_DOCS_ONLY: &str = "docs_only";
 pub const TRUST_TIER_MECHANICAL_ONLY: &str = "mechanical_only";
 pub const TRUST_TIER_SPEC_OR_TCB_DELTA: &str = "spec_or_tcb_delta";
+
+pub const DEFAULT_MAX_MECHANICAL_NET_LOC: usize = 400;
+pub const DEFAULT_MAX_MECHANICAL_FILES: usize = 12;
+
+/// Fail-closed implicit protected paths always unioned with `[verify] protected_paths`,
+/// even when `turbo-lean.toml` is absent or `[verify] protected_paths` is empty.
+pub const IMPLICIT_PROTECTED_PATHS: &[&str] = &[
+    "turbo-lean.toml",
+    "**/turbo-lean.toml",
+    ".github/**",
+    "CODEOWNERS",
+    ".github/CODEOWNERS",
+    "TRUSTED.md",
+    "**/TRUSTED.md",
+    "lean-toolchain",
+    "**/lean-toolchain",
+    "lakefile.lean",
+    "**/lakefile.lean",
+    "lakefile.toml",
+    "**/lakefile.toml",
+    "lake-manifest.json",
+    "**/lake-manifest.json",
+    "Cargo.toml",
+    "**/Cargo.toml",
+    "Cargo.lock",
+    "**/Cargo.lock",
+    "build.rs",
+    "**/build.rs",
+    "**/*.c",
+    "**/*.h",
+    "c/**",
+    "CMakeLists.txt",
+    "**/CMakeLists.txt",
+    "Makefile",
+    "**/Makefile",
+    "Dockerfile*",
+    "**/Dockerfile*",
+    "flake.nix",
+    "flake.lock",
+    "*.sh",
+    "**/*.sh",
+    "**/Kernel.lean",
+    "**/Spec.lean",
+    "**/Spec/**",
+    "Spec/**",
+];
+
+/// Non-protected documentation globs eligible for `trust_tier = "docs_only"` once all
+/// implicit and configured `protected_paths` checks have passed with 0 matches.
+pub const DOC_PATH_GLOBS: &[&str] = &[
+    "*.md",
+    "**/*.md",
+    "docs/**",
+    "SPEC_CARDS/**",
+    "roadmap/**",
+    "LICENSE*",
+    "**/LICENSE*",
+];
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CacheCommands {
@@ -81,9 +140,43 @@ pub struct CacheConfig {
     pub tag: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyConfig {
     pub protected_paths: Vec<String>,
+    pub max_mechanical_net_loc: usize,
+    pub max_mechanical_files: usize,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            protected_paths: Vec::new(),
+            max_mechanical_net_loc: DEFAULT_MAX_MECHANICAL_NET_LOC,
+            max_mechanical_files: DEFAULT_MAX_MECHANICAL_FILES,
+        }
+    }
+}
+
+impl VerifyConfig {
+    /// Union of [`IMPLICIT_PROTECTED_PATHS`] and configured `[verify] protected_paths`.
+    pub fn effective_protected_paths(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out =
+            Vec::with_capacity(IMPLICIT_PROTECTED_PATHS.len() + self.protected_paths.len());
+        for pat in IMPLICIT_PROTECTED_PATHS {
+            let norm = normalize_rel_path(pat);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+        for pat in &self.protected_paths {
+            let norm = normalize_rel_path(pat);
+            if !norm.is_empty() && seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -238,12 +331,24 @@ pub struct CachePullReport {
     pub elapsed_ms: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrDiffStats {
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub net_loc: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrProtectedPathsEval {
     pub configured_protected_paths: Vec<String>,
     pub touched_files: Vec<String>,
     pub touched_protected_paths: Vec<String>,
     pub trust_tier: String,
+    pub diff_stats: PrDiffStats,
+    pub slop_flags: Vec<String>,
+    pub auto_merge_eligible: bool,
+    pub changed_declarations: Vec<String>,
 }
 
 // --------------------------------------------------------------------------- Validation & Config
@@ -417,7 +522,31 @@ pub fn parse_verify_config_toml(toml_str: &str) -> Result<VerifyConfig> {
             out
         }
     };
-    Ok(VerifyConfig { protected_paths })
+    let parse_usize_opt = |key: &str, default_val: usize| -> Result<usize> {
+        match table.get(key) {
+            None => Ok(default_val),
+            Some(v) => {
+                let raw = v.as_integer().ok_or_else(|| {
+                    anyhow::anyhow!("`[verify] {key}` must be a non-negative integer")
+                })?;
+                anyhow::ensure!(
+                    raw >= 0,
+                    "`[verify] {key}` must be non-negative (got {raw})"
+                );
+                usize::try_from(raw)
+                    .map_err(|_| anyhow::anyhow!("`[verify] {key}` overflows usize ({raw})"))
+            }
+        }
+    };
+    let max_mechanical_net_loc =
+        parse_usize_opt("max_mechanical_net_loc", DEFAULT_MAX_MECHANICAL_NET_LOC)?;
+    let max_mechanical_files =
+        parse_usize_opt("max_mechanical_files", DEFAULT_MAX_MECHANICAL_FILES)?;
+    Ok(VerifyConfig {
+        protected_paths,
+        max_mechanical_net_loc,
+        max_mechanical_files,
+    })
 }
 
 /// Resolve the Lean project directory from `--project-dir`: prefers `project_dir` itself if it
@@ -576,30 +705,215 @@ fn is_lake_internal_path(rel_path: &str) -> bool {
     rel_path == ".lake" || rel_path.starts_with(".lake/") || rel_path.contains("/.lake/")
 }
 
-const BUILTIN_TCB_PROTECTED_PATHS: &[&str] = &[
-    "turbo-lean.toml",
-    "**/turbo-lean.toml",
-    "lean-toolchain",
-    "**/lean-toolchain",
-    "lakefile.lean",
-    "**/lakefile.lean",
-    "lakefile.toml",
-    "**/lakefile.toml",
-    "lake-manifest.json",
-    "**/lake-manifest.json",
-    ".github/**",
+const DOC_SUBDIR_ALLOWED_EXTS: &[&str] = &[
+    ".md", ".txt", ".rst", ".adoc", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf",
+    ".bib", ".tex",
 ];
 
-/// Evaluate built-in TCB protected paths plus `[verify] protected_paths` (read strictly from
-/// `--base`'s `turbo-lean.toml`) against all files touched between `--base` and the current
-/// working tree (tracked diffs with `--no-renames` + untracked files), and classify `trust_tier`
-/// as `"mechanical_only"` vs `"spec_or_tcb_delta"`.
-///
-/// `"mechanical_only"` is emitted ONLY when:
-/// 1. Zero touched files match built-in TCB globs or base-pinned `[verify] protected_paths`,
-/// 2. Zero interface drift or statement-edited theorems exist, AND
-/// 3. Every touched file maps to an audited `.lean` module in `audited_lean_files` (excluding
-///    `lakefile.lean`, excluded `.lean` files, out-of-scope paths, and non-`.lean` files).
+fn has_allowed_doc_subdir_ext(norm_path: &str) -> bool {
+    let lower = norm_path.to_ascii_lowercase();
+    DOC_SUBDIR_ALLOWED_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_plain_license_filename(norm_path: &str) -> bool {
+    let fname = norm_path.rsplit('/').next().unwrap_or(norm_path);
+    if !segment_glob_match("LICENSE*", fname) {
+        return false;
+    }
+    match fname.rsplit_once('.') {
+        None => true,
+        Some((_, ext)) => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "md" | "txt" | "rst" | "adoc" | "mit" | "apache" | "bsd"
+        ),
+    }
+}
+
+/// Returns `true` when `rel_path` is non-code documentation matching [`DOC_PATH_GLOBS`]
+/// (`*.md`, `docs/**`, `SPEC_CARDS/**`, `roadmap/**`, `LICENSE*`). Code or script files placed
+/// inside `docs/**`, `SPEC_CARDS/**`, or `roadmap/**` (such as `docs/Exploit.lean` or
+/// `docs/tool.py`) return `false` so they never bypass `audited_lean_files` as `docs_only`.
+/// Callers must always check `effective_protected_paths` first so `TRUSTED.md`, `.github/**`,
+/// etc. stay fail-closed.
+pub fn is_doc_path(rel_path: &str) -> bool {
+    let norm = normalize_rel_path(rel_path);
+    if norm.is_empty() {
+        return false;
+    }
+    if path_glob_match("*.md", &norm) || path_glob_match("**/*.md", &norm) {
+        return true;
+    }
+    if (path_glob_match("LICENSE*", &norm) || path_glob_match("**/LICENSE*", &norm))
+        && is_plain_license_filename(&norm)
+    {
+        return true;
+    }
+    if (path_glob_match("docs/**", &norm)
+        || path_glob_match("SPEC_CARDS/**", &norm)
+        || path_glob_match("roadmap/**", &norm))
+        && has_allowed_doc_subdir_ext(&norm)
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_lean_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            i += 1;
+        } else if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            return &line[..i];
+        } else {
+            i += 1;
+        }
+    }
+    line
+}
+
+fn has_lean_attr_token(code: &str, attr_name: &str) -> bool {
+    let mut rest = code;
+    while let Some(pos) = rest.find('[') {
+        let before = &rest[..pos];
+        let is_attr_open = before.ends_with('@')
+            || before
+                .trim_end()
+                .rsplit_once(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .map(|(_, tok)| tok == "attribute")
+                .unwrap_or_else(|| before.trim() == "attribute");
+        let after = &rest[pos + 1..];
+        if is_attr_open {
+            let body = match after.find(']') {
+                Some(end) => &after[..end],
+                None => after,
+            };
+            for entry in body.split(',') {
+                let mut toks = entry.split_whitespace();
+                let first = toks.next().unwrap_or("");
+                let target = if matches!(first, "local" | "scoped") {
+                    toks.next().unwrap_or("")
+                } else {
+                    first
+                };
+                if target == attr_name {
+                    return true;
+                }
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Scan a single added `.lean` line (without leading diff `+`) for option or attribute escalations.
+pub fn scan_lean_added_line_escalations(added_line: &str) -> Vec<&'static str> {
+    let code = strip_lean_line_comment(added_line).trim();
+    if code.is_empty() {
+        return Vec::new();
+    }
+    let mut flags = Vec::new();
+    if code.contains("maxHeartbeats") {
+        flags.push("maxHeartbeats");
+    }
+    if code.contains("maxRecDepth") {
+        flags.push("maxRecDepth");
+    }
+    if code.contains("skipKernelTC") {
+        flags.push("skipKernelTC");
+    }
+    if code.contains("trustCompiler") {
+        flags.push("trustCompiler");
+    }
+    if let Some(idx) = code.find("linter.") {
+        if code[idx + "linter.".len()..].contains("false") {
+            flags.push("linter.false");
+        }
+    }
+    if code.contains("@[implemented_by") || has_lean_attr_token(code, "implemented_by") {
+        flags.push("@[implemented_by");
+    }
+    if code.contains("@[extern") || has_lean_attr_token(code, "extern") {
+        flags.push("@[extern");
+    }
+    if code.contains("@[csimp") || has_lean_attr_token(code, "csimp") {
+        flags.push("@[csimp");
+    }
+    flags
+}
+
+fn parse_nul_delimited_numstat(bytes: &[u8]) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    for rec in bytes.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let s = String::from_utf8_lossy(rec);
+        let mut parts = s.splitn(3, '\t');
+        let (Some(ins_s), Some(del_s), Some(raw_path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let path = normalize_rel_path(raw_path);
+        if path.is_empty() {
+            continue;
+        }
+        let ins = ins_s.trim().parse::<usize>().unwrap_or(0);
+        let del = del_s.trim().parse::<usize>().unwrap_or(0);
+        out.push((ins, del, path));
+    }
+    out
+}
+
+fn scan_unified_lean_diff_escalations(diff_text: &str) -> BTreeSet<(String, &'static str)> {
+    let mut found = BTreeSet::new();
+    let mut current_file: Option<String> = None;
+    for raw_line in diff_text.lines() {
+        if let Some(rest) = raw_line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            if trimmed == "/dev/null" {
+                current_file = None;
+            } else {
+                let p = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+                let norm = normalize_rel_path(p);
+                current_file = (!norm.is_empty()).then_some(norm);
+            }
+            continue;
+        }
+        if raw_line.starts_with("diff --git ") || raw_line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(added) = raw_line.strip_prefix('+') {
+            if let Some(ref file) = current_file {
+                if file.ends_with(".lean") {
+                    for kind in scan_lean_added_line_escalations(added) {
+                        found.insert((file.clone(), kind));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Evaluate [`IMPLICIT_PROTECTED_PATHS`] unioned with `[verify] protected_paths` (read strictly
+/// from `--base`'s `turbo-lean.toml`) against all files touched between `--base` and the current
+/// working tree (tracked diffs + untracked files), classify `trust_tier` across 3 tiers
+/// (`"docs_only"`, `"mechanical_only"`, `"spec_or_tcb_delta"`), and compute anti-slop metrics.
 pub fn evaluate_pr_protected_paths(
     project_dir: &Path,
     base: &str,
@@ -607,12 +921,16 @@ pub fn evaluate_pr_protected_paths(
     statement_edited_theorems: &[String],
     audited_lean_files: &BTreeMap<String, String>,
 ) -> Result<PrProtectedPathsEval> {
-    anyhow::ensure!(!base.trim().is_empty() && !base.starts_with('-'), "Invalid `--base` ref `{base}`");
+    anyhow::ensure!(
+        !base.trim().is_empty() && !base.starts_with('-'),
+        "Invalid `--base` ref `{base}`"
+    );
     let base_cfg_text = splitter::read_project_config(project_dir, Some(base))?;
     let verify_cfg = match base_cfg_text {
         Some(ref txt) => parse_verify_config_toml(txt)?,
         None => VerifyConfig::default(),
     };
+    let effective_protected = verify_cfg.effective_protected_paths();
 
     let canon_proj = project_dir
         .canonicalize()
@@ -638,9 +956,10 @@ pub fn evaluate_pr_protected_paths(
         "`git diff --name-only --no-renames -z {base} --` failed: {}",
         String::from_utf8_lossy(&diff_out.stderr).trim()
     );
-    let mut touched_set: BTreeSet<String> = parse_nul_delimited_paths(&diff_out.stdout)
+    let tracked_touched: BTreeSet<String> = parse_nul_delimited_paths(&diff_out.stdout)
         .into_iter()
         .collect();
+    let mut touched_set: BTreeSet<String> = tracked_touched.clone();
 
     // 2. Untracked non-ignored files in the working tree (excluding `.lake/` build/package dirs).
     let untracked_out = run_git_readonly(
@@ -653,8 +972,12 @@ pub fn evaluate_pr_protected_paths(
         "`git ls-files --others --exclude-standard -z` failed: {}",
         String::from_utf8_lossy(&untracked_out.stderr).trim()
     );
+    let mut untracked_only: BTreeSet<String> = BTreeSet::new();
     for rel in parse_nul_delimited_paths(&untracked_out.stdout) {
         if !is_lake_internal_path(&rel) {
+            if !tracked_touched.contains(&rel) {
+                untracked_only.insert(rel.clone());
+            }
             touched_set.insert(rel);
         }
     }
@@ -671,52 +994,190 @@ pub fn evaluate_pr_protected_paths(
         .filter(|k| !k.is_empty())
         .collect();
 
-    let mut touched_protected: BTreeSet<String> = BTreeSet::new();
-    let mut has_unaudited_or_non_lean_delta = false;
-    for rel in &touched_set {
-        let proj_rel = proj_prefix
+    let project_rel_of = |rel: &str| -> Option<String> {
+        proj_prefix
             .as_deref()
-            .and_then(|pfx| rel.strip_prefix(&format!("{pfx}/")));
-        let matched_builtin = BUILTIN_TCB_PROTECTED_PATHS.iter().any(|pat| {
-            path_glob_match(pat, rel) || proj_rel.is_some_and(|pr| path_glob_match(pat, pr))
+            .and_then(|pfx| rel.strip_prefix(&format!("{pfx}/")))
+            .map(str::to_string)
+    };
+
+    let mut touched_protected: BTreeSet<String> = BTreeSet::new();
+    for rel in &touched_set {
+        let proj_rel = project_rel_of(rel);
+        let matched = effective_protected.iter().any(|pat| {
+            path_glob_match(pat, rel)
+                || proj_rel.as_deref().is_some_and(|pr| path_glob_match(pat, pr))
         });
-        let matched_cfg = verify_cfg.protected_paths.iter().any(|pat| {
-            path_glob_match(pat, rel) || proj_rel.is_some_and(|pr| path_glob_match(pat, pr))
-        });
-        if matched_builtin || matched_cfg {
+        if matched {
             touched_protected.insert(rel.clone());
         }
+    }
+
+    let is_non_protected_doc = |rel: &str| -> bool {
+        if touched_protected.contains(rel) {
+            return false;
+        }
+        let proj_rel = project_rel_of(rel);
+        is_doc_path(rel) || proj_rel.as_deref().is_some_and(is_doc_path)
+    };
+
+    let is_audited_lean = |rel: &str| -> bool {
         let mapped_rel = match proj_prefix.as_deref() {
             Some(pfx) => rel.strip_prefix(&format!("{pfx}/")),
-            None => Some(rel.as_str()),
+            None => Some(rel),
         };
-        let is_audited_lean = mapped_rel.is_some_and(|mr| {
+        mapped_rel.is_some_and(|mr| {
             mr.ends_with(".lean")
                 && !path_glob_match("lakefile.lean", mr)
                 && !path_glob_match("**/lakefile.lean", mr)
                 && audited_norm.contains(mr)
-        });
-        if !is_audited_lean {
-            has_unaudited_or_non_lean_delta = true;
-        }
-    }
+        })
+    };
 
-    let touched_protected_paths: Vec<String> = touched_protected.into_iter().collect();
+    let has_unaudited_non_doc_delta = touched_set
+        .iter()
+        .any(|rel| !is_audited_lean(rel) && !is_non_protected_doc(rel));
+
+    let touched_protected_paths: Vec<String> = touched_protected.iter().cloned().collect();
     let pinned_statements_changed = interface_drift || !statement_edited_theorems.is_empty();
     let trust_tier = if touched_protected_paths.is_empty()
         && !pinned_statements_changed
-        && !has_unaudited_or_non_lean_delta
+        && !has_unaudited_non_doc_delta
     {
-        TRUST_TIER_MECHANICAL_ONLY.to_string()
+        if !touched_set.is_empty() && touched_set.iter().all(|rel| is_non_protected_doc(rel)) {
+            TRUST_TIER_DOCS_ONLY.to_string()
+        } else {
+            TRUST_TIER_MECHANICAL_ONLY.to_string()
+        }
     } else {
         TRUST_TIER_SPEC_OR_TCB_DELTA.to_string()
     };
 
+    // 3. Compute `diff_stats` across non-doc files vs `base` (tracked numstat + untracked files).
+    let numstat_out = run_git_readonly(
+        &canon_top,
+        &["diff", "--numstat", "--no-renames", "-z", base, "--"],
+        true,
+    )?;
+    anyhow::ensure!(
+        numstat_out.status.success(),
+        "`git diff --numstat --no-renames -z {base} --` failed: {}",
+        String::from_utf8_lossy(&numstat_out.stderr).trim()
+    );
+    let mut non_doc_insertions: usize = 0;
+    let mut non_doc_deletions: usize = 0;
+    for (ins, del, rel) in parse_nul_delimited_numstat(&numstat_out.stdout) {
+        if !is_lake_internal_path(&rel) && !is_non_protected_doc(&rel) {
+            non_doc_insertions = non_doc_insertions.saturating_add(ins);
+            non_doc_deletions = non_doc_deletions.saturating_add(del);
+        }
+    }
+    for rel in &untracked_only {
+        if !is_non_protected_doc(rel) {
+            if let Ok(bytes) = fs::read(canon_top.join(rel)) {
+                let line_count = if bytes.is_empty() {
+                    0
+                } else {
+                    let nl = bytes.iter().filter(|&&b| b == b'\n').count();
+                    if bytes.last() == Some(&b'\n') {
+                        nl
+                    } else {
+                        nl + 1
+                    }
+                };
+                non_doc_insertions = non_doc_insertions.saturating_add(line_count);
+            }
+        }
+    }
+    let non_doc_files_changed = touched_set
+        .iter()
+        .filter(|rel| !is_non_protected_doc(rel))
+        .count();
+    let net_loc = (non_doc_insertions as i64) - (non_doc_deletions as i64);
+    let diff_stats = PrDiffStats {
+        files_changed: non_doc_files_changed,
+        insertions: non_doc_insertions,
+        deletions: non_doc_deletions,
+        net_loc,
+    };
+
+    // 4. Scan added `+` lines in `.lean` diffs vs `base` (plus new untracked `.lean` files).
+    let tracked_lean_paths: Vec<&str> = tracked_touched
+        .iter()
+        .map(String::as_str)
+        .filter(|p| p.ends_with(".lean"))
+        .collect();
+    let mut lean_escalations: BTreeSet<(String, &'static str)> = BTreeSet::new();
+    if !tracked_lean_paths.is_empty() {
+        let mut args = vec![
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--unified=0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base,
+            "--",
+        ];
+        args.extend(tracked_lean_paths);
+        let patch_out = run_git_readonly(&canon_top, &args, true)?;
+        anyhow::ensure!(
+            patch_out.status.success(),
+            "`git diff --unified=0 {base}` failed: {}",
+            String::from_utf8_lossy(&patch_out.stderr).trim()
+        );
+        let diff_text = String::from_utf8_lossy(&patch_out.stdout);
+        lean_escalations.extend(scan_unified_lean_diff_escalations(&diff_text));
+    }
+    for rel in &untracked_only {
+        if rel.ends_with(".lean") {
+            if let Ok(content) = fs::read_to_string(canon_top.join(rel)) {
+                for line in content.lines() {
+                    for kind in scan_lean_added_line_escalations(line) {
+                        lean_escalations.insert((rel.clone(), kind));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut slop_flags = Vec::new();
+    if trust_tier == TRUST_TIER_MECHANICAL_ONLY {
+        if diff_stats.net_loc > verify_cfg.max_mechanical_net_loc as i64 {
+            slop_flags.push(format!(
+                "max_mechanical_net_loc_exceeded: net_loc={} > max={}",
+                diff_stats.net_loc, verify_cfg.max_mechanical_net_loc
+            ));
+        }
+        if diff_stats.files_changed > verify_cfg.max_mechanical_files {
+            slop_flags.push(format!(
+                "max_mechanical_files_exceeded: files_changed={} > max={}",
+                diff_stats.files_changed, verify_cfg.max_mechanical_files
+            ));
+        }
+        for (file, kind) in lean_escalations {
+            slop_flags.push(format!("lean_escalation:{kind}:{file}"));
+        }
+    }
+
+    let auto_merge_eligible = matches!(
+        trust_tier.as_str(),
+        TRUST_TIER_DOCS_ONLY | TRUST_TIER_MECHANICAL_ONLY
+    ) && slop_flags.is_empty();
+    let changed_declarations = statement_edited_theorems.to_vec();
+
     Ok(PrProtectedPathsEval {
-        configured_protected_paths: verify_cfg.protected_paths,
+        configured_protected_paths: effective_protected,
         touched_files: touched_set.into_iter().collect(),
         touched_protected_paths,
         trust_tier,
+        diff_stats,
+        slop_flags,
+        auto_merge_eligible,
+        changed_declarations,
     })
 }
 
@@ -2873,5 +3334,119 @@ protected_paths = [
                 ".github/**",
             ]
         );
+        assert_eq!(v.max_mechanical_net_loc, 400);
+        assert_eq!(v.max_mechanical_files, 12);
+        let eff = v.effective_protected_paths();
+        for imp in IMPLICIT_PROTECTED_PATHS {
+            assert!(
+                eff.contains(&imp.to_string()),
+                "missing implicit protected path {imp}"
+            );
+        }
+
+        let custom = parse_verify_config_toml(
+            "[verify]\nmax_mechanical_net_loc = 250\nmax_mechanical_files = 6\n",
+        )
+        .unwrap();
+        assert_eq!(custom.max_mechanical_net_loc, 250);
+        assert_eq!(custom.max_mechanical_files, 6);
+        assert!(parse_verify_config_toml("[verify]\nmax_mechanical_net_loc = -1\n").is_err());
+    }
+
+    #[test]
+    fn implicit_protected_doc_and_lean_slop_scanner_unit_checks() {
+        let cfg = VerifyConfig::default();
+        let eff = cfg.effective_protected_paths();
+        let is_prot = |p: &str| eff.iter().any(|pat| path_glob_match(pat, p));
+
+        for prot in [
+            "turbo-lean.toml",
+            "lean/turbo-lean.toml",
+            ".github/workflows/ci.yml",
+            "CODEOWNERS",
+            ".github/CODEOWNERS",
+            "TRUSTED.md",
+            "docs/TRUSTED.md",
+            "lean-toolchain",
+            "lean/lean-toolchain",
+            "lakefile.lean",
+            "lean/lakefile.lean",
+            "lakefile.toml",
+            "sub/lakefile.toml",
+            "lake-manifest.json",
+            "lean/lake-manifest.json",
+            "Cargo.toml",
+            "crates/turbo-lean/Cargo.toml",
+            "Cargo.lock",
+            "sub/Cargo.lock",
+            "build.rs",
+            "crates/turbo-lean/build.rs",
+            "shim.c",
+            "c/runtime/shim.c",
+            "include/api.h",
+            "c/Makefile",
+            "lean/TurboLean/Kernel.lean",
+            "lean/TurboLean/Spec.lean",
+            "lean/TurboLean/Spec/Core.lean",
+            "Spec/Core.lean",
+        ] {
+            assert!(is_prot(prot), "{prot} must match IMPLICIT_PROTECTED_PATHS");
+        }
+        assert!(!is_prot("README.md"));
+        assert!(!is_prot("docs/GUIDE.md"));
+        assert!(!is_prot("SPEC_CARDS/auth.md"));
+        assert!(!is_prot("roadmap/GOALS.md"));
+        assert!(!is_prot("LICENSE"));
+        assert!(!is_prot("lean/TurboLean/Proofs/Helper.lean"));
+
+        assert!(is_doc_path("README.md"));
+        assert!(is_doc_path("docs/architecture.svg"));
+        assert!(is_doc_path("SPEC_CARDS/gate.md"));
+        assert!(is_doc_path("roadmap/OPEN_CHALLENGES.md"));
+        assert!(is_doc_path("LICENSE-MIT"));
+        assert!(!is_doc_path("lean/TurboLean/Proofs/Helper.lean"));
+        assert!(!is_doc_path("docs/Sneaky.lean"));
+        assert!(!is_doc_path("docs/tool.py"));
+        assert!(!is_doc_path("roadmap/run.sh"));
+        assert!(!is_doc_path("LICENSE.py"));
+
+        assert_eq!(
+            scan_lean_added_line_escalations("set_option maxHeartbeats 800000"),
+            vec!["maxHeartbeats"]
+        );
+        assert_eq!(
+            scan_lean_added_line_escalations("set_option maxRecDepth 8192 in"),
+            vec!["maxRecDepth"]
+        );
+        assert_eq!(
+            scan_lean_added_line_escalations("set_option debug.skipKernelTC true"),
+            vec!["skipKernelTC"]
+        );
+        assert_eq!(
+            scan_lean_added_line_escalations("open Lean in #check Lean.trustCompiler"),
+            vec!["trustCompiler"]
+        );
+        assert_eq!(
+            scan_lean_added_line_escalations("set_option linter.unusedVariables false"),
+            vec!["linter.false"]
+        );
+        assert_eq!(
+            scan_lean_added_line_escalations("@[implemented_by fastImpl] def specImpl := 1"),
+            vec!["@[implemented_by"]
+        );
+        assert_eq!(
+            scan_lean_added_line_escalations("@[inline, extern \"c_sym\"] opaque f : Nat"),
+            vec!["@[extern"]
+        );
+        assert_eq!(
+            scan_lean_added_line_escalations("attribute [local csimp] fast_eq"),
+            vec!["@[csimp"]
+        );
+        // Pure comments and ordinary simp lemma brackets must not false-positive.
+        assert!(
+            scan_lean_added_line_escalations("  -- avoids maxHeartbeats and @[csimp] escalation")
+                .is_empty()
+        );
+        assert!(scan_lean_added_line_escalations("  simp [csimp_helper, extern_lemma]").is_empty());
     }
 }
