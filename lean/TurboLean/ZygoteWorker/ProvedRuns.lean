@@ -308,6 +308,28 @@ def provedRunsNodeId : Name → String
   | .str p s => s!"{provedRunsNodeId p}/s:{s.utf8ByteSize}:{s}"
   | .num p n => s!"{provedRunsNodeId p}/n:{n}"
 
+/-- True iff `c` carries the compiler-assigned `Name.mkNum (Lean.privateHeader ++ modNm) 0`
+    ancestor prefix of `modNm` (including nested hygienic, `match`, or `_proof` suffixes). -/
+def provedRunsIsOwnModulePrivate (modNm : Name) : Name → Bool
+  | .anonymous => false
+  | .num p n =>
+    (n == 0 && p == Lean.privateHeader ++ modNm) || provedRunsIsOwnModulePrivate modNm p
+  | .str p _ => provedRunsIsOwnModulePrivate modNm p
+
+/-- True iff `c` carries a valid compiler-assigned `Name.mkNum (Lean.privateHeader ++ origMod) 0`
+    ancestor for `modNm` or a loaded module `origMod` in `env` (supporting `initialize` hygienic
+    helpers and cross-module `realizeConst` `congr_simp`/`induct_unfolding` lemmas). Any
+    user-written `_private.*` identifier lacks a `.num 0` module prefix and returns `false`. -/
+def provedRunsHasValidPrivateAncestor (env : Environment) (modNm : Name) : Name → Bool
+  | .anonymous => false
+  | .num p n =>
+    (if n == 0 then
+      let origMod := p.replacePrefix Lean.privateHeader .anonymous
+      !origMod.isAnonymous && p == Lean.privateHeader ++ origMod &&
+        (origMod == modNm || (env.getModuleIdx? origMod).isSome)
+     else false) || provedRunsHasValidPrivateAncestor env modNm p
+  | .str p _ => provedRunsHasValidPrivateAncestor env modNm p
+
 def provedRunsTwinSuffixes : List String := [
   "_unverified", "Unverified",
   "_legacy", "Legacy",
@@ -546,11 +568,11 @@ def provedRunsAuditCliMain
           allNonSysConstSet := allNonSysConstSet.insert c
           allNonSysConsts := allNonSysConsts.push c
 
-        -- Reject forged user-written `_private.*` declarations (`c.getRoot == `_private` whose
-        -- prefix is not the compiler-assigned `mkPrivateName modNm` `.num 0` prefix).
-        if c.getRoot == `_private && Lean.privatePrefix? c != some modNm then
+        -- Reject forged user-written `_private.*` declarations (`c.getRoot == `_private` without
+        -- a genuine compiler-assigned `Name.mkNum (Lean.privateHeader ++ origMod) 0` ancestor).
+        if c.getRoot == `_private && !provedRunsHasValidPrivateAncestor env modNm c then
           declUnwaiverableMap := recordDeclUnwaiverable c .symbolCollision declUnwaiverableMap
-          let msg := s!"[TurboLean.ProvedRuns] module `{modNm}` contains forged `_private` namespace declaration `{canonicalName c}`"
+          let msg := s!"[TurboLean.ProvedRuns] module `{modNm}` contains forged `_private` namespace declaration `{canonicalName c}` (`{provedRunsNodeId c}`)"
           if !seenUnwaiverable.contains msg then
             seenUnwaiverable := seenUnwaiverable.insert msg
             unwaiverable := unwaiverable.push msg
@@ -588,7 +610,7 @@ def provedRunsAuditCliMain
           if !explicitRootSet.contains c then
             explicitRootSet := explicitRootSet.insert c
             explicitRoots := explicitRoots.push c
-        if isRequestedMod && (Lean.privatePrefix? c).isNone && !fallbackRootSet.contains c then
+        if isRequestedMod && c.getRoot != `_private && !fallbackRootSet.contains c then
           fallbackRootSet := fallbackRootSet.insert c
           fallbackModuleRoots := fallbackModuleRoots.push c
         if isRequestedMod &&
@@ -599,7 +621,7 @@ def provedRunsAuditCliMain
            !isDerivedCtorIdxImplDecl env c then
           let u := Lean.privateToUserName c
           if let .str nsPfx shortNm := u then
-            requestedCompDecls := requestedCompDecls.push (modNm, c, (Lean.privatePrefix? c).isSome, nsPfx, shortNm)
+            requestedCompDecls := requestedCompDecls.push (modNm, c, provedRunsIsOwnModulePrivate modNm c, nsPfx, shortNm)
         if let .thmInfo tv := ci then
           if let some (lhsH, rhsH) := provedRunsEquivHeads? tv.type then
             let pureStandardAxioms := axs.all isAllowedStandardAxiom
@@ -831,10 +853,11 @@ def provedRunsAuditCliMain
     let nmStr := provedRunsNodeId c
     if !seenCertDeclName.contains nmStr then
       seenCertDeclName := seenCertDeclName.insert nmStr
-      let modStr := (ownerModName c).toString
+      let ownerMod := ownerModName c
+      let modStr := ownerMod.toString
       let relFile := certCtx.modFiles[modStr]?.getD ""
       let userStr := canonicalName (Lean.privateToUserName c)
-      let isGenuinePrivate := Lean.privatePrefix? c == some (ownerModName c)
+      let isGenuinePrivate := provedRunsIsOwnModulePrivate ownerMod c
       let isForgedPrivate := c.getRoot == `_private && !isGenuinePrivate
       let alts : List String :=
         if isForgedPrivate then []

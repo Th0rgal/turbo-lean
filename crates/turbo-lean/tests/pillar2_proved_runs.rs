@@ -362,6 +362,9 @@ fn proved_runs_trusted_md_enforces_line_lock_and_never_waives_sorry() {
         "namespace App\n",
         "@[extern \"c_fast_sha256\"]\n",
         "opaque fastSha256 : Nat → Nat\n",
+        "@[extern \"c_priv_fast_mul2\"]\n",
+        "private opaque privFastMul2 : Nat → Nat\n",
+        "def runPrivMul2 (n : Nat) : Nat := privFastMul2 n\n",
         "end App\n",
     );
     fs::write(proj.join("App/FFI.lean"), ffi_src).unwrap();
@@ -369,14 +372,14 @@ fn proved_runs_trusted_md_enforces_line_lock_and_never_waives_sorry() {
         proj.join("App.lean"),
         concat!(
             "import App.FFI\n",
-            "def main : IO Unit := IO.println s!\"{App.fastSha256 42}\"\n",
+            "def main : IO Unit := IO.println s!\"{App.fastSha256 42} {App.runPrivMul2 7}\"\n",
             "theorem refl_guard (x : Nat) : App.fastSha256 (x + 0) = App.fastSha256 x := by simp\n",
         ),
     )
     .unwrap();
     run_lake(&proj, &["build"]);
 
-    // 1. Without TRUSTED.md: fails closed on reachable `App.fastSha256` (`extern`).
+    // 1. Without TRUSTED.md: fails closed on reachable `App.fastSha256` + private `App.privFastMul2` (`extern`).
     let no_pin = run_turbo(
         &cache_dir,
         &[
@@ -389,10 +392,33 @@ fn proved_runs_trusted_md_enforces_line_lock_and_never_waives_sorry() {
     );
     assert!(!no_pin.status.success(), "unpinned extern must fail closed");
 
-    // 2. With exact line-locked `TRUSTED.md` (`App/FFI.lean:L2-L3` + exact BLAKE3): ADMITTED!
+    // 1b. With ONLY public `App.fastSha256` pinned (leaving `private opaque privFastMul2` unpinned):
+    //     MUST still fail closed on reachable private `App.privFastMul2`!
     let pin_hash = blake3_lines(ffi_src, 2, 3);
-    let trusted_md = format!(
+    let partial_md = format!(
         "# Audited Runtime Boundaries\n\n| Decl | Kind | Location | Hash | Justification |\n| :--- | :--- | :--- | :--- | :--- |\n| `App.fastSha256` | `extern` | `App/FFI.lean:L2-L3` | `blake3:{pin_hash}` | Constant-time C SHA-256 primitive |\n"
+    );
+    fs::write(proj.join("TRUSTED.md"), &partial_md).unwrap();
+    let partial_out = run_turbo(
+        &cache_dir,
+        &[
+            "--json",
+            "audit-spec",
+            proj.join("App.lean").to_str().unwrap(),
+            "--kernel",
+            "--proved-runs",
+        ],
+    );
+    assert!(
+        !partial_out.status.success(),
+        "unpinned reachable private extern MUST fail closed"
+    );
+
+    // 2. With BOTH public `App.fastSha256` (`L2-L3`) AND genuine `private` `App.privFastMul2` (`L4-L5`)
+    //    line-locked in `TRUSTED.md`: ADMITTED!
+    let priv_pin_hash = blake3_lines(ffi_src, 4, 5);
+    let trusted_md = format!(
+        "# Audited Runtime Boundaries\n\n| Decl | Kind | Location | Hash | Justification |\n| :--- | :--- | :--- | :--- | :--- |\n| `App.fastSha256` | `extern` | `App/FFI.lean:L2-L3` | `blake3:{pin_hash}` | Constant-time C SHA-256 primitive |\n| `App.privFastMul2` | `extern` | `App/FFI.lean:L4-L5` | `blake3:{priv_pin_hash}` | Private C fast-multiply helper |\n"
     );
     fs::write(proj.join("TRUSTED.md"), &trusted_md).unwrap();
 
@@ -409,10 +435,10 @@ fn proved_runs_trusted_md_enforces_line_lock_and_never_waives_sorry() {
     let pinned_json: Value = serde_json::from_slice(&pinned_ok.stdout).expect("json");
     assert!(
         pinned_ok.status.success() && pinned_json["ok"] == true,
-        "valid line-locked TRUSTED.md pin should pass:\n{}",
+        "valid line-locked TRUSTED.md pins (public + genuine private) should pass:\n{}",
         serde_json::to_string_pretty(&pinned_json).unwrap()
     );
-    assert_eq!(pinned_json["proved_runs"]["trusted_pins_verified"], 1);
+    assert_eq!(pinned_json["proved_runs"]["trusted_pins_verified"], 2);
     assert_eq!(pinned_json["proved_runs"]["certificate_verified"], true);
 
     // 3. 1-line drift on `App/FFI.lean` (inserting a single comment line at L1 and rebuilding):
@@ -449,10 +475,11 @@ fn proved_runs_trusted_md_enforces_line_lock_and_never_waives_sorry() {
     // 4. Unwaiverable `sorry` / `sorryAx` reachable from `certs/` or `App.lean` MUST NEVER be
     //    waiverable even if `TRUSTED.md` is updated to the exact line hash!
     let shifted_hash = blake3_lines(&shifted_ffi, 3, 4);
+    let shifted_priv_hash = blake3_lines(&shifted_ffi, 5, 6);
     fs::write(
         proj.join("TRUSTED.md"),
         format!(
-            "| Decl | Kind | Location | Hash | Justification |\n| :--- | :--- | :--- | :--- | :--- |\n| `App.fastSha256` | `extern` | `App/FFI.lean:L3-L4` | `blake3:{shifted_hash}` | Re-locked |\n"
+            "| Decl | Kind | Location | Hash | Justification |\n| :--- | :--- | :--- | :--- | :--- |\n| `App.fastSha256` | `extern` | `App/FFI.lean:L3-L4` | `blake3:{shifted_hash}` | Re-locked |\n| `App.privFastMul2` | `extern` | `App/FFI.lean:L5-L6` | `blake3:{shifted_priv_hash}` | Re-locked |\n"
         ),
     )
     .unwrap();
@@ -600,16 +627,67 @@ fn proved_runs_twins_lint_rejects_disconnected_and_admits_bridged_pairs_cli_and_
             fake_json["proved_runs"]["certificate_verified"], false,
             "`{fake_label}` MUST fail verifyProvedRunsCertificate: {fake_json}"
         );
-        if fake_label == "forged_private_str_zero_vs_num_zero_decoy" {
+        if fake_label == "private_vs_public_short_name_collision" {
             assert!(
                 fake_json["proved_runs"]["violations"]
-                    .to_string()
-                    .contains("forged `_private`"),
-                "forged `_private` declaration MUST also emit an unwaiverable violation: {}",
+                    .as_array()
+                    .unwrap()
+                    .is_empty(),
+                "genuine `private` declarations MUST NOT trigger forged `_private` violations: {}",
                 fake_json["proved_runs"]["violations"]
             );
         }
+        if fake_label == "forged_private_str_zero_vs_num_zero_decoy" {
+            let viols = fake_json["proved_runs"]["violations"].as_array().unwrap();
+            assert_eq!(
+                viols.len(),
+                2,
+                "ONLY the 2 forged `_private.TwinsMod.«0».*` decoys may be flagged (NOT the 2 genuine `private def`s): {viols:?}"
+            );
+            for v in viols {
+                let s = v.as_str().unwrap();
+                assert!(
+                    s.contains("forged `_private`") && s.contains("/s:1:0/"),
+                    "forged violation must identify the `.str \"0\"` decoy (`/s:1:0/`), got: {s}"
+                );
+            }
+        }
     }
+
+    // 2a. Genuine `private` twin pair (`private def computeSpec` / `private def computeLegacy`)
+    //     bridged by a `private theorem` + calling a `private def privHelper` reachable from `main`
+    //     MUST be admitted (`ok == true`, `certificate_verified == true`, `0` violations)!
+    let bridged_private_src = concat!(
+        "private def privHelper (n : Nat) : Nat := n + 1\n",
+        "private def computeSpec (n : Nat) : Nat := privHelper n + privHelper n\n",
+        "private def computeLegacy (n : Nat) : Nat := 2 * n + 2\n",
+        "private theorem computeLegacy_eq_computeSpec (n : Nat) : computeLegacy n = computeSpec n := by\n",
+        "  unfold computeLegacy computeSpec privHelper; omega\n",
+        "def main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
+    );
+    fs::write(&mod_file, bridged_private_src).unwrap();
+    run_lake(&proj, &["build"]);
+
+    let ok_priv_cli = run_turbo(
+        &cache_dir,
+        &[
+            "--json",
+            "audit-spec",
+            mod_file.to_str().unwrap(),
+            "--kernel",
+            "--proved-runs",
+        ],
+    );
+    let ok_priv_json: Value = serde_json::from_slice(&ok_priv_cli.stdout).expect("json");
+    assert!(
+        ok_priv_cli.status.success() && ok_priv_json["ok"] == true,
+        "genuine bridged `private` twins + `private` helper MUST pass --proved-runs:\n{}",
+        serde_json::to_string_pretty(&ok_priv_json).unwrap()
+    );
+    assert!(ok_priv_json["twins_violations"].as_array().unwrap().is_empty());
+    assert!(ok_priv_json["proved_runs"]["violations"].as_array().unwrap().is_empty());
+    assert_eq!(ok_priv_json["proved_runs"]["admitted"], true);
+    assert_eq!(ok_priv_json["proved_runs"]["certificate_verified"], true);
 
     // 2. Add a `0 sorryAx` kernel equivalence theorem `computeLegacy_eq_computeSpec` and rebuild:
     //    MUST pass `twins` lint on BOTH CLI `--kernel --proved-runs` AND MCP `turbo_audit_spec`!
