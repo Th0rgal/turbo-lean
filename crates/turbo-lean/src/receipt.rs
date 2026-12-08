@@ -58,6 +58,15 @@ pub struct VerificationReceipt {
     /// attestation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_pure_elab_attestation: Option<String>,
+    /// PR verification trust tier (`"mechanical_only"` or `"spec_or_tcb_delta"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_tier: Option<String>,
+    /// Protected paths touched relative to `--base` when `[verify] protected_paths` was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touched_protected_paths: Option<Vec<String>>,
+    /// Elapsed wall-clock verification duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     pub files_audited: usize,
     pub theorem_shards: usize,
     pub forbidden_constructs_found: usize,
@@ -372,6 +381,78 @@ fn bind_trust_pure_elab_metadata(
     h.finalize().to_hex().to_string()
 }
 
+fn bind_trust_tier_metadata(
+    base_hash: &str,
+    trust_tier: Option<&str>,
+    touched_protected_paths: Option<&[String]>,
+    elapsed_ms: Option<u64>,
+) -> String {
+    if trust_tier.is_none() && touched_protected_paths.is_none() && elapsed_ms.is_none() {
+        return base_hash.to_owned();
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-receipt-trust-tier-v1\n");
+    let field = |h: &mut blake3::Hasher, tag: &str, val: Option<&str>| {
+        h.update(tag.as_bytes());
+        match val {
+            None => {
+                h.update(b":none\n");
+            }
+            Some(s) => {
+                h.update(b":some:");
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+                h.update(b"\n");
+            }
+        }
+    };
+    field(&mut h, "base", Some(base_hash));
+    field(&mut h, "trust_tier", trust_tier);
+    if let Some(paths) = touched_protected_paths {
+        h.update(b"touched_protected_paths:");
+        h.update(&(paths.len() as u64).to_le_bytes());
+        h.update(b"\n");
+        for p in paths {
+            field(&mut h, "path", Some(p.as_str()));
+        }
+    } else {
+        h.update(b"touched_protected_paths:none\n");
+    }
+    match elapsed_ms {
+        None => {
+            h.update(b"elapsed_ms:none\n");
+        }
+        Some(ms) => {
+            h.update(b"elapsed_ms:some:");
+            h.update(&ms.to_le_bytes());
+            h.update(b"\n");
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn validate_trust_tier_fields(
+    trust_tier: Option<&str>,
+    touched_protected_paths: Option<&[String]>,
+    label: &str,
+) -> Result<()> {
+    if let Some(tier) = trust_tier {
+        anyhow::ensure!(
+            tier == crate::cache_sync::TRUST_TIER_MECHANICAL_ONLY
+                || tier == crate::cache_sync::TRUST_TIER_SPEC_OR_TCB_DELTA,
+            "{label} receipt check FAILED: invalid `trust_tier` `{tier}` (expected `mechanical_only` or `spec_or_tcb_delta`)"
+        );
+        if tier == crate::cache_sync::TRUST_TIER_MECHANICAL_ONLY
+            && touched_protected_paths.is_some_and(|p| !p.is_empty())
+        {
+            anyhow::bail!(
+                "{label} receipt check FAILED: `trust_tier` is `mechanical_only` but `touched_protected_paths` is non-empty"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn bind_con_leche_bin_digest(base_hash: &str, bin_digest: Option<&str>) -> String {
     let Some(digest) = bin_digest else {
         return base_hash.to_owned();
@@ -458,10 +539,16 @@ impl VerificationReceipt {
             self.statement_diff_base_tree.as_deref(),
             self.statement_diff_head_tree.as_deref(),
         );
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             self.trust_pure_elab.as_deref(),
             self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
         );
         self.active_csimp_digest = Some(digest);
         self.transitive_csimp_posture_digest = norm_posture;
@@ -487,10 +574,16 @@ impl VerificationReceipt {
             self.statement_diff_base_tree.as_deref(),
             self.statement_diff_head_tree.as_deref(),
         );
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             self.trust_pure_elab.as_deref(),
             self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
         );
         self.transitive_csimp_posture_digest = Some(norm_posture);
         self.signature_alg = None;
@@ -517,10 +610,16 @@ impl VerificationReceipt {
             base_tree.as_deref(),
             head_tree.as_deref(),
         );
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             self.trust_pure_elab.as_deref(),
             self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
         );
         self.statement_diff = Some(statement_diff);
         self.statement_diff_base_tree = base_tree;
@@ -556,9 +655,61 @@ impl VerificationReceipt {
             self.statement_diff_head_tree.as_deref(),
         );
         let note = TRUST_PURE_ELAB_ATTESTATION_NOTE.to_string();
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(&stmt_bound, Some(&norm), Some(&note));
+        let pure_bound = bind_trust_pure_elab_metadata(&stmt_bound, Some(&norm), Some(&note));
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
+        );
         self.trust_pure_elab = Some(norm);
         self.trust_pure_elab_attestation = Some(note);
+        self.signature_alg = None;
+        self.ed25519_pubkey = None;
+        self.ed25519_signature = None;
+        Ok(())
+    }
+
+    /// Bind PR verification trust tier (`"mechanical_only"` vs `"spec_or_tcb_delta"`),
+    /// `touched_protected_paths`, and `elapsed_ms` into `receipt_blake3` before signing.
+    pub fn bind_trust_tier(
+        &mut self,
+        trust_tier: String,
+        mut touched_protected_paths: Vec<String>,
+        elapsed_ms: u64,
+    ) -> Result<()> {
+        touched_protected_paths.sort();
+        touched_protected_paths.dedup();
+        validate_trust_tier_fields(
+            Some(trust_tier.as_str()),
+            Some(&touched_protected_paths),
+            "Cryptographic",
+        )?;
+        verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
+        let base_hash = self.base_receipt_hash_with_csimp(
+            self.active_csimp_digest.as_deref(),
+            self.transitive_csimp_posture_digest.as_deref(),
+        );
+        let stmt_bound = bind_statement_diff_metadata(
+            &base_hash,
+            self.statement_diff.as_deref(),
+            self.statement_diff_base_tree.as_deref(),
+            self.statement_diff_head_tree.as_deref(),
+        );
+        let pure_bound = bind_trust_pure_elab_metadata(
+            &stmt_bound,
+            self.trust_pure_elab.as_deref(),
+            self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            Some(trust_tier.as_str()),
+            Some(&touched_protected_paths),
+            Some(elapsed_ms),
+        );
+        self.trust_tier = Some(trust_tier);
+        self.touched_protected_paths = Some(touched_protected_paths);
+        self.elapsed_ms = Some(elapsed_ms);
         self.signature_alg = None;
         self.ed25519_pubkey = None;
         self.ed25519_signature = None;
@@ -740,6 +891,9 @@ pub fn build_verification_receipt_with_full_provenance(
         statement_diff_head_tree: None,
         trust_pure_elab: None,
         trust_pure_elab_attestation: None,
+        trust_tier: None,
+        touched_protected_paths: None,
+        elapsed_ms: None,
         files_audited,
         theorem_shards,
         forbidden_constructs_found,
@@ -910,6 +1064,11 @@ fn verify_single_receipt_integrity_and_provenance(
             format!("{label} receipt kernel provenance check FAILED: invalid `transitive_csimp_posture_digest`")
         })?;
     }
+    validate_trust_tier_fields(
+        receipt.trust_tier.as_deref(),
+        receipt.touched_protected_paths.as_deref(),
+        label,
+    )?;
     let expected_blake3_opt = match receipt.schema_version {
         1 => Some(bind_active_csimp_digest(
             &compute_receipt_blake3_v1(
@@ -958,10 +1117,16 @@ fn verify_single_receipt_integrity_and_provenance(
             receipt.statement_diff_base_tree.as_deref(),
             receipt.statement_diff_head_tree.as_deref(),
         );
-        bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             receipt.trust_pure_elab.as_deref(),
             receipt.trust_pure_elab_attestation.as_deref(),
+        );
+        bind_trust_tier_metadata(
+            &pure_bound,
+            receipt.trust_tier.as_deref(),
+            receipt.touched_protected_paths.as_deref(),
+            receipt.elapsed_ms,
         )
     });
     let blake3_matches = expected_blake3_opt
