@@ -220,9 +220,9 @@ fn call_mcp_tool(
 #[test]
 fn untargeted_and_auto_fastcheck_agent_step_and_mcp_confirm_elaborated_identity() {
     // 1. Decoy inside string/comment + false theorem in `namespace B`:
-    //    untargeted (`None`) and `auto` across CLI `fast-check`, `fast-check --tpu`,
-    //    `fast-check --transpile-lean auto`, `agent-step`, and MCP `turbo_fast_check` /
-    //    `turbo_agent_step` must ignore the lexical decoy and report confirmed `B.real_thm`.
+    //    untargeted (`None`) and `auto` across CLI `fast-check`, `fast-check --decl auto`,
+    //    `agent-step`, and MCP `turbo_fast_check` / `turbo_agent_step` must ignore the
+    //    lexical decoy and report confirmed `B.real_thm`.
     let decoy_false_src = concat!(
         "namespace B\n",
         "def decoy : String := \"\nend B\nnamespace A\ntheorem fake_decoy (x : UInt64) : x = x + 1 := by sorry\n\"\n",
@@ -245,35 +245,19 @@ fn untargeted_and_auto_fastcheck_agent_step_and_mcp_confirm_elaborated_identity(
     assert!(text.contains("B.real_thm"), "default fast-check: {text}");
     assert!(!text.contains("fake_decoy"), "default fast-check: {text}");
 
-    // `fast-check --tpu` (untargeted and `--decl auto`)
-    for extra in [vec!["--tpu"], vec!["--tpu", "--decl", "auto"]] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
-        cmd.current_dir(&tmp.0)
-            .env("TURBO_LEAN_NO_DAEMON", "1")
-            .args(["--json", "--cache-dir"])
-            .arg(tmp.0.join("cache"))
-            .args(["fast-check", "Identity.lean"])
-            .args(&extra);
-        let out = corpus::run(&mut cmd);
-        let text = corpus::diagnostic(&out);
-        assert!(!out.status.success(), "tpu {extra:?}: {text}");
-        assert!(text.contains("B.real_thm"), "tpu {extra:?}: {text}");
-        assert!(!text.contains("fake_decoy"), "tpu {extra:?}: {text}");
-    }
-
-    // `fast-check --transpile-lean auto`
-    let mut fc_transpile = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
-    fc_transpile
+    // `fast-check --decl auto`
+    let mut fc_decl_auto = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
+    fc_decl_auto
         .current_dir(&tmp.0)
         .env("TURBO_LEAN_NO_DAEMON", "1")
         .args(["--json", "--cache-dir"])
         .arg(tmp.0.join("cache"))
-        .args(["fast-check", "Identity.lean", "--transpile-lean", "auto"]);
-    let out = corpus::run(&mut fc_transpile);
+        .args(["fast-check", "Identity.lean", "--decl", "auto"]);
+    let out = corpus::run(&mut fc_decl_auto);
     let text = corpus::diagnostic(&out);
-    assert!(!out.status.success(), "transpile auto: {text}");
-    assert!(text.contains("B.real_thm"), "transpile auto: {text}");
-    assert!(!text.contains("fake_decoy"), "transpile auto: {text}");
+    assert!(!out.status.success(), "decl auto: {text}");
+    assert!(text.contains("B.real_thm"), "decl auto: {text}");
+    assert!(!text.contains("fake_decoy"), "decl auto: {text}");
 
     // `agent-step` untargeted and `--decl auto`
     for extra in [vec![], vec!["--decl", "auto"]] {
@@ -344,9 +328,7 @@ fn untargeted_and_auto_fastcheck_agent_step_and_mcp_confirm_elaborated_identity(
     let bad_tmp = identity_project("auto-identity-unconfirmed", unconfirmable_src);
     for args in [
         vec!["fast-check", "Identity.lean"],
-        vec!["fast-check", "Identity.lean", "--tpu"],
-        vec!["fast-check", "Identity.lean", "--tpu", "--decl", "auto"],
-        vec!["fast-check", "Identity.lean", "--transpile-lean", "auto"],
+        vec!["fast-check", "Identity.lean", "--decl", "auto"],
         vec!["agent-step", "Identity.lean"],
         vec!["agent-step", "Identity.lean", "--decl", "auto"],
         vec!["agent-step", "Identity.lean", "--decl", "missing_decl"],
@@ -408,17 +390,6 @@ fn cli_transpiled_fastcheck_falls_back_to_kernel_when_shadowed_witness_rejected(
             vec![
                 "fast-check",
                 "Identity.lean",
-                "--transpile-lean",
-                "CustomWord.valid_shadowed",
-            ],
-            true,
-            false,
-        ),
-        (
-            vec![
-                "fast-check",
-                "Identity.lean",
-                "--tpu",
                 "--decl",
                 "CustomWord.valid_shadowed",
             ],
@@ -429,17 +400,6 @@ fn cli_transpiled_fastcheck_falls_back_to_kernel_when_shadowed_witness_rejected(
             vec![
                 "fast-check",
                 "Identity.lean",
-                "--transpile-lean",
-                "CustomWord.invalid_shadowed",
-            ],
-            false,
-            true,
-        ),
-        (
-            vec![
-                "fast-check",
-                "Identity.lean",
-                "--tpu",
                 "--decl",
                 "CustomWord.invalid_shadowed",
             ],
@@ -474,21 +434,12 @@ fn cli_transpiled_fastcheck_falls_back_to_kernel_when_shadowed_witness_rejected(
         "theorem valid_shadowed (a : Word256) : Word256.bitAnd a Word256.zero = a := by sorry\n",
     );
     fs::write(tmp.0.join("Identity.lean"), &broken_shadowed).unwrap();
-    for args in [
-        vec![
-            "fast-check",
-            "Identity.lean",
-            "--transpile-lean",
-            "CustomWord.valid_shadowed",
-        ],
-        vec![
-            "fast-check",
-            "Identity.lean",
-            "--tpu",
-            "--decl",
-            "CustomWord.valid_shadowed",
-        ],
-    ] {
+    for args in [vec![
+        "fast-check",
+        "Identity.lean",
+        "--decl",
+        "CustomWord.valid_shadowed",
+    ]] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
         cmd.current_dir(&tmp.0)
             .env("TURBO_LEAN_NO_DAEMON", "1")
@@ -507,16 +458,10 @@ fn cli_transpiled_fastcheck_falls_back_to_kernel_when_shadowed_witness_rejected(
         "-/ theorem lost (b : BitVec 8) : Nat.add (0 - b).toNat x = (0 - b).toNat := by sorry\n",
     );
     fs::write(tmp.0.join("Identity.lean"), post_comment_nat_src).unwrap();
-    for (args, expect_ok) in [
-        (
-            vec!["fast-check", "Identity.lean", "--transpile-lean", "lost"],
-            false,
-        ),
-        (
-            vec!["fast-check", "Identity.lean", "--tpu", "--decl", "lost"],
-            false,
-        ),
-    ] {
+    for (args, expect_ok) in [(
+        vec!["fast-check", "Identity.lean", "--decl", "lost"],
+        false,
+    )] {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
         cmd.current_dir(&tmp.0)
             .env("TURBO_LEAN_NO_DAEMON", "1")
@@ -539,10 +484,7 @@ fn cli_transpiled_fastcheck_falls_back_to_kernel_when_shadowed_witness_rejected(
     );
     fs::write(tmp.0.join("Identity.lean"), pure_bv_nat_src).unwrap();
     for decl in ["bv_tonat_ok", "nat_hyp_ok"] {
-        for args in [
-            vec!["fast-check", "Identity.lean", "--transpile-lean", decl],
-            vec!["fast-check", "Identity.lean", "--tpu", "--decl", decl],
-        ] {
+        for args in [vec!["fast-check", "Identity.lean", "--decl", decl]] {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_turbo-lean"));
             cmd.current_dir(&tmp.0)
                 .env("TURBO_LEAN_NO_DAEMON", "1")

@@ -395,7 +395,7 @@ pub(crate) fn worktree_auto_link_disabled(project_dir: &Path) -> bool {
     let computed: Option<bool> = match toml_path.as_deref() {
         None => Some(false),
         Some(p) => fs::read_to_string(p).ok().map(|t| {
-            crate::accelerators::toml_value(&t, "worktree", "auto_link")
+            crate::shm_cache::toml_value(&t, "worktree", "auto_link")
                 .and_then(|v| crate::shm_cache::parse_relaxed_bool(&v))
                 == Some(false)
         }),

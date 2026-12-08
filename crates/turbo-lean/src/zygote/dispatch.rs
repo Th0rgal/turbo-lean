@@ -3710,7 +3710,7 @@ fn resolve_cow_pool_effective_policy(
             let caller_val = policy.get(env_key).map(String::as_str).unwrap_or("");
             if caller_val.is_empty() {
                 if let Some(cfg_items) =
-                    crate::accelerators::toml_string_array(&config_text, section, "allow")
+                    crate::shm_cache::toml_string_array(&config_text, section, "allow")
                 {
                     let merged = normalize_cow_policy_csv(cfg_items);
                     if !merged.is_empty() {
@@ -3720,7 +3720,45 @@ fn resolve_cow_pool_effective_policy(
             }
         }
     }
+    let mut allow_macro_cmd_active = false;
+    if !strict_standard {
+        let caller_macro = env_vars
+            .get(crate::splitter::ALLOW_MACRO_CMD_ENV)
+            .cloned()
+            .or_else(|| {
+                if crate::zygote::has_inbound_mcp_policy()
+                    || std::env::var(crate::splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV).as_deref()
+                        != Ok("1")
+                {
+                    crate::zygote::inbound_setting(crate::splitter::ALLOW_MACRO_CMD_ENV)
+                } else {
+                    None
+                }
+            });
+        allow_macro_cmd_active = match caller_macro {
+            Some(v) if !v.trim().is_empty() => {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
+            }
+            _ => {
+                !config_text.is_empty()
+                    && crate::shm_cache::toml_value(&config_text, "hygiene", "allow_macro_cmd")
+                        .map(|v| crate::shm_cache::unquote_toml_scalar(&v))
+                        .is_some_and(|v| {
+                            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                        })
+            }
+        };
+        if allow_macro_cmd_active {
+            policy.insert(
+                crate::splitter::ALLOW_MACRO_CMD_ENV.to_string(),
+                "1".to_string(),
+            );
+        }
+    }
     let mut effective_env = env_vars.clone();
+    if !allow_macro_cmd_active {
+        effective_env.remove(crate::splitter::ALLOW_MACRO_CMD_ENV);
+    }
     for (k, v) in &policy {
         effective_env.insert(k.clone(), v.clone());
     }

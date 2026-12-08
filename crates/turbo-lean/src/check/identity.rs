@@ -115,31 +115,66 @@ fn compile_and_read_probe_identities(
         let out_olean = out_scratch.path.join(format!("{module}.olean"));
         create_readonly_private_file(&source, probe.as_bytes())?;
         freeze_private_dir(&src_scratch.path)?;
+        let mentions_macro_cmd = probe.contains("run_cmd")
+            || probe.contains("run_elab")
+            || probe.contains("run_meta");
+        let mut poison_eval = false;
+        if crate::splitter::allow_macro_cmd_enabled() && mentions_macro_cmd {
+            anyhow::ensure!(
+                !is_untrusted,
+                "Soundness hygiene violation: `--allow-macro-cmd` is forbidden on untrusted declaration identity probes"
+            );
+            let probe_hyg =
+                crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(probe));
+            anyhow::ensure!(
+                !probe_hyg.has_unquoted_checking_weakening_cmd
+                    && !probe_hyg.has_delimiter_syntax_atom,
+                "Soundness hygiene violation in declaration identity probe: {}",
+                probe_hyg.flagged_items.join(", ")
+            );
+            poison_eval = true;
+        }
+        let lean_bin_for_plugin = PathBuf::from(resolve_lean_bin(project_dir)?);
+        let empty_plugin_env = HashMap::new();
+        let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+            &crate::shm_cache::cache_root(),
+            &lean_bin_for_plugin,
+            env.unwrap_or(&empty_plugin_env),
+            poison_eval,
+            poison_eval || crate::splitter::allow_macro_cmd_enabled(),
+        )?;
         let mut ro_binds: Vec<&Path> = Vec::with_capacity(1 + extra_ro_olean_dirs.len());
         ro_binds.push(&src_scratch.path);
         for d in extra_ro_olean_dirs {
             ro_binds.push(d.as_path());
         }
+        let mut extra_ro_mounts: Vec<&Path> = Vec::new();
+        if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
+            extra_ro_mounts.push(plugin_dir);
+        }
         let mut compile = if let Some(cmd) = crate::pr_verify::probe_lean_ro_bwrap_command(
             project_dir,
             is_untrusted,
             &ro_binds,
+            &extra_ro_mounts,
             &[&out_scratch.path],
             &probe_nonce,
         )? {
             cmd
         } else {
             let env_ref = env.context("Missing Lean environment for declaration identity probe")?;
-            let lean_bin = resolve_lean_bin(project_dir)?;
             let mut command =
-                crate::module_builder::verifier_command(Path::new(&lean_bin), env_ref)?;
+                crate::module_builder::verifier_command(&lean_bin_for_plugin, env_ref)?;
             command
                 .current_dir(project_dir)
                 .env("TURBO_LEAN_PROBE_NONCE", &probe_nonce);
             command
         };
+        compile.args(crate::module_builder::filter_allowed_lean_args(lean_args));
+        if let Some(ref plugin) = poison_plugin {
+            compile.arg(format!("--plugin={}", plugin.display()));
+        }
         compile
-            .args(crate::module_builder::filter_allowed_lean_args(lean_args))
             .arg(&source)
             .arg("-R")
             .arg(&src_scratch.path)
@@ -661,6 +696,13 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
     let stub_probe = format!("{before}{signature}\n:= by sorry\n");
     let (lean_args, env) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        project_dir,
+        std::slice::from_ref(&file.to_path_buf()),
+        Some(src),
+        env.as_ref()
+            .and_then(|e| e.get("LEAN_PATH").map(String::as_str)),
+    )?;
     // Coarse cache: the probe prefix (header + suppression options + stubbed earlier
     // declarations + this signature) is invariant under edits inside a proof body, so repeated
     // confirmations of the same declaration under the same toolchain resolve from the memo or
@@ -778,6 +820,13 @@ pub(crate) fn confirm_file_decl_identities_with_extra_dirs(
     let probe_started = request_started.unwrap_or_else(Instant::now);
     let (lean_args, env) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        project_dir,
+        std::slice::from_ref(&file.to_path_buf()),
+        Some(src),
+        env.as_ref()
+            .and_then(|e| e.get("LEAN_PATH").map(String::as_str)),
+    )?;
     let (batch_probe, line_offset) = splitter::build_file_identity_probe(src);
     let max_probe_line = batch_probe.matches('\n').count() + 1;
     let batch_entries = compile_and_read_probe_identities(

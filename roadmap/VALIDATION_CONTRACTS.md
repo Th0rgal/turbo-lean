@@ -61,7 +61,7 @@ structure VerifiedTVPassContract where
 ## Contract V3: Kernel-AST `audit-spec` v2 & Mandatory Mutant-Kill Matrix
 
 ### 1. Upgrading `audit-spec` from 1-Level Regex to Full Kernel Unfolding
-The current `audit-spec` in `crates/turbo-lean/src/gpu_fastcheck.rs` unfolds local definitions only 1 level deep in source text (`unfold_expr_one_level`). `audit-spec` v2 must operate on the **elaborated kernel `ConstantInfo` environment**:
+The source-level `audit-spec` in `crates/turbo-lean/src/audit_spec.rs` unfolds local definitions 1 level deep in source text (`unfold_expr_one_level`), paired with `audit-spec --kernel` over the **elaborated kernel `ConstantInfo` environment**:
 1. **Full Delta-Normal Form Unfolding**: Unfold all project-local `def` and `abbrev` constants transitively to kernel primitives (`Nat`, `BitVec`, `Array`, `LNIRCode`, `evalCode`) before running vacuity, tautology, and hypothesis-drop checks.
 2. **Real-AST Type Enforcement (`--require-ast-types`)**: On `LeanNative/Proofs/**` *(in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))*, reject any theorem whose quantified variables do not reference actual semantic types (`LNIRCode`, `LNIRDecl`, `LCNF.Code`, `GPUKernelIR`, `LeanMLIR.Com`, `LNSym.ArmState`, `BitVec`, `HeapState`).
 3. **Hypothesis Necessity Probe**: For every hypothesis $H_i$ in `theorem T (h1 : H1) ... (hn : Hn) : Post`, attempt automated refutation/discharge with $H_i$ dropped; if $H_i$ is unused in the kernel proof term (`!expr.containsFVar h_i`), flag `unused_hypothesis` as a **Level-1 blocking error**.

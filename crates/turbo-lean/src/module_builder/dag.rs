@@ -9273,7 +9273,7 @@ pub(crate) fn discover_trusted_assurance_surface(
         }
         let split = splitter::split_lean_source(&raw, &[]);
         let is_zero_shard_meta_audit = split.shards.is_empty()
-            && split.hygiene.has_checking_weakening
+            && split.hygiene.effective_has_checking_weakening()
             && !split.hygiene.has_checking_weakening_option
             && !split.hygiene.has_sorry
             && !split.hygiene.has_axiom
@@ -9824,7 +9824,7 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                                         })
                                         .map_err(|e| format!("{e:#}"))?;
                                 }
-                            } else if an.hygiene.has_checking_weakening {
+                            } else if an.hygiene.effective_has_checking_weakening() {
                                 let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
                                 splitter::reject_checking_weakening(&raw)
                                     .with_context(|| {
@@ -11643,7 +11643,7 @@ pub(super) fn build_module_dag_inner(
                             },
                         )?;
                     }
-                } else if an.hygiene.has_checking_weakening {
+                } else if an.hygiene.effective_has_checking_weakening() {
                     let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
                     splitter::reject_checking_weakening(&s).with_context(|| {
                         format!("Module {} ({})", spec.module_name, spec.src_path.display())
@@ -12593,6 +12593,22 @@ pub(super) fn build_module_dag_inner(
             visited_nodes,
             total_nodes
         );
+    }
+    {
+        let non_pinned_dag_files: Vec<PathBuf> = topological_order
+            .iter()
+            .filter_map(|m| nodes.get(m))
+            .filter(|n| !(!n.is_root_pkg && super::node_is_git_pinned_manifest_package(cfg, n)))
+            .map(|n| n.src_path.clone())
+            .collect();
+        super::reject_imported_macro_trigger_invocations_with_cfg_opts(
+            Some(cfg),
+            Some(&cfg.root_pkg.pkg_root),
+            &non_pinned_dag_files,
+            None,
+            None,
+            true,
+        )?;
     }
     for m in topological_order.iter().rev() {
         let propagate = nodes.get(m).is_some_and(|n| {

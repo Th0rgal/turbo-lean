@@ -720,6 +720,79 @@ pub fn verify_arena_disjoint(
     unsafe { leansys_verify_arena_disjoint(off_a, len_a, off_b, len_b, arena_cap) == 1 }
 }
 
+#[no_mangle]
+pub extern "C" fn lean_cabi_splitmix64(x: u64) -> u64 {
+    unsafe { turbo_spec_splitmix64(x) }
+}
+
+#[no_mangle]
+pub extern "C" fn lean_cabi_boundary_u256_limb(slot: u64, limb_idx: u64) -> u64 {
+    unsafe { turbo_spec_boundary_u256_limb(slot, limb_idx) }
+}
+
+#[no_mangle]
+pub extern "C" fn lean_cabi_gen_u256_limb(
+    idx: u64,
+    seed: u64,
+    param_id: u64,
+    limb_idx: u64,
+) -> u64 {
+    unsafe { turbo_spec_gen_u256_limb(idx, seed, param_id, limb_idx) }
+}
+
+#[no_mangle]
+pub extern "C" fn lean_cabi_u256_lt(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    b0: u64,
+    b1: u64,
+    b2: u64,
+    b3: u64,
+) -> u8 {
+    unsafe { turbo_spec_u256_lt(a0, a1, a2, a3, b0, b1, b2, b3) }
+}
+
+#[no_mangle]
+pub extern "C" fn lean_cabi_eval_u64_binop(op_code: u8, a: u64, b: u64) -> u64 {
+    fastcheck_eval_u64_binop(op_code, a, b)
+}
+
+#[no_mangle]
+pub extern "C" fn lean_cabi_step_verdict_consistent(full_ok: u8, compact_ok: u8) -> u8 {
+    unsafe { turbo_spec_step_verdict_consistent(u8::from(full_ok != 0), u8::from(compact_ok != 0)) }
+}
+
+#[no_mangle]
+pub extern "C" fn lean_cabi_matryoshka_tier_router(
+    surv_permille: u64,
+    prune_floor_permille: u64,
+    escalate_band_permille: u64,
+    eps_tier_permille: u64,
+    counterexample_found: u8,
+    burned_at_equal_or_higher_budget: u8,
+) -> u8 {
+    unsafe {
+        turbo_spec_matryoshka_tier_router(
+            surv_permille,
+            prune_floor_permille,
+            escalate_band_permille,
+            eps_tier_permille,
+            u8::from(counterexample_found != 0),
+            u8::from(burned_at_equal_or_higher_budget != 0),
+        )
+    }
+}
+
+pub fn matryoshka_router_code_to_action(code: u8) -> &'static str {
+    match code {
+        1 => "prune_stop",
+        2 => "abstain_escalate",
+        _ => "pass",
+    }
+}
+
 #[inline(always)]
 pub fn verify_tlz1_token(
     is_match: bool,
