@@ -1038,7 +1038,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          ./target/release/turbo-lean --json cache push --project-dir lean --tag turbo-lean-cache --keep 5
+          ./target/release/turbo-lean --json cache push --project-dir lean --tag turbo-lean-cache --keep 5 | tee "$RUNNER_TEMP/publication.json"
+          jq -e '.cas.modules > 0 and .cas.blobs > 0' "$RUNNER_TEMP/publication.json" >/dev/null
 
   # Fail-closed required-check roll-up preserving the exact check name.
   verify:

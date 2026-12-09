@@ -82,6 +82,22 @@ if [[ ! -x "$OUTPUT_DIR/turbo-lean" ]]; then
   export PATH="$(dirname "$compiler"):$PATH"
   "$compiler" --version | grep -F "version $version,"
   (cd "$src/lean" && LEAN_NUM_THREADS=2 lake build LeanSys)
+  if ! command -v cargo >/dev/null; then
+    case "$RUNNER_OS/$RUNNER_ARCH" in
+      Linux/X64) host=x86_64-unknown-linux-gnu; digest=20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c ;;
+      Linux/ARM64) host=aarch64-unknown-linux-gnu; digest=e3853c5a252fca15252d07cb23a1bdd9377a8c6f3efa01531109281ae47f841c ;;
+      macOS/X64) host=x86_64-apple-darwin; digest=9c331076f62b4d0edeae63d9d1c9442d5fe39b37b05025ec8d41c5ed35486496 ;;
+      macOS/ARM64) host=aarch64-apple-darwin; digest=20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5 ;;
+      *) echo "Unsupported Rust cache client platform: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+    esac
+    curl -fsSL --retry 3 "https://static.rust-lang.org/rustup/archive/1.28.2/$host/rustup-init" -o rustup-init
+    if command -v sha256sum >/dev/null; then checksum=(sha256sum); else checksum=(shasum -a 256); fi
+    echo "$digest  rustup-init" | "${checksum[@]}" -c -
+    chmod +x rustup-init
+    export CARGO_HOME="$tmp/cargo" RUSTUP_HOME="$tmp/rustup"
+    ./rustup-init -y --no-modify-path --default-toolchain 1.94.1 --profile minimal
+    export PATH="$CARGO_HOME/bin:$PATH"
+  fi
   export CARGO_TARGET_DIR="$tmp/target"
   (cd "$src" && cargo build --release --locked --jobs 2 --bin turbo-lean)
   install -m 755 "$CARGO_TARGET_DIR/release/turbo-lean" "$OUTPUT_DIR/turbo-lean"
