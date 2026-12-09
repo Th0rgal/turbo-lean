@@ -545,6 +545,22 @@ jobs:
           rm -rf ci-build-artifact
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TRUST_DOMAIN="untrusted"
+          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            TRUST_DOMAIN="trusted"
+          fi
+          ./target/release/turbo-lean --json cache pull --project-dir lean --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
+            || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
+          echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
+
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Import cached .tlpack bundle if present
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -677,6 +693,22 @@ jobs:
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
+
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TRUST_DOMAIN="untrusted"
+          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            TRUST_DOMAIN="trusted"
+          fi
+          ./target/release/turbo-lean --json cache pull --project-dir lean --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
+            || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
+          echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Import cached .tlpack bundle if present
@@ -841,6 +873,21 @@ jobs:
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
+      - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TRUST_DOMAIN="untrusted"
+          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            TRUST_DOMAIN="trusted"
+          fi
+          ./target/release/turbo-lean --json cache pull --project-dir lean --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
+            || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
+          echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
+
       - name: Import cached .tlpack bundle if present
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -880,11 +927,13 @@ jobs:
           command: check
           check-file: lean/TurboLean/Spec.lean
 
-  # I1: GC + .tlpack export & cache save run ONLY on push to refs/heads/main in Th0rgal/turbo-lean strictly after green self-verify-ci + self-verify-pr.
+  # I1: GC + .tlpack export, cache save & rolling Pre-Release push run ONLY on push to refs/heads/main in Th0rgal/turbo-lean strictly after green self-verify-ci + self-verify-pr.
   publish-tlpack:
     needs: [impact, build-core, self-verify-ci, self-verify-pr]
     if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Publish Portable CAS Bundle (.tlpack, main push only)
+    permissions:
+      contents: write
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
@@ -969,6 +1018,13 @@ jobs:
         with:
           path: .turbo-pack
           key: turbo-lean-cas-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean') }}
+
+      - name: Push rolling turbo-lean-cache Pre-Release (main push only)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ./target/release/turbo-lean --json cache push --project-dir lean --tag turbo-lean-cache --keep 5
 
   # Fail-closed required-check roll-up preserving the exact check name.
   verify:
