@@ -174,7 +174,8 @@ pub(crate) const REQUEST_POLICY_KEYS: [&str; 5] = [
     "TURBO_LEAN_ALLOWED_FFI",
 ];
 
-pub(crate) const MCP_RUNTIME_POLICY_KEYS: [&str; 5] = [
+pub(crate) const MCP_RUNTIME_POLICY_KEYS: [&str; 6] = [
+    "TURBO_LEAN_ALLOW_MACRO_CMD",
     "TURBO_LEAN_AUDIT_SPEC_CONFIG",
     "TURBO_LEAN_KERNEL_ENGINE",
     "TURBO_LEAN_TELEMETRY",

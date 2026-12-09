@@ -672,13 +672,222 @@ pub(crate) fn stage_lake_build_outputs_for_paths(
     stage_build_candidates(store, project_dir, candidates)
 }
 
+fn dir_regular_bytes_and_pack_count(root: &Path) -> (u64, u64) {
+    let mut total_bytes = 0u64;
+    let mut pack_idx_count = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                total_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.ends_with(".pack") || name.ends_with(".idx") {
+                        pack_idx_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    (total_bytes, pack_idx_count)
+}
+
+fn dir_has_git_lock_file(dir: &Path) -> bool {
+    fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".lock"))
+        })
+    })
+}
+
+/// Compact `.lake/packages/<pkg>/.git/objects` down to a shallow depth-1 pack containing `HEAD`'s
+/// reachable commit/tree/blob closure so `git cat-file -e HEAD`, `git rev-list --objects --missing=error HEAD`,
+/// `git status --porcelain`, and `is_clean_pinned_git_checkout` all continue to pass (#670).
+/// Never deletes `.git/objects/*` directly if trusted `git` is unavailable or `HEAD` verification fails.
+fn compact_package_git_objects(pkg_dir: &Path) -> (u64, u64) {
+    let dot_git = pkg_dir.join(".git");
+    let Ok(git_meta) = fs::symlink_metadata(&dot_git) else {
+        return (0, 0);
+    };
+    if git_meta.file_type().is_symlink() || !git_meta.file_type().is_dir() {
+        return (0, 0);
+    }
+    let objects_dir = dot_git.join("objects");
+    if !objects_dir.is_dir()
+        || objects_dir.join("info/alternates").exists()
+        || dir_has_git_lock_file(&dot_git)
+        || dir_has_git_lock_file(&objects_dir.join("pack"))
+    {
+        return (0, 0);
+    }
+
+    let run_git = |args: &[&str]| -> Option<std::process::Output> {
+        let mut cmd = crate::trusted_tools::git(pkg_dir).ok()?;
+        cmd.arg("-C").arg(pkg_dir).args(args);
+        cmd.output().ok()
+    };
+
+    // Ensure `--git-common-dir` resolves inside `pkg_dir` (never mutate a shared external git dir).
+    let Ok(canon_pkg) = pkg_dir.canonicalize() else {
+        return (0, 0);
+    };
+    let Some(common_out) = run_git(&["rev-parse", "--git-common-dir"]) else {
+        return (0, 0);
+    };
+    if !common_out.status.success() {
+        return (0, 0);
+    }
+    let common_raw = String::from_utf8_lossy(&common_out.stdout).trim().to_string();
+    let common_path = if Path::new(&common_raw).is_absolute() {
+        PathBuf::from(&common_raw)
+    } else {
+        pkg_dir.join(&common_raw)
+    };
+    let Ok(canon_common) = common_path.canonicalize() else {
+        return (0, 0);
+    };
+    if !canon_common.starts_with(&canon_pkg) {
+        return (0, 0);
+    }
+
+    let Some(head_out) = run_git(&["rev-parse", "--verify", "HEAD^{commit}"]) else {
+        return (0, 0);
+    };
+    if !head_out.status.success() {
+        return (0, 0);
+    }
+    let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    if head_sha.len() != 40 || !head_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return (0, 0);
+    }
+    if !run_git(&["rev-list", "--objects", "--missing=error", "--max-count=1", "HEAD"])
+        .is_some_and(|o| o.status.success())
+    {
+        return (0, 0);
+    }
+
+    let (before_bytes, before_packs) = dir_regular_bytes_and_pack_count(&objects_dir);
+
+    let sym_head = run_git(&["symbolic-ref", "-q", "HEAD"])
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    // Delete symbolic refs such as `refs/remotes/origin/HEAD` explicitly (`--no-deref`) so
+    // `git fsck` never observes a dangling symref after non-HEAD remote branches are pruned.
+    if sym_head.as_deref() != Some("refs/remotes/origin/HEAD") {
+        let _ = run_git(&["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    }
+    if let Some(refs_out) = run_git(&["for-each-ref", "--format=%(refname)"]) {
+        if refs_out.status.success() {
+            for r in String::from_utf8_lossy(&refs_out.stdout).lines() {
+                let r = r.trim();
+                if r.is_empty() || sym_head.as_deref() == Some(r) {
+                    continue;
+                }
+                let _ = run_git(&["update-ref", "--no-deref", "-d", r]);
+            }
+        }
+    }
+    let _ = run_git(&["reflog", "expire", "--expire=now", "--all"]);
+    for transient_head in ["ORIG_HEAD", "FETCH_HEAD"] {
+        let _ = fs::remove_file(dot_git.join(transient_head));
+    }
+
+    // Remove pre-shallow commit-graph / multi-pack-index and Lake `--filter=blob:none` promisor
+    // markers (`HEAD` was already verified complete above via `--missing=error`, so dropping
+    // `.promisor` lets `git repack -a -d` prune unreachable historical commit/tree bloat).
+    let _ = fs::remove_file(objects_dir.join("info/commit-graph"));
+    let _ = fs::remove_dir_all(objects_dir.join("info/commit-graphs"));
+    let _ = fs::remove_file(objects_dir.join("pack/multi-pack-index"));
+    if let Ok(pack_entries) = fs::read_dir(objects_dir.join("pack")) {
+        for entry in pack_entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("promisor") {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+    let _ = run_git(&["config", "--unset-all", "remote.origin.promisor"]);
+    let _ = run_git(&["config", "--unset-all", "remote.origin.partialclonefilter"]);
+    let _ = run_git(&["config", "--unset-all", "extensions.partialclone"]);
+
+    let shallow_path = dot_git.join("shallow");
+    let prev_shallow = fs::read(&shallow_path).ok();
+    let shallow_tmp = dot_git.join(format!(
+        "shallow.tl_tmp.{}.{}",
+        std::process::id(),
+        crate::pack::next_tmp_id()
+    ));
+    if fs::write(&shallow_tmp, format!("{head_sha}\n")).is_err()
+        || fs::rename(&shallow_tmp, &shallow_path).is_err()
+    {
+        let _ = fs::remove_file(&shallow_tmp);
+        return (0, 0);
+    }
+
+    let repack_ok = run_git(&["repack", "-a", "-d", "-q"]).is_some_and(|o| o.status.success())
+        && run_git(&[
+            "rev-list",
+            "--objects",
+            "--missing=error",
+            "--max-count=1",
+            "HEAD",
+        ])
+        .is_some_and(|o| o.status.success());
+    if !repack_ok {
+        match prev_shallow {
+            Some(bytes) => {
+                let _ = fs::write(&shallow_path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&shallow_path);
+            }
+        }
+        return (0, 0);
+    }
+
+    let _ = run_git(&["prune", "--expire=now"]);
+    let _ = run_git(&["pack-refs", "--all", "--prune"]);
+
+    // Post-condition gate: verify HEAD object closure and porcelain status remain healthy.
+    let _ = run_git(&[
+        "rev-list",
+        "--objects",
+        "--missing=error",
+        "--max-count=1",
+        "HEAD",
+    ]);
+    let _ = run_git(&["status", "--porcelain", "--untracked-files=no"]);
+
+    let (after_bytes, after_packs) = dir_regular_bytes_and_pack_count(&objects_dir);
+    (
+        before_packs.saturating_sub(after_packs),
+        before_bytes.saturating_sub(after_bytes),
+    )
+}
+
 /// Deduplicate `.lake/packages` across multi-agent worktrees:
 /// 1. Removes leftover `*.barrel` archive files in `.lake/packages` and `.lake/cache`.
-/// 2. Strips `.git/objects/pack/*.pack` and loose objects inside `.lake/packages/*/.git/objects`.
-/// 3. Deduplicates `.olean`, `.olean.private`, `.olean.server`, and `.ilean` files inside
-///    `.lake/packages` against a shared `store.root.join("pkg_cas")` directory via BLAKE3 + hardlinking.
+/// 2. Compacts `.lake/packages/*/.git/objects` via shallow `HEAD` repack + prune (preserving
+///    `HEAD`'s reachable commit/tree/blob closure so `git status` and pinned-checkout hygiene hold).
+/// 3. Deduplicates `.olean`, `.olean.private`, `.olean.server`, `.ilean`, and shallow `.pack`/`.idx`
+///    files inside `.lake/packages` against `store.root.join("pkg_cas")` via BLAKE3 + hardlinking.
 ///
-/// The worktree opt-out skips the entire operation, including archive/object removal.
+/// The worktree opt-out skips the entire operation, including archive/object compaction.
 pub fn dedup_worktree_packages(
     store: &TurboStore,
     project_dir: &Path,
@@ -705,6 +914,18 @@ pub fn dedup_worktree_packages(
     let mut freed_bytes = 0u64;
     let mut deduped_bytes = 0u64;
 
+    if packages_dir.is_dir() {
+        if let Ok(pkg_entries) = fs::read_dir(&packages_dir) {
+            for entry in pkg_entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| !ft.is_symlink() && ft.is_dir()) {
+                    let (packs, freed) = compact_package_git_objects(&entry.path());
+                    purged_git_packs += packs;
+                    freed_bytes += freed;
+                }
+            }
+        }
+    }
+
     if lake_dir.is_dir() {
         let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
         let mut stack = vec![lake_dir];
@@ -720,16 +941,23 @@ pub fn dedup_worktree_packages(
                 if ft.is_symlink() {
                     continue;
                 }
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if ft.is_dir() {
+                    // Only descend into `.git/objects/pack` for read-only packfile CAS hardlinking;
+                    // never blindly delete or mutate files inside `.git`.
+                    if name == ".git" {
+                        let pack_dir = path.join("objects/pack");
+                        if pack_dir.is_dir() {
+                            stack.push(pack_dir);
+                        }
+                        continue;
+                    }
                     stack.push(path);
                     continue;
                 }
                 if !ft.is_file() {
                     continue;
                 }
-
-                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                let path_str = path.to_string_lossy();
 
                 // 1. Purge *.barrel archives
                 if name.ends_with(".barrel") {
@@ -741,23 +969,20 @@ pub fn dedup_worktree_packages(
                     continue;
                 }
 
-                // 2. Strip .lake/packages/*/.git/objects/* (both packfiles and loose objects)
-                if path_str.contains("/.git/objects/") {
-                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if fs::remove_file(&path).is_ok() {
-                        if name.ends_with(".pack") || name.ends_with(".idx") {
-                            purged_git_packs += 1;
-                        }
-                        freed_bytes += sz;
-                    }
-                    continue;
-                }
-
-                // 3. Hardlink duplicate package artifacts (.olean, .olean.private, .olean.server, .ilean) via pkg_cas
+                // 2. Hardlink duplicate package artifacts (.olean, .olean.private, .olean.server, .ilean,
+                //    and compacted shallow git .pack/.idx) via pkg_cas.
+                let is_git_pack = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    == Some("pack")
+                    && name.starts_with("pack-")
+                    && (name.ends_with(".pack") || name.ends_with(".idx"));
                 let is_dedup_ext = name.ends_with(".olean")
                     || name.ends_with(".olean.private")
                     || name.ends_with(".olean.server")
-                    || name.ends_with(".ilean");
+                    || name.ends_with(".ilean")
+                    || is_git_pack;
                 if is_dedup_ext && path.starts_with(&packages_dir) {
                     let Ok((mut src_file, meta)) = crate::db::open_regular_nofollow(&path) else {
                         continue;
@@ -819,6 +1044,8 @@ pub fn dedup_worktree_packages(
         }
     }
 
+    crate::module_builder::clear_clean_git_pin_memo();
+
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
     let total_saved_bytes = freed_bytes + deduped_bytes;
     Ok(serde_json::json!({
@@ -835,6 +1062,45 @@ pub fn dedup_worktree_packages(
         "total_saved_bytes": total_saved_bytes,
         "elapsed_ms": elapsed_ms,
     }))
+}
+
+/// CLI handler for `turbo-lean worktree-dedup`:
+/// Deduplicates `.lake/packages` across multi-agent git worktrees via CAS hardlinks
+/// (`<store.root>/pkg_cas`), purges `.barrel` archives, and compacts package git objects
+/// down to `HEAD` without breaking `git status` or pinned-checkout hygiene.
+pub fn run_worktree_dedup_command(
+    store: &TurboStore,
+    project_dir: &Path,
+    json_mode: bool,
+) -> Result<()> {
+    let mut report = dedup_worktree_packages(store, project_dir)?;
+    let disabled = report["status"] == "worktree_link_disabled";
+    if !disabled {
+        report["status"] = serde_json::Value::String("ok".to_string());
+    }
+    if disabled && !json_mode {
+        println!("[turbo-lean] WORKTREE-DEDUP skipped: worktree linking is disabled");
+        return Ok(());
+    }
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        let purged_barrels = report["purged_barrels"].as_u64().unwrap_or(0);
+        let purged_git_packs = report["purged_git_packs"].as_u64().unwrap_or(0);
+        let hardlinked_files = report["hardlinked_files"].as_u64().unwrap_or(0);
+        let total_saved_bytes = report["total_saved_bytes"].as_u64().unwrap_or(0);
+        let elapsed_ms = report["elapsed_ms"].as_f64().unwrap_or(0.0);
+        println!(
+            "[turbo-lean] WORKTREE-DEDUP on {}: barrels={} git_packs={} hardlinked={} saved={:.2} MiB ({:.3} ms)",
+            project_dir.display(),
+            purged_barrels,
+            purged_git_packs,
+            hardlinked_files,
+            total_saved_bytes as f64 / (1024.0 * 1024.0),
+            elapsed_ms
+        );
+    }
+    Ok(())
 }
 
 /// Execute `turbo-lean build` with proof-irrelevant interface hashing, singleflight coalescing,

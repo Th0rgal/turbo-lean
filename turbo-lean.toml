@@ -1,4 +1,38 @@
-# turbo-lean repository configuration (`audit-spec` v2.1 Anti-Reward-Hacking Policy)
+# turbo-lean repository configuration (`audit-spec`, rolling CAS `[cache]`, & `[verify]` PR policy)
+
+[cache]
+auto_pull = true
+repo = "Th0rgal/turbo-lean"
+tag = "turbo-lean-cache"
+
+[verify]
+max_mechanical_net_loc = 400
+max_mechanical_files = 12
+# Unioned fail-closed with `cache_sync::IMPLICIT_PROTECTED_PATHS`.
+protected_paths = [
+  "AGENTS.md",
+  "action.yml",
+  "docs/TRUSTED_BASE.md",
+  "roadmap/VALIDATION_CONTRACTS.md",
+  "lean/TurboLean/PolicyGates.lean",
+  "lean/TurboLean/FastCheckCore.lean",
+  "lean/TurboLean/StatementHash.lean",
+  "lean/TurboLean/Inspector.lean",
+  "lean/TurboLean/Assembler.lean",
+  "lean/TurboLean/ZygoteWorker.lean",
+  "lean/TurboLean/ZygoteWorker/KernelAudit.lean",
+  "lean/TurboLean/Proofs/AxiomAudit.lean",
+  "verification/con-leche-bridge/**",
+  "crates/turbo-lean/src/c_abi.rs",
+  "crates/turbo-lean/src/kernel.rs",
+  "crates/turbo-lean/src/receipt.rs",
+  "crates/turbo-lean/src/trusted_tools.rs",
+  "crates/turbo-lean/src/zygote_fork_posix.lean",
+  "crates/turbo-lean/src/cache_sync.rs",
+  "scripts/ci_verify.sh",
+  "scripts/pr_triage.py",
+  "scripts/check_con_leche_bridge_sync.py",
+]
 
 [audit_spec]
 policy = "default"

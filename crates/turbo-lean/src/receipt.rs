@@ -58,6 +58,21 @@ pub struct VerificationReceipt {
     /// attestation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_pure_elab_attestation: Option<String>,
+    /// PR verification trust tier (`"docs_only"`, `"mechanical_only"`, or `"spec_or_tcb_delta"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_tier: Option<String>,
+    /// Protected paths touched relative to `--base` when `[verify] protected_paths` was evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touched_protected_paths: Option<Vec<String>>,
+    /// Anti-slop warning flags emitted during PR verification (bound into `receipt_blake3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slop_flags: Option<Vec<String>>,
+    /// Whether the PR diff qualifies for fast-track auto-merge (bound into `receipt_blake3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge_eligible: Option<bool>,
+    /// Elapsed wall-clock verification duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
     pub files_audited: usize,
     pub theorem_shards: usize,
     pub forbidden_constructs_found: usize,
@@ -372,6 +387,135 @@ fn bind_trust_pure_elab_metadata(
     h.finalize().to_hex().to_string()
 }
 
+fn bind_trust_tier_metadata(
+    base_hash: &str,
+    trust_tier: Option<&str>,
+    touched_protected_paths: Option<&[String]>,
+    elapsed_ms: Option<u64>,
+    slop_flags: Option<&[String]>,
+    auto_merge_eligible: Option<bool>,
+) -> String {
+    if trust_tier.is_none()
+        && touched_protected_paths.is_none()
+        && elapsed_ms.is_none()
+        && slop_flags.is_none()
+        && auto_merge_eligible.is_none()
+    {
+        return base_hash.to_owned();
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-receipt-trust-tier-v1\n");
+    let field = |h: &mut blake3::Hasher, tag: &str, val: Option<&str>| {
+        h.update(tag.as_bytes());
+        match val {
+            None => {
+                h.update(b":none\n");
+            }
+            Some(s) => {
+                h.update(b":some:");
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+                h.update(b"\n");
+            }
+        }
+    };
+    field(&mut h, "base", Some(base_hash));
+    field(&mut h, "trust_tier", trust_tier);
+    if let Some(paths) = touched_protected_paths {
+        h.update(b"touched_protected_paths:");
+        h.update(&(paths.len() as u64).to_le_bytes());
+        h.update(b"\n");
+        for p in paths {
+            field(&mut h, "path", Some(p.as_str()));
+        }
+    } else {
+        h.update(b"touched_protected_paths:none\n");
+    }
+    match elapsed_ms {
+        None => {
+            h.update(b"elapsed_ms:none\n");
+        }
+        Some(ms) => {
+            h.update(b"elapsed_ms:some:");
+            h.update(&ms.to_le_bytes());
+            h.update(b"\n");
+        }
+    }
+    let v1_hash = h.finalize().to_hex().to_string();
+    if slop_flags.is_none() && auto_merge_eligible.is_none() {
+        return v1_hash;
+    }
+    let mut h2 = blake3::Hasher::new();
+    h2.update(b"turbo-lean-receipt-anti-slop-v1\n");
+    field(&mut h2, "base", Some(&v1_hash));
+    if let Some(flags) = slop_flags {
+        h2.update(b"slop_flags:");
+        h2.update(&(flags.len() as u64).to_le_bytes());
+        h2.update(b"\n");
+        for f in flags {
+            field(&mut h2, "flag", Some(f.as_str()));
+        }
+    } else {
+        h2.update(b"slop_flags:none\n");
+    }
+    match auto_merge_eligible {
+        None => {
+            h2.update(b"auto_merge_eligible:none\n");
+        }
+        Some(true) => {
+            h2.update(b"auto_merge_eligible:some:true\n");
+        }
+        Some(false) => {
+            h2.update(b"auto_merge_eligible:some:false\n");
+        }
+    }
+    h2.finalize().to_hex().to_string()
+}
+
+fn validate_trust_tier_fields(
+    trust_tier: Option<&str>,
+    touched_protected_paths: Option<&[String]>,
+    slop_flags: Option<&[String]>,
+    auto_merge_eligible: Option<bool>,
+    label: &str,
+) -> Result<()> {
+    if let Some(tier) = trust_tier {
+        anyhow::ensure!(
+            tier == crate::cache_sync::TRUST_TIER_DOCS_ONLY
+                || tier == crate::cache_sync::TRUST_TIER_MECHANICAL_ONLY
+                || tier == crate::cache_sync::TRUST_TIER_SPEC_OR_TCB_DELTA,
+            "{label} receipt check FAILED: invalid `trust_tier` `{tier}` (expected `docs_only`, `mechanical_only`, or `spec_or_tcb_delta`)"
+        );
+        if matches!(
+            tier,
+            crate::cache_sync::TRUST_TIER_DOCS_ONLY | crate::cache_sync::TRUST_TIER_MECHANICAL_ONLY
+        ) && touched_protected_paths.is_some_and(|p| !p.is_empty())
+        {
+            anyhow::bail!(
+                "{label} receipt check FAILED: `trust_tier` is `{tier}` but `touched_protected_paths` is non-empty"
+            );
+        }
+        if tier != crate::cache_sync::TRUST_TIER_MECHANICAL_ONLY
+            && slop_flags.is_some_and(|f| !f.is_empty())
+        {
+            anyhow::bail!(
+                "{label} receipt check FAILED: `trust_tier` is `{tier}` but `slop_flags` is non-empty"
+            );
+        }
+        if auto_merge_eligible == Some(true) && tier == crate::cache_sync::TRUST_TIER_SPEC_OR_TCB_DELTA {
+            anyhow::bail!(
+                "{label} receipt check FAILED: `auto_merge_eligible` cannot be `true` when `trust_tier` is `spec_or_tcb_delta`"
+            );
+        }
+    }
+    if auto_merge_eligible == Some(true) && slop_flags.is_some_and(|f| !f.is_empty()) {
+        anyhow::bail!(
+            "{label} receipt check FAILED: `auto_merge_eligible` cannot be `true` when `slop_flags` is non-empty"
+        );
+    }
+    Ok(())
+}
+
 fn bind_con_leche_bin_digest(base_hash: &str, bin_digest: Option<&str>) -> String {
     let Some(digest) = bin_digest else {
         return base_hash.to_owned();
@@ -458,10 +602,18 @@ impl VerificationReceipt {
             self.statement_diff_base_tree.as_deref(),
             self.statement_diff_head_tree.as_deref(),
         );
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             self.trust_pure_elab.as_deref(),
             self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
+            self.slop_flags.as_deref(),
+            self.auto_merge_eligible,
         );
         self.active_csimp_digest = Some(digest);
         self.transitive_csimp_posture_digest = norm_posture;
@@ -487,10 +639,18 @@ impl VerificationReceipt {
             self.statement_diff_base_tree.as_deref(),
             self.statement_diff_head_tree.as_deref(),
         );
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             self.trust_pure_elab.as_deref(),
             self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
+            self.slop_flags.as_deref(),
+            self.auto_merge_eligible,
         );
         self.transitive_csimp_posture_digest = Some(norm_posture);
         self.signature_alg = None;
@@ -517,10 +677,18 @@ impl VerificationReceipt {
             base_tree.as_deref(),
             head_tree.as_deref(),
         );
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             self.trust_pure_elab.as_deref(),
             self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
+            self.slop_flags.as_deref(),
+            self.auto_merge_eligible,
         );
         self.statement_diff = Some(statement_diff);
         self.statement_diff_base_tree = base_tree;
@@ -556,9 +724,74 @@ impl VerificationReceipt {
             self.statement_diff_head_tree.as_deref(),
         );
         let note = TRUST_PURE_ELAB_ATTESTATION_NOTE.to_string();
-        self.receipt_blake3 = bind_trust_pure_elab_metadata(&stmt_bound, Some(&norm), Some(&note));
+        let pure_bound = bind_trust_pure_elab_metadata(&stmt_bound, Some(&norm), Some(&note));
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            self.trust_tier.as_deref(),
+            self.touched_protected_paths.as_deref(),
+            self.elapsed_ms,
+            self.slop_flags.as_deref(),
+            self.auto_merge_eligible,
+        );
         self.trust_pure_elab = Some(norm);
         self.trust_pure_elab_attestation = Some(note);
+        self.signature_alg = None;
+        self.ed25519_pubkey = None;
+        self.ed25519_signature = None;
+        Ok(())
+    }
+
+    /// Bind PR verification trust tier (`"docs_only"`, `"mechanical_only"`, or `"spec_or_tcb_delta"`),
+    /// `touched_protected_paths`, `slop_flags`, `auto_merge_eligible`, and `elapsed_ms` into
+    /// `receipt_blake3` before signing.
+    pub fn bind_trust_tier(
+        &mut self,
+        trust_tier: String,
+        mut touched_protected_paths: Vec<String>,
+        mut slop_flags: Vec<String>,
+        auto_merge_eligible: bool,
+        elapsed_ms: u64,
+    ) -> Result<()> {
+        touched_protected_paths.sort();
+        touched_protected_paths.dedup();
+        slop_flags.sort();
+        slop_flags.dedup();
+        validate_trust_tier_fields(
+            Some(trust_tier.as_str()),
+            Some(&touched_protected_paths),
+            Some(&slop_flags),
+            Some(auto_merge_eligible),
+            "Cryptographic",
+        )?;
+        verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
+        let base_hash = self.base_receipt_hash_with_csimp(
+            self.active_csimp_digest.as_deref(),
+            self.transitive_csimp_posture_digest.as_deref(),
+        );
+        let stmt_bound = bind_statement_diff_metadata(
+            &base_hash,
+            self.statement_diff.as_deref(),
+            self.statement_diff_base_tree.as_deref(),
+            self.statement_diff_head_tree.as_deref(),
+        );
+        let pure_bound = bind_trust_pure_elab_metadata(
+            &stmt_bound,
+            self.trust_pure_elab.as_deref(),
+            self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_tier_metadata(
+            &pure_bound,
+            Some(trust_tier.as_str()),
+            Some(&touched_protected_paths),
+            Some(elapsed_ms),
+            Some(&slop_flags),
+            Some(auto_merge_eligible),
+        );
+        self.trust_tier = Some(trust_tier);
+        self.touched_protected_paths = Some(touched_protected_paths);
+        self.slop_flags = Some(slop_flags);
+        self.auto_merge_eligible = Some(auto_merge_eligible);
+        self.elapsed_ms = Some(elapsed_ms);
         self.signature_alg = None;
         self.ed25519_pubkey = None;
         self.ed25519_signature = None;
@@ -740,6 +973,11 @@ pub fn build_verification_receipt_with_full_provenance(
         statement_diff_head_tree: None,
         trust_pure_elab: None,
         trust_pure_elab_attestation: None,
+        trust_tier: None,
+        touched_protected_paths: None,
+        slop_flags: None,
+        auto_merge_eligible: None,
+        elapsed_ms: None,
         files_audited,
         theorem_shards,
         forbidden_constructs_found,
@@ -958,10 +1196,18 @@ fn verify_single_receipt_integrity_and_provenance(
             receipt.statement_diff_base_tree.as_deref(),
             receipt.statement_diff_head_tree.as_deref(),
         );
-        bind_trust_pure_elab_metadata(
+        let pure_bound = bind_trust_pure_elab_metadata(
             &stmt_bound,
             receipt.trust_pure_elab.as_deref(),
             receipt.trust_pure_elab_attestation.as_deref(),
+        );
+        bind_trust_tier_metadata(
+            &pure_bound,
+            receipt.trust_tier.as_deref(),
+            receipt.touched_protected_paths.as_deref(),
+            receipt.elapsed_ms,
+            receipt.slop_flags.as_deref(),
+            receipt.auto_merge_eligible,
         )
     });
     let blake3_matches = expected_blake3_opt
@@ -976,6 +1222,13 @@ fn verify_single_receipt_integrity_and_provenance(
         rev_state,
         blake3_matches,
     ) {
+        validate_trust_tier_fields(
+            receipt.trust_tier.as_deref(),
+            receipt.touched_protected_paths.as_deref(),
+            receipt.slop_flags.as_deref(),
+            receipt.auto_merge_eligible,
+            label,
+        )?;
         return Ok(());
     }
 
@@ -2134,5 +2387,77 @@ open Lean TurboLean.ZygoteWorker
             .unwrap_err()
             .to_string()
             .contains("con_leche_bin_digest"));
+    }
+
+    #[test]
+    fn test_receipt_binds_docs_only_slop_flags_and_auto_merge_eligible() {
+        let mut files = BTreeMap::new();
+        files.insert("Demo/Impl.lean".to_string(), "ih_impl".to_string());
+        let mut rec = build_verification_receipt_with_provenance(
+            "untrusted",
+            "standard",
+            "leanprover/lean4:v4.36.0",
+            None,
+            "proj_ih",
+            "act_pr",
+            1,
+            2,
+            0,
+            files,
+        );
+        rec.bind_trust_tier("docs_only".to_string(), Vec::new(), Vec::new(), true, 17)
+            .unwrap();
+        assert!(verify_receipt_data(&rec, Some("proj_ih"), None).is_ok());
+
+        // Flipping `auto_merge_eligible` or stripping `slop_flags` fails verification.
+        let mut flipped = rec.clone();
+        flipped.auto_merge_eligible = Some(false);
+        assert!(verify_receipt_data(&flipped, Some("proj_ih"), None)
+            .unwrap_err()
+            .to_string()
+            .contains("BLAKE3 integrity check FAILED"));
+
+        let mut stripped = rec.clone();
+        stripped.slop_flags = None;
+        assert!(verify_receipt_data(&stripped, Some("proj_ih"), None)
+            .unwrap_err()
+            .to_string()
+            .contains("BLAKE3 integrity check FAILED"));
+
+        // Mechanical PR with slop_flags rejects `auto_merge_eligible = true` at bind time.
+        let mut rec_slop = build_verification_receipt_with_provenance(
+            "untrusted",
+            "standard",
+            "leanprover/lean4:v4.36.0",
+            None,
+            "proj_ih",
+            "act_pr",
+            1,
+            2,
+            0,
+            BTreeMap::new(),
+        );
+        assert!(rec_slop
+            .bind_trust_tier(
+                "mechanical_only".to_string(),
+                Vec::new(),
+                vec!["lean_escalation:maxHeartbeats:Demo/Impl.lean".to_string()],
+                true,
+                25,
+            )
+            .is_err());
+        rec_slop
+            .bind_trust_tier(
+                "mechanical_only".to_string(),
+                Vec::new(),
+                vec!["lean_escalation:maxHeartbeats:Demo/Impl.lean".to_string()],
+                false,
+                25,
+            )
+            .unwrap();
+        assert!(verify_receipt_data(&rec_slop, Some("proj_ih"), None).is_ok());
+        let mut cleared_slop = rec_slop.clone();
+        cleared_slop.slop_flags = Some(Vec::new());
+        assert!(verify_receipt_data(&cleared_slop, Some("proj_ih"), None).is_err());
     }
 }

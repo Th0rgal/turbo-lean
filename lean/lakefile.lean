@@ -16,7 +16,9 @@ lean_lib «TurboLean» where
     `TurboLean.FastCheckCore,
     `TurboLean.ConLeche,
     `TurboLean.ElabAudit,
+    `TurboLean.ProvedRuns,
     `TurboLean.Proofs.KernelElabProofs,
+    `TurboLean.Proofs.ProvedRunsProofs,
     `TurboLean.Proofs.AxiomAudit,
     `TurboLean.Tests.ZygoteWorkerSplitPin,
     `TurboLean.Tests.KernelAuditCtorIdxTests
@@ -39,6 +41,7 @@ lean_lib «TurboLean» where
     .submodules `TurboLean.ZygoteWorker,
     .one `TurboLean.ConLeche,
     .one `TurboLean.ElabAudit,
+    .one `TurboLean.ProvedRuns,
     .submodules `TurboLean.Proofs,
     .submodules `TurboLean.Tests
   ]

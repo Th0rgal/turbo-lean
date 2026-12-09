@@ -2478,9 +2478,9 @@ use super::*;
 
     #[test]
     fn test_lean_native_core_persistent_worker_sub_millisecond_rpc() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         let has_external_core =
-            crate::superopt_evolve::resolve_optional_lean_native_core_bin().is_some();
+            crate::zygote::resolve_optional_lean_native_core_bin().is_some();
         let warmup = query_lean_native_core_worker("ping", None).unwrap();
         if has_external_core {
             assert_eq!(
@@ -2666,7 +2666,7 @@ use super::*;
             // (a) True theorem `good_refl (a : UInt64) : a = a` sent via `decl_wire` must NEVER
             //     certify a counterexample even if an older binary ignores `decl_wire` and falls
             //     back to `evm_constrained_buggy_prop` (post-RPC `declName` provenance catches it).
-            let good_refl_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+            let good_refl_wire = crate::fast_check::lower_decl_to_lnir_wire(
                 "good_refl",
                 &[("a".to_string(), "UInt64".to_string())],
                 "a",
@@ -2700,7 +2700,7 @@ use super::*;
             //     `v0.5.0` ignores `decl_wire` and evaluates built-in `evm_constrained_buggy_prop`
             //     WITHOUT `"certification": "evalCode"`. Provenance binding MUST reject it
             //     fail-closed with `worker_decl_mismatch` (`certified: false`, `falsePositives: 1`).
-            let collide_decl_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+            let collide_decl_wire = crate::fast_check::lower_decl_to_lnir_wire(
                 "evm_constrained_buggy_prop",
                 &[("a".to_string(), "UInt64".to_string())],
                 "a",
@@ -3909,7 +3909,7 @@ use super::*;
 
     #[test]
     fn test_lean_native_core_worker_nonexistent_bin_fallback() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         // Restores the variable on any exit, a failed assert included.
         let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
         std::env::set_var("LEAN_NATIVE_CORE_BIN", "/nonexistent/lean-native-core");
@@ -3943,7 +3943,7 @@ use super::*;
     fn test_lean_native_core_worker_fail_closed_bin_false_mode0000_bad_wire_and_unknown_method() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
 
         // 1. `/bin/false` is executable, exits immediately with EOF -> must fail closed.
@@ -4006,7 +4006,7 @@ use super::*;
             );
         }
         let (cert_ok, _, cert_json) =
-            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+            crate::fast_check::certify_with_lean_native_core().unwrap();
         assert!(!cert_ok);
         assert_eq!(
             cert_json["overallAssurance"].as_str(),
@@ -4094,12 +4094,12 @@ done
     fn test_lean_native_core_strict_wire_params_eval_cex_and_cert_rules() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
 
         // 1. Structural `LNIR_WIRE_V1` validator accepts Codec.lean short names, valid lowered wires,
         // and JSON-wrapped valid wires, while rejecting malformed wire strings and `A_L0` decls.
-        let valid_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+        let valid_wire = crate::fast_check::lower_decl_to_lnir_wire(
             "buggy_u64_add",
             &[("a".to_string(), "UInt64".to_string())],
             "a + 1",
@@ -4177,7 +4177,7 @@ done
         };
         std::env::set_var("LEAN_NATIVE_CORE_BIN", false_bin);
         let (cert_ok, _, cert_json) =
-            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+            crate::fast_check::certify_with_lean_native_core().unwrap();
         assert!(!cert_ok, "{cert_json}");
         assert_eq!(cert_json["lean_native_certified"].as_bool(), Some(false));
         assert_eq!(
@@ -4212,7 +4212,7 @@ done
         // `test_lean_native_core_absent_from_empty_path_fails_closed` inside an isolated child.)
         std::env::set_var("LEAN_NATIVE_CORE_BIN", "/nonexistent/lean-native-core");
         let (absent_ok, _, absent_json) =
-            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+            crate::fast_check::certify_with_lean_native_core().unwrap();
         assert!(!absent_ok, "{absent_json}");
         assert_eq!(absent_json["lean_native_certified"].as_bool(), Some(false));
         assert_eq!(
@@ -4557,7 +4557,7 @@ for raw in sys.stdin:
         );
         assert_eq!(spoof_decl["result"]["falsePositives"].as_u64(), Some(1));
 
-        let collide_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+        let collide_wire = crate::fast_check::lower_decl_to_lnir_wire(
             "evm_constrained_buggy_prop",
             &[("a".to_string(), "UInt64".to_string())],
             "a",
@@ -4851,7 +4851,7 @@ for raw in sys.stdin:
         std::env::set_var("PATH", &empty_path_dir);
 
         let (absent_ok, _, absent_json) =
-            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+            crate::fast_check::certify_with_lean_native_core().unwrap();
         assert!(!absent_ok, "{absent_json}");
         assert_eq!(absent_json["lean_native_certified"].as_bool(), Some(false));
         assert_eq!(
@@ -4888,10 +4888,9 @@ for raw in sys.stdin:
         );
         assert!(absent_cex["result"]["lean_native_core_bin_digest"].is_null());
 
-        let cluster_res = crate::cluster::auto_fastcheck_decl(
+        let cluster_res = crate::fast_check::cpu_fastcheck_decl(
             "buggy_de_morgan",
             "(a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b)",
-            "auto",
         )
         .unwrap();
         assert_eq!(cluster_res["lean_native_certified"].as_bool(), Some(false));
@@ -7121,8 +7120,13 @@ for raw in sys.stdin:
             let errors = reply["errors"].to_string();
             if reply["ok"] == true {
                 accepted.push(format!("{label}: {reply}"));
-            } else if label != "weak prefix" && !errors.contains("KernelReplay") {
-                // `weak.` options are ignored by Lean, so the normal kernel check rejects that one.
+            } else if label != "weak prefix"
+                && !errors.contains("KernelReplay")
+                && !errors.contains("[TurboLean.KernelGate]")
+            {
+                // `weak.` options are ignored by Lean, so the normal kernel check rejects that one;
+                // non-eval modes reject `run_elab` upfront at `[TurboLean.KernelGate]`, while `eval`
+                // exercises `KernelReplay`.
                 replay_missing.push(format!("{label}: {reply}"));
             }
         }
@@ -10399,7 +10403,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert!(crate::zygote::verifier_provenance_ok(5, 3));
         assert!(!crate::zygote::PINNED_FFI_PACKAGES.is_empty());
         assert_eq!(crate::zygote::REQUEST_POLICY_KEYS.len(), 5);
-        assert_eq!(crate::zygote::MCP_RUNTIME_POLICY_KEYS.len(), 5);
+        assert_eq!(crate::zygote::MCP_RUNTIME_POLICY_KEYS.len(), 6);
         assert_eq!(crate::zygote::MAX_WIRE_LINE_BYTES, 16 * 1024);
         assert_eq!(crate::zygote::IMPORT_UNAVAILABLE_CODE, "zygote_import_unavailable");
 

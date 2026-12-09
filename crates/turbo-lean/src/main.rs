@@ -3,7 +3,7 @@
 //! Modular Architecture:
 //! - [`check`]: Theorem-level & directory-level incremental verification (`turbo-lean check`)
 //! - [`db`]: Machine-wide SQLite WAL coordinator, Singleflight, and hardlinked CAS (`state.db`)
-//! - [`gpu_fastcheck`]: Lean 4 -> CUDA / C++ AST transpiler & Perceus/CUDA fast-check (`turbo-lean fast-check`)
+//! - [`fast_check`]: Local multi-core CPU fast-check, Lean-kernel counterexample certification, and `agent-step` (`turbo-lean fast-check`)
 //! - [`lake_build`]: Lake environment resolution, `/dev/shm` stat-summary cache, and `turbo-lean build`
 //! - [`pack`]: `.tlpack` archive export/import, remote HTTP clients, and delta sync
 //! - [`pr_verify`]: Git tree-aware PR classifier (`turbo-lean pr-verify`) and CI gate (`turbo-lean ci-verify`)
@@ -13,11 +13,11 @@
 //! - [`splitter`]: Stateful AST Command Splitter, Scope Tracker, and Axiom Hygiene Scanner
 //! - [`zygote`]: Persistent Lean 4 Zygote daemon and Prefix-Tree `fork()` Copy-on-Write cache
 
-pub mod accelerators;
+pub mod c_abi;
+pub mod cache_sync;
 mod check;
-pub mod cluster;
 mod db;
-mod gpu_fastcheck;
+pub mod fast_check;
 pub mod kernel;
 mod lake_build;
 pub mod matryoshka;
@@ -31,13 +31,12 @@ pub mod remote_prebuild;
 pub mod server;
 pub mod shm_cache;
 mod splitter;
-pub mod superopt_evolve;
 mod trusted_tools;
 #[cfg(all(test, unix))]
 mod worktree_test_support;
 pub mod zygote;
 
-pub use gpu_fastcheck::*;
+pub use fast_check::*;
 pub use lake_build::*;
 pub use pr_verify::*;
 
@@ -59,7 +58,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "turbo-lean",
-    version,
+    version = env!("TURBO_LEAN_VERSION"),
     about = "High-performance, distributed build, verification, and counterexample tooling for Lean 4"
 )]
 pub(crate) struct Cli {
@@ -99,6 +98,10 @@ pub(crate) struct Cli {
         default_value_t = false
     )]
     no_rebuild_upstream: bool,
+
+    /// Allow `run_cmd`/`run_elab`/`run_meta` inside balanced syntax quotations (`macro ... => \`(...)`, e.g. `Mathlib.Tactic.Linter.MinImports`; also `[hygiene] allow_macro_cmd = true` or `TURBO_LEAN_ALLOW_MACRO_CMD=1`)
+    #[arg(long, global = true, default_value_t = false)]
+    allow_macro_cmd: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -194,37 +197,16 @@ enum Commands {
         #[arg(long)]
         changed_from: Option<String>,
     },
-    /// Run native (leanc -O3 Perceus/FBIP), GPU (CUDA), or Google Cloud TPU v5e (MLIR/XLA) fast counterexample search
+    /// Run local multi-core CPU fast counterexample search with Lean-kernel witness certification
     FastCheck {
-        /// Path to a .lean or .cu fast-check harness
+        /// Path to a `.lean` fast-check file or harness
         file: PathBuf,
-        /// Compute backend selection: `auto` (Law 15 hardware/cluster router), `cpu`, `gpu`, or `tpu`
-        #[arg(long, default_value = "auto")]
+        /// Optional declaration name (`auto` selects the first extractable theorem/lemma)
+        #[arg(long, alias = "transpile-lean")]
+        decl: Option<String>,
+        /// Compute backend (`cpu` or `auto`)
+        #[arg(long, default_value = "cpu")]
         backend: String,
-        /// Force GPU (CUDA) mode
-        #[arg(long, default_value_t = false)]
-        gpu: bool,
-        /// Force Google Cloud TPU v5e (MLIR / XLA / StableHLO) fast-check mode
-        #[arg(long, default_value_t = false)]
-        tpu: bool,
-        /// Transpile a specific Lean 4 theorem declaration (or the last theorem if `--transpile-lean auto`) into a GPU CUDA / C++ counterexample kernel
-        #[arg(long, visible_alias = "decl")]
-        transpile_lean: Option<String>,
-        /// Offload execution to a remote `turbo-lean serve` HTTP endpoint (e.g. http://127.0.0.1:9400)
-        #[arg(long)]
-        remote_http: Option<String>,
-        /// Offload execution to a remote GPU host via SSH (e.g. dgx-spark or th0rgal@100.77.4.93)
-        #[arg(long)]
-        remote_ssh: Option<String>,
-        /// Optional SSH jump host (e.g. agent-core) when using --remote-ssh
-        #[arg(long)]
-        via_jump: Option<String>,
-    },
-    /// Inspect local & federated multi-server cluster status, Law 15 route selection, and Lean C-ABI vs Rust speed audit
-    ClusterStatus {
-        /// Run the empirical Lean 4 C-ABI (`@[export]`) vs Rust speed audit (1M iterations)
-        #[arg(long, default_value_t = false)]
-        bench_cabi: bool,
     },
     /// Show live machine-wide CAS, SQLite WAL, and Singleflight status
     Status,
@@ -485,6 +467,17 @@ enum Commands {
         /// fail closed when the `.olean` is missing, stale or tampered
         #[arg(long)]
         kernel: bool,
+        /// Enforce `--proved-runs` executable reachability from `main`/`@[export]`/`certs/`
+        /// across `@[csimp]`, `@[implemented_by]`, and compiled LCNF/IR (with line-locked
+        /// `TRUSTED.md` pins for reachable runtime boundaries, module-wide `0 sorryAx` /
+        /// `0 native_decide` / `0 trustCompiler` across all declarations, universal extensional
+        /// `twins` lint, and in-process `TurboLean.ProvedRuns.verifyProvedRunsCertificate`)
+        #[arg(long)]
+        proved_runs: bool,
+        /// Explicit path to a line-locked `TRUSTED.md` waiver manifest for `--proved-runs`
+        /// (defaults to `<project_root>/TRUSTED.md` when present)
+        #[arg(long)]
+        trusted_manifest: Option<PathBuf>,
     },
     #[command(
         about = "Source-level human spec card: contract surface, syntactic refs, hygiene, and audit witnesses"
@@ -521,17 +514,11 @@ enum Commands {
         #[arg(long)]
         verify_determinism: bool,
     },
-    /// Deduplicate .lake/packages across multi-agent git worktrees via CAS hardlinks and purge .barrel/.git bloat
+    /// Deduplicate .lake/packages across multi-agent git worktrees via CAS hardlinks and compact .git packs preserving HEAD
     WorktreeDedup {
         /// Path to the Lean project root
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
-    },
-    /// List or test configured tactic & SIMD accelerators (built-in and external plugins)
-    Accelerators {
-        /// Optional Lean project directory to load .turbo-lean/accelerators.json or turbo-lean.toml
-        #[arg(long)]
-        project_dir: Option<PathBuf>,
     },
     /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio with token-compacting diagnostics & live /dev/shm agent analytics
     Mcp {
@@ -590,7 +577,11 @@ enum Commands {
         #[arg(long)]
         allow_dirty: bool,
     },
-    SuperoptEvolve(superopt_evolve::SuperoptEvolveArgs),
+    /// Rolling GitHub Pre-Release portable CAS sync (`cache push` / `cache pull`)
+    Cache {
+        #[command(subcommand)]
+        command: cache_sync::CacheCommands,
+    },
 }
 
 #[derive(Subcommand)]
@@ -959,7 +950,6 @@ fn run(cli: Cli) -> Result<()> {
             project_dir, file, ..
         } => (project_dir.as_deref().or_else(|| file.parent()), true),
         Commands::Mcp { project_dir }
-        | Commands::Accelerators { project_dir }
         | Commands::Gc { project_dir, .. } => (project_dir.as_deref(), true),
         _ => (None, true),
     };
@@ -1135,6 +1125,8 @@ fn run(cli: Cli) -> Result<()> {
             "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
             splitter::TRUSTED_PURE_ELAB_ENV,
             "TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG",
+            splitter::ALLOW_MACRO_CMD_ENV,
+            splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV,
         ] {
             std::env::remove_var(key);
         }
@@ -1178,6 +1170,19 @@ fn run(cli: Cli) -> Result<()> {
     std::env::remove_var(splitter::TRUSTED_PURE_ELAB_ENV);
     std::env::remove_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG");
     std::env::remove_var("TURBO_LEAN_PURE_ELAB_TRUST");
+    let allow_macro_cmd_from_config =
+        std::env::var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV).as_deref() == Ok("1");
+    if allow_macro_cmd_from_config && dir.is_none() {
+        std::env::remove_var(splitter::ALLOW_MACRO_CMD_ENV);
+        std::env::remove_var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV);
+    }
+    if cli.allow_macro_cmd {
+        std::env::set_var(splitter::ALLOW_MACRO_CMD_ENV, "1");
+        std::env::set_var(splitter::CLI_ALLOW_MACRO_CMD_ENV, "1");
+        std::env::remove_var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV);
+    } else {
+        std::env::remove_var(splitter::CLI_ALLOW_MACRO_CMD_ENV);
+    }
     if impl_by_from_config && dir.is_none() {
         std::env::remove_var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
         std::env::remove_var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY_FROM_CONFIG");
@@ -1206,13 +1211,13 @@ fn run(cli: Cli) -> Result<()> {
     let mut config_kernel_setting: Option<String> = None;
     if let Some(ref dir) = dir {
         let config = splitter::read_project_config(dir, rev)?.unwrap_or_default();
-        config_kernel_setting = accelerators::toml_value(&config, "kernel", "engine")
+        config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
             .map(|v| shm_cache::unquote_toml_scalar(&v));
         if rev.is_some()
             || std::env::var_os("TURBO_LEAN_ALLOWED_CSIMP").is_none()
             || csimp_from_config
         {
-            let allow = accelerators::toml_string_array(&config, "csimp", "allow");
+            let allow = shm_cache::toml_string_array(&config, "csimp", "allow");
             std::env::set_var(
                 "TURBO_LEAN_ALLOWED_CSIMP",
                 allow.unwrap_or_default().join(","),
@@ -1223,7 +1228,7 @@ fn run(cli: Cli) -> Result<()> {
             || std::env::var_os("TURBO_LEAN_ALLOWED_UNSAFE").is_none()
             || unsafe_from_config
         {
-            let allow = accelerators::toml_string_array(&config, "unsafe", "allow");
+            let allow = shm_cache::toml_string_array(&config, "unsafe", "allow");
             std::env::set_var(
                 "TURBO_LEAN_ALLOWED_UNSAFE",
                 allow.unwrap_or_default().join(","),
@@ -1234,7 +1239,7 @@ fn run(cli: Cli) -> Result<()> {
             || std::env::var_os("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY").is_none()
             || impl_by_from_config
         {
-            let allow = accelerators::toml_string_array(&config, "implemented_by", "allow");
+            let allow = shm_cache::toml_string_array(&config, "implemented_by", "allow");
             std::env::set_var(
                 "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY",
                 allow.unwrap_or_default().join(","),
@@ -1245,7 +1250,7 @@ fn run(cli: Cli) -> Result<()> {
         {
             // `[ffi] allow = ["Module=decl=c_symbol", ...]`: root-package `@[extern]` opaques the
             // project declares as trusted FFI, admitted by the kernel gate like pinned FFI packages.
-            let allow = accelerators::toml_string_array(&config, "ffi", "allow");
+            let allow = shm_cache::toml_string_array(&config, "ffi", "allow");
             std::env::set_var("TURBO_LEAN_ALLOWED_FFI", allow.unwrap_or_default().join(","));
             std::env::set_var("TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG", "1");
         }
@@ -1255,7 +1260,7 @@ fn run(cli: Cli) -> Result<()> {
         {
             // `[host_effects] trust = ["Mathlib.Tactic.Says", ...]`: clean git-pinned dependency
             // modules whose host reads the project declares harmless to their `.olean`.
-            let trust = accelerators::toml_string_array(&config, "host_effects", "trust");
+            let trust = shm_cache::toml_string_array(&config, "host_effects", "trust");
             std::env::set_var(
                 splitter::TRUSTED_HOST_EFFECTS_ENV,
                 trust.unwrap_or_default().join(","),
@@ -1267,24 +1272,45 @@ fn run(cli: Cli) -> Result<()> {
             Commands::PrVerify { mode, .. } if mode == "untrusted"
         );
         if pr_verify_untrusted {
-            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab`.
+            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab` and `--allow-macro-cmd`.
             std::env::set_var(splitter::TRUSTED_PURE_ELAB_ENV, "");
             std::env::set_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG", "1");
+            std::env::remove_var(splitter::ALLOW_MACRO_CMD_ENV);
+            std::env::remove_var(splitter::CLI_ALLOW_MACRO_CMD_ENV);
+            std::env::set_var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV, "1");
         } else {
             // `[host_effects] trust_pure_elab = ["Verity.Macro.*", ...]`: config-only pure
             // elaborator/macro module allowlist (base-pinned in `pr-verify`; never inherited from
             // caller env; still subject to mandatory defense-in-depth).
             let trust_pure =
-                accelerators::toml_string_array(&config, "host_effects", "trust_pure_elab");
+                shm_cache::toml_string_array(&config, "host_effects", "trust_pure_elab");
             std::env::set_var(
                 splitter::TRUSTED_PURE_ELAB_ENV,
                 trust_pure.unwrap_or_default().join(","),
             );
             std::env::set_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG", "1");
+            if !cli.allow_macro_cmd
+                && (rev.is_some()
+                    || std::env::var_os(splitter::ALLOW_MACRO_CMD_ENV).is_none()
+                    || allow_macro_cmd_from_config)
+            {
+                let cfg_allow_macro =
+                    shm_cache::toml_value(&config, "hygiene", "allow_macro_cmd")
+                        .map(|v| shm_cache::unquote_toml_scalar(&v))
+                        .is_some_and(|v| {
+                            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                        });
+                if cfg_allow_macro {
+                    std::env::set_var(splitter::ALLOW_MACRO_CMD_ENV, "1");
+                } else {
+                    std::env::remove_var(splitter::ALLOW_MACRO_CMD_ENV);
+                }
+                std::env::set_var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV, "1");
+            }
         }
         if rev.is_some() || std::env::var_os(splitter::ALLOWED_AXIOMS_ENV).is_none() || from_cfg_env
         {
-            let allow = accelerators::toml_string_array(&config, "axioms", "allow");
+            let allow = shm_cache::toml_string_array(&config, "axioms", "allow");
             std::env::set_var(
                 splitter::ALLOWED_AXIOMS_ENV,
                 allow.unwrap_or_default().join(","),
@@ -1294,14 +1320,14 @@ fn run(cli: Cli) -> Result<()> {
         if rev.is_some() || std::env::var_os(splitter::EXCLUDE_ENV).is_none() || exclude_from_config
         {
             let cfg_excludes =
-                accelerators::toml_string_array(&config, "project", "exclude").unwrap_or_default();
+                shm_cache::toml_string_array(&config, "project", "exclude").unwrap_or_default();
             let merged = splitter::configured_exclude_patterns(&cfg_excludes);
             std::env::set_var(splitter::EXCLUDE_ENV, merged.join(","));
             std::env::set_var(splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
         }
         let timeout_secs = match &cli.command {
             Commands::Check { timeout, .. } if *timeout > 0 => Some(*timeout),
-            _ => accelerators::toml_value(&config, "zygote", "timeout_secs")
+            _ => shm_cache::toml_value(&config, "zygote", "timeout_secs")
                 .and_then(|v| v.parse::<u64>().ok()),
         };
         if let Some(secs) = timeout_secs {
@@ -1315,13 +1341,13 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         if std::env::var_os("TURBO_LEAN_DAEMON_IDLE_SECS").is_none() {
-            if let Some(secs) = accelerators::toml_value(&config, "zygote", "idle_ttl_secs") {
+            if let Some(secs) = shm_cache::toml_value(&config, "zygote", "idle_ttl_secs") {
                 let secs: u64 = secs.parse()?;
                 std::env::set_var("TURBO_LEAN_DAEMON_IDLE_SECS", secs.to_string());
             }
         }
         if std::env::var_os("TURBO_LEAN_MODULE_TIMEOUT_SECS").is_none() {
-            if let Some(secs) = accelerators::toml_value(&config, "build", "module_timeout_secs") {
+            if let Some(secs) = shm_cache::toml_value(&config, "build", "module_timeout_secs") {
                 let secs: u64 = secs.parse()?;
                 if secs > 0 {
                     std::env::set_var("TURBO_LEAN_MODULE_TIMEOUT_SECS", secs.to_string());
@@ -1398,12 +1424,6 @@ fn run(cli: Cli) -> Result<()> {
             (Some(path), None) => lake_build::run_impact_command(cli.json, path, project_dir, rev),
         };
     }
-    if let Commands::ClusterStatus { bench_cabi } = cli.command {
-        return cluster::run_cluster_status_command(bench_cabi, cli.json);
-    }
-    if let Commands::Accelerators { ref project_dir } = cli.command {
-        return accelerators::run_accelerators_command(project_dir.as_deref(), cli.json);
-    }
     if let Commands::Mcp { ref project_dir } = cli.command {
         return mcp::run_mcp_stdio_server(project_dir.as_deref(), cli.cache_dir.as_deref());
     }
@@ -1419,9 +1439,11 @@ fn run(cli: Cli) -> Result<()> {
         ref forbid_decl_kinds,
         require_nonempty,
         kernel,
+        proved_runs,
+        ref trusted_manifest,
     } = cli.command
     {
-        return gpu_fastcheck::run_audit_spec_command_with_options(
+        return fast_check::run_audit_spec_command_with_proved_runs(
             files,
             decl.as_deref(),
             cli.json,
@@ -1431,6 +1453,8 @@ fn run(cli: Cli) -> Result<()> {
             forbid_decl_kinds,
             require_nonempty,
             kernel,
+            proved_runs,
+            trusted_manifest.as_deref(),
         );
     }
     if let Commands::SpecCard {
@@ -1441,7 +1465,7 @@ fn run(cli: Cli) -> Result<()> {
         public_only,
     } = cli.command
     {
-        return gpu_fastcheck::run_spec_card_command(
+        return fast_check::run_spec_card_command(
             files,
             decl.as_deref(),
             cli.json,
@@ -1513,17 +1537,6 @@ fn run(cli: Cli) -> Result<()> {
             require_signature,
         );
     }
-    if let Commands::FastCheck {
-        ref file,
-        gpu,
-        transpile_lean: None,
-        remote_http: Some(ref http_url),
-        ..
-    } = cli.command
-    {
-        return gpu_fastcheck::run_fast_check_remote_http_stateless(cli.json, file, gpu, http_url);
-    }
-
     let resolved_cache_root = cli
         .cache_dir
         .clone()
@@ -1546,7 +1559,7 @@ fn run(cli: Cli) -> Result<()> {
         low_memory,
     } = cli.command
     {
-        if let Some(out_json) = gpu_fastcheck::try_stateless_agent_step_cex(
+        if let Some(out_json) = fast_check::try_stateless_agent_step_cex(
             file,
             decl.as_deref(),
             project_dir.as_deref(),
@@ -1916,7 +1929,23 @@ fn run(cli: Cli) -> Result<()> {
     // per request, which is what actually bounds it.
     module_builder::reset_lake_inputs_tag_memo();
 
+    if matches!(
+        &cli.command,
+        Commands::Build { .. }
+            | Commands::Check { .. }
+            | Commands::CiVerify { base: Some(_), .. }
+            | Commands::PrVerify { .. }
+    ) {
+        if let Some(ref ap_dir) = dir {
+            let ap_untrusted = matches!(&cli.command, Commands::Build { trust_domain, .. } if trust_domain.starts_with("untrusted"))
+                || matches!(&cli.command, Commands::CiVerify { mode, .. } | Commands::PrVerify { mode, .. } if mode == "untrusted");
+            cache_sync::maybe_auto_pull_on_cold_build(&mut store, ap_dir, rev, false, ap_untrusted);
+        }
+    }
+
     match cli.command {
+        Commands::Cache { command } => cache_sync::run_cache_command(&mut store, cli.json, command),
+
         Commands::Build {
             targets,
             project_dir,
@@ -2057,39 +2086,15 @@ fn run(cli: Cli) -> Result<()> {
 
         Commands::FastCheck {
             file,
+            decl,
             backend,
-            gpu,
-            tpu,
-            transpile_lean,
-            remote_http,
-            remote_ssh,
-            via_jump,
         } => {
-            let effective_tpu = tpu || backend.eq_ignore_ascii_case("tpu");
-            let effective_gpu = gpu || backend.eq_ignore_ascii_case("gpu");
-            std::env::set_var("TURBO_LEAN_FASTCHECK_BACKEND", &backend);
-            if effective_tpu {
-                gpu_fastcheck::run_tpu_fast_check(
-                    &mut store,
-                    cli.json,
-                    &file,
-                    transpile_lean.as_deref(),
-                )
-            } else {
-                gpu_fastcheck::run_fast_check_command(
-                    &mut store,
-                    cli.json,
-                    file,
-                    effective_gpu,
-                    transpile_lean,
-                    remote_http,
-                    remote_ssh,
-                    via_jump,
-                )
+            if !matches!(backend.trim().to_ascii_lowercase().as_str(), "cpu" | "auto") {
+                anyhow::bail!(
+                    "Unsupported fast-check backend `{backend}` (only local multi-core `cpu` / `auto` is supported)"
+                );
             }
-        }
-        Commands::ClusterStatus { bench_cabi } => {
-            cluster::run_cluster_status_command(bench_cabi, cli.json)
+            fast_check::run_fast_check_command(&mut store, cli.json, file, decl)
         }
 
         Commands::Status => {
@@ -2326,7 +2331,7 @@ fn run(cli: Cli) -> Result<()> {
             decl,
             project_dir,
             low_memory,
-        } => gpu_fastcheck::run_agent_step_command(
+        } => fast_check::run_agent_step_command(
             &mut store,
             &file,
             decl.as_deref(),
@@ -2344,7 +2349,9 @@ fn run(cli: Cli) -> Result<()> {
             forbid_decl_kinds,
             require_nonempty,
             kernel,
-        } => gpu_fastcheck::run_audit_spec_command_with_options(
+            proved_runs,
+            trusted_manifest,
+        } => fast_check::run_audit_spec_command_with_proved_runs(
             &files,
             decl.as_deref(),
             cli.json,
@@ -2354,6 +2361,8 @@ fn run(cli: Cli) -> Result<()> {
             &forbid_decl_kinds,
             require_nonempty,
             kernel,
+            proved_runs,
+            trusted_manifest.as_deref(),
         ),
 
         Commands::SpecCard {
@@ -2362,7 +2371,7 @@ fn run(cli: Cli) -> Result<()> {
             policy,
             config,
             public_only,
-        } => gpu_fastcheck::run_spec_card_command(
+        } => fast_check::run_spec_card_command(
             &files,
             decl.as_deref(),
             cli.json,
@@ -2619,11 +2628,7 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::WorktreeDedup { project_dir } => {
-            accelerators::run_worktree_dedup_command(&store, &project_dir, cli.json)
-        }
-
-        Commands::Accelerators { project_dir } => {
-            accelerators::run_accelerators_command(project_dir.as_deref(), cli.json)
+            lake_build::run_worktree_dedup_command(&store, &project_dir, cli.json)
         }
 
         Commands::Mcp { project_dir } => {
@@ -2636,10 +2641,6 @@ fn run(cli: Cli) -> Result<()> {
             action,
             project_dir,
         } => mcp::run_telemetry_command(&action, project_dir.as_deref(), cli.json),
-
-        Commands::SuperoptEvolve(args) => {
-            superopt_evolve::run_superopt_evolve_command(&mut store, cli.json, args)
-        }
 
         Commands::Daemon { .. } => unreachable!("handled before opening SQLite store"),
         Commands::RemotePrebuild { .. } => unreachable!("handled before opening SQLite store"),

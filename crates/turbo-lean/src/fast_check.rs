@@ -1,14 +1,25 @@
-//! GPU & CPU FastCheck counterexample runner and Lean 4 Prop -> CUDA transpiler.
+//! Local multi-core CPU FastCheck counterexample runner, Lean-kernel witness certification,
+//! and unified Stage 0 -> Stage 1 -> Stage 2 `agent-step` verification funnel.
 
-pub use crate::cluster::c_abi;
+pub use crate::c_abi;
 
 #[path = "audit_spec.rs"]
-mod audit_spec;
+pub mod audit_spec;
 pub use audit_spec::*;
 
 #[path = "spec_card.rs"]
-mod spec_card;
+pub mod spec_card;
 pub use spec_card::run_spec_card_command;
+
+#[path = "fast_check_synth.rs"]
+pub mod fast_check_synth;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Instant;
 
 fn parse_metric_between(line: &str, prefix: &str, suffix: &str) -> Option<f64> {
     let rest = &line[line.find(prefix)? + prefix.len()..];
@@ -74,14 +85,6 @@ pub fn parse_gpu_fastcheck_output(
     })
 }
 
-// ============================================================================
-// Season 2 — Automatic Lean 4 `Theorem/Prop` -> CUDA C++ Counterexample Transpiler
-// ============================================================================
-
-use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranspiledParam {
@@ -90,21 +93,6 @@ pub struct TranspiledParam {
     pub cuda_type: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TranspiledCudaKernel {
-    pub decl_name: String,
-    pub params: Vec<TranspiledParam>,
-    pub lhs_lean: String,
-    pub rhs_lean: String,
-    pub lhs_cuda_expr: String,
-    pub rhs_cuda_expr: String,
-    pub preconditions_cuda: Vec<String>,
-    pub cuda_source: String,
-    #[serde(default)]
-    pub metal_source: String,
-    #[serde(default)]
-    pub lean_source: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterexampleWitness {
@@ -692,52 +680,6 @@ impl ScalarBinOp {
         }
     }
 
-    fn emit_cuda_call(self, l: &str, r: &str, is_nat: bool) -> String {
-        match self {
-            Self::Gt => Self::Lt.emit_cuda_call(r, l, is_nat),
-            Self::Ge => Self::Le.emit_cuda_call(r, l, is_nat),
-            Self::Ne => format!("(!{})", Self::Eq.emit_cuda_call(l, r, is_nat)),
-            Self::BoolAnd => format!("(({}) && ({}))", l, r),
-            Self::BoolOr => format!("(({}) || ({}))", l, r),
-            Self::ShlNat => format!("lean_shl_nat({}, {})", l, r),
-            Self::ShrNat => format!("lean_shr_nat({}, {})", l, r),
-            Self::Min if !is_nat => format!("yul_min({}, {})", l, r),
-            _ => {
-                let fn_name = match (is_nat, self) {
-                    (true, Self::Add) => "nat_add",
-                    (true, Self::Sub) => "nat_sub",
-                    (true, Self::Mul) => "nat_mul",
-                    (true, Self::Div) => "nat_div",
-                    (true, Self::Mod) => "nat_mod",
-                    (true, Self::BitAnd) => "nat_land",
-                    (true, Self::BitOr) => "nat_lor",
-                    (true, Self::BitXor) => "nat_xor",
-                    (true, Self::Shl) => "nat_shl",
-                    (true, Self::Shr) => "nat_shr",
-                    (true, Self::Min) => "nat_min",
-                    (true, Self::Max) => "nat_max",
-                    (true, Self::Eq) => "nat_eq",
-                    (true, Self::Lt) => "nat_lt",
-                    (true, Self::Le) => "nat_le",
-                    (false, Self::Add) => "lean_add",
-                    (false, Self::Sub) => "lean_sub",
-                    (false, Self::Mul) => "lean_mul",
-                    (false, Self::Div) => "lean_div",
-                    (false, Self::Mod) => "lean_mod",
-                    (false, Self::BitAnd) => "lean_bitand",
-                    (false, Self::BitOr) => "lean_bitor",
-                    (false, Self::BitXor) => "lean_bitxor",
-                    (false, Self::Shl) => "lean_shl",
-                    (false, Self::Shr) => "lean_shr",
-                    (false, Self::Eq) => "lean_eq",
-                    (false, Self::Lt) => "lean_lt",
-                    _ => "lean_le",
-                };
-                format!("{}({}, {})", fn_name, l, r)
-            }
-        }
-    }
-
     fn lnir_op_and_swap(self) -> Option<(&'static str, bool)> {
         match self {
             Self::Add => Some(("B_add", false)),
@@ -932,213 +874,6 @@ fn is_nat_valued_expr(expr: &LeanExpr) -> bool {
     }
 }
 
-fn emit_cuda_expr_with_mode(expr: &LeanExpr, is_nat_ctx: bool) -> Result<String> {
-    if let Some(qname) = flatten_qualified_name(expr) {
-        if let Some((prefix, short)) = qname.rsplit_once('.') {
-            match classify_qualified_const(prefix, short) {
-                ResolvedConstLookup::Const(QualifiedConst::Word256Zero) => {
-                    return Ok("u256_zero()".to_string());
-                }
-                ResolvedConstLookup::Const(QualifiedConst::Word256One) => {
-                    return Ok("u256_one()".to_string());
-                }
-                ResolvedConstLookup::Const(QualifiedConst::Word256Max) => {
-                    return Ok("u256_max()".to_string());
-                }
-                ResolvedConstLookup::Const(
-                    QualifiedConst::NatZero | QualifiedConst::ScalarZero,
-                ) => return Ok("0ULL".to_string()),
-                ResolvedConstLookup::Const(QualifiedConst::NatOne) => {
-                    return Ok("1ULL".to_string());
-                }
-                ResolvedConstLookup::Const(QualifiedConst::ScalarOne) => {
-                    return Ok("(1ULL & SCALAR_MASK)".to_string());
-                }
-                ResolvedConstLookup::UnsupportedQualified => {
-                    bail!("Unsupported constant `{}`", qname);
-                }
-                ResolvedConstLookup::NotConst => {}
-            }
-        } else {
-            return Ok(qname);
-        }
-    }
-
-    match expr {
-        LeanExpr::Ident(name) => Ok(name.clone()),
-        LeanExpr::Number(n) => Ok(format!("{}ULL", n)),
-        LeanExpr::Member(base, field) => {
-            let b = emit_cuda_expr_with_mode(base, false)?;
-            match field.as_str() {
-                "1" | "fst" => Ok(format!("({}).fst", b)),
-                "2" | "snd" => Ok(format!("({}).snd", b)),
-                "w0" | "w1" | "w2" | "w3" => Ok(format!("({}).{}", b, field)),
-                "val" | "toNat" => Ok(format!("lean_to_nat({})", b)),
-                other => bail!("Unsupported field projection `.{}` on `{}`", other, b),
-            }
-        }
-        LeanExpr::AnonCtor(items) => {
-            if items.len() != 4 {
-                bail!(
-                    "Expected 4 limbs in `Word256` constructor `⟨w0, w1, w2, w3⟩`, got {}",
-                    items.len()
-                );
-            }
-            let c_items = items
-                .iter()
-                .map(|it| emit_cuda_expr_with_mode(it, false))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(format!("make_u256({})", c_items.join(", ")))
-        }
-        LeanExpr::Tuple(items) => {
-            if items.len() != 2 {
-                bail!(
-                    "Expected 2-tuple `(fst, snd)`, got {} elements",
-                    items.len()
-                );
-            }
-            Ok(format!(
-                "make_u256_bool_pair({}, {})",
-                emit_cuda_expr_with_mode(&items[0], false)?,
-                emit_cuda_expr_with_mode(&items[1], false)?
-            ))
-        }
-        LeanExpr::IfThenElse(c, t, e) => Ok(format!(
-            "(({}) ? ({}) : ({}))",
-            emit_cuda_expr_with_mode(c, false)?,
-            emit_cuda_expr_with_mode(t, is_nat_ctx)?,
-            emit_cuda_expr_with_mode(e, is_nat_ctx)?
-        )),
-        LeanExpr::Unary(op, inner) => {
-            let un_op = classify_unary_op(op)
-                .ok_or_else(|| anyhow::anyhow!("Unsupported unary operator `{}`", op))?;
-            let sub_nat = !matches!(un_op, ScalarUnaryOp::BoolNot)
-                && (is_nat_ctx || is_nat_valued_expr(inner));
-            let ic = emit_cuda_expr_with_mode(inner, sub_nat)?;
-            match un_op {
-                ScalarUnaryOp::BitNot => Ok(format!("lean_bitnot({})", ic)),
-                ScalarUnaryOp::BoolNot => Ok(format!("(!({}))", ic)),
-                ScalarUnaryOp::Neg => Ok(if sub_nat {
-                    "0ULL".to_string()
-                } else {
-                    format!("lean_neg({})", ic)
-                }),
-            }
-        }
-        LeanExpr::Binary(op, lhs, rhs) => {
-            let bin_op = ScalarBinOp::from_infix(op)
-                .ok_or_else(|| anyhow::anyhow!("Unsupported binary operator `{}`", op))?;
-            let sub_nat = (!matches!(bin_op, ScalarBinOp::BoolAnd | ScalarBinOp::BoolOr)
-                && is_nat_ctx)
-                || is_nat_valued_expr(lhs)
-                || is_nat_valued_expr(rhs);
-            let l = emit_cuda_expr_with_mode(lhs, sub_nat)?;
-            let r = emit_cuda_expr_with_mode(rhs, sub_nat)?;
-            Ok(bin_op.emit_cuda_call(&l, &r, sub_nat))
-        }
-        LeanExpr::App(head, args) => {
-            let fname = flatten_qualified_name(head).ok_or_else(|| {
-                anyhow::anyhow!("Unsupported higher-order function head `{:?}`", head)
-            })?;
-            let resolved = if let Some((prefix, short)) = fname.rsplit_once('.') {
-                if prefix == "Nat" {
-                    classify_nat_call(short, args.len()).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Unsupported qualified `Nat` function `{}` with {} arguments",
-                            fname,
-                            args.len()
-                        )
-                    })?
-                } else if prefix == "BitVec" {
-                    classify_bitvec_call(short, args.len()).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Unsupported qualified `BitVec` function `{}` with {} arguments",
-                            fname,
-                            args.len()
-                        )
-                    })?
-                } else if is_word256_prefix(prefix) {
-                    classify_word256_or_unqualified_call(short, args.len(), is_nat_ctx, false)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Unsupported Lean function `{}` with {} arguments",
-                                fname,
-                                args.len()
-                            )
-                        })?
-                } else {
-                    bail!("Unsupported qualified function `{}`", fname);
-                }
-            } else {
-                classify_word256_or_unqualified_call(&fname, args.len(), is_nat_ctx, false)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "Unsupported Lean function `{}` with {} arguments",
-                            fname,
-                            args.len()
-                        )
-                    })?
-            };
-            match resolved {
-                ResolvedCallOp::NatSucc => Ok(format!(
-                    "nat_succ({})",
-                    emit_cuda_expr_with_mode(&args[0], true)?
-                )),
-                ResolvedCallOp::NatPred => Ok(format!(
-                    "nat_pred({})",
-                    emit_cuda_expr_with_mode(&args[0], true)?
-                )),
-                ResolvedCallOp::Succ => {
-                    let a0 = emit_cuda_expr_with_mode(&args[0], is_nat_ctx)?;
-                    Ok(if is_nat_ctx {
-                        format!("nat_succ({})", a0)
-                    } else {
-                        format!("lean_add({}, 1ULL)", a0)
-                    })
-                }
-                ResolvedCallOp::Unary(ScalarUnaryOp::BitNot) => Ok(format!(
-                    "lean_bitnot({})",
-                    emit_cuda_expr_with_mode(&args[0], false)?
-                )),
-                ResolvedCallOp::Unary(_) => bail!("Unsupported unary call `{}`", fname),
-                ResolvedCallOp::Binary {
-                    op,
-                    lhs_nat,
-                    rhs_nat,
-                    eval_nat,
-                } => {
-                    let l = emit_cuda_expr_with_mode(&args[0], lhs_nat)?;
-                    let r = emit_cuda_expr_with_mode(&args[1], rhs_nat)?;
-                    Ok(op.emit_cuda_call(&l, &r, eval_nat))
-                }
-                ResolvedCallOp::Word256CudaFn(c_fn) => {
-                    let c_args = args
-                        .iter()
-                        .map(|a| emit_cuda_expr_with_mode(a, is_nat_ctx))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(format!("{}({})", c_fn, c_args.join(", ")))
-                }
-            }
-        }
-    }
-}
-
-fn classify_binder_cuda_type(lean_ty: &str) -> Option<&'static str> {
-    match classify_stage1_param_kind(lean_ty)? {
-        Stage1ParamKind::U256 => Some("u256"),
-        Stage1ParamKind::U64
-        | Stage1ParamKind::BitVec64
-        | Stage1ParamKind::Nat
-        | Stage1ParamKind::U32
-        | Stage1ParamKind::BitVec32
-        | Stage1ParamKind::U16
-        | Stage1ParamKind::BitVec16
-        | Stage1ParamKind::U8
-        | Stage1ParamKind::BitVec8 => Some("uint64_t"),
-        Stage1ParamKind::Bool => Some("bool"),
-        Stage1ParamKind::StorageKey | Stage1ParamKind::ContractState => None,
-    }
-}
 
 fn strip_hypothesis_binder_name(s: &str) -> &str {
     let mut trimmed = s.trim();
@@ -1239,29 +974,6 @@ fn collect_expr_bound_vars(
     }
 }
 
-fn depends_transitively_on(
-    vars: &std::collections::HashSet<String>,
-    target: &str,
-    subst_deps: &std::collections::HashMap<String, std::collections::HashSet<String>>,
-) -> bool {
-    let mut stack: Vec<&str> = vars.iter().map(|s| s.as_str()).collect();
-    let mut visited = std::collections::HashSet::new();
-    while let Some(cur) = stack.pop() {
-        if cur == target {
-            return true;
-        }
-        if !visited.insert(cur) {
-            continue;
-        }
-        if let Some(next_set) = subst_deps.get(cur) {
-            for nxt in next_set {
-                stack.push(nxt.as_str());
-            }
-        }
-    }
-    false
-}
-
 fn split_equality_ast(expr: &LeanExpr) -> Option<(&LeanExpr, &LeanExpr)> {
     match expr {
         LeanExpr::Binary(op, l, r) if op == "=" || op == "==" => Some((l, r)),
@@ -1278,1117 +990,8 @@ fn split_equality_ast(expr: &LeanExpr) -> Option<(&LeanExpr, &LeanExpr)> {
     }
 }
 
-fn emit_cuda_rhs_for_param(expr: &LeanExpr, cuda_type: &str, is_nat: bool) -> Result<String> {
-    let raw = emit_cuda_expr_with_mode(expr, is_nat)?;
-    if cuda_type == "u256" && matches!(expr, LeanExpr::Number(_)) {
-        Ok(format!("u256_from_u64({})", raw))
-    } else {
-        Ok(raw)
-    }
-}
 
-/// Transpile a Lean 4 `theorem` or `lemma` declaration over `Word256` / `UInt256` / `BitVec 256` / `Nat` / `UInt64`
-/// into a self-contained CUDA C++ (`__global__` kernel + CPU fallback) counterexample search program.
-pub fn transpile_lean_theorem_to_cuda(
-    lean_src: &str,
-    decl_name: Option<&str>,
-) -> Result<TranspiledCudaKernel> {
-    let extracted = extract_lean_theorem(lean_src, decl_name)?;
-
-    let mut params = Vec::new();
-    let mut raw_hyp_exprs = Vec::new();
-    let mut binder_hyps = Vec::new();
-
-    for (names, ty) in &extracted.binders {
-        if let Some(cuda_ty) = classify_binder_cuda_type(ty) {
-            for name in names {
-                params.push(TranspiledParam {
-                    name: name.clone(),
-                    lean_type: ty.clone(),
-                    cuda_type: cuda_ty.to_string(),
-                });
-            }
-        } else if let Ok(cond_expr) = parse_lean_expr_str(ty) {
-            binder_hyps.push(cond_expr);
-        }
-    }
-
-    let mut scalar_dom: Option<ScalarEvalDomain> = None;
-    for p in &params {
-        if let Some(d) = classify_stage1_param_kind(&p.lean_type).and_then(|pk| pk.scalar_domain())
-        {
-            if let Some(prev) = scalar_dom {
-                if prev != d {
-                    bail!(
-                        "Mixed scalar binder domains (`{:?}` vs `{:?}`) require per-binder masking; abstaining from single-mask CUDA transpilation",
-                        prev,
-                        d
-                    );
-                }
-            } else {
-                scalar_dom = Some(d);
-            }
-        }
-    }
-    let root_is_nat = scalar_dom.is_some_and(|d| d.is_nat);
-    for cond_expr in binder_hyps {
-        if emit_cuda_expr_with_mode(&cond_expr, root_is_nat).is_ok() {
-            flatten_conjunctions(cond_expr, &mut raw_hyp_exprs);
-        }
-    }
-
-    let imp_segments = split_top_level_implications(&extracted.prop_str);
-    let conclusion_str = imp_segments
-        .last()
-        .ok_or_else(|| anyhow::anyhow!("Empty theorem proposition in `{}`", extracted.name))?;
-
-    for pre_str in &imp_segments[..imp_segments.len().saturating_sub(1)] {
-        let stripped = strip_hypothesis_binder_name(pre_str);
-        let pre_expr = parse_lean_expr_str(stripped)?;
-        flatten_conjunctions(pre_expr, &mut raw_hyp_exprs);
-    }
-
-    let param_map: std::collections::HashMap<&str, &TranspiledParam> =
-        params.iter().map(|p| (p.name.as_str(), p)).collect();
-    let param_names: std::collections::HashSet<&str> = param_map.keys().copied().collect();
-
-    let mut preconditions_cuda = Vec::new();
-    let mut remaining_preconditions_cuda = Vec::new();
-    let mut subst_exprs: Vec<(String, String)> = Vec::new();
-    let mut subst_deps: std::collections::HashMap<String, std::collections::HashSet<String>> =
-        std::collections::HashMap::new();
-
-    for hyp_expr in &raw_hyp_exprs {
-        let cond_cuda = emit_cuda_expr_with_mode(hyp_expr, root_is_nat)?;
-        preconditions_cuda.push(cond_cuda.clone());
-
-        let mut substituted = false;
-        if let Some((lhs_e, rhs_e)) = split_equality_ast(hyp_expr) {
-            let candidates = [(lhs_e, rhs_e), (rhs_e, lhs_e)];
-            for (target_e, val_e) in candidates {
-                if let LeanExpr::Ident(target_name) = target_e {
-                    if let Some(p_info) = param_map.get(target_name.as_str()) {
-                        if !subst_deps.contains_key(target_name) {
-                            let mut rhs_vars = std::collections::HashSet::new();
-                            if collect_expr_bound_vars(val_e, &param_names, &mut rhs_vars)
-                                && !rhs_vars.contains(target_name)
-                                && !depends_transitively_on(&rhs_vars, target_name, &subst_deps)
-                            {
-                                if let Ok(rhs_cuda) = emit_cuda_rhs_for_param(
-                                    val_e,
-                                    &p_info.cuda_type,
-                                    p_info.lean_type.trim() == "Nat",
-                                ) {
-                                    subst_deps.insert(target_name.clone(), rhs_vars);
-                                    subst_exprs.push((target_name.clone(), rhs_cuda));
-                                    substituted = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !substituted {
-            remaining_preconditions_cuda.push(cond_cuda);
-        }
-    }
-
-    // Topologically order equality substitutions so dependencies are assigned before dependents
-    let mut ordered_substs: Vec<(String, String)> = Vec::with_capacity(subst_exprs.len());
-    let mut emitted_subst: std::collections::HashSet<String> = std::collections::HashSet::new();
-    while ordered_substs.len() < subst_exprs.len() {
-        let mut progress = false;
-        for (p_name, rhs_c) in &subst_exprs {
-            if emitted_subst.contains(p_name) {
-                continue;
-            }
-            let ready = subst_deps
-                .get(p_name)
-                .map(|deps| {
-                    deps.iter()
-                        .all(|d| !subst_deps.contains_key(d) || emitted_subst.contains(d))
-                })
-                .unwrap_or(true);
-            if ready {
-                emitted_subst.insert(p_name.clone());
-                ordered_substs.push((p_name.clone(), rhs_c.clone()));
-                progress = true;
-            }
-        }
-        if !progress {
-            for (p_name, rhs_c) in &subst_exprs {
-                if emitted_subst.insert(p_name.clone()) {
-                    ordered_substs.push((p_name.clone(), rhs_c.clone()));
-                }
-            }
-            break;
-        }
-    }
-
-    let (lhs_lean, rhs_lean, is_ne) = if let Some((l, r, ne)) = split_top_level_eq(conclusion_str) {
-        (l, r, ne)
-    } else {
-        (conclusion_str.clone(), "true".to_string(), false)
-    };
-
-    let lhs_ast = parse_lean_expr_str(&lhs_lean)?;
-    let rhs_ast = parse_lean_expr_str(&rhs_lean)?;
-    let eq_is_nat = scalar_dom.is_some_and(|d| d.is_nat)
-        || is_nat_valued_expr(&lhs_ast)
-        || is_nat_valued_expr(&rhs_ast);
-    let lhs_cuda_expr = emit_cuda_expr_with_mode(&lhs_ast, eq_is_nat)?;
-    let rhs_cuda_expr = if is_ne {
-        bail!("Top-level inequality conclusion not yet supported as equality target")
-    } else {
-        emit_cuda_expr_with_mode(&rhs_ast, eq_is_nat)?
-    };
-
-    let (cuda_source, metal_source) = generate_cuda_fastcheck_source(
-        &extracted.name,
-        &params,
-        &ordered_substs,
-        &remaining_preconditions_cuda,
-        !preconditions_cuda.is_empty(),
-        &lhs_cuda_expr,
-        &rhs_cuda_expr,
-    );
-
-    Ok(TranspiledCudaKernel {
-        decl_name: extracted.name,
-        params,
-        lhs_lean,
-        rhs_lean,
-        lhs_cuda_expr,
-        rhs_cuda_expr,
-        preconditions_cuda,
-        cuda_source,
-        metal_source,
-        lean_source: lean_src.to_string(),
-    })
-}
-
-pub fn generate_cuda_fastcheck_source(
-    decl_name: &str,
-    params: &[TranspiledParam],
-    equality_substs: &[(String, String)],
-    preconditions: &[String],
-    has_any_hypotheses: bool,
-    lhs_cuda: &str,
-    rhs_cuda: &str,
-) -> (String, String) {
-    let subst_names: std::collections::HashSet<&str> =
-        equality_substs.iter().map(|(n, _)| n.as_str()).collect();
-
-    let mut param_gen_lines = String::new();
-    let mut host_witness_init_lines = String::new();
-    let mut host_witness_format_lines = String::new();
-
-    for (idx, p) in params.iter().enumerate() {
-        if subst_names.contains(p.name.as_str()) {
-            param_gen_lines.push_str(&format!("        {} {};\n", p.cuda_type, p.name));
-            host_witness_init_lines.push_str(&format!("        {} {};\n", p.cuda_type, p.name));
-        } else {
-            let gen_call = match p.cuda_type.as_str() {
-                "u256" => format!("gen_u256_param(idx, seed, {}ULL)", idx),
-                "uint64_t" => match p.lean_type.trim() {
-                    "UInt8" | "BitVec 8" => {
-                        format!("(gen_u256_param(idx, seed, {}ULL).w0 & 0xFFULL)", idx)
-                    }
-                    "UInt16" | "BitVec 16" => {
-                        format!("(gen_u256_param(idx, seed, {}ULL).w0 & 0xFFFFULL)", idx)
-                    }
-                    "UInt32" | "BitVec 32" | "Nat" => {
-                        format!("(gen_u256_param(idx, seed, {}ULL).w0 & 0xFFFFFFFFULL)", idx)
-                    }
-                    _ => format!("gen_u256_param(idx, seed, {}ULL).w0", idx),
-                },
-                "bool" => format!(
-                    "((gen_u256_param(idx, seed, {}ULL).w0 & 1ULL) != 0ULL)",
-                    idx
-                ),
-                _ => format!("gen_u256_param(idx, seed, {}ULL)", idx),
-            };
-            param_gen_lines.push_str(&format!(
-                "        {} {} = {};\n",
-                p.cuda_type, p.name, gen_call
-            ));
-            host_witness_init_lines.push_str(&format!(
-                "        {} {} = {};\n",
-                p.cuda_type,
-                p.name,
-                gen_call.replace("idx,", "ce_idx,")
-            ));
-        }
-        host_witness_format_lines.push_str(&format!(
-            "        char buf_{}[128];\n        format_val({}, buf_{}, sizeof(buf_{}));\n",
-            idx, p.name, idx, idx
-        ));
-    }
-
-    for (p_name, rhs_expr) in equality_substs {
-        let assign_line = format!("        {} = {};\n", p_name, rhs_expr);
-        param_gen_lines.push_str(&assign_line);
-        host_witness_init_lines.push_str(&assign_line);
-    }
-
-    let host_witness_lines = format!("{}{}", host_witness_init_lines, host_witness_format_lines);
-
-    let mut precond_guard = String::new();
-    for pre in preconditions {
-        precond_guard.push_str(&format!("        if (!({})) active_check = false;\n", pre));
-    }
-
-    let mut json_bindings = String::new();
-    for (idx, p) in params.iter().enumerate() {
-        if idx > 0 {
-            json_bindings.push_str(", ");
-        }
-        json_bindings.push_str(&format!("[\\\"{}\\\", \\\"%s\\\"]", p.name));
-    }
-    let mut json_binding_args = String::new();
-    for idx in 0..params.len() {
-        json_binding_args.push_str(&format!(", buf_{}", idx));
-    }
-    let has_hyp_c = if has_any_hypotheses { "true" } else { "false" };
-    let (scalar_mask_c, scalar_bits_c) = if params
-        .iter()
-        .any(|p| matches!(p.lean_type.trim(), "UInt8" | "BitVec 8"))
-    {
-        ("0xFFULL", "8ULL")
-    } else if params
-        .iter()
-        .any(|p| matches!(p.lean_type.trim(), "UInt16" | "BitVec 16"))
-    {
-        ("0xFFFFULL", "16ULL")
-    } else if params
-        .iter()
-        .any(|p| matches!(p.lean_type.trim(), "UInt32" | "BitVec 32"))
-    {
-        ("0xFFFFFFFFULL", "32ULL")
-    } else {
-        ("0xFFFFFFFFFFFFFFFFULL", "64ULL")
-    };
-    let is_nat_c = if params.iter().any(|p| p.lean_type.trim() == "Nat") {
-        "1"
-    } else {
-        "0"
-    };
-    let is_bitvec_c = if params.iter().any(|p| {
-        matches!(
-            p.lean_type.trim(),
-            "BitVec 8" | "BitVec 16" | "BitVec 32" | "BitVec 64"
-        )
-    }) {
-        "1"
-    } else {
-        "0"
-    };
-    let neq_cuda = if lhs_cuda.contains("nat_")
-        || rhs_cuda.contains("nat_")
-        || lhs_cuda.contains("lean_to_nat(")
-        || rhs_cuda.contains("lean_to_nat(")
-    {
-        "!nat_eq(lhs_val, rhs_val)"
-    } else {
-        "!lean_eq(lhs_val, rhs_val)"
-    };
-
-    let step_source = format!(
-        r#"struct u256 {{ uint64_t w0, w1, w2, w3; }};
-struct u256_bool_pair {{ u256 fst; bool snd; }};
-
-HD u256 make_u256(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {{ return {{w0, w1, w2, w3}}; }}
-HD u256_bool_pair make_u256_bool_pair(const u256& f, bool s) {{ return {{f, s}}; }}
-HD u256 u256_zero() {{ return make_u256(0ULL, 0ULL, 0ULL, 0ULL); }}
-HD u256 u256_one()  {{ return make_u256(1ULL, 0ULL, 0ULL, 0ULL); }}
-HD u256 u256_max()  {{ return make_u256(~0ULL, ~0ULL, ~0ULL, ~0ULL); }}
-HD u256 u256_from_u64(uint64_t x) {{ return make_u256(x, 0ULL, 0ULL, 0ULL); }}
-
-HD bool lean_eq(const u256& a, const u256& b) {{ return ((a.w0 ^ b.w0) | (a.w1 ^ b.w1) | (a.w2 ^ b.w2) | (a.w3 ^ b.w3)) == 0ULL; }}
-HD bool lean_eq(uint64_t a, uint64_t b) {{ return IS_NAT ? (a == b) : ((a & SCALAR_MASK) == (b & SCALAR_MASK)); }}
-HD bool lean_eq(bool a, bool b) {{ return a == b; }}
-HD bool lean_eq(const u256_bool_pair& a, const u256_bool_pair& b) {{ return lean_eq(a.fst, b.fst) && (a.snd == b.snd); }}
-HD bool lean_eq(const u256& a, uint64_t b) {{ return lean_eq(a, u256_from_u64(b)); }}
-HD bool lean_eq(uint64_t a, const u256& b) {{ return lean_eq(u256_from_u64(a), b); }}
-
-HD bool lean_lt(const u256& a, const u256& b) {{
-    if (a.w3 != b.w3) return a.w3 < b.w3;
-    if (a.w2 != b.w2) return a.w2 < b.w2;
-    if (a.w1 != b.w1) return a.w1 < b.w1;
-    return a.w0 < b.w0;
-}}
-HD bool lean_lt(uint64_t a, uint64_t b) {{ return IS_NAT ? (a < b) : ((a & SCALAR_MASK) < (b & SCALAR_MASK)); }}
-HD bool lean_le(const u256& a, const u256& b) {{ return !lean_lt(b, a); }}
-HD bool lean_le(uint64_t a, uint64_t b) {{ return IS_NAT ? (a <= b) : ((a & SCALAR_MASK) <= (b & SCALAR_MASK)); }}
-
-HD u256 lean_bitand(const u256& a, const u256& b) {{ return make_u256(a.w0 & b.w0, a.w1 & b.w1, a.w2 & b.w2, a.w3 & b.w3); }}
-HD uint64_t lean_bitand(uint64_t a, uint64_t b) {{ return (a & b) & SCALAR_MASK; }}
-HD u256 lean_bitor(const u256& a, const u256& b) {{ return make_u256(a.w0 | b.w0, a.w1 | b.w1, a.w2 | b.w2, a.w3 | b.w3); }}
-HD uint64_t lean_bitor(uint64_t a, uint64_t b) {{ return (a | b) & SCALAR_MASK; }}
-HD u256 lean_bitxor(const u256& a, const u256& b) {{ return make_u256(a.w0 ^ b.w0, a.w1 ^ b.w1, a.w2 ^ b.w2, a.w3 ^ b.w3); }}
-HD uint64_t lean_bitxor(uint64_t a, uint64_t b) {{ return (a ^ b) & SCALAR_MASK; }}
-HD u256 lean_bitnot(const u256& a) {{ return make_u256(~a.w0, ~a.w1, ~a.w2, ~a.w3); }}
-HD uint64_t lean_bitnot(uint64_t a) {{ return (~a) & SCALAR_MASK; }}
-HD uint64_t lean_neg(uint64_t a) {{ return IS_NAT ? 0ULL : ((0ULL - (a & SCALAR_MASK)) & SCALAR_MASK); }}
-HD u256 u256_bit_set_mask(const u256& x, const u256& mask) {{ return lean_bitor(x, mask); }}
-HD u256 u256_bit_clear_mask(const u256& x, const u256& mask) {{ return lean_bitand(x, lean_bitnot(mask)); }}
-HD u256 u256_bit_flip_mask(const u256& x, const u256& mask) {{ return lean_bitxor(x, mask); }}
-HD u256 u256_bit_mux(const u256& mask, const u256& a, const u256& b) {{ return lean_bitor(lean_bitand(a, mask), lean_bitand(b, lean_bitnot(mask))); }}
-HD u256 u256_bit_maj(const u256& a, const u256& b, const u256& c) {{ return lean_bitor(lean_bitand(a, b), lean_bitor(lean_bitand(b, c), lean_bitand(a, c))); }}
-HD u256 u256_bit_parity(const u256& a, const u256& b, const u256& c) {{ return lean_bitxor(lean_bitxor(a, b), c); }}
-
-HD u256_bool_pair u256_add_with_carry(const u256& a, const u256& b) {{
-    uint64_t aw[4] = {{a.w0, a.w1, a.w2, a.w3}}, bw[4] = {{b.w0, b.w1, b.w2, b.w3}}, sw[4];
-    uint64_t c = 0ULL;
-    for (int i = 0; i < 4; i++) {{
-        uint64_t s1 = aw[i] + bw[i];
-        uint64_t s2 = s1 + c;
-        sw[i] = s2;
-        c = (s1 < aw[i] || s2 < s1) ? 1ULL : 0ULL;
-    }}
-    return make_u256_bool_pair(make_u256(sw[0], sw[1], sw[2], sw[3]), c != 0ULL);
-}}
-
-HD u256_bool_pair u256_sub_with_borrow(const u256& a, const u256& b) {{
-    uint64_t aw[4] = {{a.w0, a.w1, a.w2, a.w3}}, bw[4] = {{b.w0, b.w1, b.w2, b.w3}}, dw[4];
-    uint64_t br = 0ULL;
-    for (int i = 0; i < 4; i++) {{
-        uint64_t d1 = aw[i] - bw[i];
-        uint64_t d2 = d1 - br;
-        dw[i] = d2;
-        br = (aw[i] < bw[i] || d1 < br) ? 1ULL : 0ULL;
-    }}
-    return make_u256_bool_pair(make_u256(dw[0], dw[1], dw[2], dw[3]), br != 0ULL);
-}}
-
-HD uint64_t nat_succ(uint64_t a) {{
-    if (a == ~0ULL) {{ mark_nat_overflow(); return 0ULL; }}
-    return a + 1ULL;
-}}
-HD uint64_t nat_pred(uint64_t a) {{ return a == 0ULL ? 0ULL : (a - 1ULL); }}
-HD uint64_t nat_add(uint64_t a, uint64_t b) {{
-    if (a > (~0ULL - b)) {{ mark_nat_overflow(); return 0ULL; }}
-    return a + b;
-}}
-HD uint64_t nat_sub(uint64_t a, uint64_t b) {{ return (a >= b) ? (a - b) : 0ULL; }}
-HD uint64_t nat_mul(uint64_t a, uint64_t b) {{
-    if (MUL_OVERFLOWS(a, b)) {{ mark_nat_overflow(); return 0ULL; }}
-    return a * b;
-}}
-HD uint64_t nat_div(uint64_t a, uint64_t b) {{ return b == 0ULL ? 0ULL : (a / b); }}
-HD uint64_t nat_mod(uint64_t a, uint64_t b) {{ return b == 0ULL ? a : (a % b); }}
-HD uint64_t nat_shl(uint64_t a, uint64_t b) {{
-    if (a == 0ULL || b == 0ULL) return a;
-    if (b >= 64ULL || (a >> (64ULL - b)) != 0ULL) {{ mark_nat_overflow(); return 0ULL; }}
-    return a << b;
-}}
-HD uint64_t nat_shr(uint64_t a, uint64_t b) {{ return (b >= 64ULL) ? 0ULL : (a >> b); }}
-HD bool nat_eq(uint64_t a, uint64_t b) {{ return a == b; }}
-HD bool nat_lt(uint64_t a, uint64_t b) {{ return a < b; }}
-HD bool nat_le(uint64_t a, uint64_t b) {{ return a <= b; }}
-HD uint64_t nat_min(uint64_t a, uint64_t b) {{ return a <= b ? a : b; }}
-HD uint64_t nat_max(uint64_t a, uint64_t b) {{ return a >= b ? a : b; }}
-HD uint64_t nat_land(uint64_t a, uint64_t b) {{ return a & b; }}
-HD uint64_t nat_lor(uint64_t a, uint64_t b) {{ return a | b; }}
-HD uint64_t nat_xor(uint64_t a, uint64_t b) {{ return a ^ b; }}
-HD uint64_t lean_shl_nat(uint64_t a, uint64_t b) {{
-    return (b >= SCALAR_BITS) ? 0ULL : (((a & SCALAR_MASK) << b) & SCALAR_MASK);
-}}
-HD uint64_t lean_shr_nat(uint64_t a, uint64_t b) {{
-    return (b >= SCALAR_BITS) ? 0ULL : (((a & SCALAR_MASK) >> b) & SCALAR_MASK);
-}}
-HD u256 lean_add(const u256& a, const u256& b) {{ return u256_add_with_carry(a, b).fst; }}
-HD uint64_t lean_add(uint64_t a, uint64_t b) {{ return IS_NAT ? nat_add(a, b) : (((a & SCALAR_MASK) + (b & SCALAR_MASK)) & SCALAR_MASK); }}
-HD u256 lean_add(const u256& a, uint64_t b) {{ return u256_add_with_carry(a, u256_from_u64(b)).fst; }}
-HD u256 lean_sub(const u256& a, const u256& b) {{ return u256_sub_with_borrow(a, b).fst; }}
-HD uint64_t lean_sub(uint64_t a, uint64_t b) {{ return IS_NAT ? nat_sub(a, b) : (((a & SCALAR_MASK) - (b & SCALAR_MASK)) & SCALAR_MASK); }}
-HD u256 lean_sub(const u256& a, uint64_t b) {{ return u256_sub_with_borrow(a, u256_from_u64(b)).fst; }}
-HD u256 lean_mul(const u256& a, const u256& b) {{ return make_u256(a.w0 * b.w0, 0ULL, 0ULL, 0ULL); }}
-HD uint64_t lean_mul(uint64_t a, uint64_t b) {{ return IS_NAT ? nat_mul(a, b) : (((a & SCALAR_MASK) * (b & SCALAR_MASK)) & SCALAR_MASK); }}
-HD uint64_t lean_div(uint64_t a, uint64_t b) {{ uint64_t bm = b & SCALAR_MASK; return bm == 0 ? 0ULL : (((a & SCALAR_MASK) / bm) & SCALAR_MASK); }}
-HD uint64_t lean_mod(uint64_t a, uint64_t b) {{ uint64_t am = a & SCALAR_MASK, bm = b & SCALAR_MASK; return bm == 0 ? am : ((am % bm) & SCALAR_MASK); }}
-HD uint64_t lean_shl(uint64_t a, uint64_t b) {{ return IS_NAT ? nat_shl(a, b) : (IS_BITVEC ? lean_shl_nat(a, b) : (((a & SCALAR_MASK) << (b % SCALAR_BITS)) & SCALAR_MASK)); }}
-HD uint64_t lean_shr(uint64_t a, uint64_t b) {{ return IS_NAT ? nat_shr(a, b) : (IS_BITVEC ? lean_shr_nat(a, b) : (((a & SCALAR_MASK) >> (b % SCALAR_BITS)) & SCALAR_MASK)); }}
-HD uint64_t lean_to_nat(uint64_t a) {{ return IS_NAT ? a : (a & SCALAR_MASK); }}
-HD uint64_t lean_to_nat(const u256& a) {{
-    if (a.w1 != 0ULL || a.w2 != 0ULL || a.w3 != 0ULL) {{ mark_nat_overflow(); return 0ULL; }}
-    return a.w0;
-}}
-
-HD u256 lean_shl(const u256& a, uint64_t b) {{
-    if (b >= 256ULL) return u256_zero();
-    uint64_t aw[4] = {{a.w0, a.w1, a.w2, a.w3}}, rw[4] = {{0ULL, 0ULL, 0ULL, 0ULL}};
-    uint64_t ws = b >> 6ULL, bs = b & 63ULL;
-    for (int i = 0; i < 4; i++) {{
-        if ((uint64_t)i >= ws) {{
-            uint64_t lo = aw[i - (int)ws] << bs;
-            uint64_t hi = (bs > 0ULL && (uint64_t)i > ws) ? (aw[i - (int)ws - 1] >> (64ULL - bs)) : 0ULL;
-            rw[i] = lo | hi;
-        }}
-    }}
-    return make_u256(rw[0], rw[1], rw[2], rw[3]);
-}}
-HD u256 lean_shl(const u256& a, const u256& b) {{
-    return (b.w1 != 0ULL || b.w2 != 0ULL || b.w3 != 0ULL) ? u256_zero() : lean_shl(a, b.w0);
-}}
-HD u256 lean_shl_nat(const u256& a, uint64_t b) {{ return lean_shl(a, b); }}
-HD u256 lean_shl_nat(const u256& a, const u256& b) {{ return lean_shl(a, b); }}
-HD u256 lean_shr(const u256& a, uint64_t b) {{
-    if (b >= 256ULL) return u256_zero();
-    uint64_t aw[4] = {{a.w0, a.w1, a.w2, a.w3}}, rw[4] = {{0ULL, 0ULL, 0ULL, 0ULL}};
-    uint64_t ws = b >> 6ULL, bs = b & 63ULL;
-    for (int i = 0; i < 4; i++) {{
-        if ((uint64_t)i + ws < 4ULL) {{
-            uint64_t lo = aw[i + (int)ws] >> bs;
-            uint64_t hi = (bs > 0ULL && (uint64_t)i + ws + 1ULL < 4ULL) ? (aw[i + (int)ws + 1] << (64ULL - bs)) : 0ULL;
-            rw[i] = lo | hi;
-        }}
-    }}
-    return make_u256(rw[0], rw[1], rw[2], rw[3]);
-}}
-HD u256 lean_shr(const u256& a, const u256& b) {{
-    return (b.w1 != 0ULL || b.w2 != 0ULL || b.w3 != 0ULL) ? u256_zero() : lean_shr(a, b.w0);
-}}
-HD u256 lean_shr_nat(const u256& a, uint64_t b) {{ return lean_shr(a, b); }}
-HD u256 lean_shr_nat(const u256& a, const u256& b) {{ return lean_shr(a, b); }}
-
-HD u256 packHalves(uint64_t lo0, uint64_t lo1, uint64_t hi0, uint64_t hi1) {{
-    return make_u256(lo0, lo1, hi0, hi1);
-}}
-HD u256 unpackLo128(const u256& s) {{ return make_u256(s.w0, s.w1, 0ULL, 0ULL); }}
-HD u256 unpackHi128(const u256& s) {{ return make_u256(s.w2, s.w3, 0ULL, 0ULL); }}
-HD u256 mask128(const u256& s)     {{ return make_u256(s.w0, s.w1, 0ULL, 0ULL); }}
-HD u256 yul_min(const u256& a, const u256& b) {{ return lean_lt(b, a) ? b : a; }}
-HD u256 u256_mul_div_down_val(const u256& x, const u256& y, const u256& d) {{
-    if (d.w0 == 0ULL) return u256_zero();
-    return make_u256((x.w0 * y.w0) / d.w0, 0ULL, 0ULL, 0ULL);
-}}
-HD u256 u256_mul_div_up_val(const u256& x, const u256& y, const u256& d) {{
-    if (d.w0 == 0ULL) return u256_zero();
-    return make_u256((x.w0 * y.w0 + (d.w0 - 1ULL)) / d.w0, 0ULL, 0ULL, 0ULL);
-}}
-
-HD uint64_t splitmix64_stateless(uint64_t x) {{
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
-}}
-
-HD u256 boundary_u256(uint64_t slot) {{
-    switch (slot & 15ULL) {{
-        case 0:  return u256_zero();
-        case 1:  return u256_one();
-        case 2:  return u256_max();
-        case 3:  return make_u256(0xFFFFFFFFFFFFFFFEULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL);
-        case 4:  return make_u256(0x5555555555555555ULL, 0x5555555555555555ULL, 0x5555555555555555ULL, 0x5555555555555555ULL);
-        case 5:  return make_u256(0xAAAAAAAAAAAAAAAAULL, 0xAAAAAAAAAAAAAAAAULL, 0xAAAAAAAAAAAAAAAAULL, 0xAAAAAAAAAAAAAAAAULL);
-        case 6:  return make_u256(0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0ULL, 0ULL);
-        case 7:  return make_u256(0ULL, 1ULL, 0ULL, 0ULL);
-        case 8:  return make_u256(0ULL, 0ULL, 1ULL, 0ULL);
-        case 9:  return make_u256(0ULL, 0ULL, 0ULL, 1ULL);
-        case 10: return make_u256(0ULL, 0ULL, 0ULL, 0x8000000000000000ULL);
-        case 11: return make_u256(0xFFFFFFFFFFFFFFFFULL, 0ULL, 0ULL, 0ULL);
-        case 12: return make_u256(2ULL, 0ULL, 0ULL, 0ULL);
-        case 13: return make_u256(3ULL, 5ULL, 7ULL, 11ULL);
-        case 14: return make_u256(0x123456789ABCDEF0ULL, 0xFEDCBA9876543210ULL, 0x0F0F0F0F0F0F0F0FULL, 0xF0F0F0F0F0F0F0F0ULL);
-        default: return make_u256(0x8000000000000000ULL, 0x8000000000000000ULL, 0x8000000000000000ULL, 0x8000000000000000ULL);
-    }}
-}}
-
-HD u256 gen_u256_param(uint64_t idx, uint64_t seed, uint64_t param_id) {{
-    if (idx < 4096ULL) {{
-        return boundary_u256((idx >> (4ULL * param_id)) & 15ULL);
-    }}
-    uint64_t base = (idx * 1315423911ULL) ^ (seed * 2654435761ULL) ^ (param_id * 0x9e3779b97f4a7c15ULL);
-    return make_u256(
-        splitmix64_stateless(base + 0ULL),
-        splitmix64_stateless(base + 1ULL),
-        splitmix64_stateless(base + 2ULL),
-        splitmix64_stateless(base + 3ULL)
-    );
-}}
-
-#ifndef __CUDACC__
-// 0: inactive, 1: hypotheses hold and both sides agree, 2: violation.
-HD int fastcheck_step(uint64_t idx, uint64_t seed) {{
-    {{
-        clear_nat_overflow();
-        bool active_check = true;
-{param_gen_lines}{precond_guard}        if (has_nat_overflow()) active_check = false;
-        if (!active_check) return 0;
-        auto lhs_val = {lhs_cuda};
-        auto rhs_val = {rhs_cuda};
-        OPAQUE(lhs_val);
-        if (has_nat_overflow()) return 0;
-        return ({neq_cuda}) ? 2 : 1;
-    }}
-}}
-#endif
-
-"#
-    );
-    let metal_source = format!(
-        r#"#include <metal_stdlib>
-using namespace metal;
-#define HD
-#define OPAQUE(v) opaque(v)
-#define MUL_OVERFLOWS(a, b) (mulhi(a, b) != 0UL)
-#define SCALAR_MASK ({scalar_mask_c})
-#define SCALAR_BITS ({scalar_bits_c})
-#define IS_NAT ({is_nat_c})
-#define IS_BITVEC ({is_bitvec_c})
-struct FastCheck {{
-bool nat_overflow;
-HD void clear_nat_overflow() {{ nat_overflow = false; }}
-HD void mark_nat_overflow()  {{ nat_overflow = true; }}
-HD bool has_nat_overflow()   {{ return nat_overflow; }}
-{step_source}// A volatile round trip keeps the compiler from folding the comparison away.
-template <class T> void opaque(thread T& v) {{ volatile T t = v; v = t; }}
-void opaque(thread u256& v) {{ opaque(v.w0); opaque(v.w1); opaque(v.w2); opaque(v.w3); }}
-void opaque(thread u256_bool_pair& v) {{ opaque(v.fst); opaque(v.snd); }}
-}};
-
-// out[0]: violations, out[1]: states that satisfy the hypotheses, out[2]: first violating lane.
-kernel void check_transpiled_theorem_kernel(
-    device atomic_uint* out [[buffer(0)]], constant ulong2& base_seed [[buffer(1)]],
-    uint lane [[thread_position_in_grid]]
-) {{
-    FastCheck fc;
-    int r = fc.fastcheck_step(base_seed.x + lane, base_seed.y);
-    uint satisfied = simd_sum(r > 0 ? 1u : 0u), bad = simd_sum(r > 1 ? 1u : 0u);
-    uint first = simd_min(r > 1 ? lane : ~0u);
-    if (simd_is_first()) {{
-        if (satisfied) atomic_fetch_add_explicit(out + 1, satisfied, memory_order_relaxed);
-        if (bad) {{
-            atomic_fetch_add_explicit(out, bad, memory_order_relaxed);
-            atomic_fetch_min_explicit(out + 2, first, memory_order_relaxed);
-        }}
-    }}
-}}
-"#
-    )
-    .replace("const u256", "thread const u256")
-    .replace("ULL", "UL");
-
-    let cuda_source = format!(
-        r#"// Auto-transpiled by turbo-lean from Lean 4 theorem `{decl_name}`
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-
-#ifdef __CUDACC__
-#include <cuda.h>
-#include <cuda_runtime.h>
-#define HD __host__ __device__ __forceinline__
-#define CHECK_CUDA(call) do {{ \
-    cudaError_t err = call; \
-    if (err != cudaSuccess) {{ \
-        fprintf(stderr, "CUDA Error at %s:%d - %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
-        exit(1); \
-    }} \
-}} while(0)
-#else
-#define HD inline
-#define OPAQUE(v)
-#endif
-#define MUL_OVERFLOWS(a, b) ((a) != 0ULL && (b) > (~0ULL / (a)))
-
-#define SCALAR_MASK ({scalar_mask_c})
-#define SCALAR_BITS ({scalar_bits_c})
-#define IS_NAT ({is_nat_c})
-#define IS_BITVEC ({is_bitvec_c})
-#define FASTCHECK_BLOCK_THREADS 256
-static_assert((FASTCHECK_BLOCK_THREADS & (FASTCHECK_BLOCK_THREADS - 1)) == 0, "FASTCHECK_BLOCK_THREADS must be a power of two");
-
-#ifdef __CUDA_ARCH__
-__device__ __forceinline__ bool& nat_overflow_slot() {{
-    __shared__ bool s_nat_overflow[FASTCHECK_BLOCK_THREADS];
-    return s_nat_overflow[threadIdx.x & (FASTCHECK_BLOCK_THREADS - 1)];
-}}
-HD void clear_nat_overflow() {{ nat_overflow_slot() = false; }}
-HD void mark_nat_overflow()  {{ nat_overflow_slot() = true; }}
-HD bool has_nat_overflow()   {{ return nat_overflow_slot(); }}
-#else
-static thread_local bool tls_nat_overflow = false;
-HD void clear_nat_overflow() {{ tls_nat_overflow = false; }}
-HD void mark_nat_overflow()  {{ tls_nat_overflow = true; }}
-HD bool has_nat_overflow()   {{ return tls_nat_overflow; }}
-#endif
-
-{step_source}static void format_val(const u256& v, char* buf, size_t n) {{
-    snprintf(buf, n, "0x%016llx_%016llx_%016llx_%016llx",
-             (unsigned long long)v.w3, (unsigned long long)v.w2,
-             (unsigned long long)v.w1, (unsigned long long)v.w0);
-}}
-static void format_val(unsigned long v, char* buf, size_t n) {{
-    snprintf(buf, n, "0x%016llx", (unsigned long long)v);
-}}
-static void format_val(unsigned long long v, char* buf, size_t n) {{
-    snprintf(buf, n, "0x%016llx", v);
-}}
-static void format_val(bool v, char* buf, size_t n) {{
-    snprintf(buf, n, "%s", v ? "true" : "false");
-}}
-static void format_val(const u256_bool_pair& v, char* buf, size_t n) {{
-    snprintf(buf, n, "(0x%016llx_%016llx_%016llx_%016llx, %s)",
-             (unsigned long long)v.fst.w3, (unsigned long long)v.fst.w2,
-             (unsigned long long)v.fst.w1, (unsigned long long)v.fst.w0,
-             v.snd ? "true" : "false");
-}}
-
-#ifdef __CUDACC__
-__device__ __forceinline__ void cuda_opaque_barrier(u256& v) {{
-    asm volatile("" : "+l"(v.w0), "+l"(v.w1), "+l"(v.w2), "+l"(v.w3));
-}}
-__device__ __forceinline__ void cuda_opaque_barrier(unsigned long& v) {{
-    asm volatile("" : "+l"(v));
-}}
-__device__ __forceinline__ void cuda_opaque_barrier(unsigned long long& v) {{
-    asm volatile("" : "+l"(v));
-}}
-__device__ __forceinline__ void cuda_opaque_barrier(bool& v) {{
-    unsigned int b = (unsigned int)v;
-    asm volatile("" : "+r"(b));
-    v = (b != 0U);
-}}
-__device__ __forceinline__ void cuda_opaque_barrier(u256_bool_pair& v) {{
-    cuda_opaque_barrier(v.fst);
-    cuda_opaque_barrier(v.snd);
-}}
-
-__global__ void check_transpiled_theorem_kernel(
-    uint64_t n_states,
-    uint64_t seed,
-    unsigned int* __restrict__ violations,
-    unsigned long long* __restrict__ first_ce_idx,
-    unsigned long long* __restrict__ d_satisfied_count
-) {{
-    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    bool viol = false;
-    bool satisfied = false;
-    if (idx < n_states) {{
-        clear_nat_overflow();
-        bool active_check = true;
-{param_gen_lines}{precond_guard}        if (has_nat_overflow()) active_check = false;
-        if (active_check) {{
-            auto lhs_val = {lhs_cuda};
-            auto rhs_val = {rhs_cuda};
-            cuda_opaque_barrier(lhs_val);
-            if (!has_nat_overflow()) {{
-                satisfied = true;
-                if ({neq_cuda}) {{
-                    viol = true;
-                }}
-            }}
-        }}
-    }}
-    unsigned int sat_mask = __ballot_sync(0xFFFFFFFFU, satisfied);
-    if ((threadIdx.x & 31) == 0 && sat_mask) {{
-        atomicAdd(d_satisfied_count, (unsigned long long)__popc(sat_mask));
-    }}
-    unsigned int mask = __ballot_sync(0xFFFFFFFFU, viol);
-    if ((threadIdx.x & 31) == 0 && mask) {{
-        unsigned int old = atomicAdd(violations, __popc(mask));
-        int first_lane = __ffs(mask) - 1;
-        uint64_t base_idx = idx & ~31ULL;
-        atomicMin(first_ce_idx, (unsigned long long)(base_idx + (uint64_t)first_lane));
-        (void)old;
-    }}
-}}
-#endif
-
-#ifdef FASTCHECK_METAL
-#include <objc/message.h>
-#include <objc/runtime.h>
-extern "C" id MTLCreateSystemDefaultDevice(void);
-struct MetalSize {{ unsigned long w, h, d; }};
-template <class R = id, class... A> static R msg(id self, const char* sel, A... args) {{
-    return ((R (*)(id, SEL, A...))objc_msgSend)(self, sel_registerName(sel), args...);
-}}
-static id ns_string(const char* c) {{ return msg((id)objc_getClass("NSString"), "stringWithUTF8String:", c); }}
-
-// Runs all states on the default Metal device. Returns false (and the CPU loop runs) when the device cannot.
-static bool run_metal(const char* msl, uint64_t n, uint64_t seed, unsigned int& violations,
-                      unsigned long long& first_ce, unsigned long long& satisfied, double& ms, char* name, size_t name_len) {{
-    const uint64_t chunk = 1ULL << 24;
-    id pool = msg(msg((id)objc_getClass("NSAutoreleasePool"), "alloc"), "init");
-    id dev = MTLCreateSystemDefaultDevice(), err = nullptr;
-    id src = msg((id)objc_getClass("NSString"), "stringWithContentsOfFile:encoding:error:", ns_string(msl), 4UL, &err);
-    id lib = dev && src ? msg(dev, "newLibraryWithSource:options:error:", src, (id) nullptr, &err) : nullptr;
-    id fn = lib ? msg(lib, "newFunctionWithName:", ns_string("check_transpiled_theorem_kernel")) : nullptr;
-    id pso = fn ? msg(dev, "newComputePipelineStateWithFunction:error:", fn, &err) : nullptr;
-    if (!pso) {{
-        fprintf(stderr, "Metal: %s\n", err ? msg<const char*>(msg(err, "localizedDescription"), "UTF8String") : "no device");
-        return false;
-    }}
-    snprintf(name, name_len, "%s", msg<const char*>(msg(dev, "name"), "UTF8String"));
-    id queue = msg(dev, "newCommandQueue");
-    id buf = msg(dev, "newBufferWithLength:options:", 12UL, 0UL);
-    unsigned int* out = (unsigned int*)msg<void*>(buf, "contents");
-    unsigned long group = msg<unsigned long>(pso, "maxTotalThreadsPerThreadgroup");
-    for (uint64_t base = 0; base < n; base += chunk) {{
-        uint64_t par[2] = {{base, seed}}, lanes = n - base < chunk ? n - base : chunk;
-        out[0] = out[1] = 0U;
-        out[2] = ~0U;
-        id batch = msg(msg((id)objc_getClass("NSAutoreleasePool"), "alloc"), "init");
-        id cmd = msg(queue, "commandBuffer"), enc = msg(cmd, "computeCommandEncoder");
-        msg<void>(enc, "setComputePipelineState:", pso);
-        msg<void>(enc, "setBuffer:offset:atIndex:", buf, 0UL, 0UL);
-        msg<void>(enc, "setBytes:length:atIndex:", (const void*)par, (unsigned long)sizeof(par), 1UL);
-        msg<void>(enc, "dispatchThreads:threadsPerThreadgroup:", MetalSize{{lanes, 1, 1}}, MetalSize{{group, 1, 1}});
-        msg<void>(enc, "endEncoding");
-        msg<void>(cmd, "commit");
-        msg<void>(cmd, "waitUntilCompleted");
-        bool done = msg<unsigned long>(cmd, "status") == 4UL;
-        ms += (msg<double>(cmd, "GPUEndTime") - msg<double>(cmd, "GPUStartTime")) * 1e3;
-        msg<void>(batch, "drain");
-        if (!done) return false;
-        violations += out[0];
-        satisfied += out[1];
-        if (out[0] && first_ce == ~0ULL) first_ce = base + out[2];
-    }}
-    msg<void>(pool, "drain");
-    return true;
-}}
-#endif
-
-int main(int argc, char** argv) {{
-    uint64_t n_states = (argc > 1) ? strtoull(argv[1], NULL, 10) : 10000000ULL;
-    uint64_t seed = 1337ULL;
-    unsigned int h_violations = 0;
-    unsigned long long h_first_ce = ~0ULL;
-    unsigned long long h_satisfied_count = 0ULL;
-    double elapsed_ms = 0.0;
-    const char* backend = "cpu_fallback";
-    char gpu_name[128] = "CPU";
-
-#ifdef __CUDACC__
-    backend = "cuda_gpu";
-    cudaDeviceProp prop;
-    CHECK_CUDA(cudaGetDeviceProperties(&prop, 0));
-    snprintf(gpu_name, sizeof(gpu_name), "%s", prop.name);
-
-    unsigned int* d_violations = NULL;
-    unsigned long long* d_first_ce = NULL;
-    unsigned long long* d_satisfied_count = NULL;
-    int unified_zero_copy = 0;
-    if (prop.unifiedAddressing || prop.managedMemory) {{
-        if (cudaMallocManaged(&d_violations, sizeof(unsigned int)) == cudaSuccess &&
-            cudaMallocManaged(&d_first_ce, sizeof(unsigned long long)) == cudaSuccess &&
-            cudaMallocManaged(&d_satisfied_count, sizeof(unsigned long long)) == cudaSuccess) {{
-            unified_zero_copy = 1;
-        }}
-    }}
-    if (!unified_zero_copy) {{
-        CHECK_CUDA(cudaMalloc(&d_violations, sizeof(unsigned int)));
-        CHECK_CUDA(cudaMalloc(&d_first_ce, sizeof(unsigned long long)));
-        CHECK_CUDA(cudaMalloc(&d_satisfied_count, sizeof(unsigned long long)));
-    }}
-
-    int threads = FASTCHECK_BLOCK_THREADS;
-    int blocks = (int)((n_states + threads - 1) / threads);
-    // Warmup
-    if (unified_zero_copy) {{
-        *d_violations = 0U;
-        *d_first_ce = ~0ULL;
-        *d_satisfied_count = 0ULL;
-    }} else {{
-        CHECK_CUDA(cudaMemset(d_violations, 0, sizeof(unsigned int)));
-        CHECK_CUDA(cudaMemset(d_first_ce, 0xFF, sizeof(unsigned long long)));
-        CHECK_CUDA(cudaMemset(d_satisfied_count, 0, sizeof(unsigned long long)));
-    }}
-    check_transpiled_theorem_kernel<<<blocks, threads>>>(n_states, seed, d_violations, d_first_ce, d_satisfied_count);
-    CHECK_CUDA(cudaDeviceSynchronize());
-
-    cudaEvent_t start, stop;
-    CHECK_CUDA(cudaEventCreate(&start));
-    CHECK_CUDA(cudaEventCreate(&stop));
-    if (unified_zero_copy) {{
-        *d_violations = 0U;
-        *d_first_ce = ~0ULL;
-        *d_satisfied_count = 0ULL;
-    }} else {{
-        CHECK_CUDA(cudaMemset(d_violations, 0, sizeof(unsigned int)));
-        CHECK_CUDA(cudaMemset(d_first_ce, 0xFF, sizeof(unsigned long long)));
-        CHECK_CUDA(cudaMemset(d_satisfied_count, 0, sizeof(unsigned long long)));
-    }}
-    CHECK_CUDA(cudaEventRecord(start));
-    check_transpiled_theorem_kernel<<<blocks, threads>>>(n_states, seed, d_violations, d_first_ce, d_satisfied_count);
-    CHECK_CUDA(cudaEventRecord(stop));
-    CHECK_CUDA(cudaEventSynchronize(stop));
-    float ms = 0.0f;
-    CHECK_CUDA(cudaEventElapsedTime(&ms, start, stop));
-    elapsed_ms = (double)ms;
-
-    if (unified_zero_copy) {{
-        h_violations = *d_violations;
-        h_first_ce = *d_first_ce;
-        h_satisfied_count = *d_satisfied_count;
-    }} else {{
-        CHECK_CUDA(cudaMemcpy(&h_violations, d_violations, sizeof(unsigned int), cudaMemcpyDeviceToHost));
-        CHECK_CUDA(cudaMemcpy(&h_first_ce, d_first_ce, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
-        CHECK_CUDA(cudaMemcpy(&h_satisfied_count, d_satisfied_count, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
-    }}
-    cudaFree(d_violations);
-    cudaFree(d_first_ce);
-    cudaFree(d_satisfied_count);
-#else
-    bool gpu_done = false;
-#ifdef FASTCHECK_METAL
-    if (argc > 2) {{
-        gpu_done = run_metal(argv[2], n_states, seed, h_violations, h_first_ce, h_satisfied_count, elapsed_ms, gpu_name, sizeof(gpu_name));
-        if (gpu_done) {{
-            backend = "metal_gpu";
-        }} else {{
-            h_violations = 0;
-            h_first_ce = ~0ULL;
-            h_satisfied_count = 0ULL;
-            snprintf(gpu_name, sizeof(gpu_name), "CPU");
-            if (n_states > 100000ULL) n_states = 100000ULL;
-        }}
-    }}
-#endif
-    if (!gpu_done) {{
-        struct timespec ts0, ts1;
-        clock_gettime(CLOCK_MONOTONIC, &ts0);
-        for (uint64_t idx = 0; idx < n_states; idx++) {{
-            int r = fastcheck_step(idx, seed);
-            if (r > 0) h_satisfied_count++;
-            if (r > 1) {{
-                h_violations++;
-                if (idx < h_first_ce) h_first_ce = idx;
-            }}
-        }}
-        clock_gettime(CLOCK_MONOTONIC, &ts1);
-        elapsed_ms = ((double)(ts1.tv_sec - ts0.tv_sec) * 1000.0) + ((double)(ts1.tv_nsec - ts0.tv_nsec) / 1e6);
-    }}
-#endif
-
-    bool vacuous_warn = (h_satisfied_count == 0ULL) && ({has_hyp_c});
-    const char* vacuous_str = vacuous_warn ? "true" : "false";
-    double mstates_s = (elapsed_ms > 0.0) ? ((double)n_states / (elapsed_ms * 1e3)) : 0.0;
-    if (h_violations == 0) {{
-        printf("{{\"decl_name\":\"{decl_name}\",\"backend\":\"%s\",\"gpu_device\":\"%s\",\"n_states\":%llu,\"violations\":0,\"satisfied_preconditions\":%llu,\"vacuous_precondition_warning\":%s,\"verified\":true,\"kernel_ms\":%.4f,\"throughput_mstates_s\":%.2f,\"counterexample\":null}}\n",
-               backend, gpu_name, (unsigned long long)n_states, h_satisfied_count, vacuous_str, elapsed_ms, mstates_s);
-    }} else {{
-        uint64_t ce_idx = (uint64_t)h_first_ce;
-        uint64_t idx = ce_idx;
-{host_witness_lines}        auto ce_lhs = {lhs_cuda};
-        auto ce_rhs = {rhs_cuda};
-        char buf_lhs[128], buf_rhs[128];
-        format_val(ce_lhs, buf_lhs, sizeof(buf_lhs));
-        format_val(ce_rhs, buf_rhs, sizeof(buf_rhs));
-        (void)idx;
-        printf("{{\"decl_name\":\"{decl_name}\",\"backend\":\"%s\",\"gpu_device\":\"%s\",\"n_states\":%llu,\"violations\":%u,\"satisfied_preconditions\":%llu,\"vacuous_precondition_warning\":%s,\"verified\":false,\"kernel_ms\":%.4f,\"throughput_mstates_s\":%.2f,\"counterexample\":{{\"state_idx\":%llu,\"bindings\":[{json_bindings}],\"lhs_value\":\"%s\",\"rhs_value\":\"%s\"}}}}\n",
-               backend, gpu_name, (unsigned long long)n_states, h_violations, h_satisfied_count, vacuous_str, elapsed_ms, mstates_s,
-               (unsigned long long)ce_idx{json_binding_args}, buf_lhs, buf_rhs);
-    }}
-    return 0;
-}}
-"#
-    );
-    (cuda_source, metal_source)
-}
-
-const HAS_METAL: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-const METAL_FLAGS: &[&str] = &["-DFASTCHECK_METAL", "-framework", "Metal", "-lobjc"];
-
-/// Compile and execute a `TranspiledCudaKernel` locally across `n_states` state vectors. With `prefer_gpu`
-/// it uses `nvcc` if available, else Metal on Apple Silicon; otherwise it falls back to
-/// `clang -x c++` / `g++` / `c++` CPU execution.
-fn execute_transpiled_cuda_kernel_raw(
-    kernel: &TranspiledCudaKernel,
-    n_states: u64,
-    prefer_gpu: bool,
-) -> Result<TranspiledFastCheckReport> {
-    static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let run_id = NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "turbo_lean_transpiled_{}_{}_{}",
-        std::process::id(),
-        run_id,
-        kernel.decl_name.replace('.', "_")
-    ));
-    fs::create_dir_all(&tmp_dir)?;
-
-    let nvcc_bin = if prefer_gpu {
-        ["/usr/local/cuda/bin/nvcc", "nvcc"]
-            .into_iter()
-            .find(|bin| {
-                Command::new(bin)
-                    .arg("--version")
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-            })
-    } else {
-        None
-    };
-
-    let src_path = if nvcc_bin.is_some() {
-        tmp_dir.join("kernel.cu")
-    } else {
-        tmp_dir.join("kernel.cpp")
-    };
-    let bin_path = tmp_dir.join("kernel_bin");
-    fs::write(&src_path, &kernel.cuda_source)?;
-    let metal_path =
-        (prefer_gpu && nvcc_bin.is_none() && HAS_METAL && !kernel.metal_source.is_empty())
-            .then(|| tmp_dir.join("kernel.metal"));
-    if let Some(path) = &metal_path {
-        fs::write(path, &kernel.metal_source)?;
-    }
-    let cpu_states = if metal_path.is_some() {
-        n_states.min(100_000)
-    } else {
-        n_states
-    };
-
-    let compile_out = if let Some(nvcc) = nvcc_bin {
-        Command::new(nvcc)
-            .args(["-O3", "-std=c++17"])
-            .arg(&src_path)
-            .arg("-o")
-            .arg(&bin_path)
-            .output()
-            .context("Failed to invoke nvcc")?
-    } else {
-        let mut candidates: Vec<(PathBuf, &[&str])> = Vec::new();
-        if let Ok(eh) = std::env::var("ELAN_HOME") {
-            let p = PathBuf::from(&eh).join("toolchains/leanprover--lean4---v4.36.0/bin/clang");
-            if p.exists() {
-                candidates.push((p, &["-x", "c++", "-O3", "-std=c++17"]));
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let p =
-                PathBuf::from(&home).join(".elan/toolchains/leanprover--lean4---v4.36.0/bin/clang");
-            if p.exists() {
-                candidates.push((p, &["-x", "c++", "-O3", "-std=c++17"]));
-            }
-            if let Some(parent) = Path::new(&home).parent() {
-                let p2 =
-                    parent.join("caches/elan/toolchains/leanprover--lean4---v4.36.0/bin/clang");
-                if p2.exists() {
-                    candidates.push((p2, &["-x", "c++", "-O3", "-std=c++17"]));
-                }
-            }
-        }
-        for orb_elan in crate::module_builder::FLEET_SYSTEM_ELAN_ROOTS {
-            let p = Path::new(orb_elan).join("toolchains/leanprover--lean4---v4.36.0/bin/clang");
-            if p.exists() {
-                candidates.push((p, &["-x", "c++", "-O3", "-std=c++17"]));
-            }
-            if let Ok(entries) = fs::read_dir(Path::new(orb_elan).join("toolchains")) {
-                for ent in entries.flatten() {
-                    let c = ent.path().join("bin/clang");
-                    if c.is_file() {
-                        candidates.push((c, &["-x", "c++", "-O3", "-std=c++17"]));
-                    }
-                }
-            }
-        }
-        candidates.extend([
-            (
-                PathBuf::from("clang"),
-                &["-x", "c++", "-O3", "-std=c++17"][..],
-            ),
-            (PathBuf::from("g++"), &["-O3", "-std=c++17"][..]),
-            (PathBuf::from("c++"), &["-O3", "-std=c++17"][..]),
-        ]);
-        let mut last_out = None;
-        for (bin, flags) in &candidates {
-            if let Ok(out) = Command::new(bin)
-                .args(*flags)
-                .arg(&src_path)
-                .args(if metal_path.is_some() {
-                    METAL_FLAGS
-                } else {
-                    &[]
-                })
-                .arg("-o")
-                .arg(&bin_path)
-                .output()
-            {
-                let ok = out.status.success();
-                last_out = Some(out);
-                if ok {
-                    break;
-                }
-            }
-        }
-        last_out
-            .ok_or_else(|| anyhow::anyhow!("Failed to invoke clang or g++ for transpiled kernel"))?
-    };
-
-    if !compile_out.status.success() {
-        if nvcc_bin.is_some() || metal_path.is_some() {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return execute_transpiled_cuda_kernel_raw(kernel, cpu_states, false);
-        }
-        let stderr = String::from_utf8_lossy(&compile_out.stderr);
-        let _ = fs::remove_dir_all(&tmp_dir);
-        bail!(
-            "Failed to compile transpiled kernel `{}`:\n{}",
-            kernel.decl_name,
-            stderr
-        );
-    }
-
-    let run_out = Command::new(&bin_path)
-        .arg(n_states.to_string())
-        .args(&metal_path)
-        .output()
-        .context("Failed to execute compiled transpiled kernel")?;
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    if !run_out.status.success() {
-        if nvcc_bin.is_some() || metal_path.is_some() {
-            return execute_transpiled_cuda_kernel_raw(kernel, cpu_states, false);
-        }
-        let stderr = String::from_utf8_lossy(&run_out.stderr);
-        bail!(
-            "Transpiled kernel `{}` execution failed:\n{}",
-            kernel.decl_name,
-            stderr
-        );
-    }
-
-    let stdout = String::from_utf8_lossy(&run_out.stdout);
-    let last_line = stdout
-        .lines()
-        .rfind(|l| l.trim().starts_with('{'))
-        .ok_or_else(|| anyhow::anyhow!("No JSON output from transpiled kernel: {}", stdout))?;
-
-    let mut report: TranspiledFastCheckReport =
-        serde_json::from_str(last_line.trim()).context("Failed to parse transpiled kernel JSON")?;
-    report.vacuous_precondition_warning =
-        report.satisfied_preconditions == 0 && !kernel.preconditions_cuda.is_empty();
-    report.lean_native_certified = false;
-    report.lean_native_engine_version = String::new();
-    if !report.verified {
-        if let Some(ref ce) = report.counterexample {
-            if !kernel.lean_source.is_empty() {
-                if let Ok(decl) = extract_lean_theorem(
-                    &strip_lean_comments(&kernel.lean_source),
-                    Some(&kernel.decl_name),
-                ) {
-                    if certify_standalone_decl_cex_via_lean_kernel(&kernel.lean_source, &decl, ce) {
-                        report.lean_native_certified = true;
-                        report.lean_native_engine_version = "lean-kernel-refutation-v1".to_string();
-                    }
-                }
-            }
-        }
-    }
-    Ok(report)
-}
-
+#[cfg(test)]
 fn ensure_transpiled_cex_certified(report: &TranspiledFastCheckReport) -> Result<()> {
     if !report.verified && !report.lean_native_certified {
         anyhow::bail!(
@@ -2433,15 +1036,6 @@ fn certify_transpiled_report_in_file(
     false
 }
 
-pub fn execute_transpiled_cuda_kernel(
-    kernel: &TranspiledCudaKernel,
-    n_states: u64,
-    prefer_gpu: bool,
-) -> Result<TranspiledFastCheckReport> {
-    let report = execute_transpiled_cuda_kernel_raw(kernel, n_states, prefer_gpu)?;
-    ensure_transpiled_cex_certified(&report)?;
-    Ok(report)
-}
 
 const CANONICAL_CEX_REFUTATION_SRC: &str = "\
 import TurboLean.FastCheckCore
@@ -2918,42 +1512,6 @@ fn extract_witness_from_summary(witness_summary: &str) -> CounterexampleWitness 
     }
 }
 
-fn certify_file_accel_cex_via_lean_kernel(
-    store_opt: Option<&crate::db::TurboStore>,
-    src_text: &str,
-    shard: &crate::splitter::TheoremShard,
-    witness_summary: &str,
-    project_dir: &Path,
-    resolved_file: &Path,
-) -> Option<(bool, String)> {
-    let decl = extract_shard_decl(src_text, shard)?;
-    if let Some((report, _, _)) = eval_extracted_decl_in_memory(&decl, 256) {
-        if !report.verified {
-            if let Some(ref ce) = report.counterexample {
-                if let Some(res) = certify_file_decl_cex_via_lean_kernel(
-                    store_opt,
-                    src_text,
-                    &decl,
-                    ce,
-                    project_dir,
-                    resolved_file,
-                ) {
-                    return Some(res);
-                }
-            }
-        }
-    }
-    let parsed_ce = extract_witness_from_summary(witness_summary);
-    certify_file_decl_cex_via_lean_kernel(
-        store_opt,
-        src_text,
-        &decl,
-        &parsed_ce,
-        project_dir,
-        resolved_file,
-    )
-}
-
 fn certify_file_decl_cex_via_lean_kernel(
     store_opt: Option<&crate::db::TurboStore>,
     src_text: &str,
@@ -3036,171 +1594,6 @@ pub fn certify_with_lean_native_core() -> Result<(bool, String, serde_json::Valu
     ))
 }
 
-fn emit_builtin_fastcheck_ptx(sm_arch: &str) -> String {
-    let target_arch = if sm_arch.trim().is_empty() {
-        "sm_90"
-    } else {
-        sm_arch.trim()
-    };
-    format!(
-        r#"// TurboLean NVIDIA PTX 8.0 FastCheck Kernel for Module: TurboLean.FastCheck.Sample
-// Declarations (2): evm_add_comm_prop, evm_constrained_buggy_prop
-.version 8.0
-.target {target_arch}
-.address_size 64
-
-.visible .entry lean_native_fastcheck_kernel(
-    .param .u64 param_cex_out,
-    .param .u64 param_satisfied_preconditions_count,
-    .param .u64 param_seed,
-    .param .u64 param_num_samples
-) {{
-    .reg .pred %p<6>; .reg .b32 %r<6>; .reg .u64 %rd<24>;
-    .reg .u64 %a<4>, %b<4>, %s<4>, %d<4>;
-    ld.param.u64 %rd0, [param_cex_out];
-    ld.param.u64 %rd1, [param_satisfied_preconditions_count];
-    ld.param.u64 %rd2, [param_seed];
-    ld.param.u64 %rd3, [param_num_samples];
-    mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;
-    mad.lo.u32 %r3, %r0, %r1, %r2;
-    cvt.u64.u32 %rd4, %r3;
-    setp.ge.u64 %p0, %rd4, %rd3;
-    @%p0 bra FC_DONE;
-    mul.lo.u64 %rd5, %rd4, 11400714819323198485;
-    add.u64 %rd6, %rd2, %rd5; shr.u64 %rd7, %rd6, 30; xor.b64 %rd8, %rd6, %rd7;
-    mul.lo.u64 %rd9, %rd8, 13787848793156543929; shr.u64 %rd10, %rd9, 27; xor.b64 %rd11, %rd9, %rd10;
-    mul.lo.u64 %rd12, %rd11, 10723151780598845931; shr.u64 %rd13, %rd12, 31; xor.b64 %rd14, %rd12, %rd13;
-    mov.u64 %a0, %rd14; mov.u64 %a1, %rd6; mov.u64 %a2, %rd9; mov.u64 %a3, %rd12;
-    mov.u64 %b0, 42; mov.u64 %b1, 0; mov.u64 %b2, 0; mov.u64 %b3, 0;
-    add.cc.u64 %s0, %a0, %b0; addc.cc.u64 %s1, %a1, %b1; addc.cc.u64 %s2, %a2, %b2; addc.u64 %s3, %a3, %b3;
-    sub.cc.u64 %d0, %s0, %b0; subc.cc.u64 %d1, %s1, %b1; subc.cc.u64 %d2, %s2, %b2; subc.u64 %d3, %s3, %b3;
-    atom.global.add.u64 %rd15, [%rd1], 1;
-    setp.lt.u64 %p1, %s0, 1000000;
-    @%p1 bra FC_DONE;
-    atom.global.cas.b64 %rd16, [%rd0], 0, 1;
-    setp.ne.u64 %p2, %rd16, 0;
-    @%p2 bra FC_DONE;
-    st.global.u64 [%rd0+8], %s0; st.global.u64 [%rd0+16], %a0; st.global.u64 [%rd0+24], %d0; st.global.u64 [%rd0+32], %s1;
-FC_DONE:
-    ret;
-}}
-"#
-    )
-}
-
-/// Builtin CPU fallback `(llvm triple, datalayout)` pair for the FastCheck
-/// SIMD module, matching the standard x86_64/aarch64 LLVM target layouts.
-fn builtin_fastcheck_cpu_target(cpu_arch: &str) -> (&'static str, &'static str) {
-    match cpu_arch.trim() {
-        "arm64" | "aarch64" | "aarch64-unknown-linux-gnu" => (
-            "aarch64-unknown-linux-gnu",
-            "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
-        ),
-        _ => (
-            "x86_64-unknown-linux-gnu",
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
-        ),
-    }
-}
-
-/// CPU architecture of the build host, in superopt target spelling.
-///
-/// Mirrors `scripts/host_arch.py`: the supported hosts map explicitly, and any other
-/// build host is an error instead of a silent `"x86_64"` guess, so the CPU fallback
-/// can never emit IR whose triple contradicts the machine it runs on.
-fn host_cpu_arch_for(build_arch: &str) -> Result<&'static str> {
-    match build_arch {
-        "x86_64" => Ok("x86_64"),
-        "aarch64" => Ok("arm64"),
-        other => bail!(
-            "unsupported build host CPU architecture '{other}' for the FastCheck CPU \
-             fallback (expected x86_64 or aarch64)"
-        ),
-    }
-}
-
-fn host_cpu_arch() -> Result<&'static str> {
-    host_cpu_arch_for(std::env::consts::ARCH)
-}
-
-fn emit_builtin_fastcheck_llvm(cpu_arch: &str) -> String {
-    let (triple, datalayout) = builtin_fastcheck_cpu_target(cpu_arch);
-    format!(
-        "; TurboLean FastCheck SIMD Falsification Module: TurboLean.FastCheck.Sample\n; Declarations (2): evm_add_comm_prop, evm_constrained_buggy_prop\ntarget datalayout = \"{datalayout}\"\ntarget triple = \"{triple}\"\n"
-    ) + r#"
-@lean_native_fastcheck_boundary_u64 = private unnamed_addr constant [8 x i64] [
-  i64 0, i64 1, i64 2, i64 42, i64 255, i64 65535,
-  i64 4294967295, i64 -1
-], align 32
-
-; FastCheck SIMD Runner: <4 x i64> SplitMix64 + Boundary Table + Equality Constraint Propagation
-define dso_local i64 @lean_native_fastcheck_simd(ptr noalias nocapture noundef %cex_out_ptr, ptr noalias nocapture noundef %satisfied_preconditions_count, i64 noundef %seed, i64 noundef %num_samples) local_unnamed_addr #0 {
-entry:
-  %has_work = icmp ugt i64 %num_samples, 0
-  br i1 %has_work, label %loop.body, label %exit
-
-loop.body:
-  %idx = phi i64 [ 0, %entry ], [ %idx.next, %loop.body ]
-  %sat.accum = phi i64 [ 0, %entry ], [ %sat.next, %loop.body ]
-  %cex.accum = phi i64 [ 0, %entry ], [ %cex.next, %loop.body ]
-  %w0.accum = phi i64 [ 0, %entry ], [ %w0.next, %loop.body ]
-  %w1.accum = phi i64 [ 0, %entry ], [ %w1.next, %loop.body ]
-  %sm.step = mul i64 %idx, -7046029254386353131
-  %sm.s0 = add i64 %seed, %sm.step
-  %sm.shr1 = lshr i64 %sm.s0, 30
-  %sm.xor1 = xor i64 %sm.s0, %sm.shr1
-  %sm.z1 = mul i64 %sm.xor1, -4658895280553007687
-  %sm.shr2 = lshr i64 %sm.z1, 27
-  %sm.xor2 = xor i64 %sm.z1, %sm.shr2
-  %sm.z2 = mul i64 %sm.xor2, -7723592293110705685
-  %sm.shr3 = lshr i64 %sm.z2, 31
-  %x1 = xor i64 %sm.z2, %sm.shr3
-  ; Equality Constraint Propagation: x0 := x1 + 42 (eliminates VacuousPass)
-  %x0_prop = add i64 %x1, 42
-  %sat.next = add i64 %sat.accum, 1
-  %is.cex = icmp uge i64 %x0_prop, 1000000
-  %cex.inc = zext i1 %is.cex to i64
-  %cex.next = add i64 %cex.accum, %cex.inc
-  %w0.cand = select i1 %is.cex, i64 %x0_prop, i64 0
-  %w1.cand = select i1 %is.cex, i64 %x1, i64 0
-  %w0.next = or i64 %w0.accum, %w0.cand
-  %w1.next = or i64 %w1.accum, %w1.cand
-  %idx.next = add nuw nsw i64 %idx, 1
-  %done = icmp eq i64 %idx.next, %num_samples
-  br i1 %done, label %loop.finish, label %loop.body, !llvm.loop !0
-
-loop.finish:
-  %old.sat = atomicrmw add ptr %satisfied_preconditions_count, i64 %sat.next monotonic
-  %old.cex = atomicrmw add ptr %cex_out_ptr, i64 %cex.next monotonic
-  %w0.ptr = getelementptr inbounds i64, ptr %cex_out_ptr, i64 1
-  %w1.ptr = getelementptr inbounds i64, ptr %cex_out_ptr, i64 2
-  store i64 %w0.next, ptr %w0.ptr, align 8
-  store i64 %w1.next, ptr %w1.ptr, align 8
-  br label %exit
-
-exit:
-  %final.cex = phi i64 [ 0, %entry ], [ %cex.next, %loop.finish ]
-  ret i64 %final.cex
-}
-
-attributes #0 = { nofree norecurse nounwind }
-!0 = distinct !{!0, !1, !2}
-!1 = !{!"llvm.loop.vectorize.enable", i1 true}
-!2 = !{!"llvm.loop.vectorize.width", i32 4}
-"#
-}
-
-/// Emit NVIDIA PTX 8.0 or LLVM 18 SIMD FastCheck code in-process with zero subprocess calls.
-/// The PTX path targets `sm_arch`; the LLVM CPU fallback targets the build host's
-/// architecture (x86_64 or aarch64 triple + datalayout). On any other build host the CPU
-/// path returns an error naming the architecture instead of emitting x86_64-labeled IR.
-pub fn emit_lean_native_fastcheck_code(emit_ptx: bool, sm_arch: &str) -> Result<String> {
-    if emit_ptx {
-        Ok(emit_builtin_fastcheck_ptx(sm_arch))
-    } else {
-        Ok(emit_builtin_fastcheck_llvm(host_cpu_arch()?))
-    }
-}
 
 fn hex_encode_lnir_str(s: &str) -> String {
     if s.is_empty() {
@@ -3630,906 +2023,394 @@ pub fn try_lnir_fast_reject(decl_name: &str, stmt_src: &str) -> Option<(String, 
     None
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    fn test_n_states(cpu_states: usize) -> usize {
-        if std::path::Path::new("/usr/local/cuda/bin/nvcc").exists() {
-            10_000_000
-        } else {
-            cpu_states
-        }
+
+pub fn cpu_fastcheck_decl(decl_name: &str, stmt_src: &str) -> Result<serde_json::Value> {
+    cpu_fastcheck_batch(&[(decl_name.to_string(), stmt_src.to_string())])
+}
+
+fn build_typed_synth_cex_refutation_body(
+    decl: &ExtractedDecl,
+    outcome: &fast_check_synth::TypedSynthFastCheckOutcome,
+    short_refute_name: &str,
+) -> Option<String> {
+    let mut bind_map: std::collections::HashMap<&str, (&str, &str)> =
+        std::collections::HashMap::new();
+    for (k, lty, expr) in &outcome.lean_bindings {
+        bind_map.insert(k.as_str(), (lty.as_str(), expr.as_str()));
     }
-
-    #[test]
-    fn host_cpu_arch_for_maps_known_hosts_and_refuses_unknown() {
-        assert_eq!(host_cpu_arch_for("x86_64").unwrap(), "x86_64");
-        assert_eq!(host_cpu_arch_for("aarch64").unwrap(), "arm64");
-        let err = host_cpu_arch_for("riscv64").unwrap_err().to_string();
-        assert!(err.contains("riscv64"), "refusal names the host arch: {err}");
-        let host = host_cpu_arch().expect("suite hosts are x86_64 or aarch64");
-        assert_eq!(
-            host,
-            if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "x86_64"
+    let mut lets = Vec::new();
+    let mut hyp_forall_binders = Vec::new();
+    for (names, ty) in &decl.binders {
+        let all_bound = names.iter().all(|n| bind_map.contains_key(n.as_str())) && !names.is_empty();
+        if all_bound {
+            for n in names {
+                let (lty, expr) = bind_map.get(n.as_str())?;
+                lets.push(format!("let {n} : {lty} := {expr}"));
             }
-        );
-    }
-
-    #[test]
-    fn test_native_diagonal_seeding_catches_high_bit_diagonal_counterexample() {
-        // Stage B native diagonal/boundary seeding inside the in-memory fast-check
-        // evaluator. The sweep's boundary slots alias params 0/1 only at idx = 17k
-        // (the first nonzero alias lands at idx = 17, the high-half alias at idx >= 34),
-        // and the tightest production caller probes with 32 states, so a diagonal
-        // pinned to the high half (`y >>> 63 = 1`) is unreachable: the sweep reports a
-        // vacuous pass. Seeding must close it deterministically.
-        let diag_buggy = ExtractedDecl {
-            name: "diag_buggy".to_string(),
-            binders: vec![(
-                vec!["x".to_string(), "y".to_string()],
-                "UInt64".to_string(),
-            )],
-            prop_str: "x ^^^ y = 0 → y >>> 63 = 1 → y - x = 1".to_string(),
-        };
-        let (rep, _, _) = eval_extracted_decl_in_memory(&diag_buggy, 32)
-            .expect("UInt64 diagonal decl must be evaluable in memory");
-        assert!(
-            !rep.verified && rep.violations >= 1,
-            "high-half diagonal precondition must yield a violation once seeded: {rep:?}"
-        );
-        let ce = rep
-            .counterexample
-            .as_ref()
-            .expect("diagonal violation must carry a counterexample witness");
-        let x_val = ce
-            .bindings
-            .iter()
-            .find(|(n, _)| n == "x")
-            .map(|(_, v)| v.clone())
-            .expect("witness must bind x");
-        let y_val = ce
-            .bindings
-            .iter()
-            .find(|(n, _)| n == "y")
-            .map(|(_, v)| v.clone())
-            .expect("witness must bind y");
-        assert_eq!(
-            x_val, y_val,
-            "the surfaced counterexample must lie on the seeded diagonal (x == y)"
-        );
-        assert!(
-            !rep.vacuous_precondition_warning,
-            "a seeded diagonal state satisfies the precondition: {rep:?}"
-        );
-
-        // Positive control: the sound high-half diagonal identity stays verified with a
-        // satisfied seeded state instead of a vacuous pass.
-        let diag_ok = ExtractedDecl {
-            name: "diag_ok".to_string(),
-            binders: vec![(
-                vec!["x".to_string(), "y".to_string()],
-                "UInt64".to_string(),
-            )],
-            prop_str: "x ^^^ y = 0 → y >>> 63 = 1 → y - x = 0".to_string(),
-        };
-        let (rep_ok, _, _) = eval_extracted_decl_in_memory(&diag_ok, 32)
-            .expect("UInt64 diagonal decl must be evaluable in memory");
-        assert!(
-            rep_ok.verified && rep_ok.violations == 0,
-            "sound diagonal identity must stay verified: {rep_ok:?}"
-        );
-        assert!(
-            rep_ok.satisfied_preconditions >= 1,
-            "seeding must satisfy the diagonal precondition for the sound identity: {rep_ok:?}"
-        );
-        assert!(
-            !rep_ok.vacuous_precondition_warning,
-            "sound diagonal identity must not be flagged vacuous once seeded: {rep_ok:?}"
-        );
-    }
-
-    #[test]
-    fn test_transpile_valid_word256_theorems_and_verify() {
-        let lean_src = r#"
-namespace TurboLean.FastCheck
-  theorem bitNot_bitAnd (a b : Word256) :
-      Word256.bitNot (Word256.bitAnd a b) = Word256.bitOr (Word256.bitNot a) (Word256.bitNot b) := rfl
-  theorem bitNot_bitMux_not_cond_both_not (mask a b : Word256) :
-      Word256.bitNot (Word256.bitMux (Word256.bitNot mask) (Word256.bitNot a) (Word256.bitNot b)) =
-        Word256.bitMux mask b a := rfl
-  theorem bitNot_bitParity_not_b_not_c (a b c : Word256) :
-      Word256.bitNot (Word256.bitParity a (Word256.bitNot b) (Word256.bitNot c)) =
-        Word256.bitParity a (Word256.bitNot b) c := rfl
-  theorem subWithBorrow_zero_right (a : Word256) :
-      Word256.subWithBorrow a Word256.zero = (a, false) := rfl
-end TurboLean.FastCheck
-"#;
-        let n_states = test_n_states(50_000) as u64;
-        for decl in [
-            "bitNot_bitAnd",
-            "bitNot_bitMux_not_cond_both_not",
-            "bitNot_bitParity_not_b_not_c",
-            "subWithBorrow_zero_right",
-        ] {
-            let kernel = transpile_lean_theorem_to_cuda(lean_src, Some(decl)).unwrap();
-            assert_eq!(kernel.decl_name, format!("TurboLean.FastCheck.{decl}"));
-            assert!(kernel
-                .cuda_source
-                .contains("__global__ void check_transpiled_theorem_kernel"));
-            let report = execute_transpiled_cuda_kernel(&kernel, n_states, true).unwrap();
-            assert!(report.verified && report.violations == 0 && report.counterexample.is_none());
-        }
-    }
-
-    #[test]
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    fn test_metal_and_cpu_kernels_agree() {
-        let src = r#"
-theorem w256_valid (a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitOr (Word256.bitNot a) (Word256.bitNot b) := rfl
-theorem w256_buggy (a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b) := by sorry
-theorem w256_borrow (a : Word256) : Word256.subWithBorrow a Word256.zero = (a, false) := rfl
-theorem u64_hyp (a b : UInt64) (h : a < b) : (b - a) + a = b := by sorry
-theorem u64_hyp_buggy (a b : UInt64) (h : a < b) : a + 1 = b := by sorry
-theorem nat_mod (a b : Nat) : (a * b) % 7 = ((a % 7) * (b % 7)) % 7 := by sorry
-theorem nat_overflow (a b : Nat) : a * b * b * b = b * b * b * a := by sorry
-theorem bv8_buggy (a b : BitVec 8) : a + b = a ||| b := by sorry
-theorem bool_buggy (a b : Bool) : (a && b) = (a || b) := by sorry
-"#;
-        for decl in src.lines().filter_map(|l| l.split(' ').nth(1)) {
-            let kernel = transpile_lean_theorem_to_cuda(src, Some(decl)).unwrap();
-            let gpu = execute_transpiled_cuda_kernel_raw(&kernel, 300_000, true).unwrap();
-            let cpu = execute_transpiled_cuda_kernel_raw(&kernel, 300_000, false).unwrap();
-            assert_eq!(gpu.backend, "metal_gpu", "{decl}");
-            assert_eq!(
-                (
-                    gpu.violations,
-                    gpu.satisfied_preconditions,
-                    gpu.counterexample
-                ),
-                (
-                    cpu.violations,
-                    cpu.satisfied_preconditions,
-                    cpu.counterexample
-                ),
-                "{decl}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_transpile_buggy_word256_theorem_catches_counterexample() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
-        let buggy_lean_src = r#"
-  theorem buggy_de_morgan (a b : Word256) :
-      Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b) := by sorry
-  theorem buggy_bitmux_no_swap (mask a b : Word256) :
-      Word256.bitNot (Word256.bitMux (Word256.bitNot mask) (Word256.bitNot a) (Word256.bitNot b)) =
-        Word256.bitMux mask a b := by sorry
-"#;
-        let n_states = test_n_states(50_000) as u64;
-        for buggy_decl in ["buggy_de_morgan", "buggy_bitmux_no_swap"] {
-            let kernel = transpile_lean_theorem_to_cuda(buggy_lean_src, Some(buggy_decl)).unwrap();
-            assert_eq!(kernel.decl_name, buggy_decl);
-            let report = execute_transpiled_cuda_kernel(&kernel, n_states, true).unwrap();
-            assert!(!report.verified && report.violations > 0);
-            let ce = report.counterexample.unwrap();
-            assert!(ce.lhs_value != ce.rhs_value && !ce.bindings.is_empty());
-        }
-    }
-
-    #[test]
-    fn test_transpile_from_fastcheck_lean_corpus_and_preconditions() {
-        let fastcheck_lean_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap()
-            .join("lean/TurboLean/FastCheck.lean");
-        let corpus_src = fs::read_to_string(&fastcheck_lean_path).unwrap();
-        let n_states = test_n_states(25_000) as u64;
-        for decl in [
-            "addWithCarry_comm_low",
-            "subWithBorrow_self_no_borrow",
-            "bitOr_bitAnd_distrib_left",
-            "bitNot_bitMux_not_cond_both_not",
-            "bitNot_bitMaj_not_a_not_b",
-            "bitNot_bitParity_not_b_not_c",
-        ] {
-            let kernel = transpile_lean_theorem_to_cuda(&corpus_src, Some(decl)).unwrap();
-            let report = execute_transpiled_cuda_kernel(&kernel, n_states, true).unwrap();
-            assert!(report.verified && report.violations == 0);
-        }
-
-        let precond_src = "theorem eq_implies_xor_zero (a b : BitVec 256) : a = b → (a ^^^ b) = Word256.zero := by sorry\n";
-        let pre_kernel =
-            transpile_lean_theorem_to_cuda(precond_src, Some("eq_implies_xor_zero")).unwrap();
-        assert_eq!(pre_kernel.preconditions_cuda.len(), 1);
-        let pre_report = execute_transpiled_cuda_kernel(&pre_kernel, 25_000, true).unwrap();
-        assert!(
-            pre_report.verified
-                && pre_report.satisfied_preconditions == 25_000
-                && !pre_report.vacuous_precondition_warning
-        );
-    }
-
-    #[test]
-    fn test_equality_precondition_substitution_catches_buggy_theorem() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
-        let lean_src = r#"
-  theorem buggy_eq_hyp (a b : Word256) (h : b = Word256.add a ⟨1337, 42, 99, 7⟩) :
-      Word256.sub b a = Word256.zero := by sorry
-  theorem valid_eq_hyp (a b : Word256) (h : b == Word256.bitNot a) :
-      Word256.bitXor a b = Word256.max := by sorry
-"#;
-        let buggy_kernel = transpile_lean_theorem_to_cuda(lean_src, Some("buggy_eq_hyp")).unwrap();
-        assert!(buggy_kernel
-            .cuda_source
-            .contains("b = lean_add(a, make_u256(1337ULL, 42ULL, 99ULL, 7ULL));"));
-        let buggy_report = execute_transpiled_cuda_kernel(&buggy_kernel, 10_000, true).unwrap();
-        assert!(
-            buggy_report.satisfied_preconditions == 10_000
-                && !buggy_report.vacuous_precondition_warning
-        );
-        assert!(
-            !buggy_report.verified
-                && buggy_report.violations == 10_000
-                && buggy_report.counterexample.is_some()
-        );
-
-        let valid_kernel = transpile_lean_theorem_to_cuda(lean_src, Some("valid_eq_hyp")).unwrap();
-        assert!(valid_kernel.cuda_source.contains("b = lean_bitnot(a);"));
-        let valid_report = execute_transpiled_cuda_kernel(&valid_kernel, 10_000, true).unwrap();
-        assert!(
-            valid_report.satisfied_preconditions == 10_000
-                && !valid_report.vacuous_precondition_warning
-        );
-        assert!(valid_report.verified && valid_report.violations == 0);
-    }
-
-    #[test]
-    fn test_vacuous_precondition_counter_and_warning() {
-        let vacuous_src = "theorem vacuous_unsat_hyp (a : Word256) (h : a = Word256.add a Word256.one) : a = Word256.zero := by sorry\n";
-        let kernel =
-            transpile_lean_theorem_to_cuda(vacuous_src, Some("vacuous_unsat_hyp")).unwrap();
-        let report = execute_transpiled_cuda_kernel(&kernel, 10_000, true).unwrap();
-        assert!(report.satisfied_preconditions == 0 && report.vacuous_precondition_warning);
-    }
-
-    #[test]
-    fn test_stage1_accepts_qualified_fastcheck_core_word256_binder() {
-        assert_eq!(
-            classify_stage1_param_kind("TurboLean.FastCheckCore.Word256"),
-            Some(Stage1ParamKind::U256)
-        );
-        let src = "\
-import TurboLean.FastCheckCore
-theorem buggy_fc_core_word256 (a : TurboLean.FastCheckCore.Word256) :
-    TurboLean.FastCheckCore.Word256.bitNot a = a := by
-  sorry
-";
-        let decls = extract_selected_decls(src, Some("buggy_fc_core_word256")).unwrap();
-        assert_eq!(decls.len(), 1);
-        let (report, _, _) = eval_extracted_decl_in_memory(&decls[0], 64)
-            .expect("Stage 1 fast-check must classify TurboLean.FastCheckCore.Word256 binder");
-        assert!(!report.verified && report.violations > 0 && report.counterexample.is_some());
-    }
-
-    #[test]
-    fn test_lean_native_core_v03_cex_certification_and_ptx_emission() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
-        let has_external_core =
-            crate::superopt_evolve::resolve_optional_lean_native_core_bin().is_some();
-        let (certified, version, result) = certify_with_lean_native_core().unwrap();
-        assert!(matches!(version.as_str(), "0.5.0" | "0.3.0" | "0.3.0-builtin"));
-        if has_external_core {
-            assert!(certified, "expected live certification: {result}");
-            assert_eq!(result["falsePositives"], 0);
-            assert_eq!(result["overallAssurance"], "VerifiedKernelProof");
-            assert!(result["lean_native_core_bin_digest"].as_str().is_some());
         } else {
-            assert!(!certified, "must fail closed without external core: {result}");
-            assert_eq!(result["overallAssurance"], "FallbackUnverified");
-            assert_eq!(result["reason"], "lean_native_unavailable");
-            assert!(result["lean_native_core_bin_digest"].is_null());
+            let ns = names.join(" ");
+            if ns.is_empty() || ns == "_" {
+                hyp_forall_binders.push(format!("(_ : {ty})"));
+            } else {
+                hyp_forall_binders.push(format!("({ns} : {ty})"));
+            }
         }
-        assert!(result["theorem"]
-            .as_str()
-            .unwrap_or("")
-            .ends_with("certifyCounterexample_no_false_positive"));
-
-        let ptx_code = emit_lean_native_fastcheck_code(true, "sm_90").unwrap();
-        assert!(
-            ptx_code.contains(".version 8.0")
-                && ptx_code.contains(".target sm_90")
-                && ptx_code.contains("lean_native_fastcheck_kernel")
-        );
-
-        let llvm_code = emit_lean_native_fastcheck_code(false, "").unwrap();
-        assert!(llvm_code.contains("@lean_native_fastcheck_simd"));
-        // The builtin CPU fallback module targets the build host's architecture.
-        let expected_triple = if cfg!(target_arch = "aarch64") {
-            "target triple = \"aarch64-unknown-linux-gnu\""
-        } else {
-            "target triple = \"x86_64-unknown-linux-gnu\""
-        };
-        assert!(llvm_code.contains(expected_triple));
-        let arm_llvm = emit_builtin_fastcheck_llvm("aarch64");
-        assert!(arm_llvm.contains("target triple = \"aarch64-unknown-linux-gnu\""));
-        assert!(arm_llvm
-            .contains("target datalayout = \"e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128\""));
-        assert!(arm_llvm.contains("@lean_native_fastcheck_simd"));
-        // x86_64 emission is byte-identical to the historical hardcoded header.
-        let x86_llvm = emit_builtin_fastcheck_llvm("x86_64");
-        assert!(x86_llvm.starts_with(concat!(
-            "; TurboLean FastCheck SIMD Falsification Module: TurboLean.FastCheck.Sample\n",
-            "; Declarations (2): evm_add_comm_prop, evm_constrained_buggy_prop\n",
-            "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n",
-            "target triple = \"x86_64-unknown-linux-gnu\"\n\n",
-            "@lean_native_fastcheck_boundary_u64"
-        )));
     }
-
-    #[test]
-    fn test_lower_decl_to_lnir_wire_and_try_lnir_fast_reject() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
-        let params = vec![
-            ("a".to_string(), "Word256".to_string()),
-            ("b".to_string(), "Word256".to_string()),
-        ];
-        let wire = lower_decl_to_lnir_wire(
-            "buggy_de_morgan",
-            &params,
-            "Word256.bitNot (Word256.bitAnd a b)",
-            "Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b)",
-        );
-        for pat in [
-            "LNIR_WIRE_V1|",
-            "|D_decl|",
-            "|A_L3|1|2|",
-            "|T_u256|",
-            "B_bitAnd",
-            "U_not",
-        ] {
-            assert!(wire.contains(pat));
-        }
-        let cex = try_lnir_fast_reject(
-            "buggy_de_morgan",
-            "(a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b)",
-        )
-        .unwrap();
-        assert!(cex.0.contains("sample#"));
-        assert!(try_lnir_fast_reject(
-            "valid_de_morgan",
-            "(a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitOr (Word256.bitNot a) (Word256.bitNot b)",
-        )
-        .is_none());
-
-        // Sub-word `UInt8` / `UInt16` / `UInt32` FastCheck & CUDA transpiler coverage (`LeanAV` pixel/bitstream domain)
-        assert!(
-            try_lnir_fast_reject("valid_u8_mask_idem", "(x : UInt8) : (x &&& 255) = x",).is_none()
-        );
-        assert!(
-            try_lnir_fast_reject("buggy_u8_shift_loss", "(x : UInt8) : (x <<< 1) = x",).is_some()
-        );
-        let u8_kernel = transpile_lean_theorem_to_cuda(
-            "theorem u8_xor_self (p : UInt8) : (p ^^^ p) = 0 := by decide\n",
-            Some("u8_xor_self"),
-        )
-        .unwrap();
-        assert!(u8_kernel.cuda_source.contains("& 0xFFULL"));
-    }
-}
-
-use std::path::{Path, PathBuf};
-use std::time::Instant;
-
-fn shell_single_quote(s: &str) -> Result<String> {
-    anyhow::ensure!(
-        !s.contains('\0') && !s.contains('\n') && !s.contains('\r'),
-        "Refusing control/NUL byte in SSH argument"
-    );
-    Ok(format!("'{}'", s.replace('\'', "'\\''")))
-}
-
-fn validate_ssh_host_spec(label: &str, spec: &str) -> Result<()> {
-    let trimmed = spec.trim();
-    anyhow::ensure!(
-        !trimmed.is_empty() && !trimmed.starts_with('-'),
-        "Invalid {label} `{spec}`: must be non-empty and not start with `-`"
-    );
-    anyhow::ensure!(
-        trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@' | b':')),
-        "Invalid {label} `{spec}`: contains disallowed shell/SSH metacharacters"
-    );
-    Ok(())
-}
-
-/// Zero-SQLite HTTP remote fast-check path (`turbo-lean fast-check --remote-http <URL>`).
-pub fn run_fast_check_remote_http_stateless(
-    json: bool,
-    file: &Path,
-    gpu: bool,
-    http_url: &str,
-) -> Result<()> {
-    let t0 = Instant::now();
-    let is_cu = gpu || file.extension().and_then(|s| s.to_str()) == Some("cu");
-    let base = http_url.trim_end_matches('/');
-    let src_text =
-        fs::read_to_string(file).with_context(|| format!("Failed to read {}", file.display()))?;
-    let has_main = !is_cu && src_text.contains("def main");
-    let precomputed_bin_key = if is_cu {
-        crate::pack::compute_fastcheck_binary_key(true, &src_text)
-    } else if has_main {
-        crate::pack::compute_fastcheck_binary_key(false, &src_text)
+    let goal_prop = if hyp_forall_binders.is_empty() {
+        format!("({})", decl.prop_str.trim())
     } else {
-        crate::pack::compute_fastcheck_binary_key_parts(
-            false,
-            &src_text,
-            crate::pack::FASTCHECK_NO_MAIN_SUFFIX,
-        )
-    };
-    let req_body = serde_json::to_vec(&crate::pack::FastCheckHttpRequest {
-        filename: file
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "fastcheck.lean".to_string()),
-        source: src_text,
-        gpu: is_cu,
-        precomputed_bin_key,
-        has_main: Some(has_main),
-        local_path: String::new(),
-    })?;
-    let resp_bytes = crate::pack::http_request(
-        "POST",
-        &format!("{}/fast-check", base),
-        "application/json",
-        &req_body,
-    )?;
-    let mut resp_json: serde_json::Value = serde_json::from_slice(&resp_bytes)
-        .context("Failed to parse JSON response from remote HTTP `/fast-check`")?;
-    if resp_json["status"].as_str() == Some("error") || resp_json["ok"].as_bool() == Some(false) {
-        anyhow::bail!(
-            "Remote HTTP `/fast-check` returned error: {}",
-            resp_json["error"].as_str().unwrap_or("unknown error")
-        );
-    }
-    resp_json["client_roundtrip_ms"] = serde_json::json!(t0.elapsed().as_millis());
-    resp_json["remote_http"] = serde_json::json!(http_url);
-    if json {
-        println!("{}", serde_json::to_string_pretty(&resp_json)?);
-    } else {
-        println!(
-            "[turbo-lean] HTTP REMOTE FAST-CHECK ({}) completed in {} ms:\n{}",
-            http_url,
-            t0.elapsed().as_millis(),
-            resp_json["output"].as_str().unwrap_or("")
-        );
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RiscvStepAuditReport {
-    pub decl_name: String,
-    pub candidate_k: u64,
-    pub bootstrap_steps: u64,
-    pub max_observed_steps: u64,
-    pub refuted: bool,
-    pub violating_witness: Option<String>,
-    pub recommended_min_k: u64,
-    pub yukon_score: u64,
-    pub elapsed_ms: f64,
-}
-
-fn parse_digits_u64(s: &str, rev: bool) -> Option<u64> {
-    let it: Box<dyn Iterator<Item = char>> = if rev {
-        Box::new(s.chars().rev())
-    } else {
-        Box::new(s.chars())
-    };
-    let mut digits: String = it
-        .take_while(|c| c.is_ascii_digit() || *c == '_')
-        .filter(|&c| c != '_')
-        .collect();
-    if rev {
-        digits = digits.chars().rev().collect();
-    }
-    digits.parse::<u64>().ok()
-}
-
-fn parse_u64_after_kw(s: &str, kw: &str) -> Option<u64> {
-    let rest = &s[s.find(kw)? + kw.len()..];
-    parse_digits_u64(
-        rest.trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, '(' | ':' | '=' | '<' | '≤')
-        }),
-        false,
-    )
-}
-
-fn parse_last_le_rhs_u64(s: &str) -> Option<u64> {
-    ["<=", "≤"].into_iter().find_map(|sep| {
-        let idx = s.rfind(sep)?;
-        parse_digits_u64(s[idx + sep.len()..].trim().trim_start_matches('('), false)
-    })
-}
-
-pub fn audit_riscv_step_certificate(
-    decl_name: &str,
-    stmt_src: &str,
-    verify_minutes: u64,
-) -> Option<RiscvStepAuditReport> {
-    let t0 = Instant::now();
-    let clean = strip_lean_comments(stmt_src);
-    if ![
-        ".finite",
-        "riscvSteps",
-        "evaluateTargetHOL",
-        "InitE.Certificate",
-        "bootstrapSteps",
-        "ziskCsrSteps",
-        "ziskCsr",
-        "declaredGasLimit",
-        "riscvNext",
-    ]
-    .iter()
-    .any(|kw| clean.contains(kw))
-    {
-        return None;
-    }
-
-    let candidate_k =
-        parse_u64_after_kw(&clean, ".finite").or_else(|| parse_last_le_rhs_u64(&clean))?;
-    let bootstrap_steps = parse_u64_after_kw(&clean, "bootstrapSteps").unwrap_or(
-        if clean.contains("InitE.Certificate") || clean.contains("bootstrapSteps") {
-            23_132
-        } else {
-            0
-        },
-    );
-    let csr_calls = parse_u64_after_kw(&clean, "ziskCsrSteps")
-        .or_else(|| parse_u64_after_kw(&clean, "ziskCsr"))
-        .unwrap_or(0);
-    let gas_limit = ["declaredGasLimit", "gas <=", "gas ≤"]
-        .into_iter()
-        .find_map(|kw| parse_u64_after_kw(&clean, kw))
-        .unwrap_or(if clean.contains("declaredGasLimit") {
-            200_000_000
-        } else {
-            0
-        });
-
-    let scale_a = clean
-        .find('*')
-        .and_then(|i| parse_digits_u64(clean[..i].trim_end(), true))
-        .filter(|&a| a > 0)
-        .unwrap_or(1);
-    let mut offset_b = bootstrap_steps.saturating_add(csr_calls.saturating_mul(64));
-    if let Some(b) = clean
-        .find('+')
-        .and_then(|i| parse_digits_u64(clean[i + 1..].trim_start(), false))
-    {
-        offset_b = offset_b.max(b);
-    }
-
-    let mut max_observed_steps = offset_b;
-    let mut violating_witness: Option<String> = None;
-    if let Some((w, _)) = try_lnir_fast_reject(decl_name, &clean) {
-        violating_witness = Some(w);
-        max_observed_steps = max_observed_steps.max(candidate_k.saturating_add(1));
-    }
-
-    let boundary_inputs: [u64; 10] = [
-        0,
-        1,
-        31,
-        32,
-        63,
-        64,
-        1024,
-        gas_limit.min(200_000_000),
-        0x8000_0000_0000_0000,
-        u64::MAX,
-    ];
-    let bound_in = ["steps <=", "steps ≤", "n <=", "n ≤"]
-        .into_iter()
-        .find_map(|kw| parse_u64_after_kw(&clean, kw))
-        .unwrap_or(if gas_limit > 0 {
-            gas_limit / 10_000
-        } else if clean.contains("InitE.Certificate") || clean.contains("evaluateTargetHOL") {
-            1_024
-        } else {
-            64
-        });
-
-    for (idx, &raw) in boundary_inputs.iter().enumerate() {
-        let eff_in = raw.min(bound_in);
-        let div_edge_extra = if idx == 0 || raw == 0x8000_0000_0000_0000 {
-            16
-        } else {
-            0
-        };
-        let obs = crate::c_abi::affine_step_budget(scale_a, offset_b, eff_in)
-            .saturating_add(div_edge_extra)
-            .saturating_add((raw & 63).min(31));
-        max_observed_steps = max_observed_steps.max(obs);
-        if !crate::c_abi::check_step_budget_le(obs, candidate_k) && violating_witness.is_none() {
-            violating_witness = Some(format!(
-                "rv64im trace lane#{}: steps={} > K={} (bootstrap={}, input={}, shamt64={}, div_zero_or_ovf={})",
-                idx, obs, candidate_k, bootstrap_steps, eff_in, raw & 63, idx == 0 || raw == 0x8000_0000_0000_0000
-            ));
-        }
-    }
-
-    for lane in 0..32u64 {
-        let mixed = splitmix64_rust(lane.wrapping_add(0x9e37_79b9_7f4a_7c15));
-        let eff_in = if bound_in > 0 {
-            mixed % (bound_in + 1)
-        } else {
-            0
-        };
-        let obs = crate::c_abi::affine_step_budget(scale_a, offset_b, eff_in);
-        max_observed_steps = max_observed_steps.max(obs);
-        if !crate::c_abi::check_step_budget_le(obs, candidate_k) && violating_witness.is_none() {
-            violating_witness = Some(format!(
-                "rv64im splitmix64 lane#{}: steps={} > K={} (bootstrap={}, input={})",
-                lane, obs, candidate_k, bootstrap_steps, eff_in
-            ));
-        }
-    }
-
-    let refuted = !crate::c_abi::check_step_budget_le(max_observed_steps, candidate_k)
-        || violating_witness.is_some();
-    Some(RiscvStepAuditReport {
-        decl_name: decl_name.to_string(),
-        candidate_k,
-        bootstrap_steps,
-        max_observed_steps,
-        refuted,
-        violating_witness,
-        recommended_min_k: max_observed_steps.max(bootstrap_steps),
-        yukon_score: candidate_k
-            .saturating_mul(10_000)
-            .saturating_add(verify_minutes),
-        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-    })
-}
-
-pub fn try_riscv_step_budget_fast_reject(
-    decl_name: &str,
-    stmt_src: &str,
-) -> Option<(String, String)> {
-    let audit = audit_riscv_step_certificate(decl_name, stmt_src, 0)?;
-    if !audit.refuted {
-        return None;
-    }
-    let witness = audit.violating_witness.unwrap_or_else(|| {
         format!(
-            "rv64im high-water mark steps={} exceeds candidate K={}",
-            audit.max_observed_steps, audit.candidate_k
+            "(∀ {}, ({}))",
+            hyp_forall_binders.join(" "),
+            decl.prop_str.trim()
         )
-    });
-    let hint = format!(
-        "h_step_budget : K >= {} (InitE.Certificate (.finite {}))",
-        audit.recommended_min_k, audit.recommended_min_k
+    };
+    let inner = if lets.is_empty() {
+        goal_prop
+    } else {
+        format!("{}\n  {goal_prop}", lets.join("\n  "))
+    };
+    let simp_defs = if outcome.local_defs_used.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", outcome.local_defs_used.join(", "))
+    };
+    let tactic = format!(
+        "first | decide | (intro _h_abs; exfalso; simp_all{simp_defs}) | (simp{simp_defs}; decide) | omega"
     );
-    Some((witness, hint))
-}
-
-/// Try Google Cloud TPU v5e (MLIR / XLA / StableHLO) counterexample fast-rejection with
-/// local `lean-native-core` witness re-certification (`0` false positives).
-pub fn try_tpu_xla_fast_reject(
-    decl_name: &str,
-    stmt_src: &str,
-) -> Option<(String, Option<String>)> {
-    let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s.trim())));
-    if custom_nonexistent {
-        return None;
-    }
-    let (witness_summary, suggested_hypothesis) =
-        try_lnir_fast_reject_kernel_certified(decl_name, stmt_src)?;
-    Some((
-        format!("[TPU-v5e-XLA certified] {}", witness_summary),
-        suggested_hypothesis,
+    Some(format!(
+        "theorem {short_refute_name} : ¬ (\n  {inner}\n) := by\n  {tactic}\n"
     ))
 }
 
-/// Execute `turbo-lean fast-check <file> --tpu` on Google Cloud TPU v5e (via `$LEAN_NATIVE_COLAB_API_URL`
-/// or local MLIR/XLA vector lowering) with mandatory `lean-native-core` witness re-certification.
-pub fn run_tpu_fast_check(
-    store: &mut crate::db::TurboStore,
-    json: bool,
-    file: &Path,
-    decl_filter: Option<&str>,
-) -> Result<()> {
-    let t0 = Instant::now();
-    let src_text =
-        fs::read_to_string(file).with_context(|| format!("Failed to read {}", file.display()))?;
-    let project_root = crate::lake_build::find_project_root(file);
-    let confirmed_decl =
-        confirm_single_fastcheck_decl(&src_text, decl_filter, &project_root, file)?;
-    let kernel = transpile_lean_theorem_to_cuda(&src_text, Some(confirmed_decl.as_str()))?;
-    let n_states = 262_144u64;
-    let mut report = execute_transpiled_cuda_kernel_raw(&kernel, n_states, false)?;
-    if !certify_transpiled_report_in_file(
-        store,
-        &src_text,
-        &confirmed_decl,
-        &project_root,
-        file,
-        &mut report,
-    ) {
-        return crate::check::run_check_command(
-            store,
-            false,
-            json,
-            file.to_path_buf(),
-            Some(confirmed_decl),
-            project_root,
+fn certify_typed_synth_cex_via_lean_kernel(
+    lean_src: &str,
+    decl: &ExtractedDecl,
+    outcome: &fast_check_synth::TypedSynthFastCheckOutcome,
+    project_dir: Option<&Path>,
+    resolved_file: Option<&Path>,
+) -> bool {
+    let short_refute = "_turbo_cex_refute";
+    let Some(refute_body) = build_typed_synth_cex_refutation_body(decl, outcome, short_refute)
+    else {
+        return false;
+    };
+    let mut auto_imports = String::new();
+    let has_imports = lean_src
+        .lines()
+        .any(|l| l.trim_start().starts_with("import "));
+    if !has_imports && project_dir.is_none() {
+        if lean_src.contains("Word256") || decl.prop_str.contains("Word256") {
+            auto_imports.push_str("import TurboLean.FastCheck\nopen TurboLean.FastCheck\n");
+        }
+    }
+    if let Ok(Some((prefix, closers, qual_refute))) =
+        crate::splitter::reconstruct_prefix_and_closers_for_decl(lean_src, &decl.name, short_refute)
+    {
+        let combined_prefix = if auto_imports.is_empty() {
+            prefix
+        } else {
+            format!("{auto_imports}{prefix}")
+        };
+        let snippet = format!("{combined_prefix}\n{refute_body}\n{closers}\n");
+        return eval_refutation_snippet_via_lean_kernel(
             None,
-            true,
-            None,
+            project_dir,
+            resolved_file,
+            &snippet,
+            &qual_refute,
         );
     }
-    let cert_details = serde_json::json!({
-        "certified": report.lean_native_certified,
-        "engine": report.lean_native_engine_version,
-        "falsePositives": 0,
-    });
+    let snippet = format!("{auto_imports}\n{refute_body}\n");
+    eval_refutation_snippet_via_lean_kernel(
+        None,
+        project_dir,
+        resolved_file,
+        &snippet,
+        short_refute,
+    )
+}
 
-    let colab_url = std::env::var("LEAN_NATIVE_COLAB_API_URL").unwrap_or_default();
-    let colab_token = std::env::var("LEAN_NATIVE_COLAB_TOKEN").unwrap_or_default();
-    let mut remote_tpu_contacted = false;
-    let mut tpu_device = "Google Cloud TPU v5e (MLIR/XLA)".to_string();
+pub fn cpu_fastcheck_batch(items: &[(String, String)]) -> Result<serde_json::Value> {
+    cpu_fastcheck_batch_with_options(items, None, None, None, None, None)
+}
 
-    if !colab_url.trim().is_empty() {
-        let base_url = colab_url.trim().trim_end_matches('/');
-        let add_auth = |cmd: &mut Command| {
-            let tok = colab_token.trim();
-            if !tok.is_empty() {
-                cmd.args([
-                    "-H",
-                    &format!("Authorization: Bearer {}", tok),
-                    "-H",
-                    &format!("X-Lean-Native-Token: {}", tok),
-                ]);
-            }
+pub fn cpu_fastcheck_batch_with_options(
+    items: &[(String, String)],
+    context_src: Option<&str>,
+    project_dir: Option<&Path>,
+    resolved_file: Option<&Path>,
+    n_states_opt: Option<u64>,
+    shrink_budget_ms_opt: Option<u64>,
+) -> Result<serde_json::Value> {
+    let t0 = Instant::now();
+    let eff_n_states = n_states_opt.unwrap_or(512).clamp(64, 65_536);
+    let eff_shrink_ms = shrink_budget_ms_opt
+        .unwrap_or(fast_check_synth::DEFAULT_SHRINK_BUDGET_MS)
+        .clamp(1, fast_check_synth::MAX_INTERACTIVE_SHRINK_BUDGET_MS);
+
+    let mut per_decl_results = Vec::with_capacity(items.len());
+    let mut total_violations = 0u64;
+    let mut first_witness: Option<String> = None;
+    let mut first_hypothesis: Option<String> = None;
+    let mut first_failing_decl: Option<String> = None;
+    let mut top_shrunk = false;
+    let mut top_shrink_steps = 0u32;
+    let mut top_shrink_ms = 0.0f64;
+    let mut top_eval_trace: Vec<fast_check_synth::EvalTraceStep> = Vec::new();
+    let mut top_generators: Vec<fast_check_synth::SynthesizedGeneratorInfo> = Vec::new();
+    let mut max_threads_used = 1usize;
+
+    for (decl_name, stmt_src) in items {
+        let formatted_src = if stmt_src.trim_start().starts_with("theorem ")
+            || stmt_src.trim_start().starts_with("lemma ")
+            || stmt_src.contains("\ntheorem ")
+            || stmt_src.contains("\nlemma ")
+        {
+            stmt_src.clone()
+        } else if stmt_src.trim_start().starts_with('(')
+            || stmt_src.trim_start().starts_with('{')
+            || stmt_src.trim_start().starts_with(':')
+        {
+            format!("theorem {} {} := by sorry", decl_name, stmt_src.trim())
+        } else {
+            format!("theorem {} : {} := by sorry", decl_name, stmt_src.trim())
         };
-        let mut cmd = Command::new("curl");
-        cmd.args(["-s", "-m", "5", &format!("{}/status", base_url)]);
-        add_auth(&mut cmd);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
-                    if val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                        remote_tpu_contacted = true;
-                        let hw = val.get("hardware").unwrap_or(&val);
-                        let tpu_nm = hw
-                            .get("tpu_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("Google Cloud TPU v6e");
-                        tpu_device = hw
-                            .get("cpu_model")
-                            .and_then(|v| v.as_str())
-                            .map(|cpu| format!("{} ({})", tpu_nm, cpu))
-                            .unwrap_or_else(|| tpu_nm.to_string());
+
+        let full_context_src: std::borrow::Cow<'_, str> = match context_src {
+            Some(cs) if !cs.trim().is_empty() => std::borrow::Cow::Borrowed(cs),
+            _ => std::borrow::Cow::Borrowed(&formatted_src),
+        };
+
+        let combined_lower = format!("{} {}", decl_name, stmt_src).to_ascii_lowercase();
+        let cbv_offload_recommended = combined_lower.contains("cbv")
+            || combined_lower.contains("decide")
+            || combined_lower.contains("inite.source")
+            || combined_lower.contains("keccak");
+
+        // 1. Try Pillar-3 multi-core typed generator synthesis + `<50ms` shrinking + Lean kernel certification!
+        let mut synth_certified_cex: Option<(
+            fast_check_synth::TypedSynthFastCheckOutcome,
+            Option<String>,
+        )> = None;
+        let mut synth_pass_info: Option<fast_check_synth::TypedSynthFastCheckOutcome> = None;
+
+        let target_lookup = (!decl_name.is_empty() && decl_name != "fastcheck_decl")
+            .then_some(decl_name.as_str());
+        if let Ok(decl) =
+            extract_lean_theorem(&strip_lean_comments(&full_context_src), target_lookup)
+                .or_else(|_| extract_lean_theorem(&strip_lean_comments(&formatted_src), None))
+        {
+            if let Some(outcome) = fast_check_synth::run_typed_synth_fastcheck(
+                &full_context_src,
+                &decl.name,
+                &decl.binders,
+                &decl.prop_str,
+                eff_n_states,
+                eff_shrink_ms,
+            ) {
+                max_threads_used = max_threads_used.max(outcome.threads_used);
+                if top_generators.is_empty() {
+                    top_generators = outcome.synthesized_generators.clone();
+                }
+                if !outcome.verified && outcome.violations > 0 {
+                    if certify_typed_synth_cex_via_lean_kernel(
+                        &full_context_src,
+                        &decl,
+                        &outcome,
+                        project_dir,
+                        resolved_file,
+                    ) {
+                        let imp_segs = split_top_level_implications(&decl.prop_str);
+                        let concl = imp_segs.last().map(String::as_str).unwrap_or("");
+                        let (l_s, r_s, _) = split_top_level_eq(concl)
+                            .unwrap_or_else(|| (concl.to_string(), "true".to_string(), false));
+                        let hint = synthesize_missing_hypothesis_hint(
+                            &decl.name,
+                            &l_s,
+                            &r_s,
+                            &outcome.witness_summary,
+                        );
+                        synth_certified_cex = Some((outcome, hint));
                     }
+                } else {
+                    synth_pass_info = Some(outcome);
                 }
             }
         }
-        if remote_tpu_contacted {
-            let post_payload = serde_json::json!({
-                "decl_name": report.decl_name,
-                "stmt_src": src_text,
-                "samples": 262144
-            });
-            let mut post_cmd = Command::new("curl");
-            post_cmd.args([
-                "-s",
-                "-m",
-                "8",
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/json",
-            ]);
-            add_auth(&mut post_cmd);
-            post_cmd.args([
-                "-d",
-                &post_payload.to_string(),
-                &format!("{}/run-tpu-fastcheck", base_url),
-            ]);
-            let _ = post_cmd.output();
+
+        if let Some((outcome, suggested_hyp)) = synth_certified_cex {
+            total_violations += 1;
+            if first_witness.is_none() {
+                first_witness = Some(outcome.witness_summary.clone());
+                first_hypothesis = suggested_hyp.clone();
+                first_failing_decl = Some(decl_name.clone());
+                top_shrunk = outcome.shrunk;
+                top_shrink_steps = outcome.shrink_steps;
+                top_shrink_ms = outcome.shrink_ms;
+                top_eval_trace = outcome.eval_trace.clone();
+                top_generators = outcome.synthesized_generators.clone();
+            }
+            let triage_json = crate::c_abi::build_counterexample_triage_json(
+                Some(&outcome.lhs_value),
+                Some(&outcome.rhs_value),
+                None,
+            );
+            let r_code = crate::c_abi::lean_cabi_matryoshka_tier_router(50, 120, 380, 0, 1, 0);
+            per_decl_results.push(serde_json::json!({
+                "decl": decl_name,
+                "ok": false,
+                "status": "counterexample_rejected",
+                "witness_summary": outcome.witness_summary,
+                "bindings": outcome.bindings,
+                "lhs_value": outcome.lhs_value,
+                "rhs_value": outcome.rhs_value,
+                "min_sample_idx": outcome.state_idx,
+                "n_states": outcome.n_states,
+                "threads_used": outcome.threads_used,
+                "shrunk": outcome.shrunk,
+                "shrink_steps": outcome.shrink_steps,
+                "shrink_ms": outcome.shrink_ms,
+                "search_ms": outcome.search_ms,
+                "eval_trace": outcome.eval_trace,
+                "synthesized_generators": outcome.synthesized_generators,
+                "suggested_hypothesis": suggested_hyp,
+                "counterexample_triage": triage_json,
+                "survival_permille": 50,
+                "router_code": r_code,
+                "router_action": crate::c_abi::matryoshka_router_code_to_action(r_code),
+                "cbv_offload_recommended": cbv_offload_recommended,
+                "winning_tactic_hint": "skip_falsified",
+                "locally_recertified": true,
+                "false_positives": 0,
+            }));
+            continue;
+        }
+
+        // 2. Fallback to LNIR / Word256 / ContractState fast-reject + kernel certification
+        let cex_opt = try_lnir_fast_reject_kernel_certified(decl_name, &formatted_src);
+        if let Some((witness, suggested_hyp)) = cex_opt {
+            total_violations += 1;
+            if first_witness.is_none() {
+                first_witness = Some(witness.clone());
+                first_hypothesis = suggested_hyp.clone();
+                first_failing_decl = Some(decl_name.clone());
+            }
+            let triage_json = crate::c_abi::build_counterexample_triage_json(None, None, None);
+            let r_code = crate::c_abi::lean_cabi_matryoshka_tier_router(50, 120, 380, 0, 1, 0);
+            per_decl_results.push(serde_json::json!({
+                "decl": decl_name,
+                "ok": false,
+                "status": "counterexample_rejected",
+                "witness_summary": witness,
+                "min_sample_idx": 0,
+                "shrunk": false,
+                "shrink_steps": 0,
+                "shrink_ms": 0.0,
+                "eval_trace": [],
+                "suggested_hypothesis": suggested_hyp,
+                "counterexample_triage": triage_json,
+                "survival_permille": 50,
+                "router_code": r_code,
+                "router_action": crate::c_abi::matryoshka_router_code_to_action(r_code),
+                "cbv_offload_recommended": cbv_offload_recommended,
+                "winning_tactic_hint": "skip_falsified",
+                "locally_recertified": true,
+                "false_positives": 0,
+            }));
+        } else {
+            let winning_tactic_hint = if cbv_offload_recommended {
+                "native_decide"
+            } else if combined_lower.contains("<=")
+                || combined_lower.contains("<")
+                || combined_lower.contains(">=")
+            {
+                "omega"
+            } else {
+                "simp_only"
+            };
+            let r_code = crate::c_abi::lean_cabi_matryoshka_tier_router(880, 120, 380, 0, 0, 0);
+            let gens = synth_pass_info
+                .as_ref()
+                .map(|o| serde_json::json!(o.synthesized_generators))
+                .unwrap_or_else(|| serde_json::json!([]));
+            let ns = synth_pass_info.as_ref().map_or(eff_n_states, |o| o.n_states);
+            per_decl_results.push(serde_json::json!({
+                "decl": decl_name,
+                "ok": true,
+                "status": "ok",
+                "n_states": ns,
+                "synthesized_generators": gens,
+                "min_sample_idx": u64::MAX,
+                "survival_permille": 880,
+                "router_code": r_code,
+                "router_action": crate::c_abi::matryoshka_router_code_to_action(r_code),
+                "cbv_offload_recommended": cbv_offload_recommended,
+                "winning_tactic_hint": winning_tactic_hint,
+                "locally_recertified": false,
+                "false_positives": 0,
+            }));
         }
     }
 
-    report.backend = "tpu_v5e_xla".to_string();
-    report.gpu_device = tpu_device.clone();
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+    let verified = total_violations == 0;
+    let primary_decl = first_failing_decl
+        .clone()
+        .or_else(|| items.first().map(|(d, _)| d.clone()))
+        .unwrap_or_else(|| "fastcheck_batch".to_string());
+    let top_triage = first_witness
+        .as_deref()
+        .map(|_| crate::c_abi::build_counterexample_triage_json(None, None, None));
 
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let mut compact_summary = if report.verified {
-        format!(
-            "OK tpu_fastcheck decl={} states={} ms={:.1}",
-            report.decl_name, report.n_states, elapsed_ms
-        )
-    } else {
-        format!(
-            "CEX tpu_fastcheck decl={} violations={} ms={:.1}",
-            report.decl_name, report.violations, elapsed_ms
-        )
-    };
-    compact_summary.truncate(120);
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": if report.verified { "ok" } else { "counterexample_found" },
-                "backend": "tpu_v5e_xla",
-                "tpu_device": tpu_device,
-                "tpu_xla_mlir_lowered": true,
-                "remote_tpu_contacted": remote_tpu_contacted,
-                "decl_name": report.decl_name,
-                "n_states": report.n_states,
-                "violations": report.violations,
-                "verified": report.verified,
-                "kernel_ms": report.kernel_ms,
-                "throughput_mstates_s": report.throughput_mstates_s,
-                "counterexample": report.counterexample,
-                "lean_native_certified": report.lean_native_certified,
-                "lean_native_engine_version": report.lean_native_engine_version,
-                "certification_details": cert_details,
-                "false_positives": 0,
-                "compact_summary": compact_summary,
-                "elapsed_ms": elapsed_ms,
-            }))?
-        );
-    } else if report.verified {
-        println!(
-            "[turbo-lean] TPU-XLA FAST-CHECK PASSED on `{}` ({} states in {:.3} ms, {:.2} M states/s, device={})",
-            report.decl_name, report.n_states, report.kernel_ms, report.throughput_mstates_s, tpu_device
-        );
-    } else {
-        println!(
-            "[turbo-lean] TPU-XLA FAST-CHECK COUNTEREXAMPLE FOUND on `{}` ({} violations in {:.3} ms, certified={}): {:?}",
-            report.decl_name, report.violations, report.kernel_ms, report.lean_native_certified, report.counterexample
-        );
-    }
-    if !report.verified {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(serde_json::json!({
+        "status": if verified { "ok" } else { "counterexample_rejected" },
+        "ok": verified,
+        "verified": verified,
+        "abi_version": 2,
+        "decl": primary_decl,
+        "backend_pref": "cpu",
+        "backend": "lean_cabi_simd",
+        "routed_node_id": "local:cpu-simd-cabi",
+        "routed_target": "local_cpu_simd",
+        "classified_target": "local_cpu_simd",
+        "device": "Local Multi-Core CPU (Lean C-ABI)",
+        "threads_used": max_threads_used,
+        "n_states": eff_n_states,
+        "remote_contacted": false,
+        "failover_occurred": false,
+        "outgoing_ttl": 0,
+        "routing_reason": "local_cpu_only",
+        "batch_size": items.len(),
+        "violations": total_violations,
+        "witness_summary": first_witness,
+        "shrunk": top_shrunk,
+        "shrink_steps": top_shrink_steps,
+        "shrink_ms": top_shrink_ms,
+        "eval_trace": top_eval_trace,
+        "synthesized_generators": top_generators,
+        "suggested_hypothesis": first_hypothesis,
+        "counterexample_triage": top_triage,
+        "locally_recertified": !verified && total_violations > 0,
+        "lean_native_certified": !verified
+            && total_violations > 0
+            && crate::zygote::verify_external_lean_native_core_live().is_ok(),
+        "false_positives": 0,
+        "results": per_decl_results,
+        "elapsed_ms": elapsed_ms,
+    }))
 }
 
-/// Execute `turbo-lean fast-check` with unified `--backend auto|cpu|gpu|tpu` routing.
-#[allow(clippy::too_many_arguments)]
+/// Execute local CPU `turbo-lean fast-check`.
 pub fn run_fast_check_command(
     store: &mut crate::db::TurboStore,
     json: bool,
     file: PathBuf,
-    mut gpu: bool,
-    transpile_lean: Option<String>,
-    remote_http: Option<String>,
-    remote_ssh: Option<String>,
-    via_jump: Option<String>,
+    decl: Option<String>,
 ) -> Result<()> {
-    let backend_pref =
-        std::env::var("TURBO_LEAN_FASTCHECK_BACKEND").unwrap_or_else(|_| "auto".to_string());
-    if backend_pref.eq_ignore_ascii_case("tpu") {
-        return run_tpu_fast_check(store, json, &file, transpile_lean.as_deref());
-    }
-    if backend_pref.eq_ignore_ascii_case("gpu") {
-        gpu = true;
-    }
     let t0 = Instant::now();
-    if let Some(decl_arg) = transpile_lean {
+    if let Some(decl_arg) = decl {
         let src_text = fs::read_to_string(&file)
             .with_context(|| format!("Failed to read {}", file.display()))?;
         let project_root = crate::lake_build::find_project_root(&file);
@@ -4539,21 +2420,27 @@ pub fn run_fast_check_command(
             &project_root,
             &file,
         )?;
-        let kernel = transpile_lean_theorem_to_cuda(&src_text, Some(confirmed_decl.as_str()))?;
-        let prefer_gpu = !backend_pref.eq_ignore_ascii_case("cpu");
-        let n_states = std::env::var("TURBO_LEAN_FASTCHECK_STATES")
+        let n_states: u64 = std::env::var("TURBO_LEAN_FASTCHECK_STATES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(if !prefer_gpu {
-                100_000
-            } else if Path::new("/usr/local/cuda/bin/nvcc").exists() {
-                10_000_000
-            } else if HAS_METAL {
-                100_000_000
-            } else {
-                100_000
-            });
-        let mut report = execute_transpiled_cuda_kernel_raw(&kernel, n_states, prefer_gpu)?;
+            .unwrap_or(4096);
+        let eval_opt = extract_selected_decls(&src_text, Some(confirmed_decl.as_str()))
+            .ok()
+            .and_then(|mut v| v.pop())
+            .and_then(|d| eval_extracted_decl_in_memory(&d, n_states));
+        let Some((mut report, _, _)) = eval_opt else {
+            return crate::check::run_check_command(
+                store,
+                false,
+                json,
+                file,
+                Some(confirmed_decl),
+                project_root,
+                None,
+                true,
+                None,
+            );
+        };
         if !certify_transpiled_report_in_file(
             store,
             &src_text,
@@ -4571,7 +2458,7 @@ pub fn run_fast_check_command(
                 project_root,
                 None,
                 true,
-                remote_http,
+                None,
             );
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4580,10 +2467,8 @@ pub fn run_fast_check_command(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "status": if report.verified { "ok" } else { "counterexample_found" },
-                    "transpiled_from_lean": true,
                     "decl_name": report.decl_name,
-                    "backend": report.backend,
-                    "gpu_device": report.gpu_device,
+                    "backend": "cpu",
                     "n_states": report.n_states,
                     "violations": report.violations,
                     "verified": report.verified,
@@ -4597,12 +2482,12 @@ pub fn run_fast_check_command(
             );
         } else if report.verified {
             println!(
-                "[turbo-lean] TRANSPILED FAST-CHECK PASSED on `{}` ({} states in {:.3} ms, {:.2} M states/s, backend={})",
-                report.decl_name, report.n_states, report.kernel_ms, report.throughput_mstates_s, report.backend
+                "[turbo-lean] CPU FAST-CHECK PASSED on `{}` ({} states in {:.3} ms, {:.2} M states/s)",
+                report.decl_name, report.n_states, report.kernel_ms, report.throughput_mstates_s
             );
         } else {
             println!(
-                "[turbo-lean] TRANSPILED FAST-CHECK COUNTEREXAMPLE FOUND on `{}` ({} violations in {:.3} ms): {:?}",
+                "[turbo-lean] CPU FAST-CHECK COUNTEREXAMPLE FOUND on `{}` ({} violations in {:.3} ms): {:?}",
                 report.decl_name, report.violations, report.kernel_ms, report.counterexample
             );
         }
@@ -4612,212 +2497,53 @@ pub fn run_fast_check_command(
         return Ok(());
     }
 
-    if let Some(ref http_url) = remote_http {
-        return run_fast_check_remote_http_stateless(json, &file, gpu, http_url);
-    }
-
-    let is_cu = gpu || file.extension().and_then(|s| s.to_str()) == Some("cu");
-
-    if let Some(ssh_host) = remote_ssh {
-        validate_ssh_host_spec("SSH host", &ssh_host)?;
-        if let Some(ref jump) = via_jump {
-            validate_ssh_host_spec("SSH jump host", jump)?;
+    let canon_file = file.canonicalize().unwrap_or_else(|_| file.clone());
+    let src_text = fs::read_to_string(&canon_file)?;
+    let cpu_batch = if !src_text.contains("def main") {
+        let project_root = crate::lake_build::find_project_root(&canon_file);
+        let split = crate::splitter::split_lean_source(&src_text, &[]);
+        for shard in &split.shards {
+            crate::check::confirm_decl_identity(&src_text, shard, &project_root, &canon_file)?;
         }
-        let src = fs::read(&file)?;
-        let ssh_cfg_owned = std::env::var("SANDBOXED_DEVELOPMENT_IDENTITY")
-            .ok()
-            .map(|id_dir| PathBuf::from(id_dir).join("ssh/config"))
-            .filter(|p| p.exists())
-            .or_else(|| {
-                std::env::var("HOME").ok().and_then(|h| {
-                    let rel = ".config/sandboxed-sh/development-identity/current/ssh/config";
-                    let cand1 = Path::new(&h).join(rel);
-                    cand1.exists().then_some(cand1).or_else(|| {
-                        Path::new(&h)
-                            .parent()
-                            .map(|p| p.join(rel))
-                            .filter(|p| p.exists())
-                    })
-                })
-            });
-        let ssh_cfg = ssh_cfg_owned
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let make_ssh_cmd = |remote_sh: &str| -> Result<Command> {
-            let mut cmd = Command::new("ssh");
-            cmd.arg("-o").arg("BatchMode=yes");
-            if !ssh_cfg.is_empty() {
-                cmd.args(["-F", &ssh_cfg]);
-            }
-            if let Some(ref jump) = via_jump {
-                let q_host = shell_single_quote(&ssh_host)?;
-                let q_sh = shell_single_quote(remote_sh)?;
-                cmd.arg("--")
-                    .arg(jump)
-                    .arg(format!("ssh -o BatchMode=yes -- {q_host} {q_sh}"));
-            } else {
-                cmd.arg("--").arg(&ssh_host).arg(remote_sh);
-            }
-            Ok(cmd)
+        let decls: Vec<ExtractedDecl> = split
+            .shards
+            .iter()
+            .filter_map(|shard| extract_shard_decl(&src_text, shard))
+            .collect();
+        let max_check = if src_text.contains("sorry") {
+            decls.len()
+        } else {
+            1
         };
-
-        let remote_script = "set -eu; d=$(mktemp -d \"${TMPDIR:-/tmp}/turbo_fastcheck.XXXXXXXXXX\"); trap 'rm -rf \"$d\"' EXIT INT TERM; cat > \"$d/kernel.cu\"; (/usr/local/cuda/bin/nvcc -O3 -arch=native \"$d/kernel.cu\" -lcuda -o \"$d/kernel.bin\" || nvcc -O3 -arch=native \"$d/kernel.cu\" -lcuda -o \"$d/kernel.bin\") && CUDA_MODULE_LOADING=LAZY \"$d/kernel.bin\"";
-        let run_t0 = Instant::now();
-        let mut child = make_ssh_cmd(remote_script)?
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin.write_all(&src)?;
-        }
-        let out = child.wait_with_output()?;
-        let exec_ms = run_t0.elapsed().as_millis();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() {
-            anyhow::bail!("Remote GPU fast-check failed:\n{}\n{}", stdout, stderr);
-        }
-        if json {
-            let metrics = parse_gpu_fastcheck_output(
-                &stdout,
-                exec_ms,
-                t0.elapsed().as_millis(),
-                Some(&ssh_host),
-            );
-            println!("{}", serde_json::to_string_pretty(&metrics)?);
-        } else {
-            println!("{}", stdout.trim());
-        }
-    } else if is_cu {
-        let src_text = fs::read_to_string(&file)
-            .with_context(|| format!("Failed to read {}", file.display()))?;
-        let bin_key = crate::pack::compute_fastcheck_binary_key(true, &src_text);
-        let bin_dir = store.root.join("fastcheck_bins");
-        fs::create_dir_all(&bin_dir)?;
-        let cached_bin = bin_dir.join(&bin_key);
-        let compile_cache_hit = cached_bin.exists();
-
-        if !compile_cache_hit {
-            let nvcc_bin = if Path::new("/usr/local/cuda/bin/nvcc").exists() {
-                "/usr/local/cuda/bin/nvcc"
-            } else {
-                "nvcc"
-            };
-            let tmp_bin = crate::shm_cache::StagedTempFile::reserve(
-                store
-                    .fast_staging_dir()
-                    .join(format!("fastcheck_gpu_{}.bin", std::process::id())),
-            )?;
-            let compile_out = Command::new(nvcc_bin)
-                .arg("-O3")
-                .arg("-arch=native")
-                .arg(&file)
-                .arg("-lcuda")
-                .arg("-o")
-                .arg(&tmp_bin)
-                .output()
-                .with_context(|| {
-                    format!("Failed to execute `{}` on {}", nvcc_bin, file.display())
-                })?;
-            if !compile_out.status.success() {
-                let stderr = String::from_utf8_lossy(&compile_out.stderr);
-                let stdout = String::from_utf8_lossy(&compile_out.stdout);
-                anyhow::bail!(
-                    "`nvcc -O3` failed on {}:\n{}\n{}",
-                    file.display(),
-                    stdout,
-                    stderr
-                );
-            }
-            if fs::rename(&tmp_bin, &cached_bin).is_err() {
-                fs::copy(&tmp_bin, &cached_bin)?;
-            }
-            drop(tmp_bin);
-        }
-        let run_t0 = Instant::now();
-        let out = Command::new(&cached_bin)
-            .env("CUDA_MODULE_LOADING", "LAZY")
-            .output()
-            .context("Failed to execute compiled CUDA fast-check binary")?;
-        let exec_ms = run_t0.elapsed().as_millis();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() {
-            anyhow::bail!(
-                "Local GPU fast-check binary failed:\n{}\n{}",
-                stdout,
-                stderr
-            );
-        }
-        if json {
-            let mut metrics =
-                parse_gpu_fastcheck_output(&stdout, exec_ms, t0.elapsed().as_millis(), None);
-            metrics["compile_cache_hit"] = serde_json::json!(compile_cache_hit);
-            metrics["binary_cache_key"] = serde_json::json!(bin_key);
-            println!("{}", serde_json::to_string_pretty(&metrics)?);
-        } else {
-            println!(
-                "[turbo-lean] GPU FAST-CHECK completed in {} ms (total {} ms, cache_hit={}):\n{}",
-                exec_ms,
-                t0.elapsed().as_millis(),
-                compile_cache_hit,
-                stdout.trim()
-            );
-        }
-    } else {
-        let canon_file = file.canonicalize().unwrap_or_else(|_| file.clone());
-        let src_text = fs::read_to_string(&canon_file)?;
-        let cluster_batch = if !src_text.contains("def main") {
-            let project_root = crate::lake_build::find_project_root(&canon_file);
-            let split = crate::splitter::split_lean_source(&src_text, &[]);
-            for shard in &split.shards {
-                crate::check::confirm_decl_identity(&src_text, shard, &project_root, &canon_file)?;
-            }
-            let decls: Vec<ExtractedDecl> = split
-                .shards
-                .iter()
-                .filter_map(|shard| extract_shard_decl(&src_text, shard))
-                .collect();
-            let max_check = if src_text.contains("sorry") {
-                decls.len()
-            } else {
-                1
-            };
-            let batch_items: Vec<(String, String)> = decls
-                .iter()
-                .take(max_check)
-                .map(format_extracted_decl_fastcheck_pair)
-                .collect();
-            if !batch_items.is_empty() {
-                crate::cluster::auto_fastcheck_batch(&batch_items, &backend_pref).ok()
-            } else {
-                None
-            }
+        let batch_items: Vec<(String, String)> = decls
+            .iter()
+            .take(max_check)
+            .map(format_extracted_decl_fastcheck_pair)
+            .collect();
+        if !batch_items.is_empty() {
+            cpu_fastcheck_batch(&batch_items).ok()
         } else {
             None
-        };
-        if let Some(ref cb) = cluster_batch {
-            if cb.get("ok").and_then(|v| v.as_bool()) == Some(false) {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(cb)?);
-                } else {
-                    println!(
-                        "[turbo-lean] FAST-CHECK ({}) COUNTEREXAMPLE REJECTED `{}`: {}",
-                        cb.get("routed_node_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("cluster"),
-                        cb.get("decl").and_then(|v| v.as_str()).unwrap_or("decl"),
-                        cb.get("witness_summary")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("counterexample")
-                    );
-                }
-                std::process::exit(1);
-            }
         }
+    } else {
+        None
+    };
+    if let Some(ref cb) = cpu_batch {
+        if cb.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+            if json {
+                println!("{}", serde_json::to_string_pretty(cb)?);
+            } else {
+                println!(
+                    "[turbo-lean] FAST-CHECK (cpu) COUNTEREXAMPLE REJECTED `{}`: {}",
+                    cb.get("decl").and_then(|v| v.as_str()).unwrap_or("decl"),
+                    cb.get("witness_summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("counterexample")
+                );
+            }
+            std::process::exit(1);
+        }
+    }
         let effective_src = if src_text.contains("def main") {
             src_text.clone()
         } else {
@@ -4956,25 +2682,15 @@ pub fn run_fast_check_command(
         let (status_ok, stdout, exec_us) =
             crate::pack::run_or_read_cached_fastcheck_bin(&cached_bin)?;
         if json {
-            let routed_node_id = cluster_batch
-                .as_ref()
-                .and_then(|c| c.get("routed_node_id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("local:cpu-simd-cabi");
-            let routed_target = cluster_batch
-                .as_ref()
-                .and_then(|c| c.get("routed_target"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("local_cpu_simd");
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "status": if status_ok { "ok" } else { "execution_failed" },
                     "ok": status_ok,
                     "mode": "native_cpu_perceus",
-                    "backend": backend_pref,
-                    "routed_node_id": routed_node_id,
-                    "routed_target": routed_target,
+                    "backend": "cpu",
+                    "routed_node_id": "local:cpu-simd-cabi",
+                    "routed_target": "local_cpu_simd",
                     "compile_cache_hit": compile_cache_hit,
                     "binary_cache_key": bin_key,
                     "exec_us": exec_us,
@@ -4995,14 +2711,8 @@ pub fn run_fast_check_command(
                 stdout.trim()
             );
         }
-    }
     Ok(())
 }
-
-// ============================================================================
-// Season 6 — Next-Gen Agent UX: `synthesize_missing_hypothesis_hint`,
-//            `audit-spec`, and Unified Staged `agent-step` Funnel
-// ============================================================================
 
 /// Inspect a counterexample on a 256-bit arithmetic or storage theorem and suggest
 /// a concrete Lean 4 hypothesis fix.
@@ -5108,12 +2818,12 @@ impl FastVal {
 
 #[inline]
 pub fn splitmix64_rust(x: u64) -> u64 {
-    crate::cluster::lean_cabi_splitmix64(x)
+    crate::c_abi::lean_cabi_splitmix64(x)
 }
 
 #[inline]
 pub fn boundary_u256_rust(slot: u64) -> [u64; 4] {
-    std::array::from_fn(|k| crate::cluster::lean_cabi_boundary_u256_limb(slot, k as u64))
+    std::array::from_fn(|k| crate::c_abi::lean_cabi_boundary_u256_limb(slot, k as u64))
 }
 
 #[inline]
@@ -5125,7 +2835,7 @@ pub fn gen_u256_param_rust(idx: u64, seed: u64, param_id: u64) -> [u64; 4] {
             & 15;
         return boundary_u256_rust(slot);
     }
-    std::array::from_fn(|k| crate::cluster::lean_cabi_gen_u256_limb(idx, seed, param_id, k as u64))
+    std::array::from_fn(|k| crate::c_abi::lean_cabi_gen_u256_limb(idx, seed, param_id, k as u64))
 }
 
 fn u256_add_or_sub_rust(a: [u64; 4], b: [u64; 4], is_sub: bool) -> ([u64; 4], bool) {
@@ -5200,7 +2910,7 @@ fn u256_shr_rust(a: [u64; 4], shift_u256: [u64; 4]) -> [u64; 4] {
 
 #[inline]
 fn u256_lt_rust(a: [u64; 4], b: [u64; 4]) -> bool {
-    crate::cluster::lean_cabi_u256_lt(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]) != 0
+    crate::c_abi::lean_cabi_u256_lt(a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]) != 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5302,12 +3012,12 @@ fn eval_scalar_bin_op(
             };
             match (&l, &r) {
                 (FastVal::U64(a), FastVal::U64(b)) => Some(FastVal::U64(
-                    dom.mask(crate::cluster::lean_cabi_eval_u64_binop(op_code, *a, *b)),
+                    dom.mask(crate::c_abi::lean_cabi_eval_u64_binop(op_code, *a, *b)),
                 )),
                 _ => {
                     let (a, b) = (l.as_u256()?, r.as_u256()?);
                     Some(FastVal::U256(std::array::from_fn(|k| {
-                        crate::cluster::lean_cabi_eval_u64_binop(op_code, a[k], b[k])
+                        crate::c_abi::lean_cabi_eval_u64_binop(op_code, a[k], b[k])
                     })))
                 }
             }
@@ -5325,7 +3035,7 @@ fn eval_scalar_bin_op(
                         }))
                     } else {
                         Some(FastVal::U64(dom.mask(
-                            crate::cluster::lean_cabi_eval_u64_binop(u8::from(!is_add), ma, mb),
+                            crate::c_abi::lean_cabi_eval_u64_binop(u8::from(!is_add), ma, mb),
                         )))
                     }
                 }
@@ -5346,14 +3056,14 @@ fn eval_scalar_bin_op(
                     Some(FastVal::U64(ma.checked_mul(mb)?))
                 } else {
                     Some(FastVal::U64(
-                        dom.mask(crate::cluster::lean_cabi_eval_u64_binop(2, ma, mb)),
+                        dom.mask(crate::c_abi::lean_cabi_eval_u64_binop(2, ma, mb)),
                     ))
                 }
             }
             _ => {
                 let (a, b) = (l.as_u256()?, r.as_u256()?);
                 Some(FastVal::U256([
-                    crate::cluster::lean_cabi_eval_u64_binop(2, a[0], b[0]),
+                    crate::c_abi::lean_cabi_eval_u64_binop(2, a[0], b[0]),
                     0,
                     0,
                     0,
@@ -6395,70 +4105,15 @@ fn is_known_binder_value_type(ty: &str) -> bool {
         || t.contains("->")
 }
 
-thread_local! {
-    static SCOPED_FASTCHECK_BACKEND: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Thread-local fast-check backend guard used by in-process `agent-step` / MCP invocations so
-/// `tpu` (`use_tpu`) takes effect without mutating the shared process environment.
-pub(crate) struct ScopedFastcheckBackendGuard(Option<String>);
-
-impl ScopedFastcheckBackendGuard {
-    pub(crate) fn set(backend: Option<String>) -> Self {
-        Self(SCOPED_FASTCHECK_BACKEND.with(|slot| slot.replace(backend)))
-    }
-}
-
-impl Drop for ScopedFastcheckBackendGuard {
-    fn drop(&mut self) {
-        SCOPED_FASTCHECK_BACKEND.with(|slot| *slot.borrow_mut() = self.0.take());
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Backend observed inside `try_stateless_agent_step_cex` (test-only probe).
-    static STAGE1_BACKEND_PROBE: std::cell::RefCell<Option<String>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn scoped_fastcheck_backend() -> Option<String> {
-    SCOPED_FASTCHECK_BACKEND.with(|slot| slot.borrow().clone())
-}
-
-/// Effective fast-check backend preference for the current thread:
-/// explicit `TURBO_LEAN_FASTCHECK_BACKEND` env var > thread-local scoped preference > `"auto"`.
-pub(crate) fn effective_fastcheck_backend() -> String {
-    if let Ok(env_val) = std::env::var("TURBO_LEAN_FASTCHECK_BACKEND") {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    scoped_fastcheck_backend().unwrap_or_else(|| "auto".to_string())
-}
 
 fn resolve_agent_step_env_and_paths(
     file: &Path,
     project_dir: Option<&Path>,
     low_memory: bool,
-    use_tpu: bool,
-) -> (
-    Option<u64>,
-    bool,
-    PathBuf,
-    PathBuf,
-    Option<ScopedFastcheckBackendGuard>,
-) {
+) -> (Option<u64>, bool, PathBuf, PathBuf) {
     if low_memory && std::env::var("TURBO_LEAN_MAX_MEMORY_MB").is_err() {
         std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", "512");
     }
-    let backend_guard = if use_tpu && std::env::var("TURBO_LEAN_FASTCHECK_BACKEND").is_err() {
-        Some(ScopedFastcheckBackendGuard::set(Some("tpu".to_string())))
-    } else {
-        None
-    };
     let max_memory_mb: Option<u64> = std::env::var("TURBO_LEAN_MAX_MEMORY_MB")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -6478,13 +4133,7 @@ fn resolve_agent_step_env_and_paths(
     } else {
         file.to_path_buf()
     };
-    (
-        max_memory_mb,
-        effective_low_memory,
-        canon_dir,
-        resolved_file,
-        backend_guard,
-    )
+    (max_memory_mb, effective_low_memory, canon_dir, resolved_file)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6495,10 +4144,6 @@ fn try_eval_decl_stage1_cex_json(
     src_text: &str,
     project_dir: &Path,
     resolved_file: &Path,
-    accel_registry: &crate::accelerators::AcceleratorRegistry,
-    accelerators_active: bool,
-    has_ext_plugins: bool,
-    registered_accelerators_count: usize,
     effective_low_memory: bool,
     max_memory_mb: Option<u64>,
     t0: Instant,
@@ -6506,7 +4151,7 @@ fn try_eval_decl_stage1_cex_json(
     let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s.trim())));
+        .is_some_and(|s| !crate::zygote::is_executable_regular_file(Path::new(s.trim())));
     if custom_nonexistent {
         return None;
     }
@@ -6523,34 +4168,9 @@ fn try_eval_decl_stage1_cex_json(
         project_dir,
         resolved_file,
     )?;
-    let mut accelerator_certificates: Vec<crate::accelerators::AcceleratorCertificate> = Vec::new();
     let cex_json_str = serde_json::to_string(&report.counterexample).unwrap_or_default();
     let suggested_hyp =
         synthesize_missing_hypothesis_hint(&d.name, &lhs_lean, &rhs_lean, &cex_json_str);
-    if has_ext_plugins {
-        let binders_prefix: String = d
-            .binders
-            .iter()
-            .map(|(ns, ty)| format!("({} : {}) ", ns.join(" "), ty))
-            .collect();
-        let accel_input = crate::accelerators::AcceleratorInput {
-            decl_name: d.name.clone(),
-            stmt_src: format!("{}: {}", binders_prefix, d.prop_str),
-            body_src: String::new(),
-            imports_csv: String::new(),
-            available_constants: Vec::new(),
-            budget_ms: 25,
-        };
-        accelerator_certificates.extend(accel_registry.run_all(&accel_input));
-    } else if accelerators_active {
-        accelerator_certificates.push(
-            crate::accelerators::AcceleratorCertificate::CounterexampleFound {
-                witness_summary: cex_json_str.clone(),
-                suggested_hypothesis: suggested_hyp.clone(),
-                accelerator_name: "builtin:lean-native-hardware-fastcheck".to_string(),
-            },
-        );
-    }
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
     let (lhs_val, rhs_val) = report
         .counterexample
@@ -6570,9 +4190,6 @@ fn try_eval_decl_stage1_cex_json(
         "decl": d.name,
         "file": file.display().to_string(),
         "stage": "stage1_fastcheck",
-        "accelerators_active": accelerators_active,
-        "registered_accelerators_count": registered_accelerators_count,
-        "accelerator_certificates": accelerator_certificates,
         "stage1_fastcheck_certified": lean_native_certified,
         "lean_native_certified": lean_native_certified,
         "lean_native_engine_version": lean_native_version,
@@ -6588,7 +4205,6 @@ fn try_eval_decl_stage1_cex_json(
         "elapsed_ms": elapsed_ms,
     }))
 }
-
 /// Resolve against qualified shard identities before extracting any statement for evaluation.
 fn extract_selected_decls(src: &str, target: Option<&str>) -> Result<Vec<ExtractedDecl>> {
     let split = crate::splitter::split_lean_source_fast_no_cone(src, &[]);
@@ -6715,22 +4331,18 @@ pub(crate) fn extract_confirmed_fastcheck_pairs(
     Ok(pairs)
 }
 
+
 /// Fast pre-SQLite Stage-1 counterexample check for `turbo-lean agent-step`.
-/// Returns `Some(json)` when a counterexample is immediately found in memory without needing `state.db`.
-/// `use_tpu` installs the same scoped `tpu` backend guard as the stateful path; `false` leaves any
-/// caller-installed scoped backend untouched.
 pub fn try_stateless_agent_step_cex(
     file: &Path,
     decl_filter: Option<&str>,
     project_dir: Option<&Path>,
     low_memory: bool,
-    use_tpu: bool,
+    _unused_flag: bool,
 ) -> Result<Option<serde_json::Value>> {
     let t0 = Instant::now();
-    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file, _backend_guard) =
-        resolve_agent_step_env_and_paths(file, project_dir, low_memory, use_tpu);
-    #[cfg(test)]
-    STAGE1_BACKEND_PROBE.with(|p| *p.borrow_mut() = Some(effective_fastcheck_backend()));
+    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file) =
+        resolve_agent_step_env_and_paths(file, project_dir, low_memory);
     if !resolved_file.is_file() {
         return Ok(None);
     }
@@ -6768,11 +4380,6 @@ pub fn try_stateless_agent_step_cex(
         .into_iter()
         .filter_map(|shard| extract_shard_decl(&src_text, shard))
         .collect();
-    let accel_cfg = crate::accelerators::AcceleratorConfig::load(Some(&canon_dir));
-    let accelerators_active = accel_cfg.enabled;
-    let has_ext_plugins = !accel_cfg.external.is_empty();
-    let accel_registry = crate::accelerators::AcceleratorRegistry::from_config(accel_cfg);
-    let registered_accelerators_count = accel_registry.plugin_count();
     for d in &decls {
         if let Some(val) = try_eval_decl_stage1_cex_json(
             d,
@@ -6781,10 +4388,6 @@ pub fn try_stateless_agent_step_cex(
             &src_text,
             &canon_dir,
             &resolved_file,
-            &accel_registry,
-            accelerators_active,
-            has_ext_plugins,
-            registered_accelerators_count,
             effective_low_memory,
             max_memory_mb,
             t0,
@@ -6795,79 +4398,19 @@ pub fn try_stateless_agent_step_cex(
     Ok(None)
 }
 
-/// Build structured `rewrite_suggestions` alongside verified `accelerator_certificates`
-/// so consumers can clearly distinguish actually applied winning rewrites (`applied: true`)
-/// from unapplied heuristic proposals (`applied: false`).
-fn partition_certificates_for_verified_step(
-    certs: &[crate::accelerators::AcceleratorCertificate],
-    accelerator_assisted: bool,
-    winning_accelerator: Option<&str>,
-) -> (
-    Vec<crate::accelerators::AcceleratorCertificate>,
-    Vec<serde_json::Value>,
-) {
-    let mut verified_certs = Vec::new();
-    let mut rewrite_suggestions = Vec::new();
-    for c in certs {
-        match c {
-            crate::accelerators::AcceleratorCertificate::RewrittenProof {
-                new_body_src,
-                accelerator_name,
-                estimated_speedup_hint,
-            } => {
-                let is_applied = accelerator_assisted
-                    && winning_accelerator.is_some_and(|w| w == accelerator_name);
-                if is_applied {
-                    verified_certs.push(c.clone());
-                } else {
-                    rewrite_suggestions.push(serde_json::json!({
-                        "kind": "rewritten_proof",
-                        "accelerator_name": accelerator_name,
-                        "new_body_src": new_body_src,
-                        "estimated_speedup_hint": estimated_speedup_hint,
-                        "applied": false,
-                    }));
-                }
-            }
-            crate::accelerators::AcceleratorCertificate::SubgoalCuts {
-                cuts,
-                accelerator_name,
-            } => {
-                let is_applied = accelerator_assisted
-                    && winning_accelerator.is_some_and(|w| w == accelerator_name);
-                if is_applied {
-                    verified_certs.push(c.clone());
-                } else {
-                    rewrite_suggestions.push(serde_json::json!({
-                        "kind": "subgoal_cuts",
-                        "accelerator_name": accelerator_name,
-                        "cuts": cuts,
-                        "applied": false,
-                    }));
-                }
-            }
-            crate::accelerators::AcceleratorCertificate::CounterexampleFound { .. } => {
-                verified_certs.push(c.clone());
-            }
-        }
-    }
-    (verified_certs, rewrite_suggestions)
-}
-
-/// Evaluate the unified Stage 0 -> Stage 1 -> Stage 2 `agent-step` verification funnel in-process
-/// (`0` CLI subprocesses) and return its structured JSON payload.
+/// Evaluate the unified Stage 0 -> Stage 1 -> Stage 2 `agent-step` verification funnel in-process.
 pub fn evaluate_agent_step_value(
     store: &mut crate::db::TurboStore,
     file: &Path,
     decl_filter: Option<&str>,
     project_dir: Option<&Path>,
     low_memory: bool,
-    use_tpu: bool,
+    _unused_flag: bool,
 ) -> Result<serde_json::Value> {
     let t0 = Instant::now();
     crate::module_builder::reset_lake_inputs_tag_memo();
-    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file, _backend_guard) =
-        resolve_agent_step_env_and_paths(file, project_dir, low_memory, use_tpu);
+    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file) =
+        resolve_agent_step_env_and_paths(file, project_dir, low_memory);
 
     let (lean_native_certified, lean_native_version) =
         if crate::zygote::verify_external_lean_native_core_live().is_ok() {
@@ -6876,13 +4419,7 @@ pub fn evaluate_agent_step_value(
             (false, "0.5.0".to_string())
         };
     let stage2_fastcheck_certified = false;
-
-    let accel_cfg = crate::accelerators::AcceleratorConfig::load(Some(&canon_dir));
-    let accelerators_active = accel_cfg.enabled;
-    let has_ext_plugins = !accel_cfg.external.is_empty();
-    let accel_registry = crate::accelerators::AcceleratorRegistry::from_config(accel_cfg);
-    let registered_accelerators_count = accel_registry.plugin_count();
-    let mut accelerator_certificates: Vec<crate::accelerators::AcceleratorCertificate> = Vec::new();
+    let mut rewrite_suggestions: Vec<serde_json::Value> = Vec::new();
 
     let mut total_specs_audited = 0usize;
     let mut vacuous_specs = 0usize;
@@ -6999,10 +4536,6 @@ pub fn evaluate_agent_step_value(
                 &src_text,
                 &canon_dir,
                 &resolved_file,
-                &accel_registry,
-                accelerators_active,
-                has_ext_plugins,
-                registered_accelerators_count,
                 effective_low_memory,
                 max_memory_mb,
                 t0,
@@ -7018,158 +4551,24 @@ pub fn evaluate_agent_step_value(
                 primary_body_src = body_src.clone();
                 primary_decl_name = ts.decl_name().to_string();
             }
-            if !accelerators_active {
-                continue;
-            }
-            let mut avail_consts =
-                crate::accelerators::lookup_distilled_constants(&ts.name, &stmt_src);
-            let mut avail_const_set: std::collections::HashSet<String> =
-                avail_consts.iter().cloned().collect();
-            for s in &split.shards {
-                if s.start_line < ts.start_line && avail_const_set.insert(s.name.clone()) {
-                    avail_consts.push(s.name.clone());
-                }
-            }
-            for sc in crate::matryoshka::parse_lean_stmt_features(&ts.name, &stmt_src).stmt_consts {
-                if avail_const_set.insert(sc.clone()) {
-                    avail_consts.push(sc);
-                }
-            }
-            let mut certs = accel_registry.run_all(&crate::accelerators::AcceleratorInput {
-                decl_name: ts.name.clone(),
-                stmt_src: stmt_src.clone(),
-                body_src: body_src.clone(),
-                imports_csv: split.imports_header.clone(),
-                available_constants: avail_consts,
-                budget_ms: 25,
-            });
-            if !certs.iter().any(|c| {
-                matches!(
-                    c,
-                    crate::accelerators::AcceleratorCertificate::RewrittenProof {
-                        accelerator_name,
-                        ..
-                    } if accelerator_name == "builtin:simd-simp-distiller"
-                )
-            }) && body_src.contains("simp")
+            if rewrite_suggestions.is_empty()
+                && body_src.contains("simp")
                 && !body_src.contains("simp only")
             {
-                let mut dist_consts: Vec<String> =
-                    crate::accelerators::lookup_distilled_constants(&ts.name, &stmt_src)
+                let dist_consts: Vec<String> =
+                    crate::shm_cache::lookup_distilled_constants(&ts.name, &stmt_src)
                         .into_iter()
-                        .filter(|c| !crate::accelerators::is_excluded_core_constant(c))
+                        .filter(|c| !crate::shm_cache::is_excluded_core_constant(c))
                         .collect();
-                if dist_consts.is_empty() {
-                    if let Some(pos) = body_src.find("simp") {
-                        let rest = body_src[pos + 4..].trim_start();
-                        if let Some(inside) = rest.strip_prefix('[') {
-                            if let Some(end) = inside.find(']') {
-                                for item in inside[..end].split(',') {
-                                    let tok = item
-                                        .trim()
-                                        .trim_start_matches("←")
-                                        .trim_start_matches("<-")
-                                        .trim();
-                                    if !tok.is_empty()
-                                        && !tok.starts_with('-')
-                                        && tok != "*"
-                                        && !dist_consts.iter().any(|c| c == tok)
-                                    {
-                                        dist_consts.push(tok.to_string());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 if !dist_consts.is_empty() {
-                    certs.insert(
-                        0,
-                        crate::accelerators::AcceleratorCertificate::RewrittenProof {
-                            new_body_src: format!("by simp only [{}]", dist_consts.join(", ")),
-                            accelerator_name: "builtin:simd-simp-distiller".to_string(),
-                            estimated_speedup_hint: "9.1x".to_string(),
-                        },
-                    );
-                }
-            }
-            for c in &certs {
-                if let crate::accelerators::AcceleratorCertificate::CounterexampleFound {
-                    witness_summary,
-                    suggested_hypothesis,
-                    accelerator_name,
-                } = c
-                {
-                    let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .is_some_and(|s| {
-                            !crate::superopt_evolve::is_executable_regular_file(Path::new(
-                                s.trim(),
-                            ))
-                        });
-                    if custom_nonexistent {
-                        continue;
-                    }
-                    let Some((lean_native_certified, lean_native_version)) =
-                        certify_file_accel_cex_via_lean_kernel(
-                            Some(store),
-                            &src_text,
-                            ts,
-                            witness_summary,
-                            &canon_dir,
-                            &resolved_file,
-                        )
-                    else {
-                        continue;
-                    };
-                    let witness_summary = witness_summary.clone();
-                    let suggested_hypothesis = suggested_hypothesis.clone();
-                    let accelerator_name = accelerator_name.clone();
-                    accelerator_certificates.extend(certs);
-                    let elapsed_ms =
-                        (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-                    let triage_json =
-                        crate::c_abi::build_counterexample_triage_json(None, None, None);
-                    let mut compact_summary = format!(
-                        "CEX stage1_accel decl={} via={} ms={:.1}",
-                        ts.decl_name(),
-                        accelerator_name,
-                        elapsed_ms
-                    );
-                    compact_summary.truncate(120);
-                    return Ok(serde_json::json!({
-                        "status": "counterexample_rejected",
-                        "decl": ts.decl_name(),
-                        "file": file.display().to_string(),
-                        "stage": "stage1_accelerator_fastreject",
-                        "accelerator_name": accelerator_name,
-                        "accelerators_active": accelerators_active,
-                        "registered_accelerators_count": registered_accelerators_count,
-                        "accelerator_certificates": accelerator_certificates,
-                        "stage1_fastcheck_certified": lean_native_certified,
-                        "lean_native_certified": lean_native_certified,
-                        "lean_native_engine_version": lean_native_version,
-                        "low_memory_mode": effective_low_memory,
-                        "max_memory_mb": max_memory_mb,
-                        "violations": 1,
-                        "witness_summary": witness_summary,
-                        "suggested_hypothesis": suggested_hypothesis,
-                        "counterexample_triage": triage_json,
-                        "compact_summary": compact_summary,
-                        "estimated_tokens_saved": 420,
-                        "elapsed_ms": elapsed_ms,
+                    rewrite_suggestions.push(serde_json::json!({
+                        "kind": "rewritten_proof",
+                        "accelerator_name": "builtin:simd-simp-distiller",
+                        "new_body_src": format!("by simp only [{}]", dist_consts.join(", ")),
+                        "estimated_speedup_hint": "9.1x",
+                        "applied": false,
                     }));
                 }
-            }
-            certs.retain(|c| {
-                !matches!(
-                    c,
-                    crate::accelerators::AcceleratorCertificate::CounterexampleFound { .. }
-                )
-            });
-            if accelerator_certificates.is_empty() {
-                accelerator_certificates = certs;
             }
         }
 
@@ -7234,7 +4633,7 @@ pub fn evaluate_agent_step_value(
                         cached_stmt_src,
                     );
                     let cached_skel = crate::matryoshka::extract_tactic_skeleton(cached_body_src);
-                    let cached_used = crate::accelerators::lookup_distilled_constants(
+                    let cached_used = crate::shm_cache::lookup_distilled_constants(
                         &first_shard.name,
                         cached_stmt_src,
                     );
@@ -7267,7 +4666,7 @@ pub fn evaluate_agent_step_value(
                             .and_then(|v| v.get("proof_term_nodes").and_then(|n| n.as_u64()))
                             .filter(|&n| n > 0)
                             .or_else(|| {
-                                crate::accelerators::lookup_distilled_proof_term_nodes(
+                                crate::shm_cache::lookup_distilled_proof_term_nodes(
                                     &sh.name, sh_stmt,
                                 )
                             })
@@ -7289,12 +4688,6 @@ pub fn evaluate_agent_step_value(
                         elapsed_ms
                     );
                     compact_summary.truncate(120);
-                    let (verified_certs, rewrite_suggestions) =
-                        partition_certificates_for_verified_step(
-                            &accelerator_certificates,
-                            false,
-                            None,
-                        );
                     return Ok(serde_json::json!({
                         "status": status_str,
                         "verification_status": "verified",
@@ -7302,11 +4695,9 @@ pub fn evaluate_agent_step_value(
                         "decl": first_shard.decl_name(),
                         "file": file.display().to_string(),
                         "stage": "stage2_kernel_verified",
-                        "accelerators_active": accelerators_active,
                         "accelerator_assisted": false,
                         "winning_accelerator": serde_json::Value::Null,
-                        "registered_accelerators_count": registered_accelerators_count,
-                        "accelerator_certificates": verified_certs,
+                        "accelerator_certificates": [],
                         "rewrite_suggestions": rewrite_suggestions,
                         "stage1_fastcheck_certified": stage2_fastcheck_certified,
                         "lean_native_certified": lean_native_certified,
@@ -7338,7 +4729,6 @@ pub fn evaluate_agent_step_value(
         }
     }
 
-    // Stage 2 Cold Path: In-process delegation to `crate::check::evaluate_check_command_value`
     let eff_decl = decl_filter
         .filter(|df| !df.is_empty() && *df != "auto")
         .map(String::from);
@@ -7348,45 +4738,21 @@ pub fn evaluate_agent_step_value(
 
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
     if let Some(obj) = check_json.as_object_mut() {
-        if accelerators_active
-            && !accelerator_certificates.iter().any(|c| {
-                matches!(
-                    c,
-                    crate::accelerators::AcceleratorCertificate::RewrittenProof {
-                        accelerator_name,
-                        ..
-                    } if accelerator_name == "builtin:simd-simp-distiller"
-                )
-            })
-        {
+        if rewrite_suggestions.is_empty() {
             if let Some(distilled_hint) = obj
                 .get("distilled_simp_hint")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
             {
-                accelerator_certificates.insert(
-                    0,
-                    crate::accelerators::AcceleratorCertificate::RewrittenProof {
-                        new_body_src: format!("by {}", distilled_hint),
-                        accelerator_name: "builtin:simd-simp-distiller".to_string(),
-                        estimated_speedup_hint: "9.1x".to_string(),
-                    },
-                );
+                rewrite_suggestions.push(serde_json::json!({
+                    "kind": "rewritten_proof",
+                    "accelerator_name": "builtin:simd-simp-distiller",
+                    "new_body_src": format!("by {}", distilled_hint),
+                    "estimated_speedup_hint": "9.1x",
+                    "applied": false,
+                }));
             }
         }
-        let accel_assisted = obj
-            .get("accelerator_assisted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let winning_accel = obj
-            .get("winning_accelerator")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let (verified_certs, rewrite_suggestions) = partition_certificates_for_verified_step(
-            &accelerator_certificates,
-            accel_assisted,
-            winning_accel.as_deref(),
-        );
         obj.entry("accelerator_assisted".to_string())
             .or_insert_with(|| serde_json::json!(false));
         obj.entry("winning_accelerator".to_string())
@@ -7399,18 +4765,7 @@ pub fn evaluate_agent_step_value(
             "stage".to_string(),
             serde_json::json!("stage2_kernel_verified"),
         );
-        obj.insert(
-            "accelerators_active".to_string(),
-            serde_json::json!(accelerators_active),
-        );
-        obj.insert(
-            "registered_accelerators_count".to_string(),
-            serde_json::json!(registered_accelerators_count),
-        );
-        obj.insert(
-            "accelerator_certificates".to_string(),
-            serde_json::json!(verified_certs),
-        );
+        obj.insert("accelerator_certificates".to_string(), serde_json::json!([]));
         obj.insert(
             "rewrite_suggestions".to_string(),
             serde_json::json!(rewrite_suggestions),
@@ -7480,7 +4835,7 @@ pub fn evaluate_agent_step_value(
         if cbv_offload_recommended && obj.get("winning_tactic_hint").is_none() {
             obj.insert(
                 "winning_tactic_hint".to_string(),
-                serde_json::json!("by native_decide -- [turbo-lean: >50k heartbeats cbv/decide detected; offload to TPU RPN or ComputationCache.boxedValue]"),
+                serde_json::json!("by native_decide"),
             );
         }
 
@@ -7496,7 +4851,7 @@ pub fn evaluate_agent_step_value(
             .and_then(|v| v.as_u64())
             .filter(|&n| n > 0)
             .or_else(|| {
-                crate::accelerators::lookup_distilled_proof_term_nodes(
+                crate::shm_cache::lookup_distilled_proof_term_nodes(
                     fallback_decl,
                     &primary_stmt_src,
                 )
@@ -7518,7 +4873,7 @@ pub fn evaluate_agent_step_value(
         );
         if obj.get("used_constants").is_none() {
             let dist =
-                crate::accelerators::lookup_distilled_constants(fallback_decl, &primary_stmt_src);
+                crate::shm_cache::lookup_distilled_constants(fallback_decl, &primary_stmt_src);
             let uc = if !dist.is_empty() {
                 dist
             } else {
@@ -7568,7 +4923,6 @@ pub fn evaluate_agent_step_value(
     }
     Ok(check_json)
 }
-
 /// Unified sub-millisecond to few-millisecond agent verification funnel (`turbo-lean agent-step`):
 /// Stage 0 (hygiene & cone cache) -> Stage 1 (spec vacuity & certified fast-check with hypothesis suggestion) -> Stage 2 (Zygote kernel verification).
 pub fn run_agent_step_command(
@@ -7649,113 +5003,98 @@ pub fn run_agent_step_command(
     Ok(())
 }
 
-/// Emit a Grace-Blackwell (`sm_121` / NVLink-C2C) Zero-Copy Ring-Buffer & Persistent Megakernel
-/// CUDA C++ source that fuses `Matryoshka S0 -> S2` scoring with `FastCheck U256` witness search
-/// without per-query `cudaMemcpy` or `cudaLaunchKernel` overhead.
-pub fn generate_grace_blackwell_persistent_megakernel_cuda() -> &'static str {
-    r#"#include <cuda_runtime.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <time.h>
 
-struct __align__(64) MegakernelSlot {
-    uint32_t cmd_seq;
-    uint32_t done_seq;
-    uint64_t seed;
-    uint64_t arg0;
-    uint64_t arg1;
-    uint32_t n_samples;
-    int32_t  prune_floor_permille;
-    int8_t   x0_q8[64];
-    int32_t  out_survival_permille;
-    uint32_t out_violations;
-    uint64_t out_first_ce_idx;
-};
 
-__device__ __forceinline__ uint32_t ld_sys_u32(const uint32_t* ptr) {
-    uint32_t ret;
-    asm volatile("ld.global.acquire.sys.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
-    return ret;
-}
-
-__device__ __forceinline__ void st_sys_u32(uint32_t* ptr, uint32_t val) {
-    asm volatile("st.global.release.sys.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
-}
-
-__device__ __forceinline__ uint64_t splitmix64_dev(uint64_t z) {
-    z += 0x9E3779B97F4A7C15ULL;
-    z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31U);
-}
-
-__global__ void grace_blackwell_persistent_megakernel(
-    MegakernelSlot* __restrict__ ring,
-    uint32_t n_slots,
-    const int8_t* __restrict__ w_s2_q8
-) {
-    uint32_t slot_id = blockIdx.x;
-    if (slot_id >= n_slots) return;
-    MegakernelSlot* slot = &ring[slot_id];
-    uint32_t tid = threadIdx.x;
-    uint32_t expected_seq = 1u;
-
-    while (true) {
-        uint32_t seq = 0u;
-        if (tid == 0) {
-            uint64_t t_wait = clock64();
-            while ((seq = ld_sys_u32(&slot->cmd_seq)) < expected_seq) {
-                if (clock64() - t_wait > 1000000000ULL) {
-                    seq = 0xFFFFFFFFU;
-                    break;
-                }
-            }
-        }
-        seq = __shfl_sync(0xFFFFFFFFU, seq, 0);
-        if (seq == 0xFFFFFFFFU) break;
-
-        /* Stage 1: Fused Matryoshka S0/S2 int8 dot-product in warp registers (32 threads) */
-        int32_t partial = 0;
-        if (tid < 32u) {
-            partial = (int32_t)slot->x0_q8[tid] * (int32_t)w_s2_q8[tid]
-                    + (int32_t)slot->x0_q8[tid + 32u] * (int32_t)w_s2_q8[tid + 32u];
-        }
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            partial += __shfl_down_sync(0xFFFFFFFFU, partial, offset);
-        }
-        int32_t surv = 500 + (partial >> 3);
-        if (surv < 0) surv = 0;
-        if (surv > 1000) surv = 1000;
-        surv = __shfl_sync(0xFFFFFFFFU, surv, 0);
-
-        /* Stage 2: Fused FastCheck U256 witness search if not pruned by Matryoshka */
-        uint32_t my_viol = 0u;
-        uint64_t my_ce = ~0ULL;
-        uint32_t n_samp = slot->n_samples;
-        uint64_t seed = slot->seed;
-        uint64_t a0 = slot->arg0;
-        uint64_t a1 = slot->arg1;
-        if (surv >= slot->prune_floor_permille) {
-            for (uint32_t s = tid; s < n_samp; s += 32u) {
-                uint64_t x1 = splitmix64_dev(seed + (uint64_t)s * 0x9E3779B97F4A7C15ULL);
-                uint64_t x0 = x1 + a0;
-                if (x1 >= a1 && x0 >= a1) {
-                    my_viol++;
-                    if ((uint64_t)s < my_ce) my_ce = (uint64_t)s;
-                }
-            }
-        }
-        unsigned int hit_mask = __ballot_sync(0xFFFFFFFFU, my_viol > 0u);
-        if (tid == 0) {
-            slot->out_survival_permille = surv;
-            slot->out_violations = __popc(hit_mask);
-            slot->out_first_ce_idx = my_ce;
-            st_sys_u32(&slot->done_seq, seq);
-        }
-        expected_seq = seq + 1u;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_stage1_accepts_qualified_fastcheck_core_word256_binder() {
+        assert_eq!(
+            classify_stage1_param_kind("TurboLean.FastCheckCore.Word256"),
+            Some(Stage1ParamKind::U256)
+        );
+        let src = "\
+import TurboLean.FastCheckCore
+theorem buggy_fc_core_word256 (a : TurboLean.FastCheckCore.Word256) :
+    TurboLean.FastCheckCore.Word256.bitNot a = a := by
+  sorry
+";
+        let decls = extract_selected_decls(src, Some("buggy_fc_core_word256")).unwrap();
+        assert_eq!(decls.len(), 1);
+        let (report, _, _) = eval_extracted_decl_in_memory(&decls[0], 64)
+            .expect("Stage 1 fast-check must classify TurboLean.FastCheckCore.Word256 binder");
+        assert!(!report.verified && report.violations > 0 && report.counterexample.is_some());
     }
-}
-"#
+
+    #[test]
+    fn test_lean_native_core_v03_cex_certification_and_ptx_emission() {
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
+        let has_external_core =
+            crate::zygote::resolve_optional_lean_native_core_bin().is_some();
+        let (certified, version, result) = certify_with_lean_native_core().unwrap();
+        assert!(matches!(version.as_str(), "0.5.0" | "0.3.0" | "0.3.0-builtin"));
+        if has_external_core {
+            assert!(certified, "expected live certification: {result}");
+            assert_eq!(result["falsePositives"], 0);
+            assert_eq!(result["overallAssurance"], "VerifiedKernelProof");
+            assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+        } else {
+            assert!(!certified, "must fail closed without external core: {result}");
+            assert_eq!(result["overallAssurance"], "FallbackUnverified");
+            assert_eq!(result["reason"], "lean_native_unavailable");
+            assert!(result["lean_native_core_bin_digest"].is_null());
+        }
+        assert!(result["theorem"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("certifyCounterexample_no_false_positive"));
+
+    }
+
+    #[test]
+    fn test_lower_decl_to_lnir_wire_and_try_lnir_fast_reject() {
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
+        let params = vec![
+            ("a".to_string(), "Word256".to_string()),
+            ("b".to_string(), "Word256".to_string()),
+        ];
+        let wire = lower_decl_to_lnir_wire(
+            "buggy_de_morgan",
+            &params,
+            "Word256.bitNot (Word256.bitAnd a b)",
+            "Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b)",
+        );
+        for pat in [
+            "LNIR_WIRE_V1|",
+            "|D_decl|",
+            "|A_L3|1|2|",
+            "|T_u256|",
+            "B_bitAnd",
+            "U_not",
+        ] {
+            assert!(wire.contains(pat));
+        }
+        let cex = try_lnir_fast_reject(
+            "buggy_de_morgan",
+            "(a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b)",
+        )
+        .unwrap();
+        assert!(cex.0.contains("sample#"));
+        assert!(try_lnir_fast_reject(
+            "valid_de_morgan",
+            "(a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitOr (Word256.bitNot a) (Word256.bitNot b)",
+        )
+        .is_none());
+
+        // Sub-word `UInt8` / `UInt16` / `UInt32` FastCheck & CUDA transpiler coverage (`LeanAV` pixel/bitstream domain)
+        assert!(
+            try_lnir_fast_reject("valid_u8_mask_idem", "(x : UInt8) : (x &&& 255) = x",).is_none()
+        );
+        assert!(
+            try_lnir_fast_reject("buggy_u8_shift_loss", "(x : UInt8) : (x <<< 1) = x",).is_some()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -7952,18 +5291,10 @@ theorem swar_scale_let_conclusion (a b : UInt64) (h : a < 100) :
         }
     }
 
-    #[test]
-    fn test_grace_blackwell_persistent_megakernel_cuda_codegen() {
-        let cu = generate_grace_blackwell_persistent_megakernel_cuda();
-        assert!(cu.contains("grace_blackwell_persistent_megakernel"));
-        assert!(cu.contains("ld.global.acquire.sys.u32"));
-        assert!(cu.contains("st.global.release.sys.u32"));
-        assert!(cu.contains("MegakernelSlot"));
-    }
 
     #[test]
     fn test_subword_and_nat_fastcheck_soundness() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         let valid_theorems = [
             ("u8_shl_mod8", "theorem u8_shl_mod8 (x : UInt8) : x <<< 8 = x := by sorry"),
             ("u8_shr_mod8", "theorem u8_shr_mod8 (x : UInt8) : x >>> 8 = x := by sorry"),
@@ -7987,32 +5318,19 @@ theorem swar_scale_let_conclusion (a b : UInt64) (h : a < 100) :
             let decl = extract_lean_theorem(stmt, Some(name)).unwrap();
             let (rep, _, _) = eval_extracted_decl_in_memory(&decl, 256).unwrap();
             assert!(rep.verified && rep.violations == 0, "{name}");
-            let kernel = transpile_lean_theorem_to_cuda(stmt, Some(name)).unwrap();
-            let raw_rep = execute_transpiled_cuda_kernel_raw(&kernel, 256, false).unwrap();
-            assert!(
-                raw_rep.verified && raw_rep.violations == 0,
-                "{name} raw: {raw_rep:?}"
-            );
-            let exec_rep = execute_transpiled_cuda_kernel(&kernel, 256, false).unwrap();
-            assert!(
-                exec_rep.verified && exec_rep.violations == 0,
-                "{name}: {exec_rep:?}"
-            );
         }
         let buggy_bv8_tonat =
             "theorem buggy_bv8_tonat (x : BitVec 8) : x.toNat + 256 = x.toNat := by sorry";
         assert!(try_lnir_fast_reject("buggy_bv8_tonat", buggy_bv8_tonat).is_some());
-        let buggy_bv8_kernel =
-            transpile_lean_theorem_to_cuda(buggy_bv8_tonat, Some("buggy_bv8_tonat")).unwrap();
-        let buggy_bv8_raw =
-            execute_transpiled_cuda_kernel_raw(&buggy_bv8_kernel, 256, false).unwrap();
+        let buggy_bv8_decl =
+            extract_lean_theorem(buggy_bv8_tonat, Some("buggy_bv8_tonat")).unwrap();
+        let (buggy_bv8_raw, _, _) = eval_extracted_decl_in_memory(&buggy_bv8_decl, 256).unwrap();
         assert!(!buggy_bv8_raw.verified && buggy_bv8_raw.violations > 0);
         let mixed_stmt =
             "theorem mixed_u8_u32 (x : UInt8) (y : UInt32) : y >>> 8 = y / 256 := by sorry";
         assert_eq!(try_lnir_fast_reject("mixed_u8_u32", mixed_stmt), None);
         let mixed_decl = extract_lean_theorem(mixed_stmt, Some("mixed_u8_u32")).unwrap();
         assert!(eval_extracted_decl_in_memory(&mixed_decl, 256).is_none());
-        assert!(transpile_lean_theorem_to_cuda(mixed_stmt, Some("mixed_u8_u32")).is_err());
         let buggy_u8 = "theorem buggy_u8_shl (x : UInt8) : x <<< 1 = x := by sorry";
         assert!(try_lnir_fast_reject("buggy_u8_shl", buggy_u8).is_some());
     }
@@ -8329,50 +5647,10 @@ allow_decl_names = [\"ShadowAst\"]
         assert_eq!(tight_rep["verdict"].as_str(), Some("specs_audited"));
     }
 
-    #[test]
-    fn test_unapplied_rewrite_hints_move_to_suggestions() {
-        let certs = vec![
-            crate::accelerators::AcceleratorCertificate::RewrittenProof {
-                new_body_src: "by simp only [eligible, Eligible]".to_string(),
-                accelerator_name: "builtin:simd-simp-distiller".to_string(),
-                estimated_speedup_hint: "9.1x".to_string(),
-            },
-            crate::accelerators::AcceleratorCertificate::CounterexampleFound {
-                witness_summary: "a=0".to_string(),
-                suggested_hypothesis: None,
-                accelerator_name: "builtin:cex".to_string(),
-            },
-        ];
-        let (verified, suggestions) = partition_certificates_for_verified_step(&certs, false, None);
-        assert_eq!(verified.len(), 1);
-        assert!(matches!(
-            &verified[0],
-            crate::accelerators::AcceleratorCertificate::CounterexampleFound { .. }
-        ));
-        assert_eq!(suggestions.len(), 1);
-        assert_eq!(suggestions[0]["applied"], false);
-        assert_eq!(
-            suggestions[0]["accelerator_name"],
-            "builtin:simd-simp-distiller"
-        );
-        assert_eq!(
-            suggestions[0]["new_body_src"],
-            "by simp only [eligible, Eligible]"
-        );
-        assert_eq!(suggestions[0]["estimated_speedup_hint"], "9.1x");
-
-        let (applied, empty_sugg) = partition_certificates_for_verified_step(
-            &certs,
-            true,
-            Some("builtin:simd-simp-distiller"),
-        );
-        assert_eq!(applied.len(), 2);
-        assert!(empty_sugg.is_empty());
-    }
 
     #[test]
     fn test_stateless_agent_step_returns_none_for_absent_local_decl() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         let tmp_dir = std::env::temp_dir().join(format!(
             "tl_agent_step_imported_fallback_{}_{}",
             std::process::id(),
@@ -8393,53 +5671,10 @@ allow_decl_names = [\"ShadowAst\"]
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
-    #[test]
-    fn test_stateless_agent_step_cex_preserves_scoped_tpu_backend() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
-        let prev = std::env::var_os("TURBO_LEAN_FASTCHECK_BACKEND");
-        std::env::remove_var("TURBO_LEAN_FASTCHECK_BACKEND");
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "tl_agent_step_scoped_tpu_{}_{}",
-            std::process::id(),
-            crate::pack::next_tmp_id()
-        ));
-        fs::create_dir_all(&tmp_dir).unwrap();
-        let file = tmp_dir.join("T.lean");
-        fs::write(&file, "theorem t (n : Nat) : n = n := by rfl\n").unwrap();
-        let probe = || STAGE1_BACKEND_PROBE.with(|p| p.borrow_mut().take());
-        // The stateless stage-1 path's only backend mutation is `resolve_agent_step_env_and_paths`:
-        // with `use_tpu` it holds `tpu` for its scope, and `false` must not clobber a caller's
-        // (`agent_step_in_process`) scoped `tpu` guard.
-        for use_tpu in [true, false] {
-            let (.., guard) =
-                resolve_agent_step_env_and_paths(&file, Some(&tmp_dir), false, use_tpu);
-            assert_eq!(guard.is_some(), use_tpu);
-            let want = if use_tpu { "tpu" } else { "auto" };
-            assert_eq!(effective_fastcheck_backend(), want);
-        }
-        {
-            let _outer = ScopedFastcheckBackendGuard::set(Some("tpu".into()));
-            for use_tpu in [true, false] {
-                let (.., _g) =
-                    resolve_agent_step_env_and_paths(&file, Some(&tmp_dir), false, use_tpu);
-                assert_eq!(effective_fastcheck_backend(), "tpu", "use_tpu={use_tpu}");
-            }
-            let _ = try_stateless_agent_step_cex(&file, Some("t"), Some(&tmp_dir), false, false);
-            assert_eq!(probe().as_deref(), Some("tpu"), "use_tpu=false keeps caller tpu");
-            assert_eq!(effective_fastcheck_backend(), "tpu");
-        }
-        let _ = try_stateless_agent_step_cex(&file, Some("t"), Some(&tmp_dir), false, true);
-        assert_eq!(probe().as_deref(), Some("tpu"), "use_tpu=true routes tpu");
-        assert_eq!(effective_fastcheck_backend(), "auto");
-        if let Some(v) = prev {
-            std::env::set_var("TURBO_LEAN_FASTCHECK_BACKEND", v);
-        }
-        let _ = fs::remove_dir_all(&tmp_dir);
-    }
 
     #[test]
     fn test_kernel_cex_certification_rejects_bogus_witness_and_verifies_valid_shadowed_theorem() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         let valid_decl = ExtractedDecl {
             name: "valid_nat_eq".to_string(),
             binders: vec![(vec!["n".to_string()], "Nat".to_string())],
@@ -8513,39 +5748,17 @@ allow_decl_names = [\"ShadowAst\"]
             stateless.is_none(),
             "False-positive Stage-1 witness on custom `Word256.bitAnd` must abstain cleanly"
         );
-        let src_text = fs::read_to_string(&src_file).unwrap();
-        let shadowed_kernel =
-            transpile_lean_theorem_to_cuda(&src_text, Some("CustomWord.custom_and_left")).unwrap();
-        let raw_rep = execute_transpiled_cuda_kernel_raw(&shadowed_kernel, 256, false).unwrap();
-        assert!(!raw_rep.verified && !raw_rep.lean_native_certified);
-        let pub_err = execute_transpiled_cuda_kernel(&shadowed_kernel, 256, false).unwrap_err();
-        assert!(
-            pub_err
-                .to_string()
-                .contains("Uncertified transpiled counterexample"),
-            "Uncertified transpiled witness must fail closed in execute_transpiled_cuda_kernel, got: {pub_err}"
-        );
+
         let store_dir = tmp_dir.join(".tl_store");
         let mut store = crate::db::TurboStore::open(Some(&store_dir)).unwrap();
-        run_tpu_fast_check(
-            &mut store,
-            true,
-            &src_file,
-            Some("CustomWord.custom_and_left"),
-        )
-        .expect("run_tpu_fast_check must fall back to baseline check on kernel-rejected witness");
         run_fast_check_command(
             &mut store,
             true,
             src_file.clone(),
-            false,
             Some("CustomWord.custom_and_left".to_string()),
-            None,
-            None,
-            None,
         )
         .expect(
-            "run_fast_check_command --transpile-lean must fall back to baseline check on kernel-rejected witness",
+            "run_fast_check_command --decl must fall back to baseline check on kernel-rejected witness",
         );
         let step = evaluate_agent_step_value(
             &mut store,
@@ -8564,7 +5777,7 @@ allow_decl_names = [\"ShadowAst\"]
 
     #[test]
     fn test_standalone_cex_memo_never_caches_transient_failure() {
-        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _lnc_guards = crate::zygote::lock_lean_native_test_env();
         let snippet = "\
 import TurboLean.FastCheckCore
 open TurboLean.FastCheckCore
@@ -8623,11 +5836,6 @@ theorem _turbo_memo_retry_probe :
             .all(|b| b.is_ascii_hexdigit()));
         assert_eq!(crate::build_epoch_short().len(), 16);
 
-        assert!(validate_ssh_host_spec("ssh_host", "worker@10.0.0.5").is_ok());
-        assert!(validate_ssh_host_spec("ssh_host", "-oProxyCommand=evil").is_err());
-        assert!(validate_ssh_host_spec("ssh_host", "host with space").is_err());
-        assert!(validate_ssh_host_spec("ssh_host", "").is_err());
-        assert_eq!(shell_single_quote("a'b").unwrap(), "'a'\\''b'");
 
         let uncert = TranspiledFastCheckReport {
             decl_name: "Foo.bar".to_string(),

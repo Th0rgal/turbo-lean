@@ -1,12 +1,12 @@
 """Host CPU architecture in the Lean `TargetArch` spelling, shared by the stage scripts.
 
-One source of truth for "what does this host's CPU natively run" so the scripts
-agree with each other and with `TargetArch.host` on the Lean side. An
-unsupported machine raises instead of silently mapping to x86_64: the legs that
-use this value emit IR and link it natively, and x86 IR on a riscv64 or s390x
-host would fail in confusing downstream ways. (The Rust-side `host_cpu_arch` in
-crates/turbo-lean/src/gpu_fastcheck.rs still takes that silent x86_64 fallback
-for its builtin module; this module is deliberately stricter.)
+One source of truth for "what does this host's CPU natively run" across Linux and
+macOS (`platform.machine()` reports `"x86_64"` on Linux/Intel Darwin or Rosetta-2
+processes and `"arm64"`/`"aarch64"` on Apple Silicon and ARM64 Linux) so the scripts
+agree with each other and with `TargetArch.host` on the Lean side. An unsupported
+machine raises instead of silently mapping to x86_64: the legs that use this value
+emit IR and link it natively, and x86 IR on a riscv64 or s390x host would fail in
+confusing downstream ways.
 """
 from __future__ import annotations
 

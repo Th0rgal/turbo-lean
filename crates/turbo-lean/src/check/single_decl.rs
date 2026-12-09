@@ -2854,7 +2854,8 @@ fn recover_decl_source(src: String, file: &Path) -> Result<String> {
 
 pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> Result<String> {
     anyhow::ensure!(
-        !splitter::audit_hygiene(&splitter::strip_lean_comments(src)).has_checking_weakening,
+        !splitter::audit_hygiene(&splitter::strip_lean_comments(src))
+            .effective_has_checking_weakening(),
         "Soundness hygiene violation: checking weakening in declaration source"
     );
     let cone = build_cone_scoped_decl_audit_source(src, shard);
@@ -3620,7 +3621,7 @@ pub(super) fn check_single_decl(
         }
     }
     anyhow::ensure!(
-        !split.hygiene.has_checking_weakening,
+        !split.hygiene.effective_has_checking_weakening(),
         "Soundness hygiene violation in {}: {:?}",
         active_file.display(),
         split.hygiene.disallowed_items()
@@ -3679,10 +3680,10 @@ pub(super) fn check_single_decl(
     );
     let make_cache_hit_json = |coalesced: bool, elapsed_ms: u128| {
         let cached_consts =
-            crate::accelerators::lookup_distilled_constants(target_decl, &shard.signature_text);
+            crate::shm_cache::lookup_distilled_constants(target_decl, &shard.signature_text);
         let feats = crate::matryoshka::parse_lean_stmt_features(target_decl, &shard.signature_text);
         let skel = crate::matryoshka::extract_tactic_skeleton(&shard.proof_text);
-        let cached_proof_nodes = crate::accelerators::lookup_distilled_proof_term_nodes(
+        let cached_proof_nodes = crate::shm_cache::lookup_distilled_proof_term_nodes(
             target_decl,
             &shard.signature_text,
         )
@@ -4634,17 +4635,7 @@ pub(super) fn check_single_decl(
             };
             let fission_sub_shards: Vec<splitter::FissionSubShard> =
                 if !verified_via_zygote && decl_src.contains("have ") {
-                    let accel_cfg = crate::accelerators::AcceleratorConfig::load(Some(canon_dir));
-                    let cut_fission_enabled = accel_cfg.enabled
-                        && !accel_cfg
-                            .disabled_builtins
-                            .iter()
-                            .any(|d| d == "builtin:cut-fission" || d == "cut-fission");
-                    if cut_fission_enabled {
-                        splitter::fission_theorem_have_blocks(&decl_src, &shard.name)
-                    } else {
-                        Vec::new()
-                    }
+                    splitter::fission_theorem_have_blocks(&decl_src, &shard.name)
                 } else {
                     Vec::new()
                 };
@@ -5016,14 +5007,14 @@ pub(super) fn check_single_decl(
                         })
                         .unwrap_or_default();
                     if proof_term_nodes > 0 {
-                        crate::accelerators::record_distilled_proof_term_nodes(
+                        crate::shm_cache::record_distilled_proof_term_nodes(
                             canon_dir,
                             target_decl,
                             &shard.signature_text,
                             proof_term_nodes,
                         );
                         if shard.name != target_decl {
-                            crate::accelerators::record_distilled_proof_term_nodes(
+                            crate::shm_cache::record_distilled_proof_term_nodes(
                                 canon_dir,
                                 &shard.name,
                                 &shard.signature_text,
@@ -5031,7 +5022,7 @@ pub(super) fn check_single_decl(
                             );
                         }
                     } else {
-                        proof_term_nodes = crate::accelerators::lookup_distilled_proof_term_nodes(
+                        proof_term_nodes = crate::shm_cache::lookup_distilled_proof_term_nodes(
                             target_decl,
                             &shard.signature_text,
                         )
@@ -5045,7 +5036,7 @@ pub(super) fn check_single_decl(
                     }
 
                     if !used_constants.is_empty() {
-                        crate::accelerators::record_distilled_constants(
+                        crate::shm_cache::record_distilled_constants(
                             target_decl,
                             &shard.signature_text,
                             &used_constants,
@@ -5066,14 +5057,14 @@ pub(super) fn check_single_decl(
                     rss_delta_mb = rep.rss_delta_mb;
                     peak_rss_mb = peak_rss_mb.max(rep.peak_rss_mb);
                     if !rep.used_constants.is_empty() {
-                        crate::accelerators::record_distilled_constants(
+                        crate::shm_cache::record_distilled_constants(
                             target_decl,
                             &shard.signature_text,
                             &rep.used_constants,
                         );
                     }
                     if rep.proof_term_nodes > 0 {
-                        crate::accelerators::record_distilled_proof_term_nodes(
+                        crate::shm_cache::record_distilled_proof_term_nodes(
                             canon_dir,
                             target_decl,
                             &shard.signature_text,
@@ -5181,132 +5172,6 @@ pub(super) fn check_single_decl(
                 if !verified_via_zygote {
                     if let Some(zjson) = try_zygote_src(&full_shard_src, &env_vars, true) {
                         apply_zygote_json!(&zjson);
-                    }
-                }
-                if !verified_via_zygote
-                    && last_daemon_verify_err.is_none()
-                    && !decl_src.is_empty()
-                    && !shard.signature_text.is_empty()
-                    && !shard.proof_text.is_empty()
-                    && !decl_src.contains("sorry")
-                    && !decl_src.contains("admit")
-                {
-                    if let Some(pos) = full_shard_src.rfind(&decl_src) {
-                        let prefix_src = full_shard_src[..pos].to_string();
-                        let closing_suffix = full_shard_src[pos + decl_src.len()..].to_string();
-                        let accel_cfg =
-                            crate::accelerators::AcceleratorConfig::load(Some(canon_dir));
-                        if accel_cfg.enabled {
-                            let registry =
-                                crate::accelerators::AcceleratorRegistry::from_config(accel_cfg);
-                            let (imports_csv, _) =
-                                crate::zygote::split_shard_for_zygote(&full_shard_src);
-                            let accel_input = crate::accelerators::AcceleratorInput {
-                                decl_name: shard.name.clone(),
-                                stmt_src: shard.signature_text.clone(),
-                                body_src: shard.proof_text.clone(),
-                                imports_csv,
-                                available_constants:
-                                    crate::accelerators::lookup_distilled_constants(
-                                        target_decl,
-                                        &shard.signature_text,
-                                    ),
-                                budget_ms: 25,
-                            };
-                            let certs = registry.run_all(&accel_input);
-                            let mut cand_decls: Vec<String> = Vec::new();
-                            let mut cand_accels: Vec<String> = Vec::new();
-                            for cert in certs {
-                                if let crate::accelerators::AcceleratorCertificate::RewrittenProof {
-                                    new_body_src,
-                                    accelerator_name,
-                                    ..
-                                } = cert
-                                {
-                                    let clean_body = new_body_src
-                                        .trim()
-                                        .strip_prefix(":=")
-                                        .map(str::trim_start)
-                                        .unwrap_or_else(|| new_body_src.trim());
-                                    let rewritten_decl = if closing_suffix.trim().is_empty() {
-                                        format!(
-                                            "{} := {}",
-                                            shard.signature_text.trim_end(),
-                                            clean_body
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} := {}\n{}",
-                                            shard.signature_text.trim_end(),
-                                            clean_body,
-                                            closing_suffix.trim_start()
-                                        )
-                                    };
-                                    if !cand_decls.contains(&rewritten_decl) {
-                                        cand_decls.push(rewritten_decl);
-                                        cand_accels.push(accelerator_name);
-                                    }
-                                }
-                            }
-                            if !cand_decls.is_empty() {
-                                if env_vars.len() <= 1 {
-                                    let (ev, ech) = resolve_lake_env(store, canon_dir)?;
-                                    lean_bin = resolve_lean_bin(canon_dir)?;
-                                    env_vars = ev;
-                                    env_cache_hit = ech;
-                                }
-                                let orig_full = if closing_suffix.trim().is_empty() {
-                                    decl_src.clone()
-                                } else {
-                                    format!("{}\n{}", decl_src, closing_suffix.trim_start())
-                                };
-                                if !cand_decls.contains(&orig_full) {
-                                    cand_decls.push(orig_full);
-                                    cand_accels.push("original".to_string());
-                                }
-                                if let Ok(reply) = crate::zygote::eval_candidates_race_via_zygote(
-                                    store,
-                                    toolchain,
-                                    &local_lean_path,
-                                    &env_vars,
-                                    Path::new(&lean_bin),
-                                    &prefix_src,
-                                    &cand_decls,
-                                    &file_lean_args,
-                                ) {
-                                    let c_abi_sound = unsafe {
-                                        crate::splitter::turbo_spec_is_sound_decl_summary(
-                                            0,
-                                            0,
-                                            0,
-                                            if reply.ok { 0 } else { 1 },
-                                        ) != 0
-                                    };
-                                    if reply.import_ok
-                                        && reply.ok
-                                        && c_abi_sound
-                                        && crate::zygote::verify_attested_decl_types(
-                                            &reply.decl_types,
-                                            &expected_type_pair,
-                                        )
-                                        .is_ok()
-                                    {
-                                        if let Some(win_idx) = reply.winning_candidate_idx {
-                                            if let Some(acc_name) = cand_accels.get(win_idx) {
-                                                accelerator_assisted = true;
-                                                winning_accelerator = Some(acc_name.clone());
-                                            }
-                                        }
-                                        apply_zygote_reply!(reply);
-                                    } else if reply.import_ok
-                                        && !reply.ok
-                                        && !reply.errors.is_empty()
-                                    {
-                                        last_daemon_verify_err = Some(reply.errors.join("\n"));
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
                 if !verified_via_zygote {
@@ -5478,7 +5343,7 @@ pub(super) fn check_single_decl(
             }
 
             if proof_term_nodes == 0 {
-                proof_term_nodes = crate::accelerators::lookup_distilled_proof_term_nodes(
+                proof_term_nodes = crate::shm_cache::lookup_distilled_proof_term_nodes(
                     target_decl,
                     &shard.signature_text,
                 )
@@ -5492,20 +5357,20 @@ pub(super) fn check_single_decl(
             }
 
             if !used_constants.is_empty() {
-                crate::accelerators::record_distilled_constants(
+                crate::shm_cache::record_distilled_constants(
                     target_decl,
                     &shard.signature_text,
                     &used_constants,
                 );
                 if shard.name != target_decl {
-                    crate::accelerators::record_distilled_constants(
+                    crate::shm_cache::record_distilled_constants(
                         &shard.name,
                         &shard.signature_text,
                         &used_constants,
                     );
                 }
             } else if shard.proof_text.contains("simp") && !shard.proof_text.contains("simp only") {
-                let cached_distilled = crate::accelerators::lookup_distilled_constants(
+                let cached_distilled = crate::shm_cache::lookup_distilled_constants(
                     target_decl,
                     &shard.signature_text,
                 );
@@ -5517,7 +5382,7 @@ pub(super) fn check_single_decl(
             let dur_ms = t0.elapsed().as_millis() as i64;
             let distilled_non_core: Vec<String> = used_constants
                 .iter()
-                .filter(|c| !crate::accelerators::is_excluded_core_constant(c))
+                .filter(|c| !crate::shm_cache::is_excluded_core_constant(c))
                 .cloned()
                 .collect();
             let distilled_list = if !distilled_non_core.is_empty() {
