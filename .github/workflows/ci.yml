@@ -253,7 +253,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          # Shallow on purpose: this repo's `.git` is 2.2 GB (working tree: 40 MB) and a
+          # full-history checkout costs every leg 60-190 s on a cold lean.ci guest. Nothing in
+          # the Rust legs needs history: `crates/turbo-lean/build.rs` only runs
+          # `rev-parse --show-toplevel`, `rev-parse --short=8 HEAD`, `status --porcelain` and
+          # `symbolic-ref` (and already tolerates the missing `.git/packed-refs` of a shallow CI
+          # checkout), and every `git` call in `crates/turbo-lean/{src,tests}` targets fixture or
+          # `.lake/packages` repositories, never turbo-lean's own history.
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -261,8 +268,12 @@ jobs:
 
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          # `apt-get update` + install costs ~60 s on a cold guest; skip it when the image
+          # already ships `bwrap`. The smoke test below proves the sandbox either way.
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
