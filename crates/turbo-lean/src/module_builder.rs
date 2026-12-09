@@ -1260,6 +1260,247 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `#299` (module resolution): "Lake resolves `import` edges with `Package.findModule?`
+    /// (libraries only), but `resolve_module_in_package` uses `findTargetModule?` (executables
+    /// first). This only diverges when a library imports a module that is solely an exe root,
+    /// which Lake cannot build."
+    ///
+    /// Pins the fix: a module request still resolves the executable (`findTargetModule?`), the
+    /// import lookup skips it (`findModule?`), and a library importing a module that is solely an
+    /// exe root fails like Lake instead of silently building the exe root under the executable's
+    /// configuration.
+    #[test]
+    fn test_l299_import_lookup_skips_exe_roots() -> Result<()> {
+        let dir = make_temp_test_dir("l299_exe_import");
+        fs::write(
+            dir.join("lean-toolchain"),
+            include_str!("../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  roots := #[`A]\nlean_exe tool where\n  root := `OnlyExe\n",
+        )?;
+        fs::write(dir.join("A.lean"), "import OnlyExe\ndef a := 1\n")?;
+        fs::write(dir.join("OnlyExe.lean"), "def oe := 1\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let target = resolve_module_in_package(&cfg.root_pkg, true, "OnlyExe").unwrap();
+        assert_eq!(target.target_name, "tool");
+        assert!(target.is_exe_target);
+        assert!(resolve_importable_module_in_package(&cfg.root_pkg, true, "OnlyExe").is_none());
+        let err = build_module_dag(&cfg, &["A".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Missing module `OnlyExe` imported by `A`"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `#299` (module resolution): "A target whose source file is missing is skipped and the next
+    /// candidate is tried; Lake returns the target and fails at build time. This only matters
+    /// where Lake itself errors."
+    ///
+    /// Documented divergence, pinned: `findTargetModule?` reads the configuration only, so Lake
+    /// resolves `M` to the exe (whose `ghost/M.lean` does not exist) and fails at build time,
+    /// while `resolve_module_in_package` checks each candidate's source file and falls through
+    /// the exe and the later `Ghost` library to `Real`, so turbo-lean builds where Lake errors.
+    #[test]
+    fn test_l299_missing_source_target_skipped_next_candidate_tried() {
+        let dir = make_temp_test_dir("l299_missing_src");
+        fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Real where\n  roots := #[`M]\nlean_lib Ghost where\n  srcDir := \"ghost\"\n  roots := #[`M]\nlean_exe tool where\n  srcDir := \"ghost\"\n  root := `M\n",
+        )
+        .unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.unsupported, None);
+        let spec = resolve_module_in_package(&pkg, true, "M").unwrap();
+        assert_eq!(spec.target_name, "Real");
+        assert!(!spec.is_exe_target);
+        assert!(spec.src_path.ends_with("M.lean"), "{:?}", spec.src_path);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (header and name syntax): "`lean_lib \"Foo.Bar\"` is an atomic name in Lake
+    /// (`Name.mkSimple`); turbo-lean splits it into `Foo/Bar.lean`. No template emits this."
+    ///
+    /// Documented divergence, pinned: with both spellings on disk, Lake's atomic name selects
+    /// `Foo.Bar.lean`, while turbo-lean reads the quoted header as the dotted name and resolves
+    /// `Foo/Bar.lean`.
+    #[test]
+    fn test_l299_quoted_dotted_name_splits_unlike_lake_atomic() {
+        let dir = make_temp_test_dir("l299_quoted_dot");
+        fs::create_dir_all(dir.join("Foo")).unwrap();
+        fs::write(dir.join("Foo/Bar.lean"), "def split := 1\n").unwrap();
+        fs::write(dir.join("Foo.Bar.lean"), "def atomic := 1\n").unwrap();
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib \"Foo.Bar\" where\n",
+        )
+        .unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.unsupported, None);
+        assert_eq!(pkg.libs[0].name, "Foo.Bar");
+        let spec = resolve_module_in_package(&pkg, true, "Foo.Bar").unwrap();
+        assert!(
+            spec.src_path.ends_with("Foo/Bar.lean"),
+            "{:?}",
+            spec.src_path
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (header and name syntax): "`@[default_target]` followed by `@[test_driver]` on
+    /// separate lines clears the pending default target; Lake applies both."
+    ///
+    /// Pins the fix: stacked single-attribute lines accumulate like Lake's attribute
+    /// application, in either order, and a lone `@[test_driver]` still marks no default target.
+    #[test]
+    fn test_l299_stacked_target_attribute_lines_accumulate() {
+        let dir = make_temp_test_dir("l299_stacked_attrs");
+        let lf = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL System\npackage demo where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n";
+        for (tail, dt) in [
+            (
+                "@[default_target]\n@[test_driver]\nlean_lib X where\n",
+                true,
+            ),
+            (
+                "@[test_driver]\n@[default_target]\nlean_lib X where\n",
+                true,
+            ),
+            ("@[test_driver]\nlean_lib X where\n", false),
+        ] {
+            fs::write(&lf, format!("{head}{tail}")).unwrap();
+            let pkg =
+                parse_lakefile_lean(&dir, &lf, true).unwrap_or_else(|e| panic!("{tail}: {e:#}"));
+            assert_eq!(pkg.unsupported, None, "{tail}");
+            assert_eq!(pkg.libs[0].is_default_target, dt, "{tail}");
+            assert_eq!(pkg.default_targets == ["X"], dt, "{tail}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (shadowing, dependency packages): "`def Glob.submodules ... := .one \`Actual`
+    /// followed by `globs := #[Glob.submodules \`Wrong]` is accepted with the literal meaning in
+    /// dependency packages. Fix: treat dotted or reserved declarations as non-plain for globs
+    /// too, not only for leanOptions/args."
+    ///
+    /// Documented divergence, pinned: the dotted declaration already poisons option resolution
+    /// (`scoped`), but glob parsing reads the spelled constructor literally and never consults
+    /// the bindings, so the module set is `Wrong.+` where Lake elaborates the shadowed
+    /// definition and builds `.one \`Actual`.
+    #[test]
+    fn test_l299_shadowed_glob_constructor_reads_literal_in_dependency() {
+        let dir = make_temp_test_dir("l299_glob_shadow");
+        let lf = dir.join("lakefile.lean");
+        let src = "import Lake\nopen Lake DSL\npackage d\ndef Glob.submodules (_ : Lean.Name) : Glob := .one `Actual\nlean_lib L where\n  globs := #[Glob.submodules `Wrong]\n";
+        fs::write(&lf, src).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, false).unwrap();
+        assert_eq!(
+            pkg.libs[0].globs,
+            vec![GlobSpec::Submodules("Wrong".to_string())]
+        );
+        // The same dotted declaration refuses option resolution; globs are the recorded gap.
+        let defs = collect_lakefile_abbrevs_with_policy(src, false);
+        assert!(defs.scoped);
+        assert!(resolve_lean_options_expr("#[⟨`autoImplicit, false⟩]", &defs, 1).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (accepted-but-invalid forms): "Forms Lake 4.35 rejects. turbo-lean accepts:
+    /// `(\`k, v)` Prod tuples; explicit `LeanOption.mk` (an unknown constant under the module
+    /// system); an untyped `abbrev xs := #[⟨...⟩]`."
+    ///
+    /// Documented divergence, pinned: all three spellings resolve to the literal option map, so
+    /// turbo-lean reads a meaning out of lakefiles stock Lake refuses to elaborate.
+    #[test]
+    fn test_l299_option_forms_lake_rejects_still_resolve() {
+        // 1. Untyped abbrev body (Lake: the anonymous constructor has no expected type).
+        let untyped = collect_lakefile_abbrevs("abbrev xs := #[⟨`x, true⟩]\n");
+        assert!(!untyped.scoped);
+        let want = BTreeMap::from([(
+            LeanName::from_str_to_name("x").unwrap(),
+            LeanOptionValue::Bool(true),
+        )]);
+        assert_eq!(
+            resolve_lean_options_expr("xs", &untyped, usize::MAX).unwrap(),
+            want
+        );
+        // 2. Prod tuple entries (Lake: `(`x, true)` is a `Name × Bool`, not a `LeanOption`).
+        assert_eq!(
+            resolve_lean_options_expr("#[(`x, true)]", &untyped, usize::MAX).unwrap(),
+            want
+        );
+        // 3. Explicit `LeanOption.mk` with literal arguments.
+        assert_eq!(
+            resolve_lean_options_expr("#[LeanOption.mk `x true]", &untyped, usize::MAX).unwrap(),
+            want
+        );
+    }
+
+    /// `#299` (accepted-but-invalid forms): "duplicate `lean_lib` names are accepted" — a
+    /// duplicate declaration does not elaborate under Lake, which rejects the file.
+    ///
+    /// Documented divergence, pinned: both declarations are recorded and the
+    /// `findSomeRev?`-style resolution makes the last declaration win, so the module takes the
+    /// later declaration's options.
+    #[test]
+    fn test_l299_duplicate_lib_names_last_declaration_wins() {
+        let dir = make_temp_test_dir("l299_dup_libs");
+        fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 1111⟩]\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 2222⟩]\n",
+        )
+        .unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.libs.len(), 2);
+        let spec = resolve_module_in_package(&pkg, true, "M").unwrap();
+        assert_eq!(spec.target_name, "Dup");
+        assert_eq!(
+            spec.lean_options
+                .get(&LeanName::from_str_to_name("maxRecDepth").unwrap()),
+            Some(&LeanOptionValue::Nat(2222))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (arguments and options): "`debug.proofAsSorry`, `debug.byAsSorry` and
+    /// `debug.terminalTacticsAsSorry` are already outside the allowlist; keep any future
+    /// allowlist additions under quorum review."
+    ///
+    /// Pins all three keys out of both configuration routes (`leanOptions` and
+    /// `moreLeanArgs`/`weakLeanArgs`), strong and `weak.`-prefixed, with a live-allowlist
+    /// control, so a widening cannot readmit a sorry-shaped proof silently.
+    #[test]
+    fn test_l299_sorry_shaped_debug_keys_stay_outside_both_allowlists() {
+        for key in [
+            "debug.proofAsSorry",
+            "debug.byAsSorry",
+            "debug.terminalTacticsAsSorry",
+        ] {
+            for k in [key.to_string(), format!("weak.{key}")] {
+                let name = LeanName::from_str_to_name(&k).unwrap();
+                for v in [LeanOptionValue::Bool(true), LeanOptionValue::Bool(false)] {
+                    assert!(!is_allowed_lean_option(&name, &v), "{k} {v:?}");
+                }
+                assert!(!is_allowed_lean_arg(&format!("-D{k}=true")), "{k}");
+                assert!(!is_allowed_lean_arg(&format!("-D{k}=false")), "{k}");
+            }
+        }
+        // Control: the allowlists still admit allowlisted spellings.
+        let auto = LeanName::from_str_to_name("autoImplicit").unwrap();
+        assert!(is_allowed_lean_option(&auto, &LeanOptionValue::Bool(false)));
+        assert!(is_allowed_lean_arg("-DautoImplicit=false"));
+    }
+
     /// A library whose `srcDir` reaches into a dependency's checkout builds the modules its globs
     /// find there as its own: the root package's and the expanding library's `leanOptions` apply,
     /// and the dependency's do not.
