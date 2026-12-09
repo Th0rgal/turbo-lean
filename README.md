@@ -179,7 +179,7 @@ External tactic accelerators and counterexample finders run out-of-process over 
 
 ## Contribute in 60 Seconds
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor & agent guide and [`ROADMAP.md`](ROADMAP.md) (plus [`./roadmap/`](roadmap/README.md)) for active tracks, disjoint open targets, and 7-day expiring claims.
+[Find available work, see who has claimed it, or request a maintainer decision.](CONTRIBUTING.md#start-here)
 
 ```bash
 # 1. Hydrate prebuilt .olean + Lake traces from rolling release CAS (0 cold rebuild)

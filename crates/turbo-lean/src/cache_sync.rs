@@ -103,6 +103,19 @@ pub const DOC_PATH_GLOBS: &[&str] = &[
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CacheCommands {
+    /// Record reachable cache keys after a trusted build for a separate publishing job.
+    Scope {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long)]
+        repo: Option<String>,
+        /// Write this file alongside the verified build artifact.
+        #[arg(long)]
+        out: PathBuf,
+        /// Also export a portable pack restricted to the same build scope.
+        #[arg(long)]
+        pack_out: Option<PathBuf>,
+    },
     /// Export portable CAS bundle and upload to a rolling GitHub Pre-Release tag
     Push {
         /// Target GitHub repository (`OWNER/REPO`; defaults to `[cache] repo` or git `upstream`/`origin`)
@@ -121,6 +134,9 @@ pub enum CacheCommands {
         /// `LEANCI_CACHE_PROXY_URL`, then `[cache] url`
         #[arg(long)]
         url: Option<String>,
+        /// Use the exact checkout's scope file delivered by a trusted build job.
+        #[arg(long)]
+        scope: Option<PathBuf>,
         /// Branch to publish on the CAS (defaults to the checked-out GitHub Actions branch,
         /// then `[cache] branch`, then `main`)
         #[arg(long)]
@@ -2516,6 +2532,7 @@ pub fn run_cache_push(
     keep: usize,
     project_dir: &Path,
     cas: &CasOptions,
+    scope_file: Option<&Path>,
 ) -> Result<CachePushReport> {
     let t0 = Instant::now();
     anyhow::ensure!(keep >= 1, "`--keep` must be at least 1");
@@ -2544,13 +2561,35 @@ pub fn run_cache_push(
     // unreachable or refuses our credentials falls back to GitHub Releases (with a warning).
     // When the endpoint only comes from `LEANCI_CACHE_PROXY_URL`, Releases are still published
     // as before, so release-path consumers never go stale.
+    let endpoint = resolve_cas_url(cas.url.as_deref(), true, &cache_cfg, None)?;
+    anyhow::ensure!(scope_file.is_none() || endpoint.is_some(), "--scope requires a CAS endpoint");
+    let mut scoped_export = None;
     let mut cas_summary: Option<CasPushSummary> = None;
     let mut cas_warning: Option<String> = None;
-    if let Some(endpoint) = resolve_cas_url(cas.url.as_deref(), true, &cache_cfg, None)? {
+    if let Some(endpoint) = endpoint {
+        // A shared store can contain private work from other checkouts. Establish the
+        // publication scope before either transport can upload even its first blob.
+        let scope = if let Some(path) = scope_file {
+            let recorded: PublicationScope = serde_json::from_reader(fs::File::open(path)?)?;
+            let project = project_in_tree(&lean_dir)?;
+            anyhow::ensure!(recorded.repo.eq_ignore_ascii_case(&repo)
+                && recorded.commit == commit && recorded.tree == tree && recorded.project == project,
+                "Cache scope does not match repository, commit, tree and project");
+            anyhow::ensure!(!recorded.actions.is_empty(), "Empty cache publication scope");
+            pack::ExportInclusionFilter {
+                allowed_actions: Some(recorded.actions.into_iter().collect()),
+                allowed_replay_modules: None,
+                allowed_replay_artifact_digests: Some(recorded.replay_digests.into_iter().collect()),
+            }
+        } else {
+            current_tree_export_filter(store, &lean_dir)
+                .context("Cannot prove cache scope; run cache scope in the trusted built checkout")?
+        };
         let branch = resolve_push_branch(cas.branch.as_deref(), &cache_cfg)?;
         let client = CasClient::new(&endpoint, &repo);
         let attempt = cas_push(
             store,
+            scope.allowed_actions.as_ref().context("Unscoped publication actions")?,
             &client,
             &branch,
             keep,
@@ -2560,6 +2599,7 @@ pub fn run_cache_push(
             &lean_toolchain,
             &lake_manifest_sha256,
         );
+        scoped_export = Some(scope);
         match attempt {
             Ok(CasAttempt::Done(st)) => {
                 if st.already_published {
@@ -2631,7 +2671,7 @@ pub fn run_cache_push(
             &empty_set,
             &empty_set,
             None,
-            None,
+            scoped_export.as_ref(),
             None,
             None,
         )
@@ -3158,6 +3198,32 @@ pub fn run_cache_command(
     command: CacheCommands,
 ) -> Result<()> {
     match command {
+        CacheCommands::Scope { project_dir, repo, out, pack_out } => {
+            let lean_dir = resolve_lean_project_dir(&project_dir);
+            let filter = current_tree_export_filter(store, &lean_dir)?;
+            if let Some(pack_out) = pack_out {
+                let (actions, _, _, _) = pack::export_pack_with_delta_and_signing_key(
+                    store, &pack_out, true, &HashSet::new(), &HashSet::new(), None,
+                    Some(&filter), None, None,
+                )?;
+                anyhow::ensure!(actions > 0, "No reachable portable actions to stage");
+            }
+            let record = PublicationScope {
+                repo: resolve_canonical_repo(repo.as_deref(), &project_dir, None, true)?,
+                commit: git_stdout_trimmed(&project_dir, &["rev-parse", "HEAD"])?,
+                tree: git_stdout_trimmed(&project_dir, &["rev-parse", "HEAD^{tree}"])?,
+                project: project_in_tree(&lean_dir)?,
+                actions: filter.allowed_actions.context("Unscoped publication actions")?.into_iter().collect(),
+                replay_digests: filter.allowed_replay_artifact_digests.unwrap_or_default().into_iter().collect(),
+            };
+            std::fs::write(&out, serde_json::to_vec(&record)?)?;
+            if json {
+                println!("{}", serde_json::json!({"scope": out, "actions": record.actions.len()}));
+            } else {
+                println!("Recorded {} reachable actions in {}", record.actions.len(), out.display());
+            }
+            Ok(())
+        }
         CacheCommands::Push {
             repo,
             tag,
@@ -3165,13 +3231,14 @@ pub fn run_cache_command(
             project_dir,
             url,
             branch,
+            scope,
         } => {
             let cas = CasOptions {
                 url,
                 branch,
                 cone: Vec::new(),
             };
-            let rep = run_cache_push(store, repo.as_deref(), tag.as_deref(), keep, &project_dir, &cas)?;
+            let rep = run_cache_push(store, repo.as_deref(), tag.as_deref(), keep, &project_dir, &cas, scope.as_deref())?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else if let Some(c) = &rep.cas {
@@ -3723,7 +3790,7 @@ impl CasClient {
     }
 }
 
-/// Collect every completed, trusted, portable action (as `cache push` / `export --portable-only`).
+/// Collect portable module build outputs. Internal observation and proof records are not modules.
 fn collect_portable_actions(store: &TurboStore) -> Result<Vec<crate::db::ActionRecord>> {
     let mut stmt = store.conn.prepare_cached(
         "SELECT a.action_key, a.toolchain_githash, a.kind, a.fencing_token,
@@ -3732,7 +3799,8 @@ fn collect_portable_actions(store: &TurboStore) -> Result<Vec<crate::db::ActionR
          FROM actions a
          JOIN action_outputs ao ON ao.action_key = a.action_key
          JOIN blobs b ON b.blob_hash = ao.blob_hash
-         WHERE a.status = 'completed' AND a.trust_domain = 'trusted' AND b.trust_domain = 'trusted'
+         WHERE a.kind = 'module_unit' AND a.status = 'completed'
+          AND a.trust_domain = 'trusted' AND b.trust_domain = 'trusted'
          ORDER BY a.action_key ASC, ao.rel_path ASC",
     )?;
     let mut rows = stmt.query([])?;
@@ -3882,27 +3950,46 @@ struct CasPushStats {
     deps_complete: bool,
 }
 
+/// Explicit handoff from the trusted build to its publisher. Never load a receipt from
+/// repository configuration or an automatically discovered path.
+#[derive(Serialize, Deserialize)]
+struct PublicationScope {
+    repo: String,
+    commit: String,
+    tree: String,
+    project: String,
+    actions: BTreeSet<String>,
+    replay_digests: BTreeSet<String>,
+}
+
+fn project_in_tree(lean_dir: &Path) -> Result<String> {
+    git_stdout_trimmed(lean_dir, &["rev-parse", "--show-prefix"])
+}
+
 /// Action keys of the current tree's build (the import cones of every root lib/exe target), so
 /// a manifest describes this commit rather than everything the local store ever built.
-fn current_tree_actions(store: &TurboStore, lean_dir: &Path) -> Option<HashSet<String>> {
-    let canon = lean_dir.canonicalize().ok()?;
-    let cfg = crate::module_builder::resolve_project_config(&canon).ok()?;
-    let targets: Vec<String> = cfg
-        .root_pkg
-        .libs
-        .iter()
-        .map(|l| l.name.clone())
-        .chain(cfg.root_pkg.exes.iter().map(|e| e.name.clone()))
-        .collect();
-    let mut allowed = HashSet::new();
-    for target in &targets {
-        allowed.extend(
-            crate::module_builder::build_cone_export_filter(store, &canon, target)
-                .ok()?
-                .allowed_actions?,
-        );
+fn current_tree_export_filter(
+    store: &TurboStore,
+    lean_dir: &Path,
+) -> Result<pack::ExportInclusionFilter> {
+    let canon = lean_dir.canonicalize()?;
+    let cfg = crate::module_builder::resolve_project_config(&canon)?;
+    let targets = cfg.root_pkg.libs.iter().map(|l| &l.name)
+        .chain(cfg.root_pkg.exes.iter().map(|e| &e.name));
+    let mut actions = HashSet::new();
+    let mut replay_digests = HashSet::new();
+    for target in targets {
+        let filter = crate::module_builder::build_cone_export_filter(store, &canon, target)
+            .with_context(|| format!("Cannot resolve cache scope for {target}"))?;
+        actions.extend(filter.allowed_actions.context("Unscoped target actions")?);
+        replay_digests.extend(filter.allowed_replay_artifact_digests.unwrap_or_default());
     }
-    (!allowed.is_empty()).then_some(allowed)
+    anyhow::ensure!(!actions.is_empty(), "No reachable build actions for this checkout");
+    Ok(pack::ExportInclusionFilter {
+        allowed_actions: Some(actions),
+        allowed_replay_modules: None,
+        allowed_replay_artifact_digests: Some(replay_digests),
+    })
 }
 
 /// Statuses that mean "this CAS will not serve us": fall back to GitHub Releases.
@@ -3913,6 +4000,7 @@ fn cas_refused(code: u16) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn cas_push(
     store: &TurboStore,
+    allowed: &HashSet<String>,
     client: &CasClient,
     branch: &str,
     keep: usize,
@@ -3923,18 +4011,8 @@ fn cas_push(
     lake_manifest_sha256: &str,
 ) -> Result<CasAttempt<CasPushStats>> {
     let mut actions = collect_portable_actions(store)?;
-    anyhow::ensure!(
-        !actions.is_empty(),
-        "No portable CAS actions found to push; run `turbo-lean build` first"
-    );
-    match current_tree_actions(store, lean_dir) {
-        Some(allowed) if actions.iter().any(|a| allowed.contains(&a.action_key)) => {
-            actions.retain(|a| allowed.contains(&a.action_key));
-        }
-        _ => eprintln!(
-            "[turbo-lean] warning: cache push: could not resolve the current tree's actions; publishing every portable action in the store"
-        ),
-    }
+    actions.retain(|a| allowed.contains(&a.action_key) && !cas_module_name(&a.outputs).is_empty());
+    anyhow::ensure!(!actions.is_empty(), "No reachable portable module build actions");
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
     for a in &actions {
         for o in &a.outputs {

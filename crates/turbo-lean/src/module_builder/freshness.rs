@@ -8028,8 +8028,15 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
             update_lp(&mut h, b"dep_mod", dep_mod.as_bytes());
             update_lp(&mut h, b"dep_hash", dep_hash.as_bytes());
         }
-        h.update(&(node.extern_lib_digests.len() as u64).to_le_bytes());
-        for ext in &node.extern_lib_digests {
+        // Archives are loaded during elaboration only by precompiled modules; see
+        // `pkg_extern_libs_reach_elaboration`.
+        let ext_libs: &[String] = if node.precompile_modules {
+            &node.extern_lib_digests
+        } else {
+            &[]
+        };
+        h.update(&(ext_libs.len() as u64).to_le_bytes());
+        for ext in ext_libs {
             update_lp(&mut h, b"ext_lib", ext.as_bytes());
         }
         if !import_dynlib_digests.is_empty() {
