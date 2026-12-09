@@ -122,6 +122,12 @@ jobs:
           (cd lean && LEAN_NUM_THREADS=2 lake build || LEAN_NUM_THREADS=1 lake build)
           t1=$(date +%s)
           echo "[timing] lake build: $((t1 - t0))s"
+          # cargo fingerprints by mtime, so a target tree built in one job is dirty in
+          # every downstream job that checks out the same commit again (measured: touching
+          # one source file invalidated all 25 test targets, 4m24s locally / ~115s per
+          # leg on lean.ci). Pin every repo file to a fixed epoch in *every* job so
+          # build-core, the restored cache and the prebuilt artifact agree.
+          find . -path ./target -prune -o -path ./.git -prune -o -type f -exec touch -h -d '@1700000000' {} +
           cargo build --release --locked
           ./target/release/turbo-lean --version
           t2=$(date +%s)
@@ -291,6 +297,10 @@ jobs:
           # read-only cache restore produced so `cargo test --no-run` is a no-op.
           tar -xzf ci-build-artifact/rust-test-target.tar.gz -C target
           rm -rf ci-build-artifact
+          # Same mtime normalization as build-core (see the comment there): without it
+          # this leg's fresh checkout invalidates the prebuilt test tree and recompiles
+          # the whole crate's test targets.
+          find . -path ./target -prune -o -path ./.git -prune -o -type f -exec touch -h -d '@1700000000' {} +
 
       - name: Run partitioned Rust test suite (Shard ${{ matrix.shard }}/6, exact count check)
         run: python3 scripts/ci_rust_tests.py --shard ${{ matrix.shard }}/6
