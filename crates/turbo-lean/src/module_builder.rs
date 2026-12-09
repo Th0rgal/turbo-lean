@@ -4471,12 +4471,20 @@ lean_lib Smoke where
             let dag = build_module_dag_with_trust(&cfg, &[], is_untrusted)?;
             compute_module_cas_key(&cfg, &dag.nodes["A"], &[], true)
         };
+        let workspace = |is_untrusted: bool| -> Result<String> {
+            Ok(resolve_project_config_with_trust(&dir, is_untrusted)?.canonical_config_digest)
+        };
         let trusted = key(false)?;
         assert_eq!(trusted, key(true)?, "trust domain must not change a module key");
+        let (trusted_ws, untrusted_ws) = (workspace(false)?, workspace(true)?);
         fs::write(dir.join("native.a"), "!<arch>\nrebuilt")?;
         fs::write(dir.join(".lake/build/lib/libnative.a"), "!<arch>\nrebuilt elsewhere")?;
         assert_eq!(trusted, key(false)?, "link-time archive bytes must not change a module key");
         assert_eq!(trusted, key(true)?);
+        // The workspace digest (whole-project actions with linked executables, pr-verify) still
+        // binds the archive in both trust domains.
+        assert_ne!(trusted_ws, workspace(false)?);
+        assert_ne!(untrusted_ws, workspace(true)?);
 
         // A precompiled module loads the archive while it elaborates, so its bytes stay bound.
         fs::write(
