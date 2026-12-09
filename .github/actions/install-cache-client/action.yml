@@ -1,0 +1,45 @@
+name: Install the pinned Lean cache client
+description: Provide a transport CLI by absolute path alongside the project's verifier.
+outputs:
+  binary:
+    description: Absolute path to the executable
+    value: ${{ steps.locate.outputs.binary }}
+runs:
+  using: composite
+  steps:
+    - id: locate
+      shell: bash
+      env:
+        REVISION: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]] || { echo "Pin install-cache-client to a full commit SHA." >&2; exit 1; }
+        dir="$RUNNER_TEMP/lean-cache-client/$REVISION"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        echo "binary=$dir/turbo-lean" >> "$GITHUB_OUTPUT"
+        echo "key=lean-cache-client-v1-$RUNNER_OS-$RUNNER_ARCH-$REVISION" >> "$GITHUB_OUTPUT"
+    - id: cached
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+      with:
+        path: ${{ steps.locate.outputs.dir }}
+        key: ${{ steps.locate.outputs.key }}
+    - if: steps.cached.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        REVISION: ${{ github.action_ref }}
+        OUTPUT_DIR: ${{ steps.locate.outputs.dir }}
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/install.sh"
+    - shell: bash
+      env:
+        CLIENT: ${{ steps.locate.outputs.binary }}
+      run: |
+        set -euo pipefail
+        cd "$(dirname "$CLIENT")"
+        if command -v sha256sum >/dev/null; then sha256sum -c digest; else shasum -a 256 -c digest; fi
+        "$CLIENT" cache scope --help >/dev/null
+    - if: steps.cached.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
+      with:
+        path: ${{ steps.locate.outputs.dir }}
+        key: ${{ steps.locate.outputs.key }}

@@ -306,6 +306,10 @@ fn handle(
             let branch = q.get("branch").cloned().unwrap_or_else(|| "main".into());
             let doc: Value = serde_json::from_slice(&body).unwrap();
             for m in doc["modules"].as_array().unwrap() {
+                let key = m["action_key"].as_str().unwrap_or_default();
+                if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return (400, b"invalid action_key".to_vec());
+                }
                 for o in m["outputs"].as_array().unwrap() {
                     if !st.blobs.contains_key(o["blob_hash"].as_str().unwrap()) {
                         return (409, b"{\"code\":\"missing_blobs\"}".to_vec());
@@ -685,6 +689,43 @@ fn cas_push_uploads_only_changed_modules_and_cone_pull_fetches_only_the_cone() {
     assert_eq!(again["cas"]["downloaded_blobs"], 0, "{again}");
     assert!(cas.fetched_blobs().is_empty());
     assert!(olean(&again_dir, "DemoCas/Top").is_file());
+}
+
+#[test]
+#[cfg(unix)]
+fn scoped_publish_excludes_foreign_modules_and_refuses_a_mismatched_checkout() {
+    let tmp = TempDir::new("scope");
+    let repo = tmp.path.join("repo");
+    let foreign = tmp.path.join("foreign");
+    let warm = tmp.path.join("shared_cache");
+    let cas = MockCas::start();
+    create_demo_project(&foreign);
+    write_side(&foreign, 738);
+    commit_all(&foreign, "private worktree");
+    build(&warm, &foreign);
+    let private_hash = blake3::hash(&fs::read(olean(&foreign, "DemoCas/Side")).unwrap())
+        .to_hex().to_string();
+
+    create_demo_project(&repo);
+    commit_all(&repo, "project to publish");
+    build(&warm, &repo);
+    let scope = tmp.path.join("scope.json");
+    run_ok(&warm, &["cache", "scope", "--repo", REPO, "--project-dir", repo.to_str().unwrap(),
+        "--out", scope.to_str().unwrap(), "--json"], &[]);
+    let cold = tmp.path.join("checkout");
+    clone_cold(&repo, &cold);
+    let upload = |dir: &Path| run_turbo(&warm, &["--json", "cache", "push", "--repo", REPO,
+        "--project-dir", dir.to_str().unwrap(), "--branch", "main", "--url", &cas.url,
+        "--scope", scope.to_str().unwrap()], &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)]);
+    assert!(!upload(&foreign).status.success());
+    assert!(cas.uploaded_blobs().is_empty());
+    let out = upload(&cold);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["transport"], "cas", "{report}");
+    assert!(!cas.uploaded_blobs().contains(&private_hash));
+    let modules = cas.blob_modules();
+    assert!(modules.values().flatten().all(|name| !name.is_empty()));
 }
 
 #[test]
