@@ -4437,7 +4437,8 @@ lean_lib Smoke where
         fs::write(dir.join("native.a"), "!<arch>\nchanged")?;
         let native_changed = resolve_project_config(&dir)?;
         let native_dag = build_module_dag(&native_changed, &[])?;
-        assert_ne!(
+        // `A` is not precompiled, so the archive is link-time only and cannot change its outputs.
+        assert_eq!(
             changed_key,
             compute_module_cas_key(&native_changed, &native_dag.nodes["A"], &[], false)?
         );
@@ -4447,6 +4448,53 @@ lean_lib Smoke where
         assert_eq!(bare_dag.nodes["A"].extern_lib_digests.len(), 1);
         fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\nopen System (FilePath)\npackage hybrid\ntarget generated pkg : FilePath := do\n  pure (Job.pure (pkg.dir / \"missing\"))\nlean_lib A\n")?;
         assert!(resolve_project_config(&dir).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A trusted producer materializes `extern_lib` archives through the Lake recipe; an untrusted
+    /// verifier hashes the prebuilt archive, which another runner's C compiler may have produced.
+    /// Neither can change a module that is not precompiled, so both must compute the same key.
+    #[test]
+    fn test_extern_lib_module_keys_match_across_trust_domains() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("extern_lib_trust_keys");
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("A.lean"), "def answer : Nat := 42\n")?;
+        fs::write(dir.join("native.a"), "!<arch>\nrecipe build")?;
+        fs::create_dir_all(dir.join(".lake/build/lib"))?;
+        fs::write(dir.join(".lake/build/lib/libnative.a"), "!<arch>\nother compiler")?;
+        let recipe = "import Lake\nopen Lake DSL\npackage shim\nextern_lib libnative pkg := do\n  inputTextFile (pkg.dir / \"native.a\")\n";
+        fs::write(dir.join("lakefile.lean"), format!("{recipe}@[default_target]\nlean_lib A\n"))?;
+        let key = |is_untrusted: bool| -> Result<String> {
+            let cfg = resolve_project_config_with_trust(&dir, is_untrusted)?;
+            let dag = build_module_dag_with_trust(&cfg, &[], is_untrusted)?;
+            compute_module_cas_key(&cfg, &dag.nodes["A"], &[], true)
+        };
+        let workspace = |is_untrusted: bool| -> Result<String> {
+            Ok(resolve_project_config_with_trust(&dir, is_untrusted)?.canonical_config_digest)
+        };
+        let trusted = key(false)?;
+        assert_eq!(trusted, key(true)?, "trust domain must not change a module key");
+        let (trusted_ws, untrusted_ws) = (workspace(false)?, workspace(true)?);
+        fs::write(dir.join("native.a"), "!<arch>\nrebuilt")?;
+        fs::write(dir.join(".lake/build/lib/libnative.a"), "!<arch>\nrebuilt elsewhere")?;
+        assert_eq!(trusted, key(false)?, "link-time archive bytes must not change a module key");
+        assert_eq!(trusted, key(true)?);
+        // The workspace digest (whole-project actions with linked executables, pr-verify) still
+        // binds the archive in both trust domains.
+        assert_ne!(trusted_ws, workspace(false)?);
+        assert_ne!(untrusted_ws, workspace(true)?);
+
+        // A precompiled module loads the archive while it elaborates, so its bytes stay bound.
+        fs::write(
+            dir.join("lakefile.lean"),
+            format!("{recipe}@[default_target]\nlean_lib A where\n  precompileModules := true\n"),
+        )?;
+        let precompiled = key(false)?;
+        fs::write(dir.join("native.a"), "!<arch>\nrebuilt again")?;
+        assert_ne!(precompiled, key(false)?);
+        assert!(resolve_project_config_with_trust(&dir, true).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

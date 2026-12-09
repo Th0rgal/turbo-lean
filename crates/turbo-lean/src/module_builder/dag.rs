@@ -7640,27 +7640,55 @@ pub(crate) fn compute_canonical_project_config_digest(
     ch.finalize().to_hex().to_string()
 }
 
+/// Fold materialized Lake recipe bytes into the workspace digest and the package digests.
+///
+/// The returned workspace digest binds every recipe the workspace builds, including extern_lib
+/// archives that are only linked into executables: whole-project actions and `pr-verify` compare
+/// it. Package config digests feed module keys, so they bind only recipes that can reach module
+/// elaboration (see `pkg_extern_libs_reach_elaboration`).
 pub(crate) fn fold_materialized_recipe_config_digests<'a>(
     root_pkg_root: &Path,
     base_canonical_config_digest: &str,
     pkgs: impl Iterator<Item = &'a mut PackageConfig>,
     is_untrusted: bool,
 ) -> String {
-    let mut pkgs: Vec<&mut PackageConfig> = pkgs.collect();
+    let pkgs: Vec<&mut PackageConfig> = pkgs.collect();
+    let mut workspace_view: Vec<PackageConfig> = pkgs.iter().map(|p| (**p).clone()).collect();
+    let canonical = fold_recipe_digests(
+        root_pkg_root,
+        base_canonical_config_digest,
+        workspace_view.iter_mut().collect(),
+        is_untrusted,
+        true,
+    );
+    fold_recipe_digests(root_pkg_root, base_canonical_config_digest, pkgs, is_untrusted, false);
+    canonical
+}
+
+fn fold_recipe_digests(
+    root_pkg_root: &Path,
+    base_canonical_config_digest: &str,
+    mut pkgs: Vec<&mut PackageConfig>,
+    is_untrusted: bool,
+    include_link_time_archives: bool,
+) -> String {
+    let folds_externs =
+        |p: &PackageConfig| include_link_time_archives || pkg_extern_libs_reach_elaboration(p);
     if is_untrusted {
         let has_dynamic_extern = pkgs
             .iter()
-            .any(|p| p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
+            .any(|p| folds_externs(p) && p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
         if !has_dynamic_extern {
             return base_canonical_config_digest.to_string();
         }
         let mut workspace = blake3::Hasher::new();
         workspace.update(b"turbo-lean-untrusted-extern-libs-v1\n");
         for pkg in pkgs.iter_mut() {
+            let fold = folds_externs(pkg);
             let dyn_exts: Vec<(&str, Option<&str>)> = pkg
                 .extern_libs
                 .iter()
-                .filter(|e| e.is_dynamic_recipe)
+                .filter(|e| fold && e.is_dynamic_recipe)
                 .map(|e| (e.name.as_str(), e.static_artifact_blake3.as_deref()))
                 .collect();
             if dyn_exts.is_empty() {
@@ -7698,14 +7726,17 @@ pub(crate) fn fold_materialized_recipe_config_digests<'a>(
     }
     if pkgs
         .iter()
-        .all(|p| required_lake_recipe_names(root_pkg_root, p, is_untrusted).is_empty())
+        .all(|p| {
+            folded_lake_recipe_names(root_pkg_root, p, is_untrusted, folds_externs(p)).is_empty()
+        })
     {
         return base_canonical_config_digest.to_string();
     }
     let mut workspace = blake3::Hasher::new();
     workspace.update(b"turbo-lean-lake-recipes-v1\n");
     for pkg in pkgs.iter_mut() {
-        let names = required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
+        let fold = folds_externs(pkg);
+        let names = folded_lake_recipe_names(root_pkg_root, pkg, is_untrusted, fold);
         if names.is_empty() {
             continue;
         }
@@ -10255,6 +10286,29 @@ pub(crate) fn seed_materialized_lake_recipes_into_snapshot_pkg(
     Ok(())
 }
 
+/// Lean loads a package's `extern_lib` archives only through `precompileModules` shared
+/// libraries. Otherwise the archive is linked into executables and cannot change an `.olean`,
+/// `.ilean` or `.c`, so module keys must not depend on its bytes: they differ between C
+/// compilers, and between a trusted Lake recipe build and an untrusted prebuilt archive.
+pub(crate) fn pkg_extern_libs_reach_elaboration(pkg: &PackageConfig) -> bool {
+    pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true))
+}
+
+/// The materialized recipes folded into a package digest; extern_lib archives only when
+/// `fold_externs`.
+fn folded_lake_recipe_names(
+    root_pkg_root: &Path,
+    pkg: &PackageConfig,
+    is_untrusted: bool,
+    fold_externs: bool,
+) -> Vec<String> {
+    let mut names = required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
+    if !fold_externs {
+        names.retain(|n| !pkg.extern_libs.iter().any(|e| &e.name == n));
+    }
+    names
+}
+
 pub(crate) fn required_lake_recipe_names(
     root_pkg_root: &Path,
     pkg: &PackageConfig,
@@ -10263,8 +10317,7 @@ pub(crate) fn required_lake_recipe_names(
     if is_untrusted {
         return Vec::new();
     }
-    let pkg_has_precompile =
-        pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true));
+    let pkg_has_precompile = pkg_extern_libs_reach_elaboration(pkg);
     let materialize_custom_targets = pkg.pkg_root == root_pkg_root || pkg_has_precompile;
     pkg.custom_targets
         .iter()
