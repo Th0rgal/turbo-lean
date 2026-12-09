@@ -123,19 +123,29 @@ jobs:
           (cd lean && LEAN_NUM_THREADS=2 lake build || LEAN_NUM_THREADS=1 lake build)
           t1=$(date +%s)
           echo "[timing] lake build: $((t1 - t0))s"
-          # cargo fingerprints by mtime, so a target tree built in one job is dirty in
-          # every downstream job that checks out the same commit again (measured: touching
-          # one source file invalidated all 25 test targets, 4m24s locally / ~115s per leg
-          # on lean.ci). Pin the whole checkout - files, directories and `.git` - to a
-          # fixed epoch in *every* job: `build.rs` declares `rerun-if-changed` on `src`,
-          # `../../lean/TurboLean`, `Cargo.toml`, `build.rs` and on `.git/HEAD`,
-          # `.git/packed-refs` and the branch ref, and cargo treats a watched directory
-          # or a missing watched path as dirty.
-          find . -path ./target -prune -o -print0 | xargs -0 -r touch -h -d '@1700000000'
+          # No mtime pin here: `target` may be restored from a `restore-keys` fallback built
+          # from another tree, and cargo decides freshness by mtime only, so pinning this
+          # checkout to an old epoch would make changed sources look fresh and ship stale
+          # binaries. A fresh checkout is newer than any restored output, so cargo rebuilds
+          # what changed. Only the test legs pin, against this run's own prebuilt tree.
           cargo build --release --locked
           ./target/release/turbo-lean --version
           t2=$(date +%s)
           echo "[timing] cargo build --release --locked: $((t2 - t1))s"
+
+      # Fail closed if cargo reused a binary built from another commit: build.rs embeds
+      # `rev-parse --short=8 HEAD` (plus `-dirty`) in `--version`.
+      - name: Check the built turbo-lean is this commit
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          VERSION="$(./target/release/turbo-lean --version)"
+          echo "$VERSION"
+          case "$VERSION" in
+            *"(${EXPECTED_SHA:0:8})") ;;
+            *) echo "::error::turbo-lean --version is '$VERSION', expected commit ${EXPECTED_SHA:0:8}" >&2; exit 1 ;;
+          esac
 
       # Every Rust test shard used to recompile the whole test workspace (~100 s each) from
       # a partially restored cache. Compile the test binaries once here and ship `target`
@@ -329,9 +339,11 @@ jobs:
           # below this makes `cargo test --no-run` a no-op instead of a ~115 s rebuild.
           tar -xzf ci-rust-test-target/rust-test-target.tar.gz -C target
           rm -rf ci-build-artifact ci-rust-test-target
-          # Same mtime normalization as build-core (see the comment there): without it
-          # this leg's fresh checkout invalidates the prebuilt test tree and recompiles
-          # the whole crate's test targets.
+          # cargo decides freshness by mtime only, so this leg's fresh checkout would be
+          # newer than the prebuilt tree and recompile all 25 test targets (~115 s per leg).
+          # Pin the checkout - files, directories and `.git`, which `build.rs` watches - to
+          # an old epoch. Safe here and only here: the prebuilt tree comes from this run's
+          # build-core, built from this exact commit (it checks `--version`).
           find . -path ./target -prune -o -print0 | xargs -0 -r touch -h -d '@1700000000'
 
       - name: Run partitioned Rust test suite (Shard ${{ matrix.shard }}/6, exact count check)
