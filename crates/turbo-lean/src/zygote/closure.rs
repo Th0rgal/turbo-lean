@@ -1187,6 +1187,91 @@ impl ClosureSnapshot {
         }
     }
 
+    /// Why this snapshot could not be bound, in actionable detail: which modules never
+    /// resolved, which ones could not be parsed or were read unstably, and which ones now read
+    /// differently than the scan hashed (per file: `.olean` then each companion, with the
+    /// recorded and current hash/stat). Purely diagnostic: it never changes binding outcomes.
+    pub(super) fn diagnose(&self, toolchain_lib: Option<&Path>) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "closure diagnosis: complete={} materialized={} materialize_changed={} modules={} digest={}",
+            self.complete,
+            self.materialized.is_some(),
+            self.materialize_changed,
+            self.entries.len(),
+            self.digest
+        );
+        let search_dirs = split_lean_path(&self.lean_path);
+        let mut unresolved: Vec<String> = Vec::new();
+        let mut unparsed: Vec<String> = Vec::new();
+        let mut changed: Vec<String> = Vec::new();
+        for (mod_name, entry) in &self.entries {
+            let Some((path, e)) = entry else {
+                if !is_resolved_toolchain_builtin(&search_dirs, mod_name, toolchain_lib) {
+                    unresolved.push(mod_name.clone());
+                }
+                continue;
+            };
+            if e.deps.is_none() || e.parsed_imports.is_none() {
+                unparsed.push(format!(
+                    "{mod_name} (path={}, deps_none={}, parsed_imports_none={})",
+                    path.display(),
+                    e.deps.is_none(),
+                    e.parsed_imports.is_none()
+                ));
+            }
+            let now = digest_olean_path_entry_tiered(path, e.export_only);
+            if now != *e {
+                let mut detail: Vec<String> = Vec::new();
+                let files = std::iter::once(("olean", path.clone()))
+                    .chain(olean_companion_paths(path).into_iter());
+                for (idx, (tag, _)) in files.enumerate() {
+                    if now.hashes[idx] != e.hashes[idx] || now.stats[idx] != e.stats[idx] {
+                        detail.push(format!(
+                            "{tag}: hash {:?} -> {:?}, stat {:?} -> {:?}",
+                            e.hashes[idx], now.hashes[idx], e.stats[idx], now.stats[idx]
+                        ));
+                    }
+                }
+                if detail.is_empty() {
+                    detail.push(
+                        "digest bytes differ (export_only tier or parsed imports changed)"
+                            .to_string(),
+                    );
+                }
+                changed.push(format!(
+                    "{mod_name} (path={}, export_only={}): {}",
+                    path.display(),
+                    e.export_only,
+                    detail.join("; ")
+                ));
+            }
+        }
+        if !unresolved.is_empty() {
+            let _ = writeln!(
+                out,
+                "  unresolved modules ({}): {}",
+                unresolved.len(),
+                unresolved.join(", ")
+            );
+        }
+        for (label, rows) in [("unparseable/unstable imports", &unparsed), ("changed since scan", &changed)] {
+            if rows.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "  {label} ({}):", rows.len());
+            for row in rows.iter().take(25) {
+                let _ = writeln!(out, "    {row}");
+            }
+            if rows.len() > 25 {
+                let _ = writeln!(out, "    ... {} more", rows.len() - 25);
+            }
+        }
+        out
+    }
+
     /// The label of the bytes the worker imports, if they are a verified snapshot.
     pub(super) fn label(&self) -> Option<&str> {
         self.materialized.as_ref().map(|m| m.label.as_str())

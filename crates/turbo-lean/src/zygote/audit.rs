@@ -318,10 +318,12 @@ pub(crate) fn materialize_bound_audit_closure(
     let csv = mod_names.join(",");
     let mut snap = ClosureSnapshot::take(&csv, lean_path_env, tc_opt);
     snap.materialize(tc_opt);
-    anyhow::ensure!(
-        snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
-        "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
-    );
+    if !(snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound) {
+        anyhow::bail!(
+            "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed\n{}",
+            snap.diagnose(tc_opt)
+        );
+    }
     Ok(snap)
 }
 
@@ -338,10 +340,12 @@ pub(crate) fn materialize_bound_audit_closure_in_epoch(
     let csv = mod_names.join(",");
     let mut snap = ClosureSnapshot::take_with_epoch(&csv, lean_path_env, tc_opt, epoch);
     snap.materialize_with_epoch(tc_opt, epoch);
-    anyhow::ensure!(
-        snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
-        "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
-    );
+    if !(snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound) {
+        anyhow::bail!(
+            "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed\n{}",
+            snap.diagnose(tc_opt)
+        );
+    }
     Ok(snap)
 }
 
