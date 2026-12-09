@@ -10,6 +10,9 @@ inputs:
   targets:
     description: One build target per line
     required: true
+  additional-projects:
+    description: Optional JSON object mapping sibling project paths relative to project-dir to lists of targets
+    default: "{}"
   stage-dir:
     description: Directory for cache.tlpack and scope.json
     required: true
@@ -21,5 +24,6 @@ runs:
         CACHE_PRODUCER: ${{ inputs.producer }}
         CACHE_PROJECT: ${{ inputs.project-dir }}
         CACHE_TARGETS: ${{ inputs.targets }}
+        CACHE_ADDITIONAL_PROJECTS: ${{ inputs.additional-projects }}
         CACHE_STAGE: ${{ inputs.stage-dir }}
       run: python3 "$GITHUB_ACTION_PATH/stage.py"
