@@ -17,6 +17,7 @@ def inventory(pack):
             raise ValueError(f"Invalid pack manifest length: {size}")
         manifest = json.loads(stream.read(size))
     actions = set()
+    outputs = {}
     for action in manifest["actions"]:
         key = action["action_key"]
         if action["trust_domain"] != "trusted":
@@ -24,8 +25,13 @@ def inventory(pack):
         if action["kind"] != "module_unit" or not re.fullmatch("[0-9a-f]{64}", key):
             raise ValueError(f"Expected a scoped module action, received {action['kind']}")
         actions.add(key)
+        for out in action["outputs"]:
+            path = out["rel_path"]
+            if ".lake/build/" in path:
+                relative = path.rsplit(".lake/build/", 1)[1]
+                outputs.setdefault(relative, set()).add(out["blob_hash"])
     replays = {entry["artifact_digest"] for entry in manifest.get("replayed_oleans", [])}
-    return actions, replays
+    return actions, replays, outputs
 
 
 def main():
@@ -39,23 +45,51 @@ def main():
     if not targets:
         raise ValueError("Provide at least one target")
 
-    def git(*args):
-        return subprocess.check_output(["git", "-C", project, "rev-parse", *args], text=True).strip()
+    def git(directory, *args):
+        return subprocess.check_output(["git", "-C", directory, "rev-parse", *args], text=True).strip()
+
+    projects = {project: targets}
+    extra = json.loads(os.environ.get("CACHE_ADDITIONAL_PROJECTS", "{}"))
+    if not isinstance(extra, dict):
+        raise ValueError("additional-projects must map project directories to target lists")
+    for path, names in extra.items():
+        relative = Path(path)
+        if relative.is_absolute() or not isinstance(names, list) or not names:
+            raise ValueError(f"Invalid additional project or target list: {path}")
+        if not all(isinstance(name, str) and name.strip() for name in names):
+            raise ValueError(f"Invalid target in {path}")
+        sibling = (project / relative).resolve(strict=True)
+        if sibling in projects or git(sibling, "--show-toplevel") != git(project, "--show-toplevel"):
+            raise ValueError(f"Project must be distinct and in the same Git checkout: {path}")
+        if (sibling / "lean-toolchain").read_text().strip() != (project / "lean-toolchain").read_text().strip():
+            raise ValueError(f"Different Lean toolchain in {path}")
+        projects[sibling] = list(dict.fromkeys(names))
 
     with tempfile.TemporaryDirectory(dir=stage) as scratch:
         tmp = Path(scratch)
         packs = []
         actions, replays = set(), set()
-        for i, target in enumerate(targets):
-            pack = tmp / f"cone-{i}.tlpack"
-            subprocess.run([producer, "--no-daemon", "export", "-o", pack,
-                            "--project-dir", project, f"--cone={target}"], check=True, cwd=project)
-            cone_actions, cone_replays = inventory(pack)
-            actions.update(cone_actions)
-            replays.update(cone_replays)
-            packs.append(pack)
-        if not actions:
-            raise ValueError("Selected targets have no trusted portable module actions")
+        all_outputs = {}
+        for directory, names in projects.items():
+            project_outputs = {}
+            project_actions = set()
+            for target in names:
+                pack = tmp / f"cone-{len(packs)}.tlpack"
+                subprocess.run([producer, "--no-daemon", "export", "-o", pack,
+                                "--project-dir", directory, f"--cone={target}"], check=True, cwd=directory)
+                cone_actions, cone_replays, cone_outputs = inventory(pack)
+                project_actions.update(cone_actions)
+                replays.update(cone_replays)
+                for path, hashes in cone_outputs.items():
+                    project_outputs.setdefault(path, set()).update(hashes)
+                packs.append(pack)
+            if not project_actions:
+                raise ValueError(f"No trusted module actions for selected targets in {directory}")
+            for path, hashes in project_outputs.items():
+                if path in all_outputs and all_outputs[path] != hashes:
+                    raise ValueError(f"Conflicting package outputs at .lake/build/{path}")
+                all_outputs[path] = hashes
+            actions.update(project_actions)
 
         merged = packs[0]
         if len(packs) > 1:
@@ -66,20 +100,22 @@ def main():
                 subprocess.run([*cli, "import", pack, "--allow-unattested-trusted"], check=True, cwd=tmp)
             merged = tmp / "merged.tlpack"
             subprocess.run([*cli, "export", "-o", merged], check=True, cwd=tmp)
-            merged_actions, merged_replays = inventory(merged)
+            merged_actions, merged_replays, _ = inventory(merged)
             if merged_actions != actions or not merged_replays.issubset(replays):
                 raise ValueError("Merged cache inventory differs from the selected cones")
             # Older verifiers may intentionally omit replay receipts on import.
             replays = merged_replays
 
-        scope = {"repo": os.environ["GITHUB_REPOSITORY"], "commit": git("HEAD"),
-                 "tree": git("HEAD^{tree}"), "project": git("--show-prefix"),
+        scope = {"repo": os.environ["GITHUB_REPOSITORY"], "commit": git(project, "HEAD"),
+                 "tree": git(project, "HEAD^{tree}"), "project": git(project, "--show-prefix"),
                  "actions": sorted(actions), "replay_digests": sorted(replays)}
+        if extra:
+            scope["projects"] = {git(directory, "--show-prefix"): names for directory, names in projects.items()}
         receipt = tmp / "scope.json"
         receipt.write_text(json.dumps(scope) + "\n")
         merged.replace(stage / "cache.tlpack")
         receipt.replace(stage / "scope.json")
-        print(f"Staged {len(actions)} trusted module actions across {len(targets)} targets")
+        print(f"Staged {len(actions)} trusted module actions across {len(packs)} target cones")
 
 
 if __name__ == "__main__":
