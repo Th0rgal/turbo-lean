@@ -8,57 +8,35 @@
   <strong>Content-addressed incremental verifier, parallel Lake build orchestrator, sandboxed untrusted PR gate, and persistent Zygote MCP daemon for Lean 4.</strong>
 </p>
 
-`turbo-lean` accelerates Lean 4 proof development and hardens CI/PR verification on top of [`lean-sys`](https://github.com/Th0rgal/lean-sys). Verified native/SIMD/GPU/TPU code generation (`LCNF → LNIR → LLVM/MLIR/PTX/Metal/StableHLO` and certified optimization plugins) lives in its standalone companion repository, [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native), which integrates optionally as an external `lean-native-core` worker binary.
+<p align="center">
+  <a href="https://veritylabs.dev/tools"><b>The Verity Lean Stack</b></a><br/>
+  <b>turbo-lean</b> ·
+  <a href="https://github.com/Th0rgal/lean-native">lean-native</a> ·
+  <a href="https://github.com/Th0rgal/lean-sys">lean-sys</a> ·
+  <a href="https://github.com/Th0rgal/lean-ui">lean-ui</a>
+</p>
 
----
-
-## Ecosystem & Verified Lean 4 Stack
-
-`turbo-lean` is the incremental verification, caching, and PR-gate pillar of the maintained 3-layer Verified Lean 4 Stack:
-
-### Layer 1 — Core Toolchain, Compiler, Systems & UI Pillars
-
-| Repository | Role |
-| --- | --- |
-| [`Th0rgal/turbo-lean`](https://github.com/Th0rgal/turbo-lean) *(this repo)* | Content-addressed incremental Lean 4 build DAG engine, shared-RAM CoW multi-agent Zygote verification workers over MCP, 2-level CAS + diff-scoped `.tlpack` bundles, sandboxed `KernelGate` / `pr-verify`, and `audit-spec` / `spec-card` / CPU `fast-check` |
-| [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native) | Standalone formally verified optimizing compiler (`Lean.Compiler.LCNF` → `LNIR` → Target-IR across LLVM/Arm64/RV64/Wasm/GPU, plus kernel-checked `CodeRewriteCert` optimization plugins) |
-| [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) | Standalone `0 import Lean`, `libleanrt.a`-only verified systems & network runtime (WAL/CAS/LSM storage, shared-memory IPC, bounded HTTP/1.1 & JSON-RPC 2.0, Landlock sandboxing, and unboxed C-ABI gates) |
-| [`Th0rgal/lean-ui`](https://github.com/Th0rgal/lean-ui) | Pure Lean 4 GPU-accelerated native UI engine (Wayland, Vulkan 1.3 SDF pipeline, HarfBuzz/FreeType) with kernel-checked layout, damage tracking, focus, and glyph-atlas specifications |
-
-### Layer 2 — Orchestration, CI, Mesh & Certified Research Infrastructure
-
-| Repository | Role |
-| --- | --- |
-| [`Th0rgal/orb`](https://github.com/Th0rgal/orb) | 100% Lean 4 multi-agent orchestration server & node runtime (`OrbCore`, `OrbNode`, `OrbLocald`), shared formal decision kernel (`Orb/Kernel.lean`), native `LeanUI`/WebKit desktop client, and Jetpack Compose Android client |
-| `lfglabs-dev/lean.ci` *(private)* | Zero-Trust Cloud-Hypervisor micro-VM CI, prebuild CAS, and JIT runner infrastructure gated by the formally proved `Boost/Kernel.lean` C-ABI policy kernel |
-| `lfglabs-dev/maxwell` *(private)* | Formally proved Bayesian research-DAG governor (`ResearchGovernor.lean`, `0 sorryAx`), routing, and multi-agent vacuity/race pruning gates |
-| `Th0rgal/lean-mesh` *(private)* | Formally verified WireGuard overlay network control plane (`LeanMesh.Kernel`, `0 import Lean`, `0 sorryAx`) |
-| `Th0rgal/orb-library` & `Th0rgal/telemetry-hub` *(private)* | Versioned operational skill library verified in Lean (`OrbLib/Spec.lean`) and campaign telemetry calibration hub |
-
-### Layer 3 — Maintained Verified Applications, Hardware & Systems Showcases
-
-| Repository | Role |
-| --- | --- |
-| [`lfglabs-dev/verity`](https://github.com/lfglabs-dev/verity) | Formally verified EVM smart-contract compiler/EDSL and Lean 4 proof infrastructure (Ethereum Verification Benchmark, `lean.ci` + `turbo-lean` `pr-verify`) |
-| [`Th0rgal/lean-ffmpeg`](https://github.com/Th0rgal/lean-ffmpeg) | Formally verified FFmpeg demuxing, decoding, and multimedia pipeline components in Lean 4 |
-| [`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos) + [`Th0rgal/fuji-bridge`](https://github.com/Th0rgal/fuji-bridge) | Sovereign local-first photo library and Fujifilm X100VI bridge built on `lean-sys`, `lean-ui` (120 Hz desktop), and Android Compose |
-| [`Th0rgal/scribe`](https://github.com/Th0rgal/scribe) | Local-first multi-speaker voice notes, Markdown + LaTeX & live bidirectional interpreter with hybrid Lean 4 / `lean-ui` desktop chrome (`ScribeDesktop`), `scribe-locald` Hindsight CAS sync, and Jetpack Compose Android client |
-| [`lfglabs-dev/lean-silicon`](https://github.com/lfglabs-dev/lean-silicon) | Lean 4 hardware coprocessor / chip prototype for Ethereum proof acceleration |
+`turbo-lean` accelerates Lean 4 proof development, distributes pre-warmed content-addressed build artifacts across machines and CI runners, and hardens untrusted PR verification on top of [`lean-sys`](https://github.com/Th0rgal/lean-sys). For formally verified native code generation (`LCNF → LNIR0 → LLVMAst`, `--backend=lnir|lake-llvm|hybrid`), see its standalone companion compiler [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
 
 ---
 
 ## Core Capabilities
 
-1. **Sub-2ms Incremental Proof Verification & Warm Zygote Daemon**:
+1. **Sub-2ms Incremental Proof Verification, Module Early-Cutoff & Warm Zygote Daemon**:
    - Re-check edited theorems in milliseconds via persistent `turbo-zygote` (`Command.State`) workers, CoW-forked declaration prefix pools, content-addressed `.olean`/shard caching (`.tlpack`), and topological dependency cones instead of rebuilding whole Lake packages.
+   - **Module private early-cutoff (`#679`)**: splits each module's public export interface digest from its private proof/body digest so proof-body edits that leave public signatures unchanged avoid cascading downstream rebuilds.
    - Expose agent-ready tools over MCP (`turbo_fast_check`, `turbo_agent_step`, `turbo_audit_spec`, `turbo_check_decl`, `turbo_try_candidates`, `turbo_auto_close`, `turbo_diagnose_file`, `turbo_pr_verify`, `turbo_agent_analytics`, `pool.*`).
-2. **Fail-Closed Untrusted PR Gate (`KernelGate` / `pr-verify` / `ci-verify`)**:
+2. **Pre-Warmed Rolling Release CAS Sync (`turbo-lean cache pull` / `cache push`)**:
+   - Publish SHA-256-verified portable `.tlpack` bundles to a rolling GitHub Pre-Release (`turbo-lean-cache`, retaining `--keep N` recent `main` entries) on `push` to `main`, and hydrate fresh checkouts or CI runners from the nearest first-parent ancestor via `turbo-lean cache pull` (or automatically via `[cache] auto_pull = true` in `turbo-lean.toml`).
+3. **Fail-Closed Untrusted PR Gate & Trust Tiering (`KernelGate` / `pr-verify` / `ci-verify`)**:
    - Enforce in-kernel transitive axiom checks (`{propext, Quot.sound, Classical.choice}`), reject `sorryAx` / `native_decide` / `trustCompiler` / `unsafe` / unpinned `@[extern]` / `@[implemented_by]` / unpinned `@[csimp]` / non-core nested inductives, pin theorem statements from kernel declarations against `--base`, run untrusted elaboration inside `bubblewrap` (`bwrap`) sandboxes, select kernel engines fail-closed (`--kernel auto|standard|con-leche|both`), and emit BLAKE3 provenance receipts (`schema_version = 2`, with optional Ed25519 signatures).
-3. **Specification Auditing & Counterexample Triage (`audit-spec` / `fast-check`)**:
+   - **Protected-path PR trust tiering (`[verify] protected_paths`)**: evaluates `[verify] protected_paths` (unioned fail-closed with implicit TCB globs) strictly from `--base`'s `turbo-lean.toml` to classify PRs into `trust_tier` (`docs_only`, `mechanical_only`, or `spec_or_tcb_delta`) along with `touched_protected_paths`, `auto_merge_eligible`, and `slop_flags`.
+4. **Specification Auditing (`audit-spec --proved-runs`), `twins` Lint & Counterexample Triage (`fast-check`)**:
    - Audit Lean specifications for vacuous hypotheses, tautological definitions, shadow stubs, horizontal packing, and compiled `.olean` axiom hygiene (`turbo-lean --json audit-spec [--policy strict-proofs] [--kernel] <Spec.lean>`).
+   - **Proved-vs-executed verification (`#681`, `audit-spec --kernel --proved-runs`)**: runs the formally verified Lean 4 decision procedure `TurboLean.ProvedRuns.verifyProvedRunsCertificate` in-process over compiled `.olean` closures to verify module-wide `0 sorryAx`, trace executable reachability across `@[csimp]`/`@[implemented_by]`/LCNF/IR, enforce **`twins`** anti-legacy universal equivalence linting, and require line-locked BLAKE3/SHA-256 pins in **`TRUSTED.md`** for every reachable trust boundary (`extern`, `implemented_by`, `unsafe`, `partial`, `axiom`).
    - Reject false conjectures quickly via local multi-core CPU `fast-check` with Lean-kernel counterexample certification and classify counterexamples (`CandidateBug | SpecTooStrong | ReferenceDiscrepancy`) through 75 zero-runtime C-ABI symbols (`49 turbo_spec_*` + `26 leansys_*`) compiled straight from [`lean/TurboLean/Spec.lean`](lean/TurboLean/Spec.lean), [`lean/TurboLean/PolicyGates.lean`](lean/TurboLean/PolicyGates.lean), [`lean/TurboLean/FastCheckCore.lean`](lean/TurboLean/FastCheckCore.lean), and `lean-sys` into `libturbo_spec_cabi.a`.
-4. **Verified Kernel Soundness Bridge (`verification/con-leche-bridge/`)**:
-   - Bridges `TurboLean`'s pluggable kernel verification contract to upstream `leanprover/con-leche` (pinned rev `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0`) with `0 sorryAx` and `0` non-standard axioms, alongside `TurboLean.Proofs.AxiomAudit` (`#verify_turbo_lean_axioms`, 26 kernel/elaboration/FastCheck theorems verified in-kernel) and `100/100` tight specs in `lean/TurboLean/Spec.lean`.
+5. **Verified Kernel Soundness Bridge (`verification/con-leche-bridge/`)**:
+   - Bridges `TurboLean`'s pluggable kernel verification contract to upstream `leanprover/con-leche` (pinned rev `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0`) with `0 sorryAx` and `0` non-standard axioms, alongside `TurboLean.Proofs.AxiomAudit` (`#verify_turbo_lean_axioms`, 39 kernel/elaboration/FastCheck/ProvedRuns theorems verified in-kernel) and `100/100` tight specs in `lean/TurboLean/Spec.lean`.
 
 ---
 
@@ -71,29 +49,36 @@
 ## Quick Start & CLI Usage
 
 ```bash
-# 1. Incremental Build, Theorem Check & Deterministic Eval
+# 1. Pre-warm local CAS & .lake/build from the rolling `turbo-lean-cache` Pre-Release, then build
+turbo-lean cache pull [--project-dir <dir>] [--tag turbo-lean-cache]
 turbo-lean build [target...] [--seed-shards] [--project-dir <dir>]
+# (Stock fallback without turbo-lean: `lake build`)
+
+# 2. Incremental Theorem Check & Deterministic Eval
 turbo-lean check <file-or-dir> [--decl <id>] [--kernel auto|standard|con-leche|both] [--jobs <N>] [--max-memory-mb <MB>]
 turbo-lean eval <file.lean> [--lean-path <paths>] [--timeout-ms <ms>] [--verify-determinism]
 
-# 2. Agent Loop, Fast-Check (with Counterexample Triage) & Spec Audit
+# 3. Agent Loop, Fast-Check (with Counterexample Triage) & Spec / Proved-Runs Audit
 turbo-lean agent-step <file.lean> [--decl <id>] [--max-memory-mb <MB>]
 turbo-lean fast-check <file.lean> [--decl <id>] [--backend cpu] # local multi-core CPU counterexample search; TURBO_LEAN_FASTCHECK_STATES=<n>
-turbo-lean audit-spec <file.lean> [--policy strict-proofs] [--kernel]
+turbo-lean audit-spec <file.lean> [--policy strict-proofs] [--kernel] [--proved-runs] [--trusted-manifest TRUSTED.md]
 
-# 3. PR/CI Verification, Cache Hydration, Cryptographic Receipts & Portable CAS (.tlpack)
+# 4. PR/CI Verification, Rolling Cache Publish, Cryptographic Receipts & Portable CAS (.tlpack)
 turbo-lean pr-verify [--base <git-ref>] [--mode untrusted|trusted] [--kernel auto|standard|con-leche|both] [--receipt <out.json>] [--signing-key <32-byte-hex>]
 turbo-lean ci-verify [--base <git-ref>] [--mode untrusted|trusted] [--kernel auto|standard|con-leche|both] [--receipt <out.json>] [--signing-key <32-byte-hex>]
+turbo-lean cache push [--project-dir <dir>] [--tag turbo-lean-cache] [--keep 5]
 turbo-lean hydrate-traces [--project-dir <dir>] && turbo-lean seed-oleans [-p <dir>] && turbo-lean seed-shards [--project-dir <dir>]
 turbo-lean verify-receipt <receipt.json> [--verify-pubkey <32-byte-hex>] [--require-signature]  # pin expected signer via --verify-pubkey; require any signature via --require-signature
 turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
 ```
 
-*(For native `LCNF → LNIR → LLVM/PTX/Metal/StableHLO` compilation and `lean-native` / `lean-native-core` CLIs, see [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).)*
+*(For formally verified native compilation `LCNF → LNIR0 → LLVMAst` and `--backend=lnir|lake-llvm|hybrid`, see [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).)*
 
 ### Verification & Policy Notes
 
-- **Toolchain & Option Pinning**: Verdict-producing commands resolve `lean`, `lake`, and `leanc` strictly from the installed toolchain (`PATH` restricted to the toolchain plus `/usr/bin:/bin`). Lake compiler flags are validated against a static allowlist (`warn.sorry = true`, `debug.skipKernelTC = false`; disallowed `debug.*` / `internal.*` / `weak.<disallowed>` options are rejected, and source/lakefile scanners reject `run_elab`/`run_cmd`/`run_meta` bypasses). Non-proof edits automatically re-verify reverse-dependent modules (`bwrap`-isolated in `--mode untrusted`).
+- **Rolling Release Cache (`[cache]`)**: Configure `[cache] auto_pull = true`, `repo = "OWNER/REPO"`, and `tag = "turbo-lean-cache"` in `turbo-lean.toml` so cold checkouts automatically hydrate from the nearest ancestor entry on the rolling `turbo-lean-cache` Pre-Release (anonymous public HTTPS with strict SHA-256 verification; set `TURBO_LEAN_NO_AUTO_PULL=1` to skip auto-pull when CI invokes `cache pull` explicitly).
+- **Protected-Path PR Trust Tiering (`[verify] protected_paths`)**: List repository-specific TCB/spec globs under `[verify] protected_paths = [...]` (alongside `max_mechanical_net_loc` and `max_mechanical_files`). `pr-verify` loads `[verify]` strictly from `--base`, unions it fail-closed with built-in implicit protected paths (`.github/**`, `turbo-lean.toml`, `TRUSTED.md`, `lakefile.*`, `lean-toolchain`, `**/Spec.lean`, `c/**`, etc.), and outputs `trust_tier` (`docs_only` | `mechanical_only` | `spec_or_tcb_delta`), `touched_protected_paths`, `auto_merge_eligible`, and `slop_flags`.
+- **Toolchain & Option Pinning**: Verdict-producing commands resolve `lean`, `lake`, and `leanc` strictly from the installed toolchain (`PATH` restricted to the toolchain plus `/usr/bin:/bin`). Lake compiler flags are validated against a static allowlist (`warn.sorry = true`, `debug.skipKernelTC = false`; disallowed `debug.*` / `internal.*` / `weak.<disallowed>` options are rejected, and source/lakefile scanners reject `run_elab`/`run_cmd`/`run_meta` bypasses). Non-proof edits automatically re-verify reverse-dependent modules (`bwrap`-isolated in `--mode untrusted`), while private proof-body edits trigger module early-cutoff (`#679`).
 - **Configurable Axiom & `@[csimp]` Policy (`turbo-lean.toml`)**: Projects using `bv_decide` or `native_decide` can allow auxiliary axioms via `[axioms] allow = ["*._native.bv_decide.ax_*"]` (resolved from `--base` in `pr-verify`; never `sorryAx` or `Lean.trustCompiler`) and `[csimp] allow = [...]`.
 - **Project FFI (`[ffi] allow`)**: The kernel gate rejects a root-package `@[extern]` unless the project lists it as trusted FFI, `[ffi] allow = ["App.Posix=App.Posix.getpid=app_getpid"]` (`Module=declaration=c_symbol`). The worker still requires each entry to be a safe `@[extern]` declaration defined in that exact module and bound to that exact symbol, so an entry admits nothing broader. `python3 scripts/ffi_allowlist.py <project-dir>` derives the table from the project's sources (rewriting only `[ffi]` in its `turbo-lean.toml`); run it with `--check` in CI so a new binding cannot surface later as a kernel-gate failure.
 - **Host-Effect Trust for Pinned Dependencies (`[host_effects] trust`)**: A dependency module whose source may read host state (environment variables, files) at elaboration or import time cannot be proven fresh, and neither can its importers: `check` refuses them rather than trust their `.olean`. `[host_effects] trust = ["Mathlib.Tactic.Says", "LeanSearchClient.*"]` declares that these modules of **clean git-pinned** dependencies build `.olean`s independent of host state (e.g. their host reads run only inside elaborators that emit messages or add checks). The list is the project's own audited claim, applies to nothing else (root modules, path or dirty dependencies stay untrusted), is resolved from `--base` in `pr-verify`, and is part of the kernel policy digest, so no verdict reached under it is reused without it.
@@ -102,7 +87,15 @@ turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
 ### GitHub Action (`uses: Th0rgal/turbo-lean@main`)
 
 ```yaml
-# (a) Untrusted PR verification (`pull_request`) with statement pinning & receipt output
+# (a) Pull rolling Pre-Release CAS cache on PRs / cold checkouts (read-only)
+- name: Pull Rolling turbo-lean CAS Cache
+  uses: Th0rgal/turbo-lean@main
+  with:
+    project-dir: "."
+    command: "cache-pull"
+    cache-release-tag: "turbo-lean-cache"
+
+# (b) Untrusted PR verification (`pull_request`) with statement pinning, trust tier & receipt output
 - name: Incremental Lean 4 PR Verification
   id: verify
   uses: Th0rgal/turbo-lean@main
@@ -111,10 +104,13 @@ turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
     command: "pr-verify"
     mode: "untrusted"
     base-ref: "origin/main"
+    cache-release-tag: "turbo-lean-cache"
     disallow-statement-changes: "true"
     receipt-path: "receipt.json"
 
-# (b) Main-branch CI verification (`push`) with portable .tlpack CAS & GDSF GC
+# (c) Main-branch CI verification (`push` to `main`) and rolling Pre-Release cache publish
+#     Keep PR jobs at `permissions: contents: read`; grant `contents: write` only to the
+#     dedicated default-branch cache-push job.
 - name: Lean 4 CI Verification & Portable CAS Seed
   id: ci
   uses: Th0rgal/turbo-lean@main
@@ -127,18 +123,19 @@ turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
     max-reclaimable-bytes: "2147483648"
     receipt-path: "ci-receipt.json"
 
-# (c) Optional remote prebuild fetch (outputs: status, interface-hash, action-key, theorem-shards, failing-module, artifact-sha256)
-- name: Fetch Remote Prebuild Artifact
-  id: prebuild
+- name: Push Rolling turbo-lean CAS Cache (main push only; job needs `permissions: contents: write`)
+  if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  env:
+    GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   uses: Th0rgal/turbo-lean@main
   with:
     project-dir: "."
-    command: "remote-prebuild"
-    remote-prebuild-url: ${{ vars.TURBO_LEAN_PREBUILD_URL }}
-    remote-prebuild-output: "prebuild.export.zst"
-    remote-prebuild-format: "export.zst"
-    remote-prebuild-timeout-secs: "300"
+    command: "cache-push"
+    cache-release-tag: "turbo-lean-cache"
+    cache-keep: "5"
 ```
+
+*(Optional: self-hosted remote prebuild coordinators remain supported via `command: "remote-prebuild"` with `remote-prebuild-url`; see [`action.yml`](action.yml) for all inputs and outputs.)*
 
 ---
 
@@ -154,10 +151,55 @@ External tactic accelerators and counterexample finders run out-of-process over 
 
 ---
 
+## The Verity Lean Stack
+
+`turbo-lean` is part of **[The Verity Lean Stack](https://veritylabs.dev/tools)** — an open-source Lean 4 toolchain, runtime, compiler, and verified application ecosystem:
+
+### Core Toolchain & Runtimes
+
+| Repository | Role |
+| --- | --- |
+| [`Th0rgal/turbo-lean`](https://github.com/Th0rgal/turbo-lean) *(this repo)* | Content-addressed incremental Lean 4 build DAG engine, rolling GitHub Release CAS sync (`turbo-lean cache pull` / `push`), shared-RAM CoW Zygote MCP workers, sandboxed `pr-verify` / `ci-verify` with `[verify] protected_paths`, and `audit-spec --proved-runs` / `spec-card` / CPU `fast-check` |
+| [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native) | Standalone formally verified optimizing compiler backend (`Lean.Compiler.LCNF` → `LNIR0` → `LLVMAst`, `--backend=lnir\|lake-llvm\|hybrid`, offline `lean-native optimize` with `@[csimp]` certs, plus opt-in Metal/CUDA/TPU/MCU targets) |
+| [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) | Standalone `0 import Lean`, `libleanrt.a`-only verified systems & wire runtime (crash-atomic WAL/CAS/LSM storage, `ShmRing` IPC, zero-copy JSON/JSON-RPC 2.0, HTTP/1.1 Keep-Alive, Landlock sandboxing, and unboxed C-ABI safety gates) |
+| [`Th0rgal/lean-ui`](https://github.com/Th0rgal/lean-ui) | Pure Lean 4 GPU-accelerated native UI engine (Wayland, Vulkan 1.3 SDF pipeline, HarfBuzz/FreeType) with `233/233` kernel-checked layout, damage, focus, glyph-atlas, and Shared Verified Widget Kit specifications |
+
+### Verified Compilers, Platforms & Applications
+
+| Repository | Role |
+| --- | --- |
+| [`Th0rgal/orb`](https://github.com/Th0rgal/orb) | Multi-agent orchestration platform (`OrbCore`, `OrbNode`, `OrbLocald`) backed by a formal Lean 4 decision kernel (`Orb/Kernel.lean`), native desktop shell, and Jetpack Compose Android client |
+| [`lfglabs-dev/verity`](https://github.com/lfglabs-dev/verity) | Formally verified EVM smart-contract compiler and embedded DSL in Lean 4 with Solidity import and differential validation |
+| [`Th0rgal/lean-ffmpeg`](https://github.com/Th0rgal/lean-ffmpeg) | Standalone in-process Lean 4 multimedia engine (`lffmpeg` / `LeanAV`) with formally verified demuxing, decoding, filters, and muxing |
+| [`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos) + [`Th0rgal/fuji-bridge`](https://github.com/Th0rgal/fuji-bridge) | Sovereign local-first photo library and Fujifilm X-series camera bridge built on `lean-sys`, `lean-ui` desktop shells, and Jetpack Compose Android clients |
+| [`Th0rgal/scribe`](https://github.com/Th0rgal/scribe) | Local-first Markdown, LaTeX, and multi-speaker voice notes app with hybrid Lean 4 / `lean-ui` desktop chrome (`ScribeDesktop`), `scribe-locald`, and Android client |
+| [`lfglabs-dev/lean-silicon`](https://github.com/lfglabs-dev/lean-silicon) | Traceable Lean 4-to-RTL hardware assurance chain for a physical scalar coprocessor for `leanVM-b` (`LSC-1` and Tiny Tapeout SKY130 `LSC-1µ`) |
+
+---
+
+## Contribute in 60 Seconds
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full contributor & agent guide and [`ROADMAP.md`](ROADMAP.md) (plus [`./roadmap/`](roadmap/README.md)) for active tracks, disjoint open targets, and 7-day expiring claims.
+
+```bash
+# 1. Hydrate prebuilt .olean + Lake traces from rolling release CAS (0 cold rebuild)
+turbo-lean cache pull --project-dir lean
+
+# 2. Pick a disjoint target from ROADMAP.md (outside `active-globs`) & iterate in milliseconds
+turbo-lean check lean/TurboLean/<File>.lean --decl <Full.Name> --project-dir lean --max-memory-mb 6144
+
+# 3. Verify 0 sorryAx, pinned statements, trust tier & anti-slop budget locally before opening a PR
+turbo-lean --json pr-verify --project-dir lean --base origin/main --mode untrusted
+```
+
+- **Fast-track PR routing ([`.github/workflows/pr-triage.yml`](.github/workflows/pr-triage.yml))**: Clean `tier:docs-only` and `tier:mechanical-only` PRs (`<= +400` net non-doc LOC, `<= 12` files, `0` protected paths, `0` `.lean` signature edits, `0` option/attribute escalations, `0` active overlaps) arm squash auto-merge on same-repo branches or receive `ready:fast-track` on forks; `tier:spec-or-tcb-delta` PRs require a `## Spec Brief` (`spec:bug-gap` | `spec:simplify` | `spec:relax-constraint`).
+
+---
+
 ## Repository Layout
 
-- [`lean/TurboLean/`](lean/TurboLean/) — Incremental verification specs (`Spec.lean`, `100/100` tight), C-ABI policy gates (`PolicyGates.lean`, `FastCheckCore.lean`), statement hashing, in-kernel axiom inspector (`Inspector.lean`, `Proofs/AxiomAudit.lean`), and warm `ZygoteWorker` (`turbo-zygote`).
-- [`crates/turbo-lean/`](crates/turbo-lean/) — Rust CLI, MCP server, DAG module scheduler, `bwrap` sandboxed PR verifier, `audit-spec` auditor, CAS/Zygote orchestrator, and C-ABI bridge.
+- [`lean/TurboLean/`](lean/TurboLean/) — Incremental verification specs (`Spec.lean`, `100/100` tight), C-ABI policy gates (`PolicyGates.lean`, `FastCheckCore.lean`), statement hashing, in-kernel axiom inspector (`Inspector.lean`, `Proofs/AxiomAudit.lean`), proved-runs certificate gate (`ProvedRuns.lean`), and warm `ZygoteWorker` (`turbo-zygote`).
+- [`crates/turbo-lean/`](crates/turbo-lean/) — Rust CLI, MCP server, DAG module scheduler, rolling release CAS sync (`cache_sync.rs`), `bwrap` sandboxed PR verifier, `audit-spec` auditor, CAS/Zygote orchestrator, and C-ABI bridge.
 - [`verification/con-leche-bridge/`](verification/con-leche-bridge/) — Formal soundness bridge to upstream `leanprover/con-leche` (`0 sorryAx`).
 - [`plugins/`](plugins/) — Reference zero-TCB JSONL-stdio tactic-accelerator plugins.
-- [`docs/TRUSTED_BASE.md`](docs/TRUSTED_BASE.md) & [`roadmap/`](roadmap/README.md) — Trusted computing base boundary, north-star goals ([`GOALS.md`](roadmap/GOALS.md)), open challenges ([`OPEN_CHALLENGES.md`](roadmap/OPEN_CHALLENGES.md)), cheat-proof theorem contracts ([`VALIDATION_CONTRACTS.md`](roadmap/VALIDATION_CONTRACTS.md)), and Maxwell oracle pointer ([`MAXWELL_STRATEGIES.md`](roadmap/MAXWELL_STRATEGIES.md)).
+- [`docs/TRUSTED_BASE.md`](docs/TRUSTED_BASE.md), [`docs/specs/PROVED_RUNS_SPEC_CARD.md`](docs/specs/PROVED_RUNS_SPEC_CARD.md), & [`roadmap/`](roadmap/README.md) — Trusted computing base boundary, proved-runs spec card, north-star goals ([`GOALS.md`](roadmap/GOALS.md)), open challenges ([`OPEN_CHALLENGES.md`](roadmap/OPEN_CHALLENGES.md)), and cheat-proof theorem contracts ([`VALIDATION_CONTRACTS.md`](roadmap/VALIDATION_CONTRACTS.md)).

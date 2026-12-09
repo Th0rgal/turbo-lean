@@ -11,6 +11,9 @@ pub use audit_spec::*;
 pub mod spec_card;
 pub use spec_card::run_spec_card_command;
 
+#[path = "fast_check_synth.rs"]
+pub mod fast_check_synth;
+
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -2026,18 +2029,144 @@ pub fn cpu_fastcheck_decl(decl_name: &str, stmt_src: &str) -> Result<serde_json:
     cpu_fastcheck_batch(&[(decl_name.to_string(), stmt_src.to_string())])
 }
 
+fn build_typed_synth_cex_refutation_body(
+    decl: &ExtractedDecl,
+    outcome: &fast_check_synth::TypedSynthFastCheckOutcome,
+    short_refute_name: &str,
+) -> Option<String> {
+    let mut bind_map: std::collections::HashMap<&str, (&str, &str)> =
+        std::collections::HashMap::new();
+    for (k, lty, expr) in &outcome.lean_bindings {
+        bind_map.insert(k.as_str(), (lty.as_str(), expr.as_str()));
+    }
+    let mut lets = Vec::new();
+    let mut hyp_forall_binders = Vec::new();
+    for (names, ty) in &decl.binders {
+        let all_bound = names.iter().all(|n| bind_map.contains_key(n.as_str())) && !names.is_empty();
+        if all_bound {
+            for n in names {
+                let (lty, expr) = bind_map.get(n.as_str())?;
+                lets.push(format!("let {n} : {lty} := {expr}"));
+            }
+        } else {
+            let ns = names.join(" ");
+            if ns.is_empty() || ns == "_" {
+                hyp_forall_binders.push(format!("(_ : {ty})"));
+            } else {
+                hyp_forall_binders.push(format!("({ns} : {ty})"));
+            }
+        }
+    }
+    let goal_prop = if hyp_forall_binders.is_empty() {
+        format!("({})", decl.prop_str.trim())
+    } else {
+        format!(
+            "(∀ {}, ({}))",
+            hyp_forall_binders.join(" "),
+            decl.prop_str.trim()
+        )
+    };
+    let inner = if lets.is_empty() {
+        goal_prop
+    } else {
+        format!("{}\n  {goal_prop}", lets.join("\n  "))
+    };
+    let simp_defs = if outcome.local_defs_used.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", outcome.local_defs_used.join(", "))
+    };
+    let tactic = format!(
+        "first | decide | (intro _h_abs; exfalso; simp_all{simp_defs}) | (simp{simp_defs}; decide) | omega"
+    );
+    Some(format!(
+        "theorem {short_refute_name} : ¬ (\n  {inner}\n) := by\n  {tactic}\n"
+    ))
+}
+
+fn certify_typed_synth_cex_via_lean_kernel(
+    lean_src: &str,
+    decl: &ExtractedDecl,
+    outcome: &fast_check_synth::TypedSynthFastCheckOutcome,
+    project_dir: Option<&Path>,
+    resolved_file: Option<&Path>,
+) -> bool {
+    let short_refute = "_turbo_cex_refute";
+    let Some(refute_body) = build_typed_synth_cex_refutation_body(decl, outcome, short_refute)
+    else {
+        return false;
+    };
+    let mut auto_imports = String::new();
+    let has_imports = lean_src
+        .lines()
+        .any(|l| l.trim_start().starts_with("import "));
+    if !has_imports && project_dir.is_none() {
+        if lean_src.contains("Word256") || decl.prop_str.contains("Word256") {
+            auto_imports.push_str("import TurboLean.FastCheck\nopen TurboLean.FastCheck\n");
+        }
+    }
+    if let Ok(Some((prefix, closers, qual_refute))) =
+        crate::splitter::reconstruct_prefix_and_closers_for_decl(lean_src, &decl.name, short_refute)
+    {
+        let combined_prefix = if auto_imports.is_empty() {
+            prefix
+        } else {
+            format!("{auto_imports}{prefix}")
+        };
+        let snippet = format!("{combined_prefix}\n{refute_body}\n{closers}\n");
+        return eval_refutation_snippet_via_lean_kernel(
+            None,
+            project_dir,
+            resolved_file,
+            &snippet,
+            &qual_refute,
+        );
+    }
+    let snippet = format!("{auto_imports}\n{refute_body}\n");
+    eval_refutation_snippet_via_lean_kernel(
+        None,
+        project_dir,
+        resolved_file,
+        &snippet,
+        short_refute,
+    )
+}
+
 pub fn cpu_fastcheck_batch(items: &[(String, String)]) -> Result<serde_json::Value> {
+    cpu_fastcheck_batch_with_options(items, None, None, None, None, None)
+}
+
+pub fn cpu_fastcheck_batch_with_options(
+    items: &[(String, String)],
+    context_src: Option<&str>,
+    project_dir: Option<&Path>,
+    resolved_file: Option<&Path>,
+    n_states_opt: Option<u64>,
+    shrink_budget_ms_opt: Option<u64>,
+) -> Result<serde_json::Value> {
     let t0 = Instant::now();
+    let eff_n_states = n_states_opt.unwrap_or(512).clamp(64, 65_536);
+    let eff_shrink_ms = shrink_budget_ms_opt
+        .unwrap_or(fast_check_synth::DEFAULT_SHRINK_BUDGET_MS)
+        .clamp(1, fast_check_synth::MAX_INTERACTIVE_SHRINK_BUDGET_MS);
+
     let mut per_decl_results = Vec::with_capacity(items.len());
     let mut total_violations = 0u64;
     let mut first_witness: Option<String> = None;
     let mut first_hypothesis: Option<String> = None;
     let mut first_failing_decl: Option<String> = None;
+    let mut top_shrunk = false;
+    let mut top_shrink_steps = 0u32;
+    let mut top_shrink_ms = 0.0f64;
+    let mut top_eval_trace: Vec<fast_check_synth::EvalTraceStep> = Vec::new();
+    let mut top_generators: Vec<fast_check_synth::SynthesizedGeneratorInfo> = Vec::new();
+    let mut max_threads_used = 1usize;
 
     for (decl_name, stmt_src) in items {
         let formatted_src = if stmt_src.trim_start().starts_with("theorem ")
             || stmt_src.trim_start().starts_with("lemma ")
             || stmt_src.contains("\ntheorem ")
+            || stmt_src.contains("\nlemma ")
         {
             stmt_src.clone()
         } else if stmt_src.trim_start().starts_with('(')
@@ -2049,12 +2178,117 @@ pub fn cpu_fastcheck_batch(items: &[(String, String)]) -> Result<serde_json::Val
             format!("theorem {} : {} := by sorry", decl_name, stmt_src.trim())
         };
 
+        let full_context_src: std::borrow::Cow<'_, str> = match context_src {
+            Some(cs) if !cs.trim().is_empty() => std::borrow::Cow::Borrowed(cs),
+            _ => std::borrow::Cow::Borrowed(&formatted_src),
+        };
+
         let combined_lower = format!("{} {}", decl_name, stmt_src).to_ascii_lowercase();
         let cbv_offload_recommended = combined_lower.contains("cbv")
             || combined_lower.contains("decide")
             || combined_lower.contains("inite.source")
             || combined_lower.contains("keccak");
 
+        // 1. Try Pillar-3 multi-core typed generator synthesis + `<50ms` shrinking + Lean kernel certification!
+        let mut synth_certified_cex: Option<(
+            fast_check_synth::TypedSynthFastCheckOutcome,
+            Option<String>,
+        )> = None;
+        let mut synth_pass_info: Option<fast_check_synth::TypedSynthFastCheckOutcome> = None;
+
+        let target_lookup = (!decl_name.is_empty() && decl_name != "fastcheck_decl")
+            .then_some(decl_name.as_str());
+        if let Ok(decl) =
+            extract_lean_theorem(&strip_lean_comments(&full_context_src), target_lookup)
+                .or_else(|_| extract_lean_theorem(&strip_lean_comments(&formatted_src), None))
+        {
+            if let Some(outcome) = fast_check_synth::run_typed_synth_fastcheck(
+                &full_context_src,
+                &decl.name,
+                &decl.binders,
+                &decl.prop_str,
+                eff_n_states,
+                eff_shrink_ms,
+            ) {
+                max_threads_used = max_threads_used.max(outcome.threads_used);
+                if top_generators.is_empty() {
+                    top_generators = outcome.synthesized_generators.clone();
+                }
+                if !outcome.verified && outcome.violations > 0 {
+                    if certify_typed_synth_cex_via_lean_kernel(
+                        &full_context_src,
+                        &decl,
+                        &outcome,
+                        project_dir,
+                        resolved_file,
+                    ) {
+                        let imp_segs = split_top_level_implications(&decl.prop_str);
+                        let concl = imp_segs.last().map(String::as_str).unwrap_or("");
+                        let (l_s, r_s, _) = split_top_level_eq(concl)
+                            .unwrap_or_else(|| (concl.to_string(), "true".to_string(), false));
+                        let hint = synthesize_missing_hypothesis_hint(
+                            &decl.name,
+                            &l_s,
+                            &r_s,
+                            &outcome.witness_summary,
+                        );
+                        synth_certified_cex = Some((outcome, hint));
+                    }
+                } else {
+                    synth_pass_info = Some(outcome);
+                }
+            }
+        }
+
+        if let Some((outcome, suggested_hyp)) = synth_certified_cex {
+            total_violations += 1;
+            if first_witness.is_none() {
+                first_witness = Some(outcome.witness_summary.clone());
+                first_hypothesis = suggested_hyp.clone();
+                first_failing_decl = Some(decl_name.clone());
+                top_shrunk = outcome.shrunk;
+                top_shrink_steps = outcome.shrink_steps;
+                top_shrink_ms = outcome.shrink_ms;
+                top_eval_trace = outcome.eval_trace.clone();
+                top_generators = outcome.synthesized_generators.clone();
+            }
+            let triage_json = crate::c_abi::build_counterexample_triage_json(
+                Some(&outcome.lhs_value),
+                Some(&outcome.rhs_value),
+                None,
+            );
+            let r_code = crate::c_abi::lean_cabi_matryoshka_tier_router(50, 120, 380, 0, 1, 0);
+            per_decl_results.push(serde_json::json!({
+                "decl": decl_name,
+                "ok": false,
+                "status": "counterexample_rejected",
+                "witness_summary": outcome.witness_summary,
+                "bindings": outcome.bindings,
+                "lhs_value": outcome.lhs_value,
+                "rhs_value": outcome.rhs_value,
+                "min_sample_idx": outcome.state_idx,
+                "n_states": outcome.n_states,
+                "threads_used": outcome.threads_used,
+                "shrunk": outcome.shrunk,
+                "shrink_steps": outcome.shrink_steps,
+                "shrink_ms": outcome.shrink_ms,
+                "search_ms": outcome.search_ms,
+                "eval_trace": outcome.eval_trace,
+                "synthesized_generators": outcome.synthesized_generators,
+                "suggested_hypothesis": suggested_hyp,
+                "counterexample_triage": triage_json,
+                "survival_permille": 50,
+                "router_code": r_code,
+                "router_action": crate::c_abi::matryoshka_router_code_to_action(r_code),
+                "cbv_offload_recommended": cbv_offload_recommended,
+                "winning_tactic_hint": "skip_falsified",
+                "locally_recertified": true,
+                "false_positives": 0,
+            }));
+            continue;
+        }
+
+        // 2. Fallback to LNIR / Word256 / ContractState fast-reject + kernel certification
         let cex_opt = try_lnir_fast_reject_kernel_certified(decl_name, &formatted_src);
         if let Some((witness, suggested_hyp)) = cex_opt {
             total_violations += 1;
@@ -2071,6 +2305,10 @@ pub fn cpu_fastcheck_batch(items: &[(String, String)]) -> Result<serde_json::Val
                 "status": "counterexample_rejected",
                 "witness_summary": witness,
                 "min_sample_idx": 0,
+                "shrunk": false,
+                "shrink_steps": 0,
+                "shrink_ms": 0.0,
+                "eval_trace": [],
                 "suggested_hypothesis": suggested_hyp,
                 "counterexample_triage": triage_json,
                 "survival_permille": 50,
@@ -2093,10 +2331,17 @@ pub fn cpu_fastcheck_batch(items: &[(String, String)]) -> Result<serde_json::Val
                 "simp_only"
             };
             let r_code = crate::c_abi::lean_cabi_matryoshka_tier_router(880, 120, 380, 0, 0, 0);
+            let gens = synth_pass_info
+                .as_ref()
+                .map(|o| serde_json::json!(o.synthesized_generators))
+                .unwrap_or_else(|| serde_json::json!([]));
+            let ns = synth_pass_info.as_ref().map_or(eff_n_states, |o| o.n_states);
             per_decl_results.push(serde_json::json!({
                 "decl": decl_name,
                 "ok": true,
                 "status": "ok",
+                "n_states": ns,
+                "synthesized_generators": gens,
                 "min_sample_idx": u64::MAX,
                 "survival_permille": 880,
                 "router_code": r_code,
@@ -2131,6 +2376,8 @@ pub fn cpu_fastcheck_batch(items: &[(String, String)]) -> Result<serde_json::Val
         "routed_target": "local_cpu_simd",
         "classified_target": "local_cpu_simd",
         "device": "Local Multi-Core CPU (Lean C-ABI)",
+        "threads_used": max_threads_used,
+        "n_states": eff_n_states,
         "remote_contacted": false,
         "failover_occurred": false,
         "outgoing_ttl": 0,
@@ -2138,6 +2385,11 @@ pub fn cpu_fastcheck_batch(items: &[(String, String)]) -> Result<serde_json::Val
         "batch_size": items.len(),
         "violations": total_violations,
         "witness_summary": first_witness,
+        "shrunk": top_shrunk,
+        "shrink_steps": top_shrink_steps,
+        "shrink_ms": top_shrink_ms,
+        "eval_trace": top_eval_trace,
+        "synthesized_generators": top_generators,
         "suggested_hypothesis": first_hypothesis,
         "counterexample_triage": top_triage,
         "locally_recertified": !verified && total_violations > 0,

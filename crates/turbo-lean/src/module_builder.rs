@@ -1382,6 +1382,34 @@ lean_lib Later where
   globs := #[.one `Smoke.Shared]
 "#;
     #[test]
+    fn test_dependency_needs_on_sibling_lean_lib_is_recorded_not_rejected() {
+        // ProofWidgets as pinned by Mathlib v4.36.0: `lean_lib test` needs the sibling library
+        // `ProofWidgets.Demos`. A dependency records it on `test` only; the root fails closed.
+        let dir = make_temp_test_dir("dep_needs_sibling_lib");
+        let lf = dir.join("lakefile.lean");
+        let widgets = "import Lake\nopen Lake DSL System\npackage proofwidgets where\ntarget widgetJsAll pkg : Unit :=\n  pure ()\n@[default_target]\nlean_lib ProofWidgets where\n  needs := #[widgetJsAll]\nlean_lib ProofWidgets.Demos where\n  needs := #[widgetJsAll]\n  globs := #[.submodules `ProofWidgets.Demos]\n@[test_driver]\nlean_lib test where\n  needs := #[ProofWidgets.Demos]\n  globs := #[.submodules `test]\n";
+        fs::write(&lf, widgets).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, false).unwrap();
+        let test_lib = pkg.libs.iter().find(|l| l.name == "test").unwrap();
+        assert!(test_lib.needs.is_empty());
+        assert!(test_lib
+            .unsupported
+            .as_deref()
+            .unwrap()
+            .contains("sibling target `ProofWidgets.Demos`"));
+        assert!(pkg.unsupported.is_none());
+        assert!(parse_lakefile_lean(&dir, &lf, true).is_err());
+        // A name the package does not declare is still rejected outright.
+        fs::write(
+            &lf,
+            widgets.replace("#[ProofWidgets.Demos]", "#[ProofWidgets.Missing]"),
+        )
+        .unwrap();
+        assert!(parse_lakefile_lean(&dir, &lf, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_issue355_dependency_configuration_syntax_and_security() {
         let dir = make_temp_test_dir("issue355_config");
         let lf = dir.join("lakefile.lean");

@@ -4598,7 +4598,7 @@ pub struct HydrateTracesReport {
     pub elapsed_ms: u128,
 }
 
-pub(super) fn discover_all_package_module_specs(
+pub(crate) fn discover_all_package_module_specs(
     pkg: &PackageConfig,
     is_root_pkg: bool,
 ) -> Vec<DiscoveredModuleSpec> {
