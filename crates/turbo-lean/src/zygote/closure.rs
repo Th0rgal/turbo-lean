@@ -3013,6 +3013,119 @@ mod snapshot_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Two-run regression for `#439`: run 1 is a separate OS process holding the shared lease
+    /// on its snapshot while its `.last-used` marker sits far past the idle window; run 2's
+    /// collection pass under keep-budget pressure must see that lease across the process
+    /// boundary and keep the snapshot, spilling eviction over to unleased ones. The child
+    /// never drops its lease fd in-process (`mem::forget`), so the release observed afterwards
+    /// is the one a crashed run gets: the kernel's, on process exit — after which the snapshot
+    /// is collectable again.
+    #[test]
+    fn collect_closure_snapshots_two_run_lease_survives_until_holder_exit() {
+        use crate::worktree_test_support::TestChild;
+        let base = std::env::temp_dir().join(format!(
+            "turbo_snap_tworun_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        // Signal files live in `base`, beside the snapshot root, so the collector never
+        // mistakes one for a snapshot candidate.
+        let root = base.join("snapshots");
+        fs::create_dir_all(root.join(CLOSURE_SNAPSHOT_USAGE_DIR)).unwrap();
+        let backdate = |path: &Path, secs: u64| {
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+            let f = fs::OpenOptions::new().append(true).open(path).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_modified(t).set_accessed(t))
+                .unwrap();
+        };
+        let stage = |label: &str, age_secs: u64| {
+            fs::create_dir_all(root.join(label)).unwrap();
+            fs::write(root.join(label).join("P.olean"), b"x").unwrap();
+            let marker = root.join(CLOSURE_SNAPSHOT_USAGE_DIR).join(label);
+            fs::write(&marker, b"").unwrap();
+            backdate(&marker, age_secs);
+        };
+        // 40 snapshots past the idle window; `leased` is the OLDEST of them all.
+        let mut labels: Vec<String> = (0..40).map(|i| format!("snap{i:03}")).collect();
+        labels.push("leased".to_string());
+        for label in &labels {
+            stage(label, if label == "leased" { 1900 } else { 900 });
+        }
+        // Run 1: a separate process acquires the shared lease and holds it.
+        let mut command =
+            TestChild::command("zygote::closure::snapshot_tests::two_run_lease_holder_child")
+                .unwrap();
+        command.env("TURBO_TEST_SNAPSHOT_LEASE_BASE", &base);
+        let mut child = TestChild::spawn(&mut command).unwrap();
+        child.wait_for(&base.join("leased-held")).unwrap();
+        assert!(
+            closure_snapshot_lease_held(&root, "leased"),
+            "run 1's lease must be visible across the process boundary"
+        );
+        // Run 2 (this process): collection under keep-budget pressure.
+        collect_closure_snapshots(&root, "");
+        assert!(
+            root.join("leased").is_dir(),
+            "a snapshot leased by a concurrent run must survive another run's collection pass"
+        );
+        let remaining = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n != CLOSURE_SNAPSHOT_USAGE_DIR && !n.ends_with(LOCK_SUFFIX)
+            })
+            .count();
+        assert_eq!(
+            remaining, 32,
+            "collection must still reach the keep budget by spilling past the leased snapshot: {remaining}"
+        );
+        // Let run 1 exit. `TestChild::finish` reaps the child, so once it returns the lease fd
+        // is closed by process exit alone: the same release path a crashed run takes.
+        fs::write(base.join("release"), b"").unwrap();
+        child.finish(&base.join("done")).unwrap();
+        assert!(
+            !closure_snapshot_lease_held(&root, "leased"),
+            "a lease must die with its process, as after a crash"
+        );
+        // Fresh pressure: the snapshot is now the oldest unleased candidate and is evicted.
+        for i in 40..49 {
+            stage(&format!("snap{i:03}"), 0);
+        }
+        collect_closure_snapshots(&root, "");
+        assert!(
+            !root.join("leased").exists(),
+            "a snapshot must be collectable once its holder has exited"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Run 1 of the two-run lease test: re-executed in a separate process by
+    /// `collect_closure_snapshots_two_run_lease_survives_until_holder_exit`; a no-op in a
+    /// normal test sweep. Acquires the shared lease, signals `leased-held`, waits for
+    /// `release`, and exits WITHOUT dropping the lease fd (`mem::forget`), so the flock
+    /// release under test is the kernel's on process exit.
+    #[test]
+    fn two_run_lease_holder_child() {
+        let Some(base) = std::env::var_os("TURBO_TEST_SNAPSHOT_LEASE_BASE").map(PathBuf::from)
+        else {
+            return;
+        };
+        let root = base.join("snapshots");
+        let lease = acquire_closure_snapshot_lease(&root, "leased").expect("child lease");
+        fs::write(base.join("leased-held"), b"").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !base.join("release").exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "parent never wrote the release signal"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::mem::forget(lease);
+        fs::write(base.join("done"), b"").unwrap();
+    }
+
     /// `acquire_closure_snapshot_lease` must compare `fstat(fd)` `(dev, ino)` against `lstat(path)`
     /// after `flock(LOCK_SH)` and retry whenever a racing collector unlinked or replaced
     /// `<label>.lock` mid-acquisition; probing with `closure_snapshot_lease_held` must never

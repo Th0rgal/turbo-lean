@@ -1757,22 +1757,6 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
       forbidden := forbidden.insert r #[]
   return forbidden
 
-def collectForbiddenAxiomsByDecl (env : Environment) (roots : Array Name) (patterns : List String := [])
-    (opaqueStubs : Std.HashSet Name := {}) : Std.HashMap Name (Array Name) :=
-  let edgesOf (c : Name) : Bool × Array Name × Array Name :=
-    match env.find? c with
-    | none => (false, #[], #[])
-    | some cinfo => constAxiomEdgesInEnv env cinfo (opaqueStubs.contains c)
-  let fullMemo := collectAxiomsTarjanWithDirect edgesOf {} roots
-  Id.run do
-    let mut forbidden : Std.HashMap Name (Array Name) := {}
-    for r in roots do
-      if let some axs := fullMemo[r]? then
-        forbidden := forbidden.insert r (axs.filter (!isAllowedAxiom patterns ·))
-      else
-        forbidden := forbidden.insert r #[]
-    return forbidden
-
 def nestedContainerAllowlist : Array Name := #[``List, ``Array, ``Option, ``Prod]
 
 partial def nestedOccurrencesAllowed (selfNames : List Name) (e : Expr) : Bool :=
@@ -2416,7 +2400,12 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                 pure true
               else
                 unless ← replayNonSysrootClosure modName do return false
-                if (Lean.Compiler.getImplementedBy? env n).isSome && !implByAllowed n then return false
+                -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+                -- applied to the `implemented_by` check only: the `@[extern]` check below still
+                -- violates on a derived `ctorIdx`.
+                if (Lean.Compiler.getImplementedBy? env n).any
+                     (fun tgt => !isDerivedCtorIdxImplPair env n tgt) && !implByAllowed n then
+                  return false
                 if (safeUnsafeCallWrapperBridgeParent? env idx n).isSome && !implByAllowed n then return false
                 if Lean.isExtern env n && !isPinnedFfiOpaque env ffiAllow idx ci then return false
                 if (ci.isPartial || (Lean.Compiler.isUnsafeRecName? n).isSome) &&

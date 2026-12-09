@@ -1980,6 +1980,21 @@ pub(crate) fn clear_zygote_pool() {
     }
 }
 
+/// Test-only, targeted sibling of `clear_zygote_pool`: drop the cached external
+/// lean-native-core worker (killing its child through `LeanNativeCoreWorkerHandle`'s `Drop`)
+/// and nothing else; a no-op when no worker was ever pooled. In-process tests that point
+/// `LEAN_NATIVE_CORE_BIN` at a scratch mock use this to reap the mock before deleting its
+/// binary, instead of the wholesale clear, which `run_in_isolated_child`'s docstring reserves
+/// for isolated children because it drops every other test's pooled workers and masters
+/// mid-eval. The next query whose resolved binary (or digest) differs respawns a worker on its
+/// own, in `send_external_lean_native_worker_rpc`.
+#[cfg(test)]
+pub(super) fn drop_lean_native_core_worker_for_test() {
+    if let Some(worker) = LEAN_NATIVE_CORE_WORKER.get() {
+        *worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 pub(super) const ZYGOTE_STDERR_TAIL_CAP: usize = 8192;
 
 /// Mirrors `TurboLean.ZygoteWorker.stderrReplyMark`: the worker writes it to stderr before each reply.

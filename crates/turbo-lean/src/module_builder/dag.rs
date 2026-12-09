@@ -3331,6 +3331,27 @@ pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: boo
     slot.get_or_insert(why);
     Ok(())
 }
+/// Whether a dependency package declares `name` as one of its own build targets: a custom
+/// `target`, a `lean_lib` or a `lean_exe`. turbo-lean builds none of these as a `needs`
+/// prerequisite, so a dependency's `needs` on one is recorded as unsupported on the needing
+/// library or executable (building one of *its* modules still fails closed) instead of
+/// rejecting the whole package. ProofWidgets (Mathlib v4.36.0) declares
+/// `lean_lib test where needs := #[ProofWidgets.Demos]`, which no dependent ever builds.
+/// The root package keeps failing closed on any such `needs`.
+pub(super) fn dep_declares_target(pkg: &PackageConfig, name: &str) -> bool {
+    dep_declared_target_names(pkg).iter().any(|t| t == name)
+}
+
+/// The names [`dep_declares_target`] accepts, snapshotted so a caller holding a mutable borrow of
+/// one of the package's targets can still consult them.
+pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
+    pkg.custom_targets
+        .iter()
+        .cloned()
+        .chain(pkg.libs.iter().map(|l| l.name.clone()))
+        .chain(pkg.exes.iter().map(|e| e.name.clone()))
+        .collect()
+}
 /// A `needs := [...]` in a `lakefile.toml` that actually names a target.
 ///
 /// Such a `needs` fails closed for *every* package, so its call sites pass `is_root_pkg = true`
@@ -6271,6 +6292,11 @@ pub(super) fn parse_lakefile_lean_inner(
                         }
                     },
                     DeclBlock::LeanLib { idx: lib_idx, .. } => {
+                        let declared_targets = if !is_root_pkg && key == "needs" {
+                            dep_declared_target_names(&pkg)
+                        } else {
+                            Vec::new()
+                        };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
                             "srcDir" => {
@@ -6316,13 +6342,20 @@ pub(super) fn parse_lakefile_lean_inner(
                                 for n in needs {
                                     if pkg.inputs.iter().any(|i| i.name == n) {
                                         input_needs.push(n);
-                                    } else if !is_root_pkg && pkg.custom_targets.contains(&n) {
+                                    } else if !is_root_pkg
+                                        && declared_targets.iter().any(|t| *t == n)
+                                    {
                                         custom_needs.push(n.clone());
                                         unsupported_lake_field(
                                             &mut lib.unsupported,
                                             is_root_pkg,
                                             format!(
-                                                "Unsupported `needs` custom target `{}` on library `{}` in {} at line {}",
+                                                "Unsupported `needs` {} `{}` on library `{}` in {} at line {}",
+                                                if pkg.custom_targets.contains(&n) {
+                                                    "custom target"
+                                                } else {
+                                                    "sibling target"
+                                                },
                                                 n,
                                                 lib.name,
                                                 lean_path.display(),
@@ -6406,6 +6439,11 @@ pub(super) fn parse_lakefile_lean_inner(
                         }
                     }
                     DeclBlock::LeanExe { idx: exe_idx, .. } => {
+                        let declared_targets = if !is_root_pkg && key == "needs" {
+                            dep_declared_target_names(&pkg)
+                        } else {
+                            Vec::new()
+                        };
                         let exe = &mut pkg.exes[exe_idx];
                         match key {
                             "exeName" => {
@@ -6443,13 +6481,20 @@ pub(super) fn parse_lakefile_lean_inner(
                                 for n in needs {
                                     if pkg.inputs.iter().any(|i| i.name == n) {
                                         input_needs.push(n);
-                                    } else if !is_root_pkg && pkg.custom_targets.contains(&n) {
+                                    } else if !is_root_pkg
+                                        && declared_targets.iter().any(|t| *t == n)
+                                    {
                                         custom_needs.push(n.clone());
                                         unsupported_lake_field(
                                             &mut exe.unsupported,
                                             is_root_pkg,
                                             format!(
-                                                "Unsupported `needs` custom target `{}` on executable `{}` in {} at line {}",
+                                                "Unsupported `needs` {} `{}` on executable `{}` in {} at line {}",
+                                                if pkg.custom_targets.contains(&n) {
+                                                    "custom target"
+                                                } else {
+                                                    "sibling target"
+                                                },
                                                 n,
                                                 exe.name,
                                                 lean_path.display(),
@@ -7341,7 +7386,7 @@ pub(super) fn finalize_package_config(
         .find_map(|l| {
             let need = l.needs.iter().find(|n| {
                 !pkg.inputs.iter().any(|i| &i.name == *n)
-                    && (is_root_pkg || !pkg.custom_targets.contains(n))
+                    && (is_root_pkg || !dep_declares_target(&pkg, n))
             })?;
             Some(("library", l.name.clone(), need.clone()))
         })
@@ -7349,7 +7394,7 @@ pub(super) fn finalize_package_config(
             pkg.exes.iter().find_map(|e| {
                 let need = e.needs.iter().find(|n| {
                     !pkg.inputs.iter().any(|i| &i.name == *n)
-                        && (is_root_pkg || !pkg.custom_targets.contains(n))
+                        && (is_root_pkg || !dep_declares_target(&pkg, n))
                 })?;
                 Some(("executable", e.name.clone(), need.clone()))
             })
@@ -7595,27 +7640,55 @@ pub(crate) fn compute_canonical_project_config_digest(
     ch.finalize().to_hex().to_string()
 }
 
+/// Fold materialized Lake recipe bytes into the workspace digest and the package digests.
+///
+/// The returned workspace digest binds every recipe the workspace builds, including extern_lib
+/// archives that are only linked into executables: whole-project actions and `pr-verify` compare
+/// it. Package config digests feed module keys, so they bind only recipes that can reach module
+/// elaboration (see `pkg_extern_libs_reach_elaboration`).
 pub(crate) fn fold_materialized_recipe_config_digests<'a>(
     root_pkg_root: &Path,
     base_canonical_config_digest: &str,
     pkgs: impl Iterator<Item = &'a mut PackageConfig>,
     is_untrusted: bool,
 ) -> String {
-    let mut pkgs: Vec<&mut PackageConfig> = pkgs.collect();
+    let pkgs: Vec<&mut PackageConfig> = pkgs.collect();
+    let mut workspace_view: Vec<PackageConfig> = pkgs.iter().map(|p| (**p).clone()).collect();
+    let canonical = fold_recipe_digests(
+        root_pkg_root,
+        base_canonical_config_digest,
+        workspace_view.iter_mut().collect(),
+        is_untrusted,
+        true,
+    );
+    fold_recipe_digests(root_pkg_root, base_canonical_config_digest, pkgs, is_untrusted, false);
+    canonical
+}
+
+fn fold_recipe_digests(
+    root_pkg_root: &Path,
+    base_canonical_config_digest: &str,
+    mut pkgs: Vec<&mut PackageConfig>,
+    is_untrusted: bool,
+    include_link_time_archives: bool,
+) -> String {
+    let folds_externs =
+        |p: &PackageConfig| include_link_time_archives || pkg_extern_libs_reach_elaboration(p);
     if is_untrusted {
         let has_dynamic_extern = pkgs
             .iter()
-            .any(|p| p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
+            .any(|p| folds_externs(p) && p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
         if !has_dynamic_extern {
             return base_canonical_config_digest.to_string();
         }
         let mut workspace = blake3::Hasher::new();
         workspace.update(b"turbo-lean-untrusted-extern-libs-v1\n");
         for pkg in pkgs.iter_mut() {
+            let fold = folds_externs(pkg);
             let dyn_exts: Vec<(&str, Option<&str>)> = pkg
                 .extern_libs
                 .iter()
-                .filter(|e| e.is_dynamic_recipe)
+                .filter(|e| fold && e.is_dynamic_recipe)
                 .map(|e| (e.name.as_str(), e.static_artifact_blake3.as_deref()))
                 .collect();
             if dyn_exts.is_empty() {
@@ -7653,14 +7726,17 @@ pub(crate) fn fold_materialized_recipe_config_digests<'a>(
     }
     if pkgs
         .iter()
-        .all(|p| required_lake_recipe_names(root_pkg_root, p, is_untrusted).is_empty())
+        .all(|p| {
+            folded_lake_recipe_names(root_pkg_root, p, is_untrusted, folds_externs(p)).is_empty()
+        })
     {
         return base_canonical_config_digest.to_string();
     }
     let mut workspace = blake3::Hasher::new();
     workspace.update(b"turbo-lean-lake-recipes-v1\n");
     for pkg in pkgs.iter_mut() {
-        let names = required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
+        let fold = folds_externs(pkg);
+        let names = folded_lake_recipe_names(root_pkg_root, pkg, is_untrusted, fold);
         if names.is_empty() {
             continue;
         }
@@ -10210,6 +10286,29 @@ pub(crate) fn seed_materialized_lake_recipes_into_snapshot_pkg(
     Ok(())
 }
 
+/// Lean loads a package's `extern_lib` archives only through `precompileModules` shared
+/// libraries. Otherwise the archive is linked into executables and cannot change an `.olean`,
+/// `.ilean` or `.c`, so module keys must not depend on its bytes: they differ between C
+/// compilers, and between a trusted Lake recipe build and an untrusted prebuilt archive.
+pub(crate) fn pkg_extern_libs_reach_elaboration(pkg: &PackageConfig) -> bool {
+    pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true))
+}
+
+/// The materialized recipes folded into a package digest; extern_lib archives only when
+/// `fold_externs`.
+fn folded_lake_recipe_names(
+    root_pkg_root: &Path,
+    pkg: &PackageConfig,
+    is_untrusted: bool,
+    fold_externs: bool,
+) -> Vec<String> {
+    let mut names = required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
+    if !fold_externs {
+        names.retain(|n| !pkg.extern_libs.iter().any(|e| &e.name == n));
+    }
+    names
+}
+
 pub(crate) fn required_lake_recipe_names(
     root_pkg_root: &Path,
     pkg: &PackageConfig,
@@ -10218,8 +10317,7 @@ pub(crate) fn required_lake_recipe_names(
     if is_untrusted {
         return Vec::new();
     }
-    let pkg_has_precompile =
-        pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true));
+    let pkg_has_precompile = pkg_extern_libs_reach_elaboration(pkg);
     let materialize_custom_targets = pkg.pkg_root == root_pkg_root || pkg_has_precompile;
     pkg.custom_targets
         .iter()

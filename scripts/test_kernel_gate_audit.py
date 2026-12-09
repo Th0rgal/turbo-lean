@@ -72,6 +72,20 @@ FIXTURES = {
     "def fastG : Nat → Nat | 0 => 0 | n + 1 => fastG n + 1\n"
     "theorem slowG_eq : @slowG = @fastG := by funext n; induction n <;> simp [slowG, fastG, *]\n"
     "def callerPlain (n : Nat) : Nat := slowG n\n",
+    # Lean v4.36 derives `<Ind>.ctorIdx` with `@[implemented_by <Ind>.ctorIdx._impl]` for
+    # multi-constructor inductives; a `@[csimp]` replacement whose closure reaches the
+    # derived `ctorIdx` of a non-core inductive must verify under `--audit-imports`.
+    "FxCsimpCtorIdx": "inductive CtorIdxEnum where\n  | a\n  | b\n  | c\n"
+    "def enumIdx (x : CtorIdxEnum) : Nat := CtorIdxEnum.ctorIdx x\n"
+    "def enumIdx' (x : CtorIdxEnum) : Nat := enumIdx x\n"
+    "@[csimp] theorem enumIdx_eq : @enumIdx = @enumIdx' := rfl\n",
+    # Fail-closed control: a hand-written `@[implemented_by]` pair in a csimp closure is
+    # not a derived `ctorIdx` pair and must still be rejected under `--audit-imports`.
+    "FxCsimpImplBy": "def ctrlImpl (n : Nat) : Nat := n\n"
+    "@[implemented_by ctrlImpl] def ctrlFn (n : Nat) : Nat := n\n"
+    "def usesCtrl (n : Nat) : Nat := ctrlFn n\n"
+    "def usesCtrl' (n : Nat) : Nat := usesCtrl n\n"
+    "@[csimp] theorem usesCtrl_eq : @usesCtrl = @usesCtrl' := rfl\n",
     "FxBoolCheck": "def chk : Bool := true\ntheorem chk_ok : chk = true := rfl\n",
     "FxExtern": "@[extern \"fx_evil\"] opaque evil : Nat → Nat\n",
     "FxPartialOk": "partial def legitLoop (n : Nat) : Nat := if n == 0 then 1 else legitLoop (n - 1)\n",
@@ -359,6 +373,23 @@ class KernelGateAudit(unittest.TestCase):
 
     def test_csimp_shaped_theorem_accepted_without_attribute(self) -> None:
         self.assertTrue(self.audit("FxCsimpPlain")["ok"])
+
+    def test_audit_imports_derived_ctoridx_in_csimp_closure_accepted(self) -> None:
+        # Lean v4.36 auto-derives `<Ind>.ctorIdx` with `@[implemented_by <Ind>.ctorIdx._impl]`.
+        # The `--audit-imports` csimp verification walk must apply the same
+        # `isDerivedCtorIdxImplPair` exemption as the per-declaration bridge checks, so a
+        # `@[csimp]` theorem whose closure reaches a derived `ctorIdx` verifies.
+        r = self.audit("--audit-imports", "FxCsimpCtorIdx")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["audited"], ["FxCsimpCtorIdx"])
+        # Without `--audit-imports` there is no verification pass, so the entry still
+        # fails closed like any other unpinned csimp replacement.
+        self.assert_rejected("FxCsimpCtorIdx", "csimp replacement `enumIdx_eq`")
+
+    def test_audit_imports_handwritten_implemented_by_in_csimp_closure_rejected(self) -> None:
+        # Fail-closed control for the derived-`ctorIdx` exemption: a csimp closure reaching
+        # a hand-written `@[implemented_by]` pair is still rejected under `--audit-imports`.
+        self.assert_rejected("FxCsimpImplBy", "csimp replacement `usesCtrl_eq`", "--audit-imports")
 
     def test_meta_gate_cve_subspec_kernel_gate_two_sided(self) -> None:
         # Stage B two-sided `MetaGateSpec` / `CveSubspec` posture: the attested bundle

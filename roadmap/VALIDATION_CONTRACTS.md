@@ -13,13 +13,13 @@
 ## Contract V1: Frozen Specification Lock (`SpecLocked.lean`)
 
 1. **Strict Separation of Spec Authoring and Proof Closing**:
-   - Cheap worker models (`SWARM_FAST`) are **never allowed to author or edit specification files** (`**/SpecLocked.lean`, `LeanNative/Semantics/*.lean`, `LeanSys/Gate.lean`).
+   - Cheap worker models (`SWARM_FAST`) are **never allowed to author or edit specification files** (`**/SpecLocked.lean`, `LeanNative/Semantics/*.lean` *(in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))*, `LeanSys/Gate.lean`).
    - Only a Tier-1 `ARCHITECT` model (or human operator) writes the target `structure`, `def`, and `theorem` headers (with `:= by sorry` placeholders during task setup), validates them with `audit-spec` v2 + mutant kills, and locks their SHA-256 digests via `maxwell freeze-tool`.
 2. **Dual-Level Pinning (File Hash + Kernel `ConstantInfo.type` Hash)**:
    - Before spawning workers, record both:
      - The SHA-256 of `SpecLocked.lean` (`spec_hash_before == spec_hash_after` in `checkBranchAcceptanceGate`), and
      - The in-kernel `Expr` structural hash of every target theorem's `ConstantInfo.type` (`turbo-lean pr-verify --mode untrusted --disallow-statement-changes`).
-   - Workers may **only** edit `lean/LeanNative/Proofs/<TaskName>.lean` or the designated implementation leaf file. Touching any locked file immediately trips `TOOL_CHURN_HAZARD` / `governor_accept_blocks_spec_tampering`.
+   - Workers may **only** edit `lean/TurboLean/Proofs/<TaskName>.lean` or the designated implementation leaf file. Touching any locked file immediately trips `TOOL_CHURN_HAZARD` / `governor_accept_blocks_spec_tampering`.
 
 ---
 
@@ -41,7 +41,7 @@ Such `MetaGateSpec` definitions only verify a 3-bit boolean conjunction; they ha
 Every `LeanNative` optimization pass, frontend lowering, or backend code generator must prove semantic refinement directly over the **executable IR AST types**:
 
 ```lean
--- ✅ MANDATORY FOR EVERY MIDDLE-END PASS (`LeanNative/Transform/*.lean`):
+-- ✅ MANDATORY FOR EVERY MIDDLE-END PASS (`LeanNative/Transform/*.lean`, in Th0rgal/lean-native):
 structure VerifiedTransformContract where
   name  : String
   run   : LNIRDecl → LNIRDecl
@@ -53,7 +53,7 @@ structure VerifiedTVPassContract where
   run   : LNIRDecl → Option LNIRDecl
   sound : ∀ (d d' : LNIRDecl), run d = some d' → CodeRefines d.body d'.body
 ```
-- The compiler pipeline in `LeanNative/Transform/Pass.lean` must accept **only** `List (VerifiedTransformContract ⊕ VerifiedTVPassContract)`.
+- The compiler pipeline in `LeanNative/Transform/Pass.lean` *(removed from this repository in the `lean-native` split cleanup, `#665`)* must accept **only** `List (VerifiedTransformContract ⊕ VerifiedTVPassContract)`.
 - Stringly-typed `OptimizationCert.theoremRef : String` and `verifiedTheoremRegistry : List String` in `CertChecker.lean` are **deleted**. If a pass is not wrapped in `VerifiedTransformContract` or `VerifiedTVPassContract` with a machine-checked proof of `CodeRefines` on its exact `run` function, **it does not typecheck**.
 
 ---
@@ -63,7 +63,7 @@ structure VerifiedTVPassContract where
 ### 1. Upgrading `audit-spec` from 1-Level Regex to Full Kernel Unfolding
 The source-level `audit-spec` in `crates/turbo-lean/src/audit_spec.rs` unfolds local definitions 1 level deep in source text (`unfold_expr_one_level`), paired with `audit-spec --kernel` over the **elaborated kernel `ConstantInfo` environment**:
 1. **Full Delta-Normal Form Unfolding**: Unfold all project-local `def` and `abbrev` constants transitively to kernel primitives (`Nat`, `BitVec`, `Array`, `LNIRCode`, `evalCode`) before running vacuity, tautology, and hypothesis-drop checks.
-2. **Real-AST Type Enforcement (`--require-ast-types`)**: On `LeanNative/Proofs/**`, reject any theorem whose quantified variables do not reference actual semantic types (`LNIRCode`, `LNIRDecl`, `LCNF.Code`, `GPUKernelIR`, `LeanMLIR.Com`, `LNSym.ArmState`, `BitVec`, `HeapState`).
+2. **Real-AST Type Enforcement (`--require-ast-types`)**: On `LeanNative/Proofs/**` *(in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))*, reject any theorem whose quantified variables do not reference actual semantic types (`LNIRCode`, `LNIRDecl`, `LCNF.Code`, `GPUKernelIR`, `LeanMLIR.Com`, `LNSym.ArmState`, `BitVec`, `HeapState`).
 3. **Hypothesis Necessity Probe**: For every hypothesis $H_i$ in `theorem T (h1 : H1) ... (hn : Hn) : Post`, attempt automated refutation/discharge with $H_i$ dropped; if $H_i$ is unused in the kernel proof term (`!expr.containsFVar h_i`), flag `unused_hypothesis` as a **Level-1 blocking error**.
 4. **No Trivial Existentials or Reflexive Masks**: Reject theorems of the form `∃ y, f x = y` or `let y := f x; P y` where `P` reduces to `y = f x`.
 
@@ -181,9 +181,9 @@ And verifies the **6-Point Mechanical Review Checklist**:
 | # | Check | Command / Mechanical Evidence | Pass Condition |
 | :- | :--- | :--- | :--- |
 | **1** | **Locked Spec Integrity** | `git diff --name-only origin/main` & `maxwell step --verify-cert` | `0` edits to `SpecLocked.lean`, `Semantics/*.lean`, or frozen harnesses (`spec_hash_before == spec_hash_after`). |
-| **2** | **Axiom & Trust Hygiene** | `lake env lean lean/LeanNative/Proofs/AxiomAudit.lean` | `0 sorryAx`, `0 native_decide`, `0 trustCompiler`, `0` new `axiom` / `unsafe` / `@[implemented_by]` / `@[extern]` in proof modules. |
+| **2** | **Axiom & Trust Hygiene** | `lake env lean lean/TurboLean/Proofs/AxiomAudit.lean` | `0 sorryAx`, `0 native_decide`, `0 trustCompiler`, `0` new `axiom` / `unsafe` / `@[implemented_by]` / `@[extern]` in proof modules. |
 | **3** | **Kernel-AST Spec Tightness** | `turbo-lean --json audit-spec <target.lean>` | `vacuous_specs == 0`, `trivial_specs == 0`, `shadowed_constants == 0`, `unused_hypotheses == 0`, and $\ge 3$ mutants killed in `MutantSuite.lean`. |
-| **4** | **Type-Connected Pass Registration** | `grep -rn "theoremRef" lean/LeanNative/` | Pass is registered as a `VerifiedTransformContract` or `VerifiedTVPassContract`; `0` unverified string theorem references. |
+| **4** | **Type-Connected Pass Registration** | `grep -rn "theoremRef" LeanNative/` *(in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* | Pass is registered as a `VerifiedTransformContract` or `VerifiedTVPassContract`; `0` unverified string theorem references. |
 | **5** | **3-Way & GPU/TPU Differential Conformance** | `python3 scripts/run_conformance_suite.py --tier C1,C2 && python3 scripts/run_gpu_tpu_diff.py` | `100%` bitwise match across `lean -c`, `evalCode`, `LeanNative` binary, `ptxas -arch=sm_90 -Werror` + SIMT PTX, OpenXLA `stablehlo.eval_module`, and Metal MSL 3.0 `clang++` ASan/UBSan/TSan; `0` RC heap leaks. |
 | **6** | **Upstream Backend Bisimulation Bridges** | `python3 scripts/check_lean_mlir_bridge_sync.py && python3 scripts/check_lnsym_bridge_sync.py` | Byte-synchronized AST/model slices + `0 sorryAx` / `0 bv_decide` kernel-audited bisimulation against `opencompl/lean-mlir` (`verification/lean-mlir-bridge/`) and `leanprover/LNSym` (`verification/lnsym-bridge/`). |
 | **7** | **LOC & Amdahl Ratchet** | `git diff --stat origin/main` & benchmark receipt | $\Delta\text{LOC} \le 0$ on refactored modules (or $\Delta\text{E2E}_{\text{geomean}} \ge +1.0\%$ with $\text{CV} \le 3.0\%$). |

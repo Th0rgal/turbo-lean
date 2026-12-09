@@ -1260,6 +1260,247 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `#299` (module resolution): "Lake resolves `import` edges with `Package.findModule?`
+    /// (libraries only), but `resolve_module_in_package` uses `findTargetModule?` (executables
+    /// first). This only diverges when a library imports a module that is solely an exe root,
+    /// which Lake cannot build."
+    ///
+    /// Pins the fix: a module request still resolves the executable (`findTargetModule?`), the
+    /// import lookup skips it (`findModule?`), and a library importing a module that is solely an
+    /// exe root fails like Lake instead of silently building the exe root under the executable's
+    /// configuration.
+    #[test]
+    fn test_l299_import_lookup_skips_exe_roots() -> Result<()> {
+        let dir = make_temp_test_dir("l299_exe_import");
+        fs::write(
+            dir.join("lean-toolchain"),
+            include_str!("../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib A where\n  roots := #[`A]\nlean_exe tool where\n  root := `OnlyExe\n",
+        )?;
+        fs::write(dir.join("A.lean"), "import OnlyExe\ndef a := 1\n")?;
+        fs::write(dir.join("OnlyExe.lean"), "def oe := 1\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let target = resolve_module_in_package(&cfg.root_pkg, true, "OnlyExe").unwrap();
+        assert_eq!(target.target_name, "tool");
+        assert!(target.is_exe_target);
+        assert!(resolve_importable_module_in_package(&cfg.root_pkg, true, "OnlyExe").is_none());
+        let err = build_module_dag(&cfg, &["A".to_string()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Missing module `OnlyExe` imported by `A`"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `#299` (module resolution): "A target whose source file is missing is skipped and the next
+    /// candidate is tried; Lake returns the target and fails at build time. This only matters
+    /// where Lake itself errors."
+    ///
+    /// Documented divergence, pinned: `findTargetModule?` reads the configuration only, so Lake
+    /// resolves `M` to the exe (whose `ghost/M.lean` does not exist) and fails at build time,
+    /// while `resolve_module_in_package` checks each candidate's source file and falls through
+    /// the exe and the later `Ghost` library to `Real`, so turbo-lean builds where Lake errors.
+    #[test]
+    fn test_l299_missing_source_target_skipped_next_candidate_tried() {
+        let dir = make_temp_test_dir("l299_missing_src");
+        fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Real where\n  roots := #[`M]\nlean_lib Ghost where\n  srcDir := \"ghost\"\n  roots := #[`M]\nlean_exe tool where\n  srcDir := \"ghost\"\n  root := `M\n",
+        )
+        .unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.unsupported, None);
+        let spec = resolve_module_in_package(&pkg, true, "M").unwrap();
+        assert_eq!(spec.target_name, "Real");
+        assert!(!spec.is_exe_target);
+        assert!(spec.src_path.ends_with("M.lean"), "{:?}", spec.src_path);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (header and name syntax): "`lean_lib \"Foo.Bar\"` is an atomic name in Lake
+    /// (`Name.mkSimple`); turbo-lean splits it into `Foo/Bar.lean`. No template emits this."
+    ///
+    /// Documented divergence, pinned: with both spellings on disk, Lake's atomic name selects
+    /// `Foo.Bar.lean`, while turbo-lean reads the quoted header as the dotted name and resolves
+    /// `Foo/Bar.lean`.
+    #[test]
+    fn test_l299_quoted_dotted_name_splits_unlike_lake_atomic() {
+        let dir = make_temp_test_dir("l299_quoted_dot");
+        fs::create_dir_all(dir.join("Foo")).unwrap();
+        fs::write(dir.join("Foo/Bar.lean"), "def split := 1\n").unwrap();
+        fs::write(dir.join("Foo.Bar.lean"), "def atomic := 1\n").unwrap();
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib \"Foo.Bar\" where\n",
+        )
+        .unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.unsupported, None);
+        assert_eq!(pkg.libs[0].name, "Foo.Bar");
+        let spec = resolve_module_in_package(&pkg, true, "Foo.Bar").unwrap();
+        assert!(
+            spec.src_path.ends_with("Foo/Bar.lean"),
+            "{:?}",
+            spec.src_path
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (header and name syntax): "`@[default_target]` followed by `@[test_driver]` on
+    /// separate lines clears the pending default target; Lake applies both."
+    ///
+    /// Pins the fix: stacked single-attribute lines accumulate like Lake's attribute
+    /// application, in either order, and a lone `@[test_driver]` still marks no default target.
+    #[test]
+    fn test_l299_stacked_target_attribute_lines_accumulate() {
+        let dir = make_temp_test_dir("l299_stacked_attrs");
+        let lf = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL System\npackage demo where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n";
+        for (tail, dt) in [
+            (
+                "@[default_target]\n@[test_driver]\nlean_lib X where\n",
+                true,
+            ),
+            (
+                "@[test_driver]\n@[default_target]\nlean_lib X where\n",
+                true,
+            ),
+            ("@[test_driver]\nlean_lib X where\n", false),
+        ] {
+            fs::write(&lf, format!("{head}{tail}")).unwrap();
+            let pkg =
+                parse_lakefile_lean(&dir, &lf, true).unwrap_or_else(|e| panic!("{tail}: {e:#}"));
+            assert_eq!(pkg.unsupported, None, "{tail}");
+            assert_eq!(pkg.libs[0].is_default_target, dt, "{tail}");
+            assert_eq!(pkg.default_targets == ["X"], dt, "{tail}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (shadowing, dependency packages): "`def Glob.submodules ... := .one \`Actual`
+    /// followed by `globs := #[Glob.submodules \`Wrong]` is accepted with the literal meaning in
+    /// dependency packages. Fix: treat dotted or reserved declarations as non-plain for globs
+    /// too, not only for leanOptions/args."
+    ///
+    /// Documented divergence, pinned: the dotted declaration already poisons option resolution
+    /// (`scoped`), but glob parsing reads the spelled constructor literally and never consults
+    /// the bindings, so the module set is `Wrong.+` where Lake elaborates the shadowed
+    /// definition and builds `.one \`Actual`.
+    #[test]
+    fn test_l299_shadowed_glob_constructor_reads_literal_in_dependency() {
+        let dir = make_temp_test_dir("l299_glob_shadow");
+        let lf = dir.join("lakefile.lean");
+        let src = "import Lake\nopen Lake DSL\npackage d\ndef Glob.submodules (_ : Lean.Name) : Glob := .one `Actual\nlean_lib L where\n  globs := #[Glob.submodules `Wrong]\n";
+        fs::write(&lf, src).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, false).unwrap();
+        assert_eq!(
+            pkg.libs[0].globs,
+            vec![GlobSpec::Submodules("Wrong".to_string())]
+        );
+        // The same dotted declaration refuses option resolution; globs are the recorded gap.
+        let defs = collect_lakefile_abbrevs_with_policy(src, false);
+        assert!(defs.scoped);
+        assert!(resolve_lean_options_expr("#[⟨`autoImplicit, false⟩]", &defs, 1).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (accepted-but-invalid forms): "Forms Lake 4.35 rejects. turbo-lean accepts:
+    /// `(\`k, v)` Prod tuples; explicit `LeanOption.mk` (an unknown constant under the module
+    /// system); an untyped `abbrev xs := #[⟨...⟩]`."
+    ///
+    /// Documented divergence, pinned: all three spellings resolve to the literal option map, so
+    /// turbo-lean reads a meaning out of lakefiles stock Lake refuses to elaborate.
+    #[test]
+    fn test_l299_option_forms_lake_rejects_still_resolve() {
+        // 1. Untyped abbrev body (Lake: the anonymous constructor has no expected type).
+        let untyped = collect_lakefile_abbrevs("abbrev xs := #[⟨`x, true⟩]\n");
+        assert!(!untyped.scoped);
+        let want = BTreeMap::from([(
+            LeanName::from_str_to_name("x").unwrap(),
+            LeanOptionValue::Bool(true),
+        )]);
+        assert_eq!(
+            resolve_lean_options_expr("xs", &untyped, usize::MAX).unwrap(),
+            want
+        );
+        // 2. Prod tuple entries (Lake: `(`x, true)` is a `Name × Bool`, not a `LeanOption`).
+        assert_eq!(
+            resolve_lean_options_expr("#[(`x, true)]", &untyped, usize::MAX).unwrap(),
+            want
+        );
+        // 3. Explicit `LeanOption.mk` with literal arguments.
+        assert_eq!(
+            resolve_lean_options_expr("#[LeanOption.mk `x true]", &untyped, usize::MAX).unwrap(),
+            want
+        );
+    }
+
+    /// `#299` (accepted-but-invalid forms): "duplicate `lean_lib` names are accepted" — a
+    /// duplicate declaration does not elaborate under Lake, which rejects the file.
+    ///
+    /// Documented divergence, pinned: both declarations are recorded and the
+    /// `findSomeRev?`-style resolution makes the last declaration win, so the module takes the
+    /// later declaration's options.
+    #[test]
+    fn test_l299_duplicate_lib_names_last_declaration_wins() {
+        let dir = make_temp_test_dir("l299_dup_libs");
+        fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 1111⟩]\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 2222⟩]\n",
+        )
+        .unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.libs.len(), 2);
+        let spec = resolve_module_in_package(&pkg, true, "M").unwrap();
+        assert_eq!(spec.target_name, "Dup");
+        assert_eq!(
+            spec.lean_options
+                .get(&LeanName::from_str_to_name("maxRecDepth").unwrap()),
+            Some(&LeanOptionValue::Nat(2222))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `#299` (arguments and options): "`debug.proofAsSorry`, `debug.byAsSorry` and
+    /// `debug.terminalTacticsAsSorry` are already outside the allowlist; keep any future
+    /// allowlist additions under quorum review."
+    ///
+    /// Pins all three keys out of both configuration routes (`leanOptions` and
+    /// `moreLeanArgs`/`weakLeanArgs`), strong and `weak.`-prefixed, with a live-allowlist
+    /// control, so a widening cannot readmit a sorry-shaped proof silently.
+    #[test]
+    fn test_l299_sorry_shaped_debug_keys_stay_outside_both_allowlists() {
+        for key in [
+            "debug.proofAsSorry",
+            "debug.byAsSorry",
+            "debug.terminalTacticsAsSorry",
+        ] {
+            for k in [key.to_string(), format!("weak.{key}")] {
+                let name = LeanName::from_str_to_name(&k).unwrap();
+                for v in [LeanOptionValue::Bool(true), LeanOptionValue::Bool(false)] {
+                    assert!(!is_allowed_lean_option(&name, &v), "{k} {v:?}");
+                }
+                assert!(!is_allowed_lean_arg(&format!("-D{k}=true")), "{k}");
+                assert!(!is_allowed_lean_arg(&format!("-D{k}=false")), "{k}");
+            }
+        }
+        // Control: the allowlists still admit allowlisted spellings.
+        let auto = LeanName::from_str_to_name("autoImplicit").unwrap();
+        assert!(is_allowed_lean_option(&auto, &LeanOptionValue::Bool(false)));
+        assert!(is_allowed_lean_arg("-DautoImplicit=false"));
+    }
+
     /// A library whose `srcDir` reaches into a dependency's checkout builds the modules its globs
     /// find there as its own: the root package's and the expanding library's `leanOptions` apply,
     /// and the dependency's do not.
@@ -1381,6 +1622,34 @@ lean_lib Other where
 lean_lib Later where
   globs := #[.one `Smoke.Shared]
 "#;
+    #[test]
+    fn test_dependency_needs_on_sibling_lean_lib_is_recorded_not_rejected() {
+        // ProofWidgets as pinned by Mathlib v4.36.0: `lean_lib test` needs the sibling library
+        // `ProofWidgets.Demos`. A dependency records it on `test` only; the root fails closed.
+        let dir = make_temp_test_dir("dep_needs_sibling_lib");
+        let lf = dir.join("lakefile.lean");
+        let widgets = "import Lake\nopen Lake DSL System\npackage proofwidgets where\ntarget widgetJsAll pkg : Unit :=\n  pure ()\n@[default_target]\nlean_lib ProofWidgets where\n  needs := #[widgetJsAll]\nlean_lib ProofWidgets.Demos where\n  needs := #[widgetJsAll]\n  globs := #[.submodules `ProofWidgets.Demos]\n@[test_driver]\nlean_lib test where\n  needs := #[ProofWidgets.Demos]\n  globs := #[.submodules `test]\n";
+        fs::write(&lf, widgets).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, false).unwrap();
+        let test_lib = pkg.libs.iter().find(|l| l.name == "test").unwrap();
+        assert!(test_lib.needs.is_empty());
+        assert!(test_lib
+            .unsupported
+            .as_deref()
+            .unwrap()
+            .contains("sibling target `ProofWidgets.Demos`"));
+        assert!(pkg.unsupported.is_none());
+        assert!(parse_lakefile_lean(&dir, &lf, true).is_err());
+        // A name the package does not declare is still rejected outright.
+        fs::write(
+            &lf,
+            widgets.replace("#[ProofWidgets.Demos]", "#[ProofWidgets.Missing]"),
+        )
+        .unwrap();
+        assert!(parse_lakefile_lean(&dir, &lf, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_issue355_dependency_configuration_syntax_and_security() {
         let dir = make_temp_test_dir("issue355_config");
@@ -4168,7 +4437,8 @@ lean_lib Smoke where
         fs::write(dir.join("native.a"), "!<arch>\nchanged")?;
         let native_changed = resolve_project_config(&dir)?;
         let native_dag = build_module_dag(&native_changed, &[])?;
-        assert_ne!(
+        // `A` is not precompiled, so the archive is link-time only and cannot change its outputs.
+        assert_eq!(
             changed_key,
             compute_module_cas_key(&native_changed, &native_dag.nodes["A"], &[], false)?
         );
@@ -4178,6 +4448,53 @@ lean_lib Smoke where
         assert_eq!(bare_dag.nodes["A"].extern_lib_digests.len(), 1);
         fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\nopen System (FilePath)\npackage hybrid\ntarget generated pkg : FilePath := do\n  pure (Job.pure (pkg.dir / \"missing\"))\nlean_lib A\n")?;
         assert!(resolve_project_config(&dir).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// A trusted producer materializes `extern_lib` archives through the Lake recipe; an untrusted
+    /// verifier hashes the prebuilt archive, which another runner's C compiler may have produced.
+    /// Neither can change a module that is not precompiled, so both must compute the same key.
+    #[test]
+    fn test_extern_lib_module_keys_match_across_trust_domains() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("extern_lib_trust_keys");
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("A.lean"), "def answer : Nat := 42\n")?;
+        fs::write(dir.join("native.a"), "!<arch>\nrecipe build")?;
+        fs::create_dir_all(dir.join(".lake/build/lib"))?;
+        fs::write(dir.join(".lake/build/lib/libnative.a"), "!<arch>\nother compiler")?;
+        let recipe = "import Lake\nopen Lake DSL\npackage shim\nextern_lib libnative pkg := do\n  inputTextFile (pkg.dir / \"native.a\")\n";
+        fs::write(dir.join("lakefile.lean"), format!("{recipe}@[default_target]\nlean_lib A\n"))?;
+        let key = |is_untrusted: bool| -> Result<String> {
+            let cfg = resolve_project_config_with_trust(&dir, is_untrusted)?;
+            let dag = build_module_dag_with_trust(&cfg, &[], is_untrusted)?;
+            compute_module_cas_key(&cfg, &dag.nodes["A"], &[], true)
+        };
+        let workspace = |is_untrusted: bool| -> Result<String> {
+            Ok(resolve_project_config_with_trust(&dir, is_untrusted)?.canonical_config_digest)
+        };
+        let trusted = key(false)?;
+        assert_eq!(trusted, key(true)?, "trust domain must not change a module key");
+        let (trusted_ws, untrusted_ws) = (workspace(false)?, workspace(true)?);
+        fs::write(dir.join("native.a"), "!<arch>\nrebuilt")?;
+        fs::write(dir.join(".lake/build/lib/libnative.a"), "!<arch>\nrebuilt elsewhere")?;
+        assert_eq!(trusted, key(false)?, "link-time archive bytes must not change a module key");
+        assert_eq!(trusted, key(true)?);
+        // The workspace digest (whole-project actions with linked executables, pr-verify) still
+        // binds the archive in both trust domains.
+        assert_ne!(trusted_ws, workspace(false)?);
+        assert_ne!(untrusted_ws, workspace(true)?);
+
+        // A precompiled module loads the archive while it elaborates, so its bytes stay bound.
+        fs::write(
+            dir.join("lakefile.lean"),
+            format!("{recipe}@[default_target]\nlean_lib A where\n  precompileModules := true\n"),
+        )?;
+        let precompiled = key(false)?;
+        fs::write(dir.join("native.a"), "!<arch>\nrebuilt again")?;
+        assert_ne!(precompiled, key(false)?);
+        assert!(resolve_project_config_with_trust(&dir, true).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -5212,6 +5529,166 @@ lean_lib Smoke where
             snapshot(&tree.project)?,
             dep_stale_entry,
             "failed build on external dep with stale entry wrote into external dep"
+        );
+        Ok(())
+    }
+
+    /// `#436` / P7 acceptance fixture: the issue's minimal reproduction — `build <Lib>` on a
+    /// root package that reaches an external checkout through a symlink inside the project
+    /// (`vendor/dep1` → another checkout), where that dependency has its own external path
+    /// dependency (the transitive shape that pulled Mathlib in). Both packages must resolve to
+    /// their real roots outside the project and stay read-only: Lake-built artifacts are reused
+    /// with zero filesystem mutation under either `.lake` (no `.turbo_publish.lock`, artifacts,
+    /// hashes, traces or manifests), and a stale transitive module fails with the `lake build`
+    /// hint instead of being compiled or published through the symlink.
+    #[cfg(unix)]
+    #[test]
+    fn test_p7_build_lib_scope_symlinked_require_and_transitive_dep_stay_read_only() -> Result<()> {
+        use crate::worktree_test_support::snapshot;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = make_temp_test_dir("p7_symlink_transitive");
+        let _clean = CleanDir(dir.clone());
+        // Two external checkouts, outside the caller project (the "other mission's" area).
+        let dep2 = dir.join("ext/dep2");
+        let dep1 = dir.join("ext/dep1");
+        fs::create_dir_all(dep2.join("Q"))?;
+        fs::create_dir_all(dep1.join("P"))?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep2.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep2.join("lakefile.toml"),
+            "name = \"dep2\"\ndefaultTargets = [\"Q\"]\n[[lean_lib]]\nname = \"Q\"\nglobs = [\"Q.+\"]\n",
+        )?;
+        fs::write(dep2.join("Q/Base.lean"), "def qValue : Nat := 2\n")?;
+        fs::write(dep1.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep1.join("lakefile.toml"),
+            "name = \"dep1\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"dep2\"\npath = \"../dep2\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+        )?;
+        fs::write(
+            dep1.join("P/A.lean"),
+            "import Q.Base\ndef depValue : Nat := qValue + 5\n",
+        )?;
+        // The caller reaches `dep1` only through a symlink inside its own tree.
+        let caller = dir.join("caller");
+        fs::create_dir_all(caller.join("vendor"))?;
+        std::os::unix::fs::symlink(&dep1, caller.join("vendor/dep1"))?;
+        fs::write(caller.join("lean-toolchain"), tc)?;
+        fs::write(
+            caller.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep1\"\npath = \"vendor/dep1\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(
+            caller.join("App.lean"),
+            "import P.A\ntheorem app : depValue = 7 := rfl\n",
+        )?;
+        let out = Command::new("lake")
+            .args(["build", "App"])
+            .current_dir(&caller)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dep1_lock = dep1.join(".lake/build/.turbo_publish.lock");
+        let dep2_lock = dep2.join(".lake/build/.turbo_publish.lock");
+        for lock in [&dep1_lock, &dep2_lock] {
+            if lock.exists() {
+                fs::remove_file(lock)?;
+            }
+        }
+        // Both packages resolve through the symlink to their real roots outside the project.
+        let canon_dep1 = fs::canonicalize(&dep1)?;
+        let canon_dep2 = fs::canonicalize(&dep2)?;
+        let cfg = resolve_project_config(&caller)?;
+        for canon in [&canon_dep1, &canon_dep2] {
+            assert!(
+                cfg.dep_pkgs.iter().any(|p| &p.pkg_root == canon),
+                "dependency `{}` did not resolve to its real out-of-project root",
+                canon.display()
+            );
+        }
+        let targets = vec!["App".to_string()];
+        let dag = build_module_dag(&cfg, &targets)?;
+        for (module, canon) in [
+            ("P.A", canon_dep1.as_path()),
+            ("Q.Base", canon_dep2.as_path()),
+        ] {
+            assert_eq!(
+                dag.nodes[module].pkg_root.as_path(),
+                canon,
+                "`{module}` must carry the symlink-resolved out-of-project pkg_root"
+            );
+        }
+        let mut store = TurboStore::open(Some(&dir.join("cache")))?;
+        let build = |store: &mut TurboStore| {
+            build_project_modules_native(
+                store,
+                &caller,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            )
+        };
+        let dep1_before = snapshot(&canon_dep1)?;
+        let dep2_before = snapshot(&canon_dep2)?;
+        for run in 0..2 {
+            let report = build(&mut store)?;
+            assert_eq!(report.modules_compiled, 0, "run {run}");
+            assert_eq!(
+                snapshot(&canon_dep1)?,
+                dep1_before,
+                "symlinked dependency written (run {run})"
+            );
+            assert_eq!(
+                snapshot(&canon_dep2)?,
+                dep2_before,
+                "transitive dependency written (run {run})"
+            );
+        }
+        assert!(!dep1_lock.exists());
+        assert!(!dep2_lock.exists());
+        // A stale transitive module is reported with the `lake build` hint, never rebuilt or
+        // published through the symlink.
+        let edited = dep2.join("Q/Base.lean");
+        fs::write(
+            &edited,
+            "def qValue : Nat := 2\n-- edited after Lake built it\n",
+        )?;
+        fs::File::options()
+            .write(true)
+            .open(&edited)?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+        let dep1_stale = snapshot(&canon_dep1)?;
+        let dep2_stale = snapshot(&canon_dep2)?;
+        let err = format!("{:#}", build(&mut store).unwrap_err());
+        assert!(err.contains("outside this project"), "{err}");
+        assert!(
+            err.contains("`dep2`") && err.contains("lake build"),
+            "{err}"
+        );
+        assert_eq!(
+            snapshot(&canon_dep1)?,
+            dep1_stale,
+            "stale run wrote into symlinked dependency"
+        );
+        assert_eq!(
+            snapshot(&canon_dep2)?,
+            dep2_stale,
+            "stale run wrote into transitive dependency"
         );
         Ok(())
     }
