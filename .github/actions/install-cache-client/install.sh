@@ -43,7 +43,44 @@ if [[ ! -x "$OUTPUT_DIR/turbo-lean" ]]; then
   export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PATH"
   export ELAN_TOOLCHAIN
   ELAN_TOOLCHAIN=$(tr -d '[:space:]' < "$src/lean/lean-toolchain")
-  elan toolchain install "$ELAN_TOOLCHAIN"
+  version=${ELAN_TOOLCHAIN#leanprover/lean4:v}
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+  # Consumer workflows may give TURBO_LEAN_BIN the path of their verifier,
+  # whereas this revision's Rust build script interprets it as the Lean compiler.
+  unset TURBO_LEAN_BIN LEAN_PATH LEAN_SYSROOT
+  compiler=$(elan which lean 2>/dev/null || true)
+  if [[ ! -x "$compiler" ]] && command -v lake >/dev/null && lean --version 2>/dev/null | grep -Fq "version $version,"; then
+    prefix=$(lean --print-prefix)
+    compiler="$prefix/bin/lean"
+  fi
+  if [[ ! -x "$compiler" ]]; then
+    if command -v elan >/dev/null; then
+      elan toolchain install "$ELAN_TOOLCHAIN"
+      compiler=$(elan which lean)
+    else
+      case "$RUNNER_OS/$RUNNER_ARCH" in
+        Linux/X64) platform=linux ;;
+        Linux/ARM64) platform=linux_aarch64 ;;
+        macOS/X64) platform=darwin ;;
+        macOS/ARM64) platform=darwin_aarch64 ;;
+        *) echo "Unsupported Lean cache client platform: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+      esac
+      asset="lean-$version-$platform.tar.zst"
+      release="https://github.com/leanprover/lean4/releases/download/v$version"
+      digest=$(curl -fsSL --retry 3 "https://api.github.com/repos/leanprover/lean4/releases/tags/v$version" |
+        jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest')
+      [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+      curl -fsSL --retry 3 "$release/$asset" -o toolchain.tar.zst
+      if command -v sha256sum >/dev/null; then checksum=(sha256sum); else checksum=(shasum -a 256); fi
+      echo "${digest#sha256:}  toolchain.tar.zst" | "${checksum[@]}" -c -
+      mkdir toolchain
+      tar xf toolchain.tar.zst --strip-components=1 -C toolchain
+      compiler="$tmp/toolchain/bin/lean"
+    fi
+  fi
+  export TURBO_LEAN_BIN="$compiler"
+  export PATH="$(dirname "$compiler"):$PATH"
+  "$compiler" --version | grep -F "version $version,"
   (cd "$src/lean" && LEAN_NUM_THREADS=2 lake build LeanSys)
   export CARGO_TARGET_DIR="$tmp/target"
   (cd "$src" && cargo build --release --locked --jobs 2 --bin turbo-lean)

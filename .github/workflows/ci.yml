@@ -34,6 +34,7 @@ jobs:
           persist-credentials: false
       - run: |
           python3 scripts/ci_impact_plan.py --self-test
+          python3 .github/actions/install-cache-client/test_install.py
           python3 scripts/ci_rust_tests.py --self-test
           python3 scripts/pr_triage.py --self-test
           python3 scripts/pr_triage.py --check-workflow-sync
