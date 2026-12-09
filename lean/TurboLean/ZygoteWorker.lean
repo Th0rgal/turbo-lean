@@ -1757,22 +1757,6 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
       forbidden := forbidden.insert r #[]
   return forbidden
 
-def collectForbiddenAxiomsByDecl (env : Environment) (roots : Array Name) (patterns : List String := [])
-    (opaqueStubs : Std.HashSet Name := {}) : Std.HashMap Name (Array Name) :=
-  let edgesOf (c : Name) : Bool × Array Name × Array Name :=
-    match env.find? c with
-    | none => (false, #[], #[])
-    | some cinfo => constAxiomEdgesInEnv env cinfo (opaqueStubs.contains c)
-  let fullMemo := collectAxiomsTarjanWithDirect edgesOf {} roots
-  Id.run do
-    let mut forbidden : Std.HashMap Name (Array Name) := {}
-    for r in roots do
-      if let some axs := fullMemo[r]? then
-        forbidden := forbidden.insert r (axs.filter (!isAllowedAxiom patterns ·))
-      else
-        forbidden := forbidden.insert r #[]
-    return forbidden
-
 def nestedContainerAllowlist : Array Name := #[``List, ``Array, ``Option, ``Prod]
 
 partial def nestedOccurrencesAllowed (selfNames : List Name) (e : Expr) : Bool :=
