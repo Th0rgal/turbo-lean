@@ -1,5 +1,39 @@
-# Review routing for CI workflows and verification gates.
-/.github/CODEOWNERS                 @Th0rgal
-/.github/workflows/ci.yml           @Th0rgal
-/.github/workflows/roadmap-conformance.yml @Th0rgal
-/scripts/ci_verify.sh               @Th0rgal
+# Review routing for TCB boundaries, formal specifications, C-ABI gates, and CI workflows.
+/.github/**                                 @Th0rgal
+/action.yml                                 @Th0rgal
+/turbo-lean.toml                            @Th0rgal
+/AGENTS.md                                  @Th0rgal
+/docs/TRUSTED_BASE.md                       @Th0rgal
+/roadmap/VALIDATION_CONTRACTS.md            @Th0rgal
+
+# Lean 4 toolchain, build manifests, C-ABI specs & in-kernel soundness gates
+/lean/lean-toolchain                        @Th0rgal
+/lean/lakefile.lean                         @Th0rgal
+/lean/lake-manifest.json                    @Th0rgal
+/lean/TurboLean/Spec.lean                   @Th0rgal
+/lean/TurboLean/PolicyGates.lean            @Th0rgal
+/lean/TurboLean/Kernel.lean                 @Th0rgal
+/lean/TurboLean/FastCheckCore.lean          @Th0rgal
+/lean/TurboLean/StatementHash.lean          @Th0rgal
+/lean/TurboLean/Inspector.lean              @Th0rgal
+/lean/TurboLean/Assembler.lean              @Th0rgal
+/lean/TurboLean/ZygoteWorker.lean           @Th0rgal
+/lean/TurboLean/ZygoteWorker/KernelAudit.lean @Th0rgal
+/lean/TurboLean/Proofs/AxiomAudit.lean      @Th0rgal
+/verification/con-leche-bridge/**           @Th0rgal
+
+# Rust Cargo manifests, C-ABI build script, receipt verifier & sandbox boundaries
+/Cargo.toml                                 @Th0rgal
+/Cargo.lock                                 @Th0rgal
+/crates/turbo-lean/Cargo.toml               @Th0rgal
+/crates/turbo-lean/build.rs                 @Th0rgal
+/crates/turbo-lean/src/c_abi.rs             @Th0rgal
+/crates/turbo-lean/src/kernel.rs            @Th0rgal
+/crates/turbo-lean/src/receipt.rs           @Th0rgal
+/crates/turbo-lean/src/trusted_tools.rs     @Th0rgal
+/crates/turbo-lean/src/cache_sync.rs        @Th0rgal
+
+# Verification & triage gate scripts
+/scripts/ci_verify.sh                       @Th0rgal
+/scripts/pr_triage.py                       @Th0rgal
+/scripts/check_con_leche_bridge_sync.py     @Th0rgal

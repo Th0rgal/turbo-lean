@@ -14,6 +14,7 @@
 //! - [`zygote`]: Persistent Lean 4 Zygote daemon and Prefix-Tree `fork()` Copy-on-Write cache
 
 pub mod c_abi;
+pub mod cache_sync;
 mod check;
 mod db;
 pub mod fast_check;
@@ -575,6 +576,11 @@ enum Commands {
         /// Proceed although the local checkout differs from the commit the remote builds (uncommitted/untracked files or another HEAD); the result is flagged `working_tree_dirty`
         #[arg(long)]
         allow_dirty: bool,
+    },
+    /// Rolling GitHub Pre-Release portable CAS sync (`cache push` / `cache pull`)
+    Cache {
+        #[command(subcommand)]
+        command: cache_sync::CacheCommands,
     },
 }
 
@@ -1923,7 +1929,23 @@ fn run(cli: Cli) -> Result<()> {
     // per request, which is what actually bounds it.
     module_builder::reset_lake_inputs_tag_memo();
 
+    if matches!(
+        &cli.command,
+        Commands::Build { .. }
+            | Commands::Check { .. }
+            | Commands::CiVerify { base: Some(_), .. }
+            | Commands::PrVerify { .. }
+    ) {
+        if let Some(ref ap_dir) = dir {
+            let ap_untrusted = matches!(&cli.command, Commands::Build { trust_domain, .. } if trust_domain.starts_with("untrusted"))
+                || matches!(&cli.command, Commands::CiVerify { mode, .. } | Commands::PrVerify { mode, .. } if mode == "untrusted");
+            cache_sync::maybe_auto_pull_on_cold_build(&mut store, ap_dir, rev, false, ap_untrusted);
+        }
+    }
+
     match cli.command {
+        Commands::Cache { command } => cache_sync::run_cache_command(&mut store, cli.json, command),
+
         Commands::Build {
             targets,
             project_dir,
