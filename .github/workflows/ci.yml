@@ -11,10 +11,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # lean.ci guests boot at 4 vCPU and hot-plug up to 24 (`live_resize`); `cargo` and
-  # `libtest` sample `available_parallelism()` once at t=0, so pin the compile fan-out
-  # instead of letting it lock to the boot width.
-  CARGO_BUILD_JOBS: "16"
+  # lean.ci guests boot at 4 vCPU and hot-plug more afterwards (`live_resize`); `cargo`
+  # samples `available_parallelism()` once at t=0, so pin the compile fan-out on those
+  # guests instead of letting it lock to the boot width. GitHub-hosted 4-vCPU fallbacks
+  # (fork PRs, arm64) keep cargo's own default so they cannot run out of memory.
+  CARGO_BUILD_JOBS: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && '16' || '4' }}
   LEAN_NUM_THREADS: "4"
   TURBO_LEAN_HOME: ${{ github.workspace }}/.turbo-cache
   # lean.ci guests export their remote cache to every job; turbo-lean's own tests must
@@ -124,10 +125,13 @@ jobs:
           echo "[timing] lake build: $((t1 - t0))s"
           # cargo fingerprints by mtime, so a target tree built in one job is dirty in
           # every downstream job that checks out the same commit again (measured: touching
-          # one source file invalidated all 25 test targets, 4m24s locally / ~115s per
-          # leg on lean.ci). Pin every repo file to a fixed epoch in *every* job so
-          # build-core, the restored cache and the prebuilt artifact agree.
-          find . -path ./target -prune -o -path ./.git -prune -o -type f -exec touch -h -d '@1700000000' {} +
+          # one source file invalidated all 25 test targets, 4m24s locally / ~115s per leg
+          # on lean.ci). Pin the whole checkout - files, directories and `.git` - to a
+          # fixed epoch in *every* job: `build.rs` declares `rerun-if-changed` on `src`,
+          # `../../lean/TurboLean`, `Cargo.toml`, `build.rs` and on `.git/HEAD`,
+          # `.git/packed-refs` and the branch ref, and cargo treats a watched directory
+          # or a missing watched path as dirty.
+          find . -path ./target -prune -o -print0 | xargs -0 -r touch -h -d '@1700000000'
           cargo build --release --locked
           ./target/release/turbo-lean --version
           t2=$(date +%s)
@@ -160,15 +164,9 @@ jobs:
             fi
           done
           tar -cf - "${LAKE_PATHS[@]}" | gzip -1 > ci-build-artifact/lean-lake-state.tar.gz
-          # Prebuilt Rust test target tree (`cargo test --no-run` output, fingerprints and
-          # build-script outputs). `incremental/` is pure scratch and is never reused.
-          tar -cf - \
-            --exclude='./incremental' --exclude='./debug' \
-            --exclude='./release/incremental' --exclude='./release/debug' \
-            -C target . | gzip -1 > ci-build-artifact/rust-test-target.tar.gz
           (
             cd ci-build-artifact
-            find turbo-lean lean-lake-state.tar.gz rust-test-target.tar.gz bin -type f | LC_ALL=C sort | xargs sha256sum > sha256sums.txt
+            find turbo-lean lean-lake-state.tar.gz bin -type f | LC_ALL=C sort | xargs sha256sum > sha256sums.txt
             cat sha256sums.txt
           )
 
@@ -177,6 +175,33 @@ jobs:
         with:
           name: build-core-x86_64
           path: ci-build-artifact/
+          if-no-files-found: error
+          retention-days: 1
+
+      # Only the Rust test legs consume `target`, so it ships as its own artifact instead
+      # of inflating the download of lean-gates / self-verify / dogfood / publish-tlpack.
+      - name: Stage SHA-256-verified prebuilt Rust test target tree
+        run: |
+          set -euo pipefail
+          rm -rf ci-rust-test-target
+          mkdir -p ci-rust-test-target
+          # `cargo test --no-run` output: fingerprints, build-script outputs and the 25 test
+          # binaries. `incremental/` is scratch and is never reused.
+          tar -cf - \
+            --exclude='./incremental' --exclude='./debug' \
+            --exclude='./release/incremental' --exclude='./release/debug' \
+            -C target . | gzip -1 > ci-rust-test-target/rust-test-target.tar.gz
+          (
+            cd ci-rust-test-target
+            find rust-test-target.tar.gz -type f | LC_ALL=C sort | xargs sha256sum > sha256sums.txt
+            cat sha256sums.txt
+          )
+
+      - name: Upload SHA-256-verified prebuilt Rust test target tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-test-target-x86_64
+          path: ci-rust-test-target/
           if-no-files-found: error
           retention-days: 1
 
@@ -282,10 +307,17 @@ jobs:
           name: build-core-x86_64
           path: ci-build-artifact
 
+      - name: Download prebuilt Rust test target tree
+        uses: actions/download-artifact@v4
+        with:
+          name: rust-test-target-x86_64
+          path: ci-rust-test-target
+
       - name: Verify SHA-256 and unpack build-core artifact
         run: |
           set -euo pipefail
           (cd ci-build-artifact && sha256sum -c sha256sums.txt)
+          (cd ci-rust-test-target && sha256sum -c sha256sums.txt)
           mkdir -p target/release lean/.lake/build/bin
           cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
@@ -293,14 +325,14 @@ jobs:
           find lean/.lake/build/bin -type f -exec chmod +x {} +
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          # Prebuilt Rust test target tree from build-core; overlays whatever the
-          # read-only cache restore produced so `cargo test --no-run` is a no-op.
-          tar -xzf ci-build-artifact/rust-test-target.tar.gz -C target
-          rm -rf ci-build-artifact
+          # Prebuilt Rust test target tree from build-core; with the mtime normalization
+          # below this makes `cargo test --no-run` a no-op instead of a ~115 s rebuild.
+          tar -xzf ci-rust-test-target/rust-test-target.tar.gz -C target
+          rm -rf ci-build-artifact ci-rust-test-target
           # Same mtime normalization as build-core (see the comment there): without it
           # this leg's fresh checkout invalidates the prebuilt test tree and recompiles
           # the whole crate's test targets.
-          find . -path ./target -prune -o -path ./.git -prune -o -type f -exec touch -h -d '@1700000000' {} +
+          find . -path ./target -prune -o -print0 | xargs -0 -r touch -h -d '@1700000000'
 
       - name: Run partitioned Rust test suite (Shard ${{ matrix.shard }}/6, exact count check)
         run: python3 scripts/ci_rust_tests.py --shard ${{ matrix.shard }}/6
