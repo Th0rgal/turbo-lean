@@ -1468,13 +1468,6 @@ pub(super) fn check_single_file(
         let mut verified_via_zygote_eval = false;
         let mut eval_stdout_text = String::new();
         let mut eval_messages: Vec<String> = Vec::new();
-        let can_use_zygote_eval = actual_hygiene_strictly_clean
-            && !crate::zygote::daemon_disabled()
-            && !src.contains("IO.Process.exit")
-            && !src.lines().take(20).any(|l| {
-                let t = l.split("--").next().unwrap_or(l).trim();
-                t == "module" || t.starts_with("module ")
-            });
         let mut zygote_env = env_vars.clone();
         zygote_env
             .entry("TURBO_LEAN_CALLER_CWD".to_string())
@@ -1487,70 +1480,6 @@ pub(super) fn check_single_file(
                     .map(|kth| (sh.decl_name().to_string(), kth.clone()))
             })
             .collect();
-        if can_use_zygote_eval {
-            if let Some(rep) = crate::zygote::try_local_zygote_eval_with_args(
-                store,
-                &zygote_env,
-                Path::new(&lean_bin),
-                toolchain,
-                &local_lean_path,
-                src,
-                Some(&canon_resolved_initial.to_string_lossy()),
-                0,
-                &file_lean_args,
-            )
-            .with_context(|| format!("Check failed for {}", orig_display))?
-            {
-                if rep.import_ok && rep.ok && !rep.crashed && !rep.timed_out {
-                    if whole_expected_types.is_empty()
-                        || crate::zygote::verify_attested_decl_types(
-                            &rep.decl_types,
-                            &whole_expected_types,
-                        )
-                        .is_ok()
-                    {
-                        verified_via_zygote_eval = true;
-                        eval_stdout_text = rep.stdout;
-                        eval_messages = rep.messages;
-                    }
-                } else if rep.crashed || rep.timed_out || rep.import_ok {
-                    let raw_err = rep
-                        .errors
-                        .join("\n")
-                        .replace("<zygote-eval>", &orig_display)
-                        .replace("<zygote-decl>", &orig_display)
-                        .replace("<zygote-shard>", &orig_display);
-                    let m_diags = extract_mismatch_diagnostics(&raw_err);
-                    let m_suffix = format_mismatch_diagnostics_summary(&m_diags);
-                    let h_fmt = crate::zygote::format_hotspot_diagnostics(
-                        &rep.timeout_hotspots,
-                        &rep.simp_hotspots,
-                    );
-                    let h_suffix = if h_fmt.is_empty() {
-                        maybe_append_hotspot_diagnostics_for_source(
-                            store,
-                            toolchain,
-                            &local_lean_path,
-                            &zygote_env,
-                            Path::new(&lean_bin),
-                            src,
-                            Some(&orig_display),
-                            &file_lean_args,
-                            &raw_err,
-                        )
-                    } else {
-                        format!("\n{h_fmt}")
-                    };
-                    anyhow::bail!(
-                        "Check failed for {}:\n{}{}{}",
-                        orig_display,
-                        raw_err,
-                        m_suffix,
-                        h_suffix
-                    );
-                }
-            }
-        }
         let run_cli_audit =
             |label: &str| -> Result<(String, std::collections::BTreeMap<String, String>)> {
                 let names: HashSet<String> = split.shards.iter().map(|s| s.rooted_name()).collect();
@@ -1591,74 +1520,136 @@ pub(super) fn check_single_file(
                 }
                 Ok((String::from_utf8_lossy(&out.stdout).to_string(), cli_types))
             };
-        let mut audited_via_cli = false;
+        // Always run whole-file verification under the zygote's `strict_all` kernel gate first
+        // when strictly hygiene-clean (`evalMode = false` -> `processCommandsChecked` +
+        // `auditNewKernelDecls`, never un-gated `evalMode = true`), falling back to an isolated
+        // scratch `.olean` audit only when per-declaration runtime allowlists (`[unsafe]` /
+        // `[csimp]` / `[implemented_by]`) require `run_cli_audit` or the file cannot run inside
+        // the zygote (`module` header or `IO.Process.exit`).
+        let can_audit_in_zygote = actual_hygiene_strictly_clean
+            && !src.contains("IO.Process.exit")
+            && !src.lines().take(20).any(|l| {
+                let t = l.split("--").next().unwrap_or(l).trim();
+                t == "module" || t.starts_with("module ")
+            });
+        let mut kernel_audited = false;
         let mut whole_verified_types = std::collections::BTreeMap::new();
-        if !verified_via_zygote_eval {
+        if can_audit_in_zygote {
+            let rep = crate::zygote::eval_with_zygote_pool_audit_all(
+                store,
+                toolchain,
+                &local_lean_path,
+                &zygote_env,
+                Path::new(&lean_bin),
+                src,
+                Some(&canon_resolved_initial.to_string_lossy()),
+                Some(crate::zygote::remaining_timeout_ms(None, *t0)),
+                &file_lean_args,
+            )
+            .with_context(|| format!("Check failed for {}", file.display()))?;
+            if rep.import_ok && rep.ok && !rep.crashed && !rep.timed_out {
+                if !whole_expected_types.is_empty() {
+                    crate::zygote::verify_attested_decl_types(
+                        &rep.decl_types,
+                        &whole_expected_types,
+                    )
+                    .with_context(|| format!("Soundness audit failed for {}", file.display()))?;
+                }
+                if !crate::zygote::daemon_disabled() {
+                    verified_via_zygote_eval = true;
+                    eval_stdout_text = rep.stdout;
+                    eval_messages = rep.messages;
+                    whole_verified_types = rep.decl_types;
+                    kernel_audited = true;
+                    if src.contains("#eval") {
+                        match crate::zygote::try_local_zygote_eval_with_args(
+                            store,
+                            &zygote_env,
+                            Path::new(&lean_bin),
+                            toolchain,
+                            &local_lean_path,
+                            src,
+                            Some(&canon_resolved_initial.to_string_lossy()),
+                            0,
+                            &file_lean_args,
+                        )
+                        .with_context(|| format!("Check failed for {}", orig_display))?
+                        {
+                            Some(eval_rep)
+                                if eval_rep.import_ok
+                                    && eval_rep.ok
+                                    && !eval_rep.crashed
+                                    && !eval_rep.timed_out =>
+                            {
+                                eval_stdout_text = eval_rep.stdout;
+                                eval_messages = eval_rep.messages;
+                            }
+                            Some(eval_rep)
+                                if eval_rep.crashed || eval_rep.timed_out || eval_rep.import_ok =>
+                            {
+                                let raw_err = eval_rep
+                                    .errors
+                                    .join("\n")
+                                    .replace("<zygote-eval>", &orig_display)
+                                    .replace("<zygote-decl>", &orig_display)
+                                    .replace("<zygote-shard>", &orig_display);
+                                anyhow::bail!("Check failed for {}:\n{}", orig_display, raw_err);
+                            }
+                            _ => {
+                                // Daemon unavailable for `#eval` stream capture; run `run_cli_audit`
+                                // so `#eval` stdout and `"mode": "whole_file"` are never silently dropped.
+                                verified_via_zygote_eval = false;
+                                kernel_audited = false;
+                            }
+                        }
+                    }
+                } else if !src.contains("#eval") {
+                    eval_stdout_text = rep.stdout;
+                    eval_messages = rep.messages;
+                    whole_verified_types = rep.decl_types;
+                    kernel_audited = true;
+                }
+            } else if rep.crashed || rep.timed_out || rep.import_ok {
+                let raw_err = rep
+                    .errors
+                    .join("\n")
+                    .replace("<zygote-eval>", &orig_display)
+                    .replace("<zygote-decl>", &orig_display)
+                    .replace("<zygote-shard>", &orig_display);
+                let m_diags = extract_mismatch_diagnostics(&raw_err);
+                let m_suffix = format_mismatch_diagnostics_summary(&m_diags);
+                let h_fmt = crate::zygote::format_hotspot_diagnostics(
+                    &rep.timeout_hotspots,
+                    &rep.simp_hotspots,
+                );
+                let h_suffix = if h_fmt.is_empty() {
+                    maybe_append_hotspot_diagnostics_for_source(
+                        store,
+                        toolchain,
+                        &local_lean_path,
+                        &zygote_env,
+                        Path::new(&lean_bin),
+                        src,
+                        Some(&orig_display),
+                        &file_lean_args,
+                        &raw_err,
+                    )
+                } else {
+                    format!("\n{h_fmt}")
+                };
+                anyhow::bail!(
+                    "Check failed for {}:\n{}{}{}",
+                    orig_display,
+                    raw_err,
+                    m_suffix,
+                    h_suffix
+                );
+            }
+        }
+        if !kernel_audited {
             let (stdout_text, cli_types) = run_cli_audit("Check")?;
             eval_stdout_text = stdout_text;
             whole_verified_types = cli_types;
-            audited_via_cli = true;
-        }
-        // Zygote eval has no kernel gate, and messages can be dropped by `#guard_msgs`:
-        // check the whole file under the zygote's `strict_all` kernel gate, else compile
-        // and audit a scratch `.olean` with zero stub exemptions.
-        if !audited_via_cli {
-            let can_audit_in_zygote = !src.contains("IO.Process.exit")
-                && !src.lines().take(20).any(|l| {
-                    let t = l.split("--").next().unwrap_or(l).trim();
-                    t == "module" || t.starts_with("module ")
-                });
-            let mut kernel_audited = false;
-            if can_audit_in_zygote {
-                let rep = crate::zygote::eval_with_zygote_pool_audit_all(
-                    store,
-                    toolchain,
-                    &local_lean_path,
-                    &zygote_env,
-                    Path::new(&lean_bin),
-                    src,
-                    Some(&canon_resolved_initial.to_string_lossy()),
-                    Some(crate::zygote::remaining_timeout_ms(None, *t0)),
-                    &file_lean_args,
-                )
-                .with_context(|| format!("Soundness audit failed for {}", file.display()))?;
-                if rep.import_ok && rep.ok && !rep.crashed && !rep.timed_out {
-                    if !whole_expected_types.is_empty() {
-                        crate::zygote::verify_attested_decl_types(
-                            &rep.decl_types,
-                            &whole_expected_types,
-                        )
-                        .with_context(|| {
-                            format!("Soundness audit failed for {}", file.display())
-                        })?;
-                    }
-                    whole_verified_types = rep.decl_types;
-                    kernel_audited = true;
-                } else if rep.crashed || rep.timed_out || rep.import_ok {
-                    let raw_err = rep
-                        .errors
-                        .join("\n")
-                        .replace("<zygote-shard>", &orig_display);
-                    let h_fmt = crate::zygote::format_hotspot_diagnostics(
-                        &rep.timeout_hotspots,
-                        &rep.simp_hotspots,
-                    );
-                    let h_suffix = if h_fmt.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n{h_fmt}")
-                    };
-                    anyhow::bail!(
-                        "Soundness audit failed for {}:\n{}{}",
-                        file.display(),
-                        raw_err,
-                        h_suffix
-                    );
-                }
-            }
-            if !kernel_audited {
-                whole_verified_types = run_cli_audit("Soundness audit")?.1;
-            }
         }
         if emit_stdout && !json_output {
             if !eval_stdout_text.is_empty() {

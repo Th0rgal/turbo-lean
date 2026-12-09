@@ -33,7 +33,9 @@ echo "[2/4] Auditing TurboLean specs & proof modules via turbo-lean audit-spec..
 AUDIT_PROOF_FILES=(
   lean/TurboLean/ConLeche.lean
   lean/TurboLean/ElabAudit.lean
+  lean/TurboLean/ProvedRuns.lean
   lean/TurboLean/Proofs/KernelElabProofs.lean
+  lean/TurboLean/Proofs/ProvedRunsProofs.lean
 )
 for pf in "${AUDIT_PROOF_FILES[@]}"; do
   if [ ! -f "$pf" ]; then
