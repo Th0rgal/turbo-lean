@@ -5336,6 +5336,41 @@ theorem swar_scale_let_conclusion (a b : UInt64) (h : a < 100) :
     }
 
     #[test]
+    fn test_stage_b_diagonal_and_boundary_probes_reach_measure_zero_witnesses() {
+        // Hypothesis-gated bugs whose preconditions survive the substitution pass (compound
+        // left-hand sides) and whose only witnesses live on measure-zero shapes: at a 16-state
+        // uniform sweep every precondition-satisfying state happens to satisfy the goal too,
+        // so only the Stage B probe schedule (same-kind collapse, `y := x` aliasing,
+        // asymmetric boundary grids) reaches a refuting state. Probe witnesses report
+        // `state_idx >= n_states`, pinning the finder to Stage B; with the probe schedule
+        // disabled both read as verified.
+        let diagonal_bug =
+            "theorem buggy_diag_mul (a b : BitVec 64) (h : a - b = 0) : a * b = 0 := by sorry";
+        let wrap_bug =
+            "theorem buggy_max_wrap (a b : BitVec 64) (h : a + 1 = 0) : a + b = a := by sorry";
+        for (name, stmt) in [("buggy_diag_mul", diagonal_bug), ("buggy_max_wrap", wrap_bug)] {
+            let decl = extract_lean_theorem(stmt, Some(name)).unwrap();
+            let (rep, _, _) = eval_extracted_decl_in_memory(&decl, 16).unwrap();
+            assert!(!rep.verified && rep.violations > 0, "{name}");
+            let ce = rep.counterexample.unwrap_or_else(|| panic!("{name}: missing witness"));
+            assert!(
+                ce.state_idx >= 16,
+                "{name}: witness must come from a Stage B probe state, got {}",
+                ce.state_idx
+            );
+        }
+        // True twins over the same shapes: the probe schedule must add zero false refutations.
+        let diag_ok =
+            "theorem diag_and_self (a b : BitVec 64) (h : a - b = 0) : a &&& b = a := by sorry";
+        let comm_ok = "theorem add_comm_total (a b : BitVec 64) : a + b = b + a := by sorry";
+        for (name, stmt) in [("diag_and_self", diag_ok), ("add_comm_total", comm_ok)] {
+            let decl = extract_lean_theorem(stmt, Some(name)).unwrap();
+            let (rep, _, _) = eval_extracted_decl_in_memory(&decl, 16).unwrap();
+            assert!(rep.verified && rep.violations == 0, "{name}");
+        }
+    }
+
+    #[test]
     fn test_audit_spec_blake3_per_file_cache() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
