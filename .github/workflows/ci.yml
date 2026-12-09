@@ -545,8 +545,11 @@ jobs:
           rm -rf ci-build-artifact
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
-      - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
+      - name: Restore per-module Lean cache (read-only)
         env:
+          LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
           GITHUB_REPO: ${{ github.repository }}
@@ -695,8 +698,11 @@ jobs:
           rm -rf ci-build-artifact
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
-      - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
+      - name: Restore per-module Lean cache (read-only)
         env:
+          LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
           GITHUB_REPO: ${{ github.repository }}
@@ -873,8 +879,11 @@ jobs:
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
-      - name: Pull rolling turbo-lean-cache Pre-Release (read-only)
+      - name: Restore per-module Lean cache (read-only)
         env:
+          LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
           GITHUB_REPO: ${{ github.repository }}
@@ -933,6 +942,7 @@ jobs:
     if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Publish Portable CAS Bundle (.tlpack, main push only)
     permissions:
+      id-token: write
       contents: write
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -1019,8 +1029,11 @@ jobs:
           path: .turbo-pack
           key: turbo-lean-cas-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean') }}
 
-      - name: Push rolling turbo-lean-cache Pre-Release (main push only)
+      - name: Publish Lean module cache and rolling release (main push only)
         env:
+          LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
+          LEANCI_CACHE_PROXY_TOKEN: ""
+          TURBO_LEAN_REMOTE_TOKEN: ""
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
