@@ -11,6 +11,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # lean.ci guests boot at 4 vCPU and hot-plug more afterwards (`live_resize`); `cargo`
+  # samples `available_parallelism()` once at t=0, so pin the compile fan-out on those
+  # guests instead of letting it lock to the boot width. GitHub-hosted 4-vCPU fallbacks
+  # (fork PRs, arm64) keep cargo's own default so they cannot run out of memory.
+  CARGO_BUILD_JOBS: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && '16' || '4' }}
   LEAN_NUM_THREADS: "4"
   TURBO_LEAN_HOME: ${{ github.workspace }}/.turbo-cache
   # lean.ci guests export their remote cache to every job; turbo-lean's own tests must
@@ -120,10 +125,39 @@ jobs:
           (cd lean && LEAN_NUM_THREADS=2 lake build || LEAN_NUM_THREADS=1 lake build)
           t1=$(date +%s)
           echo "[timing] lake build: $((t1 - t0))s"
+          # No mtime pin here: `target` may be restored from a `restore-keys` fallback built
+          # from another tree, and cargo decides freshness by mtime only, so pinning this
+          # checkout to an old epoch would make changed sources look fresh and ship stale
+          # binaries. A fresh checkout is newer than any restored output, so cargo rebuilds
+          # what changed. Only the test legs pin, against this run's own prebuilt tree.
           cargo build --release --locked
           ./target/release/turbo-lean --version
           t2=$(date +%s)
           echo "[timing] cargo build --release --locked: $((t2 - t1))s"
+
+      # Fail closed if cargo reused a binary built from another commit: build.rs embeds
+      # `rev-parse --short=8 HEAD` (plus `-dirty`) in `--version`.
+      - name: Check the built turbo-lean is this commit
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          VERSION="$(./target/release/turbo-lean --version)"
+          echo "$VERSION"
+          case "$VERSION" in
+            *"(${EXPECTED_SHA:0:8})") ;;
+            *) echo "::error::turbo-lean --version is '$VERSION', expected commit ${EXPECTED_SHA:0:8}" >&2; exit 1 ;;
+          esac
+
+      # Every Rust test shard used to recompile the whole test workspace (~100 s each) from
+      # a partially restored cache. Compile the test binaries once here and ship `target`
+      # with the SHA-256-verified artifact so the shards only link-check and run.
+      - name: Prebuild Rust test binaries for the downstream test shards
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          cargo test --release --locked --no-run
+          echo "[timing] cargo test --release --locked --no-run: $(($(date +%s) - t0))s"
 
       - name: Stage SHA-256-verified build artifact for downstream fan-out jobs
         run: |
@@ -156,6 +190,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Only the Rust test legs consume `target`, so it ships as its own artifact instead
+      # of inflating the download of lean-gates / self-verify / dogfood / publish-tlpack.
+      - name: Stage SHA-256-verified prebuilt Rust test target tree
+        run: |
+          set -euo pipefail
+          rm -rf ci-rust-test-target
+          mkdir -p ci-rust-test-target
+          # `cargo test --no-run` output: fingerprints, build-script outputs and the 25 test
+          # binaries. `incremental/` is scratch and is never reused.
+          tar -cf - \
+            --exclude='./incremental' --exclude='./debug' \
+            --exclude='./release/incremental' --exclude='./release/debug' \
+            -C target . | gzip -1 > ci-rust-test-target/rust-test-target.tar.gz
+          (
+            cd ci-rust-test-target
+            find rust-test-target.tar.gz -type f | LC_ALL=C sort | xargs sha256sum > sha256sums.txt
+            cat sha256sums.txt
+          )
+
+      - name: Upload SHA-256-verified prebuilt Rust test target tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-test-target-x86_64
+          path: ci-rust-test-target/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Save Lean toolchain, Cargo registry, and build artifacts (main push only)
         if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -169,12 +230,27 @@ jobs:
             lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
 
-  rust-tests-shard-1:
+  # One matrix leg per deterministic, exactly-disjoint slice of the Rust suite.
+  # `scripts/ci_rust_tests.py --shard k/6` re-derives the *global* partition from
+  # ground-truth listings in every leg and fails closed on a dropped or duplicated
+  # test, so widening the fan-out cannot silently lose coverage.
+  #
+  # 6 legs keep every `lean-4vcpu` job inside the window after which lean.ci
+  # self-hosted guests were measured to lose runner communication: 38 of 606
+  # completed lean.ci jobs over the last 100 runs died with "The self-hosted runner
+  # lost communication with the server", 31 of them at 600-601 s after job start.
+  # The fan-out width is a one-line knob (`matrix.shard`); `--shard k/N` accepts any
+  # `1 <= k <= N <= 16`, and the partition stays an exact disjoint cover for every N.
+  rust-tests:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
-    name: Rust Tests (Shard 1/2 - Unit Partition)
+    name: Rust Tests (Shard ${{ matrix.shard }}/6)
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -201,7 +277,6 @@ jobs:
             ~/.elan
             ~/.cargo/registry
             ~/.cargo/git
-            target
             lean/.lake/build
             lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
@@ -244,101 +319,17 @@ jobs:
           name: build-core-x86_64
           path: ci-build-artifact
 
-      - name: Verify SHA-256 and unpack build-core artifact
-        run: |
-          set -euo pipefail
-          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
-          mkdir -p target/release lean/.lake/build/bin
-          cp ci-build-artifact/turbo-lean target/release/turbo-lean
-          chmod +x target/release/turbo-lean
-          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
-          find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
-          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf ci-build-artifact
-
-      - name: Run partitioned Rust test suite (Shard 1/2, exact count check)
-        run: python3 scripts/ci_rust_tests.py --shard 1/2
-
-  rust-tests-shard-2:
-    needs: [impact, build-core]
-    if: needs.impact.outputs.run_lean_build == 'true'
-    name: Rust Tests (Shard 2/2 - Unit + Integration)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-
-      - name: Provision bubblewrap sandbox for untrusted PR verification
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          bwrap --unshare-all --new-session --die-with-parent --clearenv --setenv PATH /usr/bin:/bin --dev /dev --proc /proc --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /etc /etc true
-
-      - name: Restore Lean toolchain, Cargo registry, and build artifacts (read-only)
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.elan
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            lean/.lake/build
-            lean/.lake/packages
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
-
-      - name: Setup Lean 4 toolchain
-        run: |
-          set -euo pipefail
-          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
-          BACKOFFS=(2 4 8 16 20)
-          READY=0
-          for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
-              && [ -x "$HOME/.elan/bin/elan" ] \
-              && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
-              READY=1
-              break
-            fi
-            rm -rf "$HOME/.elan/tmp"
-            if [ "$ATTEMPT" -lt 6 ]; then
-              DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
-              echo "elan setup attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
-              sleep "$DELAY"
-            fi
-          done
-          if [ "$READY" -ne 1 ]; then
-            echo "elan setup failed after 6 attempts for $TOOLCHAIN" >&2
-            exit 1
-          fi
-          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
-          (cd lean && "$HOME/.elan/bin/lean" --version)
-
-      - name: Download build-core artifact
+      - name: Download prebuilt Rust test target tree
         uses: actions/download-artifact@v4
         with:
-          name: build-core-x86_64
-          path: ci-build-artifact
+          name: rust-test-target-x86_64
+          path: ci-rust-test-target
 
       - name: Verify SHA-256 and unpack build-core artifact
         run: |
           set -euo pipefail
           (cd ci-build-artifact && sha256sum -c sha256sums.txt)
+          (cd ci-rust-test-target && sha256sum -c sha256sums.txt)
           mkdir -p target/release lean/.lake/build/bin
           cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
@@ -346,10 +337,19 @@ jobs:
           find lean/.lake/build/bin -type f -exec chmod +x {} +
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf ci-build-artifact
+          # Prebuilt Rust test target tree from build-core; with the mtime normalization
+          # below this makes `cargo test --no-run` a no-op instead of a ~115 s rebuild.
+          tar -xzf ci-rust-test-target/rust-test-target.tar.gz -C target
+          rm -rf ci-build-artifact ci-rust-test-target
+          # cargo decides freshness by mtime only, so this leg's fresh checkout would be
+          # newer than the prebuilt tree and recompile all 25 test targets (~115 s per leg).
+          # Pin the checkout - files, directories and `.git`, which `build.rs` watches - to
+          # an old epoch. Safe here and only here: the prebuilt tree comes from this run's
+          # build-core, built from this exact commit (it checks `--version`).
+          find . -path ./target -prune -o -print0 | xargs -0 -r touch -h -d '@1700000000'
 
-      - name: Run partitioned Rust test suite (Shard 2/2, exact count check)
-        run: python3 scripts/ci_rust_tests.py --shard 2/2
+      - name: Run partitioned Rust test suite (Shard ${{ matrix.shard }}/6, exact count check)
+        run: python3 scripts/ci_rust_tests.py --shard ${{ matrix.shard }}/6
 
   lean-gates:
     needs: [impact, build-core]
@@ -1044,7 +1044,7 @@ jobs:
 
   # Fail-closed required-check roll-up preserving the exact check name.
   verify:
-    needs: [impact, build-core, rust-tests-shard-1, rust-tests-shard-2, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, publish-tlpack]
+    needs: [impact, build-core, rust-tests, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, publish-tlpack]
     if: always() && needs.impact.outputs.run_lean_build == 'true'
     name: Build turbo-lean & Self-Verify Lean 4 Proofs
     runs-on: ubuntu-latest
@@ -1055,8 +1055,7 @@ jobs:
           GITHUB_REF_FULL: ${{ github.ref }}
           GITHUB_REPO: ${{ github.repository }}
           RES_BUILD_CORE: ${{ needs.build-core.result }}
-          RES_RUST_SHARD_1: ${{ needs.rust-tests-shard-1.result }}
-          RES_RUST_SHARD_2: ${{ needs.rust-tests-shard-2.result }}
+          RES_RUST_TESTS: ${{ needs.rust-tests.result }}
           RES_LEAN_GATES: ${{ needs.lean-gates.result }}
           RES_SELF_VERIFY_CI: ${{ needs.self-verify-ci.result }}
           RES_SELF_VERIFY_PR: ${{ needs.self-verify-pr.result }}
@@ -1067,8 +1066,7 @@ jobs:
           FAILED=0
           for pair in \
             "build-core:${RES_BUILD_CORE}" \
-            "rust-tests-shard-1:${RES_RUST_SHARD_1}" \
-            "rust-tests-shard-2:${RES_RUST_SHARD_2}" \
+            "rust-tests:${RES_RUST_TESTS}" \
             "lean-gates:${RES_LEAN_GATES}" \
             "self-verify-ci:${RES_SELF_VERIFY_CI}" \
             "self-verify-pr:${RES_SELF_VERIFY_PR}" \
