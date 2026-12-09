@@ -34,6 +34,8 @@ with zipfile.ZipFile("build.zip") as archive, archive.open("turbo-lean") as sour
         shutil.copyfileobj(source, target)
     binary.chmod(0o755)
 PY
+    # Older Linux runners may have a different dynamic loader from the producer.
+    if ! "$OUTPUT_DIR/turbo-lean" --version >/dev/null; then rm -f "$OUTPUT_DIR/turbo-lean"; fi
   fi
 fi
 unset GH_TOKEN

@@ -112,6 +112,9 @@ pub enum CacheCommands {
         /// Write this file alongside the verified build artifact.
         #[arg(long)]
         out: PathBuf,
+        /// Also export a portable pack restricted to the same build scope.
+        #[arg(long)]
+        pack_out: Option<PathBuf>,
     },
     /// Export portable CAS bundle and upload to a rolling GitHub Pre-Release tag
     Push {
@@ -3195,9 +3198,16 @@ pub fn run_cache_command(
     command: CacheCommands,
 ) -> Result<()> {
     match command {
-        CacheCommands::Scope { project_dir, repo, out } => {
+        CacheCommands::Scope { project_dir, repo, out, pack_out } => {
             let lean_dir = resolve_lean_project_dir(&project_dir);
             let filter = current_tree_export_filter(store, &lean_dir)?;
+            if let Some(pack_out) = pack_out {
+                let (actions, _, _, _) = pack::export_pack_with_delta_and_signing_key(
+                    store, &pack_out, true, &HashSet::new(), &HashSet::new(), None,
+                    Some(&filter), None, None,
+                )?;
+                anyhow::ensure!(actions > 0, "No reachable portable actions to stage");
+            }
             let record = PublicationScope {
                 repo: resolve_canonical_repo(repo.as_deref(), &project_dir, None, true)?,
                 commit: git_stdout_trimmed(&project_dir, &["rev-parse", "HEAD"])?,
