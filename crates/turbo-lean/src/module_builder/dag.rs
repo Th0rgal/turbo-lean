@@ -3331,6 +3331,27 @@ pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: boo
     slot.get_or_insert(why);
     Ok(())
 }
+/// Whether a dependency package declares `name` as one of its own build targets: a custom
+/// `target`, a `lean_lib` or a `lean_exe`. turbo-lean builds none of these as a `needs`
+/// prerequisite, so a dependency's `needs` on one is recorded as unsupported on the needing
+/// library or executable (building one of *its* modules still fails closed) instead of
+/// rejecting the whole package. ProofWidgets (Mathlib v4.36.0) declares
+/// `lean_lib test where needs := #[ProofWidgets.Demos]`, which no dependent ever builds.
+/// The root package keeps failing closed on any such `needs`.
+pub(super) fn dep_declares_target(pkg: &PackageConfig, name: &str) -> bool {
+    dep_declared_target_names(pkg).iter().any(|t| t == name)
+}
+
+/// The names [`dep_declares_target`] accepts, snapshotted so a caller holding a mutable borrow of
+/// one of the package's targets can still consult them.
+pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
+    pkg.custom_targets
+        .iter()
+        .cloned()
+        .chain(pkg.libs.iter().map(|l| l.name.clone()))
+        .chain(pkg.exes.iter().map(|e| e.name.clone()))
+        .collect()
+}
 /// A `needs := [...]` in a `lakefile.toml` that actually names a target.
 ///
 /// Such a `needs` fails closed for *every* package, so its call sites pass `is_root_pkg = true`
@@ -6271,6 +6292,11 @@ pub(super) fn parse_lakefile_lean_inner(
                         }
                     },
                     DeclBlock::LeanLib { idx: lib_idx, .. } => {
+                        let declared_targets = if !is_root_pkg && key == "needs" {
+                            dep_declared_target_names(&pkg)
+                        } else {
+                            Vec::new()
+                        };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
                             "srcDir" => {
@@ -6316,13 +6342,20 @@ pub(super) fn parse_lakefile_lean_inner(
                                 for n in needs {
                                     if pkg.inputs.iter().any(|i| i.name == n) {
                                         input_needs.push(n);
-                                    } else if !is_root_pkg && pkg.custom_targets.contains(&n) {
+                                    } else if !is_root_pkg
+                                        && declared_targets.iter().any(|t| *t == n)
+                                    {
                                         custom_needs.push(n.clone());
                                         unsupported_lake_field(
                                             &mut lib.unsupported,
                                             is_root_pkg,
                                             format!(
-                                                "Unsupported `needs` custom target `{}` on library `{}` in {} at line {}",
+                                                "Unsupported `needs` {} `{}` on library `{}` in {} at line {}",
+                                                if pkg.custom_targets.contains(&n) {
+                                                    "custom target"
+                                                } else {
+                                                    "sibling target"
+                                                },
                                                 n,
                                                 lib.name,
                                                 lean_path.display(),
@@ -6406,6 +6439,11 @@ pub(super) fn parse_lakefile_lean_inner(
                         }
                     }
                     DeclBlock::LeanExe { idx: exe_idx, .. } => {
+                        let declared_targets = if !is_root_pkg && key == "needs" {
+                            dep_declared_target_names(&pkg)
+                        } else {
+                            Vec::new()
+                        };
                         let exe = &mut pkg.exes[exe_idx];
                         match key {
                             "exeName" => {
@@ -6443,13 +6481,20 @@ pub(super) fn parse_lakefile_lean_inner(
                                 for n in needs {
                                     if pkg.inputs.iter().any(|i| i.name == n) {
                                         input_needs.push(n);
-                                    } else if !is_root_pkg && pkg.custom_targets.contains(&n) {
+                                    } else if !is_root_pkg
+                                        && declared_targets.iter().any(|t| *t == n)
+                                    {
                                         custom_needs.push(n.clone());
                                         unsupported_lake_field(
                                             &mut exe.unsupported,
                                             is_root_pkg,
                                             format!(
-                                                "Unsupported `needs` custom target `{}` on executable `{}` in {} at line {}",
+                                                "Unsupported `needs` {} `{}` on executable `{}` in {} at line {}",
+                                                if pkg.custom_targets.contains(&n) {
+                                                    "custom target"
+                                                } else {
+                                                    "sibling target"
+                                                },
                                                 n,
                                                 exe.name,
                                                 lean_path.display(),
@@ -7341,7 +7386,7 @@ pub(super) fn finalize_package_config(
         .find_map(|l| {
             let need = l.needs.iter().find(|n| {
                 !pkg.inputs.iter().any(|i| &i.name == *n)
-                    && (is_root_pkg || !pkg.custom_targets.contains(n))
+                    && (is_root_pkg || !dep_declares_target(&pkg, n))
             })?;
             Some(("library", l.name.clone(), need.clone()))
         })
@@ -7349,7 +7394,7 @@ pub(super) fn finalize_package_config(
             pkg.exes.iter().find_map(|e| {
                 let need = e.needs.iter().find(|n| {
                     !pkg.inputs.iter().any(|i| &i.name == *n)
-                        && (is_root_pkg || !pkg.custom_targets.contains(n))
+                        && (is_root_pkg || !dep_declares_target(&pkg, n))
                 })?;
                 Some(("executable", e.name.clone(), need.clone()))
             })
