@@ -8,7 +8,30 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from stage import main
+from stage import main, pack_manifest
+
+
+class PortableManifestTest(unittest.TestCase):
+    def test_compressed_and_plain_headers_match(self):
+        manifest = {"actions": [], "replayed_oleans": []}
+        header = json.dumps(manifest).encode()
+        raw = b"TLPK\0\0\0\2" + struct.pack("<Q", len(header)) + header + bytes(2**20)
+        with tempfile.TemporaryDirectory() as temp:
+            pack = Path(temp, "fixture.tlpack")
+            pack.write_bytes(raw)
+            self.assertEqual(pack_manifest(pack), manifest)
+            compressed = subprocess.check_output(["zstd", "-qc"], input=raw)
+            self.assertLess(len(compressed), len(raw))
+            pack.write_bytes(compressed)
+            self.assertEqual(pack_manifest(pack), manifest)
+
+    def test_compressed_oversized_manifest_is_rejected(self):
+        raw = b"TLPK\0\0\0\3" + struct.pack("<Q", 2**40)
+        with tempfile.TemporaryDirectory() as temp:
+            pack = Path(temp, "fixture.tlpack")
+            pack.write_bytes(subprocess.check_output(["zstd", "-qc"], input=raw))
+            with self.assertRaisesRegex(ValueError, "manifest length"):
+                pack_manifest(pack)
 
 
 class SiblingScopeTest(unittest.TestCase):

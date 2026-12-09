@@ -3,19 +3,48 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
 
 
+def read_manifest(stream):
+    header = stream.read(16)
+    if len(header) != 16 or header[:8] not in (b"TLPK\0\0\0\2", b"TLPK\0\0\0\3"):
+        raise ValueError("Invalid portable pack header")
+    size, = struct.unpack_from("<Q", header, 8)
+    if size > 256 * 1024**2:
+        raise ValueError(f"Invalid pack manifest length: {size}")
+    data = stream.read(size)
+    if len(data) != size:
+        raise ValueError("Truncated portable pack manifest")
+    return json.loads(data)
+
+
+def pack_manifest(pack):
+    with pack.open("rb", buffering=0) as stream:
+        magic = stream.read(4)
+        stream.seek(0)
+        if magic != bytes.fromhex("28b52ffd"):
+            return read_manifest(stream)
+        # Match the producer's optional system-zstd wrapper. Only decompress the
+        # bounded manifest here; the publisher's import verifies all blob bytes.
+        system_path = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin:/run/current-system/sw/bin"
+        zstd = shutil.which("zstd", path=system_path)
+        if not zstd:
+            raise ValueError("Install zstd to stage a compressed portable pack")
+        with subprocess.Popen([zstd, "-qdc", "-M128MB"], stdin=stream, stdout=subprocess.PIPE) as decoder:
+            try:
+                return read_manifest(decoder.stdout)
+            finally:
+                decoder.stdout.close()
+                if decoder.poll() is None:
+                    decoder.terminate()
+
+
 def inventory(pack):
-    with pack.open("rb") as stream:
-        if stream.read(8) not in (b"TLPK\0\0\0\2", b"TLPK\0\0\0\3"):
-            raise ValueError(f"Unknown portable pack format: {pack}")
-        size, = struct.unpack("<Q", stream.read(8))
-        if size > 256 * 1024**2 or size + 16 > pack.stat().st_size:
-            raise ValueError(f"Invalid pack manifest length: {size}")
-        manifest = json.loads(stream.read(size))
+    manifest = pack_manifest(pack)
     actions = set()
     outputs = {}
     for action in manifest["actions"]:
