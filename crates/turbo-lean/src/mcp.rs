@@ -25,6 +25,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+#[path = "proof_state_diff.rs"]
+pub mod proof_state_diff;
+pub use proof_state_diff::*;
+
 /// Categorized wall-clock time breakdown across the verification pipeline.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BottleneckBreakdown {
@@ -1303,11 +1307,38 @@ pub fn compact_for_llm_with_proof_src(
             .and_then(|v| v.as_str())
             .unwrap_or("Unclassified")
             .to_string();
-        return serde_json::json!({
-            "ok": false, "kind": "cex", "decl": decl,
-            "triage": triage_class, "counterexample_triage": triage,
-            "witness": witness, "fix_hint": fix_hint, "ms": elapsed_ms,
-        });
+        let mut cex_obj = serde_json::Map::new();
+        cex_obj.insert("ok".to_string(), serde_json::json!(false));
+        cex_obj.insert("kind".to_string(), serde_json::json!("cex"));
+        cex_obj.insert("decl".to_string(), serde_json::json!(decl));
+        cex_obj.insert("triage".to_string(), serde_json::json!(triage_class));
+        cex_obj.insert("counterexample_triage".to_string(), triage);
+        cex_obj.insert("witness".to_string(), serde_json::json!(witness));
+        cex_obj.insert("fix_hint".to_string(), serde_json::json!(fix_hint));
+        if let Some(sh) = verbose.get("shrunk").and_then(|v| v.as_bool()) {
+            cex_obj.insert("shrunk".to_string(), serde_json::json!(sh));
+        }
+        if let Some(sms) = verbose.get("shrink_ms").and_then(|v| v.as_f64()) {
+            cex_obj.insert("shrink_ms".to_string(), serde_json::json!(sms));
+        }
+        if let Some(arr) = verbose.get("eval_trace").and_then(|v| v.as_array()) {
+            if !arr.is_empty() {
+                let compact_trace: Vec<String> = arr
+                    .iter()
+                    .take(8)
+                    .filter_map(|step| {
+                        let e = step.get("expr")?.as_str()?;
+                        let v = step.get("value")?.as_str()?;
+                        Some(format!("{e} => {v}"))
+                    })
+                    .collect();
+                if !compact_trace.is_empty() {
+                    cex_obj.insert("trace".to_string(), serde_json::json!(compact_trace));
+                }
+            }
+        }
+        cex_obj.insert("ms".to_string(), serde_json::json!(elapsed_ms));
+        return serde_json::Value::Object(cex_obj);
     }
 
     let explicitly_unverified = verbose.get("verified").and_then(|v| v.as_bool()) == Some(false)
@@ -1421,11 +1452,40 @@ pub fn execute_fast_check(
     compact: bool,
     project_dir: Option<&Path>,
 ) -> serde_json::Value {
+    execute_fast_check_with_options(
+        file,
+        decl,
+        stmt_src,
+        items,
+        backend,
+        compact,
+        project_dir,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_fast_check_with_options(
+    file: Option<&str>,
+    decl: Option<&str>,
+    stmt_src: Option<&str>,
+    items: Option<&[serde_json::Value]>,
+    backend: Option<&str>,
+    compact: bool,
+    project_dir: Option<&Path>,
+    n_states_opt: Option<u64>,
+    shrink_budget_ms_opt: Option<u64>,
+) -> serde_json::Value {
     let t0 = Instant::now();
     let backend_pref = backend.unwrap_or("auto");
     let decl_name = decl.unwrap_or("fastcheck_decl");
 
     let mut batch_pairs: Vec<(String, String)> = Vec::new();
+    let mut loaded_file_src: Option<String> = None;
+    let mut loaded_proj_root: Option<PathBuf> = None;
+    let mut loaded_resolved_path: Option<PathBuf> = None;
+
     if let Some(arr) = items {
         for (idx, item) in arr.iter().enumerate() {
             let d = item
@@ -1465,7 +1525,12 @@ pub fn execute_fast_check(
                         &proj_root,
                         &resolved_path,
                     ) {
-                        Ok(pairs) => batch_pairs = pairs,
+                        Ok(pairs) => {
+                            batch_pairs = pairs;
+                            loaded_file_src = Some(src_text);
+                            loaded_proj_root = Some(proj_root);
+                            loaded_resolved_path = Some(resolved_path);
+                        }
                         Err(e) => file_read_err = Some(format!("{:#}", e)),
                     }
                 }
@@ -1483,7 +1548,15 @@ pub fn execute_fast_check(
             "backend": backend_pref, "error": err_msg, "elapsed_ms": elapsed_ms,
         })
     } else if !batch_pairs.is_empty() {
-        crate::fast_check::cpu_fastcheck_batch(&batch_pairs).unwrap_or_else(|e| {
+        crate::fast_check::cpu_fastcheck_batch_with_options(
+            &batch_pairs,
+            loaded_file_src.as_deref(),
+            loaded_proj_root.as_deref().or(project_dir),
+            loaded_resolved_path.as_deref(),
+            n_states_opt,
+            shrink_budget_ms_opt,
+        )
+        .unwrap_or_else(|e| {
             serde_json::json!({ "status": "error", "ok": false, "verified": false, "decl": decl_name, "error": e.to_string() })
         })
     } else {
@@ -2017,6 +2090,26 @@ pub fn execute_mcp_agent_step(
     project_dir: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> serde_json::Value {
+    execute_mcp_agent_step_with_prior_goals(
+        file,
+        decl,
+        compact,
+        tpu,
+        project_dir,
+        cache_dir,
+        None,
+    )
+}
+
+pub fn execute_mcp_agent_step_with_prior_goals(
+    file: &Path,
+    decl: Option<&str>,
+    compact: bool,
+    tpu: bool,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    prior_goals: Option<&str>,
+) -> serde_json::Value {
     let t0 = Instant::now();
     let verbose = invoke_agent_step_json(file, decl, project_dir, cache_dir, tpu);
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
@@ -2040,8 +2133,42 @@ pub fn execute_mcp_agent_step(
     } else {
         None
     };
-    let verdict =
+    let mut verdict =
         StepVerdict::from_verbose_with_proof_src(verbose.clone(), fallback_proof_src.as_deref());
+
+    let eff_decl = decl.or_else(|| verdict.full.get("decl").and_then(|v| v.as_str()));
+    let current_goals_owned = verdict
+        .compact
+        .get("goals")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| raw_err.and_then(crate::check::extract_goal_state));
+    let state_diff_opt = record_and_diff_session_goals(
+        file,
+        eff_decl,
+        project_dir,
+        prior_goals,
+        current_goals_owned.as_deref(),
+        verdict.ok,
+    );
+    if let Some(ref ps_diff) = state_diff_opt {
+        if let Some(fobj) = verdict.full.as_object_mut() {
+            fobj.insert(
+                "proof_state_diff".to_string(),
+                serde_json::json!(ps_diff),
+            );
+            fobj.insert(
+                "proof_state_diff_compact".to_string(),
+                serde_json::json!(ps_diff.compact),
+            );
+        }
+        if let Some(cobj) = verdict.compact.as_object_mut() {
+            cobj.insert(
+                "proof_state_diff".to_string(),
+                serde_json::json!(ps_diff.compact),
+            );
+        }
+    }
     let compact_out = if compact {
         let mut out = verdict.to_compact_json();
         if let Some(obj) = out.as_object_mut() {
@@ -2175,6 +2302,17 @@ pub fn execute_mcp_audit_spec(
     decl: Option<&str>,
     project_dir: Option<&Path>,
 ) -> serde_json::Value {
+    execute_mcp_audit_spec_with_options(file, decl, project_dir, false, false, None)
+}
+
+pub fn execute_mcp_audit_spec_with_options(
+    file: &Path,
+    decl: Option<&str>,
+    project_dir: Option<&Path>,
+    kernel: bool,
+    proved_runs: bool,
+    trusted_manifest: Option<&Path>,
+) -> serde_json::Value {
     let t0 = Instant::now();
     // Decl-only calls with a per-request workspace must forward `project_dir`: resolve the
     // target through the project's spec surface (per-target resolution + project policy),
@@ -2229,11 +2367,14 @@ pub fn execute_mcp_audit_spec(
             "ms": elapsed_ms,
         });
     }
-    let val = crate::fast_check::audit_spec_file_or_source_in_project(
+    let val = crate::fast_check::audit_spec_file_or_source_in_project_with_proved_runs(
         &resolved_file,
         None,
         decl,
         project_dir,
+        kernel,
+        proved_runs,
+        trusted_manifest,
     );
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
     record_agent_call_telemetry(AgentCallTelemetry {
@@ -2739,6 +2880,20 @@ pub(crate) fn format_compact_candidate_failure_digest(
     candidate_src: Option<&str>,
     shard_start_line: usize,
 ) -> serde_json::Value {
+    format_compact_candidate_failure_digest_with_prior_goals(
+        cf,
+        candidate_src,
+        shard_start_line,
+        None,
+    )
+}
+
+pub(crate) fn format_compact_candidate_failure_digest_with_prior_goals(
+    cf: &crate::zygote::CandidateFailureDigest,
+    candidate_src: Option<&str>,
+    shard_start_line: usize,
+    prior_goals: Option<&str>,
+) -> serde_json::Value {
     let raw_err = cf.error.as_str();
     let summary = raw_err
         .lines()
@@ -2793,6 +2948,11 @@ pub(crate) fn format_compact_candidate_failure_digest(
         obj.insert("goal".to_string(), serde_json::json!(kept));
         if kept.len() < g.len() {
             obj.insert("goal_truncated".to_string(), serde_json::json!(true));
+        }
+        if let Some(prior) = prior_goals.filter(|s| !s.trim().is_empty()) {
+            if let Some(diff) = compute_proof_state_diff(prior, Some(&g)) {
+                obj.insert("goal_diff".to_string(), serde_json::json!(diff.compact));
+            }
         }
     }
     if !hints.is_empty() {
@@ -2968,6 +3128,29 @@ pub fn execute_mcp_try_candidates(
     timeout_ms: Option<u64>,
     project_dir: Option<&Path>,
     cache_dir: Option<&Path>,
+) -> serde_json::Value {
+    execute_mcp_try_candidates_with_prior_goals(
+        file,
+        decl,
+        candidates,
+        apply_winner,
+        timeout_ms,
+        project_dir,
+        cache_dir,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_mcp_try_candidates_with_prior_goals(
+    file: &Path,
+    decl: &str,
+    candidates: &[String],
+    apply_winner: bool,
+    timeout_ms: Option<u64>,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    prior_goals: Option<&str>,
 ) -> serde_json::Value {
     let t0 = Instant::now();
     let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
@@ -3208,10 +3391,11 @@ pub fn execute_mcp_try_candidates(
         for cf in &reply.candidate_failures {
             push_nm(&cf.near_miss_lemmas);
             let cand_src = candidates.get(cf.candidate_idx).map(String::as_str);
-            digests.push(format_compact_candidate_failure_digest(
+            digests.push(format_compact_candidate_failure_digest_with_prior_goals(
                 cf,
                 cand_src,
                 shard.start_line,
+                prior_goals,
             ));
         }
     } else {
@@ -4236,17 +4420,17 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
     use serde_json::json;
     json!({
         "tools": [
-            mcp_tool_schema("turbo_agent_step", "Stage 0 (CAS/hygiene) -> Stage 1 (TPU/LNIR Fast-Check + Vacuity Gate) -> Stage 2 (Zygote + Accelerators) surgical verification funnel with 4x-10x token compaction.", json!({"file":{"type":"string"},"decl":{"type":"string"},"compact":{"type":"boolean","default":true},"tpu":{"type":"boolean","default":true}}), &["file"]),
-            mcp_tool_schema("turbo_check_decl", "Check a single declaration or file in isolation with PrefixEnv sharding and compact diagnostics.", json!({"file":{"type":"string"},"decl":{"type":"string"},"project_dir":{"type":"string"},"compact":{"type":"boolean","default":true}}), &["file"]),
-            mcp_tool_schema("turbo_try_candidates", "Race up to 16 candidate proofs for a single declaration in parallel via CoW-forked Zygote workers without touching disk unless apply_winner=true and the winner passes full verification (0 sorryAx / 0 native_decide).", json!({"file":{"type":"string"},"decl":{"type":"string"},"candidates":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer"}}), &["file", "decl", "candidates"]),
+            mcp_tool_schema("turbo_agent_step", "Stage 0 (CAS/hygiene) -> Stage 1 (CPU Fast-Check + Vacuity Gate) -> Stage 2 (Zygote) surgical verification funnel with 4x-10x token compaction and compact `+`/`-`/`~` proof-state diffs.", json!({"file":{"type":"string"},"decl":{"type":"string"},"compact":{"type":"boolean","default":true},"tpu":{"type":"boolean","default":true},"prior_goals":{"type":"string"}}), &["file"]),
+            mcp_tool_schema("turbo_check_decl", "Check a single declaration or file in isolation with PrefixEnv sharding, compact diagnostics, and `+`/`-`/`~` proof-state diffs.", json!({"file":{"type":"string"},"decl":{"type":"string"},"project_dir":{"type":"string"},"compact":{"type":"boolean","default":true},"prior_goals":{"type":"string"}}), &["file"]),
+            mcp_tool_schema("turbo_try_candidates", "Race up to 16 candidate proofs for a single declaration in parallel via CoW-forked Zygote workers without touching disk unless apply_winner=true and the winner passes full verification (0 sorryAx / 0 native_decide).", json!({"file":{"type":"string"},"decl":{"type":"string"},"candidates":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer"},"prior_goals":{"type":"string"}}), &["file", "decl", "candidates"]),
             mcp_tool_schema("turbo_auto_close", "Race a curated parallel closer portfolio (rfl, simp, omega, grind, decide, bv_omega, simp_all, etc.) over CoW-forked Zygote workers under the unified RAM budget (<=4 forks), enforcing 0 sorryAx / 0 native_decide / 0 ofReduceNat / 0 trustCompiler / 0 custom axioms and strict progress re-verification.", json!({"file":{"type":"string"},"decl":{"type":"string"},"goal":{"type":"string"},"portfolio":{"type":"string","enum":["default","fast","arithmetic","deep","mathlib"],"default":"default"},"max_candidates":{"type":"integer","minimum":1,"maximum":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}), &["file", "decl"]),
             mcp_tool_schema("turbo_diagnose_file", "Diagnose all sorry and failing declarations in a Lean file in one parallel CoW-forked batch call. Diagnostic-only: always returns verified=false and never writes to CAS or verified-shard caches.", json!({"file":{"type":"string"},"only_sorry":{"type":"boolean","default":false},"include_passing":{"type":"boolean","default":false},"max_decls":{"type":"integer","default":64},"timeout_ms":{"type":"integer"}}), &["file"]),
-            mcp_tool_schema("turbo_fast_check", "Local multi-core CPU single-theorem or batch counterexample search with Lean-kernel witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"cpu"},"compact":{"type":"boolean","default":true}}), &[]),
-            mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing) & Tier 2 (unused private decls, horizontal packing) specification audit on a Lean file or declaration in < 1 ms.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false}}), &["file"]),
+            mcp_tool_schema("turbo_fast_check", "Local multi-core CPU single-theorem or batch counterexample search with typed generator synthesis, <50ms minimal counterexample trace shrinking, and Lean-kernel witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"cpu"},"compact":{"type":"boolean","default":true},"n_states":{"type":"integer"},"shrink_budget_ms":{"type":"integer"}}), &[]),
+            mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing), Tier 2 (unused private decls, horizontal packing), and optional `--kernel --proved-runs` executable reachability + `twins` lint + line-locked `TRUSTED.md` specification audit.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false},"kernel":{"type":"boolean","default":false},"proved_runs":{"type":"boolean","default":false},"trusted_manifest":{"type":"string"}}), &["file"]),
             mcp_tool_schema("turbo_pr_verify", "Git-aware incremental PR verifier: diffs against `--base` and verifies modified theorem proofs in isolation.", json!({"project_dir":{"type":"string","default":"."},"base":{"type":"string","default":"HEAD"},"mode":{"type":"string","default":"trusted"},"disallow_statement_changes":{"type":"boolean","default":false},"exclude":{"type":"array","items":{"type":"string"}}}), &[]),
             mcp_tool_schema("turbo_agent_analytics", "Read or reset the shared `/dev/shm` multi-agent telemetry, token-savings, and declaration bottleneck ledger.", json!({"reset":{"type":"boolean","default":false}}), &[]),
             mcp_tool_schema("pool.attach", "Attach a git worktree to the shared-RAM Copy-on-Write Zygote pool, warming one shared base worker per (toolchain_policy, base_label) and pre-forking a CoW child.", json!({"worktree":{"type":"string"},"lean_path":{"type":"string"}}), &["worktree"]),
-            mcp_tool_schema("pool.check", "Verify a Lean file or declaration inside an attached worktree via its CoW-forked child with verdict caching bound to (base_label, delta_label, policy_digest).", json!({"worktree":{"type":"string"},"file":{"type":"string"},"decl":{"type":"string"},"timeout_ms":{"type":"integer"}}), &["worktree", "file"]),
+            mcp_tool_schema("pool.check", "Verify a Lean file or declaration inside an attached worktree via its CoW-forked child with verdict caching bound to (base_label, delta_label, policy_digest) and compact `+`/`-`/`~` proof-state diffs.", json!({"worktree":{"type":"string"},"file":{"type":"string"},"decl":{"type":"string"},"timeout_ms":{"type":"integer"},"prior_goals":{"type":"string"}}), &["worktree", "file"]),
             mcp_tool_schema("pool.stats", "Return live CoW Zygote pool base count, active forks, /proc/<pid>/smaps_rollup shared/private RSS bytes, and p50/p95 warm check latency.", json!({}), &[]),
             mcp_tool_schema("pool.evict", "Evict a warmed CoW Zygote base or attached worktree (and its associated verdicts) by base_label, delta_label, worktree path, or '*'.", json!({"label":{"type":"string"}}), &["label"]),
         ]
@@ -4349,13 +4533,15 @@ pub fn handle_mcp_jsonrpc_request(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
                     let tpu = args.get("tpu").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let res = execute_mcp_agent_step(
+                    let prior_goals = args.get("prior_goals").and_then(|v| v.as_str());
+                    let res = execute_mcp_agent_step_with_prior_goals(
                         Path::new(file_str),
                         decl,
                         compact,
                         tpu,
                         project_dir,
                         cache_dir,
+                        prior_goals,
                     );
                     let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false)
                         && (res.get("kind").and_then(|v| v.as_str()) == Some("error")
@@ -4370,6 +4556,7 @@ pub fn handle_mcp_jsonrpc_request(
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
                     let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                    let prior_goals = args.get("prior_goals").and_then(|v| v.as_str());
                     let cands: Option<Vec<String>> = args
                         .get("candidates")
                         .and_then(|v| v.as_array())
@@ -4379,7 +4566,7 @@ pub fn handle_mcp_jsonrpc_request(
                                 .collect::<Option<Vec<String>>>()
                         });
                     let res = match cands {
-                        Some(list) => execute_mcp_try_candidates(
+                        Some(list) => execute_mcp_try_candidates_with_prior_goals(
                             Path::new(file_str),
                             decl,
                             &list,
@@ -4387,6 +4574,7 @@ pub fn handle_mcp_jsonrpc_request(
                             timeout_ms,
                             project_dir,
                             cache_dir,
+                            prior_goals,
                         ),
                         None => serde_json::json!({
                             "ok": false,
@@ -4504,13 +4692,15 @@ pub fn handle_mcp_jsonrpc_request(
                         .get("compact")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true);
+                    let n_states = args.get("n_states").and_then(|v| v.as_u64());
+                    let shrink_budget_ms = args.get("shrink_budget_ms").and_then(|v| v.as_u64());
                     let needs_isolated_policy = (file.is_some_and(|f| !f.trim().is_empty())
                         || project_dir.is_some())
                         && std::env::var_os("TURBO_LEAN_MCP_ISOLATED").is_none();
                     let res = if needs_isolated_policy {
                         invoke_mcp_fast_check_isolated(req, file, project_dir, cache_dir)
                             .unwrap_or_else(|| {
-                                execute_fast_check(
+                                execute_fast_check_with_options(
                                     file,
                                     decl,
                                     stmt_src,
@@ -4518,10 +4708,12 @@ pub fn handle_mcp_jsonrpc_request(
                                     backend,
                                     compact,
                                     project_dir,
+                                    n_states,
+                                    shrink_budget_ms,
                                 )
                             })
                     } else {
-                        execute_fast_check(
+                        execute_fast_check_with_options(
                             file,
                             decl,
                             stmt_src,
@@ -4529,6 +4721,8 @@ pub fn handle_mcp_jsonrpc_request(
                             backend,
                             compact,
                             project_dir,
+                            n_states,
+                            shrink_budget_ms,
                         )
                     };
                     let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false)
@@ -4543,11 +4737,32 @@ pub fn handle_mcp_jsonrpc_request(
                         .get("require_nonempty")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let kernel = args
+                        .get("kernel")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let proved_runs = args
+                        .get("proved_runs")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let trusted_manifest = args
+                        .get("trusted_manifest")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
                     let mut res = if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
                         invoke_mcp_fast_check_isolated(req, Some(file_str), project_dir, cache_dir)
                             .unwrap_or_else(|| serde_json::json!({"ok": false, "status": "error", "error": "Audit subprocess unavailable"}))
                     } else {
-                        execute_mcp_audit_spec(Path::new(file_str), decl, project_dir)
+                        execute_mcp_audit_spec_with_options(
+                            Path::new(file_str),
+                            decl,
+                            project_dir,
+                            kernel,
+                            proved_runs,
+                            trusted_manifest.as_deref(),
+                        )
                     };
                     crate::fast_check::apply_require_nonempty_to_audit_report(
                         &mut res,
@@ -4555,7 +4770,7 @@ pub fn handle_mcp_jsonrpc_request(
                     );
                     let err = res.get("status").and_then(|v| v.as_str()) == Some("error")
                         || res.get("verdict").and_then(|v| v.as_str()) == Some("error")
-                        || (require_nonempty
+                        || ((require_nonempty || kernel || proved_runs)
                             && res.get("ok").and_then(|v| v.as_bool()) == Some(false));
                     (res, err)
                 }
@@ -4720,6 +4935,7 @@ pub fn handle_mcp_jsonrpc_request(
                     let wt_str = args.get("worktree").and_then(|v| v.as_str()).unwrap_or("");
                     let file_str = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
                     let decl = args.get("decl").and_then(|v| v.as_str());
+                    let prior_goals = args.get("prior_goals").and_then(|v| v.as_str());
                     let timeout_ms = args
                         .get("timeout_ms")
                         .and_then(|v| v.as_u64())
@@ -4742,7 +4958,47 @@ pub fn handle_mcp_jsonrpc_request(
                             &std::collections::HashMap::new(),
                             timeout_ms,
                         ) {
-                            Ok(val) => {
+                            Ok(mut val) => {
+                                let step_ok = val.get("verified").and_then(|v| v.as_bool())
+                                    == Some(true)
+                                    || val.get("ok").and_then(|v| v.as_bool()) == Some(true);
+                                let cur_goals = val
+                                    .get("goals")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .or_else(|| {
+                                        val.get("errors")
+                                            .and_then(|v| v.as_array())
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|x| x.as_str())
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n")
+                                            })
+                                            .and_then(|joined| {
+                                                crate::check::extract_goal_state(&joined)
+                                            })
+                                    })
+                                    .or_else(|| {
+                                        val.get("error")
+                                            .and_then(|v| v.as_str())
+                                            .and_then(crate::check::extract_goal_state)
+                                    });
+                                if let Some(ps_diff) = record_and_diff_session_goals(
+                                    Path::new(file_str),
+                                    decl,
+                                    Some(Path::new(wt_str)),
+                                    prior_goals,
+                                    cur_goals.as_deref(),
+                                    step_ok,
+                                ) {
+                                    if let Some(obj) = val.as_object_mut() {
+                                        obj.insert(
+                                            "proof_state_diff".to_string(),
+                                            serde_json::json!(ps_diff.compact),
+                                        );
+                                    }
+                                }
                                 let is_err = val.get("status").and_then(|v| v.as_str())
                                     == Some("error");
                                 (val, is_err)
