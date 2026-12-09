@@ -963,7 +963,11 @@ def render_triage_comment(
 ) -> str:
     lines: list[str] = [
         STICKY_COMMENT_MARKER,
-        f"### `turbo-lean` Zero-Checkout PR Triage — `{decision.tier_label}`",
+        "### Automated PR triage",
+        "",
+        f"**Merge status** — {auto_merge_status}",
+        "",
+        "<details><summary>Classification and diff statistics</summary>",
         "",
         "| Signal | Verdict |",
         "| --- | --- |",
@@ -973,7 +977,8 @@ def render_triage_comment(
         f"| **`.lean` Signature Edits** | `{len(decision.signature_edits)}` |",
         f"| **Anti-Slop Flags** | `{len(decision.slop_flags)}` |",
         f"| **Active / Sibling Overlaps** | `{len(decision.roadmap_overlaps) + len(decision.sibling_overlaps)}` |",
-        f"| **Merge Routing** | {auto_merge_status} |",
+        "",
+        "</details>",
     ]
 
     if decision.policy_parse_error:
@@ -2029,6 +2034,10 @@ class PrTriageSelfTests(unittest.TestCase):
         # and a second run updates the bot comment idempotently!
         self.assertEqual(rep["comment_action"], "created")
         self.assertEqual(len(fake_gh.comments), 2)
+        posted = fake_gh.comments[-1]["body"]
+        self.assertTrue(posted.startswith(STICKY_COMMENT_MARKER))
+        self.assertIn(rep["merge_status"], posted.split("<details>", 1)[0])
+        self.assertIn("tier:docs-only", posted.split("<details>", 1)[1])
         rep2 = execute_live_pr_triage(
             fake_gh,
             repo="Th0rgal/turbo-lean",

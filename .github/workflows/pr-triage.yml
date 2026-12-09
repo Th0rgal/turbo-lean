@@ -1000,7 +1000,11 @@ jobs:
           ) -> str:
               lines: list[str] = [
                   STICKY_COMMENT_MARKER,
-                  f"### `turbo-lean` Zero-Checkout PR Triage — `{decision.tier_label}`",
+                  "### Automated PR triage",
+                  "",
+                  f"**Merge status** — {auto_merge_status}",
+                  "",
+                  "<details><summary>Classification and diff statistics</summary>",
                   "",
                   "| Signal | Verdict |",
                   "| --- | --- |",
@@ -1010,7 +1014,8 @@ jobs:
                   f"| **`.lean` Signature Edits** | `{len(decision.signature_edits)}` |",
                   f"| **Anti-Slop Flags** | `{len(decision.slop_flags)}` |",
                   f"| **Active / Sibling Overlaps** | `{len(decision.roadmap_overlaps) + len(decision.sibling_overlaps)}` |",
-                  f"| **Merge Routing** | {auto_merge_status} |",
+                  "",
+                  "</details>",
               ]
 
               if decision.policy_parse_error:
