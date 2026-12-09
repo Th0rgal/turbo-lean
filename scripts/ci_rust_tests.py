@@ -8,7 +8,15 @@ explicit `-- --test-threads=1`, and fails closed unless:
   2. The sum of executed tests (passed + ignored) across the parallel and serial
      buckets equals the exact count listed by `cargo test -- --list --format terse`.
 
+`--shard k/N` runs a deterministic, exactly-disjoint `k`-th slice of the whole
+workspace suite (`1 <= k <= N <= 16`). Every shard re-derives the *global*
+partition from ground-truth listings and asserts it is an exact disjoint cover,
+so no shard can silently drop or duplicate a test. Each shard also cross-checks
+its integration slice against per-binary listings, which keeps the fail-closed
+exact-count property when the integration binaries are spread over shards.
+
 Self-tests: `python3 scripts/ci_rust_tests.py --self-test`
+Dry run:     `python3 scripts/ci_rust_tests.py --shard 3/4 --plan`
 """
 
 from __future__ import annotations
@@ -116,34 +124,79 @@ def chunk_items(items: Sequence[str], batch_size: int) -> list[list[str]]:
     return [list(items[i : i + batch_size]) for i in range(0, len(items), batch_size)]
 
 
+MAX_SHARDS: int = 16
+
+
 def parse_shard_spec(raw: str | None) -> tuple[int, int] | None:
-    """Parse optional `--shard <idx>/<total>` (currently supports 1/2 and 2/2)."""
+    """Parse optional `--shard <idx>/<total>` (`1 <= idx <= total <= MAX_SHARDS`)."""
     if raw is None:
         return None
     parts = raw.strip().split("/")
     if len(parts) != 2 or not all(p.isdigit() for p in parts):
-        raise ValueError(f"Invalid --shard value {raw!r}: expected '1/2' or '2/2'")
+        raise ValueError(f"Invalid --shard value {raw!r}: expected 'k/N' (e.g. '1/2' or '3/4')")
     idx, total = int(parts[0]), int(parts[1])
-    if total != 2 or idx not in (1, 2):
-        raise ValueError(f"Unsupported --shard value {raw!r}: supported shards are '1/2' and '2/2'")
+    if not 1 <= idx <= total <= MAX_SHARDS:
+        raise ValueError(
+            f"Unsupported --shard value {raw!r}: expected 1 <= k <= N <= {MAX_SHARDS}"
+        )
     return idx, total
 
 
-def split_serial_bin_two_shards(serial_names: Sequence[str]) -> tuple[list[str], list[str]]:
-    """Deterministic disjoint 2-way split of `--bin turbo-lean` serial unit tests.
+def split_serial_bin_shards(serial_names: Sequence[str], total: int) -> list[list[str]]:
+    """Deterministic disjoint `total`-way split of `--bin turbo-lean` serial unit tests.
 
-    Interleaves across modules (`i % 3 != 2` -> shard 1 (~2/3), `i % 3 == 2` -> shard 2 (~1/3))
-    so shard 1 (2/3 serial unit + parallel unit) and shard 2 (1/3 serial unit + all integration
-    test binaries) balance closely in wall time while forming an exact disjoint cover.
+    Interleaves across modules (`i % total == k`) so every shard gets a
+    representative slice of every serial module and the shards form an exact
+    disjoint cover of `serial_names`.
     """
-    shard1: list[str] = []
-    shard2: list[str] = []
+    if total <= 0:
+        raise ValueError(f"total must be positive, got {total}")
+    shards: list[list[str]] = [[] for _ in range(total)]
     for i, name in enumerate(serial_names):
-        if i % 3 == 2:
-            shard2.append(name)
-        else:
-            shard1.append(name)
-    return shard1, shard2
+        shards[i % total].append(name)
+    return shards
+
+
+def assign_integration_shards(
+    parallel_bins: Sequence[str],
+    serial_bins: Sequence[str],
+    total: int,
+) -> list[list[tuple[bool, str]]]:
+    """Deterministic disjoint `total`-way split of the integration test binaries.
+
+    Returns per-shard lists of `(must_run_serially, target_name)`. Non-env-mutating
+    binaries interleave by index; the env-mutating ones are offset by one shard so
+    they spread over distinct shards whenever `total >= len(serial_bins)`.
+    """
+    if total <= 0:
+        raise ValueError(f"total must be positive, got {total}")
+    shards: list[list[tuple[bool, str]]] = [[] for _ in range(total)]
+    for i, target in enumerate(parallel_bins):
+        shards[i % total].append((False, target))
+    for i, target in enumerate(serial_bins):
+        shards[(i + 1) % total].append((True, target))
+    return shards
+
+
+def verify_shard_partition(
+    serial_shards: Sequence[Sequence[str]],
+    integration_shards: Sequence[Sequence[tuple[bool, str]]],
+    serial_names: Sequence[str],
+    integration_targets: Sequence[str],
+) -> None:
+    """Fail closed unless both shard partitions are exact disjoint covers."""
+    flat_serial = [n for s in serial_shards for n in s]
+    if len(flat_serial) != len(serial_names) or set(flat_serial) != set(serial_names):
+        raise RuntimeError(
+            "[ci_rust_tests] serial-unit shard partition is not an exact disjoint cover "
+            f"(assigned={len(flat_serial)}, listed={len(serial_names)})"
+        )
+    flat_int = [t for s in integration_shards for _, t in s]
+    if len(flat_int) != len(integration_targets) or set(flat_int) != set(integration_targets):
+        raise RuntimeError(
+            "[ci_rust_tests] integration shard partition is not an exact disjoint cover "
+            f"(assigned={len(flat_int)}, discovered={len(integration_targets)})"
+        )
 
 
 def self_and_ancestor_pids() -> set[int]:
@@ -295,12 +348,25 @@ def verify_exact_count(label: str, executed: int, expected: int) -> None:
         )
 
 
-def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
+def list_integration_test_counts(targets: Sequence[str], env: dict[str, str]) -> dict[str, int]:
+    """Return ground-truth listed test counts per integration test target."""
+    counts: dict[str, int] = {}
+    for target in targets:
+        out, _ = run_cmd(
+            ["cargo", "test", "--release", "--locked", "--test", target, "--", "--list", "--format", "terse"],
+            env=env,
+            label=f"list --test {target}",
+        )
+        counts[target] = len(parse_listed_tests(out))
+    return counts
+
+
+def run_suite(jobs: int, shard: tuple[int, int] | None = None, plan_only: bool = False) -> int:
     env = clean_env()
     overall_t0 = time.monotonic()
     shard_tag = f"shard {shard[0]}/{shard[1]}" if shard else "full"
 
-    # 1. Pre-compile all test targets once.
+    # 1. Pre-compile all test targets once (a no-op when `build-core` shipped prebuilt binaries).
     print(f"[ci_rust_tests] ({shard_tag}) Pre-compiling Rust test binaries (--release --locked --no-run)...", flush=True)
     _, build_s = run_cmd(
         ["cargo", "test", "--release", "--locked", "--no-run"],
@@ -334,35 +400,54 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
     expected_bin_total = len(bin_listed_names)
     expected_int_total = expected_workspace_total - expected_bin_total
     exp_bin_par, exp_bin_ser = partition_bin_test_names(bin_listed_names)
-    ser_shard1, ser_shard2 = split_serial_bin_two_shards(exp_bin_ser)
-    verify_exact_count("bin-unit:serial-shard-cover", len(ser_shard1) + len(ser_shard2), len(exp_bin_ser))
+
+    # Per-binary integration ground truth: every shard cross-checks its own slice against
+    # these counts, so spreading the binaries over shards keeps the exact-count property.
+    int_counts = list_integration_test_counts(integration_bins, env)
+    verify_exact_count("integration:listed-total", sum(int_counts.values()), expected_int_total)
 
     if shard is None:
         selected_serial = exp_bin_ser
         run_bin_parallel = True
-        run_integrations = True
+        selected_int: list[tuple[bool, str]] = [(False, b) for b in parallel_int_bins] + [
+            (True, b) for b in serial_int_bins
+        ]
         expected_shard_total = expected_workspace_total
-    elif shard == (1, 2):
-        selected_serial = ser_shard1
-        run_bin_parallel = True
-        run_integrations = False
-        expected_shard_total = len(ser_shard1) + len(exp_bin_par)
-    elif shard == (2, 2):
-        selected_serial = ser_shard2
-        run_bin_parallel = False
-        run_integrations = True
-        expected_shard_total = len(ser_shard2) + expected_int_total
+        shard_serial_sizes = [len(exp_bin_ser)]
     else:
-        raise RuntimeError(f"Unsupported shard: {shard}")
+        idx, total = shard
+        k = idx - 1
+        serial_shards = split_serial_bin_shards(exp_bin_ser, total)
+        integration_shards = assign_integration_shards(parallel_int_bins, serial_int_bins, total)
+        verify_shard_partition(serial_shards, integration_shards, exp_bin_ser, integration_bins)
+        selected_serial = serial_shards[k]
+        # The single parallel `--bin` bucket (one cargo invocation filtered by `--skip`)
+        # runs on the first shard; every other shard carries integration binaries instead.
+        run_bin_parallel = k == 0
+        selected_int = integration_shards[k]
+        expected_shard_total = (
+            len(selected_serial)
+            + (len(exp_bin_par) if run_bin_parallel else 0)
+            + sum(int_counts[t] for _, t in selected_int)
+        )
+        shard_serial_sizes = [len(s) for s in serial_shards]
+
+    sel_par_int = [t for serial, t in selected_int if not serial]
+    sel_ser_int = [t for serial, t in selected_int if serial]
 
     print(
         f"[ci_rust_tests] ({shard_tag}) Ground-truth listed tests: workspace={expected_workspace_total} "
         f"(bin={expected_bin_total}: {len(exp_bin_par)} parallel + {len(exp_bin_ser)} serial "
-        f"[s1={len(ser_shard1)}, s2={len(ser_shard2)}]; "
+        f"[per-shard serial={shard_serial_sizes}]; "
         f"integration={expected_int_total} across {len(parallel_int_bins)} parallel + {len(serial_int_bins)} serial; "
-        f"this shard expected={expected_shard_total})",
+        f"this shard: serial-bin={len(selected_serial)}, parallel-bin={len(exp_bin_par) if run_bin_parallel else 0}, "
+        f"integration={len(sel_par_int)} parallel + {len(sel_ser_int)} serial, expected={expected_shard_total})",
         flush=True,
     )
+
+    if plan_only:
+        print(f"[ci_rust_tests] ({shard_tag}) PLAN ONLY: no tests executed", flush=True)
+        return 0
 
     total_passed = 0
     total_ignored = 0
@@ -427,12 +512,12 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
         total_ignored += bp_ig
         print(f"  [parallel-bin] {bp_p} passed, {bp_ig} ignored ({bin_par_dt:.1f}s)", flush=True)
 
-    # 6. Run non-env-mutating integration test binaries in parallel across workers.
-    if run_integrations:
+    # 6. Run this shard's non-env-mutating integration test binaries in parallel across workers.
+    if selected_int:
         int_t0 = time.monotonic()
-        max_workers = max(1, min(jobs, len(parallel_int_bins))) if parallel_int_bins else 1
+        max_workers = max(1, min(jobs, len(sel_par_int))) if sel_par_int else 1
         print(
-            f"[ci_rust_tests] Running {len(parallel_int_bins)} non-env-mutating integration test binaries "
+            f"[ci_rust_tests] Running {len(sel_par_int)} non-env-mutating integration test binaries "
             f"across {max_workers} parallel workers...",
             flush=True,
         )
@@ -452,7 +537,7 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
         pre_pids = snapshot_user_pids()
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = [pool.submit(_run_int, t) for t in parallel_int_bins]
+                futs = [pool.submit(_run_int, t) for t in sel_par_int]
                 for fut in concurrent.futures.as_completed(futs):
                     target, p, ig, dt = fut.result()
                     int_passed += p
@@ -462,8 +547,8 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
             reap_new_test_orphans(pre_pids)
         print(f"[ci_rust_tests] Parallel integration bucket finished in {time.monotonic() - int_t0:.1f}s", flush=True)
 
-        # 7. Run env-mutating integration test binaries serially with --test-threads=1.
-        for target in serial_int_bins:
+        # 7. Run this shard's env-mutating integration test binaries serially with --test-threads=1.
+        for target in sel_ser_int:
             pre_pids = snapshot_user_pids()
             try:
                 out, dt = run_cmd(
@@ -480,7 +565,11 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
             int_ignored += ig
             print(f"  [serial-int] {target}: {p} passed, {ig} ignored ({dt:.1f}s)", flush=True)
 
-        verify_exact_count("integration:total", int_passed + int_ignored, expected_int_total)
+        verify_exact_count(
+            "integration:total",
+            int_passed + int_ignored,
+            sum(int_counts[t] for _, t in selected_int),
+        )
         total_passed += int_passed
         total_ignored += int_ignored
 
@@ -586,20 +675,62 @@ class CiRustTestsSelfTest(unittest.TestCase):
         self.assertTrue(SERIAL_INTEGRATION_TESTS.issubset(set(bins)))
         self.assertNotIn("support", bins)
 
-    def test_shard_spec_and_exact_two_way_serial_cover(self) -> None:
+    def test_shard_spec_and_k_way_serial_cover(self) -> None:
         self.assertIsNone(parse_shard_spec(None))
         self.assertEqual(parse_shard_spec("1/2"), (1, 2))
         self.assertEqual(parse_shard_spec("2/2"), (2, 2))
-        for bad in ("0/2", "3/2", "1/3", "abc", "1/2/3"):
+        self.assertEqual(parse_shard_spec("1/1"), (1, 1))
+        self.assertEqual(parse_shard_spec("4/4"), (4, 4))
+        self.assertEqual(parse_shard_spec(f"{MAX_SHARDS}/{MAX_SHARDS}"), (MAX_SHARDS, MAX_SHARDS))
+        self.assertEqual(parse_shard_spec("1/3"), (1, 3))
+        for bad in ("0/2", "3/2", "abc", "1/2/3", f"1/{MAX_SHARDS + 1}", "0/0", "2/1"):
             with self.assertRaises(ValueError):
                 parse_shard_spec(bad)
         names = [f"mod::t{i}" for i in range(829)]
-        s1, s2 = split_serial_bin_two_shards(names)
-        self.assertEqual(set(s1) & set(s2), set())
-        self.assertEqual(set(s1) | set(s2), set(names))
-        self.assertEqual(len(s1) + len(s2), 829)
-        self.assertEqual(len(s1), 553)
-        self.assertEqual(len(s2), 276)
+        for total in (1, 2, 3, 4, 8):
+            shards = split_serial_bin_shards(names, total)
+            self.assertEqual(len(shards), total)
+            flat = [n for s in shards for n in s]
+            self.assertEqual(set(flat), set(names))
+            self.assertEqual(len(flat), len(set(flat)))
+            self.assertEqual(sum(len(s) for s in shards), 829)
+            self.assertTrue(all(len(s) in (829 // total, 829 // total + 1) for s in shards))
+        with self.assertRaises(ValueError):
+            split_serial_bin_shards(names, 0)
+
+    def test_integration_shards_are_exact_disjoint_cover(self) -> None:
+        parallel = [f"par{i:02d}" for i in range(21)]
+        serial = ["daemon_lifecycle", "lean_option_policy", "pluggable_kernel_cli"]
+        for total in (1, 2, 3, 4, 8):
+            shards = assign_integration_shards(parallel, serial, total)
+            self.assertEqual(len(shards), total)
+            flat = [t for s in shards for _, t in s]
+            self.assertEqual(sorted(flat), sorted(parallel + serial))
+            self.assertEqual(len(flat), len(set(flat)))
+            serial_homes = [next(i for i, s in enumerate(shards) if (True, t) in s) for t in serial]
+            if total >= len(serial):
+                self.assertEqual(len(set(serial_homes)), len(serial))
+            for s in shards:
+                for must_serialize, target in s:
+                    self.assertEqual(must_serialize, target in serial)
+        with self.assertRaises(ValueError):
+            assign_integration_shards(parallel, serial, 0)
+
+    def test_verify_shard_partition_fails_closed(self) -> None:
+        serial = [f"mod::t{i}" for i in range(10)]
+        parallel = ["a", "b", "c"]
+        serial_int = ["s1"]
+        good_serial = split_serial_bin_shards(serial, 2)
+        good_int = assign_integration_shards(parallel, serial_int, 2)
+        verify_shard_partition(good_serial, good_int, serial, parallel + serial_int)
+        with self.assertRaises(RuntimeError):
+            verify_shard_partition(good_serial, good_int, serial + ["dropped"], parallel + serial_int)
+        with self.assertRaises(RuntimeError):
+            verify_shard_partition([[], []], good_int, serial, parallel + serial_int)
+        with self.assertRaises(RuntimeError):
+            verify_shard_partition(good_serial, [[], []], serial, parallel + serial_int)
+        with self.assertRaises(RuntimeError):
+            verify_shard_partition(good_serial, [[(False, "a"), (False, "a")], [(False, "b"), (True, "s1"), (False, "c")]], serial, parallel + serial_int)
 
     def test_clean_env_strips_global_rust_test_threads(self) -> None:
         old = os.environ.get("RUST_TEST_THREADS")
@@ -626,7 +757,15 @@ def main() -> int:
         "--shard",
         type=str,
         default=None,
-        help="Optional 2-way shard specifier ('1/2' or '2/2'); omit to run full workspace suite",
+        help=(
+            f"Optional shard specifier 'k/N' (1 <= k <= N <= {MAX_SHARDS}) running a deterministic "
+            "exact-disjoint slice of the workspace suite; omit to run the full suite"
+        ),
+    )
+    ap.add_argument(
+        "--plan",
+        action="store_true",
+        help="Print the resolved shard partition and expected counts, then exit without running tests",
     )
     args = ap.parse_args()
     if args.self_test:
@@ -634,7 +773,7 @@ def main() -> int:
             unittest.defaultTestLoader.loadTestsFromTestCase(CiRustTestsSelfTest)
         )
         return 0 if res.wasSuccessful() else 1
-    return run_suite(args.jobs, shard=parse_shard_spec(args.shard))
+    return run_suite(args.jobs, shard=parse_shard_spec(args.shard), plan_only=args.plan)
 
 
 if __name__ == "__main__":
