@@ -7648,19 +7648,21 @@ pub(crate) fn fold_materialized_recipe_config_digests<'a>(
 ) -> String {
     let mut pkgs: Vec<&mut PackageConfig> = pkgs.collect();
     if is_untrusted {
-        let has_dynamic_extern = pkgs
-            .iter()
-            .any(|p| p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
+        let has_dynamic_extern = pkgs.iter().any(|p| {
+            pkg_extern_libs_reach_elaboration(p)
+                && p.extern_libs.iter().any(|e| e.is_dynamic_recipe)
+        });
         if !has_dynamic_extern {
             return base_canonical_config_digest.to_string();
         }
         let mut workspace = blake3::Hasher::new();
         workspace.update(b"turbo-lean-untrusted-extern-libs-v1\n");
         for pkg in pkgs.iter_mut() {
+            let reaches_elaboration = pkg_extern_libs_reach_elaboration(pkg);
             let dyn_exts: Vec<(&str, Option<&str>)> = pkg
                 .extern_libs
                 .iter()
-                .filter(|e| e.is_dynamic_recipe)
+                .filter(|e| reaches_elaboration && e.is_dynamic_recipe)
                 .map(|e| (e.name.as_str(), e.static_artifact_blake3.as_deref()))
                 .collect();
             if dyn_exts.is_empty() {
@@ -7698,14 +7700,14 @@ pub(crate) fn fold_materialized_recipe_config_digests<'a>(
     }
     if pkgs
         .iter()
-        .all(|p| required_lake_recipe_names(root_pkg_root, p, is_untrusted).is_empty())
+        .all(|p| folded_lake_recipe_names(root_pkg_root, p, is_untrusted).is_empty())
     {
         return base_canonical_config_digest.to_string();
     }
     let mut workspace = blake3::Hasher::new();
     workspace.update(b"turbo-lean-lake-recipes-v1\n");
     for pkg in pkgs.iter_mut() {
-        let names = required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
+        let names = folded_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
         if names.is_empty() {
             continue;
         }
@@ -10255,6 +10257,28 @@ pub(crate) fn seed_materialized_lake_recipes_into_snapshot_pkg(
     Ok(())
 }
 
+/// Lean loads a package's `extern_lib` archives only through `precompileModules` shared
+/// libraries. Otherwise the archive is linked into executables and cannot change an `.olean`,
+/// `.ilean` or `.c`, so module keys must not depend on its bytes: they differ between C
+/// compilers, and between a trusted Lake recipe build and an untrusted prebuilt archive.
+pub(crate) fn pkg_extern_libs_reach_elaboration(pkg: &PackageConfig) -> bool {
+    pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true))
+}
+
+/// The materialized recipes whose bytes can reach module elaboration, and are therefore folded
+/// into package config digests (and so into module keys).
+fn folded_lake_recipe_names(
+    root_pkg_root: &Path,
+    pkg: &PackageConfig,
+    is_untrusted: bool,
+) -> Vec<String> {
+    let mut names = required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
+    if !pkg_extern_libs_reach_elaboration(pkg) {
+        names.retain(|n| !pkg.extern_libs.iter().any(|e| &e.name == n));
+    }
+    names
+}
+
 pub(crate) fn required_lake_recipe_names(
     root_pkg_root: &Path,
     pkg: &PackageConfig,
@@ -10263,8 +10287,7 @@ pub(crate) fn required_lake_recipe_names(
     if is_untrusted {
         return Vec::new();
     }
-    let pkg_has_precompile =
-        pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true));
+    let pkg_has_precompile = pkg_extern_libs_reach_elaboration(pkg);
     let materialize_custom_targets = pkg.pkg_root == root_pkg_root || pkg_has_precompile;
     pkg.custom_targets
         .iter()
@@ -10751,9 +10774,10 @@ fn write_persistent_lake_mat(
 pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) -> Result<ProjectConfig> {
     let root_pkg_root = cfg.root_pkg.pkg_root.clone();
     let needs_untrusted_extern_fold = is_untrusted
-        && std::iter::once(&cfg.root_pkg)
-            .chain(&cfg.dep_pkgs)
-            .any(|p| p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
+        && std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs).any(|p| {
+            pkg_extern_libs_reach_elaboration(p)
+                && p.extern_libs.iter().any(|e| e.is_dynamic_recipe)
+        });
     if !needs_untrusted_extern_fold
         && std::iter::once(&cfg.root_pkg)
             .chain(&cfg.dep_pkgs)

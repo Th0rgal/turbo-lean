@@ -25913,18 +25913,19 @@ end ParityNs
                 Ok((base_tag, cur_tag, files_changed))
             };
 
-            // Verify fold_materialized_recipe_config_digests really mutated sibling dep digests.
+            // `evmyul` does not precompile, so its archive is link-time only and the workspace
+            // recipe fold leaves every package digest unchanged.
             crate::module_builder::reset_lake_inputs_tag_memo();
             let cur_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
-            for name in ["plainlib", "widgetlib"] {
+            for name in ["evmyul", "plainlib", "widgetlib"] {
                 let dep = cur_cfg
                     .dep_pkgs
                     .iter()
                     .find(|d| d.name == name)
                     .with_context(|| format!("missing dep {name}"))?;
-                assert_ne!(
+                assert_eq!(
                     dep.config_digest, dep.pre_recipe_config_digest,
-                    "expected workspace recipe fold to mutate `{name}.config_digest`"
+                    "a link-time archive must not change `{name}.config_digest`"
                 );
             }
 
