@@ -43,12 +43,13 @@ SERIAL_INTEGRATION_TESTS: frozenset[str] = frozenset({
 # vars or explicitly rely on serial execution (`matryoshka::`).
 # Passed verbatim to `-- --skip <p>` (parallel pass) and `-- <p> ... --test-threads=1`
 # (serial pass), forming an exact mathematical partition of `--bin turbo-lean`.
+# Note: `audit_spec` is mounted at `fast_check::audit_spec`, so `"fast_check::"`
+# covers all `fast_check::*` and `fast_check::audit_spec::*` tests without redundancy.
 BIN_SERIAL_FILTERS: tuple[str, ...] = (
-    "audit_spec::",
     "check::",
     "db::",
     "global_cli_flag_tests::",
-    "gpu_fastcheck::",
+    "fast_check::",
     "invocation_receipt_tests::",
     "lake_build::",
     "matryoshka::",
@@ -62,7 +63,6 @@ BIN_SERIAL_FILTERS: tuple[str, ...] = (
     "server::",
     "shm_cache::",
     "splitter::",
-    "superopt_evolve::",
     "trusted_tools::",
     "zygote::budget::",
     "zygote::closure::",
@@ -499,7 +499,7 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
 class CiRustTestsSelfTest(unittest.TestCase):
     def test_partition_is_exact_disjoint_cover(self) -> None:
         sample = [
-            "accelerators::tests::t1",
+            "phase_timing::tests::t1",
             "c_abi::tests::t2",
             "kernel::tests::t3",
             "module_builder::dag::tests::t4",
@@ -510,16 +510,27 @@ class CiRustTestsSelfTest(unittest.TestCase):
             "zygote::worker::pool_queue_tests::t9",
             "zygote::tests::t10",
             "matryoshka::tests::t11",
+            "fast_check::audit_spec::tests::t12",
+            "fast_check::s6_agent_ux_tests::t13",
         ]
         par, ser = partition_bin_test_names(sample)
         self.assertEqual(set(par) & set(ser), set())
         self.assertEqual(set(par) | set(ser), set(sample))
-        self.assertIn("accelerators::tests::t1", par)
+        self.assertIn("phase_timing::tests::t1", par)
         self.assertIn("module_builder::dag::tests::t4", par)
         self.assertIn("zygote::worker::pool_queue_tests::t9", par)
         self.assertIn("pr_verify::pr_verify_tests::t6", ser)
         self.assertIn("invocation_receipt_tests::t7", ser)
         self.assertIn("matryoshka::tests::t11", ser)
+        self.assertIn("fast_check::audit_spec::tests::t12", ser)
+        self.assertIn("fast_check::s6_agent_ux_tests::t13", ser)
+        for i, p in enumerate(BIN_SERIAL_FILTERS):
+            for j, q in enumerate(BIN_SERIAL_FILTERS):
+                if i != j:
+                    self.assertFalse(
+                        q.startswith(p) or f"::{p}" in q,
+                        f"Redundant BIN_SERIAL_FILTERS module prefix: {p!r} covered by/covers {q!r}",
+                    )
 
     def test_count_mismatch_fails_closed(self) -> None:
         verify_exact_count("ok", 10, 10)

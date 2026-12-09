@@ -1528,7 +1528,7 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
         !hygiene.has_checking_weakening_option
     } else {
-        !hygiene.has_checking_weakening
+        !hygiene.effective_has_checking_weakening()
     };
     let no_forbidden_proof_tokens = sorry_ok
         && axiom_ok
@@ -3276,14 +3276,23 @@ pub(super) fn read_only_package_rebuild_error(
     node: &ModuleNode,
     what: &str,
 ) -> anyhow::Error {
+    let diag = if !node.olean_path.is_file() {
+        "missing `.olean`"
+    } else if !node.olean_path.with_extension("trace").is_file() {
+        "missing Lake `.trace`"
+    } else if node.needs_c && !node.c_path.is_file() {
+        "missing `.c` sidecar required by native/executable target"
+    } else {
+        "source, sidecar, or trace/manifest digest mismatch"
+    };
     if node.pkg_root.starts_with(canon_project_dir) {
         anyhow::anyhow!(
-            "Worktree opt-out prevents {what} `{}`; build with Lake first",
+            "Worktree opt-out prevents {what} `{}` ({diag}); build with Lake first",
             node.module_name
         )
     } else {
         anyhow::anyhow!(
-            "Dependency `{}` at `{}` is outside this project, so turbo-lean never compiles or publishes into it, and its module `{}` is stale or unbuilt: run `lake build {}` in `{}` first",
+            "Dependency `{}` at `{}` is outside this project, so turbo-lean never compiles or publishes into it, and its module `{}` is stale or unbuilt: run `lake build {}` in `{}` first ({diag})",
             node.pkg_name,
             node.pkg_root.display(),
             node.module_name,
@@ -4589,7 +4598,7 @@ pub struct HydrateTracesReport {
     pub elapsed_ms: u128,
 }
 
-pub(super) fn discover_all_package_module_specs(
+pub(crate) fn discover_all_package_module_specs(
     pkg: &PackageConfig,
     is_root_pkg: bool,
 ) -> Vec<DiscoveredModuleSpec> {
@@ -4605,6 +4614,22 @@ pub(super) fn discover_all_package_module_specs(
         if globs.is_empty() {
             for r in &lib.roots {
                 globs.push(GlobSpec::One(r.clone()));
+            }
+        }
+        // Mirror `lib_can_build_module` (`LeanLib.isBuildableModule`): any submodule under a root
+        // selected by `lib.globs` is buildable by this library even when `globs` defaulted to
+        // `Glob.one root` (e.g. `[[lean_lib]] name = "Aesop"` without explicit `globs`).
+        for r in &lib.roots {
+            let root_selected = globs.iter().any(|g| match g {
+                GlobSpec::One(x) => r == x,
+                GlobSpec::Submodules(p) => r.starts_with(&format!("{p}.")),
+                GlobSpec::AndSubmodules(p) => r == p || r.starts_with(&format!("{p}.")),
+            });
+            if root_selected {
+                let root_and_sub = GlobSpec::AndSubmodules(r.clone());
+                if !globs.contains(&root_and_sub) {
+                    globs.push(root_and_sub);
+                }
             }
         }
         for g in &globs {
@@ -8269,7 +8294,7 @@ pub fn build_cone_export_filter(
                 crate::splitter::TRUSTED_PURE_ELAB_ENV,
             ),
         ] {
-            let joined = crate::accelerators::toml_string_array(&toml_txt, sec, field)
+            let joined = crate::shm_cache::toml_string_array(&toml_txt, sec, field)
                 .map(|xs| xs.join(","));
             set_if_unset(env_key, joined);
         }

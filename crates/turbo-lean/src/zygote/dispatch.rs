@@ -3710,7 +3710,7 @@ fn resolve_cow_pool_effective_policy(
             let caller_val = policy.get(env_key).map(String::as_str).unwrap_or("");
             if caller_val.is_empty() {
                 if let Some(cfg_items) =
-                    crate::accelerators::toml_string_array(&config_text, section, "allow")
+                    crate::shm_cache::toml_string_array(&config_text, section, "allow")
                 {
                     let merged = normalize_cow_policy_csv(cfg_items);
                     if !merged.is_empty() {
@@ -3720,7 +3720,45 @@ fn resolve_cow_pool_effective_policy(
             }
         }
     }
+    let mut allow_macro_cmd_active = false;
+    if !strict_standard {
+        let caller_macro = env_vars
+            .get(crate::splitter::ALLOW_MACRO_CMD_ENV)
+            .cloned()
+            .or_else(|| {
+                if crate::zygote::has_inbound_mcp_policy()
+                    || std::env::var(crate::splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV).as_deref()
+                        != Ok("1")
+                {
+                    crate::zygote::inbound_setting(crate::splitter::ALLOW_MACRO_CMD_ENV)
+                } else {
+                    None
+                }
+            });
+        allow_macro_cmd_active = match caller_macro {
+            Some(v) if !v.trim().is_empty() => {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true")
+            }
+            _ => {
+                !config_text.is_empty()
+                    && crate::shm_cache::toml_value(&config_text, "hygiene", "allow_macro_cmd")
+                        .map(|v| crate::shm_cache::unquote_toml_scalar(&v))
+                        .is_some_and(|v| {
+                            matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1")
+                        })
+            }
+        };
+        if allow_macro_cmd_active {
+            policy.insert(
+                crate::splitter::ALLOW_MACRO_CMD_ENV.to_string(),
+                "1".to_string(),
+            );
+        }
+    }
     let mut effective_env = env_vars.clone();
+    if !allow_macro_cmd_active {
+        effective_env.remove(crate::splitter::ALLOW_MACRO_CMD_ENV);
+    }
     for (k, v) in &policy {
         effective_env.insert(k.clone(), v.clone());
     }
@@ -4011,6 +4049,8 @@ struct ScannedOleanModule {
     olean_hash: String,
     olean_mtime_ns: i128,
     deps: Vec<String>,
+    import_specs: Vec<crate::module_builder::ParsedImport>,
+    is_module: bool,
     lean_source_path: Option<PathBuf>,
 }
 
@@ -4068,6 +4108,9 @@ fn scan_worktree_modules_and_sources(
                 }
             }
             let lean_source_path = module_name_to_lean_path(&mod_name, src_roots);
+            let (import_specs, is_module) = olean_entry
+                .parsed_imports
+                .unwrap_or_else(|| (Vec::new(), false));
             modules.insert(
                 mod_name,
                 ScannedOleanModule {
@@ -4075,6 +4118,8 @@ fn scan_worktree_modules_and_sources(
                     olean_hash,
                     olean_mtime_ns,
                     deps: olean_entry.deps.unwrap_or_default(),
+                    import_specs,
+                    is_module,
                     lean_source_path,
                 },
             );
@@ -4146,12 +4191,25 @@ fn minimal_root_imports_csv(
         // `line.trimAscii` would strip along with the leading `\t`).
         return "Init".to_string();
     }
+    let all_base_are_export_modules = base_modules.iter().all(|m| {
+        all_modules.get(m).is_some_and(|info| {
+            info.is_module && info.import_specs.iter().all(|s| !s.import_all)
+        })
+    });
     let mut imported_by_base = std::collections::HashSet::new();
     for m in base_modules {
         if let Some(info) = all_modules.get(m) {
-            for dep in &info.deps {
-                if base_modules.contains(dep) {
-                    imported_by_base.insert(dep.as_str());
+            if all_base_are_export_modules {
+                for spec in &info.import_specs {
+                    if spec.is_exported && !spec.is_meta && base_modules.contains(&spec.module) {
+                        imported_by_base.insert(spec.module.as_str());
+                    }
+                }
+            } else {
+                for dep in &info.deps {
+                    if base_modules.contains(dep) {
+                        imported_by_base.insert(dep.as_str());
+                    }
                 }
             }
         }
@@ -4165,7 +4223,17 @@ fn minimal_root_imports_csv(
         roots = base_modules.iter().cloned().collect();
     }
     roots.sort();
-    coalesce_proofkit_imports(&roots.join(","), effective_lean_path)
+    if all_base_are_export_modules {
+        let mut entries = vec![
+            "__MODULE__".to_string(),
+            "p@Init".to_string(),
+            "pm@Init".to_string(),
+        ];
+        entries.extend(roots.into_iter().map(|r| format!("p@{r}")));
+        entries.join(",")
+    } else {
+        coalesce_proofkit_imports(&roots.join(","), effective_lean_path)
+    }
 }
 
 fn compute_delta_hashes(
@@ -5972,9 +6040,23 @@ fn cow_pool_check_impl(
         canon_wt.display().to_string(),
     );
 
+    let base_is_export_module = base_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__");
+    let target_is_export_only_module = raw_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__")
+        && raw_imports_csv
+            .split(',')
+            .filter_map(parse_zygote_import_entry)
+            .all(|(m, is_pub, _, imp_all)| {
+                !imp_all && (is_pub || !base_module_hashes.contains_key(&m))
+            });
+    let cow_visibility_compatible = !base_is_export_module || target_is_export_only_module;
     let can_use_cow_fork = cfg!(target_os = "linux")
         && delta_imports.is_empty()
         && !uses_prelude
+        && cow_visibility_compatible
         && base_entry_opt.is_some();
 
     let (mut reply, used_cow_fork) = if can_use_cow_fork {

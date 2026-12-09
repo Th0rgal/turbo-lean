@@ -730,6 +730,245 @@ pub fn default_max_shm_bytes() -> u64 {
         .saturating_mul(1024 * 1024)
 }
 
+/// Raw value of `key` (an array may span lines) in the `[section]` table of a simple TOML file.
+pub(crate) fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let header = format!("[{}]", section);
+    let mut found = None;
+    for_each_toml_entry(text, |sec, k, v| {
+        if found.is_none() && sec == header && k == key {
+            found = Some(v.to_string());
+        }
+    });
+    found
+}
+
+pub(crate) fn toml_string_array(text: &str, section: &str, key: &str) -> Option<Vec<String>> {
+    toml_value(text, section, key).map(|v| parse_relaxed_toml_string_array(&v))
+}
+
+pub fn is_excluded_core_constant(c: &str) -> bool {
+    let t = c.trim();
+    if t.is_empty() || t.starts_with('_') {
+        return true;
+    }
+    if matches!(
+        t,
+        "Eq" | "Eq.refl"
+            | "Eq.ndrec"
+            | "Eq.rec"
+            | "Eq.symm"
+            | "Eq.trans"
+            | "True"
+            | "True.intro"
+            | "False"
+            | "False.elim"
+            | "Nat"
+            | "Bool"
+            | "Bool.true"
+            | "Bool.false"
+            | "And"
+            | "Or"
+            | "Not"
+            | "Iff"
+            | "propext"
+            | "Quot.sound"
+            | "Quot.lift"
+            | "Quot.mk"
+            | "Classical.choice"
+            | "congrArg"
+            | "congrFun"
+            | "congrFun'"
+            | "congr"
+            | " rfl"
+            | "rfl"
+            | "id"
+            | "Function.comp"
+            | "HAdd.hAdd"
+            | "instHAdd"
+            | "instAddNat"
+            | "HMul.hMul"
+            | "instHMul"
+            | "instMulNat"
+            | "OfNat.ofNat"
+            | "instOfNatNat"
+            | "of_eq_true"
+            | "eq_self"
+    ) {
+        return true;
+    }
+    [
+        ".rec",
+        ".recOn",
+        ".casesOn",
+        ".ndrec",
+        ".noConfusion",
+        ".noConfusionType",
+    ]
+    .iter()
+    .any(|sfx| t.ends_with(sfx))
+}
+
+fn normalize_stmt_for_distill(stmt_src: &str) -> String {
+    let stripped = crate::splitter::strip_lean_comments(stmt_src);
+    let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed
+        .strip_prefix(": ")
+        .or_else(|| collapsed.strip_prefix(':'))
+        .unwrap_or(&collapsed)
+        .trim()
+        .to_string()
+}
+
+fn distilled_hint_keys(decl_name: &str, stmt_src: &str) -> Vec<String> {
+    let norm_decl = decl_name.trim();
+    let norm_stmt = normalize_stmt_for_distill(stmt_src);
+    let make_key = |d: &str| -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(d.as_bytes());
+        hasher.update(norm_stmt.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    };
+    let mut keys = vec![make_key(norm_decl)];
+    if let Some(short) = norm_decl.rsplit('.').next() {
+        if short != norm_decl && !short.is_empty() {
+            keys.push(make_key(short));
+        }
+    }
+    keys
+}
+
+fn distilled_hints_shm_path() -> PathBuf {
+    staging_shm_dir().join("distilled_hints.json")
+}
+
+fn distilled_hints_disk_path() -> Option<PathBuf> {
+    configured_cache_root_env().map(|p| p.join("distilled_hints.json"))
+}
+
+pub fn record_distilled_constants(decl_name: &str, stmt_src: &str, used_constants: &[String]) {
+    let mut cleaned: Vec<String> = Vec::new();
+    for raw in used_constants {
+        let c = raw.trim();
+        if !c.is_empty() && !cleaned.iter().any(|existing| existing == c) {
+            cleaned.push(c.to_string());
+        }
+    }
+    if cleaned.is_empty() || decl_name.trim().is_empty() {
+        return;
+    }
+
+    let keys = distilled_hint_keys(decl_name, stmt_src);
+    let shm_path = distilled_hints_shm_path();
+    let mut map: std::collections::BTreeMap<String, Vec<String>> = fs::read(&shm_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    if map.len() > 4096 {
+        map.clear();
+    }
+    for k in keys {
+        map.insert(k, cleaned.clone());
+    }
+
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        let _ = atomic_write_shm(&shm_path, &bytes);
+        if let Some(disk_path) = distilled_hints_disk_path() {
+            let _ = atomic_write_shm(&disk_path, &bytes);
+        }
+    }
+}
+
+pub fn lookup_distilled_constants(decl_name: &str, stmt_src: &str) -> Vec<String> {
+    if decl_name.trim().is_empty() {
+        return Vec::new();
+    }
+    let keys = distilled_hint_keys(decl_name, stmt_src);
+    for path in [
+        Some(distilled_hints_shm_path()),
+        distilled_hints_disk_path(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(map) = fs::read(&path).ok().and_then(|b| {
+            serde_json::from_slice::<std::collections::BTreeMap<String, Vec<String>>>(&b).ok()
+        }) {
+            for k in &keys {
+                if let Some(v) = map.get(k).filter(|v| !v.is_empty()) {
+                    return v.clone();
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn distilled_nodes_shm_path() -> PathBuf {
+    crate::zygote::OneShotGuard::persistent_staging_dir().join("distilled_proof_nodes.json")
+}
+
+fn distilled_nodes_disk_path() -> Option<PathBuf> {
+    configured_cache_root_env().map(|p| p.join("distilled_proof_nodes.json"))
+}
+
+pub fn record_distilled_proof_term_nodes(
+    project_dir: &Path,
+    decl_name: &str,
+    stmt_src: &str,
+    proof_term_nodes: u64,
+) {
+    if proof_term_nodes == 0
+        || decl_name.trim().is_empty()
+        || !crate::mcp::resolve_telemetry_policy(Some(project_dir)).enabled
+    {
+        return;
+    }
+    let keys = distilled_hint_keys(decl_name, stmt_src);
+    let shm_path = distilled_nodes_shm_path();
+    let mut map: std::collections::BTreeMap<String, u64> = fs::read(&shm_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if map.len() > 4096 {
+        map.clear();
+    }
+    for k in keys {
+        map.insert(k, proof_term_nodes);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        let _ = atomic_write_shm(&shm_path, &bytes);
+        if let Some(disk_path) = distilled_nodes_disk_path() {
+            let _ = atomic_write_shm(&disk_path, &bytes);
+        }
+    }
+}
+
+pub fn lookup_distilled_proof_term_nodes(decl_name: &str, stmt_src: &str) -> Option<u64> {
+    if decl_name.trim().is_empty() {
+        return None;
+    }
+    let keys = distilled_hint_keys(decl_name, stmt_src);
+    for path in [
+        Some(distilled_nodes_shm_path()),
+        distilled_nodes_disk_path(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(map) = fs::read(&path).ok().and_then(|b| {
+            serde_json::from_slice::<std::collections::BTreeMap<String, u64>>(&b).ok()
+        }) {
+            for k in &keys {
+                if let Some(&v) = map.get(k).filter(|&&v| v > 0) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn stage_unique_tmp_path(target: &Path) -> std::io::Result<PathBuf> {
     stage_unique_tmp_path_ext(target, "tmp")
 }
@@ -5905,6 +6144,13 @@ mod tests {
             let dep_ilean = proj.join(".lake/build/lib/lean/M15/Dep.ilean");
             let mut olean_bytes = vec![0x42u8; 256];
             olean_bytes[..5].copy_from_slice(b"olean");
+            // A v2 header stamped with the resolved compiler's githash: `auto_link = false`
+            // enforces the `.olean` skew gate, which fails closed on unparseable headers.
+            // Without a resolved compiler (`lean-not-installed`) there is no gate to satisfy.
+            if cfg.lean_githash.len() == 40 {
+                olean_bytes[5] = 2;
+                olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
+            }
             fs::write(&dep_olean, &olean_bytes)?;
             fs::write(&dep_ilean, b"{\"directImports\":[]}")?;
 
