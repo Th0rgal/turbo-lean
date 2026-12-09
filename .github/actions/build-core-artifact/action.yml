@@ -1,0 +1,21 @@
+name: Unpack the build-core artifact
+description: Download build-core-x86_64, check every file against its SHA-256 list, and unpack it into the checkout.
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v4
+      with:
+        name: build-core-x86_64
+        path: ci-build-artifact
+    # `turbo-lean` stays a plain file at the artifact root: install-cache-client reads it
+    # from the zip. Everything else is one zstd tarball laid out at its final paths, so tar
+    # restores file modes and no copy or chmod pass is needed.
+    - shell: bash
+      run: |
+        set -euo pipefail
+        (cd ci-build-artifact && sha256sum -c sha256sums.txt)
+        command -v zstd >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd; }
+        install -D -m 755 ci-build-artifact/turbo-lean target/release/turbo-lean
+        rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
+        tar -I zstd -xf ci-build-artifact/build-core.tar.zst
+        rm -rf ci-build-artifact

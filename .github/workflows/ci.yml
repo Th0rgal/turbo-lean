@@ -24,6 +24,16 @@ env:
   TURBO_LEAN_REMOTE_TOKEN: ""
   LAKE_ARTIFACT_CACHE: "false"
 
+# Checkout depth. This repository's `.git` is 2.1 GB of historical blobs; the working tree
+# is ~40 MB and full commit/tree history without blobs is ~5 MB. A `fetch-depth: 0` checkout
+# cost every job 30-170 s. (The Rust test legs are shallow for the reasons given there.)
+# - `fetch-depth: 1` for build-core and arm64, which only build or test the checked-out tree.
+# - `fetch-depth: 0` + `filter: blob:none` for jobs that walk history: `ci_impact_plan.py`
+#   diffs against the event base; `bench_mcp_eval.py --self-test` (in `impact`, and in
+#   `scripts/ci_verify.sh` for `lean-gates`) reads files at a pinned commit, fetched on
+#   demand; `cache pull` and Lake auto-pull pick the nearest ancestor cache via
+#   `merge-base`/`rev-list` against `origin/main`. turbo-lean's trusted Git disables lazy
+#   fetching, so the PR verify jobs prefetch the base revision's changed files first.
 jobs:
   impact:
     name: Fast inventory and impact gates
@@ -35,7 +45,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          # Full commit/tree history without historical file contents (see
+          # "Checkout depth" at the top of this file).
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - run: |
           python3 scripts/ci_impact_plan.py --self-test
@@ -66,7 +79,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          # Shallow: this job only builds or tests the checked-out tree (see
+          # "Checkout depth" at the top of this file).
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -163,22 +178,26 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf ci-build-artifact
-          mkdir -p ci-build-artifact/bin
+          mkdir -p ci-build-artifact
           cp target/release/turbo-lean ci-build-artifact/turbo-lean
-          cp -a lean/.lake/build/bin/. ci-build-artifact/bin/
-          # Pack prebuilt Lake lib (olean/ilean), ir (.c/.c.o/.hash/.setup.json), and the pinned
-          # lean-sys checkout so downstream fan-out jobs (including dogfood-verify & publish-tlpack)
-          # reuse all prebuilt artifacts without triggering a Lake/clang rebuild.
+          # Pack the Lake executables (turbo-zygote, turbo-lean-native), prebuilt lib
+          # (olean/ilean), ir (.c/.c.o/.hash/.setup.json) and the pinned lean-sys checkout so
+          # downstream fan-out jobs (including dogfood-verify & publish-tlpack) reuse all
+          # prebuilt artifacts without triggering a Lake/clang rebuild. One multithreaded
+          # `zstd -9` tarball is ~22% smaller than the old gzip-1 tarball plus zip-deflated
+          # binaries and compresses in seconds; `turbo-lean` stays a separate file because
+          # install-cache-client reads it from the artifact zip.
           LAKE_PATHS=()
-          for p in lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys; do
+          for p in lean/.lake/build/bin lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys; do
             if [ -e "$p" ]; then
               LAKE_PATHS+=("$p")
             fi
           done
-          tar -cf - "${LAKE_PATHS[@]}" | gzip -1 > ci-build-artifact/lean-lake-state.tar.gz
+          command -v zstd >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd; }
+          tar -cf - "${LAKE_PATHS[@]}" | zstd -q -T0 -9 -o ci-build-artifact/build-core.tar.zst
           (
             cd ci-build-artifact
-            find turbo-lean lean-lake-state.tar.gz bin -type f | LC_ALL=C sort | xargs sha256sum > sha256sums.txt
+            sha256sum turbo-lean build-core.tar.zst > sha256sums.txt
             cat sha256sums.txt
           )
 
@@ -189,6 +208,8 @@ jobs:
           path: ci-build-artifact/
           if-no-files-found: error
           retention-days: 1
+          # The tarball is already zstd; level 1 still deflates the bare turbo-lean binary.
+          compression-level: 1
 
       # Only the Rust test legs consume `target`, so it ships as its own artifact instead
       # of inflating the download of lean-gates / self-verify / dogfood / publish-tlpack.
@@ -324,34 +345,23 @@ jobs:
           echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
           (cd lean && "$HOME/.elan/bin/lean" --version)
 
-      - name: Download build-core artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: build-core-x86_64
-          path: ci-build-artifact
-
       - name: Download prebuilt Rust test target tree
         uses: actions/download-artifact@v4
         with:
           name: rust-test-target-x86_64
           path: ci-rust-test-target
 
-      - name: Verify SHA-256 and unpack build-core artifact
+      - name: Download, verify SHA-256 and unpack build-core artifact
+        uses: ./.github/actions/build-core-artifact
+
+      - name: Verify SHA-256 and unpack the prebuilt Rust test target tree
         run: |
           set -euo pipefail
-          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
           (cd ci-rust-test-target && sha256sum -c sha256sums.txt)
-          mkdir -p target/release lean/.lake/build/bin
-          cp ci-build-artifact/turbo-lean target/release/turbo-lean
-          chmod +x target/release/turbo-lean
-          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
-          find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
-          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           # Prebuilt Rust test target tree from build-core; with the mtime normalization
           # below this makes `cargo test --no-run` a no-op instead of a ~115 s rebuild.
           tar -xzf ci-rust-test-target/rust-test-target.tar.gz -C target
-          rm -rf ci-build-artifact ci-rust-test-target
+          rm -rf ci-rust-test-target
           # cargo decides freshness by mtime only, so this leg's fresh checkout would be
           # newer than the prebuilt tree and recompile all 25 test targets (~115 s per leg).
           # Pin the checkout - files, directories and `.git`, which `build.rs` watches - to
@@ -372,7 +382,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # Full commit/tree history without historical file contents (see
+          # "Checkout depth" at the top of this file).
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -422,24 +435,8 @@ jobs:
           echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
           (cd lean && "$HOME/.elan/bin/lean" --version)
 
-      - name: Download build-core artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: build-core-x86_64
-          path: ci-build-artifact
-
-      - name: Verify SHA-256 and unpack build-core artifact
-        run: |
-          set -euo pipefail
-          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
-          mkdir -p target/release lean/.lake/build/bin
-          cp ci-build-artifact/turbo-lean target/release/turbo-lean
-          chmod +x target/release/turbo-lean
-          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
-          find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
-          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf ci-build-artifact
+      - name: Download, verify SHA-256 and unpack build-core artifact
+        uses: ./.github/actions/build-core-artifact
 
       - name: Run scripts/ci_verify.sh (inventory ratchet, strict-proofs audit & AxiomAudit 0 sorryAx)
         run: |
@@ -478,13 +475,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # Full commit/tree history without historical file contents (see
+          # "Checkout depth" at the top of this file).
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          # `apt-get update` + install costs ~60 s on a cold guest; skip it when the image
+          # already ships `bwrap`. The smoke test below proves the sandbox either way.
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -538,24 +542,8 @@ jobs:
           restore-keys: |
             turbo-lean-cas-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-
 
-      - name: Download build-core artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: build-core-x86_64
-          path: ci-build-artifact
-
-      - name: Verify SHA-256 and unpack build-core artifact
-        run: |
-          set -euo pipefail
-          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
-          mkdir -p target/release lean/.lake/build/bin
-          cp ci-build-artifact/turbo-lean target/release/turbo-lean
-          chmod +x target/release/turbo-lean
-          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
-          find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
-          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf ci-build-artifact
+      - name: Download, verify SHA-256 and unpack build-core artifact
+        uses: ./.github/actions/build-core-artifact
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Restore per-module Lean cache (read-only)
@@ -610,6 +598,9 @@ jobs:
             VERIFY_MODE="trusted"
           elif [ -n "$PR_BASE_SHA" ]; then
             git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            # Blobless checkout: fetch the base side of every changed file in one batch, since
+            # turbo-lean's trusted Git fails closed on a missing object instead of fetching it.
+            git diff --no-ext-diff --no-textconv --stat "$PR_BASE_SHA" HEAD >/dev/null
             PR_BASE_REF="$PR_BASE_SHA"
           fi
           echo "[self-verify-ci] mode=${VERIFY_MODE} base=${PR_BASE_REF}"
@@ -631,13 +622,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # Full commit/tree history without historical file contents (see
+          # "Checkout depth" at the top of this file).
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          # `apt-get update` + install costs ~60 s on a cold guest; skip it when the image
+          # already ships `bwrap`. The smoke test below proves the sandbox either way.
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -691,24 +689,8 @@ jobs:
           restore-keys: |
             turbo-lean-cas-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-
 
-      - name: Download build-core artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: build-core-x86_64
-          path: ci-build-artifact
-
-      - name: Verify SHA-256 and unpack build-core artifact
-        run: |
-          set -euo pipefail
-          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
-          mkdir -p target/release lean/.lake/build/bin
-          cp ci-build-artifact/turbo-lean target/release/turbo-lean
-          chmod +x target/release/turbo-lean
-          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
-          find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
-          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf ci-build-artifact
+      - name: Download, verify SHA-256 and unpack build-core artifact
+        uses: ./.github/actions/build-core-artifact
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Restore per-module Lean cache (read-only)
@@ -763,6 +745,9 @@ jobs:
             VERIFY_MODE="trusted"
           elif [ -n "$PR_BASE_SHA" ]; then
             git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
+            # Blobless checkout: fetch the base side of every changed file in one batch, since
+            # turbo-lean's trusted Git fails closed on a missing object instead of fetching it.
+            git diff --no-ext-diff --no-textconv --stat "$PR_BASE_SHA" HEAD >/dev/null
             PR_BASE_REF="$PR_BASE_SHA"
             HEAD_TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
             BASE_TOOLCHAIN="$(git show "${PR_BASE_REF}:lean/lean-toolchain" 2>/dev/null | tr -d '[:space:]' || true)"
@@ -809,7 +794,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # Full commit/tree history without historical file contents (see
+          # "Checkout depth" at the top of this file).
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -817,8 +805,12 @@ jobs:
 
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          # `apt-get update` + install costs ~60 s on a cold guest; skip it when the image
+          # already ships `bwrap`. The smoke test below proves the sandbox either way.
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -873,24 +865,8 @@ jobs:
           restore-keys: |
             turbo-lean-cas-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-
 
-      - name: Download build-core artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: build-core-x86_64
-          path: ci-build-artifact
-
-      - name: Verify SHA-256 and unpack build-core artifact
-        run: |
-          set -euo pipefail
-          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
-          mkdir -p target/release lean/.lake/build/bin
-          cp ci-build-artifact/turbo-lean target/release/turbo-lean
-          chmod +x target/release/turbo-lean
-          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
-          find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
-          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf ci-build-artifact
+      - name: Download, verify SHA-256 and unpack build-core artifact
+        uses: ./.github/actions/build-core-artifact
 
       - name: Restore per-module Lean cache (read-only)
         env:
@@ -963,7 +939,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # Full commit/tree history without historical file contents (see
+          # "Checkout depth" at the top of this file).
           fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
 
       - name: Setup Lean 4 toolchain
@@ -1003,24 +982,8 @@ jobs:
           restore-keys: |
             turbo-lean-cas-${{ runner.os }}-${{ hashFiles('lean/lean-toolchain') }}-
 
-      - name: Download build-core artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: build-core-x86_64
-          path: ci-build-artifact
-
-      - name: Verify SHA-256 and unpack build-core artifact
-        run: |
-          set -euo pipefail
-          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
-          mkdir -p target/release lean/.lake/build/bin
-          cp ci-build-artifact/turbo-lean target/release/turbo-lean
-          chmod +x target/release/turbo-lean
-          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
-          find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
-          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf ci-build-artifact
+      - name: Download, verify SHA-256 and unpack build-core artifact
+        uses: ./.github/actions/build-core-artifact
 
       - name: Import, populate, GC & export portable CAS bundle (main push only)
         run: |
@@ -1111,7 +1074,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 0
+          # Shallow: this job only builds or tests the checked-out tree (see
+          # "Checkout depth" at the top of this file).
+          fetch-depth: 1
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -1122,8 +1087,12 @@ jobs:
       # (`--ro-bind-try /lib64` because arm64 Ubuntu has no /lib64.)
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          # `apt-get update` + install costs ~60 s on a cold guest; skip it when the image
+          # already ships `bwrap`. The smoke test below proves the sandbox either way.
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
           if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
