@@ -55,7 +55,8 @@
    "gates": {}
   },
   "full_results_sha256": "c5824da3389224de4dfc324dbd9c356c00b7aa65dd5787a815ac4e36dd701221",
-  "full_results_committed": false
+  "full_results_committed": false,
+  "per_trial_results": "mode-total runs_ms committed per cell above; phase timings (identity_probe included) are median-only (phases_ms_median), the same layer scripts/bench_check_loop_baseline.json commits"
  },
  "pre_fix_baseline_red": {
   "source": "scripts/bench_check_loop_baseline.json",
@@ -73,91 +74,271 @@
    "cell": "batteries_list_lemmas_top/cold_no_daemon",
    "identity_probe_ms_median": 716.3,
    "cell_median_ms": 3192.3,
-   "verdict": "context"
+   "verdict": "context",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    3162.0,
+    3203.7,
+    3218.1,
+    3155.0,
+    3192.3
+   ]
   },
   {
    "cell": "batteries_list_lemmas_top/warm_cache_hit_daemon",
    "identity_probe_ms_median": 8.0,
    "cell_median_ms": 118.3,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_cache_hit"
+   ],
+   "runs_ms": [
+    837.9,
+    119.5,
+    118.0,
+    118.3,
+    117.3
+   ]
   },
   {
    "cell": "batteries_list_lemmas_top/warm_edited_proof_daemon",
    "identity_probe_ms_median": 8.0,
    "cell_median_ms": 493.0,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    495.5,
+    491.0,
+    493.0,
+    494.7,
+    492.5
+   ]
   },
   {
    "cell": "batteries_rbtree_lemmas_mid/cold_no_daemon",
    "identity_probe_ms_median": 1337.7,
    "cell_median_ms": 9136.7,
-   "verdict": "context"
+   "verdict": "context",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    9231.7,
+    9136.7,
+    9101.7,
+    9051.8,
+    9171.1
+   ]
   },
   {
    "cell": "batteries_rbtree_lemmas_mid/warm_cache_hit_daemon",
    "identity_probe_ms_median": 26.7,
    "cell_median_ms": 268.7,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_cache_hit"
+   ],
+   "runs_ms": [
+    1547.1,
+    269.3,
+    266.6,
+    268.7,
+    265.7
+   ]
   },
   {
    "cell": "batteries_rbtree_lemmas_mid/warm_edited_proof_daemon",
    "identity_probe_ms_median": 26.8,
    "cell_median_ms": 1104.0,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    1139.9,
+    1103.5,
+    1104.0,
+    1106.5,
+    1096.5
+   ]
   },
   {
    "cell": "batteries_rbtree_lemmas_top/cold_no_daemon",
    "identity_probe_ms_median": 935.2,
    "cell_median_ms": 6906.8,
-   "verdict": "context"
+   "verdict": "context",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    6947.6,
+    6859.1,
+    6914.2,
+    6870.5,
+    6906.8
+   ]
   },
   {
    "cell": "batteries_rbtree_lemmas_top/warm_cache_hit_daemon",
    "identity_probe_ms_median": 24.7,
    "cell_median_ms": 264.4,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_cache_hit"
+   ],
+   "runs_ms": [
+    1167.4,
+    265.0,
+    264.2,
+    262.4,
+    264.4
+   ]
   },
   {
    "cell": "batteries_rbtree_lemmas_top/warm_edited_proof_daemon",
    "identity_probe_ms_median": 25.0,
    "cell_median_ms": 704.4,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    754.8,
+    690.4,
+    697.6,
+    707.7,
+    704.4
+   ]
   },
   {
    "cell": "batteries_string_lemmas_top/cold_no_daemon",
    "identity_probe_ms_median": 776.7,
    "cell_median_ms": 3750.2,
-   "verdict": "context"
+   "verdict": "context",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    3624.7,
+    3618.5,
+    3750.2,
+    3805.5,
+    3840.8
+   ]
   },
   {
    "cell": "batteries_string_lemmas_top/warm_cache_hit_daemon",
    "identity_probe_ms_median": 17.1,
    "cell_median_ms": 166.4,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_cache_hit"
+   ],
+   "runs_ms": [
+    914.5,
+    163.8,
+    167.0,
+    164.6,
+    166.4
+   ]
   },
   {
    "cell": "batteries_string_lemmas_top/warm_edited_proof_daemon",
    "identity_probe_ms_median": 17.1,
    "cell_median_ms": 413.9,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    421.4,
+    411.3,
+    415.9,
+    413.4,
+    413.9
+   ]
   },
   {
    "cell": "batteries_unionfind_top/cold_no_daemon",
    "identity_probe_ms_median": 702.6,
    "cell_median_ms": 2484.3,
-   "verdict": "context"
+   "verdict": "context",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    2484.3,
+    2484.1,
+    2524.2,
+    2499.7,
+    2460.0
+   ]
   },
   {
    "cell": "batteries_unionfind_top/warm_cache_hit_daemon",
    "identity_probe_ms_median": 4.7,
    "cell_median_ms": 49.9,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_cache_hit"
+   ],
+   "runs_ms": [
+    770.0,
+    49.6,
+    49.2,
+    50.1,
+    49.9
+   ]
   },
   {
    "cell": "batteries_unionfind_top/warm_edited_proof_daemon",
    "identity_probe_ms_median": 4.7,
    "cell_median_ms": 184.6,
-   "verdict": "pass"
+   "verdict": "pass",
+   "trials": 5,
+   "failed_trials": 0,
+   "statuses_observed": [
+    "theorem_verified"
+   ],
+   "runs_ms": [
+    192.7,
+    181.3,
+    182.8,
+    184.6,
+    186.8
+   ]
   }
  ]
 }
