@@ -12,7 +12,7 @@ inputs:
     required: false
     default: "."
   command:
-    description: "turbo-lean workflow command to execute: 'ci-verify', 'pr-verify', 'build', 'seed-shards', 'check', 'agent-step', 'audit-spec', 'remote-prebuild', or 'cache-only'"
+    description: "turbo-lean workflow command to execute: 'ci-verify', 'pr-verify', 'build', 'seed-shards', 'check', 'agent-step', 'audit-spec', 'remote-prebuild', 'cache-push', 'cache-pull', or 'cache-only'"
     required: false
     default: "ci-verify"
   seed-shards:
@@ -75,6 +75,18 @@ inputs:
     description: "Timeout in seconds before 'remote-prebuild' returns status='fallback'"
     required: false
     default: "300"
+  cache-release-tag:
+    description: "Optional GitHub Pre-Release tag (e.g. 'turbo-lean-cache') for rolling portable CAS push/pull"
+    required: false
+    default: ""
+  cache-repo:
+    description: "Optional canonical upstream OWNER/REPO for rolling cache sync (honored only on trusted writes)"
+    required: false
+    default: ""
+  cache-keep:
+    description: "Maximum number of recent main entries retained by 'cache push' (default: 5)"
+    required: false
+    default: "5"
 
 outputs:
   interface-hash:
@@ -95,6 +107,18 @@ outputs:
   artifact-sha256:
     description: "Verified SHA-256 hex digest of downloaded remote-prebuild artifact"
     value: ${{ steps.run-turbo.outputs.artifact_sha256 }}
+  trust-tier:
+    description: "PR verification trust tier ('docs_only', 'mechanical_only', or 'spec_or_tcb_delta')"
+    value: ${{ steps.run-turbo.outputs.trust_tier }}
+  touched-protected-paths:
+    description: "JSON array of protected paths touched relative to base-ref in pr-verify"
+    value: ${{ steps.run-turbo.outputs.touched_protected_paths }}
+  auto-merge-eligible:
+    description: "Whether the PR diff qualifies for fast-track auto-merge ('true' or 'false')"
+    value: ${{ steps.run-turbo.outputs.auto_merge_eligible }}
+  slop-flags:
+    description: "JSON array of anti-slop warning flags emitted by pr-verify"
+    value: ${{ steps.run-turbo.outputs.slop_flags }}
 
 runs:
   using: "composite"
@@ -234,8 +258,11 @@ runs:
       shell: bash
       env:
         INPUT_MODE: ${{ inputs.mode }}
+        INPUT_COMMAND: ${{ inputs.command }}
         INPUT_PROJECT_DIR: ${{ inputs.project-dir }}
         INPUT_REMOTE_SYNC_URL: ${{ inputs.remote-sync-url }}
+        INPUT_CACHE_RELEASE_TAG: ${{ inputs.cache-release-tag }}
+        INPUT_CACHE_REPO: ${{ inputs.cache-repo }}
         TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
       run: |
         set -euo pipefail
@@ -247,6 +274,27 @@ runs:
             IMPORT_MODE="trusted"
           else
             IMPORT_MODE="untrusted"
+          fi
+        fi
+        if [ -n "$INPUT_CACHE_RELEASE_TAG" ] && [ "$INPUT_COMMAND" != "cache-pull" ]; then
+          PULL_ARGS=(--project-dir "$INPUT_PROJECT_DIR" --tag "$INPUT_CACHE_RELEASE_TAG")
+          if [ "$IMPORT_MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+            PULL_ARGS+=(--trust-domain trusted)
+            if [ -n "$INPUT_CACHE_REPO" ]; then
+              PULL_ARGS+=(--repo "$INPUT_CACHE_REPO")
+            elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
+              PULL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+            fi
+          else
+            PULL_ARGS+=(--trust-domain untrusted)
+            if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+              PULL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+            fi
+          fi
+          turbo-lean --json cache pull "${PULL_ARGS[@]}" \
+            || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
+          if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
           fi
         fi
         if [ -f "$PACK_DIR/cache.tlpack" ]; then
@@ -302,6 +350,9 @@ runs:
         INPUT_REMOTE_PREBUILD_OUTPUT: ${{ inputs.remote-prebuild-output }}
         INPUT_REMOTE_PREBUILD_FORMAT: ${{ inputs.remote-prebuild-format }}
         INPUT_REMOTE_PREBUILD_TIMEOUT: ${{ inputs.remote-prebuild-timeout-secs }}
+        INPUT_CACHE_RELEASE_TAG: ${{ inputs.cache-release-tag }}
+        INPUT_CACHE_REPO: ${{ inputs.cache-repo }}
+        INPUT_CACHE_KEEP: ${{ inputs.cache-keep }}
         TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
       run: |
         set -euo pipefail
@@ -377,6 +428,40 @@ runs:
             fi
             turbo-lean --json remote-prebuild "${RP_ARGS[@]}" | tee "$OUT_JSON"
             ;;
+          cache-push)
+            if [ "$TRUSTED_CACHE_WRITE" != "true" ]; then
+              echo "Refusing 'cache-push' outside a trusted default-branch run (trusted_cache_write=${TRUSTED_CACHE_WRITE})" >&2
+              exit 1
+            fi
+            CP_ARGS=(--project-dir "$INPUT_PROJECT_DIR" --keep "${INPUT_CACHE_KEEP:-5}")
+            if [ -n "$INPUT_CACHE_RELEASE_TAG" ]; then
+              CP_ARGS+=(--tag "$INPUT_CACHE_RELEASE_TAG")
+            fi
+            if [ -n "$INPUT_CACHE_REPO" ]; then
+              CP_ARGS+=(--repo "$INPUT_CACHE_REPO")
+            fi
+            turbo-lean --json cache push "${CP_ARGS[@]}" | tee "$OUT_JSON"
+            ;;
+          cache-pull)
+            CL_ARGS=(--project-dir "$INPUT_PROJECT_DIR")
+            if [ -n "$INPUT_CACHE_RELEASE_TAG" ]; then
+              CL_ARGS+=(--tag "$INPUT_CACHE_RELEASE_TAG")
+            fi
+            if [ "$MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+              CL_ARGS+=(--trust-domain trusted)
+              if [ -n "$INPUT_CACHE_REPO" ]; then
+                CL_ARGS+=(--repo "$INPUT_CACHE_REPO")
+              elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
+                CL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+              fi
+            else
+              CL_ARGS+=(--trust-domain untrusted)
+              if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+                CL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+              fi
+            fi
+            turbo-lean --json cache pull "${CL_ARGS[@]}" | tee "$OUT_JSON"
+            ;;
           *)
             echo "Unknown turbo-lean command: $INPUT_COMMAND" >&2
             exit 1
@@ -393,6 +478,11 @@ runs:
             out.write(f"theorem_shards={data.get('theorem_shards', data.get('shards_seeded', data.get('shard_hits', data.get('unchanged_theorems_count', data.get('total_shards_in_file', 0)))))}\n")
             out.write(f"failing_module={data.get('failing_module', '')}\n")
             out.write(f"artifact_sha256={data.get('artifact_sha256', '')}\n")
+            out.write(f"trust_tier={data.get('trust_tier', '')}\n")
+            out.write(f"touched_protected_paths={json.dumps(data.get('touched_protected_paths', []))}\n")
+            ame = data.get("auto_merge_eligible")
+            out.write(f"auto_merge_eligible={'true' if ame is True else ('false' if ame is False else '')}\n")
+            out.write(f"slop_flags={json.dumps(data.get('slop_flags', []))}\n")
         with open(sys.argv[3], "a") as summary:
             summary.write("### ⚡ `turbo-lean` Verification & CAS Summary\n\n")
             summary.write("| Metric | Value |\n|---|---|\n")
@@ -443,3 +533,19 @@ runs:
       with:
         path: ${{ runner.temp }}/.turbo-pack
         key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-trust.outputs.toolchain_hash }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.project-dir), format('{0}/lakefile.lean', inputs.project-dir), format('{0}/lakefile.toml', inputs.project-dir), format('{0}/lake-manifest.json', inputs.project-dir), format('{0}/**/*.lean', inputs.project-dir)) }}
+
+    - name: Push rolling GitHub Pre-Release CAS cache (default branch only)
+      if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && inputs.cache-release-tag != '' && inputs.command != 'cache-push' }}
+      shell: bash
+      env:
+        INPUT_PROJECT_DIR: ${{ inputs.project-dir }}
+        INPUT_CACHE_RELEASE_TAG: ${{ inputs.cache-release-tag }}
+        INPUT_CACHE_REPO: ${{ inputs.cache-repo }}
+        INPUT_CACHE_KEEP: ${{ inputs.cache-keep }}
+      run: |
+        set -euo pipefail
+        PUSH_ARGS=(--project-dir "$INPUT_PROJECT_DIR" --tag "$INPUT_CACHE_RELEASE_TAG" --keep "${INPUT_CACHE_KEEP:-5}")
+        if [ -n "$INPUT_CACHE_REPO" ]; then
+          PUSH_ARGS+=(--repo "$INPUT_CACHE_REPO")
+        fi
+        turbo-lean --json cache push "${PUSH_ARGS[@]}"
