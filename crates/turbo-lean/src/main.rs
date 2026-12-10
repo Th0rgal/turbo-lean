@@ -133,6 +133,10 @@ enum Commands {
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// Write every module's Lean messages (compiled, cached or reused) to this file as JSON
+        /// lines: module, origin, severity, file, line, column, message
+        #[arg(long)]
+        diagnostics_out: Option<PathBuf>,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -1963,16 +1967,33 @@ fn run(cli: Cli) -> Result<()> {
             trust_domain,
             pin_level,
             seed_shards,
+            diagnostics_out,
             ..
-        } => lake_build::run_build_command(
-            &mut store,
-            cli.json,
-            targets,
-            project_dir,
-            trust_domain,
-            pin_level,
-            seed_shards,
-        ),
+        } => {
+            match diagnostics_out {
+                Some(path) => {
+                    let path = fs::write(&path, b"")
+                        .and_then(|()| path.canonicalize())
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "Failed to create diagnostics report `{}`: {e}",
+                                path.display()
+                            )
+                        })?;
+                    std::env::set_var(module_builder::DIAGNOSTICS_OUT_ENV, path);
+                }
+                None => std::env::remove_var(module_builder::DIAGNOSTICS_OUT_ENV),
+            }
+            lake_build::run_build_command(
+                &mut store,
+                cli.json,
+                targets,
+                project_dir,
+                trust_domain,
+                pin_level,
+                seed_shards,
+            )
+        }
 
         Commands::HydrateTraces { project_dir } => {
             lake_build::run_hydrate_traces_command(cli.json, project_dir)

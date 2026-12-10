@@ -16523,6 +16523,30 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_parse_lean_diagnostics_keeps_plain_output_and_positions() {
+        let records = module_diagnostic_records(
+            "M",
+            "compiled",
+            &[
+                serde_json::json!({"level": "warning", "message": "A/B.lean:3:14: unused `y`\nnote"}),
+                serde_json::json!({"level": "info", "message": "hello: 1:2"}),
+                serde_json::json!({"level": "trace", "message": "A/B.lean:1:0: t"}),
+            ],
+        );
+        assert_eq!(
+            records,
+            vec![
+                serde_json::json!({"module": "M", "origin": "compiled", "severity": "warning",
+                    "file": "A/B.lean", "line": 3, "column": 14, "message": "unused `y`\nnote"}),
+                serde_json::json!({"module": "M", "origin": "compiled", "severity": "info",
+                    "file": null, "line": null, "column": null, "message": "hello: 1:2"}),
+            ]
+        );
+    }
+
+    /// A module's messages are cached outputs of its action: a cold compile, an up-to-date reuse
+    /// and a CAS restore print the same Lake log and write the same diagnostics report records.
+    #[test]
     fn test_lean_diagnostics_persisted_in_lake_trace_and_cas_restore() -> Result<()> {
         let _env_guard = native_build_env_guard();
         let dir = make_temp_test_dir("trace_diagnostics_cas");
@@ -16538,8 +16562,26 @@ globs = ["Down.+"]
         )?;
         fs::write(
             proj_dir.join("WarnLib/Mod.lean"),
-            "namespace WarnLib\ntheorem unused_var_thm (x y : Nat) : x = x := rfl\nend WarnLib\n",
+            "namespace WarnLib\ntheorem unused_var_thm (x y : Nat) : x = x := rfl\nend WarnLib\n#check Nat.succ\n",
         )?;
+        let report_path = dir.join("diagnostics.jsonl");
+        let _report_env = ScopedEnvVar::set(
+            crate::module_builder::DIAGNOSTICS_OUT_ENV,
+            report_path.to_str().expect("utf-8 temp path"),
+        );
+        // Each pass's records, keyed by origin, with the origin removed for comparison.
+        let take_report = |origin: &str| -> Result<Vec<serde_json::Value>> {
+            let text = fs::read_to_string(&report_path).unwrap_or_default();
+            fs::write(&report_path, b"")?;
+            text.lines()
+                .map(|l| {
+                    let mut v: serde_json::Value = serde_json::from_str(l)?;
+                    assert_eq!(v["origin"], origin, "record origin: {l}");
+                    v.as_object_mut().expect("record object").remove("origin");
+                    Ok(v)
+                })
+                .collect()
+        };
 
         let mut store = TurboStore::open(Some(&dir.join("store")))?;
         crate::lake_build::run_build_command(
@@ -16551,6 +16593,20 @@ globs = ["Down.+"]
             1,
             true,
         )?;
+        let cold = take_report("compiled")?;
+        assert!(
+            cold.iter().any(|r| r["module"] == "WarnLib.Mod"
+                && r["severity"] == "warning"
+                && r["file"] == "WarnLib/Mod.lean"
+                && r["line"] == 2
+                && r["message"].as_str().is_some_and(|m| m.contains("`y`"))),
+            "cold build must report the unused-variable warning with its position: {cold:?}"
+        );
+        assert!(
+            cold.iter()
+                .any(|r| r["severity"] == "info" && r["message"].as_str().is_some_and(|m| m.contains("Nat.succ"))),
+            "cold build must report the #check output: {cold:?}"
+        );
 
         let trace_path = proj_dir.join(".lake/build/lib/lean/WarnLib/Mod.trace");
         let trace_val: serde_json::Value = serde_json::from_slice(&fs::read(&trace_path)?)?;
@@ -16571,6 +16627,19 @@ globs = ["Down.+"]
             "formatted stdout must match Lake warning prefix: {rendered:?}"
         );
 
+        let rep_reuse = build_project_modules_native(
+            &mut store,
+            &proj_dir,
+            &["WarnLib".to_string()],
+            "trusted",
+            1,
+            false,
+            true,
+            None,
+        )?;
+        assert_eq!(rep_reuse.modules_compiled, 0);
+        assert_eq!(take_report("reused")?, cold, "up-to-date reuse must replay the report");
+
         fs::remove_dir_all(proj_dir.join(".lake/build"))?;
         let rep_cas = build_project_modules_native(
             &mut store,
@@ -16588,6 +16657,7 @@ globs = ["Down.+"]
             trace_val_cas["log"], trace_val["log"],
             "CAS restore must preserve .trace log warnings"
         );
+        assert_eq!(take_report("cached")?, cold, "CAS restore must replay the report");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

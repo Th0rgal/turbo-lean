@@ -1369,47 +1369,40 @@ pub(super) fn parse_lean_diagnostic_header<'a>(
     None
 }
 
+/// Splits a Lean compile's stdout into Lake `.trace` log entries. A diagnostic header starts an
+/// entry with its continuation lines; output outside any diagnostic (e.g. `IO.println` at
+/// elaboration) becomes an `info` entry, as Lake logs it. The log is the module's only record of
+/// its messages: it is cached with the module, and every path that settles the module reports it
+/// through [`report_module_diagnostics`], so a cached module reports what its compile did.
 pub(super) fn parse_lean_diagnostics_for_lake(
     cfg: &ProjectConfig,
     node: &ModuleNode,
     raw_stdout: &str,
-) -> (Vec<serde_json::Value>, String) {
-    if raw_stdout.trim().is_empty() {
-        return (Vec::new(), String::new());
-    }
+) -> Vec<serde_json::Value> {
     let mut trace_log: Vec<serde_json::Value> = Vec::new();
-    let mut formatted_stdout = String::new();
     let mut cur_entry: Option<(&'static str, String)> = None;
-    let flush = |cur: &mut Option<(&'static str, String)>,
-                 log_out: &mut Vec<serde_json::Value>,
-                 stdout_out: &mut String| {
+    let flush = |cur: &mut Option<(&'static str, String)>, log_out: &mut Vec<serde_json::Value>| {
         if let Some((lvl, msg)) = cur.take() {
-            let trimmed = msg.trim_end().to_string();
-            stdout_out.push_str(lvl);
-            stdout_out.push_str(": ");
-            stdout_out.push_str(&trimmed);
-            stdout_out.push('\n');
             log_out.push(serde_json::json!({
                 "level": lvl,
-                "message": trimmed,
+                "message": msg.trim_end(),
             }));
         }
     };
     for raw_line in raw_stdout.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some((lvl, loc, msg_rest)) = parse_lean_diagnostic_header(cfg, node, line) {
-            flush(&mut cur_entry, &mut trace_log, &mut formatted_stdout);
+            flush(&mut cur_entry, &mut trace_log);
             cur_entry = Some((lvl, format!("{loc}: {msg_rest}")));
         } else if let Some((_, ref mut acc)) = cur_entry {
             acc.push('\n');
             acc.push_str(line);
         } else if !line.is_empty() {
-            formatted_stdout.push_str(line);
-            formatted_stdout.push('\n');
+            cur_entry = Some(("info", line.to_string()));
         }
     }
-    flush(&mut cur_entry, &mut trace_log, &mut formatted_stdout);
-    (trace_log, formatted_stdout)
+    flush(&mut cur_entry, &mut trace_log);
+    trace_log
 }
 
 pub(crate) fn format_lake_trace_log_stdout(trace_log: &[serde_json::Value]) -> String {
@@ -1430,6 +1423,108 @@ pub(crate) fn format_lake_trace_log_stdout(trace_log: &[serde_json::Value]) -> S
         out.push('\n');
     }
     out
+}
+
+/// Environment variable through which `build --diagnostics-out <file>` names the build's
+/// JSON-lines diagnostics report.
+pub(crate) const DIAGNOSTICS_OUT_ENV: &str = "TURBO_LEAN_DIAGNOSTICS_OUT";
+
+/// Splits a trace log message `<file>:<line>:<col>: <text>` into its position and text.
+fn split_diagnostic_position(message: &str) -> Option<(&str, u64, u64, &str)> {
+    let first_line_end = message.find('\n').unwrap_or(message.len());
+    let head = &message[..first_line_end];
+    for (i, _) in head.match_indices(':') {
+        let rest = &head[i + 1..];
+        let Some((line_s, rest)) = rest.split_once(':') else {
+            break;
+        };
+        let Some((col_s, _)) = rest.split_once(": ") else {
+            continue;
+        };
+        if let (Ok(line), Ok(col)) = (line_s.parse::<u64>(), col_s.parse::<u64>()) {
+            let text_start = i + 1 + line_s.len() + 1 + col_s.len() + 2;
+            return Some((&message[..i], line, col, &message[text_start..]));
+        }
+    }
+    None
+}
+
+/// One JSON-lines record per message of `trace_log`: module, origin (`compiled`, `cached`,
+/// `reused`), severity, file, line, column, message. Messages without a position (plain output)
+/// have `null` file, line and column.
+pub(crate) fn module_diagnostic_records(
+    module: &str,
+    origin: &str,
+    trace_log: &[serde_json::Value],
+) -> Vec<serde_json::Value> {
+    trace_log
+        .iter()
+        .filter_map(|entry| {
+            let severity = entry.get("level")?.as_str()?;
+            if severity == "trace" {
+                return None;
+            }
+            let message = entry.get("message")?.as_str()?;
+            let (file, line, column, text) = match split_diagnostic_position(message) {
+                Some((f, l, c, t)) => (Some(f), Some(l), Some(c), t),
+                None => (None, None, None, message),
+            };
+            Some(serde_json::json!({
+                "module": module,
+                "origin": origin,
+                "severity": severity,
+                "file": file,
+                "line": line,
+                "column": column,
+                "message": text,
+            }))
+        })
+        .collect()
+}
+
+/// Reports a module's Lean messages: prints them as Lake does when `print` is set, and appends
+/// them to the build's diagnostics report (`build --diagnostics-out`) when one is requested.
+/// Compiled, CAS-restored and reused-up-to-date modules all report their stored log here.
+pub(crate) fn report_module_diagnostics(
+    module: &str,
+    origin: &str,
+    trace_log: &[serde_json::Value],
+    print: bool,
+) -> Result<()> {
+    if print {
+        let formatted = format_lake_trace_log_stdout(trace_log);
+        if !formatted.is_empty() {
+            print!("{formatted}");
+        }
+    }
+    let Some(out_path) = std::env::var_os(DIAGNOSTICS_OUT_ENV) else {
+        return Ok(());
+    };
+    let records = module_diagnostic_records(module, origin, trace_log);
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut buf = Vec::new();
+    for rec in &records {
+        serde_json::to_writer(&mut buf, rec)?;
+        buf.push(b'\n');
+    }
+    static REPORT_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = REPORT_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Diagnostics report mutex poisoned"))?;
+    use std::io::Write as _;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&out_path)
+        .and_then(|mut f| f.write_all(&buf))
+        .with_context(|| {
+            format!(
+                "Failed to append to diagnostics report `{}`",
+                Path::new(&out_path).display()
+            )
+        })
 }
 
 pub(super) fn read_existing_trace_log(node: &ModuleNode) -> Vec<serde_json::Value> {
@@ -7280,12 +7375,12 @@ pub(crate) fn build_project_modules_native_with_options(
                                             mod_name
                                         );
                                 }
-                                if !json_output && !trace_log.is_empty() {
-                                    let formatted = format_lake_trace_log_stdout(&trace_log);
-                                    if !formatted.trim().is_empty() {
-                                        print!("{}", formatted);
-                                    }
-                                }
+                                report_module_diagnostics(
+                                    &mod_name,
+                                    "cached",
+                                    &trace_log,
+                                    !json_output,
+                                )?;
                                 if !cas_preserve && emit_lake_sidecars {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,
@@ -7470,12 +7565,12 @@ pub(crate) fn build_project_modules_native_with_options(
                                     }
                                 }
                                 let existing_log = read_existing_trace_log(node);
-                                if !json_output && !existing_log.is_empty() {
-                                    let formatted = format_lake_trace_log_stdout(&existing_log);
-                                    if !formatted.trim().is_empty() {
-                                        print!("{}", formatted);
-                                    }
-                                }
+                                report_module_diagnostics(
+                                    &mod_name,
+                                    "reused",
+                                    &existing_log,
+                                    !json_output,
+                                )?;
                                 if emit_lake_sidecars && !preserve_lake {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,
@@ -7546,11 +7641,14 @@ pub(crate) fn build_project_modules_native_with_options(
                                             mod_name
                                         );
                                 }
-                                let (trace_log, formatted_stdout) =
+                                let trace_log =
                                     parse_lean_diagnostics_for_lake(&cfg, node, &stdout_str);
-                                if !json_output && !formatted_stdout.trim().is_empty() {
-                                    print!("{}", formatted_stdout);
-                                }
+                                report_module_diagnostics(
+                                    &mod_name,
+                                    "compiled",
+                                    &trace_log,
+                                    !json_output,
+                                )?;
                                 if emit_lake_sidecars && !preserve_lake {
                                     write_lake_module_hashes_and_trace_with_memo(
                                         &cfg,

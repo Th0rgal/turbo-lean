@@ -1288,25 +1288,31 @@ pub fn run_build_command(
                 &file_hashes,
                 &targets,
             )?;
-            if !json_output {
-                for entry in &outputs {
-                    if !entry.rel_path.ends_with(".trace") || entry.rel_path.contains("/packages/")
-                    {
-                        continue;
-                    }
-                    let trace_path = canon_dir.join(&entry.rel_path);
-                    let Ok(bytes) = fs::read(&trace_path) else {
-                        continue;
-                    };
-                    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-                        continue;
-                    };
-                    if let Some(log_arr) = val.get("log").and_then(|v| v.as_array()) {
-                        let rendered = crate::module_builder::format_lake_trace_log_stdout(log_arr);
-                        if !rendered.is_empty() {
-                            print!("{rendered}");
-                        }
-                    }
+            for entry in &outputs {
+                if entry.rel_path.contains("/packages/") {
+                    continue;
+                }
+                let Some(module) = entry
+                    .rel_path
+                    .strip_suffix(".trace")
+                    .and_then(|p| p.split_once("/lib/lean/"))
+                    .map(|(_, rel)| rel.replace('/', "."))
+                else {
+                    continue;
+                };
+                let Ok(bytes) = fs::read(canon_dir.join(&entry.rel_path)) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                    continue;
+                };
+                if let Some(log_arr) = val.get("log").and_then(|v| v.as_array()) {
+                    crate::module_builder::report_module_diagnostics(
+                        &module,
+                        "cached",
+                        log_arr,
+                        !json_output,
+                    )?;
                 }
             }
             let auto_link_off = targets.is_empty() && worktree_auto_link_disabled(&canon_dir);
