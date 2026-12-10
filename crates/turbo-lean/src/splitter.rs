@@ -19607,6 +19607,9 @@ opaque rawWrite (fd : UInt32) : IO UInt64
 
     #[test]
     fn test_kernel_policy_digest_host_effects_backward_compatible() {
+        let _pack_env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _env_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
