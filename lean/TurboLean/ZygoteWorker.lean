@@ -1759,26 +1759,87 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
 
 def nestedContainerAllowlist : Array Name := #[``List, ``Array, ``Option, ``Prod]
 
-partial def nestedOccurrencesAllowed (selfNames : List Name) (e : Expr) : Bool :=
+/-- `Type`, the only sort a plain container's parameters and result may have. -/
+def plainContainerSort : Expr := .sort (.succ .zero)
+
+/-- The first `n` binders of `e` all have type `Type`, and what follows is `Type`. -/
+def plainContainerParamsOk : Nat → Expr → Bool
+  | 0, b => b == plainContainerSort
+  | n + 1, .forallE _ d b _ => d == plainContainerSort && plainContainerParamsOk n b
+  | _, _ => false
+
+mutual
+/-- A container the nested-inductive translation treats like `Option` or `Prod`: declared in the
+same module as the nested type (`home`, so the same audit covers it), a safe,
+monomorphic (no universe parameters), non-indexed, single, non-recursive, non-nested inductive in
+`Type` whose parameters all have type `Type` (e.g. `Alt (Code : Type)`), and whose constructor
+fields are each closed, a parameter, or an allowlisted or plain container applied to such fields.
+No field may mention a parameter under a binder (function domains, lambdas) or depend on an earlier
+field, so a plain wrapper can never smuggle in a recursive or indexed container. `fuel` (2: a plain
+container may hold one level of plain containers) bounds the unmemoized walk, so an audit costs at
+most (constructors × fields)² per nested occurrence. The kernel still checks positivity of the auxiliary types. -/
+partial def plainNestedContainer (env : Environment) (home : Option ModuleIdx) (c : Name)
+    (fuel : Nat := 2) : Bool :=
+  match fuel, env.find? c with
+  | fuel + 1, some (.inductInfo cv) =>
+      env.getModuleIdxFor? c == home && !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1 &&
+        cv.levelParams.isEmpty && cv.numParams > 0 && plainContainerParamsOk cv.numParams cv.type &&
+        cv.ctors.all fun ctor => match env.find? ctor with
+          | some ci => plainCtorFieldsOk env home cv.numParams fuel 0 ci.type
+          | none => false
+  | _, _ => false
+
+/-- Constructor telescope of a plain container: binders at positions `≥ numParams` are fields. -/
+partial def plainCtorFieldsOk (env : Environment) (home : Option ModuleIdx) (numParams fuel : Nat)
+    (i : Nat) : Expr → Bool
+  | .forallE _ d b _ =>
+      (i < numParams || plainFieldOk env home numParams fuel i d) &&
+        plainCtorFieldsOk env home numParams fuel (i + 1) b
+  | _ => true
+
+/-- A field type at binder position `i`: closed, a parameter (`bvar j` with `i - 1 - j <
+numParams`), or an allowlisted/plain container applied to such fields. -/
+partial def plainFieldOk (env : Environment) (home : Option ModuleIdx) (numParams fuel : Nat)
+    (i : Nat) (e : Expr) : Bool :=
+  if !e.hasLooseBVars then true else
+  match e with
+  | .bvar j => j + numParams ≥ i
+  | .mdata _ b => plainFieldOk env home numParams fuel i b
+  | .app .. =>
+    match e.getAppFn with
+    | .const h _ =>
+      (nestedContainerAllowlist.contains h || plainNestedContainer env home h fuel) &&
+        e.getAppArgs.all (plainFieldOk env home numParams fuel i)
+    | _ => false
+  | _ => false
+end
+
+partial def nestedOccurrencesAllowed (env : Environment) (home : Option ModuleIdx)
+    (selfNames : List Name) (e : Expr) : Bool :=
   let mentionsSelf (x : Expr) : Bool := (x.find? fun y => y.isConst && selfNames.contains y.constName!).isSome
   match e with
-  | .forallE _ d b _ => nestedOccurrencesAllowed selfNames d && nestedOccurrencesAllowed selfNames b
-  | .lam _ d b _ => nestedOccurrencesAllowed selfNames d && nestedOccurrencesAllowed selfNames b
-  | .mdata _ b => nestedOccurrencesAllowed selfNames b
+  | .forallE _ d b _ =>
+    nestedOccurrencesAllowed env home selfNames d && nestedOccurrencesAllowed env home selfNames b
+  | .lam _ d b _ =>
+    nestedOccurrencesAllowed env home selfNames d && nestedOccurrencesAllowed env home selfNames b
+  | .mdata _ b => nestedOccurrencesAllowed env home selfNames b
   | .app .. =>
     let fn := e.getAppFn
     let args := e.getAppArgs
     let headOk := match fn with
       | .const c _ => selfNames.contains c || !args.any mentionsSelf || nestedContainerAllowlist.contains c
+          || plainNestedContainer env home c
       | _ => !args.any mentionsSelf
-    headOk && args.all (nestedOccurrencesAllowed selfNames)
+    headOk && args.all (nestedOccurrencesAllowed env home selfNames)
+  | .letE .. | .proj .. => !mentionsSelf e
   | _ => true
 
 def nestedInductiveAllowed (env : Environment) (iVal : InductiveVal) : Bool :=
   iVal.all.all fun indName =>
     match env.find? indName with
     | some (.inductInfo jVal) => jVal.ctors.all fun ctor =>
-        (env.find? ctor).any fun c => nestedOccurrencesAllowed iVal.all c.type
+        (env.find? ctor).any fun c =>
+          nestedOccurrencesAllowed env (env.getModuleIdxFor? iVal.name) iVal.all c.type
     | _ => false
 
 def isKernelConstantReachable (env : Environment) (src dst : Name) : Bool := Id.run do

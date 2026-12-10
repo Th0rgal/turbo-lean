@@ -21,7 +21,8 @@ lean_lib «TurboLean» where
     `TurboLean.Proofs.ProvedRunsProofs,
     `TurboLean.Proofs.AxiomAudit,
     `TurboLean.Tests.ZygoteWorkerSplitPin,
-    `TurboLean.Tests.KernelAuditCtorIdxTests
+    `TurboLean.Tests.KernelAuditCtorIdxTests,
+    `TurboLean.Tests.NestedContainerTests
   ]
   globs := #[
     .one `TurboLean,
