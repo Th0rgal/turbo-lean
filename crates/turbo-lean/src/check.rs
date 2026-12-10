@@ -1063,6 +1063,7 @@ impl TurboStore {
 /// Replay `subshards` (`(step_label, receipt_key, decl_source)`) one by one over `prefix_source`,
 /// minting a provenance-pinned receipt per replay; a key with a current receipt is a hit and is
 /// not replayed. Returns `(hits, newly_verified)`. Receipt keys are trusted input.
+#[cfg(test)]
 pub fn verify_subshards_out_of_core(
     store: &mut TurboStore,
     toolchain: &str,
@@ -1154,7 +1155,79 @@ pub(crate) fn untrusted_cut_store_key(
     let env = format!("{}:{}", hash(&imports.join("\n")), hash(env_source));
     let step = format!("{label}:{}", hash(source));
     let key = fission(toolchain, &env, &step, &[]);
-    format!("untrusted-cuts-v2:{key}")
+    format!("untrusted-cuts-v3:{key}")
+}
+
+/// Replay `items` (`(step_label, receipt_key, decl_source)`) one by one over `env_source` with no
+/// `sorry` stub exempt: `allow_stub` is off, so a `… := sorry` in `env_source` is never admitted as
+/// a checkpoint, and every declaration of the item must report its real transitive axioms
+/// (`Lean.collectAxioms`) with none outside `{propext, Quot.sound, Classical.choice}`. A cut that
+/// reaches `sorryAx` through a prefix lemma (`theorem premise : False := sorry`) is rejected, where
+/// `verify_subshards_out_of_core` would accept it modulo the prefix stubs. Mints a receipt per
+/// replay; a key with a current receipt is a hit. Returns `(hits, newly_verified)`.
+#[allow(clippy::too_many_arguments)]
+fn replay_untrusted_cuts_audited(
+    store: &mut TurboStore,
+    toolchain: &str,
+    lean_path: &str,
+    env_vars: &HashMap<String, String>,
+    lean_bin: &Path,
+    env_source: &str,
+    items: &[(String, String, String)],
+) -> Result<(usize, usize)> {
+    let env_hash = blake3::hash(env_source.as_bytes()).to_hex().to_string();
+    let namespace = splitter::open_namespace_prefix(env_source);
+    let (mut hits, mut verified) = (0usize, 0usize);
+    for (label, key, source) in items {
+        if store_has_provenanced_subshard(store, key) {
+            let _ = store.batch_increment_action_hits(std::slice::from_ref(key));
+            hits += 1;
+            continue;
+        }
+        let scoped = format!("{namespace}{source}");
+        let targets: Vec<String> = split_lean_source(&scoped, &[])
+            .shards
+            .iter()
+            .map(|shard| shard.rooted_name())
+            .collect();
+        anyhow::ensure!(!targets.is_empty(), "`{label}` declares nothing to audit");
+        let combined = if env_source.trim().is_empty() {
+            format!("{}\n", source.trim_end())
+        } else {
+            format!("{}\n\n{}\n", env_source.trim_end(), source.trim_start())
+        };
+        let started = Instant::now();
+        let reply = crate::zygote::eval_with_zygote_pool_for_target_axiom_audit(
+            store, toolchain, lean_path, env_vars, lean_bin, &combined, &targets, None, &[],
+        )?;
+        anyhow::ensure!(
+            reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out,
+            "`{label}` ({key}) failed kernel replay: {}",
+            reply.errors.join("; ")
+        );
+        let axioms = reply.target_axioms.as_deref().with_context(|| {
+            format!("`{label}`: the worker reported no transitive axioms (fail-closed)")
+        })?;
+        let audit = crate::mcp::audit_target_axioms(axioms);
+        anyhow::ensure!(
+            !audit.has_disallowed(),
+            "`{label}` transitively depends on disallowed axioms {:?} (sorryAx: {})",
+            audit.disallowed_axioms,
+            audit.sorry_ax
+        );
+        let dur_ms = (started.elapsed().as_millis() as i64).max(1);
+        let source_hash = blake3::hash(source.as_bytes()).to_hex().to_string();
+        let receipt = serde_json::to_vec(&serde_json::json!({
+            "decl": label, "sub_shard_key": key, "prefix_env_hash": env_hash,
+            "stmt_hash": source_hash, "proof_hash": source_hash, "verified_at": db::now_unix(),
+            "target_axioms": axioms, "axiom_audit": "strict",
+            "scanner_version": crate::zygote::ZYGOTE_SCANNER_VERSION,
+            "replay_version": crate::zygote::ZYGOTE_REPLAY_VERSION,
+        }))?;
+        store.put_theorem_shard(toolchain, key, label, &receipt, dur_ms)?;
+        verified += 1;
+    }
+    Ok((hits, verified))
 }
 
 fn cuts_rejected(stage: &str) -> String {
@@ -1236,7 +1309,8 @@ fn cut_discharge_item(
 }
 
 /// Verify an UNTRUSTED, externally planned subgoal-cut shard set against the original theorem:
-/// every shard replays in the kernel (0 sorryAx, provenance-pinned receipts), and a generated
+/// every shard replays in the kernel with no `sorry` stub exempt and a transitive axiom audit
+/// (0 sorryAx even through a prefix lemma, provenance-pinned receipts), and a generated
 /// discharge probe re-proves the original statement verbatim from the shard chain, so the kernel
 /// checks the implication chain and the outer signature rather than a text heuristic.
 ///
@@ -1287,7 +1361,7 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
         .with_context(|| cuts_rejected("identity"))?;
 
     let replay = |store: &mut TurboStore, env: &str, items: &[(String, String, String)]| {
-        verify_subshards_out_of_core(store, toolchain, lean_path, env_vars, lean_bin, env, items)
+        replay_untrusted_cuts_audited(store, toolchain, lean_path, env_vars, lean_bin, env, items)
     };
     let item = |(label, source): &(String, String)| {
         let key = untrusted_cut_store_key(toolchain, &imports, prefix, label, source);

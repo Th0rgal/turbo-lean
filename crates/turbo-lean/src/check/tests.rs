@@ -247,6 +247,11 @@ impl CutsFixture {
     /// `None`, after saying so, without a Lean toolchain or the working `bwrap` that the sandboxed
     /// identity probe fails closed without.
     fn open(tag: &str) -> Option<Self> {
+        Self::open_with(tag, true)
+    }
+
+    /// Like `open`, but without requiring `bwrap`, for tests that never reach the identity probe.
+    fn open_with(tag: &str, need_bwrap: bool) -> Option<Self> {
         let id = crate::pack::next_tmp_id();
         let dir = session_fixture_root().join(format!("turbo_untrusted_cuts_{tag}_{id}"));
         fs::create_dir_all(dir.join("store")).unwrap();
@@ -268,7 +273,8 @@ impl CutsFixture {
             signature: CUTS_SIGNATURE.to_string(),
             name: "pair_double".to_string(),
         };
-        let no_bwrap = crate::module_builder::probe_bwrap_sandbox(&fx.dir.join("proj")).is_none();
+        let no_bwrap = need_bwrap
+            && crate::module_builder::probe_bwrap_sandbox(&fx.dir.join("proj")).is_none();
         drop(env);
         if no_lean || no_bwrap {
             eprintln!("skipping {tag}: no Lean toolchain or no working bwrap");
@@ -338,6 +344,64 @@ fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
     let again = fx.verify(&shards).unwrap();
     assert_eq!((again.shards_verified, again.hits), (3, 3));
     assert_eq!(again.original_kernel_type_hash, hash);
+}
+
+const SORRY_PREMISE_PREFIX: &str = "theorem premise : False := sorry\n";
+
+impl CutsFixture {
+    /// The audited replay the shard and discharge stages run, over `env` with fresh keys.
+    fn replay(&mut self, env: &str, shards: &[(String, String)]) -> Result<(usize, usize)> {
+        let items: Vec<_> = shards
+            .iter()
+            .map(|(label, source)| {
+                let key = untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], env, label, source);
+                (label.clone(), key, source.clone())
+            })
+            .collect();
+        replay_untrusted_cuts_audited(
+            &mut self.store,
+            CUTS_TOOLCHAIN,
+            "",
+            &self.env_vars,
+            &self.lean_bin,
+            env,
+            &items,
+        )
+    }
+}
+
+fn premise_cut() -> Vec<(String, String)> {
+    let source = "theorem cut : False := premise".to_string();
+    vec![("cut".to_string(), source)]
+}
+
+/// P1-1: a cut that proves `False` from a `sorry` lemma in the prefix must not replay, though the
+/// stubbed replay would admit the prefix `sorry` as a checkpoint.
+#[test]
+fn test_untrusted_cut_replay_rejects_sorry_reached_through_prefix() {
+    let Some(mut fx) = CutsFixture::open_with("sorry_prefix_replay", false) else {
+        return;
+    };
+    let _env = env_lock();
+    let err = fx.replay(SORRY_PREMISE_PREFIX, &premise_cut()).unwrap_err();
+    assert!(format!("{err:#}").contains("sorryAx"), "{err:#}");
+    // The honest chain still replays under the strict audit.
+    let honest = fx.replay(CUTS_PREFIX, &honest_cuts()[..1]).unwrap();
+    assert_eq!(honest, (0, 1));
+}
+
+/// P1-1 end to end: `theorem target : False` is not verified by a cut over a `sorry` premise.
+#[test]
+fn test_untrusted_subgoal_cuts_rejects_false_from_sorry_premise() {
+    let Some(mut fx) = CutsFixture::open("sorry_prefix") else {
+        return;
+    };
+    let _env = env_lock();
+    fx.prefix = SORRY_PREMISE_PREFIX.to_string();
+    fx.signature = "theorem target : False".to_string();
+    fx.name = "target".to_string();
+    let err = fx.verify(&premise_cut()).unwrap_err();
+    assert!(format!("{err:#}").contains("shard replay"), "{err:#}");
 }
 
 #[test]
