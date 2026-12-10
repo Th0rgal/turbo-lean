@@ -1775,10 +1775,11 @@ monomorphic (no universe parameters), non-indexed, single, non-recursive, non-ne
 `Type` whose parameters all have type `Type` (e.g. `Alt (Code : Type)`), and whose constructor
 fields are each closed, a parameter, or an allowlisted or plain container applied to such fields.
 No field may mention a parameter under a binder (function domains, lambdas) or depend on an earlier
-field, so a plain wrapper can never smuggle in a recursive or indexed container. `fuel` bounds the
-walk through plain containers. The kernel still checks positivity of the auxiliary types. -/
+field, so a plain wrapper can never smuggle in a recursive or indexed container. `fuel` (2: a plain
+container may hold one level of plain containers) bounds the unmemoized walk, so an audit costs at
+most (constructors × fields)² per nested occurrence. The kernel still checks positivity of the auxiliary types. -/
 partial def plainNestedContainer (env : Environment) (home : Option ModuleIdx) (c : Name)
-    (fuel : Nat := 4) : Bool :=
+    (fuel : Nat := 2) : Bool :=
   match fuel, env.find? c with
   | fuel + 1, some (.inductInfo cv) =>
       env.getModuleIdxFor? c == home && !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1 &&
