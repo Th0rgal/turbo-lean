@@ -7060,6 +7060,13 @@ pub(crate) struct ReplayLookupBatchCache {
     pub(super) node_closures: Vec<Option<ReplayClosureMemoEntry>>,
     pub(super) node_header_sigs: Vec<Option<crate::zygote::OleanFileStatSig>>,
     pub(super) batch_read_only: bool,
+    /// Opt-in (`reuse_verified_closures`): a closure entry verified since the last
+    /// `invalidate_memo` re-checks only the `.olean` stat signatures of its reach. Only for
+    /// callers that re-verify full authority before accepting a module (the native module
+    /// builder, through `verify_fast_store_authority`): the shortcut does not see companion
+    /// files (`.ilean`, `.olean.server`, `.olean.private`) or a new `.olean` shadowing one along
+    /// LEAN_PATH.
+    pub(super) reuse_verified_closures: bool,
     pub(super) batch_resolved_memo: HashMap<String, Option<PathBuf>>,
     pub(super) batch_digest_memo: HashMap<PathBuf, String>,
     pub(super) verified_tc_paths: HashMap<PathBuf, crate::zygote::OleanFileStatSig>,
@@ -7123,6 +7130,7 @@ impl ReplayLookupBatchCache {
             node_closures: Vec::new(),
             node_header_sigs: Vec::new(),
             batch_read_only: false,
+            reuse_verified_closures: false,
             batch_resolved_memo: HashMap::new(),
             batch_digest_memo: HashMap::new(),
             verified_tc_paths: HashMap::new(),
@@ -7143,6 +7151,11 @@ impl ReplayLookupBatchCache {
     /// the imported cone with zero intervening disk mutations). Every module is freshly resolved,
     /// stat-checked, and digested on first encounter within this batch, eliminating O(|E|·|V|)
     /// redundant re-verification across the cone.
+    /// See `reuse_verified_closures`.
+    pub(crate) fn set_reuse_verified_closures(&mut self, v: bool) {
+        self.reuse_verified_closures = v;
+    }
+
     pub(crate) fn set_batch_read_only(&mut self, v: bool) {
         self.batch_read_only = v;
         if !v {
@@ -7236,12 +7249,13 @@ impl ReplayLookupBatchCache {
                 return false;
             }
         }
-        // The entry's module resolution and replay digests were computed (or re-verified) since
-        // the last `invalidate_memo`, which every artifact mutation of this build calls, and every
-        // `.olean` of its reach still has the stat signature it was read with (checked above).
+        // With `reuse_verified_closures`: the entry's module resolution and replay digests were
+        // computed (or re-verified) since the last `invalidate_memo`, which every artifact
+        // mutation of this build calls, and every `.olean` of its reach still has the stat
+        // signature it was read with (checked above).
         // Re-resolving and re-digesting the whole closure on every query made a fully cached
         // build quadratic in the dependency cone (minutes for a Mathlib project).
-        if entry.digests_verified.get() {
+        if self.reuse_verified_closures && entry.digests_verified.get() {
             return true;
         }
         for (m, cached_p) in &entry.resolved_mods {
