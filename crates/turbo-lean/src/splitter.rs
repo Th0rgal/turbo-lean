@@ -839,7 +839,6 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         ("unsafe", &unsafe_decls),
         ("implemented_by", &impl_by),
         ("ffi", &ffi),
-        ("hygiene_test_modules", &test_modules),
     ] {
         h.update(tag.as_bytes());
         h.update(b":");
@@ -874,6 +873,14 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     if !trust_pure_elab.is_empty() {
         h.update(b"trust_pure_elab:");
         for item in &trust_pure_elab {
+            h.update(&(item.len() as u64).to_le_bytes());
+            h.update(item.as_bytes());
+        }
+        h.update(b"\n");
+    }
+    if !test_modules.is_empty() {
+        h.update(b"hygiene_test_modules:");
+        for item in &test_modules {
             h.update(&(item.len() as u64).to_le_bytes());
             h.update(item.as_bytes());
         }
@@ -19579,6 +19586,9 @@ opaque rawWrite (fd : UInt32) : IO UInt64
 
     #[test]
     fn test_kernel_policy_digest_host_effects_backward_compatible() {
+        let _pack_env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _env_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
