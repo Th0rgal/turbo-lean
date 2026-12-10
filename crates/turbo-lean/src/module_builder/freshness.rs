@@ -7024,6 +7024,9 @@ pub(super) fn resolve_olean_import_closure_cached_with_stat_memo(
 #[derive(Clone)]
 pub(super) struct ReplayClosureMemoEntry {
     pub(super) generation: u64,
+    /// Set once the entry's resolution and replay digests have been re-verified; afterwards only
+    /// the stat signatures of its reach are re-checked (see `closure_memo_is_fresh`).
+    pub(super) digests_verified: std::cell::Cell<bool>,
     pub(super) reach: Vec<usize>,
     pub(super) resolved_mods: Vec<(String, PathBuf)>,
     pub(super) tc_mods: Vec<String>,
@@ -7224,6 +7227,14 @@ impl ReplayLookupBatchCache {
                 return false;
             }
         }
+        // The entry's module resolution and replay digests were computed (or re-verified) since
+        // the last `invalidate_memo`, which every artifact mutation of this build calls, and every
+        // `.olean` of its reach still has the stat signature it was read with (checked above).
+        // Re-resolving and re-digesting the whole closure on every query made a fully cached
+        // build quadratic in the dependency cone (minutes for a Mathlib project).
+        if entry.digests_verified.get() {
+            return true;
+        }
         for (m, cached_p) in &entry.resolved_mods {
             if self.resolve_module_along_dirs(m).as_ref() != Some(cached_p) {
                 return false;
@@ -7237,6 +7248,7 @@ impl ReplayLookupBatchCache {
                 return false;
             }
         }
+        entry.digests_verified.set(true);
         true
     }
 
@@ -7363,6 +7375,7 @@ impl ReplayLookupBatchCache {
                     self.next_closure_gen += 1;
                     self.node_closures[uid] = Some(ReplayClosureMemoEntry {
                         generation,
+                        digests_verified: std::cell::Cell::new(true),
                         reach,
                         resolved_mods: resolved_vec,
                         tc_mods: tc_vec,

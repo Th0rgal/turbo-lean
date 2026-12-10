@@ -5521,6 +5521,10 @@ pub(crate) fn build_project_modules_native_with_options(
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
     let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
+    // One read-only pass over the external dependency cone, with no artifact written in between
+    // (as in `ensure_imported_oleans_replayed_with_roots_and_axioms`): each module is resolved and
+    // digested once instead of once per closure that reaches it.
+    replay_batch.set_batch_read_only(true);
     for node in dag.nodes.values() {
         for (ext_mod, ext_path) in &node.external_olean_deps {
             if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
@@ -5536,6 +5540,7 @@ pub(crate) fn build_project_modules_native_with_options(
             }
         }
     }
+    replay_batch.set_batch_read_only(false);
     let ext_digests_ms = t_ext.elapsed().as_millis();
     let t_ext_replay = std::time::Instant::now();
     // Collect cached external `.olean` `@[csimp]` posture from `TurboStore`, and identify any
