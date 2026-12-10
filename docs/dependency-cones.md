@@ -35,9 +35,10 @@ run, such as ProofWidgets' `widgetJsAll`.
 - **Provenance.** Cones pulled from a source the pull request cannot choose (`[cache]` read at a
   pinned `--base` revision, or `--dep-cones --repo --url`, and `--branch` when the working tree
   sets one) go to `<TURBO_LEAN_HOME>/dep-cones/pinned/`. A trusted pull configured by the working
-  tree installs into `dep-cones/local/`. Untrusted builds use only `pinned` cones; an untrusted
-  pull never installs from the working tree's configuration. Cones are refused when
-  `TURBO_LEAN_PACK_TRUSTED_PUBKEY` requires signed trusted imports.
+  tree installs into `dep-cones/local/` and records no replay authority (a trusted build replays
+  those modules once and records its own). Untrusted builds use only `pinned` cones; an untrusted
+  pull never installs from the working tree's configuration. Cones are neither installed nor
+  used while `TURBO_LEAN_PACK_TRUSTED_PUBKEY` requires signed trusted imports.
 - **Use.** When a module DAG reaches a module an included cone holds, it copies the cone's files
   into the dependency's build directory unless they are already byte-identical there, checks that
   Lean's search path resolves the module to exactly that file, and takes the module as an
