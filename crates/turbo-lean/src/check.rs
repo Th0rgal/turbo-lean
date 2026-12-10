@@ -1198,7 +1198,15 @@ fn replay_untrusted_cuts_audited(
         };
         let started = Instant::now();
         let reply = crate::zygote::eval_with_zygote_pool_for_target_axiom_audit(
-            store, toolchain, lean_path, env_vars, lean_bin, &combined, &targets, None, &[],
+            store,
+            toolchain,
+            lean_path,
+            env_vars,
+            lean_bin,
+            &combined,
+            &targets,
+            None,
+            &[],
         )?;
         anyhow::ensure!(
             reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out,
@@ -1269,8 +1277,21 @@ fn gate_cut_shard(label: &str, source: &str, name: &str) -> Result<()> {
 /// Identifier segments that run or reach host code during elaboration, beyond what
 /// `source_may_execute_elab_host_effects` and `source_may_read_host_state` already detect.
 const CUT_SHARD_EFFECT_SEGMENTS: &[&str] = &[
-    "run_tac", "run_cmd", "run_elab", "run_meta", "liftIO", "unsafe", "implemented_by", "extern",
-    "initialize", "builtin_initialize", "IO", "BaseIO", "EIO", "evalExpr", "evalDecl",
+    "run_tac",
+    "run_cmd",
+    "run_elab",
+    "run_meta",
+    "liftIO",
+    "unsafe",
+    "implemented_by",
+    "extern",
+    "initialize",
+    "builtin_initialize",
+    "IO",
+    "BaseIO",
+    "EIO",
+    "evalExpr",
+    "evalDecl",
 ];
 
 /// Stop-gap for the unsandboxed shard replays (Astra P1-2): the identity probe runs in `bwrap`,
@@ -1344,6 +1365,44 @@ fn cut_discharge_item(
     (chain, (label, key, probe))
 }
 
+/// The single elaboration environment of an untrusted cut set, derived from its project the way
+/// the sandboxed identity probe derives its own (`pr_verify::probe_lean_project_env` with
+/// `is_untrusted`): the probe compiles under `lean_bin` with `LEAN_PATH = lean_path`, and every
+/// replay runs that same `lean_bin` with `env_vars`, whose `LEAN_PATH` is `lean_path` and nothing
+/// else, so the kernel hash the probe attests and the declarations the replays check live over
+/// the same import closure.
+#[derive(Debug)]
+pub(crate) struct UntrustedCutEnv {
+    pub(crate) toolchain: String,
+    pub(crate) lean_path: String,
+    pub(crate) env_vars: HashMap<String, String>,
+    pub(crate) lean_bin: PathBuf,
+}
+
+impl UntrustedCutEnv {
+    /// Resolve the environment of `project_dir`, failing closed when `file` would elaborate under
+    /// Lean options: the probe applies them, the replays do not.
+    pub(crate) fn resolve(project_dir: &Path, file: &Path) -> Result<Self> {
+        let (cfg, lean_path, _) = crate::pr_verify::probe_lean_project_env(project_dir, true)?;
+        let args = crate::module_builder::resolve_file_lean_args_in_package(&cfg.root_pkg, file);
+        let options = crate::module_builder::filter_allowed_lean_args(args);
+        anyhow::ensure!(
+            options.is_empty(),
+            "the project elaborates `{}` under Lean options {options:?} the replays do not apply",
+            file.display()
+        );
+        let tools = crate::module_builder::ToolchainExecutables::from_lean(&cfg.lean_bin)?;
+        let mut env_vars = HashMap::from([("LEAN_PATH".to_string(), lean_path.clone())]);
+        tools.apply_env(&mut env_vars);
+        Ok(Self {
+            toolchain: cfg.toolchain,
+            lean_path,
+            env_vars,
+            lean_bin: tools.lean,
+        })
+    }
+}
+
 /// Verify an UNTRUSTED, externally planned subgoal-cut shard set against the original theorem:
 /// every shard replays in the kernel with no `sorry` stub exempt and a transitive axiom audit
 /// (0 sorryAx even through a prefix lemma, provenance-pinned receipts), and a generated
@@ -1358,16 +1417,17 @@ fn cut_discharge_item(
 /// could run code while it elaborates, outside the sandbox), `parse`, `probe`,
 /// `identity` (the sandboxed probe, which needs `bwrap`, cannot attest the statement with no shard
 /// in scope), `shard replay`, `identity pin` (beside the shards the statement has another kernel
-/// hash) and `discharge`. Receipt keys bind the digests of the modules `prefix` imports. Replays
-/// run without the file's `leanOptions`, which the identity probe applies: a project that sets
-/// elaboration options is rejected, never accepted.
-#[allow(dead_code, clippy::too_many_arguments)]
+/// hash) and `discharge`. Receipt keys bind the digests of the modules `prefix` imports.
+///
+/// The probe, the shard replays and the discharge all elaborate in ONE environment, resolved here
+/// from `project_dir` exactly as the sandboxed probe resolves it ([`UntrustedCutEnv`]): the
+/// toolchain `lean-toolchain` pins, its `lean`, and the project's own `LEAN_PATH` with no caller
+/// entry, so a caller cannot replay the shards over modules other than the ones the statement was
+/// attested against. Replays run without the file's `leanOptions`, which the identity probe
+/// applies: a project that sets elaboration options is rejected, never accepted.
+#[allow(dead_code)]
 pub(crate) fn verify_untrusted_subgoal_cuts(
     store: &mut TurboStore,
-    toolchain: &str,
-    lean_path: &str,
-    env_vars: &HashMap<String, String>,
-    lean_bin: &Path,
     project_dir: &Path,
     prefix: &str,
     signature: &str,
@@ -1379,16 +1439,21 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
     }
     let labels: Vec<&str> = shards.iter().map(|(label, _)| label.as_str()).collect();
     let probe = cut_discharge_probe(signature, name, &labels)?;
-    // The replays resolve modules on `lean_path` and the env's `LEAN_PATH` together.
-    let env_path = env_vars.get("LEAN_PATH").map_or("", String::as_str);
-    let search = format!("{lean_path}:{env_path}");
-    let imports = compute_imported_olean_interface_hashes(prefix, project_dir, Some(&search));
+    let file = project_dir.join("UntrustedSubgoalCuts.lean");
+    let env = UntrustedCutEnv::resolve(project_dir, &file).with_context(|| cuts_rejected("env"))?;
+    let UntrustedCutEnv {
+        toolchain,
+        lean_path,
+        env_vars,
+        lean_bin,
+    } = &env;
+    let (toolchain, lean_path, lean_bin) = (toolchain.as_str(), lean_path.as_str(), &**lean_bin);
+    let imports = compute_imported_olean_interface_hashes(prefix, project_dir, Some(lean_path));
     let (chain, discharge) = cut_discharge_item(toolchain, &imports, prefix, name, shards, probe);
 
     // The original statement as the source of record has it, with no shard in scope.
     let source = format!("{}\n{} := by sorry\n", prefix.trim_end(), signature.trim());
     let split = split_lean_source(&source, &[]);
-    let file = project_dir.join("UntrustedSubgoalCuts.lean");
     let attested = splitter::find_decl_shard_index(&split.shards, name)
         .and_then(|found| found.with_context(|| format!("`{name}` is not declared")))
         .and_then(|i| {

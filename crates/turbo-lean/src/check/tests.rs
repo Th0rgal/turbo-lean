@@ -260,10 +260,17 @@ impl CutsFixture {
         fs::write(toolchain_file, format!("{CUTS_TOOLCHAIN}\n")).unwrap();
         let store = TurboStore::open(Some(&dir.join("store"))).unwrap();
         let env = env_lock();
-        let (env_vars, lean_bin) =
-            crate::pack::resolve_server_lean_env_and_bin(&store, CUTS_TOOLCHAIN, "").unwrap();
-        let no_lean =
-            !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err();
+        let file = dir.join("proj/UntrustedSubgoalCuts.lean");
+        let resolved = UntrustedCutEnv::resolve(&dir.join("proj"), &file);
+        let no_lean = resolved.is_err();
+        let UntrustedCutEnv {
+            env_vars, lean_bin, ..
+        } = resolved.unwrap_or_else(|_| UntrustedCutEnv {
+            toolchain: String::new(),
+            lean_path: String::new(),
+            env_vars: HashMap::new(),
+            lean_bin: PathBuf::new(),
+        });
         let fx = Self {
             dir,
             store,
@@ -289,10 +296,6 @@ impl CutsFixture {
         let proj = self.dir.join("proj");
         verify_untrusted_subgoal_cuts(
             &mut self.store,
-            CUTS_TOOLCHAIN,
-            "",
-            &self.env_vars,
-            &self.lean_bin,
             &proj,
             &self.prefix,
             &self.signature,
@@ -367,10 +370,88 @@ fn test_untrusted_cut_gate_rejects_elaboration_time_effects() {
     for proof in effects {
         let source = format!("theorem c (a b : Nat) : {EQ_A} := {proof}");
         let err = reject_cut_shard_effects("c", &source).unwrap_err();
-        assert!(format!("{err:#}").contains("effects stage"), "{proof}: {err:#}");
+        assert!(
+            format!("{err:#}").contains("effects stage"),
+            "{proof}: {err:#}"
+        );
         let gated = gate_cut_shard("c", &source, "pair_double").unwrap_err();
         assert!(format!("{gated:#}").contains("rejected"), "{proof}");
     }
+}
+
+/// P1-3: the probe and the replays share one environment, resolved from the project alone. A
+/// caller `LEAN_PATH` (another build of the imported modules) never enters it, every replay
+/// resolves modules on exactly the probe's search path, and both run the pinned toolchain's `lean`.
+#[test]
+fn test_untrusted_cut_env_binds_probe_and_replays() {
+    let fixture_root = session_fixture_root();
+    let _env = env_lock();
+    let id = crate::pack::next_tmp_id();
+    let dir = fixture_root.join(format!("turbo_untrusted_cuts_env_{id}"));
+    let proj = dir.join("proj");
+    let shadow = dir.join("shadow");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&shadow).unwrap();
+    fs::write(proj.join("lean-toolchain"), format!("{CUTS_TOOLCHAIN}\n")).unwrap();
+    let file = proj.join("UntrustedSubgoalCuts.lean");
+    let saved = std::env::var_os("LEAN_PATH");
+    std::env::set_var("LEAN_PATH", &shadow);
+    let resolved = UntrustedCutEnv::resolve(&proj, &file);
+    let (probe, probe_lp, _) = crate::pr_verify::probe_lean_project_env(&proj, true).unwrap();
+    match saved {
+        Some(v) => std::env::set_var("LEAN_PATH", v),
+        None => std::env::remove_var("LEAN_PATH"),
+    }
+    let Ok(env) = resolved else {
+        eprintln!("skipping cut env binding: no {CUTS_TOOLCHAIN} toolchain");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    assert_eq!(env.toolchain, CUTS_TOOLCHAIN);
+    assert_eq!(
+        env.lean_path, probe_lp,
+        "the replays search the probe's LEAN_PATH"
+    );
+    assert_eq!(env.env_vars.get("LEAN_PATH"), Some(&probe_lp));
+    let shadow = shadow.to_string_lossy().to_string();
+    assert!(
+        !env.lean_path.split(':').any(|p| p == shadow),
+        "{}",
+        env.lean_path
+    );
+    assert_eq!(env.lean_bin, probe.lean_bin.canonicalize().unwrap());
+    assert_eq!(
+        env.env_vars.get("LEAN").map(PathBuf::from),
+        Some(env.lean_bin.clone())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// P1-3: a project whose Lake config sets Lean options for the file is rejected, since the probe
+/// would elaborate the statement under them and the replays would not.
+#[test]
+fn test_untrusted_cut_env_rejects_project_lean_options() {
+    let fixture_root = session_fixture_root();
+    let _env = env_lock();
+    let id = crate::pack::next_tmp_id();
+    let dir = fixture_root.join(format!("turbo_untrusted_cuts_opts_{id}"));
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("lean-toolchain"), format!("{CUTS_TOOLCHAIN}\n")).unwrap();
+    let lakefile = "name = \"cuts\"\ndefaultTargets = [\"Cuts\"]\n\n[leanOptions]\nautoImplicit = true\n\n[[lean_lib]]\nname = \"Cuts\"\nroots = [\"UntrustedSubgoalCuts\"]\n";
+    fs::write(proj.join("lakefile.toml"), lakefile).unwrap();
+    let file = proj.join("UntrustedSubgoalCuts.lean");
+    let resolved = UntrustedCutEnv::resolve(&proj, &file);
+    let _ = fs::remove_dir_all(&dir);
+    let Err(err) = resolved else {
+        panic!("a project with leanOptions must not resolve a replay environment");
+    };
+    let err = format!("{err:#}");
+    if err.contains("toolchain") && !err.contains("Lean options") {
+        eprintln!("skipping cut env options: {err}");
+        return;
+    }
+    assert!(err.contains("Lean options"), "{err}");
 }
 
 const SORRY_PREMISE_PREFIX: &str = "theorem premise : False := sorry\n";

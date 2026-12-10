@@ -6183,6 +6183,21 @@ pub(crate) fn statement_lean_command_with_binds(
     statement_toolchain_command(project, is_untrusted, "lean", Some(&lean_path), writable)
 }
 
+/// The project configuration, `LEAN_PATH` and `LD_LIBRARY_PATH` the declaration-identity probe
+/// compiles `project` under: the `lean-toolchain` it pins, its statically resolved (or bare)
+/// configuration and the search path built from that alone when `is_untrusted` (no caller
+/// `LEAN_PATH`). Callers that must elaborate in the same environment as the probe resolve it here.
+pub(crate) fn probe_lean_project_env(
+    project: &Path,
+    is_untrusted: bool,
+) -> Result<(crate::module_builder::ProjectConfig, String, String)> {
+    let toolchain = detect_toolchain(project);
+    let cfg = resolve_static_or_bare_project_config(project, &toolchain)?;
+    let (lean_path, ld_library_path) =
+        crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
+    Ok((cfg, lean_path, ld_library_path))
+}
+
 /// Build a bubblewrap-isolated `lean` command where the project root, dependency packages,
 /// toolchain, and `ro_binds` are mounted strictly read-only (`--ro-bind`), and ONLY `rw_binds`
 /// are mounted writable (`--bind`). When `require_sandbox` is true, fails closed if `bwrap` or
@@ -6204,12 +6219,12 @@ pub(crate) fn probe_lean_ro_bwrap_command(
         }
         return Ok(None);
     };
-    let toolchain = detect_toolchain(project);
-    let cfg = match resolve_static_or_bare_project_config(project, &toolchain) {
-        Ok(c) => c,
-        Err(e) if require_sandbox => return Err(e),
-        Err(_) => return Ok(None),
-    };
+    let (cfg, base_lean_path_env, ld_library_path_env) =
+        match probe_lean_project_env(project, require_sandbox) {
+            Ok(env) => env,
+            Err(e) if require_sandbox => return Err(e),
+            Err(_) => return Ok(None),
+        };
     let tc_prefix = cfg
         .toolchain_lib
         .parent()
@@ -6220,8 +6235,6 @@ pub(crate) fn probe_lean_ro_bwrap_command(
                 cfg.toolchain_lib.display()
             )
         })?;
-    let (base_lean_path_env, ld_library_path_env) =
-        crate::module_builder::build_lean_search_path(&cfg, require_sandbox);
     // `ro_binds[0]` is the probe's source scratch directory (`src_scratch`); any subsequent
     // `ro_binds` entries are extra read-only `.olean` overlay directories (such as standalone
     // project modules) needed by the probe compiler.
