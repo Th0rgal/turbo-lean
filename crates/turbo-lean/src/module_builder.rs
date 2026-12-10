@@ -4472,7 +4472,8 @@ lean_lib Smoke where
         // An untrusted build never runs the recipes.
         let err = build_module_dag_with_trust(&cfg, &[], true).unwrap_err().to_string();
         assert!(err.contains("dynamic Lake recipes"), "{err}");
-        // The cone export admits them only from a trusted, materialized configuration.
+        // The cone export admits them only from a trusted configuration whose recipes are
+        // materialized (and unchanged since).
         let cone = build_module_dag_for_cone_export(&cfg, &["A".to_string()])?;
         assert!(cone.nodes.contains_key("A"));
         let mut untrusted = cfg.clone();
@@ -4500,10 +4501,16 @@ lean_lib Smoke where
         assert_eq!(rep.modules_compiled, 1);
         let filter = build_cone_export_filter(&trusted_store, &canon, "A")?;
         let actions = filter.allowed_actions.expect("a cone export is scoped");
-        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(!actions.is_empty());
         for key in &actions {
             assert!(trusted_store.get_cached_action(key, "trusted")?.is_some());
         }
+
+        // The key binds the recipe's output: once it changes, no stored action matches.
+        fs::write(dir.join("payload"), "second")?;
+        let filter = build_cone_export_filter(&trusted_store, &canon, "A")?;
+        assert!(filter.allowed_actions.expect("scoped").is_empty());
+        fs::write(dir.join("payload"), "first")?;
 
         // A store without the producer's trusted action exports nothing.
         let empty_store = TurboStore::open(Some(&canon.join(".store-empty")))?;

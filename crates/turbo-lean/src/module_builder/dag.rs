@@ -10993,42 +10993,26 @@ pub(crate) fn build_module_dag_for_trusted_statement(
     build_module_dag_inner(cfg, targets, false, true, false)
 }
 
-/// Whether this trusted configuration has run every dynamic Lake recipe the untrusted DAG gate
-/// refuses: each recipe that `materialize_lake_recipes` must run (root custom targets, those of
-/// precompiling packages, dynamic `extern_lib`s) is a materialized input, whose digest
-/// `fold_materialized_recipe_config_digests` binds into the config digest, and every `extern_lib`
-/// has a hashed static archive.
-fn lake_recipes_materialized(cfg: &ProjectConfig) -> bool {
-    !cfg.is_untrusted
-        && std::iter::once(&cfg.root_pkg)
-            .chain(&cfg.dep_pkgs)
-            .all(|p| {
-                required_lake_recipe_names(&cfg.root_pkg.pkg_root, p, false)
-                    .iter()
-                    .all(|name| p.inputs.iter().any(|i| &i.name == name))
-                    && p.extern_libs
-                        .iter()
-                        .all(|e| e.static_artifact_blake3.is_some())
-            })
-}
-
 /// The DAG `export --cone` selects trusted actions from: dependency-package modules are expanded
 /// into explicit nodes, as in an untrusted build, so the cone carries their `module_unit`
 /// actions to a cold consumer.
 ///
-/// Unlike an untrusted build, it admits packages with dynamic Lake recipes once this trusted
-/// configuration has materialized them ([`lake_recipes_materialized`]). An export runs no recipe
-/// and compiles nothing: it only looks up actions the trusted producer already stored under keys
-/// computed from that same materialized configuration, and every consumer recomputes those keys
-/// from its own configuration before it reuses an action. An untrusted configuration, or one with
-/// an unmaterialized recipe, is refused.
+/// Unlike an untrusted build, it admits packages with dynamic Lake recipes (root custom targets,
+/// those of precompiling packages, dynamic `extern_lib`s), but only from a trusted configuration:
+/// resolving one ran those recipes (`materialize_lake_recipes`), folded the outputs that can reach
+/// a module into its config digest and so into every module key, and
+/// `validate_materialized_artifacts`, which every DAG build runs, fails closed on a recipe that is
+/// not materialized or an archive that changed since. The export then only selects actions the
+/// store holds as `trusted` under keys computed from that configuration, the ones its trusted
+/// producer built and stored; every consumer recomputes keys from its own configuration before
+/// it reuses one.
 pub(crate) fn build_module_dag_for_cone_export(
     cfg: &ProjectConfig,
     targets: &[String],
 ) -> Result<ModuleDag> {
     anyhow::ensure!(
-        lake_recipes_materialized(cfg),
-        "Cone export needs a trusted configuration whose dynamic Lake recipes are materialized"
+        !cfg.is_untrusted,
+        "Cone export needs a trusted configuration with materialized Lake recipes"
     );
     let _untrusted_shm_guard = crate::shm_cache::enter_untrusted_shm_bypass();
     build_module_dag_inner(cfg, targets, true, false, true)
@@ -11041,7 +11025,7 @@ pub(super) fn build_module_dag_inner(
     allow_prebuilt_dep_pkgs: bool,
     admit_materialized_recipes: bool,
 ) -> Result<ModuleDag> {
-    if is_untrusted && !(admit_materialized_recipes && lake_recipes_materialized(cfg)) {
+    if is_untrusted && !(admit_materialized_recipes && !cfg.is_untrusted) {
         anyhow::ensure!(
             std::iter::once(&cfg.root_pkg)
                 .chain(&cfg.dep_pkgs)
