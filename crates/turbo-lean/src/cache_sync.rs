@@ -2186,10 +2186,13 @@ fn load_project_dag(
             targets.push(t);
         }
     }
-    let dag =
-        crate::module_builder::build_module_dag_with_trust(&cfg, &targets, expand_dependency_packages)
-        .or_else(|_| crate::module_builder::build_module_dag(&cfg, &[]))
-        .ok()?;
+    let dag = if expand_dependency_packages {
+        crate::module_builder::build_module_dag_for_cone_export(&cfg, &targets)
+    } else {
+        crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false)
+    }
+    .or_else(|_| crate::module_builder::build_module_dag(&cfg, &[]))
+    .ok()?;
     Some((cfg, dag))
 }
 
