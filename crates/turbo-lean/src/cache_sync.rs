@@ -141,6 +141,10 @@ pub enum CacheCommands {
         /// then `[cache] branch`, then `main`)
         #[arg(long)]
         branch: Option<String>,
+        /// Also publish the dependency cones of the pinned dependency packages this trusted
+        /// build replayed (`[cache] dep_cones = true` does the same)
+        #[arg(long)]
+        dep_cones: bool,
     },
     /// Pull nearest ancestor portable CAS bundle, verify SHA-256, import into CAS, and hydrate `.lake/build`
     Pull {
@@ -169,6 +173,14 @@ pub enum CacheCommands {
         /// Only fetch the transitive import cone of these `.lean` files (or module names)
         #[arg(long, num_args = 1..)]
         cone: Vec<PathBuf>,
+        /// Read `[cache]` from `turbo-lean.toml` at this trusted revision instead of the working
+        /// tree (what an untrusted pull of dependency cones needs)
+        #[arg(long)]
+        base: Option<String>,
+        /// Also install the dependency cones the manifest publishes for this project's pinned
+        /// dependency packages (`[cache] dep_cones = true` does the same)
+        #[arg(long)]
+        dep_cones: bool,
     },
 }
 
@@ -178,6 +190,8 @@ pub struct CasOptions {
     pub url: Option<String>,
     pub branch: Option<String>,
     pub cone: Vec<PathBuf>,
+    /// `--dep-cones`: publish / install dependency cones.
+    pub dep_cones: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -189,6 +203,8 @@ pub struct CacheConfig {
     pub url: Option<String>,
     /// `[cache] branch`: CAS branch to read and publish (default `main`).
     pub branch: Option<String>,
+    /// `[cache] dep_cones`: publish (trusted push) and install (pull) dependency cones.
+    pub dep_cones: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -377,6 +393,9 @@ pub struct CasPushSummary {
     pub already_published: bool,
     /// Whether every module's `direct_deps` came from the project DAG (needed for `--cone`).
     pub deps_complete: bool,
+    /// Dependency-cone modules published in the manifest.
+    #[serde(default)]
+    pub dep_cone_modules: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +438,8 @@ pub struct CachePullReport {
     pub elapsed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cas: Option<CasPullStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dep_cones: Option<crate::module_builder::DepConeInstallReport>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -545,12 +566,16 @@ pub fn parse_cache_config_toml(toml_str: &str) -> Result<CacheConfig> {
     let Some(table) = parsed.get("cache").and_then(|v| v.as_table()) else {
         return Ok(CacheConfig::default());
     };
-    let auto_pull = match table.get("auto_pull") {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| anyhow::anyhow!("`[cache] auto_pull` must be a boolean"))?,
+    let opt_bool = |key: &str| -> Result<bool> {
+        match table.get(key) {
+            None => Ok(false),
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("`[cache] {key}` must be a boolean")),
+        }
     };
+    let auto_pull = opt_bool("auto_pull")?;
+    let dep_cones = opt_bool("dep_cones")?;
     let repo = match table.get("repo") {
         None => None,
         Some(v) => {
@@ -585,6 +610,7 @@ pub fn parse_cache_config_toml(toml_str: &str) -> Result<CacheConfig> {
         tag: opt_str("tag", validate_tag)?,
         url: opt_str("url", validate_cas_url)?,
         branch: opt_str("branch", validate_cas_branch)?,
+        dep_cones,
     })
 }
 
@@ -2196,6 +2222,18 @@ fn load_project_dag(
     Some((cfg, dag))
 }
 
+/// The dependency-cone modules a trusted build of `lean_dir` publishes (see
+/// `module_builder::collect_dep_cone_publications`).
+fn collect_push_dep_cones(
+    store: &TurboStore,
+    lean_dir: &Path,
+) -> Result<Vec<crate::module_builder::DepConePublication>> {
+    let canon = lean_dir.canonicalize()?;
+    let (cfg, dag) = load_project_dag(&canon, false)
+        .context("Cannot resolve the trusted project DAG")?;
+    crate::module_builder::collect_dep_cone_publications(store, &cfg, &dag)
+}
+
 /// Materialize matching `module_unit` CAS hits into `.lake/build` (without compiling missing
 /// modules) and write Lake `.trace`/`.hash` + `.turbo_verified_sources.json` so both
 /// `turbo-lean` and `lake build` are immediately warm.
@@ -2590,6 +2628,17 @@ pub fn run_cache_push(
         };
         let branch = resolve_push_branch(cas.branch.as_deref(), &cache_cfg)?;
         let client = CasClient::new(&endpoint, &repo);
+        let dep_cones = if !(cas.dep_cones || cache_cfg.dep_cones) {
+            Vec::new()
+        } else if scope_file.is_some() {
+            eprintln!(
+                "[turbo-lean] warning: cache push --scope publishes no dependency cones (the publishing job holds no dependency build); push from the trusted build job instead"
+            );
+            Vec::new()
+        } else {
+            collect_push_dep_cones(store, &lean_dir)
+                .context("Cannot collect the dependency cones to publish")?
+        };
         let attempt = cas_push(
             store,
             scope.allowed_actions.as_ref().context("Unscoped publication actions")?,
@@ -2601,6 +2650,7 @@ pub fn run_cache_push(
             &tree.to_ascii_lowercase(),
             &lean_toolchain,
             &lake_manifest_sha256,
+            &dep_cones,
         );
         scoped_export = Some(scope);
         match attempt {
@@ -2621,6 +2671,7 @@ pub fn run_cache_push(
                     reused_blobs: st.blobs - st.uploaded_blobs,
                     already_published: st.already_published,
                     deps_complete: st.deps_complete,
+                    dep_cone_modules: st.dep_cone_modules,
                 };
                 if endpoint.source != CasUrlSource::Env {
                     return Ok(CachePushReport {
@@ -2926,6 +2977,17 @@ pub fn run_cache_pull(
         }
         None => None,
     };
+    let dep_cones = match &cas_ctx {
+        Some((client, _)) => dep_cone_pull_allowed(
+            cas,
+            &cache_cfg,
+            config_rev,
+            allow_explicit_override && repo_opt.is_some_and(|r| !r.trim().is_empty()),
+            client.endpoint.source,
+            is_untrusted,
+        ),
+        None => false,
+    };
     let mut cas_newest_available = false;
     if let Some((client, branch)) = &cas_ctx {
         let cas_stage = stage.path().join("cas-ancestor");
@@ -2940,6 +3002,7 @@ pub fn run_cache_pull(
             &cas.cone,
             &cas_stage,
             false,
+            dep_cones,
         )? {
             CasAttempt::Done(report) => return Ok(report),
             CasAttempt::Unavailable(why) => {
@@ -3169,6 +3232,7 @@ pub fn run_cache_pull(
             verified_manifest_entries: hydrate.verified_manifest_entries,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             cas: None,
+            dep_cones: None,
         })
     })();
     match (released, &cas_ctx) {
@@ -3186,6 +3250,7 @@ pub fn run_cache_pull(
                 &cas.cone,
                 &cas_stage,
                 true,
+                dep_cones,
             )? {
                 CasAttempt::Done(report) => Ok(report),
                 CasAttempt::Unavailable(_) => Err(release_err),
@@ -3235,11 +3300,13 @@ pub fn run_cache_command(
             url,
             branch,
             scope,
+            dep_cones,
         } => {
             let cas = CasOptions {
                 url,
                 branch,
                 cone: Vec::new(),
+                dep_cones,
             };
             let rep = run_cache_push(store, repo.as_deref(), tag.as_deref(), keep, &project_dir, &cas, scope.as_deref())?;
             if json {
@@ -3282,6 +3349,8 @@ pub fn run_cache_command(
             url,
             branch,
             cone,
+            base,
+            dep_cones,
         } => {
             let rep = run_cache_pull(
                 store,
@@ -3289,10 +3358,15 @@ pub fn run_cache_command(
                 tag.as_deref(),
                 &rev,
                 &project_dir,
-                None,
+                base.as_deref(),
                 true,
                 &trust_domain,
-                &CasOptions { url, branch, cone },
+                &CasOptions {
+                    url,
+                    branch,
+                    cone,
+                    dep_cones,
+                },
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -3945,6 +4019,7 @@ enum CasAttempt<T> {
 
 struct CasPushStats {
     branch: String,
+    dep_cone_modules: usize,
     modules: usize,
     blobs: usize,
     uploaded_blobs: usize,
@@ -4012,6 +4087,7 @@ fn cas_push(
     tree: &str,
     lean_toolchain: &str,
     lake_manifest_sha256: &str,
+    dep_cones: &[crate::module_builder::DepConePublication],
 ) -> Result<CasAttempt<CasPushStats>> {
     let mut actions = collect_portable_actions(store)?;
     actions.retain(|a| allowed.contains(&a.action_key) && !cas_module_name(&a.outputs).is_empty());
@@ -4020,6 +4096,17 @@ fn cas_push(
     for a in &actions {
         for o in &a.outputs {
             sizes.insert(o.blob_hash.clone(), o.size_bytes);
+        }
+    }
+    // Dependency-cone files are uploaded from the dependency build they were verified in.
+    let mut dep_files: HashMap<String, PathBuf> = HashMap::new();
+    for c in dep_cones {
+        for (_, f, path) in &c.files {
+            sizes.insert(f.blake3.clone(), f.size);
+            dep_files.insert(f.blake3.clone(), path.clone());
+        }
+        if let Some(cs) = &c.csimp_posture {
+            sizes.insert(cs.blob_hash.clone(), cs.size_bytes);
         }
     }
     let hashes: Vec<String> = sizes.keys().cloned().collect();
@@ -4077,7 +4164,13 @@ fn cas_push(
     // 2. Upload only those, zstd-compressed and keyed by their raw BLAKE3.
     let sources = missing
         .iter()
-        .map(|h| Ok((h.clone(), sizes[h], local_blob_candidates(store, h)?)))
+        .map(|h| {
+            let candidates = match dep_files.get(h) {
+                Some(p) => vec![p.clone()],
+                None => local_blob_candidates(store, h)?,
+            };
+            Ok((h.clone(), sizes[h], candidates))
+        })
         .collect::<Result<Vec<_>>>()?;
     let uploaded = run_parallel(&sources, |(hash, size, candidates)| {
         let raw = read_local_blob(candidates, hash, *size)?;
@@ -4116,7 +4209,7 @@ fn cas_push(
         let module = cas_module_name(&a.outputs);
         module.is_empty() || deps.contains_key(&module)
     });
-    let modules: Vec<CasModule> = actions
+    let mut modules: Vec<CasModule> = actions
         .iter()
         .map(|a| {
             let module = cas_module_name(&a.outputs);
@@ -4147,6 +4240,48 @@ fn cas_push(
             }
         })
         .collect();
+    // Dependency-cone modules: `action_key` is the cone entry key of the module, and
+    // `output_manifest_hash` the cone key, so a consumer recognises them.
+    let mut dep_cone_modules = 0usize;
+    for c in dep_cones {
+        let rel = crate::module_builder::module_name_to_rel_slash(&c.module);
+        let mut outputs: Vec<CasOutput> = c
+            .files
+            .iter()
+            .map(|(suffix, f, _)| CasOutput {
+                blob_hash: f.blake3.clone(),
+                kind: crate::module_builder::dep_cone_file_kind(suffix).to_string(),
+                size_bytes: f.size,
+                rel_path: format!("lib/lean/{rel}.{suffix}"),
+                zstd: true,
+            })
+            .collect();
+        if let Some(cs) = &c.csimp_posture {
+            outputs.push(CasOutput {
+                blob_hash: cs.blob_hash.clone(),
+                kind: "csimp_posture".to_string(),
+                size_bytes: cs.size_bytes,
+                rel_path: "thm:csimp_posture".to_string(),
+                zstd: true,
+            });
+        }
+        modules.push(CasModule {
+            module: c.module.clone(),
+            action_key: crate::module_builder::dep_cone_entry_key(&c.key, &c.module),
+            direct_deps: c.imports.clone(),
+            outputs,
+            action: CasActionMeta {
+                toolchain_githash: lean_toolchain.to_string(),
+                kind: "module_unit".to_string(),
+                output_manifest_hash: c.key.clone(),
+                fencing_token: 0,
+                duration_ms: 0,
+                peak_pss_bytes: 0,
+                heartbeats: 0,
+            },
+        });
+        dep_cone_modules += 1;
+    }
     let manifest = CasManifest {
         schema: CAS_MANIFEST_SCHEMA,
         repo: client.repo.clone(),
@@ -4190,6 +4325,7 @@ fn cas_push(
         };
     Ok(CasAttempt::Done(CasPushStats {
         branch: branch.to_string(),
+        dep_cone_modules,
         modules: manifest.modules.len(),
         blobs: hashes.len(),
         uploaded_blobs: uploaded.len(),
@@ -4287,6 +4423,7 @@ fn cas_pull(
     cone: &[PathBuf],
     stage: &Path,
     allow_newest: bool,
+    dep_cones: bool,
 ) -> Result<CasAttempt<CachePullReport>> {
     let t0 = Instant::now();
     let local_toolchain = crate::lake_build::detect_toolchain(lean_dir);
@@ -4380,6 +4517,16 @@ fn cas_pull(
     );
 
     // Optional `--cone` slice (only sound when the manifest's `direct_deps` are complete).
+    // Dependency-cone entries are never imported as module actions: they are installed below,
+    // and only for this project's own cone keys.
+    let is_cone_entry = |m: &CasModule| {
+        m.action.kind == "module_unit"
+            && crate::module_builder::is_dep_cone_entry(
+                &m.action_key,
+                &m.action.output_manifest_hash,
+                &m.module,
+            )
+    };
     let selected: Vec<&CasModule> = if cone.is_empty() {
         manifest.modules.iter().collect()
     } else if !manifest.deps_complete {
@@ -4399,6 +4546,7 @@ fn cas_pull(
             .filter(|m| closure.contains(&m.module))
             .collect()
     };
+    let selected: Vec<&CasModule> = selected.into_iter().filter(|m| !is_cone_entry(m)).collect();
     anyhow::ensure!(
         !selected.is_empty(),
         "CAS manifest {tree12} selects no modules"
@@ -4511,6 +4659,19 @@ fn cas_pull(
         !is_untrusted && !has_env_pubkey,
     )
     .with_context(|| format!("Failed to import CAS manifest {tree12}"))?;
+    // Install dependency cones before hydrating, so the hydrated DAG already uses them.
+    let dep_cone_report = if dep_cones {
+        match cas_pull_dep_cones(store, client, lean_dir, is_untrusted, &manifest, stage) {
+            Ok(rep) => rep,
+            Err(e) if e.downcast_ref::<CasIntegrityError>().is_some() => return Err(e),
+            Err(e) => {
+                eprintln!("[turbo-lean] warning: dependency cones not installed: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let hydrate = if is_untrusted {
         HydrateCasSummary::default()
     } else {
@@ -4555,7 +4716,181 @@ fn cas_pull(
             downloaded_blobs: to_fetch.len(),
             reused_local_blobs: needed.len() - to_fetch.len(),
         }),
+        dep_cones: dep_cone_report,
     }))
+}
+
+/// Whether a pull may install dependency cones. They are trusted without re-verification, so an
+/// untrusted pull takes them only from a source the pull request cannot choose: `[cache]` read
+/// at a pinned `--base` revision, or `--repo` plus an operator-chosen endpoint (`--url` /
+/// `LEANCI_CACHE_PROXY_URL`) and branch, with `--dep-cones` on the command line.
+fn dep_cone_pull_allowed(
+    cas: &CasOptions,
+    cache_cfg: &CacheConfig,
+    config_rev: Option<&str>,
+    explicit_repo: bool,
+    endpoint_source: CasUrlSource,
+    is_untrusted: bool,
+) -> bool {
+    if !is_untrusted || config_rev.is_some() {
+        return cas.dep_cones || cache_cfg.dep_cones;
+    }
+    let operator_endpoint = matches!(endpoint_source, CasUrlSource::Explicit | CasUrlSource::Env);
+    let operator_branch = cas.branch.is_some() || cache_cfg.branch.is_none();
+    let allowed = cas.dep_cones && explicit_repo && operator_endpoint && operator_branch;
+    if (cas.dep_cones || cache_cfg.dep_cones) && !allowed {
+        eprintln!(
+            "[turbo-lean] warning: an untrusted pull installs dependency cones only with `--base <trusted rev>`, or with `--dep-cones --repo --url` (and `--branch` when the working tree sets one); skipping them"
+        );
+    }
+    allowed
+}
+
+/// Install the manifest's dependency cones for this project's pinned packages: entries whose
+/// `output_manifest_hash` is one of the project's cone keys and whose `action_key` is the entry
+/// key of their module under it. Files already present locally with the right BLAKE3 are reused;
+/// the rest are downloaded and BLAKE3-checked.
+fn cas_pull_dep_cones(
+    store: &mut TurboStore,
+    client: &CasClient,
+    lean_dir: &Path,
+    is_untrusted: bool,
+    manifest: &CasManifest,
+    stage: &Path,
+) -> Result<Option<crate::module_builder::DepConeInstallReport>> {
+    use crate::module_builder::{DepConeFile, DepConeInstallModule, DEP_CONE_SUFFIXES};
+    if crate::module_builder::dep_cone_dir().is_none() {
+        return Ok(None);
+    }
+    let canon = lean_dir.canonicalize()?;
+    let cfg = crate::module_builder::resolve_project_config_with_trust(&canon, is_untrusted)?;
+    let keys: HashMap<String, (PathBuf, crate::module_builder::DepConeKey)> =
+        crate::module_builder::dep_cone_keys(&cfg)
+            .into_iter()
+            .map(|(root, k)| (k.key.clone(), (root, k)))
+            .collect();
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    struct Planned {
+        key: String,
+        module: String,
+        files: BTreeMap<String, (DepConeFile, Option<PathBuf>)>,
+        csimp: Option<(String, u64)>,
+    }
+    let mut planned: Vec<Planned> = Vec::new();
+    let mut to_fetch: BTreeMap<String, u64> = BTreeMap::new();
+    for m in &manifest.modules {
+        let key = m.action.output_manifest_hash.to_ascii_lowercase();
+        if m.action.kind != "module_unit"
+            || !crate::module_builder::is_dep_cone_entry(&m.action_key, &key, &m.module)
+        {
+            continue;
+        }
+        let Some((pkg_root, k)) = keys.get(&key) else {
+            continue;
+        };
+        let rel = crate::module_builder::module_name_to_rel_slash(&m.module);
+        let prefix = format!("lib/lean/{rel}.");
+        let mut files = BTreeMap::new();
+        let mut csimp = None;
+        for o in &m.outputs {
+            let hash = o.blob_hash.to_ascii_lowercase();
+            if !cas_output_is_valid(o) {
+                return Err(CasIntegrityError(format!(
+                    "Dependency cone entry `{}` has an invalid output",
+                    m.module
+                ))
+                .into());
+            }
+            if o.rel_path == "thm:csimp_posture" && o.kind == "csimp_posture" && csimp.is_none() {
+                csimp = Some((hash, o.size_bytes));
+                continue;
+            }
+            let suffix = o
+                .rel_path
+                .strip_prefix(&prefix)
+                .filter(|s| DEP_CONE_SUFFIXES.contains(s))
+                .filter(|s| crate::module_builder::dep_cone_file_kind(s) == o.kind);
+            let Some(suffix) = suffix else {
+                return Err(CasIntegrityError(format!(
+                    "Dependency cone entry `{}` has an unexpected output `{}`",
+                    m.module, o.rel_path
+                ))
+                .into());
+            };
+            let f = DepConeFile {
+                blake3: hash,
+                size: o.size_bytes,
+            };
+            let local = crate::module_builder::local_dep_cone_file(
+                &cfg, k, pkg_root, &m.module, suffix, &f,
+            );
+            if local.is_none() {
+                to_fetch.insert(f.blake3.clone(), f.size);
+            }
+            if files.insert(suffix.to_string(), (f, local)).is_some() {
+                return Err(CasIntegrityError(format!(
+                    "Dependency cone entry `{}` repeats `{suffix}`",
+                    m.module
+                ))
+                .into());
+            }
+        }
+        if !files.contains_key("olean") {
+            return Err(CasIntegrityError(format!(
+                "Dependency cone entry `{}` has no `.olean`",
+                m.module
+            ))
+            .into());
+        }
+        if let Some((h, size)) = &csimp {
+            to_fetch.insert(h.clone(), *size);
+        }
+        planned.push(Planned {
+            key,
+            module: m.module.clone(),
+            files,
+            csimp,
+        });
+    }
+    if planned.is_empty() {
+        return Ok(None);
+    }
+    let blob_dir = stage.join("dep-cone-blobs");
+    fs::create_dir_all(&blob_dir)?;
+    let fetch: Vec<(String, u64)> = to_fetch.into_iter().collect();
+    run_parallel(&fetch, |(hash, size)| {
+        cas_fetch_blob(client, hash, *size, &blob_dir.join(hash))
+    })?;
+    let mut cones: BTreeMap<String, Vec<DepConeInstallModule>> = BTreeMap::new();
+    for p in planned {
+        let files = p
+            .files
+            .into_iter()
+            .map(|(suffix, (f, local))| {
+                let src = local.unwrap_or_else(|| blob_dir.join(&f.blake3));
+                (suffix, (f, src))
+            })
+            .collect();
+        let csimp_posture = match &p.csimp {
+            Some((h, _)) => Some(fs::read(blob_dir.join(h))?),
+            None => None,
+        };
+        cones.entry(p.key).or_default().push(DepConeInstallModule {
+            module: p.module,
+            files,
+            csimp_posture,
+        });
+    }
+    let domains: &[&str] = if is_untrusted {
+        &["untrusted", "untrusted:ci", "untrusted:pr"]
+    } else {
+        &["trusted"]
+    };
+    Ok(Some(crate::module_builder::install_dep_cones(
+        store, &cfg, cones, domains,
+    )?))
 }
 // --------------------------------------------------------------------------- `[cache] auto_pull`
 

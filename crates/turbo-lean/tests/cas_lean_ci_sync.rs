@@ -1162,3 +1162,174 @@ fn audience_override_never_applies_to_working_tree_urls_and_drops_fall_back() {
     assert!(stderr.contains("download interrupted"), "{stderr}");
     assert!(!stderr.contains("BLAKE3 integrity mismatch"), "{stderr}");
 }
+
+// --------------------------------------------------------------------------- dependency cones
+
+/// A project requiring the git-pinned package `dep_cas` (checked out at its pinned revision in
+/// `.lake/packages/dep_cas`), with `[cache] dep_cones = true` committed.
+fn create_dep_cone_project(root: &Path) -> PathBuf {
+    let tc =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "leanprover/lean4:v4.36.0".to_string());
+    let origin = root.join("dep_origin");
+    write_file(&origin.join("lean-toolchain"), &format!("{tc}\n"));
+    write_file(
+        &origin.join("lakefile.toml"),
+        "name = \"dep_cas\"\ndefaultTargets = [\"DepCas\"]\n\n[[lean_lib]]\nname = \"DepCas\"\n",
+    );
+    write_file(&origin.join("DepCas.lean"), "import DepCas.Base\n");
+    write_file(
+        &origin.join("DepCas/Base.lean"),
+        "def depConeSeed : Nat := 7731\n",
+    );
+    let rev = commit_all(&origin, "dep");
+    let repo = root.join("repo");
+    write_file(&repo.join("lean-toolchain"), &format!("{tc}\n"));
+    write_file(
+        &repo.join("lakefile.toml"),
+        &format!(
+            "name = \"demo_dep\"\ndefaultTargets = [\"DemoDep\"]\n\n[[require]]\nname = \"dep_cas\"\ngit = {:?}\nrev = {rev:?}\n\n[[lean_lib]]\nname = \"DemoDep\"\n",
+            origin.to_string_lossy()
+        ),
+    );
+    write_file(
+        &repo.join("lake-manifest.json"),
+        &json!({
+            "version": "1.1.0",
+            "packagesDir": ".lake/packages",
+            "name": "demo_dep",
+            "lakeDir": ".lake",
+            "packages": [{
+                "type": "git", "scope": "", "name": "dep_cas", "manifestFile": "lake-manifest.json",
+                "rev": rev, "inherited": false, "configFile": "lakefile.toml", "inputRev": rev,
+                "url": origin.to_string_lossy()
+            }]
+        })
+        .to_string(),
+    );
+    write_file(
+        &repo.join("turbo-lean.toml"),
+        &format!("[cache]\nrepo = {REPO:?}\ndep_cones = true\n"),
+    );
+    write_file(&repo.join(".gitignore"), ".lake/\n");
+    write_file(&repo.join("DemoDep.lean"), "import DemoDep.Use\n");
+    write_file(
+        &repo.join("DemoDep/Use.lean"),
+        "import DepCas.Base\ntheorem use_seed : depConeSeed = 7731 := rfl\n",
+    );
+    commit_all(&repo, "c1");
+    checkout_dep(&origin, &repo, &rev);
+    repo
+}
+
+fn checkout_dep(origin: &Path, project: &Path, rev: &str) {
+    let dst = project.join(".lake/packages/dep_cas");
+    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    git(
+        origin.parent().unwrap(),
+        &["clone", "-q", origin.to_str().unwrap(), dst.to_str().unwrap()],
+    );
+    git(&dst, &["checkout", "-q", rev]);
+}
+
+#[test]
+#[cfg(unix)]
+fn cas_dep_cones_publish_on_trusted_push_and_install_on_pinned_untrusted_pull() {
+    let tmp = TempDir::new("dep_cones");
+    let repo = create_dep_cone_project(&tmp.path);
+    let origin = tmp.path.join("dep_origin");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    build(&warm, &repo);
+
+    // The trusted producer publishes the dependency module it compiled and audited.
+    let pushed = push(&warm, &repo, &cas);
+    assert_eq!(pushed["cas"]["dep_cone_modules"].as_u64(), Some(1), "{pushed}");
+    let doc: Value = {
+        let st = cas.state.lock().unwrap();
+        let tree12 = st.latest["main"]["entries"][0]["tree12"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        serde_json::from_slice(&st.manifests[&("main".to_string(), tree12)]).unwrap()
+    };
+    let entry = doc["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| {
+            m["module"] == "DepCas.Base"
+                && m["outputs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["rel_path"] == "lib/lean/DepCas/Base.olean")
+        })
+        .expect("dependency cone entry")
+        .clone();
+    assert_eq!(entry["action"]["output_manifest_hash"].as_str().unwrap().len(), 64);
+    assert!(entry["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["rel_path"] == "lib/lean/DepCas/Base.trace"));
+
+    // A fresh consumer: a cold clone with only the dependency's sources.
+    let cold = tmp.path.join("cold");
+    clone_cold(&repo, &cold);
+    let rev = git(&origin, &["rev-parse", "HEAD"]);
+    checkout_dep(&origin, &cold, &rev);
+    let pull = |cache: &Path, extra: &[&str]| -> Value {
+        let mut args = vec![
+            "--json",
+            "cache",
+            "pull",
+            "--trust-domain",
+            "untrusted",
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        run_ok(cache, &args, &[])
+    };
+
+    // Untrusted, with only the working tree's `[cache]` (which a pull request controls): no cone.
+    let unpinned = pull(&tmp.path.join("unpinned_cache"), &["--repo", REPO]);
+    assert!(unpinned.get("dep_cones").is_none(), "{unpinned}");
+
+    // Untrusted, with `[cache]` pinned at a trusted revision: the cone is installed and the
+    // replay authority recorded.
+    let consumer = tmp.path.join("consumer_cache");
+    let pinned = pull(&consumer, &["--base", "HEAD"]);
+    assert_eq!(pinned["dep_cones"]["modules"].as_u64(), Some(1), "{pinned}");
+    assert_eq!(pinned["dep_cones"]["replay_authority_rows"].as_u64(), Some(1), "{pinned}");
+
+    // The untrusted build takes the dependency from the cone instead of building it.
+    let out = run_turbo(
+        &consumer,
+        &[
+            "--json",
+            "build",
+            "--trust-domain",
+            "untrusted",
+            "--project-dir",
+            cold.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let text = String::from_utf8_lossy(&out.stdout).to_string()
+        + &String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && text.contains("working bubblewrap") {
+        return;
+    }
+    assert!(out.status.success(), "{text}");
+    let rep: Value = serde_json::from_slice(&out.stdout).expect("build JSON");
+    // Only the two root modules are DAG nodes: the dependency is an external from its cone.
+    assert_eq!(rep["modules_total"].as_u64(), Some(2), "{rep}");
+    assert!(cold
+        .join(".lake/packages/dep_cas/.lake/build/lib/lean/DepCas/Base.olean")
+        .is_file());
+}
