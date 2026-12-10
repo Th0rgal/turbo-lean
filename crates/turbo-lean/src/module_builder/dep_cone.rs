@@ -62,6 +62,43 @@ pub(crate) fn dep_cone_dir() -> Option<PathBuf> {
     DEP_CONE_STORE_ROOT.read().ok().and_then(|g| g.clone())
 }
 
+/// Where an installed cone came from. An untrusted build uses only [`DepConeSource::Pinned`]
+/// cones: those pulled with a source the pull request cannot choose (`[cache]` at a pinned
+/// `--base`, or an explicit repository and endpoint). A trusted pull configured by the working
+/// tree installs [`DepConeSource::Local`] cones, which only trusted builds use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DepConeSource {
+    Pinned,
+    Local,
+}
+
+impl DepConeSource {
+    fn dir_name(self) -> &'static str {
+        match self {
+            DepConeSource::Pinned => "pinned",
+            DepConeSource::Local => "local",
+        }
+    }
+}
+
+/// `<store>/dep-cones/<source>`: the cones installed from `source`.
+pub(crate) fn dep_cone_source_dir(source: DepConeSource) -> Option<PathBuf> {
+    dep_cone_dir().map(|d| d.join(source.dir_name()))
+}
+
+/// The cone roots `cfg`'s builds may use, most trusted first.
+fn usable_cone_roots(cfg: &ProjectConfig) -> Vec<PathBuf> {
+    let sources: &[DepConeSource] = if cfg.is_untrusted {
+        &[DepConeSource::Pinned]
+    } else {
+        &[DepConeSource::Pinned, DepConeSource::Local]
+    };
+    sources
+        .iter()
+        .filter_map(|s| dep_cone_source_dir(*s))
+        .collect()
+}
+
 fn is_hex64(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -342,10 +379,12 @@ pub(crate) fn local_dep_cone_file(
     suffix: &str,
     want: &DepConeFile,
 ) -> Option<PathBuf> {
-    let root = dep_cone_dir()?;
-    let store_copy = dep_cone_file_path(&dep_cone_lib_dir(&root, &key.key), module, suffix);
-    if file_matches(&store_copy, want) {
-        return Some(store_copy);
+    for source in [DepConeSource::Pinned, DepConeSource::Local] {
+        let root = dep_cone_source_dir(source)?;
+        let store_copy = dep_cone_file_path(&dep_cone_lib_dir(&root, &key.key), module, suffix);
+        if file_matches(&store_copy, want) {
+            return Some(store_copy);
+        }
     }
     let lake_copy = dep_cone_file_path(&package_lib_dir(cfg, pkg_root)?, module, suffix);
     file_matches(&lake_copy, want).then_some(lake_copy)
@@ -394,26 +433,30 @@ impl DepConeSet {
 /// [`set_dep_cone_store_root`] enabled them). Every file is checked on each call (by stat, and
 /// re-hashed when its stat changed), so a cone damaged since it was installed is dropped.
 pub(crate) fn dep_cone_set(cfg: &ProjectConfig) -> Arc<DepConeSet> {
-    let Some(root) = dep_cone_dir() else {
-        return Arc::new(DepConeSet::default());
-    };
-    if !root.is_dir() || cfg.dep_pkgs.is_empty() {
+    let roots: Vec<PathBuf> = usable_cone_roots(cfg)
+        .into_iter()
+        .filter(|r| r.is_dir())
+        .collect();
+    if roots.is_empty() || cfg.dep_pkgs.is_empty() {
         return Arc::new(DepConeSet::default());
     }
     let keys = dep_cone_keys(cfg);
-    Arc::new(load_dep_cone_set(cfg, &root, &keys))
+    Arc::new(load_dep_cone_set(cfg, &roots, &keys))
 }
 
 fn load_dep_cone_set(
     cfg: &ProjectConfig,
-    root: &Path,
+    roots: &[PathBuf],
     keys: &BTreeMap<PathBuf, DepConeKey>,
 ) -> DepConeSet {
     // Candidate cones whose every file is intact.
     let mut candidates: BTreeMap<String, IncludedDepCone> = BTreeMap::new();
     let mut requires: HashMap<String, Vec<String>> = HashMap::new();
     for (pkg_root, k) in keys {
-        let Some(index) = read_index(root, &k.key) else {
+        let Some((root, index)) = roots
+            .iter()
+            .find_map(|r| read_index(r, &k.key).map(|i| (r, i)))
+        else {
             continue;
         };
         if index.package != k.package || index.modules.is_empty() {
@@ -635,6 +678,28 @@ pub(super) fn collect_dep_cone_closure(
             let Some(olean) = materialize_cone_module(cfg, owner, &m)? else {
                 return Ok(None);
             };
+            // Lean loads the first search-path directory holding the module's root namespace:
+            // that must be the file just checked, not one a workspace planted earlier on the path.
+            let search = memo
+                .dep_cone_search_dirs
+                .get_or_insert_with(|| {
+                    let (lp, _) = build_lean_search_path(cfg, cfg.is_untrusted);
+                    let mut dirs: Vec<PathBuf> = std::env::split_paths(&lp).collect();
+                    dirs.push(cfg.toolchain_lib_lean.clone());
+                    dirs
+                })
+                .clone();
+            let resolved = resolve_olean_along_search_dirs(&search, &m);
+            anyhow::ensure!(
+                resolved.as_deref() == Some(olean.as_path()),
+                "Dependency cone module `{m}` of `{}` would be loaded from {} instead of its cone file {}: fail-closed",
+                owner.package,
+                resolved
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "nowhere".into()),
+                olean.display()
+            );
             let (imports, _) = read_olean_binary_imports_cached(&olean)?;
             out.push((m.clone(), olean));
             for i in imports {
@@ -700,6 +765,9 @@ pub(crate) struct DepConeInstallModule {
     pub module: String,
     pub files: BTreeMap<String, (DepConeFile, PathBuf)>,
     pub csimp_posture: Option<Vec<u8>>,
+    /// The import-closure environment digest the producer's replay or audit authority was
+    /// granted under. Authority is recorded only when the consumer's closure has exactly it.
+    pub env_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -708,6 +776,10 @@ pub struct DepConeInstallReport {
     pub modules: usize,
     pub files_written: usize,
     pub replay_authority_rows: usize,
+    /// Modules installed without authority: their closure differs from the producer's, so a
+    /// build replays them.
+    #[serde(default)]
+    pub modules_without_authority: usize,
     pub csimp_observations: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_modules: Vec<String>,
@@ -746,11 +818,16 @@ fn copy_file_atomically(src: &Path, dest: &Path, mode: u32) -> Result<()> {
 pub(crate) fn install_dep_cones(
     store: &mut TurboStore,
     cfg: &ProjectConfig,
+    source: DepConeSource,
     cones: BTreeMap<String, Vec<DepConeInstallModule>>,
     csimp_domains: &[&str],
 ) -> Result<DepConeInstallReport> {
     let mut report = DepConeInstallReport::default();
-    let Some(root) = dep_cone_dir() else {
+    anyhow::ensure!(
+        !cfg.is_untrusted || source == DepConeSource::Pinned,
+        "An untrusted install takes dependency cones only from a pinned source"
+    );
+    let Some(root) = dep_cone_source_dir(source) else {
         return Ok(report);
     };
     let keys = dep_cone_keys(cfg);
@@ -836,7 +913,8 @@ pub(crate) fn install_dep_cones(
     for (_, (key, m)) in pending {
         per_key.entry(key).or_default().push(m);
     }
-    let mut installed_modules: Vec<(String, PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut installed_modules: Vec<(String, PathBuf, Option<Vec<u8>>, Option<String>)> =
+        Vec::new();
     for (key, modules) in per_key {
         let k = by_key[key.as_str()];
         let key_dir = dep_cone_key_dir(&root, &key);
@@ -881,6 +959,7 @@ pub(crate) fn install_dep_cones(
                 m.module.clone(),
                 dep_cone_file_path(&lib_dir, &m.module, "olean"),
                 m.csimp_posture.clone(),
+                m.env_digest.clone(),
             ));
             report.modules += 1;
         }
@@ -892,8 +971,9 @@ pub(crate) fn install_dep_cones(
     if installed_modules.is_empty() {
         return Ok(report);
     }
-    // Replay authority: the producer replayed each module against exactly this closure. Only
-    // record it when the closure resolves entirely to intact cone files.
+    // Replay authority: the producer replayed (or audited) each module against the closure whose
+    // environment digest it published. Record it only when this closure resolves entirely to
+    // intact cone files and has exactly that digest; otherwise a build replays the module.
     let set = dep_cone_set(cfg);
     let cone_dirs: Vec<PathBuf> = set.lib_dirs();
     let mut lp_dirs = cone_dirs.clone();
@@ -903,13 +983,14 @@ pub(crate) fn install_dep_cones(
         .to_string();
     let disallowed = project_disallowed_replay_store_roots(cfg);
     let mut replay = ReplayLookupBatchCache::new(store, cfg, &lean_path);
-    for (module, olean, csimp) in &installed_modules {
+    for (module, olean, csimp, producer_env) in &installed_modules {
         if set.owner(module).ok().flatten().is_none()
             || crate::splitter::module_has_allowed_ffi(module)
         {
             continue;
         }
         let Ok((root_id, env_dig)) = replay.compute_env_digest_and_root(cfg, olean, false) else {
+            report.modules_without_authority += 1;
             continue;
         };
         let closure_in_cones = replay
@@ -921,7 +1002,8 @@ pub(crate) fn install_dep_cones(
                     .iter()
                     .all(|(_, p, _)| cone_dirs.iter().any(|d| p.starts_with(d)))
             });
-        if !closure_in_cones {
+        if !closure_in_cones || producer_env.as_deref() != Some(env_dig.as_str()) {
+            report.modules_without_authority += 1;
             continue;
         }
         let dig = compute_replayed_olean_ilean_digest(olean)?;
@@ -992,6 +1074,8 @@ pub(crate) struct DepConePublication {
     pub files: Vec<(String, DepConeFile, PathBuf)>,
     /// `thm:csimp_posture` blob (hash, size) of the module, from the producer's store.
     pub csimp_posture: Option<BlobEntry>,
+    /// The import-closure environment digest of the producer's authority for the module.
+    pub env_digest: String,
 }
 
 /// The dependency-cone modules a trusted build of `cfg` with DAG `dag` can publish: every
@@ -1070,6 +1154,9 @@ pub(crate) fn collect_dep_cone_publications(
         {
             continue;
         }
+        let Ok((_, env_digest)) = replay.compute_env_digest_and_root(cfg, olean, false) else {
+            continue;
+        };
         let mut files = Vec::new();
         for suffix in DEP_CONE_SUFFIXES {
             let p = olean.with_extension(suffix);
@@ -1107,6 +1194,7 @@ pub(crate) fn collect_dep_cone_publications(
                 imports: imports.into_iter().map(|i| i.module).collect(),
                 files,
                 csimp_posture,
+                env_digest,
             },
         );
     }

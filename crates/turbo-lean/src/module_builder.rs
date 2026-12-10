@@ -372,6 +372,7 @@ mod tests {
                 module: p.module.clone(),
                 files,
                 csimp_posture,
+                env_digest: Some(p.env_digest.clone()),
             });
         }
 
@@ -386,7 +387,8 @@ mod tests {
         let rep = install_dep_cones(
             &mut consumer,
             &ucfg,
-            BTreeMap::from([(key.key.clone(), modules)]),
+            DepConeSource::Pinned,
+            BTreeMap::from([(key.key.clone(), modules.clone())]),
             &["untrusted:ci"],
         )?;
         assert_eq!((rep.cones, rep.modules, rep.replay_authority_rows), (1, 2, 2), "{rep:?}");
@@ -416,6 +418,52 @@ mod tests {
         build_module_dag_with_trust(&ucfg, &[], true)?;
         assert_ne!(fs::read(dep_lib.join("DepLint/ConeA.olean"))?, b"planted");
 
+        // A file earlier on Lean's search path with the cone's root namespace would be loaded
+        // instead of the checked cone file: refused.
+        let shadow = proj.join(".lake/build/lib/lean/DepLint");
+        fs::create_dir_all(&shadow)?;
+        fs::write(shadow.join("ConeA.olean"), b"shadow")?;
+        let err = build_module_dag_with_trust(&ucfg, &[], true).expect_err("shadowed cone module");
+        assert!(format!("{err:#}").contains("instead of its cone file"), "{err:#}");
+        fs::remove_dir_all(&shadow)?;
+
+        // Authority is recorded only for the producer's exact closure environment, and cones a
+        // working-tree-configured (local) pull installed are invisible to untrusted builds.
+        let local_root = dir.join("local_consumer");
+        let mut local = TurboStore::open(Some(&local_root))?;
+        set_dep_cone_store_root(Some(&local_root));
+        let wrong_env: Vec<DepConeInstallModule> = modules
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.env_digest = Some("0".repeat(64));
+                m
+            })
+            .collect();
+        assert!(install_dep_cones(
+            &mut local,
+            &ucfg,
+            DepConeSource::Local,
+            BTreeMap::from([(key.key.clone(), wrong_env.clone())]),
+            &["untrusted:ci"],
+        )
+        .is_err());
+        let rep = install_dep_cones(
+            &mut local,
+            &cfg,
+            DepConeSource::Local,
+            BTreeMap::from([(key.key.clone(), wrong_env)]),
+            &["trusted"],
+        )?;
+        assert_eq!((rep.replay_authority_rows, rep.modules_without_authority), (0, 2), "{rep:?}");
+        assert!(build_module_dag_with_trust(&ucfg, &[], true)?
+            .nodes
+            .contains_key("DepLint.ConeA"));
+        assert!(!build_module_dag_with_trust(&cfg, &[], false)?
+            .nodes
+            .contains_key("DepLint.ConeA"));
+        set_dep_cone_store_root(Some(&consumer_root));
+
         // A symlinked dependency build directory is never written through: the module would
         // have to be built, which a cone module never is.
         let elsewhere = dir.join("elsewhere");
@@ -429,7 +477,7 @@ mod tests {
 
         // A damaged cone is not used at all: the dependency is built again.
         let cone_olean = consumer_root
-            .join("dep-cones")
+            .join("dep-cones/pinned")
             .join(&key.key)
             .join("lib/lean/DepLint/ConeA.olean");
         let mut perm = fs::metadata(&cone_olean)?.permissions();
@@ -529,12 +577,14 @@ mod tests {
         let rep = install_dep_cones(
             &mut consumer,
             &ucfg,
+            DepConeSource::Pinned,
             BTreeMap::from([(
                 key,
                 vec![DepConeInstallModule {
                     module: "DepLint.Widget".into(),
                     files,
                     csimp_posture: None,
+                    env_digest: Some(pubs[0].env_digest.clone()),
                 }],
             )]),
             &["untrusted:ci"],
