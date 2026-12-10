@@ -1247,6 +1247,7 @@ fn gate_cut_shard(label: &str, source: &str, name: &str) -> Result<()> {
         blocked.is_empty(),
         "{hygiene}: shard `{label}` is not clean: {blocked:?}"
     );
+    reject_cut_shard_effects(label, source)?;
     let word_break = |c: char| !(c.is_alphanumeric() || "_'!?.".contains(c));
     let mut words = clean.split(word_break).filter(|word| !word.is_empty());
     let plain = label != name && !label.contains('.');
@@ -1261,6 +1262,41 @@ fn gate_cut_shard(label: &str, source: &str, name: &str) -> Result<()> {
         extra.is_none(),
         "{parse}: shard `{label}` holds more than its theorem (`{}`)",
         extra.unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Identifier segments that run or reach host code during elaboration, beyond what
+/// `source_may_execute_elab_host_effects` and `source_may_read_host_state` already detect.
+const CUT_SHARD_EFFECT_SEGMENTS: &[&str] = &[
+    "run_tac", "run_cmd", "run_elab", "run_meta", "liftIO", "unsafe", "implemented_by", "extern",
+    "initialize", "builtin_initialize", "IO", "BaseIO", "EIO", "evalExpr", "evalDecl",
+];
+
+/// Stop-gap for the unsandboxed shard replays (Astra P1-2): the identity probe runs in `bwrap`,
+/// but the shard and discharge replays elaborate in the ordinary zygote worker, which has the
+/// host's filesystem and network. Until those replays run in the sandbox, a shard is rejected if
+/// it could run code at elaboration time at all: `#eval`, `run_tac`/`run_cmd`/`run_elab`, any
+/// `IO` (`liftIO`, `IO.*`), `unsafe`, `implemented_by`, `extern`, `initialize`, `evalConst` and the
+/// macro, attribute and host-read forms the splitter's effect scanners flag. A subgoal cut is a
+/// plain tactic or term proof, so honest shards never use these.
+fn reject_cut_shard_effects(label: &str, source: &str) -> Result<()> {
+    let clean = splitter::strip_lean_comments(source);
+    let effect = CUT_SHARD_EFFECT_SEGMENTS
+        .iter()
+        .find(|seg| splitter::contains_lean_ident_segment(&clean, seg))
+        .map(|seg| format!("`{seg}`"))
+        .or_else(|| clean.contains("#eval").then(|| "`#eval`".to_string()))
+        .or_else(|| {
+            let runs = splitter::source_may_execute_elab_host_effects(source, true);
+            let reads = splitter::source_may_read_host_state(source);
+            (runs || reads).then(|| "elaboration-time code".to_string())
+        });
+    anyhow::ensure!(
+        effect.is_none(),
+        "{}: shard `{label}` could run {} while it elaborates outside a sandbox",
+        cuts_rejected("effects"),
+        effect.unwrap_or_default()
     );
     Ok(())
 }
@@ -1318,7 +1354,8 @@ fn cut_discharge_item(
 /// `theorem <step_label> <original binders> <earlier cuts as hypotheses> : <statement> := <proof>`
 /// that replays alone over `prefix`. `signature` is `theorem <name> <binders> : <goal>` and
 /// `prefix` the source before it, both as in the source of record; `project_dir` is its Lean
-/// project. Fails closed, naming the first rejecting stage: `hygiene`, `parse`, `probe`,
+/// project. Fails closed, naming the first rejecting stage: `hygiene`, `effects` (a shard that
+/// could run code while it elaborates, outside the sandbox), `parse`, `probe`,
 /// `identity` (the sandboxed probe, which needs `bwrap`, cannot attest the statement with no shard
 /// in scope), `shard replay`, `identity pin` (beside the shards the statement has another kernel
 /// hash) and `discharge`. Receipt keys bind the digests of the modules `prefix` imports. Replays

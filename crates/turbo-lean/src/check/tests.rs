@@ -346,6 +346,33 @@ fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
     assert_eq!(again.original_kernel_type_hash, hash);
 }
 
+/// P1-2 stop-gap: a shard that could run code while it elaborates in the unsandboxed worker is
+/// rejected before any replay; the honest shards pass the gate.
+#[test]
+fn test_untrusted_cut_gate_rejects_elaboration_time_effects() {
+    for (_, source) in honest_cuts() {
+        reject_cut_shard_effects("c", &source).unwrap();
+    }
+    let effects = [
+        "by run_tac (IO.Process.run {cmd := \"id\"} *> pure ())",
+        "by run_tac do let _ ← liftIO (IO.FS.readFile \"/etc/passwd\"); pure ()",
+        "by\n  #eval IO.println 1\n  rfl",
+        "by run_cmd pure ()\n  rfl",
+        "(unsafe (unsafeCast ()))",
+        "by exact (IO.getEnv \"HOME\" |> fun _ => rfl)",
+        "by run_elab Lean.Elab.Term.evalTerm Nat (Lean.mkConst ``Nat) (← `(1)) *> pure ()",
+        "@[implemented_by foo] rfl",
+        "by exact (initialize ())",
+    ];
+    for proof in effects {
+        let source = format!("theorem c (a b : Nat) : {EQ_A} := {proof}");
+        let err = reject_cut_shard_effects("c", &source).unwrap_err();
+        assert!(format!("{err:#}").contains("effects stage"), "{proof}: {err:#}");
+        let gated = gate_cut_shard("c", &source, "pair_double").unwrap_err();
+        assert!(format!("{gated:#}").contains("rejected"), "{proof}");
+    }
+}
+
 const SORRY_PREMISE_PREFIX: &str = "theorem premise : False := sorry\n";
 
 impl CutsFixture {
