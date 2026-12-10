@@ -1065,6 +1065,16 @@ fn run(cli: Cli) -> Result<()> {
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
             None,
         ),
+        // Dependency-cone keys bind `[host_effects] trust`: read it like the builds that use them
+        // (at `--base` for a pinned pull).
+        Commands::Cache {
+            command: cache_sync::CacheCommands::Push { project_dir, .. },
+        } => (Some(project_dir.clone()), None),
+        Commands::Cache {
+            command: cache_sync::CacheCommands::Pull {
+                project_dir, base, ..
+            },
+        } => (Some(project_dir.clone()), base.as_deref()),
         _ => (None, None),
     };
     let cli_excludes: &[String] = match &cli.command {

@@ -2986,7 +2986,7 @@ pub fn run_cache_pull(
             client.endpoint.source,
             is_untrusted,
         ),
-        None => false,
+        None => None,
     };
     let mut cas_newest_available = false;
     if let Some((client, branch)) = &cas_ctx {
@@ -4098,8 +4098,11 @@ fn cas_push(
             sizes.insert(o.blob_hash.clone(), o.size_bytes);
         }
     }
-    // Dependency-cone files are uploaded from the dependency build they were verified in.
+    // Dependency-cone files are uploaded from the dependency build they were verified in, and
+    // each module's authority environment digest from a small staged blob.
+    let env_stage = TempStageDir::new("dep-cone-env")?;
     let mut dep_files: HashMap<String, PathBuf> = HashMap::new();
+    let mut env_blobs: HashMap<String, (String, u64)> = HashMap::new();
     for c in dep_cones {
         for (_, f, path) in &c.files {
             sizes.insert(f.blake3.clone(), f.size);
@@ -4108,6 +4111,13 @@ fn cas_push(
         if let Some(cs) = &c.csimp_posture {
             sizes.insert(cs.blob_hash.clone(), cs.size_bytes);
         }
+        let bytes = c.env_digest.as_bytes();
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let path = env_stage.path().join(&hash);
+        fs::write(&path, bytes)?;
+        sizes.insert(hash.clone(), bytes.len() as u64);
+        dep_files.insert(hash.clone(), path);
+        env_blobs.insert(c.module.clone(), (hash, bytes.len() as u64));
     }
     let hashes: Vec<String> = sizes.keys().cloned().collect();
 
@@ -4262,6 +4272,15 @@ fn cas_push(
                 kind: "csimp_posture".to_string(),
                 size_bytes: cs.size_bytes,
                 rel_path: "thm:csimp_posture".to_string(),
+                zstd: true,
+            });
+        }
+        if let Some((hash, size)) = env_blobs.get(&c.module) {
+            outputs.push(CasOutput {
+                blob_hash: hash.clone(),
+                kind: "receipt".to_string(),
+                size_bytes: *size,
+                rel_path: DEP_CONE_ENV_REL_PATH.to_string(),
                 zstd: true,
             });
         }
@@ -4423,7 +4442,7 @@ fn cas_pull(
     cone: &[PathBuf],
     stage: &Path,
     allow_newest: bool,
-    dep_cones: bool,
+    dep_cones: Option<crate::module_builder::DepConeSource>,
 ) -> Result<CasAttempt<CachePullReport>> {
     let t0 = Instant::now();
     let local_toolchain = crate::lake_build::detect_toolchain(lean_dir);
@@ -4660,8 +4679,8 @@ fn cas_pull(
     )
     .with_context(|| format!("Failed to import CAS manifest {tree12}"))?;
     // Install dependency cones before hydrating, so the hydrated DAG already uses them.
-    let dep_cone_report = if dep_cones {
-        match cas_pull_dep_cones(store, client, lean_dir, is_untrusted, &manifest, stage) {
+    let dep_cone_report = if let Some(source) = dep_cones {
+        match cas_pull_dep_cones(store, client, lean_dir, is_untrusted, source, &manifest, stage) {
             Ok(rep) => rep,
             Err(e) if e.downcast_ref::<CasIntegrityError>().is_some() => return Err(e),
             Err(e) => {
@@ -4720,6 +4739,9 @@ fn cas_pull(
     }))
 }
 
+/// The output carrying a dependency-cone module's authority environment digest (64 hex).
+const DEP_CONE_ENV_REL_PATH: &str = "thm:dep_cone_env";
+
 /// Whether a pull may install dependency cones. They are trusted without re-verification, so an
 /// untrusted pull takes them only from a source the pull request cannot choose: `[cache]` read
 /// at a pinned `--base` revision, or `--repo` plus an operator-chosen endpoint (`--url` /
@@ -4731,19 +4753,34 @@ fn dep_cone_pull_allowed(
     explicit_repo: bool,
     endpoint_source: CasUrlSource,
     is_untrusted: bool,
-) -> bool {
-    if !is_untrusted || config_rev.is_some() {
-        return cas.dep_cones || cache_cfg.dep_cones;
+) -> Option<crate::module_builder::DepConeSource> {
+    use crate::module_builder::DepConeSource;
+    if !(cas.dep_cones || cache_cfg.dep_cones) {
+        return None;
+    }
+    if std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        eprintln!(
+            "[turbo-lean] warning: dependency cones are unsigned and `TURBO_LEAN_PACK_TRUSTED_PUBKEY` requires signed trusted imports; skipping them"
+        );
+        return None;
     }
     let operator_endpoint = matches!(endpoint_source, CasUrlSource::Explicit | CasUrlSource::Env);
     let operator_branch = cas.branch.is_some() || cache_cfg.branch.is_none();
-    let allowed = cas.dep_cones && explicit_repo && operator_endpoint && operator_branch;
-    if (cas.dep_cones || cache_cfg.dep_cones) && !allowed {
-        eprintln!(
-            "[turbo-lean] warning: an untrusted pull installs dependency cones only with `--base <trusted rev>`, or with `--dep-cones --repo --url` (and `--branch` when the working tree sets one); skipping them"
-        );
+    let pinned = config_rev.is_some()
+        || (cas.dep_cones && explicit_repo && operator_endpoint && operator_branch);
+    match (pinned, is_untrusted) {
+        (true, _) => Some(DepConeSource::Pinned),
+        (false, false) => Some(DepConeSource::Local),
+        (false, true) => {
+            eprintln!(
+                "[turbo-lean] warning: an untrusted pull installs dependency cones only with `--base <trusted rev>`, or with `--dep-cones --repo --url` (and `--branch` when the working tree sets one); skipping them"
+            );
+            None
+        }
     }
-    allowed
 }
 
 /// Install the manifest's dependency cones for this project's pinned packages: entries whose
@@ -4755,6 +4792,7 @@ fn cas_pull_dep_cones(
     client: &CasClient,
     lean_dir: &Path,
     is_untrusted: bool,
+    source: crate::module_builder::DepConeSource,
     manifest: &CasManifest,
     stage: &Path,
 ) -> Result<Option<crate::module_builder::DepConeInstallReport>> {
@@ -4777,6 +4815,7 @@ fn cas_pull_dep_cones(
         module: String,
         files: BTreeMap<String, (DepConeFile, Option<PathBuf>)>,
         csimp: Option<(String, u64)>,
+        env: Option<(String, u64)>,
     }
     let mut planned: Vec<Planned> = Vec::new();
     let mut to_fetch: BTreeMap<String, u64> = BTreeMap::new();
@@ -4794,6 +4833,7 @@ fn cas_pull_dep_cones(
         let prefix = format!("lib/lean/{rel}.");
         let mut files = BTreeMap::new();
         let mut csimp = None;
+        let mut env = None;
         for o in &m.outputs {
             let hash = o.blob_hash.to_ascii_lowercase();
             if !cas_output_is_valid(o) {
@@ -4805,6 +4845,10 @@ fn cas_pull_dep_cones(
             }
             if o.rel_path == "thm:csimp_posture" && o.kind == "csimp_posture" && csimp.is_none() {
                 csimp = Some((hash, o.size_bytes));
+                continue;
+            }
+            if o.rel_path == DEP_CONE_ENV_REL_PATH && o.kind == "receipt" && env.is_none() {
+                env = Some((hash, o.size_bytes));
                 continue;
             }
             let suffix = o
@@ -4844,7 +4888,7 @@ fn cas_pull_dep_cones(
             ))
             .into());
         }
-        if let Some((h, size)) = &csimp {
+        for (h, size) in csimp.iter().chain(env.iter()) {
             to_fetch.insert(h.clone(), *size);
         }
         planned.push(Planned {
@@ -4852,6 +4896,7 @@ fn cas_pull_dep_cones(
             module: m.module.clone(),
             files,
             csimp,
+            env,
         });
     }
     if planned.is_empty() {
@@ -4877,10 +4922,21 @@ fn cas_pull_dep_cones(
             Some((h, _)) => Some(fs::read(blob_dir.join(h))?),
             None => None,
         };
+        let env_digest = match &p.env {
+            Some((h, _)) => {
+                let raw = fs::read(blob_dir.join(h))?;
+                std::str::from_utf8(&raw)
+                    .ok()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_ascii_lowercase)
+            }
+            None => None,
+        };
         cones.entry(p.key).or_default().push(DepConeInstallModule {
             module: p.module,
             files,
             csimp_posture,
+            env_digest,
         });
     }
     let domains: &[&str] = if is_untrusted {
@@ -4889,7 +4945,7 @@ fn cas_pull_dep_cones(
         &["trusted"]
     };
     Ok(Some(crate::module_builder::install_dep_cones(
-        store, &cfg, cones, domains,
+        store, &cfg, source, cones, domains,
     )?))
 }
 // --------------------------------------------------------------------------- `[cache] auto_pull`

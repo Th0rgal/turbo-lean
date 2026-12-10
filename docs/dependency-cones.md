@@ -25,21 +25,31 @@ run, such as ProofWidgets' `widgetJsAll`.
 - **Wire format.** Cone modules are ordinary entries of the commit's CAS manifest: `action_key`
   is the cone entry key of the module, `output_manifest_hash` the cone key, and the outputs are the
   module's `lib/lean/<Module>.{olean,ilean,olean.server,olean.private,ir,ir.sig,trace}` files and
-  their Lake `.hash` sidecars, plus its `@[csimp]` observation. No server change is needed.
+  their Lake `.hash` sidecars, its `@[csimp]` observation, and `thm:dep_cone_env`: the digest of
+  the import-closure environment the producer's authority was granted under. No server change is
+  needed.
 - **Consumer.** `cache pull` (or `[cache] auto_pull`) installs the cones whose key matches one of
-  the project's packages into the store (`<TURBO_LEAN_HOME>/dep-cones/<key>/`), after checking
-  every file's BLAKE3, and records kernel-replay authority for each module whose closure resolves
-  entirely to cone files. An untrusted pull installs cones only from a source the pull request
-  cannot choose: `[cache]` read at a pinned `--base` revision, or `--dep-cones --repo --url` (and
-  `--branch`) on the command line. The working tree's `turbo-lean.toml` never enables it.
-- **Use.** When a module DAG reaches a module an installed cone holds, it copies the cone's files
-  into the dependency's build directory unless they are already byte-identical there, and takes
-  the module as an external `.olean`. It never writes through a symlink inside the workspace.
-  A cone module is never compiled, and is taken from Lake's build directory only with the cone's
-  exact bytes (when an importer needs native code, which cones do not carry). A cone with a
-  damaged file, or whose required cones are missing, is not used at all.
+  the project's packages into the store, after checking every file's BLAKE3. It records
+  kernel-replay authority for a module only when its closure resolves entirely to cone files and
+  has exactly the producer's environment digest; otherwise a build replays the module.
+- **Provenance.** Cones pulled from a source the pull request cannot choose (`[cache]` read at a
+  pinned `--base` revision, or `--dep-cones --repo --url`, and `--branch` when the working tree
+  sets one) go to `<TURBO_LEAN_HOME>/dep-cones/pinned/`. A trusted pull configured by the working
+  tree installs into `dep-cones/local/`. Untrusted builds use only `pinned` cones; an untrusted
+  pull never installs from the working tree's configuration. Cones are refused when
+  `TURBO_LEAN_PACK_TRUSTED_PUBKEY` requires signed trusted imports.
+- **Use.** When a module DAG reaches a module an included cone holds, it copies the cone's files
+  into the dependency's build directory unless they are already byte-identical there, checks that
+  Lean's search path resolves the module to exactly that file, and takes the module as an
+  external `.olean`. It never writes through a symlink inside the workspace. A cone module is
+  never compiled, and is taken from Lake's build directory only with the cone's exact bytes (when
+  an importer needs native code, which cones do not carry). A cone with a damaged file, or whose
+  required cones are missing, is not used at all.
 
-`TURBO_LEAN_NO_DEP_CONES=1` disables cones for a run.
+`TURBO_LEAN_NO_DEP_CONES=1` disables cones for a run. Keys bind `[host_effects] trust`, so the
+pull and the build must read `turbo-lean.toml` from the same revision (`cache pull --base` and
+`pr-verify --base` with the same `--base`); `ci-verify` without `--base` reads no policy and
+therefore uses no cone.
 
 ## Setting up a project
 
