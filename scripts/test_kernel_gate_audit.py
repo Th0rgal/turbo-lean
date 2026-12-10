@@ -57,6 +57,10 @@ FIXTURES = {
     "FxBox": "structure MyBox (α : Type) where\n  v : α\n",
     "FxNestOk": "inductive T where\n  | leaf : Nat → T\n  | node : List T → Array T → Option T → T × T → T\n",
     "FxNestBad": "import FxBox\ninductive U where\n  | leaf : Nat → U\n  | wrap : MyBox U → U\n",
+    "FxNestLocal": "structure LocalBox (α : Type) where\n  v : α\n"
+    "inductive V where\n  | leaf : Nat → V\n  | wrap : List (LocalBox V) → V\n",
+    "FxNestLocalRec": "inductive LTree (α : Type) where\n  | leaf : α → LTree α\n  | node : LTree α → LTree α → LTree α\n"
+    "inductive W where\n  | wrap : LTree W → W\n",
     "FxCsimpLocal": "def slowF : Nat → Nat | 0 => 0 | n + 1 => slowF n + 1\n"
     "def fastF : Nat → Nat | 0 => 0 | n + 1 => fastF n + 1\n"
     "theorem slowF_eq : @slowF = @fastF := by funext n; induction n <;> simp [slowF, fastF, *]\n"
@@ -356,7 +360,13 @@ class KernelGateAudit(unittest.TestCase):
         self.assertTrue(self.audit("FxNestOk")["ok"])
 
     def test_nested_inductive_through_user_container_rejected(self) -> None:
+        # A container from another module stays rejected, however plain.
         self.assert_rejected("FxNestBad", "nested inductive type `U`")
+        # A recursive container stays rejected even in the same module.
+        self.assert_rejected("FxNestLocalRec", "nested inductive type `W`")
+
+    def test_nested_inductive_through_local_plain_container_accepted(self) -> None:
+        self.assertTrue(self.audit("FxNestLocal")["ok"])
 
     def test_local_csimp_rejected(self) -> None:
         self.assert_rejected("FxCsimpLocal", "local csimp replacement `slowF_eq`")

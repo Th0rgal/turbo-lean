@@ -60,9 +60,11 @@ inductive Dep (C : Type) where
 def checkNestedContainers : CoreM Unit := do
   let env ← getEnv
   for n in [``Alt, ``Outer] do
-    unless plainNestedContainer env n do throwError s!"{n} must be a plain container"
+    unless plainNestedContainer env none n do throwError s!"{n} must be a plain container"
   for n in [``Tree, ``Box, ``Vec, ``Neg, ``Fn, ``Poly, ``Dep, ``Code, ``Sigma, ``Subtype, ``ULift] do
-    if plainNestedContainer env n then throwError s!"{n} must not be a plain container"
+    if plainNestedContainer env none n then throwError s!"{n} must not be a plain container"
+  -- A container from another module is never plain, however simple (`Option`'s home is core).
+  if plainNestedContainer env none ``Option then throwError "an imported container must not be plain"
   let some (.inductInfo v) := env.find? ``Code | throwError "Code missing"
   unless v.isNested && nestedInductiveAllowed env v do
     throwError "Code (nested through List (Alt Code)) must be admitted"
