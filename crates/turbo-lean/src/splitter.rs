@@ -3964,10 +3964,6 @@ pub(crate) fn scan_raw_root_runtime_replacement_flags(src: &str) -> RawRootRunti
     }
 }
 
-pub(crate) fn source_has_disallowed_root_runtime_replacement_attribute(src: &str) -> bool {
-    scan_raw_root_runtime_replacement_flags(src).is_disallowed_under_current_env()
-}
-
 /// Extract the set of allowed C symbol names for `module_name` from `TURBO_LEAN_ALLOWED_FFI`
 /// (`Module=Decl=CSym` comma-separated triples, matching `zygote::audit::parse_project_ffi_allow`).
 fn allowed_ffi_c_symbols_for_module(module_name: &str) -> std::collections::HashSet<String> {
@@ -3989,6 +3985,163 @@ fn allowed_ffi_c_symbols_for_module(module_name: &str) -> std::collections::Hash
 /// `Module=Decl=CSym` entry targeting `module_name`.
 pub(crate) fn module_has_allowed_ffi(module_name: &str) -> bool {
     !allowed_ffi_c_symbols_for_module(module_name).is_empty()
+}
+
+/// `[ffi] cache_sources`: the C shim sources a project binds into its root-package module keys
+/// (comma-separated paths relative to the root package; a trailing `/**` takes every file under
+/// a directory). Set from `turbo-lean.toml` like `[ffi] allow`.
+pub(crate) const FFI_CACHE_SOURCES_ENV: &str = "TURBO_LEAN_FFI_CACHE_SOURCES";
+
+/// The sorted `[ffi] allow` triples for `module_name`, bound into its module key when it is cached
+/// under `[ffi] cache_sources`.
+pub(crate) fn allowed_ffi_entries_for_module(module_name: &str) -> Vec<String> {
+    let raw = std::env::var("TURBO_LEAN_ALLOWED_FFI").unwrap_or_default();
+    let mut out: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|e| e.split('=').next() == Some(module_name) && e.split('=').count() == 3)
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Digest of the root package's `[ffi] cache_sources` files and its Lake config file (which holds
+/// the `extern_lib` recipe and its C flags). `None` when the table is unset or any entry is
+/// missing, empty, escapes the package, or is a symlink: root `@[extern]` modules then stay
+/// uncacheable (fail closed).
+pub(crate) fn ffi_cache_sources_digest(pkg_root: &std::path::Path) -> Option<String> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    let raw = std::env::var(FFI_CACHE_SOURCES_ENV).unwrap_or_default();
+    let mut patterns: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect();
+    if patterns.is_empty() {
+        return None;
+    }
+    patterns.sort();
+    patterns.dedup();
+    // Not memoized: the files are small, and a long-lived process must see shim edits.
+    let digest = compute_ffi_cache_sources_digest(pkg_root, &patterns);
+    if digest.is_none() {
+        static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        let key = format!("{}|{}", pkg_root.display(), patterns.join(","));
+        if WARNED
+            .get_or_init(Default::default)
+            .lock()
+            .is_ok_and(|mut w| w.insert(key))
+        {
+            eprintln!(
+                "[turbo-lean] [ffi] cache_sources {patterns:?} did not resolve to regular files under {}; root @[extern] modules stay uncached",
+                pkg_root.display()
+            );
+        }
+    }
+    digest
+}
+
+fn compute_ffi_cache_sources_digest(
+    pkg_root: &std::path::Path,
+    patterns: &[String],
+) -> Option<String> {
+    use std::path::{Component, Path};
+    let root = pkg_root.canonicalize().ok()?;
+    let rel_ok = |p: &Path| {
+        !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
+    };
+    let mut files: std::collections::BTreeMap<String, std::path::PathBuf> = Default::default();
+    for pat in patterns {
+        let (base, recursive) = match pat.strip_suffix("/**") {
+            Some(dir) => (dir, true),
+            None => (pat.as_str(), false),
+        };
+        let rel = Path::new(base);
+        if !rel_ok(rel) {
+            return None;
+        }
+        let abs = root.join(rel);
+        let meta = std::fs::symlink_metadata(&abs).ok()?;
+        if recursive {
+            if !meta.is_dir() {
+                return None;
+            }
+            let mut matched = false;
+            for entry in walkdir::WalkDir::new(&abs).follow_links(false).sort_by_file_name() {
+                let entry = entry.ok()?;
+                let ft = entry.file_type();
+                if ft.is_symlink() {
+                    return None;
+                }
+                if ft.is_file() {
+                    let rel = entry.path().strip_prefix(&root).ok()?;
+                    files.insert(rel.to_str()?.replace('\\', "/"), entry.path().to_path_buf());
+                    matched = true;
+                }
+            }
+            if !matched {
+                return None;
+            }
+        } else {
+            if !meta.is_file() {
+                return None;
+            }
+            files.insert(base.to_string(), abs);
+        }
+    }
+    fn lp(h: &mut blake3::Hasher, tag: &[u8], data: &[u8]) {
+        h.update(&(tag.len() as u64).to_le_bytes());
+        h.update(tag);
+        h.update(&(data.len() as u64).to_le_bytes());
+        h.update(data);
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-ffi-cache-sources-v1\n");
+    let mut lake_cfg = None;
+    for name in ["lakefile.lean", "lakefile.toml"] {
+        if let Ok(bytes) = std::fs::read(root.join(name)) {
+            lake_cfg = Some((name, bytes));
+            break;
+        }
+    }
+    let (lake_name, lake_bytes) = lake_cfg?;
+    lp(&mut h, b"lake_config", lake_name.as_bytes());
+    lp(&mut h, b"lake_config_blake3", blake3::hash(&lake_bytes).as_bytes());
+    for (rel, abs) in &files {
+        let bytes = std::fs::read(abs).ok()?;
+        lp(&mut h, b"path", rel.as_bytes());
+        lp(&mut h, b"blake3", blake3::hash(&bytes).as_bytes());
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+/// A root-package module whose only runtime replacement is `@[extern "<sym>"]`, every one of
+/// them allowlisted for this module in `[ffi] allow`, with no `attribute [extern]` command and
+/// no pure-escape `IO` (`unsafeIO` / `unsafeBaseIO` / `unsafePerformIO`). Its `implemented_by`
+/// and `csimp` attributes are judged separately by `RawRootRuntimeReplacementFlags`.
+pub(crate) fn root_source_externs_all_allowlisted(module_name: &str, src: &str) -> bool {
+    let allowed_syms = allowed_ffi_c_symbols_for_module(module_name);
+    if allowed_syms.is_empty() {
+        return false;
+    }
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet
+        || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || (contains_lean_word(&unquoted, "attribute")
+            && contains_lean_attribute_word(&unquoted, &["extern"]))
+    {
+        return false;
+    }
+    let total = count_lean_attribute_word_occurrences(&unquoted, "extern");
+    matches!(count_allowlisted_extern_attrs(src, &allowed_syms), Some(n) if n == total && n > 0)
 }
 
 /// Split a top-level comma-separated attribute list inside `@[...]` while respecting nested

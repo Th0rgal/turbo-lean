@@ -8287,6 +8287,7 @@ pub fn build_cone_export_filter(
             ("unsafe", "allow", "TURBO_LEAN_ALLOWED_UNSAFE"),
             ("implemented_by", "allow", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
             ("ffi", "allow", "TURBO_LEAN_ALLOWED_FFI"),
+            ("ffi", "cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
             ("host_effects", "trust", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
             (
                 "host_effects",

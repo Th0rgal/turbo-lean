@@ -4452,6 +4452,144 @@ lean_lib Smoke where
         Ok(())
     }
 
+    /// `[ffi] cache_sources`: a root module whose only runtime replacement is allowlisted
+    /// `@[extern]` becomes cacheable (with its dependents), its key binds the shim sources and the
+    /// allowlist in both trust domains, and every other shape stays uncached.
+    #[test]
+    fn test_root_ffi_cache_sources_policy_and_keys() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("root_ffi_cache_sources");
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::create_dir_all(dir.join("c/include"))?;
+        fs::write(dir.join("c/shim.c"), "int shim_open(void) { return 0; }\n")?;
+        fs::write(dir.join("c/include/shim.h"), "int shim_open(void);\n")?;
+        let native = "@[extern \"shim_open\"]\nopaque rawOpen : IO UInt32\n";
+        fs::write(dir.join("Native.lean"), native)?;
+        fs::write(dir.join("User.lean"), "import Native\ndef useIt : IO UInt32 := rawOpen\n")?;
+        let lake = |precompile: bool| {
+            format!(
+                "import Lake\nopen Lake DSL\npackage shim\nextern_lib libshim pkg := do\n  inputTextFile (pkg.dir / \"c\" / \"shim.c\")\nlean_lib Native{}\n@[default_target]\nlean_lib User\n",
+                if precompile { " where\n  precompileModules := true" } else { "" }
+            )
+        };
+        fs::write(dir.join("lakefile.lean"), lake(false))?;
+        let variants = [
+            ("Unlisted", "@[extern \"shim_evil\"]\nopaque rawEvil : IO UInt32\n"),
+            ("Escape", "@[extern \"shim_open\"]\nopaque rawOpen : IO UInt32\ndef leak : UInt32 := unsafeBaseIO rawOpen\n"),
+            ("AttrCmd", "opaque rawOpen : IO UInt32\nattribute [extern \"shim_open\"] rawOpen\n"),
+            ("Mixed", "@[extern \"shim_open\"]\nopaque rawOpen : IO UInt32\n@[extern \"shim_evil\"]\nopaque rawEvil : IO UInt32\n"),
+        ];
+        for (name, src) in variants {
+            fs::write(dir.join(format!("{name}.lean")), src)?;
+        }
+        let allow: String = ["Native", "Unlisted", "Escape", "AttrCmd", "Mixed"]
+            .iter()
+            .map(|m| format!("{m}={m}.rawOpen=shim_open"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            ["TURBO_LEAN_ALLOWED_FFI", crate::splitter::FFI_CACHE_SOURCES_ENV]
+                .into_iter()
+                .map(|k| (k, std::env::var_os(k)))
+                .collect();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::set_var("TURBO_LEAN_ALLOWED_FFI", &allow);
+            let disallowed = |module: &str, untrusted: bool| -> Result<bool> {
+                let mut cfg = resolve_project_config_with_trust(&dir, untrusted)?;
+                cfg.is_untrusted = untrusted;
+                let path = dir.join(format!("{module}.lean"));
+                let an = load_source_analysis_cached(&path)?;
+                let raw = fs::read_to_string(&path)?;
+                let by_analysis = source_has_disallowed_elab_host_effects_from_analysis(
+                    &cfg, &dir, true, false, module, &path, &an,
+                );
+                let by_source = source_has_disallowed_elab_host_effects_for_module(
+                    &cfg, &dir, true, false, module, &path, &raw,
+                );
+                assert_eq!(by_analysis, by_source, "both predicates must agree on `{module}`");
+                Ok(by_analysis)
+            };
+            let key = |module: &str, untrusted: bool| -> Result<String> {
+                let cfg = resolve_project_config_with_trust(&dir, untrusted)?;
+                let dag = build_module_dag_with_trust(&cfg, &[], untrusted)?;
+                compute_module_cas_key(&cfg, &dag.nodes[module], &[], true)
+            };
+
+            // Without the opt-in, an allowlisted root `@[extern]` stays uncached (today's policy).
+            std::env::remove_var(crate::splitter::FFI_CACHE_SOURCES_ENV);
+            assert!(disallowed("Native", false)?);
+            let key_without = key("Native", false)?;
+
+            std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, "c/shim.c,c/include/**");
+            for untrusted in [false, true] {
+                assert!(!disallowed("Native", untrusted)?, "allowlisted extern is cacheable");
+                for (name, _) in variants {
+                    assert!(disallowed(name, untrusted)?, "`{name}` must stay uncached");
+                }
+            }
+            let cfg = resolve_project_config(&dir)?;
+            let dag = build_module_dag(&cfg, &[])?;
+            let tainted = compute_tainted_elab_host_effect_modules(&cfg, &dag);
+            assert!(dag.nodes.contains_key("Native") && dag.nodes.contains_key("User"));
+            assert!(!tainted.contains("Native") && !tainted.contains("User"), "{tainted:?}");
+            std::env::remove_var(crate::splitter::FFI_CACHE_SOURCES_ENV);
+            let tainted = compute_tainted_elab_host_effect_modules(&cfg, &dag);
+            assert!(tainted.contains("Native") && tainted.contains("User"), "{tainted:?}");
+            std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, "c/shim.c,c/include/**");
+
+            // Producer (trusted) and PR consumer (untrusted) compute one key, distinct from the
+            // key without the opt-in; a shim or allowlist change re-keys the module.
+            let trusted = key("Native", false)?;
+            assert_eq!(trusted, key("Native", true)?);
+            assert_ne!(trusted, key_without);
+            fs::write(dir.join("c/include/shim.h"), "int shim_open(void); /* v2 */\n")?;
+            let after_header = key("Native", false)?;
+            assert_ne!(trusted, after_header, "a header edit must re-key");
+            assert_eq!(after_header, key("Native", true)?);
+            fs::write(dir.join("c/shim.c"), "int shim_open(void) { return 1; }\n")?;
+            assert_ne!(after_header, key("Native", false)?, "a shim edit must re-key");
+            let before_allow = key("Native", false)?;
+            let widened = format!("{allow},Native=Native.rawX=shim_x");
+            std::env::set_var("TURBO_LEAN_ALLOWED_FFI", widened);
+            assert_ne!(before_allow, key("Native", false)?, "an allowlist edit must re-key");
+            std::env::set_var("TURBO_LEAN_ALLOWED_FFI", &allow);
+
+            // Sources that do not resolve to regular files inside the package fail closed.
+            fs::create_dir_all(dir.join("c/empty"))?;
+            let bad_sources =
+                ["c/missing.c", "../outside.c", "/etc/hostname", "c/*.c", "c/empty/**", "c/shim.c/**"];
+            for bad in bad_sources {
+                std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, bad);
+                assert!(crate::splitter::ffi_cache_sources_digest(&dir).is_none(), "{bad}");
+                assert!(disallowed("Native", false)?, "`{bad}` must keep Native uncached");
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(dir.join("c/shim.c"), dir.join("c/link.c"))?;
+                std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, "c/link.c");
+                assert!(crate::splitter::ffi_cache_sources_digest(&dir).is_none());
+                std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, "c/**");
+                assert!(crate::splitter::ffi_cache_sources_digest(&dir).is_none());
+                fs::remove_file(dir.join("c/link.c"))?;
+            }
+
+            // A precompiled package loads the shim while it elaborates: never cacheable.
+            std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, "c/shim.c");
+            fs::write(dir.join("lakefile.lean"), lake(true))?;
+            assert!(disallowed("Native", false)?);
+            Ok(())
+        }));
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        res.unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     /// A trusted producer materializes `extern_lib` archives through the Lake recipe; an untrusted
     /// verifier hashes the prebuilt archive, which another runner's C compiler may have produced.
     /// Neither can change a module that is not precompiled, so both must compute the same key.

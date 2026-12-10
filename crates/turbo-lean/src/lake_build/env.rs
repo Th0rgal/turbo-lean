@@ -816,6 +816,7 @@ pub(crate) fn compute_shard_key_with_args(
         ("unsafe", "TURBO_LEAN_ALLOWED_UNSAFE"),
         ("impl_by", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         ("ffi", "TURBO_LEAN_ALLOWED_FFI"),
+        ("ffi_cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
         ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
     ] {
