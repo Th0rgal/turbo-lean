@@ -5176,6 +5176,11 @@ static SOURCE_ANALYSIS_MEMO: OnceLock<
 > = OnceLock::new();
 
 pub(crate) fn clear_per_file_artifact_hash_memo() {
+    if let Some(m) = EXT_MODULE_SETUP_INFO_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
     if let Some(m) = PER_FILE_ARTIFACT_HASH_MEMO.get() {
         if let Ok(mut g) = m.lock() {
             g.clear();
