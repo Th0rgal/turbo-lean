@@ -12,7 +12,6 @@ mod single_file;
 mod tests;
 
 use anyhow::{Context, Result};
-#[cfg(test)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-#[cfg(test)]
 use crate::db;
 use crate::db::TurboStore;
 use crate::lake_build::{
@@ -1038,7 +1036,6 @@ impl TurboStore {
         self.has_cached_action_readonly(shard_key, "trusted")
             .unwrap_or(false)
     }
-    #[cfg(test)]
     pub fn put_theorem_shard(
         &mut self,
         toolchain: &str,
@@ -1064,7 +1061,20 @@ impl TurboStore {
     }
 }
 
-#[cfg(test)]
+/// Whether `key` holds a receipt minted under the current scanner and replay versions.
+fn has_current_provenance_receipt(store: &TurboStore, key: &str) -> bool {
+    let blobs = store.batch_get_theorem_shards_readonly(&[key.to_string()], "trusted");
+    let blob = blobs.ok().and_then(|blobs| blobs.get(key).cloned());
+    let bytes = blob.and_then(|blob| store.read_verified_blob(&blob));
+    let receipt = bytes.and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let version = |field: &str| receipt.as_ref()?[field].as_u64()?.try_into().ok();
+    let (scanner, replay) = (version("scanner_version"), version("replay_version"));
+    crate::zygote::verifier_provenance_ok(scanner.unwrap_or(0), replay.unwrap_or(0))
+}
+
+/// Replay `subshards` (`(step_label, receipt_key, decl_source)`) one by one over `prefix_source`,
+/// minting a provenance-pinned receipt per replay; a key with a current receipt is a hit and is
+/// not replayed. Returns `(hits, newly_verified)`. Receipt keys are trusted input.
 pub fn verify_subshards_out_of_core(
     store: &mut TurboStore,
     toolchain: &str,
@@ -1087,7 +1097,7 @@ pub fn verify_subshards_out_of_core(
     let prefix_env_hash = blake3::hash(prefix_source.as_bytes()).to_hex().to_string();
     let (mut disk_cached_hits, mut newly_verified) = (0usize, 0usize);
     for (step_label, sub_shard_key, sub_decl_source) in subshards {
-        if store_has_provenanced_subshard(store, sub_shard_key) {
+        if has_current_provenance_receipt(store, sub_shard_key) {
             let _ = store.batch_increment_action_hits(std::slice::from_ref(sub_shard_key));
             disk_cached_hits += 1;
             continue;
@@ -1125,4 +1135,190 @@ pub fn verify_subshards_out_of_core(
         newly_verified += 1;
     }
     Ok((disk_cached_hits, newly_verified))
+}
+
+/// What a verified set shows; every other outcome is an `Err`.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct UntrustedCutsVerdict {
+    pub(crate) shards_verified: usize,
+    /// Shards reused from a current-provenance receipt instead of replayed.
+    pub(crate) hits: usize,
+    /// Kernel `statement-v1` hash of the original statement, attested with no shard in scope.
+    pub(crate) original_kernel_type_hash: String,
+}
+
+/// Receipt key of one element of an untrusted set, derived from its content: the `trusted` receipt
+/// table is one flat key space and a current receipt skips the replay, so a key the planner chose
+/// could alias another consumer's receipt.
+pub(crate) fn untrusted_cut_store_key(
+    toolchain: &str,
+    env_source: &str,
+    label: &str,
+    source: &str,
+) -> String {
+    let hash = |text: &str| blake3::hash(text.as_bytes()).to_hex().to_string();
+    let fission = single_decl::compute_fission_store_key_with_args;
+    let step = format!("{label}:{}", hash(source));
+    let key = fission(toolchain, &hash(env_source), &step, &[]);
+    format!("untrusted-cuts-v1:{key}")
+}
+
+fn cuts_rejected(stage: &str) -> String {
+    format!("Untrusted subgoal cuts rejected at the {stage} stage")
+}
+
+/// Text gates on one shard, before anything is replayed: the hygiene scan, then "exactly one
+/// `theorem <label> ...`" with none of the splitter's command words after it, even inside the
+/// proof. So a shard cannot declare another name, open a scope or add a macro or elaborator that
+/// would change how the shards and the probe replayed after it elaborate.
+fn gate_cut_shard(label: &str, source: &str, name: &str) -> Result<()> {
+    let clean = splitter::strip_lean_comments(source);
+    let blocked = splitter::audit_hygiene(&clean).disallowed_items();
+    let (hygiene, parse) = (cuts_rejected("hygiene"), cuts_rejected("parse"));
+    anyhow::ensure!(
+        blocked.is_empty(),
+        "{hygiene}: shard `{label}` is not clean: {blocked:?}"
+    );
+    let word_break = |c: char| !(c.is_alphanumeric() || "_'!?".contains(c));
+    let mut words = clean.split(word_break).filter(|word| !word.is_empty());
+    anyhow::ensure!(
+        words.next() == Some("theorem") && words.next() == Some(label) && label != name,
+        "{parse}: shard `{label}` must start with `theorem {label}`, a plain name other than `{name}`"
+    );
+    let extra = words.find(|word| splitter::COMMAND_START_WORDS.contains(word));
+    anyhow::ensure!(
+        extra.is_none(),
+        "{parse}: shard `{label}` holds more than its theorem (`{}`)",
+        extra.unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// The discharge probe: the original signature, verbatim, proved by applying the shards in order,
+/// each to the original binders by name and to every earlier cut (the promoted-hypothesis shape
+/// `splitter::fission_theorem_have_blocks` emits), the last one, the conclusion, to all of them.
+/// The kernel then checks the implication chain and the outer signature in one pass.
+fn cut_discharge_probe(signature: &str, name: &str, labels: &[&str]) -> Result<String> {
+    let stage = cuts_rejected("probe");
+    let (declared, binders) = splitter::theorem_signature_arg_names(signature)
+        .with_context(|| format!("{stage}: `{name}` has no deterministic argument list"))?;
+    anyhow::ensure!(
+        declared == name && !binders.iter().any(|b| labels.contains(&b.as_str())),
+        "{stage}: the signature must declare `{name}`, and no binder may be named like a shard"
+    );
+    let no_shards = || format!("{stage}: no shards");
+    let (conclusion, cuts) = labels.split_last().with_context(no_shards)?;
+    let args: String = binders.iter().map(|b| format!(" ({b} := {b})")).collect();
+    let hyps = |count: usize| (0..count).map(|j| format!(" hcut{j}")).collect::<String>();
+    let mut body = String::new();
+    for (i, cut) in cuts.iter().enumerate() {
+        body += &format!("  have hcut{i} := {cut}{args}{}\n", hyps(i));
+    }
+    body += &format!("  exact {conclusion}{args}{}\n", hyps(cuts.len()));
+    Ok(format!("{} := by\n{body}", signature.trim_end()))
+}
+
+/// The environment the probe replays in (the prefix, then every shard in order) and the probe as a
+/// replay item: `(step_label, receipt_key, source)`.
+fn cut_discharge_item(
+    toolchain: &str,
+    prefix: &str,
+    name: &str,
+    shards: &[(String, String)],
+    probe: String,
+) -> (String, (String, String, String)) {
+    let mut chain = prefix.trim_end().to_string();
+    for (_, source) in shards {
+        chain += &format!("\n\n{}", source.trim());
+    }
+    let label = format!("{name}__discharge");
+    let key = untrusted_cut_store_key(toolchain, &chain, &label, &probe);
+    (chain, (label, key, probe))
+}
+
+/// Verify an UNTRUSTED, externally planned subgoal-cut shard set against the original theorem:
+/// every shard replays in the kernel (0 sorryAx, provenance-pinned receipts), and a generated
+/// discharge probe re-proves the original statement verbatim from the shard chain, so the kernel
+/// checks the implication chain and the outer signature rather than a text heuristic.
+///
+/// `shards` are `(step_label, source)` pairs in chain order, the last the conclusion: each one
+/// `theorem <step_label> <original binders> <earlier cuts as hypotheses> : <statement> := <proof>`
+/// that replays alone over `prefix`. `signature` is `theorem <name> <binders> : <goal>` and
+/// `prefix` the source before it, both as in the source of record; `project_dir` is its Lean
+/// project. Fails closed, naming the first rejecting stage: `hygiene`, `parse`, `probe`,
+/// `identity` (the sandboxed probe, which needs `bwrap`, cannot attest the statement with no shard
+/// in scope), `shard replay`, `identity pin` (beside the shards the statement has another kernel
+/// hash) and `discharge`. Replays run without the file's `leanOptions`, which the identity probe
+/// applies: a project that sets elaboration options is rejected, never accepted.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn verify_untrusted_subgoal_cuts(
+    store: &mut TurboStore,
+    toolchain: &str,
+    lean_path: &str,
+    env_vars: &HashMap<String, String>,
+    lean_bin: &Path,
+    project_dir: &Path,
+    prefix: &str,
+    signature: &str,
+    name: &str,
+    shards: &[(String, String)],
+) -> Result<UntrustedCutsVerdict> {
+    for (label, source) in shards {
+        gate_cut_shard(label, source, name)?;
+    }
+    let labels: Vec<&str> = shards.iter().map(|(label, _)| label.as_str()).collect();
+    let probe = cut_discharge_probe(signature, name, &labels)?;
+    let (chain, discharge) = cut_discharge_item(toolchain, prefix, name, shards, probe);
+
+    // The original statement as the source of record has it, with no shard in scope.
+    let source = format!("{}\n{} := by sorry\n", prefix.trim_end(), signature.trim());
+    let split = split_lean_source(&source, &[]);
+    let file = project_dir.join("UntrustedSubgoalCuts.lean");
+    let attested = splitter::find_decl_shard_index(&split.shards, name)
+        .and_then(|found| found.with_context(|| format!("`{name}` is not declared")))
+        .and_then(|i| {
+            let shard = &split.shards[i];
+            confirm_decl_identity_with_budget(&source, shard, project_dir, &file, true, None)
+        })
+        .with_context(|| cuts_rejected("identity"))?;
+
+    let replay = |store: &mut TurboStore, env: &str, items: &[(String, String, String)]| {
+        verify_subshards_out_of_core(store, toolchain, lean_path, env_vars, lean_bin, env, items)
+    };
+    let item = |(label, source): &(String, String)| {
+        let key = untrusted_cut_store_key(toolchain, prefix, label, source);
+        (label.clone(), key, source.clone())
+    };
+    let keyed: Vec<_> = shards.iter().map(item).collect();
+    let (hits, _) = replay(store, prefix, &keyed).with_context(|| cuts_rejected("shard replay"))?;
+
+    let stub = format!("{} := sorry", signature.trim_end());
+    let reply = crate::zygote::probe_stub_decl_types_via_zygote(
+        store,
+        toolchain,
+        lean_path,
+        env_vars,
+        lean_bin,
+        &chain,
+        &stub,
+        &[],
+    )
+    .with_context(|| cuts_rejected("identity pin"))?;
+    anyhow::ensure!(
+        reply.import_ok && reply.ok,
+        "{}: the original statement does not elaborate beside the shards: {}",
+        cuts_rejected("identity pin"),
+        reply.errors.join("; ")
+    );
+    let expected = [(attested.decl_name, attested.kernel_type_hash.clone())];
+    crate::zygote::verify_attested_decl_types(&reply.decl_types, &expected)
+        .with_context(|| cuts_rejected("identity pin"))?;
+
+    replay(store, &chain, &[discharge]).with_context(|| cuts_rejected("discharge"))?;
+    Ok(UntrustedCutsVerdict {
+        shards_verified: shards.len(),
+        hits,
+        original_kernel_type_hash: attested.kernel_type_hash,
+    })
 }
