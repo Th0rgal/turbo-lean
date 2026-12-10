@@ -13,6 +13,10 @@ pub struct NativeBuildReport {
     #[serde(default)]
     pub cone_source_paths: Vec<PathBuf>,
     pub bwrap_used: bool,
+    /// `[hygiene] test_modules` whose publication-gate rejection was reported, not fatal (built,
+    /// never cached).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules_outside_publication_gate: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transitive_csimp_posture_digest: Option<String>,
     #[serde(skip)]
@@ -5397,6 +5401,7 @@ pub(crate) fn build_project_modules_native_with_options(
         cached_modules: Vec::new(),
         cone_source_paths: dag.nodes.values().map(|n| n.src_path.clone()).collect(),
         bwrap_used: false,
+        modules_outside_publication_gate: Vec::new(),
         transitive_csimp_posture_digest: None,
         staged_target_paths: Vec::new(),
     };
@@ -7702,17 +7707,31 @@ pub(crate) fn build_project_modules_native_with_options(
                                 // tainted (never cached or published), so its test fixtures
                                 // (probe axioms, inline externs) need not pass the publication
                                 // gate; Lean's kernel still checked every declaration it added.
-                                let audit_exempt = crate::splitter::hygiene_test_module(&mod_name)
-                                    && load_source_analysis_cached(&node.src_path)
-                                        .is_ok_and(|an| an.hygiene.waived_as_test_module(&mod_name));
+                                // Decided from the frozen classification: tainted when the DAG was
+                                // built, and still the analysed bytes the DAG keyed.
+                                let waived_test_module = tainted_elab_host_effect_mods.contains(&mod_name)
+                                    && crate::splitter::hygiene_test_module(&mod_name)
+                                    && load_source_analysis_cached(&node.src_path).is_ok_and(|an| {
+                                        blake3::Hash::from(an.blake3).to_hex().as_str()
+                                            == node.src_blake3.as_str()
+                                            && an.hygiene.waived_as_test_module(&mod_name)
+                                    });
+                                // Only publication-gate verdicts are waived; timeouts, replay and
+                                // infrastructure failures still fail the build.
+                                let mut audit_exempt = false;
                                 if let Err(audit_err) = mod_audit_res {
-                                    if !audit_exempt {
+                                    let verdict = format!("{audit_err:#}");
+                                    if !(waived_test_module
+                                        && verdict.contains("[TurboLean.KernelGate]"))
+                                    {
                                         wipe_node_locked(node, preserve_lake)?;
                                         return Err(audit_err);
                                     }
+                                    audit_exempt = true;
                                     eprintln!(
-                                        "[turbo-lean] test module `{mod_name}` is outside the publication gate (built, never cached): {audit_err:#}"
+                                        "[turbo-lean] test module `{mod_name}` is outside the publication gate (built, never cached): {verdict}"
                                     );
+                                    report.modules_outside_publication_gate.push(mod_name.clone());
                                 }
                                 let post_audit_dig = compute_olean_artifact_set_digest_with_policy(
                                     &node.olean_path,
