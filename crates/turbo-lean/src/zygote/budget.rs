@@ -435,10 +435,16 @@ pub(crate) fn replay_worker_budget_from(
         .max(1);
     let parallelism = requested.min(fit).max(1);
     let per_worker_mb = (budget_mb / parallelism as u64).max(1);
+    // Only force single-module replay batches when even one worker's share falls
+    // below the baseline per-worker RSS estimate. Comparing against `2 * est` was
+    // always true whenever `requested >= budget_mb / est` (since `x / floor(x) < 2`),
+    // silently disabling `--kernel-replay-closure` batching for every `--max-memory-mb`
+    // build and spawning one subprocess per module. Multi-module closure batches still
+    // fall back per-module if a single oversized closure hits the memory cap.
     ReplayWorkerBudget {
         parallelism,
         per_worker_memory_mb: Some(per_worker_mb),
-        batch_cap: (per_worker_mb < est.saturating_mul(2)).then_some(1),
+        batch_cap: (per_worker_mb < est).then_some(1),
     }
 }
 
@@ -931,12 +937,23 @@ mod tests {
             replay_worker_budget_from(Some(3), None, 8, 4096, false).parallelism,
             3
         );
-        // `--max-memory-mb 10000` with 4 GiB workers on 8 cores: 2 workers, 5000 MiB each.
+        // `--max-memory-mb 10000` with 4 GiB workers on 8 cores: 2 workers, 5000 MiB each
+        // (>= 4096 MiB baseline -> keeps closure batching).
         let b = replay_worker_budget_from(None, Some(10_000), 8, 4096, false);
         assert_eq!(b.parallelism, 2);
         assert_eq!(b.per_worker_memory_mb, Some(5_000));
-        assert_eq!(b.batch_cap, Some(1), "5000 MiB < 2 x 4096 MiB closure");
-        // `--jobs 1 --max-memory-mb 4000`: one worker, whole budget, single-module batches.
+        assert_eq!(b.batch_cap, None, "5000 MiB >= 4096 MiB worker share keeps closure batching");
+        // `--max-memory-mb 6144` (lean-native) and `16384` (verity on 8 cores) both fit
+        // their per-worker share and must not collapse closure replay to singletons.
+        let b = replay_worker_budget_from(Some(2), Some(6_144), 4, 4096, false);
+        assert_eq!(b.parallelism, 1);
+        assert_eq!(b.per_worker_memory_mb, Some(6_144));
+        assert_eq!(b.batch_cap, None);
+        let b = replay_worker_budget_from(Some(8), Some(16_384), 8, 4096, false);
+        assert_eq!(b.parallelism, 4);
+        assert_eq!(b.per_worker_memory_mb, Some(4_096));
+        assert_eq!(b.batch_cap, None);
+        // `--jobs 1 --max-memory-mb 4000`: one worker below 4096 MiB baseline -> single-module batches.
         let b = replay_worker_budget_from(Some(1), Some(4_000), 8, 4096, false);
         assert_eq!(b.parallelism, 1);
         assert_eq!(b.per_worker_memory_mb, Some(4_000));
