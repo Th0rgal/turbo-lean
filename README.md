@@ -51,7 +51,7 @@
 ```bash
 # 1. Pre-warm local CAS & .lake/build from the rolling `turbo-lean-cache` Pre-Release, then build
 turbo-lean cache pull [--project-dir <dir>] [--tag turbo-lean-cache]
-turbo-lean build [target...] [--seed-shards] [--project-dir <dir>]
+turbo-lean build [target...] [--seed-shards] [--project-dir <dir>] [--diagnostics-out <report.jsonl>]
 # (Stock fallback without turbo-lean: `lake build`)
 
 # 2. Incremental Theorem Check & Deterministic Eval
@@ -76,6 +76,7 @@ turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
 
 ### Verification & Policy Notes
 
+- **Build Diagnostics (`build --diagnostics-out`)**: Every module's Lean messages are outputs of its cached action (its Lake `.trace` log and the `thm:trace_log` CAS entry), printed in Lake's format whether the module was compiled, restored from the CAS or reused, so a cached build prints what a fresh one would. After a successful build, `--diagnostics-out <file>` writes the messages of every root-package module in the targets' cone as JSON lines (`module`, `origin` = `compiled`/`cached`/`reused`, `severity`, `file`, `line`, `column`, `message`) for a CI warning gate.
 - **Rolling Release Cache (`[cache]`)**: Configure `[cache] auto_pull = true`, `repo = "OWNER/REPO"`, and `tag = "turbo-lean-cache"` in `turbo-lean.toml` so cold checkouts automatically hydrate from the nearest ancestor entry on the rolling `turbo-lean-cache` Pre-Release (anonymous public HTTPS with strict SHA-256 verification; set `TURBO_LEAN_NO_AUTO_PULL=1` to skip auto-pull when CI invokes `cache pull` explicitly).
 - **Dependency cones (`[cache] dep_cones`)**: trusted default-branch pushes publish the kernel-replayed `.olean`s of pinned dependency packages (Mathlib, ProofWidgets, ...) on `cas.lean.ci`; later trusted and untrusted builds install them by BLAKE3 instead of replaying or rebuilding the dependency. See [docs/dependency-cones.md](docs/dependency-cones.md).
 - **Protected-Path PR Trust Tiering (`[verify] protected_paths`)**: List repository-specific TCB/spec globs under `[verify] protected_paths = [...]` (alongside `max_mechanical_net_loc` and `max_mechanical_files`). `pr-verify` loads `[verify]` strictly from `--base`, unions it fail-closed with built-in implicit protected paths (`.github/**`, `turbo-lean.toml`, `TRUSTED.md`, `lakefile.*`, `lean-toolchain`, `**/Spec.lean`, `c/**`, etc.), and outputs `trust_tier` (`docs_only` | `mechanical_only` | `spec_or_tcb_delta`), `touched_protected_paths`, `auto_merge_eligible`, and `slop_flags`.

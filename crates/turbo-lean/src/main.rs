@@ -133,6 +133,11 @@ enum Commands {
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// After a successful build, write the Lean messages of every module of the targets'
+        /// cone (compiled, cached or reused alike) to this file as JSON lines: module, origin,
+        /// severity, file, line, column, message
+        #[arg(long)]
+        diagnostics_out: Option<PathBuf>,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -1979,8 +1984,9 @@ fn run(cli: Cli) -> Result<()> {
             trust_domain,
             pin_level,
             seed_shards,
+            diagnostics_out,
             ..
-        } => lake_build::run_build_command(
+        } => lake_build::run_build_command_with_diagnostics(
             &mut store,
             cli.json,
             targets,
@@ -1988,6 +1994,7 @@ fn run(cli: Cli) -> Result<()> {
             trust_domain,
             pin_level,
             seed_shards,
+            diagnostics_out.as_deref(),
         ),
 
         Commands::HydrateTraces { project_dir } => {
