@@ -3999,7 +3999,10 @@ pub(crate) fn allowed_ffi_entries_for_module(module_name: &str) -> Vec<String> {
     let mut out: Vec<String> = raw
         .split(',')
         .map(str::trim)
-        .filter(|e| e.split('=').next() == Some(module_name) && e.split('=').count() == 3)
+        .filter(|e| {
+            let parts: Vec<&str> = e.split('=').collect();
+            parts.len() == 3 && parts[0] == module_name && parts.iter().all(|p| !p.is_empty())
+        })
         .map(str::to_string)
         .collect();
     out.sort();
@@ -4066,6 +4069,10 @@ fn compute_ffi_cache_sources_digest(
         }
         let abs = root.join(rel);
         let meta = std::fs::symlink_metadata(&abs).ok()?;
+        // A symlinked parent directory would resolve outside the package.
+        if abs.canonicalize().ok()? != abs {
+            return None;
+        }
         if recursive {
             if !meta.is_dir() {
                 return None;
@@ -4479,6 +4486,8 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
         "monoMsNow",
         "monoNanosNow",
         "getRandomBytes",
+        // Loading a shared library lets elaboration call native code (e.g. an `@[extern]` shim).
+        "loadDynlib",
     ];
     if HOST_READ_SEGMENTS
         .iter()

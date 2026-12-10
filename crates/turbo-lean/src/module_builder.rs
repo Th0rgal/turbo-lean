@@ -4477,12 +4477,13 @@ lean_lib Smoke where
             ("Unlisted", "@[extern \"shim_evil\"]\nopaque rawEvil : IO UInt32\n"),
             ("Escape", "@[extern \"shim_open\"]\nopaque rawOpen : IO UInt32\ndef leak : UInt32 := unsafeBaseIO rawOpen\n"),
             ("AttrCmd", "opaque rawOpen : IO UInt32\nattribute [extern \"shim_open\"] rawOpen\n"),
+            ("Loader", "elab \"x\" : term => do Lean.loadDynlib \"c/libshim.so\"; return Lean.mkNatLit 0\n"),
             ("Mixed", "@[extern \"shim_open\"]\nopaque rawOpen : IO UInt32\n@[extern \"shim_evil\"]\nopaque rawEvil : IO UInt32\n"),
         ];
         for (name, src) in variants {
             fs::write(dir.join(format!("{name}.lean")), src)?;
         }
-        let allow: String = ["Native", "Unlisted", "Escape", "AttrCmd", "Mixed"]
+        let allow: String = ["Native", "Unlisted", "Escape", "AttrCmd", "Loader", "Mixed"]
             .iter()
             .map(|m| format!("{m}={m}.rawOpen=shim_open"))
             .collect::<Vec<_>>()
@@ -4571,6 +4572,13 @@ lean_lib Smoke where
                 std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, "c/**");
                 assert!(crate::splitter::ffi_cache_sources_digest(&dir).is_none());
                 fs::remove_file(dir.join("c/link.c"))?;
+                // A symlinked parent directory would read outside the package.
+                std::os::unix::fs::symlink(dir.join("c"), dir.join("linked"))?;
+                for bad in ["linked/shim.c", "linked/**"] {
+                    std::env::set_var(crate::splitter::FFI_CACHE_SOURCES_ENV, bad);
+                    assert!(crate::splitter::ffi_cache_sources_digest(&dir).is_none(), "{bad}");
+                }
+                fs::remove_file(dir.join("linked"))?;
             }
 
             // A precompiled package loads the shim while it elaborates: never cacheable.

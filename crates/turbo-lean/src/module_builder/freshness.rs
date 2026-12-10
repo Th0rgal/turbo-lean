@@ -7974,17 +7974,20 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
     update_lp(&mut prefix, b"pkg_base_name", node.pkg_base_name.as_bytes());
     update_lp(&mut prefix, b"target", node.target_name.as_bytes());
     update_lp(&mut prefix, b"module", node.module_name.as_bytes());
-    // `[ffi] cache_sources`: root-package modules bind the C shim sources, the Lake config that
-    // builds them, and the module's `[ffi] allow` triples, so a cached `@[extern]` module (see
-    // `root_runtime_replacement_disallowed`) is never reused across a shim or allowlist change.
-    // Both trust domains compute it from the same checkout, so producer and consumer agree.
+    // `[ffi] cache_sources`: a root-package module with `[ffi] allow` entries binds the C shim
+    // sources, the Lake config that builds them, and its own allow triples, so a cached
+    // `@[extern]` module (see `root_runtime_replacement_disallowed`) is never reused across a shim
+    // or allowlist change. Both trust domains compute it from the same checkout, so producer and
+    // consumer agree. Importers bind it through the module's output digest only.
     if node.is_root_pkg {
-        if let Some(ffi_digest) = crate::splitter::ffi_cache_sources_digest(&node.pkg_root) {
-            update_lp(&mut prefix, b"ffi_cache_sources", ffi_digest.as_bytes());
-            let entries = crate::splitter::allowed_ffi_entries_for_module(&node.module_name);
-            prefix.update(&(entries.len() as u64).to_le_bytes());
-            for entry in &entries {
-                update_lp(&mut prefix, b"ffi_allow", entry.as_bytes());
+        let entries = crate::splitter::allowed_ffi_entries_for_module(&node.module_name);
+        if !entries.is_empty() {
+            if let Some(ffi_digest) = crate::splitter::ffi_cache_sources_digest(&node.pkg_root) {
+                update_lp(&mut prefix, b"ffi_cache_sources", ffi_digest.as_bytes());
+                prefix.update(&(entries.len() as u64).to_le_bytes());
+                for entry in &entries {
+                    update_lp(&mut prefix, b"ffi_allow", entry.as_bytes());
+                }
             }
         }
     }
