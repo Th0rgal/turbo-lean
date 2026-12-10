@@ -4061,9 +4061,18 @@ fn current_tree_export_filter(
     let mut actions = HashSet::new();
     let mut replay_digests = HashSet::new();
     for target in targets {
-        let filter =
-            crate::module_builder::build_cone_export_filter_with(store, &canon, target, !dep_cones)
-                .with_context(|| format!("Cannot resolve cache scope for {target}"))?;
+        let filter = match crate::module_builder::build_cone_export_filter_with(
+            store, &canon, target, !dep_cones,
+        ) {
+            Ok(filter) => filter,
+            // A target this build cannot have produced (e.g. a negative-control fixture library
+            // the soundness gate refuses) narrows the scope; it never widens it.
+            Err(e) if dep_cones => {
+                eprintln!("[turbo-lean] warning: cache scope skips `{target}`: {e:#}");
+                continue;
+            }
+            Err(e) => return Err(e.context(format!("Cannot resolve cache scope for {target}"))),
+        };
         actions.extend(filter.allowed_actions.context("Unscoped target actions")?);
         replay_digests.extend(filter.allowed_replay_artifact_digests.unwrap_or_default());
     }
