@@ -1503,7 +1503,7 @@ fn split_diagnostic_position(message: &str) -> Option<(&str, u64, u64, &str)> {
         };
         let Some((col_s, text)) = rest
             .split_once(": ")
-            .or_else(|| rest.strip_suffix(':').map(|c| (c, "")))
+            .or_else(|| rest.strip_suffix(':').map(|c| (c, &rest[rest.len()..])))
         else {
             continue;
         };

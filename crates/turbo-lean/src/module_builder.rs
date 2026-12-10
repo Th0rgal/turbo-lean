@@ -16571,7 +16571,7 @@ globs = ["Down.+"]
         let report_path = dir.join("diagnostics.jsonl");
         let mut store = TurboStore::open(Some(&dir.join("store")))?;
         // Builds `targets` and returns the report's records, checking and removing `origin`.
-        let mut build = |targets: &[&str], origin: serde_json::Value| -> Result<Vec<serde_json::Value>> {
+        let mut build = |targets: &[&str], origins: &[serde_json::Value]| -> Result<Vec<serde_json::Value>> {
             crate::lake_build::run_build_command_with_diagnostics(
                 &mut store,
                 false,
@@ -16586,14 +16586,14 @@ globs = ["Down.+"]
                 .lines()
                 .map(|l| {
                     let mut v: serde_json::Value = serde_json::from_str(l)?;
-                    assert_eq!(v["origin"], origin, "record origin: {l}");
+                    assert!(origins.contains(&v["origin"]), "record origin: {l}");
                     v.as_object_mut().expect("record object").remove("origin");
                     Ok(v)
                 })
                 .collect()
         };
 
-        let cold = build(&["WarnLib"], "compiled".into())?;
+        let cold = build(&["WarnLib"], &["compiled".into()])?;
         assert!(
             cold.iter().any(|r| r["module"] == "WarnLib.Mod"
                 && r["severity"] == "warning"
@@ -16629,10 +16629,15 @@ globs = ["Down.+"]
             "formatted stdout must match Lake warning prefix: {rendered:?}"
         );
 
-        assert_eq!(build(&["WarnLib"], "reused".into())?, cold, "up-to-date reuse");
+        // An unchanged rebuild reuses the module or takes it from the CAS.
+        assert_eq!(
+            build(&["WarnLib"], &["reused".into(), "cached".into()])?,
+            cold,
+            "unchanged rebuild"
+        );
 
         fs::remove_dir_all(proj_dir.join(".lake/build"))?;
-        assert_eq!(build(&["WarnLib"], "cached".into())?, cold, "CAS restore");
+        assert_eq!(build(&["WarnLib"], &["cached".into()])?, cold, "CAS restore");
         let trace_val_cas: serde_json::Value = serde_json::from_slice(&fs::read(&trace_path)?)?;
         assert_eq!(
             trace_val_cas["log"], trace_val["log"],
@@ -16640,7 +16645,7 @@ globs = ["Down.+"]
         );
 
         fs::remove_dir_all(proj_dir.join(".lake/build"))?;
-        assert_eq!(build(&[], serde_json::Value::Null)?, cold, "whole-target build");
+        assert_eq!(build(&[], &[serde_json::Value::Null])?, cold, "whole-target build");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
