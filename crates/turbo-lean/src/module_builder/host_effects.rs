@@ -337,6 +337,27 @@ pub(super) fn root_runtime_replacement_disallowed(
         && crate::splitter::ffi_cache_sources_digest(pkg_root).is_some())
 }
 
+/// The `[host_effects] trust_pure_elab` verdict, shared by the cached-analysis and source-text
+/// predicates below so root and path-dependency modules get the same policy on both paths.
+/// `Some(disallowed)` when a trusted run's configured patterns cover `module_name`: the module is
+/// then judged only by the mandatory defense-in-depth check, and an unreadable source fails
+/// closed. `None` (the ordinary rules apply) in an untrusted run or for an uncovered module.
+fn pure_elab_trust_verdict(
+    cfg: &ProjectConfig,
+    module_name: &str,
+    src: impl FnOnce() -> Option<String>,
+) -> Option<bool> {
+    (!cfg.is_untrusted && crate::splitter::pure_elab_trusted(module_name)).then(|| {
+        src().is_none_or(|s| {
+            crate::splitter::source_violates_pure_elab_defense_in_depth(
+                &s,
+                crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
+                crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
+            )
+        })
+    })
+}
+
 pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     cfg: &ProjectConfig,
     pkg_root: &Path,
@@ -346,6 +367,14 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     src_path: &Path,
     analysis: &CachedSourceAnalysis,
 ) -> bool {
+    // The source text judged under `trust_pure_elab`: exactly the bytes `analysis` describes, so a
+    // file rewritten after it was analysed fails closed instead of being judged on other text.
+    let analysed_src = || {
+        fs::read(src_path)
+            .ok()
+            .filter(|raw| *blake3::hash(raw).as_bytes() == analysis.blake3)
+            .and_then(|raw| String::from_utf8(raw).ok())
+    };
     if source_ineligible_for_stamp_reuse_from_analysis(
         cfg,
         pkg_root,
@@ -355,15 +384,19 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     ) {
         true
     } else if is_root_pkg {
-        root_runtime_replacement_disallowed(
-            cfg,
-            pkg_root,
-            module_name,
-            analysis.root_runtime_flags,
-            || fs::read_to_string(src_path).ok(),
-        )
+        pure_elab_trust_verdict(cfg, module_name, analysed_src).unwrap_or_else(|| {
+            root_runtime_replacement_disallowed(
+                cfg,
+                pkg_root,
+                module_name,
+                analysis.root_runtime_flags,
+                || fs::read_to_string(src_path).ok(),
+            )
+        })
     } else if is_git_pinned {
         false
+    } else if let Some(disallowed) = pure_elab_trust_verdict(cfg, module_name, analysed_src) {
+        disallowed
     } else if !analysis.elab_host_effects_allow_pure_macros {
         false
     } else if !cfg.is_untrusted
@@ -425,29 +458,23 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
     if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) {
         true
     } else if is_root_pkg {
-        if !cfg.is_untrusted && crate::splitter::pure_elab_trusted(module_name) {
-            crate::splitter::source_violates_pure_elab_defense_in_depth(
-                src_raw,
-                crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
-                crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
-            )
-        } else {
-            root_runtime_replacement_disallowed(
-                cfg,
-                pkg_root,
-                module_name,
-                crate::splitter::scan_raw_root_runtime_replacement_flags(src_raw),
-                || Some(src_raw.to_string()),
-            )
-        }
+        pure_elab_trust_verdict(cfg, module_name, || Some(src_raw.to_string())).unwrap_or_else(
+            || {
+                root_runtime_replacement_disallowed(
+                    cfg,
+                    pkg_root,
+                    module_name,
+                    crate::splitter::scan_raw_root_runtime_replacement_flags(src_raw),
+                    || Some(src_raw.to_string()),
+                )
+            },
+        )
     } else if is_git_pinned {
         false
-    } else if !cfg.is_untrusted && crate::splitter::pure_elab_trusted(module_name) {
-        crate::splitter::source_violates_pure_elab_defense_in_depth(
-            src_raw,
-            crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
-            crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
-        )
+    } else if let Some(disallowed) =
+        pure_elab_trust_verdict(cfg, module_name, || Some(src_raw.to_string()))
+    {
+        disallowed
     } else if !crate::splitter::source_may_execute_elab_host_effects(src_raw, false) {
         false
     } else if !cfg.is_untrusted

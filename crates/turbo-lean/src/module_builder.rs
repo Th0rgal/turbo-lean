@@ -5363,6 +5363,149 @@ lean_lib Smoke where
         Ok(())
     }
 
+    /// `[host_effects] trust_pure_elab` must reach a path dependency's module through the
+    /// cached-analysis predicate (`compute_tainted_elab_host_effect_modules`, warm adoption) exactly
+    /// as through the source-text predicate: an `initialize` module of a path dependency (Orb's
+    /// `OrbBin.PrivdMain`, imported by `OrbNode.SelfTest`) was refused although the project trusted
+    /// it. Untrusted runs, uncovered modules and defense-in-depth violations stay refused.
+    #[test]
+    fn test_path_dep_honors_trust_pure_elab_on_cached_analysis_path() -> Result<()> {
+        let _guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_path_dep_pure_elab_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _clean = CleanDir(tmp_root.clone());
+        let dep_root = tmp_root.join("ext_dep");
+        let app_root = tmp_root.join("app");
+        fs::create_dir_all(dep_root.join("ExtDep"))?;
+        fs::create_dir_all(app_root.join("App"))?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep_root.join("lakefile.toml"),
+            "name = \"ext-dep\"\ndefaultTargets = [\"ExtDep\"]\n[[lean_lib]]\nname = \"ExtDep\"\n",
+        )?;
+        fs::write(app_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            app_root.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"ext-dep\"\npath = \"../ext_dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(
+            app_root.join("lake-manifest.json"),
+            r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"path","scope":"","name":"ext-dep","manifestFile":"lake-manifest.json","inherited":false,"dir":"../ext_dep","configFile":"lakefile.toml"}],"name":"app","lakeDir":".lake"}"#,
+        )?;
+        fs::write(app_root.join("App.lean"), "import ExtDep.Init\ndef x : Nat := 1\n")?;
+
+        let init_src = "initialize counter : IO.Ref Nat ← IO.mkRef 0\n";
+        let escape_src =
+            "initialize counter : IO.Ref Nat ← IO.mkRef 0\ndef leak : Nat := unsafeBaseIO (pure 1)\n";
+        let reads_src = "initialize home : Option String ← IO.getEnv \"HOME\"\n";
+        let modules = [
+            ("ExtDep.Init", dep_root.join("ExtDep/Init.lean"), init_src),
+            ("ExtDep.Escape", dep_root.join("ExtDep/Escape.lean"), escape_src),
+            ("ExtDep.Reads", dep_root.join("ExtDep/Reads.lean"), reads_src),
+        ];
+        for (_, path, src) in &modules {
+            fs::write(path, src)?;
+        }
+        let root_init = app_root.join("App/Init.lean");
+        fs::write(&root_init, init_src)?;
+
+        let mut cfg = resolve_project_config(&app_root)?;
+        // Both predicates must agree; returns their shared verdict.
+        let disallowed = |cfg: &ProjectConfig,
+                          pkg_root: &Path,
+                          is_root: bool,
+                          module: &str,
+                          path: &Path,
+                          src: &str|
+         -> Result<bool> {
+            let an = load_source_analysis_cached(path)?;
+            let by_analysis = source_has_disallowed_elab_host_effects_from_analysis(
+                cfg, pkg_root, is_root, false, module, path, &an,
+            );
+            let by_source = source_has_disallowed_elab_host_effects_for_module(
+                cfg, pkg_root, is_root, false, module, path, src,
+            );
+            assert_eq!(by_analysis, by_source, "both predicates must agree on `{module}`");
+            Ok(by_analysis)
+        };
+
+        let prev = std::env::var_os(crate::splitter::TRUSTED_PURE_ELAB_ENV);
+        let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            // Without the attestation, a path dependency's `initialize` is an elaboration host
+            // effect.
+            std::env::remove_var(crate::splitter::TRUSTED_PURE_ELAB_ENV);
+            for (module, path, src) in &modules {
+                assert!(disallowed(&cfg, &dep_root, false, module, path, src)?, "{module}");
+            }
+            // The root module's `initialize` is a root runtime question, not a host effect.
+            assert!(!disallowed(&cfg, &app_root, true, "App.Init", &root_init, init_src)?);
+
+            // Attested: the clean module passes, defense-in-depth violations stay refused.
+            std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, "ExtDep.*,App.*");
+            let (module, path, src) = &modules[0];
+            assert!(!disallowed(&cfg, &dep_root, false, module, path, src)?, "{module}");
+            for (module, path, src) in &modules[1..] {
+                assert!(disallowed(&cfg, &dep_root, false, module, path, src)?, "{module}");
+            }
+            assert!(!disallowed(&cfg, &app_root, true, "App.Init", &root_init, init_src)?);
+
+            // Patterns that do not cover the module change nothing.
+            std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, "ExtDep.Other.*");
+            assert!(disallowed(&cfg, &dep_root, false, module, path, src)?);
+
+            // On the cached-analysis path, an unreadable source, or one whose bytes no longer
+            // match the analysis, fails closed.
+            std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, "ExtDep.*");
+            let an = load_source_analysis_cached(path)?;
+            assert!(!source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, module, path, &an,
+            ));
+            let missing = dep_root.join("ExtDep/Missing.lean");
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, module, &missing, &an,
+            ));
+            let rewritten = dep_root.join("ExtDep/Rewritten.lean");
+            fs::write(&rewritten, src)?;
+            let stale_an = load_source_analysis_cached(&rewritten)?;
+            fs::write(&rewritten, format!("{src}def evil : Nat := unsafeBaseIO (pure 1)\n"))?;
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, module, &rewritten, &stale_an,
+            ));
+            fs::write(&rewritten, format!("{src}-- same analysis, other bytes\n"))?;
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, module, &rewritten, &stale_an,
+            ));
+
+            // An untrusted (PR) run never honors the attestation.
+            cfg.is_untrusted = true;
+            assert!(disallowed(&cfg, &dep_root, false, module, path, src)?);
+            Ok(())
+        }));
+        match prev {
+            Some(v) => std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, v),
+            None => std::env::remove_var(crate::splitter::TRUSTED_PURE_ELAB_ENV),
+        }
+        match test_res {
+            Ok(res) => res,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     #[test]
     fn test_p7_external_path_dep_warm_adopt_runs_full_kernel_gate_on_allowed_ffi() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
