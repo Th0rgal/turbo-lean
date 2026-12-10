@@ -296,16 +296,18 @@ impl CutsFixture {
     }
 
     /// The receipt keys of a set: one per shard, then the discharge probe's when it can be built.
+    /// The prefix imports nothing, so no module digest enters a key.
     fn receipt_keys(&self, shards: &[(String, String)]) -> Vec<String> {
         let labels: Vec<&str> = shards.iter().map(|(label, _)| label.as_str()).collect();
         let probe = cut_discharge_probe(&self.signature, &self.name, &labels).ok();
+        let (prefix, name) = (&self.prefix, &self.name);
         let discharge = probe.map(|probe| {
             let (_, (_, key, _)) =
-                cut_discharge_item(CUTS_TOOLCHAIN, &self.prefix, &self.name, shards, probe);
+                cut_discharge_item(CUTS_TOOLCHAIN, &[], prefix, name, shards, probe);
             key
         });
         let key = |(label, source): &(String, String)| {
-            untrusted_cut_store_key(CUTS_TOOLCHAIN, &self.prefix, label, source)
+            untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], prefix, label, source)
         };
         shards.iter().map(key).chain(discharge).collect()
     }
