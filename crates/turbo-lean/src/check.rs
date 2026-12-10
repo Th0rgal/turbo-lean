@@ -12,7 +12,6 @@ mod single_file;
 mod tests;
 
 use anyhow::{Context, Result};
-#[cfg(test)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-#[cfg(test)]
 use crate::db;
 use crate::db::TurboStore;
 use crate::lake_build::{
@@ -45,7 +43,6 @@ pub(crate) use identity::{
     confirm_decl_identity_with_trust, create_private_file, read_single_isolated_olean,
 };
 pub use remote::try_stateless_remote_check;
-#[cfg(test)]
 use single_decl::store_has_provenanced_subshard;
 #[cfg(test)]
 pub(crate) use single_decl::{compute_fission_store_key, compute_fission_store_key_with_args};
@@ -1038,7 +1035,6 @@ impl TurboStore {
         self.has_cached_action_readonly(shard_key, "trusted")
             .unwrap_or(false)
     }
-    #[cfg(test)]
     pub fn put_theorem_shard(
         &mut self,
         toolchain: &str,
@@ -1064,6 +1060,9 @@ impl TurboStore {
     }
 }
 
+/// Replay `subshards` (`(step_label, receipt_key, decl_source)`) one by one over `prefix_source`,
+/// minting a provenance-pinned receipt per replay; a key with a current receipt is a hit and is
+/// not replayed. Returns `(hits, newly_verified)`. Receipt keys are trusted input.
 #[cfg(test)]
 pub fn verify_subshards_out_of_core(
     store: &mut TurboStore,
@@ -1125,4 +1124,380 @@ pub fn verify_subshards_out_of_core(
         newly_verified += 1;
     }
     Ok((disk_cached_hits, newly_verified))
+}
+
+/// What a verified set shows; every other outcome is an `Err`.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct UntrustedCutsVerdict {
+    pub(crate) shards_verified: usize,
+    /// Shards reused from a current-provenance receipt instead of replayed.
+    pub(crate) hits: usize,
+    /// Kernel `statement-v1` hash of the original statement, attested with no shard in scope.
+    pub(crate) original_kernel_type_hash: String,
+}
+
+/// Receipt key of one element of an untrusted set, derived from what its replay depended on: the
+/// toolchain, the text it replayed over (`env_source`), the digests of the modules that text
+/// imports (`imports`, as the check path feeds the splitter) and the element itself. The `trusted`
+/// receipt table is one flat key space and a current receipt skips the replay, so a key the planner
+/// chose could alias another consumer's receipt, and one blind to the imports would hit after an
+/// imported module changed. The replays pass no Lean options, so that component stays empty.
+pub(crate) fn untrusted_cut_store_key(
+    toolchain: &str,
+    imports: &[String],
+    env_source: &str,
+    label: &str,
+    source: &str,
+) -> String {
+    let hash = |text: &str| blake3::hash(text.as_bytes()).to_hex().to_string();
+    let fission = single_decl::compute_fission_store_key_with_args;
+    let env = format!("{}:{}", hash(&imports.join("\n")), hash(env_source));
+    let step = format!("{label}:{}", hash(source));
+    let key = fission(toolchain, &env, &step, &[]);
+    format!("untrusted-cuts-v3:{key}")
+}
+
+/// Replay `items` (`(step_label, receipt_key, decl_source)`) one by one over `env_source` with no
+/// `sorry` stub exempt: `allow_stub` is off, so a `… := sorry` in `env_source` is never admitted as
+/// a checkpoint, and every declaration of the item must report its real transitive axioms
+/// (`Lean.collectAxioms`) with none outside `{propext, Quot.sound, Classical.choice}`. A cut that
+/// reaches `sorryAx` through a prefix lemma (`theorem premise : False := sorry`) is rejected, where
+/// `verify_subshards_out_of_core` would accept it modulo the prefix stubs. Mints a receipt per
+/// replay; a key with a current receipt is a hit. Returns `(hits, newly_verified)`.
+#[allow(clippy::too_many_arguments)]
+fn replay_untrusted_cuts_audited(
+    store: &mut TurboStore,
+    toolchain: &str,
+    lean_path: &str,
+    env_vars: &HashMap<String, String>,
+    lean_bin: &Path,
+    env_source: &str,
+    items: &[(String, String, String)],
+) -> Result<(usize, usize)> {
+    let env_hash = blake3::hash(env_source.as_bytes()).to_hex().to_string();
+    let namespace = splitter::open_namespace_prefix(env_source);
+    let (mut hits, mut verified) = (0usize, 0usize);
+    for (label, key, source) in items {
+        if store_has_provenanced_subshard(store, key) {
+            let _ = store.batch_increment_action_hits(std::slice::from_ref(key));
+            hits += 1;
+            continue;
+        }
+        let scoped = format!("{namespace}{source}");
+        let targets: Vec<String> = split_lean_source(&scoped, &[])
+            .shards
+            .iter()
+            .map(|shard| shard.rooted_name())
+            .collect();
+        anyhow::ensure!(!targets.is_empty(), "`{label}` declares nothing to audit");
+        let combined = if env_source.trim().is_empty() {
+            format!("{}\n", source.trim_end())
+        } else {
+            format!("{}\n\n{}\n", env_source.trim_end(), source.trim_start())
+        };
+        let started = Instant::now();
+        let reply = crate::zygote::eval_with_zygote_pool_for_target_axiom_audit(
+            store,
+            toolchain,
+            lean_path,
+            env_vars,
+            lean_bin,
+            &combined,
+            &targets,
+            None,
+            &[],
+        )?;
+        anyhow::ensure!(
+            reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out,
+            "`{label}` ({key}) failed kernel replay: {}",
+            reply.errors.join("; ")
+        );
+        let axioms = reply.target_axioms.as_deref().with_context(|| {
+            format!("`{label}`: the worker reported no transitive axioms (fail-closed)")
+        })?;
+        let audit = crate::mcp::audit_target_axioms(axioms);
+        anyhow::ensure!(
+            !audit.has_disallowed(),
+            "`{label}` transitively depends on disallowed axioms {:?} (sorryAx: {})",
+            audit.disallowed_axioms,
+            audit.sorry_ax
+        );
+        let dur_ms = (started.elapsed().as_millis() as i64).max(1);
+        let source_hash = blake3::hash(source.as_bytes()).to_hex().to_string();
+        let receipt = serde_json::to_vec(&serde_json::json!({
+            "decl": label, "sub_shard_key": key, "prefix_env_hash": env_hash,
+            "stmt_hash": source_hash, "proof_hash": source_hash, "verified_at": db::now_unix(),
+            "target_axioms": axioms, "axiom_audit": "strict",
+            "scanner_version": crate::zygote::ZYGOTE_SCANNER_VERSION,
+            "replay_version": crate::zygote::ZYGOTE_REPLAY_VERSION,
+        }))?;
+        store.put_theorem_shard(toolchain, key, label, &receipt, dur_ms)?;
+        verified += 1;
+    }
+    Ok((hits, verified))
+}
+
+fn cuts_rejected(stage: &str) -> String {
+    format!("Untrusted subgoal cuts rejected at the {stage} stage")
+}
+
+/// Text gates on one shard, before anything is replayed: the hygiene scan, then "exactly one
+/// `theorem <label> ...`" with none of the splitter's command words after it, nor `where` or
+/// `rec` (auxiliary declarations), even inside the proof. A `.` belongs to a name, so `theorem
+/// cut_0.evil` is not `cut_0`. So a shard cannot declare another name, open a scope or add a macro
+/// or elaborator that would change how the shards and the probe replayed after it elaborate.
+fn gate_cut_shard(label: &str, source: &str, name: &str) -> Result<()> {
+    let clean = splitter::strip_lean_comments(source);
+    let blocked = splitter::audit_hygiene(&clean).disallowed_items();
+    let (hygiene, parse) = (cuts_rejected("hygiene"), cuts_rejected("parse"));
+    anyhow::ensure!(
+        blocked.is_empty(),
+        "{hygiene}: shard `{label}` is not clean: {blocked:?}"
+    );
+    reject_cut_shard_effects(label, source)?;
+    let word_break = |c: char| !(c.is_alphanumeric() || "_'!?.".contains(c));
+    let mut words = clean.split(word_break).filter(|word| !word.is_empty());
+    let plain = label != name && !label.contains('.');
+    anyhow::ensure!(
+        plain && words.next() == Some("theorem") && words.next() == Some(label),
+        "{parse}: shard `{label}` must start with `theorem {label}`, a plain name other than `{name}`"
+    );
+    let extra = words.find(|word| {
+        ["where", "rec"].contains(word) || splitter::COMMAND_START_WORDS.contains(word)
+    });
+    anyhow::ensure!(
+        extra.is_none(),
+        "{parse}: shard `{label}` holds more than its theorem (`{}`)",
+        extra.unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Identifier segments that run or reach host code during elaboration, beyond what
+/// `source_may_execute_elab_host_effects` and `source_may_read_host_state` already detect.
+const CUT_SHARD_EFFECT_SEGMENTS: &[&str] = &[
+    "run_tac",
+    "run_cmd",
+    "run_elab",
+    "run_meta",
+    "liftIO",
+    "unsafe",
+    "implemented_by",
+    "extern",
+    "initialize",
+    "builtin_initialize",
+    "IO",
+    "BaseIO",
+    "EIO",
+    "evalExpr",
+    "evalDecl",
+];
+
+/// Stop-gap for the unsandboxed shard replays (Astra P1-2): the identity probe runs in `bwrap`,
+/// but the shard and discharge replays elaborate in the ordinary zygote worker, which has the
+/// host's filesystem and network. Until those replays run in the sandbox, a shard is rejected if
+/// it could run code at elaboration time at all: `#eval`, `run_tac`/`run_cmd`/`run_elab`, any
+/// `IO` (`liftIO`, `IO.*`), `unsafe`, `implemented_by`, `extern`, `initialize`, `evalConst` and the
+/// macro, attribute and host-read forms the splitter's effect scanners flag. A subgoal cut is a
+/// plain tactic or term proof, so honest shards never use these.
+fn reject_cut_shard_effects(label: &str, source: &str) -> Result<()> {
+    let clean = splitter::strip_lean_comments(source);
+    let effect = CUT_SHARD_EFFECT_SEGMENTS
+        .iter()
+        .find(|seg| splitter::contains_lean_ident_segment(&clean, seg))
+        .map(|seg| format!("`{seg}`"))
+        .or_else(|| clean.contains("#eval").then(|| "`#eval`".to_string()))
+        .or_else(|| {
+            let runs = splitter::source_may_execute_elab_host_effects(source, true);
+            let reads = splitter::source_may_read_host_state(source);
+            (runs || reads).then(|| "elaboration-time code".to_string())
+        });
+    anyhow::ensure!(
+        effect.is_none(),
+        "{}: shard `{label}` could run {} while it elaborates outside a sandbox",
+        cuts_rejected("effects"),
+        effect.unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// The discharge probe: the original signature, verbatim, proved by applying the shards in order,
+/// each to the original binders by name and to every earlier cut (the promoted-hypothesis shape
+/// `splitter::fission_theorem_have_blocks` emits), the last one, the conclusion, to all of them.
+/// The kernel then checks the implication chain and the outer signature in one pass.
+fn cut_discharge_probe(signature: &str, name: &str, labels: &[&str]) -> Result<String> {
+    let stage = cuts_rejected("probe");
+    let (declared, binders) = splitter::theorem_signature_arg_names(signature)
+        .with_context(|| format!("{stage}: `{name}` has no deterministic argument list"))?;
+    anyhow::ensure!(
+        declared == name && !binders.iter().any(|b| labels.contains(&b.as_str())),
+        "{stage}: the signature must declare `{name}`, and no binder may be named like a shard"
+    );
+    let no_shards = || format!("{stage}: no shards");
+    let (conclusion, cuts) = labels.split_last().with_context(no_shards)?;
+    let args: String = binders.iter().map(|b| format!(" ({b} := {b})")).collect();
+    let hyps = |count: usize| (0..count).map(|j| format!(" hcut{j}")).collect::<String>();
+    let mut body = String::new();
+    for (i, cut) in cuts.iter().enumerate() {
+        body += &format!("  have hcut{i} := {cut}{args}{}\n", hyps(i));
+    }
+    body += &format!("  exact {conclusion}{args}{}\n", hyps(cuts.len()));
+    Ok(format!("{} := by\n{body}", signature.trim_end()))
+}
+
+/// The environment the probe replays in (the prefix, then every shard in order) and the probe as a
+/// replay item: `(step_label, receipt_key, source)`.
+fn cut_discharge_item(
+    toolchain: &str,
+    imports: &[String],
+    prefix: &str,
+    name: &str,
+    shards: &[(String, String)],
+    probe: String,
+) -> (String, (String, String, String)) {
+    let mut chain = prefix.trim_end().to_string();
+    for (_, source) in shards {
+        chain += &format!("\n\n{}", source.trim());
+    }
+    let label = format!("{name}__discharge");
+    let key = untrusted_cut_store_key(toolchain, imports, &chain, &label, &probe);
+    (chain, (label, key, probe))
+}
+
+/// The single elaboration environment of an untrusted cut set, derived from its project the way
+/// the sandboxed identity probe derives its own (`pr_verify::probe_lean_project_env` with
+/// `is_untrusted`): the probe compiles under `lean_bin` with `LEAN_PATH = lean_path`, and every
+/// replay runs that same `lean_bin` with `env_vars`, whose `LEAN_PATH` is `lean_path` and nothing
+/// else, so the kernel hash the probe attests and the declarations the replays check live over
+/// the same import closure.
+#[derive(Debug)]
+pub(crate) struct UntrustedCutEnv {
+    pub(crate) toolchain: String,
+    pub(crate) lean_path: String,
+    pub(crate) env_vars: HashMap<String, String>,
+    pub(crate) lean_bin: PathBuf,
+}
+
+impl UntrustedCutEnv {
+    /// Resolve the environment of `project_dir`, failing closed when `file` would elaborate under
+    /// Lean options: the probe applies them, the replays do not.
+    pub(crate) fn resolve(project_dir: &Path, file: &Path) -> Result<Self> {
+        let (cfg, lean_path, _) = crate::pr_verify::probe_lean_project_env(project_dir, true)?;
+        let args = crate::module_builder::resolve_file_lean_args_in_package(&cfg.root_pkg, file);
+        let options = crate::module_builder::filter_allowed_lean_args(args);
+        anyhow::ensure!(
+            options.is_empty(),
+            "the project elaborates `{}` under Lean options {options:?} the replays do not apply",
+            file.display()
+        );
+        let tools = crate::module_builder::ToolchainExecutables::from_lean(&cfg.lean_bin)?;
+        let mut env_vars = HashMap::from([("LEAN_PATH".to_string(), lean_path.clone())]);
+        tools.apply_env(&mut env_vars);
+        Ok(Self {
+            toolchain: cfg.toolchain,
+            lean_path,
+            env_vars,
+            lean_bin: tools.lean,
+        })
+    }
+}
+
+/// Verify an UNTRUSTED, externally planned subgoal-cut shard set against the original theorem:
+/// every shard replays in the kernel with no `sorry` stub exempt and a transitive axiom audit
+/// (0 sorryAx even through a prefix lemma, provenance-pinned receipts), and a generated
+/// discharge probe re-proves the original statement verbatim from the shard chain, so the kernel
+/// checks the implication chain and the outer signature rather than a text heuristic.
+///
+/// `shards` are `(step_label, source)` pairs in chain order, the last the conclusion: each one
+/// `theorem <step_label> <original binders> <earlier cuts as hypotheses> : <statement> := <proof>`
+/// that replays alone over `prefix`. `signature` is `theorem <name> <binders> : <goal>` and
+/// `prefix` the source before it, both as in the source of record; `project_dir` is its Lean
+/// project. Fails closed, naming the first rejecting stage: `hygiene`, `effects` (a shard that
+/// could run code while it elaborates, outside the sandbox), `parse`, `probe`,
+/// `identity` (the sandboxed probe, which needs `bwrap`, cannot attest the statement with no shard
+/// in scope), `shard replay`, `identity pin` (beside the shards the statement has another kernel
+/// hash) and `discharge`. Receipt keys bind the digests of the modules `prefix` imports.
+///
+/// The probe, the shard replays and the discharge all elaborate in ONE environment, resolved here
+/// from `project_dir` exactly as the sandboxed probe resolves it ([`UntrustedCutEnv`]): the
+/// toolchain `lean-toolchain` pins, its `lean`, and the project's own `LEAN_PATH` with no caller
+/// entry, so a caller cannot replay the shards over modules other than the ones the statement was
+/// attested against. Replays run without the file's `leanOptions`, which the identity probe
+/// applies: a project that sets elaboration options is rejected, never accepted.
+#[allow(dead_code)]
+pub(crate) fn verify_untrusted_subgoal_cuts(
+    store: &mut TurboStore,
+    project_dir: &Path,
+    prefix: &str,
+    signature: &str,
+    name: &str,
+    shards: &[(String, String)],
+) -> Result<UntrustedCutsVerdict> {
+    for (label, source) in shards {
+        gate_cut_shard(label, source, name)?;
+    }
+    let labels: Vec<&str> = shards.iter().map(|(label, _)| label.as_str()).collect();
+    let probe = cut_discharge_probe(signature, name, &labels)?;
+    let file = project_dir.join("UntrustedSubgoalCuts.lean");
+    let env = UntrustedCutEnv::resolve(project_dir, &file).with_context(|| cuts_rejected("env"))?;
+    let UntrustedCutEnv {
+        toolchain,
+        lean_path,
+        env_vars,
+        lean_bin,
+    } = &env;
+    let (toolchain, lean_path, lean_bin) = (toolchain.as_str(), lean_path.as_str(), &**lean_bin);
+    let imports = compute_imported_olean_interface_hashes(prefix, project_dir, Some(lean_path));
+    let (chain, discharge) = cut_discharge_item(toolchain, &imports, prefix, name, shards, probe);
+
+    // The original statement as the source of record has it, with no shard in scope.
+    let source = format!("{}\n{} := by sorry\n", prefix.trim_end(), signature.trim());
+    let split = split_lean_source(&source, &[]);
+    let attested = splitter::find_decl_shard_index(&split.shards, name)
+        .and_then(|found| found.with_context(|| format!("`{name}` is not declared")))
+        .and_then(|i| {
+            let shard = &split.shards[i];
+            confirm_decl_identity_with_budget(&source, shard, project_dir, &file, true, None)
+        })
+        .with_context(|| cuts_rejected("identity"))?;
+
+    let replay = |store: &mut TurboStore, env: &str, items: &[(String, String, String)]| {
+        replay_untrusted_cuts_audited(store, toolchain, lean_path, env_vars, lean_bin, env, items)
+    };
+    let item = |(label, source): &(String, String)| {
+        let key = untrusted_cut_store_key(toolchain, &imports, prefix, label, source);
+        (label.clone(), key, source.clone())
+    };
+    let keyed: Vec<_> = shards.iter().map(item).collect();
+    let (hits, _) = replay(store, prefix, &keyed).with_context(|| cuts_rejected("shard replay"))?;
+
+    let stub = format!("{} := sorry", signature.trim_end());
+    let reply = crate::zygote::probe_stub_decl_types_via_zygote(
+        store,
+        toolchain,
+        lean_path,
+        env_vars,
+        lean_bin,
+        &chain,
+        &stub,
+        &[],
+    )
+    .with_context(|| cuts_rejected("identity pin"))?;
+    anyhow::ensure!(
+        reply.import_ok && reply.ok,
+        "{}: the original statement does not elaborate beside the shards: {}",
+        cuts_rejected("identity pin"),
+        reply.errors.join("; ")
+    );
+    let expected = [(attested.decl_name, attested.kernel_type_hash.clone())];
+    crate::zygote::verify_attested_decl_types(&reply.decl_types, &expected)
+        .with_context(|| cuts_rejected("identity pin"))?;
+
+    replay(store, &chain, &[discharge]).with_context(|| cuts_rejected("discharge"))?;
+    Ok(UntrustedCutsVerdict {
+        shards_verified: shards.len(),
+        hits,
+        original_kernel_type_hash: attested.kernel_type_hash,
+    })
 }

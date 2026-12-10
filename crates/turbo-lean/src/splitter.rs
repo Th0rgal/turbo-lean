@@ -4556,7 +4556,7 @@ pub(crate) fn source_may_read_host_state(src: &str) -> bool {
 /// Top-level command keywords that begin a new command chunk at column 0. A column-0 line that does
 /// not start with one of these is treated as a continuation of the previous chunk (fail closed: a
 /// continuation can never escape the block whose body it belongs to).
-const COMMAND_START_WORDS: &[&str] = &[
+pub(crate) const COMMAND_START_WORDS: &[&str] = &[
     "def", "theorem", "lemma", "abbrev", "instance", "opaque", "axiom", "example", "structure",
     "class", "inductive", "coinductive", "mutual", "private", "public", "protected", "noncomputable",
     "partial", "unsafe", "meta", "scoped", "local", "nonrec", "open", "namespace", "section", "end",
@@ -11381,6 +11381,55 @@ pub fn fission_theorem_have_blocks(decl_source: &str, decl_name: &str) -> Vec<Fi
     });
 
     sub_shards
+}
+
+/// Declared name and by-name argument names of `theorem <name> <binders> : <goal>` (no `:=`):
+/// the names that explicit, implicit and strict-implicit binder groups bind, in order, and none
+/// for an instance group, which an application fills by synthesis. `None` when the header is not
+/// a `theorem` or `lemma` with a top-level `:` after its binders, or a binder cannot be passed
+/// by name (`_`, a dotted or repeated name, a group that is not a name list), so a caller that
+/// applies another theorem by name (`(a := a)`) refuses the signature instead of guessing.
+pub(crate) fn theorem_signature_arg_names(signature: &str) -> Option<(String, Vec<String>)> {
+    let clean = strip_lean_comments(signature);
+    let header = strip_decl_prefixes(&clean);
+    let after_keyword = ["theorem", "lemma"].into_iter().find_map(|keyword| {
+        let rest = header.strip_prefix(keyword)?;
+        rest.starts_with(char::is_whitespace).then_some(rest)
+    })?;
+    let (name, mut rest) = take_leading_lean_ident(after_keyword.trim_start())?;
+    let mut names: Vec<String> = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.starts_with(':') && !rest.starts_with(":=") {
+            return Some((name.to_string(), names));
+        }
+        let open = rest.chars().next()?;
+        let close = match open {
+            '(' => ")",
+            '{' => "}",
+            '[' => "]",
+            '⦃' => "⦄",
+            _ => return None,
+        };
+        let (inner_end, group_end) =
+            scan_balanced_binder_group_end(rest, 0, &open.to_string(), close)?;
+        let mut inner = rest[open.len_utf8()..inner_end].trim_start();
+        rest = &rest[group_end..];
+        if open == '[' {
+            continue;
+        }
+        let before = names.len();
+        while let Some((ident, after)) = take_leading_lean_ident(inner) {
+            if ident == "_" || ident.contains('.') || names.iter().any(|seen| seen == ident) {
+                return None;
+            }
+            names.push(ident.to_string());
+            inner = after.trim_start();
+        }
+        if names.len() == before || !(inner.is_empty() || inner.starts_with(':')) {
+            return None;
+        }
+    }
 }
 
 /// Audit Lean source for Tier 1 constant shadowing (`shadowed_constants`) and Tier 2 advisory

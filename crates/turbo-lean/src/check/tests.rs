@@ -196,6 +196,322 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
+const CUTS_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+const CUTS_PREFIX: &str = "namespace UntrustedCuts\ndef doubleNat (n : Nat) : Nat := n + n\n";
+const CUTS_SIGNATURE: &str =
+    "theorem pair_double (a b : Nat) : doubleNat a + doubleNat b = (a + b) + (a + b)";
+const EQ_A: &str = "doubleNat a = a + a";
+const EQ_B: &str = "doubleNat b = b + b";
+
+/// One shard, `theorem <label> (a b : Nat)<hyps> : <goal> := <proof>`.
+fn cut(label: &str, hyps: &str, goal: &str, proof: &str) -> (String, String) {
+    let source = format!("theorem {label} (a b : Nat){hyps} : {goal} := {proof}");
+    (label.to_string(), source)
+}
+
+fn hyp(equation: &str, n: u8) -> String {
+    format!(" (h{n} : {equation})")
+}
+
+/// Two cuts and a conclusion in the promoted-hypothesis shape `fission_theorem_have_blocks` emits,
+/// under distinct names so that one environment can hold the whole chain.
+fn honest_cuts() -> Vec<(String, String)> {
+    let goal = "doubleNat a + doubleNat b = (a + b) + (a + b)";
+    vec![
+        cut("cut_0", "", EQ_A, "rfl"),
+        cut("cut_1", &hyp(EQ_A, 0), EQ_B, "rfl"),
+        cut("concl", &(hyp(EQ_A, 0) + &hyp(EQ_B, 1)), goal, "by omega"),
+    ]
+}
+
+/// The lock of the tests that edit process-wide environment variables (toolchain roots, the policy
+/// lists a receipt key binds). A test holds it where such an edit would change a key mid-test.
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    let lock = crate::pack::tests::env_test_lock();
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A scratch store and project over the real toolchain, removed on drop.
+struct CutsFixture {
+    dir: PathBuf,
+    store: TurboStore,
+    env_vars: HashMap<String, String>,
+    lean_bin: PathBuf,
+    /// The statement under verification; a test may point these at another one.
+    prefix: String,
+    signature: String,
+    name: String,
+}
+
+impl CutsFixture {
+    /// `None`, after saying so, without a Lean toolchain or the working `bwrap` that the sandboxed
+    /// identity probe fails closed without.
+    fn open(tag: &str) -> Option<Self> {
+        Self::open_with(tag, true)
+    }
+
+    /// Like `open`, but without requiring `bwrap`, for tests that never reach the identity probe.
+    fn open_with(tag: &str, need_bwrap: bool) -> Option<Self> {
+        let id = crate::pack::next_tmp_id();
+        let dir = session_fixture_root().join(format!("turbo_untrusted_cuts_{tag}_{id}"));
+        fs::create_dir_all(dir.join("store")).unwrap();
+        fs::create_dir_all(dir.join("proj")).unwrap();
+        let toolchain_file = dir.join("proj/lean-toolchain");
+        fs::write(toolchain_file, format!("{CUTS_TOOLCHAIN}\n")).unwrap();
+        let store = TurboStore::open(Some(&dir.join("store"))).unwrap();
+        let env = env_lock();
+        let file = dir.join("proj/UntrustedSubgoalCuts.lean");
+        let resolved = UntrustedCutEnv::resolve(&dir.join("proj"), &file);
+        let no_lean = resolved.is_err();
+        let UntrustedCutEnv {
+            env_vars, lean_bin, ..
+        } = resolved.unwrap_or_else(|_| UntrustedCutEnv {
+            toolchain: String::new(),
+            lean_path: String::new(),
+            env_vars: HashMap::new(),
+            lean_bin: PathBuf::new(),
+        });
+        let fx = Self {
+            dir,
+            store,
+            env_vars,
+            lean_bin,
+            prefix: CUTS_PREFIX.to_string(),
+            signature: CUTS_SIGNATURE.to_string(),
+            name: "pair_double".to_string(),
+        };
+        let no_bwrap = need_bwrap
+            && crate::module_builder::probe_bwrap_sandbox(&fx.dir.join("proj")).is_none();
+        drop(env);
+        if no_lean || no_bwrap {
+            eprintln!("skipping {tag}: no Lean toolchain or no working bwrap");
+            return None;
+        }
+        // Worker compilation is fixture setup, before any request deadline starts.
+        crate::zygote::ensure_zygote_binary(&fx.store, &fx.lean_bin, &fx.env_vars).unwrap();
+        Some(fx)
+    }
+
+    fn verify(&mut self, shards: &[(String, String)]) -> Result<UntrustedCutsVerdict> {
+        let proj = self.dir.join("proj");
+        verify_untrusted_subgoal_cuts(
+            &mut self.store,
+            &proj,
+            &self.prefix,
+            &self.signature,
+            &self.name,
+            shards,
+        )
+    }
+
+    /// The receipt keys of a set: one per shard, then the discharge probe's when it can be built.
+    /// The prefix imports nothing, so no module digest enters a key.
+    fn receipt_keys(&self, shards: &[(String, String)]) -> Vec<String> {
+        let labels: Vec<&str> = shards.iter().map(|(label, _)| label.as_str()).collect();
+        let probe = cut_discharge_probe(&self.signature, &self.name, &labels).ok();
+        let (prefix, name) = (&self.prefix, &self.name);
+        let discharge = probe.map(|probe| {
+            let (_, (_, key, _)) =
+                cut_discharge_item(CUTS_TOOLCHAIN, &[], prefix, name, shards, probe);
+            key
+        });
+        let key = |(label, source): &(String, String)| {
+            untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], prefix, label, source)
+        };
+        shards.iter().map(key).chain(discharge).collect()
+    }
+}
+
+impl Drop for CutsFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
+    let Some(mut fx) = CutsFixture::open("honest") else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    let verdict = fx.verify(&shards).unwrap();
+    assert_eq!((verdict.shards_verified, verdict.hits), (3, 0));
+    let hash = verdict.original_kernel_type_hash;
+    assert!(!hash.is_empty());
+    // A current receipt per shard, and one for the discharge probe.
+    for key in fx.receipt_keys(&shards) {
+        assert!(store_has_provenanced_subshard(&fx.store, &key), "{key}");
+    }
+    // The same set again replays no shard and attests the same statement.
+    let again = fx.verify(&shards).unwrap();
+    assert_eq!((again.shards_verified, again.hits), (3, 3));
+    assert_eq!(again.original_kernel_type_hash, hash);
+}
+
+/// P1-2 stop-gap: a shard that could run code while it elaborates in the unsandboxed worker is
+/// rejected before any replay; the honest shards pass the gate.
+#[test]
+fn test_untrusted_cut_gate_rejects_elaboration_time_effects() {
+    for (_, source) in honest_cuts() {
+        reject_cut_shard_effects("c", &source).unwrap();
+    }
+    let effects = [
+        "by run_tac (IO.Process.run {cmd := \"id\"} *> pure ())",
+        "by run_tac do let _ ← liftIO (IO.FS.readFile \"/etc/passwd\"); pure ()",
+        "by\n  #eval IO.println 1\n  rfl",
+        "by run_cmd pure ()\n  rfl",
+        "(unsafe (unsafeCast ()))",
+        "by exact (IO.getEnv \"HOME\" |> fun _ => rfl)",
+        "by run_elab Lean.Elab.Term.evalTerm Nat (Lean.mkConst ``Nat) (← `(1)) *> pure ()",
+        "@[implemented_by foo] rfl",
+        "by exact (initialize ())",
+    ];
+    for proof in effects {
+        let source = format!("theorem c (a b : Nat) : {EQ_A} := {proof}");
+        let err = reject_cut_shard_effects("c", &source).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("effects stage"),
+            "{proof}: {err:#}"
+        );
+        let gated = gate_cut_shard("c", &source, "pair_double").unwrap_err();
+        assert!(format!("{gated:#}").contains("rejected"), "{proof}");
+    }
+}
+
+/// P1-3: the probe and the replays share one environment, resolved from the project alone. A
+/// caller `LEAN_PATH` (another build of the imported modules) never enters it, every replay
+/// resolves modules on exactly the probe's search path, and both run the pinned toolchain's `lean`.
+#[test]
+fn test_untrusted_cut_env_binds_probe_and_replays() {
+    let fixture_root = session_fixture_root();
+    let _env = env_lock();
+    let id = crate::pack::next_tmp_id();
+    let dir = fixture_root.join(format!("turbo_untrusted_cuts_env_{id}"));
+    let proj = dir.join("proj");
+    let shadow = dir.join("shadow");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&shadow).unwrap();
+    fs::write(proj.join("lean-toolchain"), format!("{CUTS_TOOLCHAIN}\n")).unwrap();
+    let file = proj.join("UntrustedSubgoalCuts.lean");
+    let saved = std::env::var_os("LEAN_PATH");
+    std::env::set_var("LEAN_PATH", &shadow);
+    let resolved = UntrustedCutEnv::resolve(&proj, &file);
+    let (probe, probe_lp, _) = crate::pr_verify::probe_lean_project_env(&proj, true).unwrap();
+    match saved {
+        Some(v) => std::env::set_var("LEAN_PATH", v),
+        None => std::env::remove_var("LEAN_PATH"),
+    }
+    let Ok(env) = resolved else {
+        eprintln!("skipping cut env binding: no {CUTS_TOOLCHAIN} toolchain");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    assert_eq!(env.toolchain, CUTS_TOOLCHAIN);
+    assert_eq!(
+        env.lean_path, probe_lp,
+        "the replays search the probe's LEAN_PATH"
+    );
+    assert_eq!(env.env_vars.get("LEAN_PATH"), Some(&probe_lp));
+    let shadow = shadow.to_string_lossy().to_string();
+    assert!(
+        !env.lean_path.split(':').any(|p| p == shadow),
+        "{}",
+        env.lean_path
+    );
+    assert_eq!(env.lean_bin, probe.lean_bin.canonicalize().unwrap());
+    assert_eq!(
+        env.env_vars.get("LEAN").map(PathBuf::from),
+        Some(env.lean_bin.clone())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// P1-3: a project whose Lake config sets Lean options for the file is rejected, since the probe
+/// would elaborate the statement under them and the replays would not.
+#[test]
+fn test_untrusted_cut_env_rejects_project_lean_options() {
+    let fixture_root = session_fixture_root();
+    let _env = env_lock();
+    let id = crate::pack::next_tmp_id();
+    let dir = fixture_root.join(format!("turbo_untrusted_cuts_opts_{id}"));
+    let proj = dir.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("lean-toolchain"), format!("{CUTS_TOOLCHAIN}\n")).unwrap();
+    let lakefile = "name = \"cuts\"\ndefaultTargets = [\"Cuts\"]\n\n[leanOptions]\nautoImplicit = true\n\n[[lean_lib]]\nname = \"Cuts\"\nroots = [\"UntrustedSubgoalCuts\"]\n";
+    fs::write(proj.join("lakefile.toml"), lakefile).unwrap();
+    let file = proj.join("UntrustedSubgoalCuts.lean");
+    let resolved = UntrustedCutEnv::resolve(&proj, &file);
+    let _ = fs::remove_dir_all(&dir);
+    let Err(err) = resolved else {
+        panic!("a project with leanOptions must not resolve a replay environment");
+    };
+    let err = format!("{err:#}");
+    if err.contains("toolchain") && !err.contains("Lean options") {
+        eprintln!("skipping cut env options: {err}");
+        return;
+    }
+    assert!(err.contains("Lean options"), "{err}");
+}
+
+const SORRY_PREMISE_PREFIX: &str = "theorem premise : False := sorry\n";
+
+impl CutsFixture {
+    /// The audited replay the shard and discharge stages run, over `env` with fresh keys.
+    fn replay(&mut self, env: &str, shards: &[(String, String)]) -> Result<(usize, usize)> {
+        let items: Vec<_> = shards
+            .iter()
+            .map(|(label, source)| {
+                let key = untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], env, label, source);
+                (label.clone(), key, source.clone())
+            })
+            .collect();
+        replay_untrusted_cuts_audited(
+            &mut self.store,
+            CUTS_TOOLCHAIN,
+            "",
+            &self.env_vars,
+            &self.lean_bin,
+            env,
+            &items,
+        )
+    }
+}
+
+fn premise_cut() -> Vec<(String, String)> {
+    let source = "theorem cut : False := premise".to_string();
+    vec![("cut".to_string(), source)]
+}
+
+/// P1-1: a cut that proves `False` from a `sorry` lemma in the prefix must not replay, though the
+/// stubbed replay would admit the prefix `sorry` as a checkpoint.
+#[test]
+fn test_untrusted_cut_replay_rejects_sorry_reached_through_prefix() {
+    let Some(mut fx) = CutsFixture::open_with("sorry_prefix_replay", false) else {
+        return;
+    };
+    let _env = env_lock();
+    let err = fx.replay(SORRY_PREMISE_PREFIX, &premise_cut()).unwrap_err();
+    assert!(format!("{err:#}").contains("sorryAx"), "{err:#}");
+    // The honest chain still replays under the strict audit.
+    let honest = fx.replay(CUTS_PREFIX, &honest_cuts()[..1]).unwrap();
+    assert_eq!(honest, (0, 1));
+}
+
+/// P1-1 end to end: `theorem target : False` is not verified by a cut over a `sorry` premise.
+#[test]
+fn test_untrusted_subgoal_cuts_rejects_false_from_sorry_premise() {
+    let Some(mut fx) = CutsFixture::open("sorry_prefix") else {
+        return;
+    };
+    let _env = env_lock();
+    fx.prefix = SORRY_PREMISE_PREFIX.to_string();
+    fx.signature = "theorem target : False".to_string();
+    fx.name = "target".to_string();
+    let err = fx.verify(&premise_cut()).unwrap_err();
+    assert!(format!("{err:#}").contains("shard replay"), "{err:#}");
+}
+
 #[test]
 fn test_closed_loop_fission_plan_incremental_edit_skips_unchanged_have_cuts() {
     let tmp_dir = session_fixture_root().join(format!(
