@@ -481,4 +481,76 @@ def mutant3TruncatedCasProofBlob : ByteArray :=
 #guard verifyCasProofBlob validCasEnv validPinnedKernelType mutant3WrongTypeCasProofBlob == false
 #guard verifyCasProofBlob validCasEnv validPinnedKernelType mutant3TruncatedCasProofBlob == false
 
+/-! ## Two-Sided Mutant Regression Theorems (kernel-checked by `decide`)
+    Each theorem pairs a buggy verifier that omits some checks with inputs that only those checks reject: the
+    buggy verifier admits each input and the real verifier rejects it. -/
+
+/-- Mutant 1 verifier (macro spoofing): `verifyHeaderPin` without its `eraseAnnotations` round-trip equality,
+    the only test that compares the kernel type `kType` with the surface AST. -/
+def mutantVerifyHeaderPinSkipRoundTrip (surf : SurfaceSig) (kType : Expr) : Bool :=
+  !surf.declName.isEmpty &&
+  decide (shadowedBindersCount surf = 0) &&
+  checkNoShadowedConsts surf.globalConsts surf.boundNames kType
+
+/-- Kill Mutant 1: the round-trip-blind verifier admits the macro-spoofed kernel type `.sort .zero` against the
+    pinned `∀ (x : Sort 0), Sort 0` surface, and `verifyHeaderPin` rejects it. -/
+theorem mutant_header_pin_skip_round_trip_killed :
+    mutantVerifyHeaderPinSkipRoundTrip validPinnedSurfaceSig mutant1MacroSpoofedKernelType = true ∧
+    verifyHeaderPin validPinnedSurfaceSig mutant1MacroSpoofedKernelType = false := by
+  exact ⟨by decide, by decide⟩
+
+/-- Binder-only shadow surface: `"Nat.add"` is both a global constant and a local binder name, while neither
+    `coreAst` nor the kernel type mentions a constant, so only the binder summand of `shadowedBindersCount` fires. -/
+def mutant2BinderOnlySurfaceSig : SurfaceSig :=
+  { declName := "thm_binder_only"
+    coreAst := validPinnedKernelType
+    explicitText := renderExplicitAST validPinnedKernelType
+    globalConsts := ["Nat.add"]
+    boundNames := ["Nat.add"]
+    annotationSpanCount := 0 }
+
+/-- Mutant 2 verifier (binder shadowing): `verifyHeaderPin` whose shadow count drops the binder summand of
+    `shadowedBindersCount` and keeps only the constant-occurrence summand. -/
+def mutantVerifyHeaderPinSkipBinderCount (surf : SurfaceSig) (kType : Expr) : Bool :=
+  !surf.declName.isEmpty &&
+  decide (countShadowedOrUnresolvedConsts surf.globalConsts surf.boundNames surf.coreAst = 0) &&
+  checkNoShadowedConsts surf.globalConsts surf.boundNames kType &&
+  decide (eraseAnnotations (reparseExplicit (ppExplicit kType)) = eraseAnnotations surf)
+
+/-- Kill Mutant 2: the binder-blind verifier admits `mutant2BinderOnlySurfaceSig`, and `verifyHeaderPin`
+    rejects it. -/
+theorem mutant_header_pin_skip_binder_count_killed :
+    mutantVerifyHeaderPinSkipBinderCount mutant2BinderOnlySurfaceSig validPinnedKernelType = true ∧
+    verifyHeaderPin mutant2BinderOnlySurfaceSig validPinnedKernelType = false := by
+  exact ⟨by decide, by decide⟩
+
+/-- The valid `LNIR_EXPR_V1` blob with its first magic byte changed (`0x4C` to `0x58`): only the magic check
+    of `decodeExprBlob` rejects it. -/
+def mutant3WrongMagicCasProofBlob : ByteArray :=
+  ByteArray.mk (validCasProofBlob.data.set! 0 0x58)
+
+/-- The valid `LNIR_EXPR_V1` blob with one trailing byte appended: only the exact-consumption check of
+    `decodeExprBlob` rejects it. -/
+def mutant3TrailingBytesCasProofBlob : ByteArray :=
+  ByteArray.mk (validCasProofBlob.data.push 0xFF)
+
+/-- Mutant 3 verifier (corrupted CAS blob): `verifyCasProofBlob` that decodes the expression stream at byte
+    offset 4 without the size, `"LNE1"` magic and exact-consumption checks of `decodeExprBlob`. -/
+def mutantVerifyCasSkipDecodeChecks (env : Env) (expectedType : Expr) (blob : ByteArray) : Bool :=
+  match decodeOleanExpr 64 blob 4 with
+  | none => false
+  | some (proofTerm, _) =>
+    match inferType 64 env [] expectedType, inferType 64 env [] proofTerm with
+    | some (.sort _), some prfTy => isDefEq 64 env prfTy expectedType
+    | _, _ => false
+
+/-- Kill Mutant 3: the decode-check-blind verifier admits both the wrong-magic and the trailing-byte blob, and
+    `verifyCasProofBlob` rejects both. -/
+theorem mutant_cas_skip_decode_checks_killed :
+    mutantVerifyCasSkipDecodeChecks validCasEnv validPinnedKernelType mutant3WrongMagicCasProofBlob = true ∧
+    verifyCasProofBlob validCasEnv validPinnedKernelType mutant3WrongMagicCasProofBlob = false ∧
+    mutantVerifyCasSkipDecodeChecks validCasEnv validPinnedKernelType mutant3TrailingBytesCasProofBlob = true ∧
+    verifyCasProofBlob validCasEnv validPinnedKernelType mutant3TrailingBytesCasProofBlob = false := by
+  exact ⟨by decide, by decide, by decide, by decide⟩
+
 end TurboLean.ElabAudit

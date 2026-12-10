@@ -48,6 +48,9 @@ def auditedTheoremNames : List Name :=
   , ``TurboLean.ElabAudit.cas_proof_replay_sound
   , ``TurboLean.ElabAudit.replayCASProofBlob_sound
   , ``TurboLean.ElabAudit.replayPinnedCASDecl_sound
+  , ``TurboLean.ElabAudit.mutant_header_pin_skip_round_trip_killed
+  , ``TurboLean.ElabAudit.mutant_header_pin_skip_binder_count_killed
+  , ``TurboLean.ElabAudit.mutant_cas_skip_decode_checks_killed
   , ``TurboLean.Proofs.conLeche_verify_decl_sound_bridge
   , ``TurboLean.Proofs.olean_mmap_bridge_sound_bridge
   , ``TurboLean.Proofs.kernel_conLeche_olean_mmap_bridge_sound_bridge
@@ -71,7 +74,7 @@ def auditedTheoremNames : List Name :=
   , ``TurboLean.Proofs.provedRuns_mutant_ignore_twins_killed_bridge
   ]
 
-#guard auditedTheoremNames.length == 39
+#guard auditedTheoremNames.length == 42
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
@@ -137,7 +140,7 @@ elab "#verify_turbo_lean_axioms" : command => do
 #verify_turbo_lean_axioms
 
 #guard verifiedAxiomAuditReport.passed == true
-#guard verifiedAxiomAuditReport.theoremsAudited == 39
+#guard verifiedAxiomAuditReport.theoremsAudited == 42
 #guard verifiedAxiomAuditReport.forbiddenAxiomsFound.isEmpty
 
 end TurboLean.Proofs
