@@ -1759,14 +1759,55 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
 
 def nestedContainerAllowlist : Array Name := #[``List, ``Array, ``Option, ``Prod]
 
-/-- A project inductive the nested-inductive translation treats like `Option` or `Prod`: safe,
-non-indexed, a single non-recursive type that is not itself nested (e.g. `Alt (Code : Type)` with
-a `body : Code` field). The kernel still checks positivity of the auxiliary types it builds. -/
-def plainNestedContainer (env : Environment) (c : Name) : Bool :=
-  match env.find? c with
-  | some (.inductInfo cv) =>
-      !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1
+/-- `Type`, the only sort a plain container's parameters and result may have. -/
+def plainContainerSort : Expr := .sort (.succ .zero)
+
+/-- The first `n` binders of `e` all have type `Type`, and what follows is `Type`. -/
+def plainContainerParamsOk : Nat → Expr → Bool
+  | 0, b => b == plainContainerSort
+  | n + 1, .forallE _ d b _ => d == plainContainerSort && plainContainerParamsOk n b
+  | _, _ => false
+
+mutual
+/-- A container the nested-inductive translation treats like `Option` or `Prod`: a safe,
+monomorphic (no universe parameters), non-indexed, single, non-recursive, non-nested inductive in
+`Type` whose parameters all have type `Type` (e.g. `Alt (Code : Type)`), and whose constructor
+fields are each closed, a parameter, or an allowlisted or plain container applied to such fields.
+No field may mention a parameter under a binder (function domains, lambdas) or depend on an earlier
+field, so a plain wrapper can never smuggle in a recursive or indexed container. `fuel` bounds the
+walk through plain containers. The kernel still checks positivity of the auxiliary types. -/
+partial def plainNestedContainer (env : Environment) (c : Name) (fuel : Nat := 4) : Bool :=
+  match fuel, env.find? c with
+  | fuel + 1, some (.inductInfo cv) =>
+      !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1 &&
+        cv.levelParams.isEmpty && cv.numParams > 0 && plainContainerParamsOk cv.numParams cv.type &&
+        cv.ctors.all fun ctor => match env.find? ctor with
+          | some ci => plainCtorFieldsOk env cv.numParams fuel 0 ci.type
+          | none => false
+  | _, _ => false
+
+/-- Constructor telescope of a plain container: binders at positions `≥ numParams` are fields. -/
+partial def plainCtorFieldsOk (env : Environment) (numParams fuel : Nat) (i : Nat) : Expr → Bool
+  | .forallE _ d b _ =>
+      (i < numParams || plainFieldOk env numParams fuel i d) &&
+        plainCtorFieldsOk env numParams fuel (i + 1) b
+  | _ => true
+
+/-- A field type at binder position `i`: closed, a parameter (`bvar j` with `i - 1 - j <
+numParams`), or an allowlisted/plain container applied to such fields. -/
+partial def plainFieldOk (env : Environment) (numParams fuel : Nat) (i : Nat) (e : Expr) : Bool :=
+  if !e.hasLooseBVars then true else
+  match e with
+  | .bvar j => j + numParams ≥ i
+  | .mdata _ b => plainFieldOk env numParams fuel i b
+  | .app .. =>
+    match e.getAppFn with
+    | .const h _ =>
+      (nestedContainerAllowlist.contains h || plainNestedContainer env h fuel) &&
+        e.getAppArgs.all (plainFieldOk env numParams fuel i)
+    | _ => false
   | _ => false
+end
 
 partial def nestedOccurrencesAllowed (env : Environment) (selfNames : List Name) (e : Expr) : Bool :=
   let mentionsSelf (x : Expr) : Bool := (x.find? fun y => y.isConst && selfNames.contains y.constName!).isSome
@@ -1782,6 +1823,7 @@ partial def nestedOccurrencesAllowed (env : Environment) (selfNames : List Name)
           || plainNestedContainer env c
       | _ => !args.any mentionsSelf
     headOk && args.all (nestedOccurrencesAllowed env selfNames)
+  | .letE .. | .proj .. => !mentionsSelf e
   | _ => true
 
 def nestedInductiveAllowed (env : Environment) (iVal : InductiveVal) : Bool :=

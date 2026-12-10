@@ -2,60 +2,71 @@ import Lean
 import TurboLean.ZygoteWorker
 
 /-!
-# Kernel-gate regression tests: nested inductives through project containers
+# Kernel-gate regression tests: nested inductives through plain containers
 
 `nestedInductiveAllowed` admits nesting through `List`/`Array`/`Option`/`Prod` and through a
-`plainNestedContainer`: a safe, non-indexed, single, non-recursive, non-nested project
-inductive (lean-native's `LNIR0.Alt (Code : Type)` shape). Everything else stays rejected.
+`plainNestedContainer` (lean-native's `LNIR0.Alt (Code : Type)` shape). The checks below are on
+containers only, so this module defines no inductive the gate rejects.
 -/
 
 namespace TurboLean.Tests.NestedContainerTests
 
 open Lean TurboLean.ZygoteWorker
 
+/-- Plain: fields closed, a parameter, or an allowlisted container of them. -/
 inductive Alt (C : Type) where
-  | ctorAlt (tag : Nat) (body : C)
-  | litAlt (body : C)
+  | ctorAlt (tag : Nat) (binds : List (Nat × Nat)) (body : C)
+  | litAlt (body : C) (extra : Option C)
 
-/-- Nested through a plain container inside `List` (the `LNIR0.Code` shape): admitted. -/
+/-- Plain through another plain container. -/
+inductive Outer (C : Type) where
+  | mk (a : Alt C) (n : Nat)
+
+/-- Nested through `List (Alt Code)` (the `LNIR0.Code` shape): admitted. -/
 inductive Code where
   | ret
   | cases (alts : List (Alt Code)) (default? : Option Code)
 
-/-- A recursive container is not plain. -/
+/-- Recursive: not plain. -/
 inductive Tree (C : Type) where
   | leaf (c : C)
   | node (l r : Tree C)
 
-/-- Nested through a recursive container: rejected. -/
-inductive ViaTree where
-  | mk (t : Tree ViaTree)
+/-- A wrapper around a recursive container: not plain (no smuggling through a wrapper). -/
+inductive Box (C : Type) where
+  | mk (t : Tree C)
 
-/-- An indexed container is not plain. -/
+/-- Indexed: not plain. -/
 inductive Vec (C : Type) : Nat → Type where
   | nil : Vec C 0
   | cons {n : Nat} (c : C) (v : Vec C n) : Vec C (n + 1)
 
-/-- A container that is itself nested is not plain. -/
-inductive Wrap (C : Type) where
+/-- A parameter in a function domain: not plain. -/
+inductive Neg (C : Type) where
+  | mk (f : C → Nat)
+
+/-- A parameter under a function codomain: not plain. -/
+inductive Fn (C : Type) where
+  | mk (f : Nat → C)
+
+/-- Universe-polymorphic: not plain. -/
+inductive Poly (C : Type u) where
   | mk (c : C)
+
+/-- A dependent field: not plain. -/
+inductive Dep (C : Type) where
+  | mk (n : Nat) (v : Vec C n)
 
 def checkNestedContainers : CoreM Unit := do
   let env ← getEnv
-  let allowed (n : Name) : Bool := match env.find? n with
-    | some (.inductInfo v) => v.isNested && nestedInductiveAllowed env v
-    | _ => false
-  let nested (n : Name) : Bool := match env.find? n with
-    | some (.inductInfo v) => v.isNested
-    | _ => false
-  unless plainNestedContainer env ``Alt do throwError "Alt must be a plain container"
-  unless plainNestedContainer env ``Wrap do throwError "Wrap must be a plain container"
-  if plainNestedContainer env ``Tree then throwError "recursive Tree must not be plain"
-  if plainNestedContainer env ``Vec then throwError "indexed Vec must not be plain"
-  if plainNestedContainer env ``Code then throwError "nested Code must not be plain"
-  unless allowed ``Code do throwError "Code (nested through List (Alt Code)) must be admitted"
-  unless nested ``ViaTree && !allowed ``ViaTree do throwError "ViaTree must be rejected"
-  IO.println "[NestedContainerTests] plain containers admitted; recursive/indexed/nested rejected"
+  for n in [``Alt, ``Outer] do
+    unless plainNestedContainer env n do throwError s!"{n} must be a plain container"
+  for n in [``Tree, ``Box, ``Vec, ``Neg, ``Fn, ``Poly, ``Dep, ``Code, ``Sigma, ``Subtype, ``ULift] do
+    if plainNestedContainer env n then throwError s!"{n} must not be a plain container"
+  let some (.inductInfo v) := env.find? ``Code | throwError "Code missing"
+  unless v.isNested && nestedInductiveAllowed env v do
+    throwError "Code (nested through List (Alt Code)) must be admitted"
+  IO.println "[NestedContainerTests] plain containers admitted; recursive/indexed/wrapped/binder/polymorphic rejected"
 
 #eval checkNestedContainers
 
