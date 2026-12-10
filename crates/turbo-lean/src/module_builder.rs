@@ -32,6 +32,8 @@ mod host_effects;
 pub(crate) use self::host_effects::*;
 mod publish;
 pub use self::publish::*;
+mod dep_cone;
+pub use self::dep_cone::*;
 #[cfg(test)]
 #[path = "../tests/support/lean_options.rs"]
 pub(crate) mod option_cases;
@@ -293,6 +295,259 @@ mod tests {
 
         set_trust("");
         assert_eq!(crate::splitter::current_kernel_policy_digest(), default_digest);
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Dependency cones end to end without the network: a trusted build of a git-pinned
+    /// dependency publishes it as a cone, a fresh untrusted consumer installs the cone and builds
+    /// its root module without compiling or replaying the dependency; a damaged cone, or one that
+    /// cannot be materialized, is never trusted.
+    #[test]
+    fn test_dep_cone_publish_install_and_untrusted_build() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct ResetConeRoot;
+        impl Drop for ResetConeRoot {
+            fn drop(&mut self) {
+                set_dep_cone_store_root(None);
+            }
+        }
+        let _reset = ResetConeRoot;
+        set_dep_cone_store_root(None);
+        let dir = make_temp_test_dir("dep_cone_e2e");
+        let (proj, dep) = make_git_pinned_lint_dep_project(
+            &dir,
+            &[
+                ("ConeA", "def coneSeedA : Nat := 4141\n"),
+                (
+                    "ConeB",
+                    "import DepLint.ConeA\ntheorem coneSeedB : coneSeedA + 1 = 4142 := rfl\n",
+                ),
+            ],
+        )?;
+        fs::write(proj.join("App.lean"), "import App.Use\n")?;
+        fs::write(
+            proj.join("App/Use.lean"),
+            "import DepLint.ConeB\ntheorem use : coneSeedA = 4141 := rfl\n",
+        )?;
+        let dep_lib = dep.join(".lake/build/lib/lean");
+
+        // Producer: a trusted build compiles and audits the dependency, then publishes it.
+        let mut producer = TurboStore::open(Some(&dir.join("producer")))?;
+        build_project_modules_native(&mut producer, &proj, &[], "trusted", 1, false, true, None)?;
+        let cfg = resolve_project_config(&proj)?;
+        let keys = dep_cone_keys(&cfg);
+        assert_eq!(keys.len(), 1, "the git-pinned dependency has a cone key");
+        let key = keys.values().next().unwrap().clone();
+        assert_eq!(key.package, "dep_lint");
+        let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+        let pubs = collect_dep_cone_publications(&producer, &cfg, &dag)?;
+        let mut published: Vec<&str> = pubs.iter().map(|p| p.module.as_str()).collect();
+        published.sort();
+        assert_eq!(published, ["DepLint.ConeA", "DepLint.ConeB"]);
+        assert!(pubs.iter().all(|p| p.key == key.key));
+        assert!(
+            is_dep_cone_entry(&dep_cone_entry_key(&key.key, "DepLint.ConeB"), &key.key, "DepLint.ConeB")
+                && !is_dep_cone_entry(&dep_cone_entry_key(&key.key, "DepLint.ConeB"), &key.key, "DepLint.ConeA")
+        );
+
+        // Transport stand-in: stage the published bytes, as `cache pull` does after BLAKE3 checks.
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage)?;
+        let mut modules = Vec::new();
+        for p in &pubs {
+            let mut files = BTreeMap::new();
+            for (suffix, f, path) in &p.files {
+                let staged = stage.join(&f.blake3);
+                fs::copy(path, &staged)?;
+                files.insert(suffix.clone(), (f.clone(), staged));
+            }
+            let csimp_posture = match &p.csimp_posture {
+                Some(b) => Some(fs::read(producer.ensure_blob_uncompressed(&b.blob_hash)?)?),
+                None => None,
+            };
+            modules.push(DepConeInstallModule {
+                module: p.module.clone(),
+                files,
+                csimp_posture,
+            });
+        }
+
+        // Consumer: a fresh store and no dependency build outputs at all.
+        fs::remove_dir_all(dep.join(".lake"))?;
+        fs::remove_dir_all(proj.join(".lake/build"))?;
+        let consumer_root = dir.join("consumer");
+        let mut consumer = TurboStore::open(Some(&consumer_root))?;
+        set_dep_cone_store_root(Some(&consumer_root));
+        let ucfg = resolve_project_config_with_trust(&proj, true)?;
+        assert_eq!(dep_cone_keys(&ucfg), keys, "both trust domains compute the same key");
+        let rep = install_dep_cones(
+            &mut consumer,
+            &ucfg,
+            BTreeMap::from([(key.key.clone(), modules)]),
+            &["untrusted:ci"],
+        )?;
+        assert_eq!((rep.cones, rep.modules, rep.replay_authority_rows), (1, 2, 2), "{rep:?}");
+        assert!(rep.dropped_modules.is_empty());
+
+        // The untrusted DAG takes both dependency modules from the cone, materialized into the
+        // dependency's build directory, and builds no dependency node.
+        let udag = build_module_dag_with_trust(&ucfg, &[], true)?;
+        assert!(udag.nodes.keys().all(|m| m.starts_with("App")), "{:?}", udag.nodes.keys());
+        let ext: Vec<&str> = udag.nodes["App.Use"]
+            .external_olean_deps
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .collect();
+        assert_eq!(ext, ["DepLint.ConeA", "DepLint.ConeB"]);
+        assert!(dep_lib.join("DepLint/ConeB.olean").is_file());
+        let report =
+            build_project_modules_native(&mut consumer, &proj, &[], "untrusted:ci", 1, true, true, None)?;
+        assert!(
+            report.compiled_modules.iter().all(|m| m.starts_with("App")),
+            "{:?}",
+            report.compiled_modules
+        );
+
+        // Bytes in the dependency build directory that differ from the cone are replaced.
+        fs::write(dep_lib.join("DepLint/ConeA.olean"), b"planted")?;
+        build_module_dag_with_trust(&ucfg, &[], true)?;
+        assert_ne!(fs::read(dep_lib.join("DepLint/ConeA.olean"))?, b"planted");
+
+        // A symlinked dependency build directory is never written through: the module would
+        // have to be built, which a cone module never is.
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere)?;
+        fs::remove_dir_all(dep_lib.join("DepLint"))?;
+        std::os::unix::fs::symlink(&elsewhere, dep_lib.join("DepLint"))?;
+        let err = build_module_dag_with_trust(&ucfg, &[], true).expect_err("symlinked build dir");
+        assert!(format!("{err:#}").contains("dependency cone"), "{err:#}");
+        assert!(fs::read_dir(&elsewhere)?.next().is_none(), "nothing written through the symlink");
+        fs::remove_file(dep_lib.join("DepLint"))?;
+
+        // A damaged cone is not used at all: the dependency is built again.
+        let cone_olean = consumer_root
+            .join("dep-cones")
+            .join(&key.key)
+            .join("lib/lean/DepLint/ConeA.olean");
+        let mut perm = fs::metadata(&cone_olean)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(&cone_olean, perm)?;
+        let mut bytes = fs::read(&cone_olean)?;
+        bytes.push(0);
+        fs::write(&cone_olean, &bytes)?;
+        let udag = build_module_dag_with_trust(&ucfg, &[], true)?;
+        assert!(udag.nodes.contains_key("DepLint.ConeA"));
+
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Cost 3 of the dependency-cone design: an untrusted build refuses a dependency library
+    /// with a `needs` custom target (ProofWidgets' `widgetJsAll`), since it cannot run the recipe.
+    /// The trusted producer reuses Lake's outputs of it (built with the recipe), replays them and
+    /// publishes them as a cone; the untrusted consumer then builds without the refusal.
+    #[test]
+    fn test_dep_cone_admits_custom_target_dependency_in_untrusted_build() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct ResetConeRoot;
+        impl Drop for ResetConeRoot {
+            fn drop(&mut self) {
+                set_dep_cone_store_root(None);
+            }
+        }
+        let _reset = ResetConeRoot;
+        set_dep_cone_store_root(None);
+        let dir = make_temp_test_dir("dep_cone_custom_target");
+        let (proj, dep) = make_git_pinned_dep_project(
+            &dir,
+            &[("Widget", "def widgetSeed : Nat := 9157\n")],
+            (
+                "lakefile.lean",
+                "import Lake\nopen Lake DSL\npackage dep_lint\ntarget widgetJsAll pkg : Unit :=\n  pure (.nil)\n@[default_target]\nlean_lib DepLint where\n  needs := #[widgetJsAll]\n",
+            ),
+            &[],
+        )?;
+        fs::write(proj.join("App.lean"), "import App.Use\n")?;
+        fs::write(
+            proj.join("App/Use.lean"),
+            "import DepLint.Widget\ntheorem use : widgetSeed = 9157 := rfl\n",
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        let ucfg = resolve_project_config_with_trust(&proj, true)?;
+        let refusal = format!(
+            "{:#}",
+            build_module_dag_with_trust(&ucfg, &[], true).expect_err("untrusted refuses the recipe")
+        );
+        assert!(refusal.contains("widgetJsAll"), "{refusal}");
+
+        // Producer: Lake builds the dependency (running the recipe), the trusted build reuses and
+        // replays Lake's outputs, and publishes them.
+        let lake = cfg.lean_bin.with_file_name("lake");
+        let st = Command::new(&lake)
+            .args(["build", "DepLint"])
+            .current_dir(&dep)
+            .env_remove("LEAN_PATH")
+            .status()?;
+        anyhow::ensure!(st.success(), "lake build of the dependency failed");
+        let mut producer = TurboStore::open(Some(&dir.join("producer")))?;
+        build_project_modules_native(&mut producer, &proj, &[], "trusted", 1, false, true, None)?;
+        let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+        assert!(
+            dag.nodes["App.Use"]
+                .external_olean_deps
+                .iter()
+                .any(|(m, _)| m == "DepLint.Widget"),
+            "the trusted build reuses Lake's `.olean`"
+        );
+        let pubs = collect_dep_cone_publications(&producer, &cfg, &dag)?;
+        assert_eq!(
+            pubs.iter().map(|p| p.module.as_str()).collect::<Vec<_>>(),
+            ["DepLint.Widget"]
+        );
+        assert!(pubs[0].files.iter().any(|(s, _, _)| s == "trace"), "Lake sidecars travel too");
+        let key = pubs[0].key.clone();
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage)?;
+        let mut files = BTreeMap::new();
+        for (suffix, f, path) in &pubs[0].files {
+            let staged = stage.join(&f.blake3);
+            fs::copy(path, &staged)?;
+            files.insert(suffix.clone(), (f.clone(), staged));
+        }
+
+        // Consumer: fresh store, no dependency build; the untrusted build no longer refuses.
+        fs::remove_dir_all(dep.join(".lake"))?;
+        let consumer_root = dir.join("consumer");
+        let mut consumer = TurboStore::open(Some(&consumer_root))?;
+        set_dep_cone_store_root(Some(&consumer_root));
+        let rep = install_dep_cones(
+            &mut consumer,
+            &ucfg,
+            BTreeMap::from([(
+                key,
+                vec![DepConeInstallModule {
+                    module: "DepLint.Widget".into(),
+                    files,
+                    csimp_posture: None,
+                }],
+            )]),
+            &["untrusted:ci"],
+        )?;
+        assert_eq!(rep.replay_authority_rows, 1, "{rep:?}");
+        let report =
+            build_project_modules_native(&mut consumer, &proj, &[], "untrusted:ci", 1, true, true, None)?;
+        assert!(
+            report.compiled_modules.iter().all(|m| m.starts_with("App")),
+            "{:?}",
+            report.compiled_modules
+        );
+
         unmark_trusted_snapshot_root(&dir);
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);

@@ -4475,6 +4475,8 @@ pub(super) struct DepClosureMemo {
     pub(super) root_mod_memo: HashMap<String, Option<DiscoveredModuleSpec>>,
     pub(super) prebuilt_unit_memo:
         HashMap<(PathBuf, String, bool, bool), Result<Option<(PathBuf, Vec<String>)>, String>>,
+    /// `(module, .olean)` closures of dependency-cone modules (see `dep_cone`).
+    pub(super) dep_cone_closure: HashMap<String, Option<Vec<(String, PathBuf)>>>,
 }
 
 impl DepClosureMemo {
@@ -4495,6 +4497,7 @@ impl DepClosureMemo {
             dep_mod_memo: HashMap::new(),
             root_mod_memo: HashMap::new(),
             prebuilt_unit_memo: HashMap::new(),
+            dep_cone_closure: HashMap::new(),
         }
     }
 

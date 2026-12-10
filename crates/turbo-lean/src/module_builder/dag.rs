@@ -11647,6 +11647,7 @@ pub(super) fn build_module_dag_inner(
         )?;
     }
     let mut dep_closure_memo = DepClosureMemo::new(cfg);
+    let dep_cones = dep_cone_set(cfg);
     loop {
         while let Some((mut spec, requested_c)) = worklist.pop_front() {
             // For a dual-homed non-exe module where another library in the same package declares
@@ -11813,6 +11814,15 @@ pub(super) fn build_module_dag_inner(
                 }
                 continue;
             }
+            // A module a dependency cone holds keeps the cone's bytes: compiling it would replace
+            // the file other importers took from the cone.
+            if !spec.is_root_pkg && dep_cones.owner(&spec.module_name)?.is_some() {
+                anyhow::bail!(
+                    "Module `{}` of package `{}` is in a dependency cone but would be built (an importer needs its native code or Lake's differing `.olean`): fail-closed. Build without dependency cones (`TURBO_LEAN_NO_DEP_CONES=1`)",
+                    spec.module_name,
+                    spec.pkg_name
+                );
+            }
             // Every DAG node is compiled or restored and published with a Lake trace, which must
             // not happen for a module Lake would build differently.
             if let Some(why) = &spec.unsupported {
@@ -11937,6 +11947,27 @@ pub(super) fn build_module_dag_inner(
                     && (spec.precompile_modules
                         || exe_cone_roots.contains(&spec.module_name)
                         || (requested_c && !exe_cone_roots.is_empty()));
+                // 0. A dependency cone module: an external `.olean` holding the cone's bytes.
+                // When the importer needs native code (cones carry none), the steps below take
+                // Lake's build outputs instead, which must then equal the cone's files.
+                if !dep_cones.is_empty() {
+                    let importer_needs_native = propagate_c_to_deps
+                        || global_emit_c
+                        || spec.precompile_modules
+                        || explicit_dynlib_mods.contains(&spec.module_name)
+                        || (!spec.is_exe_target
+                            && requested_shared_libs
+                                .iter()
+                                .any(|(_, ln)| ln == &spec.target_name));
+                    if !importer_needs_native {
+                        if let Some(cone_closure) =
+                            collect_dep_cone_closure(cfg, &dep_cones, imp, &mut dep_closure_memo)?
+                        {
+                            external_olean_deps.extend(cone_closure);
+                            continue;
+                        }
+                    }
+                }
                 if let Some(dep_spec) = dep_closure_memo.resolve_root_pkg_importable(cfg, imp) {
                     if !dep_spec.is_exe_target
                         && dep_spec.target_name != spec.target_name
@@ -11988,6 +12019,7 @@ pub(super) fn build_module_dag_inner(
                             importer_needs_dep_c,
                             &mut dep_closure_memo,
                         )? {
+                            guard_dep_cone_lake_closure(&dep_cones, &fresh_closure)?;
                             external_olean_deps.extend(fresh_closure);
                             continue;
                         }
@@ -12003,6 +12035,7 @@ pub(super) fn build_module_dag_inner(
                                     &mut dep_closure_memo,
                                 )?
                             {
+                                guard_dep_cone_lake_closure(&dep_cones, &pb_closure)?;
                                 external_olean_deps.extend(pb_closure);
                                 continue;
                             }
@@ -12062,6 +12095,7 @@ pub(super) fn build_module_dag_inner(
                                     pb_path.display()
                                 )
                             })?;
+                        guard_dep_cone_lake_closure(&dep_cones, &pb_closure)?;
                         for (pb_mod, _) in &pb_closure {
                             prebuilt_olean_deps.push(pb_mod.clone());
                         }
