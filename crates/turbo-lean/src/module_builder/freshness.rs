@@ -9022,6 +9022,218 @@ mod tests {
         Ok(())
     }
 
+    /// #483.2 / #339 (P10) acceptance: a fully CAS-hardlinked cone builds with ZERO rebuilds
+    /// under `--no-rebuild-upstream` (`--frozen-cone`).
+    ///
+    /// The fixture reproduces the frozen-cone leaf-worker checkout end to end: a three-module
+    /// import chain (`Cone.Base` <- `Cone.Mid` <- `Cone.Top`) is built once, then every `.olean`
+    /// and `.ilean` is re-installed the way CAS materialization installs blobs (a hardlink shared
+    /// with the blob store, sealed `0444`, the blob's mtime far in the past) while the sources,
+    /// lakefile and toolchain file are re-stamped newer (a fresh checkout / `git` operation).
+    /// Without the flag the bare-build fast path still rejects the tree by mtime ordering (the
+    /// red half of the pair); under the flag content hashes (source BLAKE3 + artifact digest +
+    /// dep `.olean` interface pins along every import edge) decide, and a native build over the
+    /// sealed cone reuses every module in place: `modules_compiled == 0` on a fresh store, with
+    /// every sealed hardlink surviving the build inode-identical and still read-only.
+    #[cfg(unix)]
+    #[test]
+    fn frozen_cone_hardlinked_cone_native_build_zero_rebuilds() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::time::{Duration, SystemTime};
+
+        // Native builds serialize on the env lock + bwrap lock; the flag toggling below
+        // therefore happens without re-taking `env_test_lock`.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        /// Run `f` with `TURBO_LEAN_NO_REBUILD_UPSTREAM` forced to `enabled`, restoring the
+        /// ambient value afterwards (the env lock is held by the caller).
+        fn with_flag<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+            let saved = std::env::var(NO_REBUILD_UPSTREAM_ENV).ok();
+            if enabled {
+                std::env::set_var(NO_REBUILD_UPSTREAM_ENV, "1");
+            } else {
+                std::env::remove_var(NO_REBUILD_UPSTREAM_ENV);
+            }
+            let out = f();
+            match saved {
+                Some(v) => std::env::set_var(NO_REBUILD_UPSTREAM_ENV, v),
+                None => std::env::remove_var(NO_REBUILD_UPSTREAM_ENV),
+            }
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_frozen_cone_zero_rebuilds_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Cone"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"frozencone\"\ndefaultTargets = [\"Cone\"]\n[[lean_lib]]\nname = \"Cone\"\nglobs = [\"Cone.+\"]\n",
+        )?;
+        let srcs = [
+            (
+                "Cone/Base.lean",
+                "def baseVal : Nat := 7\ntheorem base_eq : baseVal = 7 := rfl\n",
+            ),
+            (
+                "Cone/Mid.lean",
+                "import Cone.Base\ndef midVal : Nat := baseVal + 1\ntheorem mid_eq : midVal = 8 := rfl\n",
+            ),
+            (
+                "Cone/Top.lean",
+                "import Cone.Mid\ntheorem top_eq : midVal + 1 = 9 := rfl\n",
+            ),
+        ];
+        for (rel, body) in srcs {
+            fs::write(proj.join(rel), body)?;
+        }
+
+        // Build the cone once: materializes the artifacts, the Lake traces and
+        // `.lake/build/.turbo_verified_sources.json`.
+        let mut store1 = crate::db::TurboStore::open(Some(&dir.join("store1")))?;
+        let rep0 =
+            build_project_modules_native(&mut store1, &proj, &[], "trusted", 1, false, true, None)?;
+        assert_eq!(rep0.modules_total, 3);
+        assert_eq!(rep0.modules_compiled, 3);
+        assert!(
+            proj.join(".lake/build/.turbo_verified_sources.json")
+                .is_file(),
+            "first build must populate .turbo_verified_sources.json"
+        );
+
+        // CAS-materialize the WHOLE cone: every `.olean` / `.ilean` becomes a sealed (0444)
+        // hardlink shared with a blob whose mtime carries no local build-ordering information.
+        let lib_lean = proj.join(".lake/build/lib/lean");
+        let cas_dir = dir.join("cas");
+        fs::create_dir_all(&cas_dir)?;
+        let mut sealed: Vec<PathBuf> = Vec::new();
+        for (rel, _) in srcs {
+            let stem = rel.trim_end_matches(".lean");
+            for ext in ["olean", "ilean"] {
+                let art = lib_lean.join(format!("{stem}.{ext}"));
+                assert!(
+                    art.is_file(),
+                    "first build must materialize {}",
+                    art.display()
+                );
+                let blob = cas_dir.join(format!("{}.{ext}", stem.replace('/', "_")));
+                fs::copy(&art, &blob)?;
+                {
+                    let f = fs::OpenOptions::new().write(true).open(&blob)?;
+                    f.set_times(
+                        fs::FileTimes::new()
+                            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(86_400)),
+                    )?;
+                }
+                fs::set_permissions(&blob, fs::Permissions::from_mode(0o444))?;
+                fs::remove_file(&art)?;
+                fs::hard_link(&blob, &art)?;
+                sealed.push(art);
+            }
+        }
+        for art in &sealed {
+            if art.extension().is_some_and(|e| e == "olean") {
+                assert!(olean_installed_as_cas_hardlink(art));
+            }
+        }
+
+        // Fresh-checkout skew: identical bytes, newer mtimes, for the sources AND every Lake
+        // config file (a checkout stamps them all newer than the frozen artifacts).
+        std::thread::sleep(Duration::from_millis(50));
+        for rel in [
+            "Cone/Base.lean",
+            "Cone/Mid.lean",
+            "Cone/Top.lean",
+            "lakefile.toml",
+            "lean-toolchain",
+        ] {
+            let p = proj.join(rel);
+            fs::write(&p, fs::read(&p)?)?;
+        }
+
+        let canon_proj = proj.canonicalize()?;
+        let mut fhashes = BTreeMap::new();
+        for (rel, _) in srcs {
+            fhashes.insert(
+                rel.to_string(),
+                blake3::hash(&fs::read(proj.join(rel))?)
+                    .to_hex()
+                    .to_string(),
+            );
+        }
+
+        // Red half of the acceptance pair: without the flag, mtime ordering still rejects the
+        // sealed cone (lakefile and toolchain files are newer than every CAS blob mtime)...
+        assert!(
+            !with_flag(false, || crate::lake_build::are_all_project_oleans_up_to_date(
+                &canon_proj,
+                &fhashes
+            )),
+            "mtime ordering must keep rejecting the skewed hardlinked cone without --no-rebuild-upstream"
+        );
+        // ...and under the flag, content hashes decide.
+        assert!(
+            with_flag(true, || {
+                crate::lake_build::are_all_project_oleans_up_to_date(&canon_proj, &fhashes)
+            }),
+            "hardlinked cone must be fresh by content hash under --no-rebuild-upstream"
+        );
+
+        // THE ACCEPTANCE: 0 rebuilds. A native build over the sealed cone, on a FRESH store (so
+        // nothing can be re-materialized out of the action cache), reuses every module in place.
+        let pre: Vec<(PathBuf, u64, SystemTime)> = sealed
+            .iter()
+            .map(|p| {
+                let m = fs::metadata(p).expect("sealed artifact must stat");
+                (p.clone(), m.ino(), m.modified().expect("mtime"))
+            })
+            .collect();
+        let mut store2 = crate::db::TurboStore::open(Some(&dir.join("store2")))?;
+        let rep = with_flag(true, || {
+            build_project_modules_native(&mut store2, &proj, &[], "trusted", 1, false, true, None)
+        })?;
+        assert_eq!(rep.modules_total, 3);
+        assert_eq!(
+            rep.modules_compiled, 0,
+            "frozen hardlinked cone must build with 0 rebuilds"
+        );
+        assert_eq!(
+            rep.modules_cached, 0,
+            "nothing may be re-materialized over the sealed cone from a fresh store"
+        );
+        assert_eq!(
+            rep.modules_up_to_date_reused, 3,
+            "every cone module must be reused in place"
+        );
+        for (p, ino, mt) in pre {
+            let m = fs::metadata(&p)?;
+            assert_eq!(
+                m.ino(),
+                ino,
+                "{} must stay the CAS hardlink (same inode)",
+                p.display()
+            );
+            assert_eq!(m.modified()?, mt, "{} must not be rewritten", p.display());
+            assert!(
+                m.nlink() > 1 && (m.permissions().mode() & 0o222) == 0,
+                "{} must stay sealed read-only",
+                p.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     fn make_test_lean_lib(name: &str, globs: Vec<GlobSpec>, needs: Vec<&str>) -> LeanLibConfig {
         LeanLibConfig {
             name: name.to_string(),
