@@ -196,6 +196,148 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
     let _ = fs::remove_dir_all(&tmp_dir);
 }
 
+const CUTS_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
+const CUTS_PREFIX: &str = "namespace UntrustedCuts\ndef doubleNat (n : Nat) : Nat := n + n\n";
+const CUTS_SIGNATURE: &str =
+    "theorem pair_double (a b : Nat) : doubleNat a + doubleNat b = (a + b) + (a + b)";
+const EQ_A: &str = "doubleNat a = a + a";
+const EQ_B: &str = "doubleNat b = b + b";
+
+/// One shard, `theorem <label> (a b : Nat)<hyps> : <goal> := <proof>`.
+fn cut(label: &str, hyps: &str, goal: &str, proof: &str) -> (String, String) {
+    let source = format!("theorem {label} (a b : Nat){hyps} : {goal} := {proof}");
+    (label.to_string(), source)
+}
+
+fn hyp(equation: &str, n: u8) -> String {
+    format!(" (h{n} : {equation})")
+}
+
+/// Two cuts and a conclusion in the promoted-hypothesis shape `fission_theorem_have_blocks` emits,
+/// under distinct names so that one environment can hold the whole chain.
+fn honest_cuts() -> Vec<(String, String)> {
+    let goal = "doubleNat a + doubleNat b = (a + b) + (a + b)";
+    vec![
+        cut("cut_0", "", EQ_A, "rfl"),
+        cut("cut_1", &hyp(EQ_A, 0), EQ_B, "rfl"),
+        cut("concl", &(hyp(EQ_A, 0) + &hyp(EQ_B, 1)), goal, "by omega"),
+    ]
+}
+
+/// The lock of the tests that edit process-wide environment variables (toolchain roots, the policy
+/// lists a receipt key binds). A test holds it where such an edit would change a key mid-test.
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    let lock = crate::pack::tests::env_test_lock();
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A scratch store and project over the real toolchain, removed on drop.
+struct CutsFixture {
+    dir: PathBuf,
+    store: TurboStore,
+    env_vars: HashMap<String, String>,
+    lean_bin: PathBuf,
+    /// The statement under verification; a test may point these at another one.
+    prefix: String,
+    signature: String,
+    name: String,
+}
+
+impl CutsFixture {
+    /// `None`, after saying so, without a Lean toolchain or the working `bwrap` that the sandboxed
+    /// identity probe fails closed without.
+    fn open(tag: &str) -> Option<Self> {
+        let id = crate::pack::next_tmp_id();
+        let dir = session_fixture_root().join(format!("turbo_untrusted_cuts_{tag}_{id}"));
+        fs::create_dir_all(dir.join("store")).unwrap();
+        fs::create_dir_all(dir.join("proj")).unwrap();
+        let toolchain_file = dir.join("proj/lean-toolchain");
+        fs::write(toolchain_file, format!("{CUTS_TOOLCHAIN}\n")).unwrap();
+        let store = TurboStore::open(Some(&dir.join("store"))).unwrap();
+        let env = env_lock();
+        let (env_vars, lean_bin) =
+            crate::pack::resolve_server_lean_env_and_bin(&store, CUTS_TOOLCHAIN, "").unwrap();
+        let no_lean =
+            !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err();
+        let fx = Self {
+            dir,
+            store,
+            env_vars,
+            lean_bin,
+            prefix: CUTS_PREFIX.to_string(),
+            signature: CUTS_SIGNATURE.to_string(),
+            name: "pair_double".to_string(),
+        };
+        let no_bwrap = crate::module_builder::probe_bwrap_sandbox(&fx.dir.join("proj")).is_none();
+        drop(env);
+        if no_lean || no_bwrap {
+            eprintln!("skipping {tag}: no Lean toolchain or no working bwrap");
+            return None;
+        }
+        // Worker compilation is fixture setup, before any request deadline starts.
+        crate::zygote::ensure_zygote_binary(&fx.store, &fx.lean_bin, &fx.env_vars).unwrap();
+        Some(fx)
+    }
+
+    fn verify(&mut self, shards: &[(String, String)]) -> Result<UntrustedCutsVerdict> {
+        let proj = self.dir.join("proj");
+        verify_untrusted_subgoal_cuts(
+            &mut self.store,
+            CUTS_TOOLCHAIN,
+            "",
+            &self.env_vars,
+            &self.lean_bin,
+            &proj,
+            &self.prefix,
+            &self.signature,
+            &self.name,
+            shards,
+        )
+    }
+
+    /// The receipt keys of a set: one per shard, then the discharge probe's when it can be built.
+    fn receipt_keys(&self, shards: &[(String, String)]) -> Vec<String> {
+        let labels: Vec<&str> = shards.iter().map(|(label, _)| label.as_str()).collect();
+        let probe = cut_discharge_probe(&self.signature, &self.name, &labels).ok();
+        let discharge = probe.map(|probe| {
+            let (_, (_, key, _)) =
+                cut_discharge_item(CUTS_TOOLCHAIN, &self.prefix, &self.name, shards, probe);
+            key
+        });
+        let key = |(label, source): &(String, String)| {
+            untrusted_cut_store_key(CUTS_TOOLCHAIN, &self.prefix, label, source)
+        };
+        shards.iter().map(key).chain(discharge).collect()
+    }
+}
+
+impl Drop for CutsFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
+    let Some(mut fx) = CutsFixture::open("honest") else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    let verdict = fx.verify(&shards).unwrap();
+    assert_eq!((verdict.shards_verified, verdict.hits), (3, 0));
+    let hash = verdict.original_kernel_type_hash;
+    assert!(!hash.is_empty());
+    // A current receipt per shard, and one for the discharge probe.
+    for key in fx.receipt_keys(&shards) {
+        assert!(store_has_provenanced_subshard(&fx.store, &key), "{key}");
+    }
+    // The same set again replays no shard and attests the same statement.
+    let again = fx.verify(&shards).unwrap();
+    assert_eq!((again.shards_verified, again.hits), (3, 3));
+    assert_eq!(again.original_kernel_type_hash, hash);
+}
+
 #[test]
 fn test_closed_loop_fission_plan_incremental_edit_skips_unchanged_have_cuts() {
     let tmp_dir = session_fixture_root().join(format!(
