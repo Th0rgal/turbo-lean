@@ -125,6 +125,7 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.isWhitelistedInitExecBridge,
   `TurboLean.ZygoteWorker.collectForbiddenAxiomsByDeclWithMemo,
   `TurboLean.ZygoteWorker.nestedContainerAllowlist,
+  `TurboLean.ZygoteWorker.plainNestedContainer,
   `TurboLean.ZygoteWorker.nestedOccurrencesAllowed,
   `TurboLean.ZygoteWorker.nestedInductiveAllowed,
   `TurboLean.ZygoteWorker.isKernelConstantReachable,

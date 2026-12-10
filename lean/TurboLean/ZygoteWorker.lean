@@ -1759,26 +1759,36 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
 
 def nestedContainerAllowlist : Array Name := #[``List, ``Array, ``Option, ``Prod]
 
-partial def nestedOccurrencesAllowed (selfNames : List Name) (e : Expr) : Bool :=
+/-- A project inductive the nested-inductive translation treats like `Option` or `Prod`: safe,
+non-indexed, a single non-recursive type that is not itself nested (e.g. `Alt (Code : Type)` with
+a `body : Code` field). The kernel still checks positivity of the auxiliary types it builds. -/
+def plainNestedContainer (env : Environment) (c : Name) : Bool :=
+  match env.find? c with
+  | some (.inductInfo cv) =>
+      !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1
+  | _ => false
+
+partial def nestedOccurrencesAllowed (env : Environment) (selfNames : List Name) (e : Expr) : Bool :=
   let mentionsSelf (x : Expr) : Bool := (x.find? fun y => y.isConst && selfNames.contains y.constName!).isSome
   match e with
-  | .forallE _ d b _ => nestedOccurrencesAllowed selfNames d && nestedOccurrencesAllowed selfNames b
-  | .lam _ d b _ => nestedOccurrencesAllowed selfNames d && nestedOccurrencesAllowed selfNames b
-  | .mdata _ b => nestedOccurrencesAllowed selfNames b
+  | .forallE _ d b _ => nestedOccurrencesAllowed env selfNames d && nestedOccurrencesAllowed env selfNames b
+  | .lam _ d b _ => nestedOccurrencesAllowed env selfNames d && nestedOccurrencesAllowed env selfNames b
+  | .mdata _ b => nestedOccurrencesAllowed env selfNames b
   | .app .. =>
     let fn := e.getAppFn
     let args := e.getAppArgs
     let headOk := match fn with
       | .const c _ => selfNames.contains c || !args.any mentionsSelf || nestedContainerAllowlist.contains c
+          || plainNestedContainer env c
       | _ => !args.any mentionsSelf
-    headOk && args.all (nestedOccurrencesAllowed selfNames)
+    headOk && args.all (nestedOccurrencesAllowed env selfNames)
   | _ => true
 
 def nestedInductiveAllowed (env : Environment) (iVal : InductiveVal) : Bool :=
   iVal.all.all fun indName =>
     match env.find? indName with
     | some (.inductInfo jVal) => jVal.ctors.all fun ctor =>
-        (env.find? ctor).any fun c => nestedOccurrencesAllowed iVal.all c.type
+        (env.find? ctor).any fun c => nestedOccurrencesAllowed env iVal.all c.type
     | _ => false
 
 def isKernelConstantReachable (env : Environment) (src dst : Name) : Bool := Id.run do
