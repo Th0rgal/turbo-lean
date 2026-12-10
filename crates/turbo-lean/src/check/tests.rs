@@ -474,6 +474,7 @@ impl CutsFixture {
             &self.lean_bin,
             env,
             &items,
+            None,
         )
     }
 }
