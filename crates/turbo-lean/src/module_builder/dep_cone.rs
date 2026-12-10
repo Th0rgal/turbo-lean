@@ -87,8 +87,8 @@ pub(crate) fn dep_cone_source_dir(source: DepConeSource) -> Option<PathBuf> {
 }
 
 /// The cone roots `cfg`'s builds may use, most trusted first.
-fn usable_cone_roots(cfg: &ProjectConfig) -> Vec<PathBuf> {
-    let sources: &[DepConeSource] = if cfg.is_untrusted {
+fn usable_cone_roots(untrusted: bool) -> Vec<PathBuf> {
+    let sources: &[DepConeSource] = if untrusted {
         &[DepConeSource::Pinned]
     } else {
         &[DepConeSource::Pinned, DepConeSource::Local]
@@ -433,7 +433,19 @@ impl DepConeSet {
 /// [`set_dep_cone_store_root`] enabled them). Every file is checked on each call (by stat, and
 /// re-hashed when its stat changed), so a cone damaged since it was installed is dropped.
 pub(crate) fn dep_cone_set(cfg: &ProjectConfig) -> Arc<DepConeSet> {
-    let roots: Vec<PathBuf> = usable_cone_roots(cfg)
+    dep_cone_set_for(cfg, cfg.is_untrusted)
+}
+
+/// [`dep_cone_set`] for a build whose trust mode is `untrusted || cfg.is_untrusted`. Cones are
+/// unsigned, so none is used while `TURBO_LEAN_PACK_TRUSTED_PUBKEY` requires signed imports.
+pub(crate) fn dep_cone_set_for(cfg: &ProjectConfig, untrusted: bool) -> Arc<DepConeSet> {
+    if std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Arc::new(DepConeSet::default());
+    }
+    let roots: Vec<PathBuf> = usable_cone_roots(untrusted || cfg.is_untrusted)
         .into_iter()
         .filter(|r| r.is_dir())
         .collect();
@@ -453,29 +465,36 @@ fn load_dep_cone_set(
     let mut candidates: BTreeMap<String, IncludedDepCone> = BTreeMap::new();
     let mut requires: HashMap<String, Vec<String>> = HashMap::new();
     for (pkg_root, k) in keys {
-        let Some((root, index)) = roots
-            .iter()
-            .find_map(|r| read_index(r, &k.key).map(|i| (r, i)))
-        else {
+        // The first root holding an intact copy of the cone (a damaged one is skipped).
+        let mut found = None;
+        for root in roots {
+            let Some(index) = read_index(root, &k.key) else {
+                continue;
+            };
+            if index.package != k.package || index.modules.is_empty() {
+                continue;
+            }
+            let lib_dir = dep_cone_lib_dir(root, &k.key);
+            let intact = index.modules.iter().all(|(m, files)| {
+                !is_builtin_toolchain_module(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), m)
+                    && files.iter().all(|(suffix, f)| {
+                        file_matches(&dep_cone_file_path(&lib_dir, m, suffix), f)
+                    })
+            });
+            if intact {
+                found = Some((lib_dir, index));
+                break;
+            }
+            eprintln!(
+                "[turbo-lean] warning: dependency cone {} of `{}` in {} is damaged; not using it",
+                k.key,
+                k.package,
+                root.display()
+            );
+        }
+        let Some((lib_dir, index)) = found else {
             continue;
         };
-        if index.package != k.package || index.modules.is_empty() {
-            continue;
-        }
-        let lib_dir = dep_cone_lib_dir(root, &k.key);
-        let intact = index.modules.iter().all(|(m, files)| {
-            !is_builtin_toolchain_module(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), m)
-                && files
-                    .iter()
-                    .all(|(suffix, f)| file_matches(&dep_cone_file_path(&lib_dir, m, suffix), f))
-        });
-        if !intact {
-            eprintln!(
-                "[turbo-lean] warning: dependency cone {} of `{}` is damaged; not using it",
-                k.key, k.package
-            );
-            continue;
-        }
         requires.insert(k.package.clone(), k.requires.clone());
         candidates.insert(
             k.package.clone(),
@@ -638,6 +657,7 @@ pub(super) fn collect_dep_cone_closure(
     cfg: &ProjectConfig,
     set: &DepConeSet,
     imp: &str,
+    untrusted: bool,
     memo: &mut DepClosureMemo,
 ) -> Result<Option<Vec<(String, PathBuf)>>> {
     let Some(cone) = set.owner(imp)? else {
@@ -683,7 +703,7 @@ pub(super) fn collect_dep_cone_closure(
             let search = memo
                 .dep_cone_search_dirs
                 .get_or_insert_with(|| {
-                    let (lp, _) = build_lean_search_path(cfg, cfg.is_untrusted);
+                    let (lp, _) = build_lean_search_path(cfg, untrusted || cfg.is_untrusted);
                     let mut dirs: Vec<PathBuf> = std::env::split_paths(&lp).collect();
                     dirs.push(cfg.toolchain_lib_lean.clone());
                     dirs
@@ -968,7 +988,10 @@ pub(crate) fn install_dep_cones(
         fs::rename(&tmp, key_dir.join("index.json"))?;
         report.cones += 1;
     }
-    if installed_modules.is_empty() {
+    // Only a pinned source vouches for authority: a local install's source was chosen by the
+    // working tree, and replay authority is global to the store, so its modules stay replayed.
+    if installed_modules.is_empty() || source != DepConeSource::Pinned {
+        report.modules_without_authority += installed_modules.len();
         return Ok(report);
     }
     // Replay authority: the producer replayed (or audited) each module against the closure whose

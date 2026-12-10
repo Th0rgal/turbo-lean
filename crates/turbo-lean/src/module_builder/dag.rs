@@ -11647,7 +11647,7 @@ pub(super) fn build_module_dag_inner(
         )?;
     }
     let mut dep_closure_memo = DepClosureMemo::new(cfg);
-    let dep_cones = dep_cone_set(cfg);
+    let dep_cones = dep_cone_set_for(cfg, is_untrusted);
     loop {
         while let Some((mut spec, requested_c)) = worklist.pop_front() {
             // For a dual-homed non-exe module where another library in the same package declares
@@ -11961,7 +11961,13 @@ pub(super) fn build_module_dag_inner(
                                 .any(|(_, ln)| ln == &spec.target_name));
                     if !importer_needs_native {
                         if let Some(cone_closure) =
-                            collect_dep_cone_closure(cfg, &dep_cones, imp, &mut dep_closure_memo)?
+                            collect_dep_cone_closure(
+                                cfg,
+                                &dep_cones,
+                                imp,
+                                is_untrusted,
+                                &mut dep_closure_memo,
+                            )?
                         {
                             external_olean_deps.extend(cone_closure);
                             continue;

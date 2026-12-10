@@ -456,6 +456,27 @@ mod tests {
             &["trusted"],
         )?;
         assert_eq!((rep.replay_authority_rows, rep.modules_without_authority), (0, 2), "{rep:?}");
+        // A pinned install whose producer environment differs records no authority either.
+        let pinned_root = dir.join("pinned_mismatch");
+        let mut pinned = TurboStore::open(Some(&pinned_root))?;
+        set_dep_cone_store_root(Some(&pinned_root));
+        let mismatched: Vec<DepConeInstallModule> = modules
+            .iter()
+            .cloned()
+            .map(|mut m| {
+                m.env_digest = Some("0".repeat(64));
+                m
+            })
+            .collect();
+        let rep = install_dep_cones(
+            &mut pinned,
+            &ucfg,
+            DepConeSource::Pinned,
+            BTreeMap::from([(key.key.clone(), mismatched)]),
+            &["untrusted:ci"],
+        )?;
+        assert_eq!((rep.replay_authority_rows, rep.modules_without_authority), (0, 2), "{rep:?}");
+        set_dep_cone_store_root(Some(&local_root));
         assert!(build_module_dag_with_trust(&ucfg, &[], true)?
             .nodes
             .contains_key("DepLint.ConeA"));
