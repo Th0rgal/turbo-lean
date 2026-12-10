@@ -1560,15 +1560,33 @@ pub fn build_diagnostics_report(
     is_untrusted: bool,
     native: Option<&NativeBuildReport>,
 ) -> Result<Vec<serde_json::Value>> {
+    // With worktree linking disabled the build leaves the checkout's `.lake` alone, so a compiled
+    // module's messages never reach its `.trace` and the report would show an older log.
+    anyhow::ensure!(
+        !crate::lake_build::worktree_auto_link_disabled(project_dir),
+        "`--diagnostics-out` reads the module `.trace` logs, which a build with worktree \
+         linking disabled does not write"
+    );
     let cfg = resolve_project_config_with_trust(project_dir, is_untrusted)?;
-    let dag = build_module_dag_with_trust(&cfg, targets, is_untrusted)?;
+    // The cone of the modules the targets name; `X:exe` names the same cone as `X`.
+    let targets: Vec<String> = targets
+        .iter()
+        .map(|t| t.strip_suffix(":exe").unwrap_or(t).to_string())
+        .collect();
+    let dag = build_module_dag_with_trust(&cfg, &targets, is_untrusted)?;
     let mut nodes: Vec<&ModuleNode> = dag.nodes.values().filter(|n| n.is_root_pkg).collect();
     nodes.sort_by(|a, b| a.module_name.cmp(&b.module_name));
+    let compiled: HashSet<&str> = native
+        .map(|rep| rep.compiled_modules.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    let cached: HashSet<&str> = native
+        .map(|rep| rep.cached_modules.iter().map(String::as_str).collect())
+        .unwrap_or_default();
     let origin_of = |module: &str| {
-        native.map(|rep| {
-            if rep.compiled_modules.iter().any(|m| m == module) {
+        native.map(|_| {
+            if compiled.contains(module) {
                 "compiled"
-            } else if rep.cached_modules.iter().any(|m| m == module) {
+            } else if cached.contains(module) {
                 "cached"
             } else {
                 "reused"
