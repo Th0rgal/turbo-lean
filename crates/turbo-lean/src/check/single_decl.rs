@@ -1854,7 +1854,6 @@ fn subshard_receipt_provenance_ok(store: &TurboStore, blob_hash: &str) -> bool {
     )
 }
 
-#[cfg(test)]
 pub(super) fn store_has_provenanced_subshard(store: &TurboStore, key: &str) -> bool {
     store
         .batch_get_theorem_shards_readonly(std::slice::from_ref(&key.to_string()), "trusted")
