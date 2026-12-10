@@ -9980,9 +9980,9 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                                         })
                                         .map_err(|e| format!("{e:#}"))?;
                                 }
-                            } else if an.hygiene.effective_has_checking_weakening() {
+                            } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
                                 let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
-                                splitter::reject_checking_weakening(&raw)
+                                splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
                                     .with_context(|| {
                                         format!(
                                             "Module {} ({})",
@@ -10020,7 +10020,7 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                                     })
                                     .map_err(|e| format!("{e:#}"))?;
                             } else {
-                                splitter::reject_checking_weakening(src)
+                                splitter::reject_checking_weakening_for_module(&cur.module_name, src)
                                     .with_context(|| {
                                         format!(
                                             "Module {} ({})",
@@ -11025,6 +11025,51 @@ pub(super) fn build_module_dag_inner(
     allow_prebuilt_dep_pkgs: bool,
     admit_materialized_recipes: bool,
 ) -> Result<ModuleDag> {
+    let dag = build_module_dag_inner_unchecked(
+        cfg,
+        targets,
+        is_untrusted,
+        allow_prebuilt_dep_pkgs,
+        admit_materialized_recipes,
+    )?;
+    reject_non_test_importers_of_waived_modules(&dag)?;
+    Ok(dag)
+}
+
+/// `[hygiene] test_modules`: a module whose `run_cmd` was waived may weaken the environment it
+/// exports, so only other listed test modules may import it.
+fn reject_non_test_importers_of_waived_modules(dag: &ModuleDag) -> Result<()> {
+    if !splitter::has_nonempty_policy_env(splitter::HYGIENE_TEST_MODULES_ENV) {
+        return Ok(());
+    }
+    let waived = |name: &str| {
+        splitter::hygiene_test_module(name)
+            && dag.nodes.get(name).is_some_and(|n| {
+            load_source_analysis_cached(&n.src_path)
+                .map(|an| an.hygiene.waived_as_test_module(name))
+                .unwrap_or(true)
+        })
+    };
+    for (name, node) in &dag.nodes {
+        if splitter::hygiene_test_module(name) {
+            continue;
+        }
+        if let Some(dep) = node.direct_dag_deps.iter().find(|d| waived(d)) {
+            anyhow::bail!(
+                "Module `{name}` imports `{dep}`, whose `run_cmd` is waived by `[hygiene] test_modules`; only listed test modules may import it"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn build_module_dag_inner_unchecked(
+    cfg: &ProjectConfig,
+    targets: &[String],
+    is_untrusted: bool,
+    allow_prebuilt_dep_pkgs: bool,
+    admit_materialized_recipes: bool,
+) -> Result<ModuleDag> {
     if is_untrusted && !(admit_materialized_recipes && !cfg.is_untrusted) {
         anyhow::ensure!(
             std::iter::once(&cfg.root_pkg)
@@ -11858,11 +11903,12 @@ pub(super) fn build_module_dag_inner(
                             },
                         )?;
                     }
-                } else if an.hygiene.effective_has_checking_weakening() {
+                } else if an.hygiene.checking_weakening_for_module(&spec.module_name) {
                     let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
-                    splitter::reject_checking_weakening(&s).with_context(|| {
-                        format!("Module {} ({})", spec.module_name, spec.src_path.display())
-                    })?;
+                    splitter::reject_checking_weakening_for_module(&spec.module_name, &s)
+                        .with_context(|| {
+                            format!("Module {} ({})", spec.module_name, spec.src_path.display())
+                        })?;
                 }
                 let b3 = blake3::Hash::from(an.blake3).to_hex().to_string();
                 let (pub_dig, priv_dig) = if !an.public_export_digest.is_empty()
@@ -11890,9 +11936,10 @@ pub(super) fn build_module_dag_inner(
                         format!("Module {} ({})", spec.module_name, spec.src_path.display())
                     })?;
                 } else {
-                    splitter::reject_checking_weakening(&s).with_context(|| {
-                        format!("Module {} ({})", spec.module_name, spec.src_path.display())
-                    })?;
+                    splitter::reject_checking_weakening_for_module(&spec.module_name, &s)
+                        .with_context(|| {
+                            format!("Module {} ({})", spec.module_name, spec.src_path.display())
+                        })?;
                 }
                 let b3 = blake3::hash(s.as_bytes()).to_hex().to_string();
                 let h = parse_header_info(&s);

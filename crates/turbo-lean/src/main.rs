@@ -1137,6 +1137,7 @@ fn run(cli: Cli) -> Result<()> {
             "TURBO_LEAN_ALLOWED_FFI",
             "TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG",
             splitter::FFI_CACHE_SOURCES_ENV,
+            splitter::HYGIENE_TEST_MODULES_ENV,
             splitter::TRUSTED_HOST_EFFECTS_ENV,
             "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
             splitter::TRUSTED_PURE_ELAB_ENV,
@@ -1225,8 +1226,9 @@ fn run(cli: Cli) -> Result<()> {
             .filter(|s| !s.trim().is_empty())
     };
     let mut config_kernel_setting: Option<String> = None;
-    // `[ffi] cache_sources` comes only from the project config read below.
+    // `[ffi] cache_sources` and `[hygiene] test_modules` come only from the project config.
     std::env::remove_var(splitter::FFI_CACHE_SOURCES_ENV);
+    std::env::remove_var(splitter::HYGIENE_TEST_MODULES_ENV);
     if let Some(ref dir) = dir {
         let config = splitter::read_project_config(dir, rev)?.unwrap_or_default();
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
@@ -1279,6 +1281,13 @@ fn run(cli: Cli) -> Result<()> {
         std::env::set_var(
             splitter::FFI_CACHE_SOURCES_ENV,
             cache_sources.unwrap_or_default().join(","),
+        );
+        // `[hygiene] test_modules = ["App.Tests.*"]`: test modules whose top-level `run_cmd`
+        // is built (never cached) instead of refused.
+        let test_modules = shm_cache::toml_string_array(&config, "hygiene", "test_modules");
+        std::env::set_var(
+            splitter::HYGIENE_TEST_MODULES_ENV,
+            test_modules.unwrap_or_default().join(","),
         );
         if rev.is_some()
             || std::env::var_os(splitter::TRUSTED_HOST_EFFECTS_ENV).is_none()

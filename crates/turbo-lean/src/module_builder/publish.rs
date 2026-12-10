@@ -1701,7 +1701,7 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
         !hygiene.has_checking_weakening_option
     } else {
-        !hygiene.effective_has_checking_weakening()
+        !hygiene.checking_weakening_for_module(&node.module_name)
     };
     let no_forbidden_proof_tokens = sorry_ok
         && axiom_ok
@@ -8468,6 +8468,7 @@ pub fn build_cone_export_filter_with(
             ("implemented_by", "allow", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
             ("ffi", "allow", "TURBO_LEAN_ALLOWED_FFI"),
             ("ffi", "cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
+            ("hygiene", "test_modules", crate::splitter::HYGIENE_TEST_MODULES_ENV),
             ("host_effects", "trust", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
             (
                 "host_effects",

@@ -4513,7 +4513,7 @@ fn audit_cow_pool_closure_oleans(
             // Source-hygiene check on matching worktree `.lean` source when present.
             if let Some(src_path) = module_name_to_lean_path(&m, src_roots) {
                 if let Ok(src_text) = fs::read_to_string(&src_path) {
-                    crate::splitter::reject_checking_weakening(&src_text).with_context(|| {
+                    crate::splitter::reject_checking_weakening_for_module(&m, &src_text).with_context(|| {
                         format!("Imported module `{m}` ({}) failed checking-weakening gate", src_path.display())
                     })?;
                     let split = crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]);
@@ -5398,7 +5398,7 @@ fn compile_and_audit_delta_overlay(
 
     let mut dep_hashes = Vec::with_capacity(order.len());
     for (mod_name, src_path, src_text, src_hash) in &order {
-        crate::splitter::reject_checking_weakening(src_text).with_context(|| {
+        crate::splitter::reject_checking_weakening_for_module(mod_name, src_text).with_context(|| {
             format!(
                 "Delta dependency `{mod_name}` ({}) failed checking-weakening gate",
                 src_path.display()
