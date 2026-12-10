@@ -2199,17 +2199,9 @@ pub(crate) fn read_cached_csimp_posture_blob(
 ) -> Result<Option<crate::kernel::CompiledModuleCsimpObservation>> {
     let mut found: Option<crate::kernel::CompiledModuleCsimpObservation> = None;
     for entry in outputs.iter().filter(|e| e.rel_path == "thm:csimp_posture") {
-        let blob_path = store
-            .ensure_blob_uncompressed(&entry.blob_hash)
-            .with_context(|| {
-                format!(
-                    "[TurboLean.KernelGate] missing cached `thm:csimp_posture` blob `{}` (fail-closed)",
-                    entry.blob_hash
-                )
-            })?;
-        let bytes = fs::read(&blob_path).with_context(|| {
+        let bytes = store.read_blob_verified(&entry.blob_hash).with_context(|| {
             format!(
-                "[TurboLean.KernelGate] unreadable cached `thm:csimp_posture` blob `{}` (fail-closed)",
+                "[TurboLean.KernelGate] missing or unreadable cached `thm:csimp_posture` blob `{}` (fail-closed)",
                 entry.blob_hash
             )
         })?;

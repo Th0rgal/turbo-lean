@@ -21,6 +21,9 @@ pub struct NativeBuildReport {
     pub transitive_csimp_posture_digest: Option<String>,
     #[serde(skip)]
     pub staged_target_paths: Vec<PathBuf>,
+    /// Root-package modules of the built cone with their `.olean` paths (diagnostics report).
+    #[serde(skip)]
+    pub root_modules: Vec<(String, PathBuf)>,
 }
 
 pub fn run_seed_oleans_command(
@@ -1571,15 +1574,25 @@ pub fn build_diagnostics_report(
         "`--diagnostics-out` reads the module `.trace` logs, which a build with worktree \
          linking disabled does not write"
     );
-    let cfg = resolve_project_config_with_trust(project_dir, is_untrusted)?;
-    // The cone of the modules the targets name; `X:exe` names the same cone as `X`.
-    let targets: Vec<String> = targets
-        .iter()
-        .map(|t| t.strip_suffix(":exe").unwrap_or(t).to_string())
-        .collect();
-    let dag = build_module_dag_with_trust(&cfg, &targets, is_untrusted)?;
-    let mut nodes: Vec<&ModuleNode> = dag.nodes.values().filter(|n| n.is_root_pkg).collect();
-    nodes.sort_by(|a, b| a.module_name.cmp(&b.module_name));
+    // The root modules of the cone the native builder settled, or else of the cone the targets
+    // name (`X:exe` names the same cone as `X`).
+    let mut nodes: Vec<(String, PathBuf)> = match native {
+        Some(rep) => rep.root_modules.clone(),
+        None => {
+            let cfg = resolve_project_config_with_trust(project_dir, is_untrusted)?;
+            let targets: Vec<String> = targets
+                .iter()
+                .map(|t| t.strip_suffix(":exe").unwrap_or(t).to_string())
+                .collect();
+            let dag = build_module_dag_with_trust(&cfg, &targets, is_untrusted)?;
+            dag.nodes
+                .values()
+                .filter(|n| n.is_root_pkg)
+                .map(|n| (n.module_name.clone(), n.olean_path.clone()))
+                .collect()
+        }
+    };
+    nodes.sort();
     let compiled: HashSet<&str> = native
         .map(|rep| rep.compiled_modules.iter().map(String::as_str).collect())
         .unwrap_or_default();
@@ -1599,19 +1612,22 @@ pub fn build_diagnostics_report(
     };
     Ok(nodes
         .into_iter()
-        .flat_map(|node| {
+        .flat_map(|(module, olean)| {
             module_diagnostic_records(
-                &node.module_name,
-                origin_of(&node.module_name),
-                &read_existing_trace_log(node),
+                &module,
+                origin_of(&module),
+                &read_trace_log_at(&olean.with_extension("trace")),
             )
         })
         .collect())
 }
 
 pub(super) fn read_existing_trace_log(node: &ModuleNode) -> Vec<serde_json::Value> {
-    let trace_path = node.olean_path.with_extension("trace");
-    let Ok(bytes) = fs::read(&trace_path) else {
+    read_trace_log_at(&node.olean_path.with_extension("trace"))
+}
+
+fn read_trace_log_at(trace_path: &Path) -> Vec<serde_json::Value> {
+    let Ok(bytes) = fs::read(trace_path) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -2410,6 +2426,15 @@ pub(super) fn compute_module_setup_load_order(
     (dynlibs, plugins)
 }
 
+/// Setup-JSON import information of modules outside the DAG (dependency packages), keyed by
+/// project root, module and resolved external `.olean`. Every cached module's setup walks its
+/// import closure, so a Mathlib project re-resolved each dependency module once per module.
+/// Dependency packages do not change during a command; cleared with the per-file memos.
+#[allow(clippy::type_complexity)]
+pub(super) static EXT_MODULE_SETUP_INFO_MEMO: OnceLock<
+    Mutex<HashMap<(PathBuf, String, Option<PathBuf>), Option<(PathBuf, bool, Vec<ParsedImport>)>>>,
+> = OnceLock::new();
+
 pub(super) fn build_setup_json(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -2462,15 +2487,8 @@ pub(super) fn build_setup_json(
         }
     }
     let non_module = !node.is_module;
-    let resolve_mod_info = |m: &str| -> Option<(PathBuf, bool, Vec<ParsedImport>)> {
-        if let Some(dn) = dag.nodes.get(m) {
-            return Some((dn.olean_path.clone(), dn.is_module, dn.import_specs.clone()));
-        }
-        let olean_p = node
-            .external_olean_deps
-            .iter()
-            .find(|(em, _)| em == m)
-            .map(|(_, p)| p.clone())
+    let resolve_ext_mod_info = |m: &str, ext_path: Option<PathBuf>| -> Option<(PathBuf, bool, Vec<ParsedImport>)> {
+        let olean_p = ext_path
             .or_else(|| {
                 resolve_importable_module_in_package(&cfg.root_pkg, true, m)
                     .or_else(|| {
@@ -2506,6 +2524,26 @@ pub(super) fn build_setup_json(
             ),
         };
         Some((olean_p, is_mod, specs))
+    };
+    let resolve_mod_info = |m: &str| -> Option<(PathBuf, bool, Vec<ParsedImport>)> {
+        if let Some(dn) = dag.nodes.get(m) {
+            return Some((dn.olean_path.clone(), dn.is_module, dn.import_specs.clone()));
+        }
+        let ext_path = node
+            .external_olean_deps
+            .iter()
+            .find(|(em, _)| em == m)
+            .map(|(_, p)| p.clone());
+        let memo_key = (cfg.root_pkg.pkg_root.clone(), m.to_string(), ext_path.clone());
+        let memo = EXT_MODULE_SETUP_INFO_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = memo.lock().ok().and_then(|g| g.get(&memo_key).cloned()) {
+            return hit;
+        }
+        let info = resolve_ext_mod_info(m, ext_path);
+        if let Ok(mut g) = memo.lock() {
+            g.insert(memo_key, info.clone());
+        }
+        info
     };
     let flat_import_arts = lake_trace_uses_nested_mod_deps(&cfg.toolchain);
     let make_arts = |olean_p: &Path, is_mod: bool, want_all: bool| -> serde_json::Value {
@@ -5438,6 +5476,12 @@ pub(crate) fn build_project_modules_native_with_options(
         modules_outside_publication_gate: Vec::new(),
         transitive_csimp_posture_digest: None,
         staged_target_paths: Vec::new(),
+        root_modules: dag
+            .nodes
+            .values()
+            .filter(|n| n.is_root_pkg)
+            .map(|n| (n.module_name.clone(), n.olean_path.clone()))
+            .collect(),
     };
     if dag.nodes.is_empty() {
         return Ok(report);
@@ -5560,6 +5604,10 @@ pub(crate) fn build_project_modules_native_with_options(
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
     let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
+    // One read-only pass over the external dependency cone, with no artifact written in between
+    // (as in `ensure_imported_oleans_replayed_with_roots_and_axioms`): each module is resolved and
+    // digested once instead of once per closure that reaches it.
+    replay_batch.set_batch_read_only(true);
     for node in dag.nodes.values() {
         for (ext_mod, ext_path) in &node.external_olean_deps {
             if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
@@ -5575,6 +5623,7 @@ pub(crate) fn build_project_modules_native_with_options(
             }
         }
     }
+    replay_batch.set_batch_read_only(false);
     let ext_digests_ms = t_ext.elapsed().as_millis();
     let t_ext_replay = std::time::Instant::now();
     // Collect cached external `.olean` `@[csimp]` posture from `TurboStore`, and identify any

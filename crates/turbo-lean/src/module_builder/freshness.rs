@@ -5176,6 +5176,11 @@ static SOURCE_ANALYSIS_MEMO: OnceLock<
 > = OnceLock::new();
 
 pub(crate) fn clear_per_file_artifact_hash_memo() {
+    if let Some(m) = EXT_MODULE_SETUP_INFO_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
     if let Some(m) = PER_FILE_ARTIFACT_HASH_MEMO.get() {
         if let Ok(mut g) = m.lock() {
             g.clear();
@@ -5277,9 +5282,13 @@ pub(crate) fn lookup_cached_artifact_file_hash(
     let window = current_memo_window();
     let memo = PER_FILE_ARTIFACT_HASH_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = memo.lock() {
-        if let Some((w, entry)) = g.get(&canon_bytes) {
-            if *w == window
-                && entry.stat == cur_sig
+        // Keyed like the shm entry below (canonical path and a fresh, never memoized stat
+        // signature with subsecond timestamps), which already outlives memo windows and
+        // processes. Requiring the current window as well sent every lookup after a module
+        // publication (each bumps the window) back to the verified shm read, once per dependency
+        // file per module of a cached build.
+        if let Some((_, entry)) = g.get(&canon_bytes) {
+            if entry.stat == cur_sig
                 && (!need_imports || entry.olean_imports.is_some())
             {
                 return Some(entry.clone());
@@ -7024,6 +7033,9 @@ pub(super) fn resolve_olean_import_closure_cached_with_stat_memo(
 #[derive(Clone)]
 pub(super) struct ReplayClosureMemoEntry {
     pub(super) generation: u64,
+    /// Set once the entry's resolution and replay digests have been re-verified; afterwards only
+    /// the stat signatures of its reach are re-checked (see `closure_memo_is_fresh`).
+    pub(super) digests_verified: std::cell::Cell<bool>,
     pub(super) reach: Vec<usize>,
     pub(super) resolved_mods: Vec<(String, PathBuf)>,
     pub(super) tc_mods: Vec<String>,
@@ -7224,6 +7236,14 @@ impl ReplayLookupBatchCache {
                 return false;
             }
         }
+        // The entry's module resolution and replay digests were computed (or re-verified) since
+        // the last `invalidate_memo`, which every artifact mutation of this build calls, and every
+        // `.olean` of its reach still has the stat signature it was read with (checked above).
+        // Re-resolving and re-digesting the whole closure on every query made a fully cached
+        // build quadratic in the dependency cone (minutes for a Mathlib project).
+        if entry.digests_verified.get() {
+            return true;
+        }
         for (m, cached_p) in &entry.resolved_mods {
             if self.resolve_module_along_dirs(m).as_ref() != Some(cached_p) {
                 return false;
@@ -7237,6 +7257,7 @@ impl ReplayLookupBatchCache {
                 return false;
             }
         }
+        entry.digests_verified.set(true);
         true
     }
 
@@ -7363,6 +7384,7 @@ impl ReplayLookupBatchCache {
                     self.next_closure_gen += 1;
                     self.node_closures[uid] = Some(ReplayClosureMemoEntry {
                         generation,
+                        digests_verified: std::cell::Cell::new(true),
                         reach,
                         resolved_mods: resolved_vec,
                         tc_mods: tc_vec,
