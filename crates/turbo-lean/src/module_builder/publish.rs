@@ -13,6 +13,10 @@ pub struct NativeBuildReport {
     #[serde(default)]
     pub cone_source_paths: Vec<PathBuf>,
     pub bwrap_used: bool,
+    /// `[hygiene] test_modules` whose publication-gate rejection was reported, not fatal (built,
+    /// never cached).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modules_outside_publication_gate: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transitive_csimp_posture_digest: Option<String>,
     #[serde(skip)]
@@ -1641,6 +1645,31 @@ pub fn write_lake_module_hashes_and_trace(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A `[hygiene] test_modules` module that is, or imports, a module whose `run_cmd` was waived:
+/// tainted, never cached, and given no Lake sidecars.
+pub(super) fn waived_test_closure(dag: &ModuleDag, node: &ModuleNode) -> bool {
+    if !crate::splitter::hygiene_test_module(&node.module_name) {
+        return false;
+    }
+    let mut stack = vec![node.module_name.clone()];
+    let mut seen = HashSet::new();
+    while let Some(m) = stack.pop() {
+        if !seen.insert(m.clone()) {
+            continue;
+        }
+        let Some(n) = dag.nodes.get(&m) else {
+            continue;
+        };
+        if load_source_analysis_cached(&n.src_path)
+            .is_ok_and(|an| an.hygiene.waived_as_test_module(&m))
+        {
+            return true;
+        }
+        stack.extend(n.direct_dag_deps.iter().cloned());
+    }
+    false
+}
+
 pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -1651,6 +1680,15 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     trace_log: &[serde_json::Value],
     exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
 ) -> Result<()> {
+    // Lake sidecars would let Lake reuse an artifact the publication gate never admitted; a
+    // waived test closure is rebuilt by turbo-lean every time instead.
+    if waived_test_closure(dag, node) {
+        let _ = fs::remove_file(node.olean_path.with_extension("trace"));
+        for p in [&node.olean_path, &node.ilean_path, &node.c_path] {
+            let _ = fs::remove_file(format!("{}.hash", p.display()));
+        }
+        return Ok(());
+    }
     let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock
         .lock()
@@ -1701,7 +1739,7 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
         !hygiene.has_checking_weakening_option
     } else {
-        !hygiene.effective_has_checking_weakening()
+        !hygiene.checking_weakening_for_module(&node.module_name)
     };
     let no_forbidden_proof_tokens = sorry_ok
         && axiom_ok
@@ -5397,6 +5435,7 @@ pub(crate) fn build_project_modules_native_with_options(
         cached_modules: Vec::new(),
         cone_source_paths: dag.nodes.values().map(|n| n.src_path.clone()).collect(),
         bwrap_used: false,
+        modules_outside_publication_gate: Vec::new(),
         transitive_csimp_posture_digest: None,
         staged_target_paths: Vec::new(),
     };
@@ -7698,15 +7737,41 @@ pub(crate) fn build_project_modules_native_with_options(
                                 dur_ms,
                                 stdout_str,
                             } => (|| {
+                                // `[hygiene] test_modules`: a module whose `run_cmd` was waived is
+                                // tainted (never cached or published), so its test fixtures
+                                // (probe axioms, inline externs) need not pass the publication
+                                // gate; Lean's kernel still checked every declaration it added.
+                                // Decided from the frozen classification: tainted when the DAG was
+                                // built, and still the analysed bytes the DAG keyed.
+                                let waived_test_module = tainted_elab_host_effect_mods.contains(&mod_name)
+                                    && crate::splitter::hygiene_test_module(&mod_name)
+                                    && load_source_analysis_cached(&node.src_path).is_ok_and(|an| {
+                                        blake3::Hash::from(an.blake3).to_hex().as_str()
+                                            == node.src_blake3.as_str()
+                                            && an.hygiene.waived_as_test_module(&mod_name)
+                                    });
+                                // Only publication-gate verdicts are waived; timeouts, replay and
+                                // infrastructure failures still fail the build.
+                                let mut audit_exempt = false;
                                 if let Err(audit_err) = mod_audit_res {
-                                    wipe_node_locked(node, preserve_lake)?;
-                                    return Err(audit_err);
+                                    let verdict = format!("{audit_err:#}");
+                                    if !(waived_test_module
+                                        && verdict.contains("[TurboLean.KernelGate]"))
+                                    {
+                                        wipe_node_locked(node, preserve_lake)?;
+                                        return Err(audit_err);
+                                    }
+                                    audit_exempt = true;
+                                    eprintln!(
+                                        "[turbo-lean] test module `{mod_name}` is outside the publication gate (built, never cached): {verdict}"
+                                    );
+                                    report.modules_outside_publication_gate.push(mod_name.clone());
                                 }
                                 let post_audit_dig = compute_olean_artifact_set_digest_with_policy(
                                     &node.olean_path,
                                     preserve_lake,
                                 )?;
-                                if post_audit_dig != dig || !snap_matches_dig(&dig) {
+                                if post_audit_dig != dig || (!audit_exempt && !snap_matches_dig(&dig)) {
                                     wipe_node_locked(node, preserve_lake)?;
                                     anyhow::bail!(
                                             "Artifact digest mutated during `.olean` kernel audit for `{}`",
@@ -7748,8 +7813,8 @@ pub(crate) fn build_project_modules_native_with_options(
                                 report.modules_compiled += 1;
                                 hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
-                                let cas_store_opt = (!tainted_elab_host_effect_mods
-                                    .contains(&mod_name))
+                                let cas_store_opt = (!audit_exempt
+                                    && !tainted_elab_host_effect_mods.contains(&mod_name))
                                 .then(|| {
                                     fs::read_to_string(&node.src_path)
                                         .ok()
@@ -8468,6 +8533,7 @@ pub fn build_cone_export_filter_with(
             ("implemented_by", "allow", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
             ("ffi", "allow", "TURBO_LEAN_ALLOWED_FFI"),
             ("ffi", "cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
+            ("hygiene", "test_modules", crate::splitter::HYGIENE_TEST_MODULES_ENV),
             ("host_effects", "trust", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
             (
                 "host_effects",

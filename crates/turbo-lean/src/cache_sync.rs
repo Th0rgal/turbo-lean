@@ -2212,13 +2212,27 @@ fn load_project_dag(
             targets.push(t);
         }
     }
-    let dag = if expand_dependency_packages {
-        crate::module_builder::build_module_dag_for_cone_export(&cfg, &targets)
-    } else {
-        crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false)
-    }
-    .or_else(|_| crate::module_builder::build_module_dag(&cfg, &[]))
-    .ok()?;
+    let build = |targets: &[String]| {
+        if expand_dependency_packages {
+            crate::module_builder::build_module_dag_for_cone_export(&cfg, targets)
+        } else {
+            crate::module_builder::build_module_dag_with_trust(&cfg, targets, false)
+        }
+    };
+    // A root target a trusted build cannot resolve (e.g. a negative-control fixture library the
+    // soundness gate refuses) drops out; the DAG of the others is what this checkout built.
+    let dag = build(&targets)
+        .or_else(|_| {
+            let resolvable: Vec<String> = targets
+                .iter()
+                .filter(|t| build(std::slice::from_ref(*t)).is_ok())
+                .cloned()
+                .collect();
+            anyhow::ensure!(!resolvable.is_empty(), "No root target resolves");
+            build(&resolvable)
+        })
+        .or_else(|_| crate::module_builder::build_module_dag(&cfg, &[]))
+        .ok()?;
     Some((cfg, dag))
 }
 

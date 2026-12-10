@@ -4769,9 +4769,9 @@ pub(super) fn collect_fresh_dep_pkg_closure(
                     format!("Module {} ({})", cur.module_name, cur.src_path.display())
                 })?;
             } else {
-                splitter::reject_checking_weakening(&src).with_context(|| {
-                    format!("Module {} ({})", cur.module_name, cur.src_path.display())
-                })?;
+                splitter::reject_checking_weakening_for_module(&cur.module_name, &src).with_context(
+                    || format!("Module {} ({})", cur.module_name, cur.src_path.display()),
+                )?;
             }
             if spec_source_has_disallowed_elab_host_effects(cfg, &cur, &src) {
                 return Ok(None);
@@ -8468,7 +8468,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
         !hygiene.has_checking_weakening_option
     } else {
-        !hygiene.effective_has_checking_weakening()
+        !hygiene.checking_weakening_for_module(&node.module_name)
     };
     if !sorry_ok
         || !axiom_ok
