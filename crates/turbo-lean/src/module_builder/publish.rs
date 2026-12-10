@@ -1645,6 +1645,31 @@ pub fn write_lake_module_hashes_and_trace(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A `[hygiene] test_modules` module that is, or imports, a module whose `run_cmd` was waived:
+/// tainted, never cached, and given no Lake sidecars.
+pub(super) fn waived_test_closure(dag: &ModuleDag, node: &ModuleNode) -> bool {
+    if !crate::splitter::hygiene_test_module(&node.module_name) {
+        return false;
+    }
+    let mut stack = vec![node.module_name.clone()];
+    let mut seen = HashSet::new();
+    while let Some(m) = stack.pop() {
+        if !seen.insert(m.clone()) {
+            continue;
+        }
+        let Some(n) = dag.nodes.get(&m) else {
+            continue;
+        };
+        if load_source_analysis_cached(&n.src_path)
+            .is_ok_and(|an| an.hygiene.waived_as_test_module(&m))
+        {
+            return true;
+        }
+        stack.extend(n.direct_dag_deps.iter().cloned());
+    }
+    false
+}
+
 pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -1655,6 +1680,15 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     trace_log: &[serde_json::Value],
     exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
 ) -> Result<()> {
+    // Lake sidecars would let Lake reuse an artifact the publication gate never admitted; a
+    // waived test closure is rebuilt by turbo-lean every time instead.
+    if waived_test_closure(dag, node) {
+        let _ = fs::remove_file(node.olean_path.with_extension("trace"));
+        for p in [&node.olean_path, &node.ilean_path, &node.c_path] {
+            let _ = fs::remove_file(format!("{}.hash", p.display()));
+        }
+        return Ok(());
+    }
     let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock
         .lock()
