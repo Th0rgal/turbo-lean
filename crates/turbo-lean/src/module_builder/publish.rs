@@ -8528,7 +8528,7 @@ pub fn build_cone_export_filter(
     project_dir: &Path,
     cone_target: &str,
 ) -> Result<crate::pack::ExportInclusionFilter> {
-    build_cone_export_filter_with(store, project_dir, cone_target, true)
+    build_cone_export_filter_with(store, project_dir, &[cone_target.to_string()], true)
 }
 
 /// `build_cone_export_filter`; with `expand_deps = false` the cone is the trusted build's own
@@ -8538,12 +8538,15 @@ pub fn build_cone_export_filter(
 pub fn build_cone_export_filter_with(
     store: &TurboStore,
     project_dir: &Path,
-    cone_target: &str,
+    cone_targets: &[String],
     expand_deps: bool,
 ) -> Result<crate::pack::ExportInclusionFilter> {
-    let target = cone_target.trim();
+    let targets: Vec<String> = cone_targets
+        .iter()
+        .map(|t| t.trim().to_string())
+        .collect();
     anyhow::ensure!(
-        !target.is_empty(),
+        !targets.is_empty() && targets.iter().all(|t| !t.is_empty()),
         "`--cone` target must be a non-empty module or library name"
     );
     let canon_dir = project_dir
@@ -8603,9 +8606,9 @@ pub fn build_cone_export_filter_with(
     // in `dag.topological_order` (rather than pruned into `external_olean_deps`), so
     // `--cone <Target>` exports portable `module_unit` actions for a cold destination machine.
     let dag = if expand_deps {
-        build_module_dag_for_cone_export(&cfg, &[target.to_string()])?
+        build_module_dag_for_cone_export(&cfg, &targets)?
     } else {
-        build_module_dag_with_trust(&cfg, &[target.to_string()], false)?
+        build_module_dag_with_trust(&cfg, &targets, false)?
     };
     let preserve_project = crate::lake_build::worktree_auto_link_disabled(&canon_dir);
 

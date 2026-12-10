@@ -145,6 +145,10 @@ pub enum CacheCommands {
         /// build replayed (`[cache] dep_cones = true` does the same)
         #[arg(long)]
         dep_cones: bool,
+        /// Publish only the import cones of these targets (the ones this build built), resolved
+        /// as one DAG, instead of every root lib and exe (repeatable)
+        #[arg(long = "target")]
+        targets: Vec<String>,
     },
     /// Pull nearest ancestor portable CAS bundle, verify SHA-256, import into CAS, and hydrate `.lake/build`
     Pull {
@@ -2241,10 +2245,17 @@ fn load_project_dag(
 fn collect_push_dep_cones(
     store: &TurboStore,
     lean_dir: &Path,
+    targets: &[String],
 ) -> Result<Vec<crate::module_builder::DepConePublication>> {
     let canon = lean_dir.canonicalize()?;
-    let (cfg, dag) = load_project_dag(&canon, false)
-        .context("Cannot resolve the trusted project DAG")?;
+    let (cfg, dag) = if targets.is_empty() {
+        load_project_dag(&canon, false)
+    } else {
+        let cfg = crate::module_builder::resolve_project_config(&canon)?;
+        let dag = crate::module_builder::build_module_dag_with_trust(&cfg, targets, false)?;
+        Some((cfg, dag))
+    }
+    .context("Cannot resolve the trusted project DAG")?;
     crate::module_builder::collect_dep_cone_publications(store, &cfg, &dag)
 }
 
@@ -2618,6 +2629,9 @@ pub fn run_cache_push(
     // as before, so release-path consumers never go stale.
     let endpoint = resolve_cas_url(cas.url.as_deref(), true, &cache_cfg, None)?;
     anyhow::ensure!(scope_file.is_none() || endpoint.is_some(), "--scope requires a CAS endpoint");
+    // `cache push --target`: the targets this build built.
+    let push_targets: Vec<String> =
+        cas.cone.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     let mut scoped_export = None;
     let mut cas_summary: Option<CasPushSummary> = None;
     let mut cas_warning: Option<String> = None;
@@ -2637,7 +2651,12 @@ pub fn run_cache_push(
                 allowed_replay_artifact_digests: Some(recorded.replay_digests.into_iter().collect()),
             }
         } else {
-            current_tree_export_filter(store, &lean_dir, cas.dep_cones || cache_cfg.dep_cones)
+            current_tree_export_filter(
+                store,
+                &lean_dir,
+                cas.dep_cones || cache_cfg.dep_cones,
+                &push_targets,
+            )
                 .context("Cannot prove cache scope; run cache scope in the trusted built checkout")?
         };
         let branch = resolve_push_branch(cas.branch.as_deref(), &cache_cfg)?;
@@ -2650,7 +2669,7 @@ pub fn run_cache_push(
             );
             Vec::new()
         } else {
-            collect_push_dep_cones(store, &lean_dir)
+            collect_push_dep_cones(store, &lean_dir, &push_targets)
                 .context("Cannot collect the dependency cones to publish")?
         };
         let attempt = cas_push(
@@ -3282,7 +3301,7 @@ pub fn run_cache_command(
     match command {
         CacheCommands::Scope { project_dir, repo, out, pack_out } => {
             let lean_dir = resolve_lean_project_dir(&project_dir);
-            let filter = current_tree_export_filter(store, &lean_dir, false)?;
+            let filter = current_tree_export_filter(store, &lean_dir, false, &[])?;
             if let Some(pack_out) = pack_out {
                 let (actions, _, _, _) = pack::export_pack_with_delta_and_signing_key(
                     store, &pack_out, true, &HashSet::new(), &HashSet::new(), None,
@@ -3315,11 +3334,12 @@ pub fn run_cache_command(
             branch,
             scope,
             dep_cones,
+            targets,
         } => {
             let cas = CasOptions {
                 url,
                 branch,
-                cone: Vec::new(),
+                cone: targets.into_iter().map(PathBuf::from).collect(),
                 dep_cones,
             };
             let rep = run_cache_push(store, repo.as_deref(), tag.as_deref(), keep, &project_dir, &cas, scope.as_deref())?;
@@ -4067,8 +4087,20 @@ fn current_tree_export_filter(
     store: &TurboStore,
     lean_dir: &Path,
     dep_cones: bool,
+    targets: &[String],
 ) -> Result<pack::ExportInclusionFilter> {
     let canon = lean_dir.canonicalize()?;
+    if !targets.is_empty() {
+        let filter = crate::module_builder::build_cone_export_filter_with(
+            store, &canon, targets, !dep_cones,
+        )
+        .context("Cannot resolve the cache scope of the given targets")?;
+        anyhow::ensure!(
+            filter.allowed_actions.as_ref().is_some_and(|a| !a.is_empty()),
+            "No reachable build actions for the given targets"
+        );
+        return Ok(filter);
+    }
     let cfg = crate::module_builder::resolve_project_config(&canon)?;
     let targets = cfg.root_pkg.libs.iter().map(|l| &l.name)
         .chain(cfg.root_pkg.exes.iter().map(|e| &e.name));
@@ -4076,7 +4108,7 @@ fn current_tree_export_filter(
     let mut replay_digests = HashSet::new();
     for target in targets {
         let filter = match crate::module_builder::build_cone_export_filter_with(
-            store, &canon, target, !dep_cones,
+            store, &canon, std::slice::from_ref(target), !dep_cones,
         ) {
             Ok(filter) => filter,
             // A target this build cannot have produced (e.g. a negative-control fixture library
