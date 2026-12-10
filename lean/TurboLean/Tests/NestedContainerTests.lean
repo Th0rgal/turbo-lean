@@ -50,7 +50,7 @@ inductive Fn (C : Type) where
   | mk (f : Nat → C)
 
 /-- Universe-polymorphic: not plain. -/
-inductive Poly (C : Type u) where
+inductive Poly.{u} (C : Type u) where
   | mk (c : C)
 
 /-- A dependent field: not plain. -/
