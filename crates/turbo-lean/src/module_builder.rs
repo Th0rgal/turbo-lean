@@ -4463,12 +4463,14 @@ lean_lib Smoke where
         fs::create_dir_all(dir.join("c/include"))?;
         fs::write(dir.join("c/shim.c"), "int shim_open(void) { return 0; }\n")?;
         fs::write(dir.join("c/include/shim.h"), "int shim_open(void);\n")?;
+        // The recipe stands in for the archive Lake would build from `c/`.
+        fs::write(dir.join("native.a"), "!<arch>\nshim")?;
         let native = "@[extern \"shim_open\"]\nopaque rawOpen : IO UInt32\n";
         fs::write(dir.join("Native.lean"), native)?;
         fs::write(dir.join("User.lean"), "import Native\ndef useIt : IO UInt32 := rawOpen\n")?;
         let lake = |precompile: bool| {
             format!(
-                "import Lake\nopen Lake DSL\npackage shim\nextern_lib libshim pkg := do\n  inputTextFile (pkg.dir / \"c\" / \"shim.c\")\nlean_lib Native{}\n@[default_target]\nlean_lib User\n",
+                "import Lake\nopen Lake DSL\npackage shim\nextern_lib libshim pkg := do\n  inputTextFile (pkg.dir / \"native.a\")\nlean_lib Native{}\n@[default_target]\nlean_lib User\n",
                 if precompile { " where\n  precompileModules := true" } else { "" }
             )
         };
