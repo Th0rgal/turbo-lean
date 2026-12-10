@@ -11383,13 +11383,16 @@ pub fn fission_theorem_have_blocks(decl_source: &str, decl_name: &str) -> Vec<Fi
     sub_shards
 }
 
-/// Declared name and by-name argument names of `theorem <name> <binders> : <goal>` (no `:=`):
-/// the names that explicit, implicit and strict-implicit binder groups bind, in order, and none
-/// for an instance group, which an application fills by synthesis. `None` when the header is not
-/// a `theorem` or `lemma` with a top-level `:` after its binders, or a binder cannot be passed
-/// by name (`_`, a dotted or repeated name, a group that is not a name list), so a caller that
-/// applies another theorem by name (`(a := a)`) refuses the signature instead of guessing.
-pub(crate) fn theorem_signature_arg_names(signature: &str) -> Option<(String, Vec<String>)> {
+/// Declared name, by-name argument names and instance names of `theorem <name> <binders> : <goal>`
+/// (no `:=`): the names that explicit, implicit and strict-implicit binder groups bind, in order,
+/// and, apart, the names of `[inst : C]` groups, which an application fills by synthesis but which
+/// are still in scope. `None` when the header is not a `theorem` or `lemma` with a top-level `:`
+/// after its binders, or a binder cannot be passed by name (`_`, a dotted or repeated name, a group
+/// that is not a name list), so a caller that applies another theorem by name (`(a := a)`) refuses
+/// the signature instead of guessing.
+pub(crate) fn theorem_signature_arg_names(
+    signature: &str,
+) -> Option<(String, Vec<String>, Vec<String>)> {
     let clean = strip_lean_comments(signature);
     let header = strip_decl_prefixes(&clean);
     let after_keyword = ["theorem", "lemma"].into_iter().find_map(|keyword| {
@@ -11397,11 +11400,11 @@ pub(crate) fn theorem_signature_arg_names(signature: &str) -> Option<(String, Ve
         rest.starts_with(char::is_whitespace).then_some(rest)
     })?;
     let (name, mut rest) = take_leading_lean_ident(after_keyword.trim_start())?;
-    let mut names: Vec<String> = Vec::new();
+    let (mut names, mut instances): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     loop {
         rest = rest.trim_start();
         if rest.starts_with(':') && !rest.starts_with(":=") {
-            return Some((name.to_string(), names));
+            return Some((name.to_string(), names, instances));
         }
         let open = rest.chars().next()?;
         let close = match open {
@@ -11416,6 +11419,9 @@ pub(crate) fn theorem_signature_arg_names(signature: &str) -> Option<(String, Ve
         let mut inner = rest[open.len_utf8()..inner_end].trim_start();
         rest = &rest[group_end..];
         if open == '[' {
+            let named = take_leading_lean_ident(inner)
+                .filter(|(_, after)| after.trim_start().starts_with(':'));
+            instances.extend(named.map(|(ident, _)| ident.to_string()));
             continue;
         }
         let before = names.len();
