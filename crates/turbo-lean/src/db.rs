@@ -3789,8 +3789,6 @@ impl TurboStore {
         Ok(linked)
     }
 
-    /// Ensure a CAS blob on disk is uncompressed (if it was cold-compressed with `TLZ1`),
-    /// atomically rewriting it back to raw `0o444` bytes in the Hot tier so it can be hardlinked.
     /// The bytes of blob `blob_hash`, decompressed in memory and checked against its BLAKE3,
     /// without rewriting the stored file: for small metadata blobs a build only reads.
     pub fn read_blob_verified(&self, blob_hash: &str) -> Result<Vec<u8>> {
@@ -3812,6 +3810,8 @@ impl TurboStore {
         Ok(bytes)
     }
 
+    /// Ensure a CAS blob on disk is uncompressed (if it was cold-compressed with `TLZ1`),
+    /// atomically rewriting it back to raw `0o444` bytes in the Hot tier so it can be hardlinked.
     pub fn ensure_blob_uncompressed(&self, blob_hash: &str) -> Result<PathBuf> {
         let src = self.blob_path(blob_hash);
         let mut f = match open_regular_nofollow(&src) {

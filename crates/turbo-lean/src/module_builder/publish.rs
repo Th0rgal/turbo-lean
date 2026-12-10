@@ -5604,6 +5604,9 @@ pub(crate) fn build_project_modules_native_with_options(
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
     let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
+    // The scheduler accepts a module only through `verify_fast_store_authority`, which re-checks
+    // its closure in full, so closure queries may reuse entries verified earlier in the build.
+    replay_batch.set_reuse_verified_closures(true);
     // One read-only pass over the external dependency cone, with no artifact written in between
     // (as in `ensure_imported_oleans_replayed_with_roots_and_axioms`): each module is resolved and
     // digested once instead of once per closure that reaches it.
