@@ -1428,7 +1428,10 @@ pub(super) fn build_module_compile_command_with_priority(
     if let Some(ref plugin) = poison_plugin {
         cmd.arg(format!("--plugin={}", plugin.display()));
     }
-    cmd.arg("-Dwarn.sorry=true")
+    // `--json`: one structured message per line, so positions and severities (info messages
+    // have no text header) survive into the module's cached log, as with Lake.
+    cmd.arg("--json")
+        .arg("-Dwarn.sorry=true")
         .arg("-Ddebug.skipKernelTC=false")
         .arg(&node.src_path)
         .arg("-R")
@@ -1572,18 +1575,12 @@ pub(super) fn compile_single_module_staged_with_priority(
     let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
     if !output.status.success() {
-        // The error is printed with the failure below; the report still records it.
-        report_module_diagnostics(
-            &node.module_name,
-            "compiled",
-            &parse_lean_diagnostics_for_lake(cfg, node, &stdout_str),
-            false,
-        )?;
         anyhow::bail!(
             "Native Lean compilation failed for module `{}` ({}):\n{}\n{}",
             node.module_name,
             node.src_path.display(),
-            stdout_str.trim(),
+            format_trace_log_like_lean(&parse_lean_diagnostics_for_lake(cfg, node, &stdout_str))
+                .trim(),
             stderr_str.trim()
         );
     }

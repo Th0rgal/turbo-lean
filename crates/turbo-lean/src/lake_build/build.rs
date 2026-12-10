@@ -1114,6 +1114,69 @@ pub fn run_build_command(
     pin_level: i64,
     seed_shards: bool,
 ) -> Result<()> {
+    run_build_command_with_diagnostics(
+        store,
+        json_output,
+        targets,
+        project_dir,
+        trust_domain,
+        pin_level,
+        seed_shards,
+        None,
+    )
+}
+
+/// `turbo-lean build`. With `diagnostics_out`, a successful build also writes its diagnostics
+/// report there (`build_diagnostics_report`, one JSON object per line).
+#[allow(clippy::too_many_arguments)]
+pub fn run_build_command_with_diagnostics(
+    store: &mut TurboStore,
+    json_output: bool,
+    targets: Vec<String>,
+    project_dir: PathBuf,
+    trust_domain: String,
+    pin_level: i64,
+    seed_shards: bool,
+    diagnostics_out: Option<&Path>,
+) -> Result<()> {
+    let native = run_build(
+        store,
+        json_output,
+        targets.clone(),
+        project_dir.clone(),
+        trust_domain.clone(),
+        pin_level,
+        seed_shards,
+    )?;
+    let Some(out) = diagnostics_out else {
+        return Ok(());
+    };
+    let canon_dir = project_dir.canonicalize().unwrap_or(project_dir);
+    let records = crate::module_builder::build_diagnostics_report(
+        &canon_dir,
+        &targets,
+        trust_domain.starts_with("untrusted"),
+        native.as_ref(),
+    )?;
+    let mut buf = Vec::new();
+    for rec in &records {
+        serde_json::to_writer(&mut buf, rec)?;
+        buf.push(b'\n');
+    }
+    fs::write(out, buf)
+        .with_context(|| format!("Failed to write diagnostics report `{}`", out.display()))
+}
+
+/// Builds `targets`; returns the native module builder's report when it settled them.
+fn run_build(
+    store: &mut TurboStore,
+    json_output: bool,
+    targets: Vec<String>,
+    project_dir: PathBuf,
+    trust_domain: String,
+    pin_level: i64,
+    seed_shards: bool,
+) -> Result<Option<crate::module_builder::NativeBuildReport>> {
     // One top-level command, one Lake-input memo window.
     crate::module_builder::reset_lake_inputs_tag_memo();
     let t0 = Instant::now();
@@ -1234,7 +1297,7 @@ pub fn run_build_command(
                     dur_ms
                 );
             }
-            return Ok(());
+            return Ok(Some(build_report));
         }
         resolved_exe_targets = exe_t;
         module_prep_targets = prep_t;
@@ -1288,18 +1351,10 @@ pub fn run_build_command(
                 &file_hashes,
                 &targets,
             )?;
-            for entry in &outputs {
-                if entry.rel_path.contains("/packages/") {
+            for entry in outputs.iter().filter(|_| !json_output) {
+                if !entry.rel_path.ends_with(".trace") || entry.rel_path.contains("/packages/") {
                     continue;
                 }
-                let Some(module) = entry
-                    .rel_path
-                    .strip_suffix(".trace")
-                    .and_then(|p| p.split_once("/lib/lean/"))
-                    .map(|(_, rel)| rel.replace('/', "."))
-                else {
-                    continue;
-                };
                 let Ok(bytes) = fs::read(canon_dir.join(&entry.rel_path)) else {
                     continue;
                 };
@@ -1307,12 +1362,7 @@ pub fn run_build_command(
                     continue;
                 };
                 if let Some(log_arr) = val.get("log").and_then(|v| v.as_array()) {
-                    crate::module_builder::report_module_diagnostics(
-                        &module,
-                        "cached",
-                        log_arr,
-                        !json_output,
-                    )?;
+                    crate::module_builder::print_lake_trace_log(log_arr);
                 }
             }
             let auto_link_off = targets.is_empty() && worktree_auto_link_disabled(&canon_dir);
@@ -1581,7 +1631,7 @@ pub fn run_build_command(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn compose_cas_attested_olean_artifact_digest(outputs: &[BlobEntry]) -> Option<String> {
