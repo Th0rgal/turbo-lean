@@ -1065,6 +1065,16 @@ fn run(cli: Cli) -> Result<()> {
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
             None,
         ),
+        // Dependency-cone keys bind `[host_effects] trust`: read it like the builds that use them
+        // (at `--base` for a pinned pull).
+        Commands::Cache {
+            command: cache_sync::CacheCommands::Push { project_dir, .. },
+        } => (Some(project_dir.clone()), None),
+        Commands::Cache {
+            command: cache_sync::CacheCommands::Pull {
+                project_dir, base, ..
+            },
+        } => (Some(project_dir.clone()), base.as_deref()),
         _ => (None, None),
     };
     let cli_excludes: &[String] = match &cli.command {
@@ -1934,6 +1944,12 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     let mut store = TurboStore::open(cli.cache_dir.as_deref())?;
+    // Dependency cones installed in this store are consulted unless explicitly disabled.
+    if shm_cache::parse_relaxed_bool(&std::env::var("TURBO_LEAN_NO_DEP_CONES").unwrap_or_default())
+        != Some(true)
+    {
+        module_builder::set_dep_cone_store_root(Some(&store.root));
+    }
 
     // Open the Lake-input memo window for this command (see `reset_lake_inputs_tag_memo`). A CLI
     // process runs one command, so this is belt-and-braces here; `serve` and the MCP server call it
