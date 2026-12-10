@@ -170,6 +170,11 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     src_path: &Path,
     analysis: &CachedSourceAnalysis,
 ) -> bool {
+    // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module is
+    // never reused from a stamp or cache.
+    if analysis.hygiene.waived_as_test_module(module_name) {
+        return true;
+    }
     let Some(pkg_root_canon) = canonicalize_dir_cached(pkg_root) else {
         return true;
     };
@@ -211,6 +216,12 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
+    if crate::splitter::hygiene_test_module(module_name)
+        && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
+            .waived_as_test_module(module_name)
+    {
+        return true;
+    }
     let Some(pkg_root) = canonicalize_dir_cached(pkg_root) else {
         return true;
     };

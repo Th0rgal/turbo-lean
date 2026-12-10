@@ -814,6 +814,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     let ffi = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_FFI");
     let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
     let trust_pure_elab = normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV);
+    let test_modules = normalized_policy_env_vec(HYGIENE_TEST_MODULES_ENV);
     let excludes = active_exclude_patterns();
     let allow_macro_cmd = allow_macro_cmd_enabled();
     if axioms.is_empty()
@@ -824,6 +825,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         && ffi.is_empty()
         && host_effects.is_empty()
         && trust_pure_elab.is_empty()
+        && test_modules.is_empty()
         && excludes.is_empty()
         && !allow_macro_cmd
     {
@@ -837,6 +839,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         ("unsafe", &unsafe_decls),
         ("implemented_by", &impl_by),
         ("ffi", &ffi),
+        ("hygiene_test_modules", &test_modules),
     ] {
         h.update(tag.as_bytes());
         h.update(b":");
@@ -883,8 +886,6 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
 }
 
 impl HygieneReport {
-    /// Dynamic checking-weakening predicate honoring active `TURBO_LEAN_ALLOW_MACRO_CMD` policy
-    /// even when evaluated on a cached `HygieneReport` from SHM / source-analysis memos.
     /// `effective_has_checking_weakening` for module `module`, waiving only top-level
     /// `run_cmd` / `run_elab` / `run_meta` (and macros that expand to them) in modules listed in
     /// `[hygiene] test_modules`. Checking-weakening options (`debug.*`, `weak.*`,
@@ -904,6 +905,8 @@ impl HygieneReport {
             && hygiene_test_module(module)
     }
 
+    /// Dynamic checking-weakening predicate honoring active `TURBO_LEAN_ALLOW_MACRO_CMD` policy
+    /// even when evaluated on a cached `HygieneReport` from SHM / source-analysis memos.
     pub fn effective_has_checking_weakening(&self) -> bool {
         if self.has_checking_weakening_option || self.has_unquoted_checking_weakening_cmd {
             return true;
