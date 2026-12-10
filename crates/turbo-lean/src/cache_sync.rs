@@ -2623,7 +2623,7 @@ pub fn run_cache_push(
                 allowed_replay_artifact_digests: Some(recorded.replay_digests.into_iter().collect()),
             }
         } else {
-            current_tree_export_filter(store, &lean_dir)
+            current_tree_export_filter(store, &lean_dir, cas.dep_cones || cache_cfg.dep_cones)
                 .context("Cannot prove cache scope; run cache scope in the trusted built checkout")?
         };
         let branch = resolve_push_branch(cas.branch.as_deref(), &cache_cfg)?;
@@ -3268,7 +3268,7 @@ pub fn run_cache_command(
     match command {
         CacheCommands::Scope { project_dir, repo, out, pack_out } => {
             let lean_dir = resolve_lean_project_dir(&project_dir);
-            let filter = current_tree_export_filter(store, &lean_dir)?;
+            let filter = current_tree_export_filter(store, &lean_dir, false)?;
             if let Some(pack_out) = pack_out {
                 let (actions, _, _, _) = pack::export_pack_with_delta_and_signing_key(
                     store, &pack_out, true, &HashSet::new(), &HashSet::new(), None,
@@ -4045,10 +4045,14 @@ fn project_in_tree(lean_dir: &Path) -> Result<String> {
 }
 
 /// Action keys of the current tree's build (the import cones of every root lib/exe target), so
-/// a manifest describes this commit rather than everything the local store ever built.
+/// a manifest describes this commit rather than everything the local store ever built. With
+/// `dep_cones`, dependency packages are published as dependency cones, so each target's cone
+/// is the trusted build's own DAG (dependencies as external `.olean`s), the one that computed
+/// these keys; a dependency with a Lake recipe (ProofWidgets) cannot be expanded into nodes.
 fn current_tree_export_filter(
     store: &TurboStore,
     lean_dir: &Path,
+    dep_cones: bool,
 ) -> Result<pack::ExportInclusionFilter> {
     let canon = lean_dir.canonicalize()?;
     let cfg = crate::module_builder::resolve_project_config(&canon)?;
@@ -4057,8 +4061,18 @@ fn current_tree_export_filter(
     let mut actions = HashSet::new();
     let mut replay_digests = HashSet::new();
     for target in targets {
-        let filter = crate::module_builder::build_cone_export_filter(store, &canon, target)
-            .with_context(|| format!("Cannot resolve cache scope for {target}"))?;
+        let filter = match crate::module_builder::build_cone_export_filter_with(
+            store, &canon, target, !dep_cones,
+        ) {
+            Ok(filter) => filter,
+            // A target this build cannot have produced (e.g. a negative-control fixture library
+            // the soundness gate refuses) narrows the scope; it never widens it.
+            Err(e) if dep_cones => {
+                eprintln!("[turbo-lean] warning: cache scope skips `{target}`: {e:#}");
+                continue;
+            }
+            Err(e) => return Err(e.context(format!("Cannot resolve cache scope for {target}"))),
+        };
         actions.extend(filter.allowed_actions.context("Unscoped target actions")?);
         replay_digests.extend(filter.allowed_replay_artifact_digests.unwrap_or_default());
     }

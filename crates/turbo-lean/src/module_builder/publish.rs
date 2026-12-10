@@ -8411,6 +8411,19 @@ pub fn build_cone_export_filter(
     project_dir: &Path,
     cone_target: &str,
 ) -> Result<crate::pack::ExportInclusionFilter> {
+    build_cone_export_filter_with(store, project_dir, cone_target, true)
+}
+
+/// `build_cone_export_filter`; with `expand_deps = false` the cone is the trusted build's own
+/// DAG, whose dependency packages are external `.olean`s: what `cache push` publishes when
+/// dependency packages travel as dependency cones instead (a dependency with a Lake recipe, such
+/// as ProofWidgets' `widgetJsAll`, cannot be expanded into nodes).
+pub fn build_cone_export_filter_with(
+    store: &TurboStore,
+    project_dir: &Path,
+    cone_target: &str,
+    expand_deps: bool,
+) -> Result<crate::pack::ExportInclusionFilter> {
     let target = cone_target.trim();
     anyhow::ensure!(
         !target.is_empty(),
@@ -8471,7 +8484,11 @@ pub fn build_cone_export_filter(
     // Expand dependency-package modules with fresh `.olean`s on disk as explicit `ModuleNode`s
     // in `dag.topological_order` (rather than pruned into `external_olean_deps`), so
     // `--cone <Target>` exports portable `module_unit` actions for a cold destination machine.
-    let dag = build_module_dag_for_cone_export(&cfg, &[target.to_string()])?;
+    let dag = if expand_deps {
+        build_module_dag_for_cone_export(&cfg, &[target.to_string()])?
+    } else {
+        build_module_dag_with_trust(&cfg, &[target.to_string()], false)?
+    };
     let preserve_project = crate::lake_build::worktree_auto_link_disabled(&canon_dir);
 
     let mut tier_digests: HashMap<String, ModuleArtifactTierDigests> = HashMap::new();
