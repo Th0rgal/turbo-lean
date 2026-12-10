@@ -31,6 +31,7 @@ The list is the project's claim, not a proof: the worker still checks that each 
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import sys
@@ -401,8 +402,25 @@ def entries(project: pathlib.Path, exclude: list[pathlib.Path]) -> list[str]:
 
 
 def splice(toml: str, allow: list[str]) -> str:
-    """Replace the `[ffi]` table (and the generator's header line) or append one."""
+    """Replace the `[ffi]` table (and the generator's header line) or append one.
+
+    A hand-written `cache_sources` list in the table is kept as it is."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        raise ScanError("Python 3.11+ (tomllib) is needed to check the rewritten turbo-lean.toml") from None
+    try:
+        old_ffi = tomllib.loads(toml).get("ffi", {})
+    except tomllib.TOMLDecodeError as e:
+        raise ScanError(f"turbo-lean.toml: {e}; edit it by hand") from None
+    sources = old_ffi.get("cache_sources") if isinstance(old_ffi, dict) else None
+    if isinstance(old_ffi, dict) and set(old_ffi) - {"allow", "cache_sources"}:
+        raise ScanError("turbo-lean.toml: [ffi] has keys other than allow/cache_sources; edit it by hand")
+    if sources is not None and not (isinstance(sources, list) and all(isinstance(x, str) for x in sources)):
+        raise ScanError("turbo-lean.toml: [ffi] cache_sources must be a list of strings")
     table = HEADER + "[ffi]\nallow = [\n" + "".join(f'  "{e}",\n' for e in allow) + "]\n"
+    if sources is not None:
+        table += "cache_sources = [\n" + "".join(f"  {json.dumps(x)},\n" for x in sources) + "]\n"
     lines = toml.splitlines(keepends=True)
     start = next((i for i, l in enumerate(lines) if FFI_HEADER.match(l)), None)
     if start is None:
@@ -420,15 +438,12 @@ def splice(toml: str, allow: list[str]) -> str:
         tail = "".join(lines[end:])
         new = "".join(lines[:start]) + table + ("\n" + tail if tail else "")
     try:
-        import tomllib
-    except ModuleNotFoundError:
-        raise ScanError("Python 3.11+ (tomllib) is needed to check the rewritten turbo-lean.toml") from None
-    try:
         old_doc, new_doc = tomllib.loads(toml), tomllib.loads(new)
     except tomllib.TOMLDecodeError as e:
         raise ScanError(f"turbo-lean.toml: {e}; edit it by hand") from None
     old_doc.pop("ffi", None)
-    if new_doc.pop("ffi", None) != {"allow": allow} or new_doc != old_doc:
+    want = {"allow": allow} if sources is None else {"allow": allow, "cache_sources": sources}
+    if new_doc.pop("ffi", None) != want or new_doc != old_doc:
         raise ScanError("turbo-lean.toml: cannot replace [ffi] without changing other tables; edit it by hand")
     return new
 
@@ -589,6 +604,12 @@ def self_test() -> int:
         )
         assert run(root, True, [], ["Lib."]) == 0
         assert splice('[audit_spec]\npolicy = "default"\n', []) == '[audit_spec]\npolicy = "default"\n'
+    # A hand-written `cache_sources` survives a rewrite; malformed ones are refused.
+    kept = splice('[ffi]\nallow = ["old=o=o"]\ncache_sources = ["c/shim.c", "c/include/**"]\n', ["a=b=c"])
+    assert kept == HEADER + '[ffi]\nallow = [\n  "a=b=c",\n]\ncache_sources = [\n  "c/shim.c",\n  "c/include/**",\n]\n', kept
+    assert splice(kept, ["a=b=c"]) == kept
+    assert refused(lambda: splice('[ffi]\nallow = []\ncache_sources = "c/shim.c"\n', []))
+    assert refused(lambda: splice('[ffi]\nallow = []\nother = 1\n', []))
     print("ffi_allowlist self-test: ok")
     return 0
 

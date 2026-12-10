@@ -301,6 +301,42 @@ pub(crate) fn spec_in_project(cfg: &ProjectConfig, spec: &DiscoveredModuleSpec) 
         })
 }
 
+/// Whether a root-package module's runtime replacements (`@[extern]`, pure-escape `IO`,
+/// unallowlisted `@[implemented_by]` / `@[csimp]`) keep it out of the module cache.
+///
+/// `@[extern]` alone is admitted when the project opts in with `[ffi] cache_sources` and:
+/// - every `@[extern "<sym>"]` in the module is allowlisted for it in `[ffi] allow`, with no
+///   `attribute [extern]` command and no `unsafeIO` / `unsafeBaseIO` / `unsafePerformIO`;
+/// - the root package does not precompile modules, so Lean never loads the shim while it
+///   elaborates and the `.olean` / `.ilean` / `.c` cannot depend on native code;
+/// - the configured shim sources and Lake config resolve, and their digest is bound into every
+///   root-package module key (`compute_module_cas_key_pair_with_dynlibs_and_csimp`).
+///
+/// Trust domains are unchanged: an untrusted run may read actions a trusted producer stored
+/// under the same key, but only stores its own under `untrusted`.
+pub(super) fn root_runtime_replacement_disallowed(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    module_name: &str,
+    flags: crate::splitter::RawRootRuntimeReplacementFlags,
+    src: impl FnOnce() -> Option<String>,
+) -> bool {
+    if !flags.is_disallowed_under_current_env() {
+        return false;
+    }
+    let without_extern = crate::splitter::RawRootRuntimeReplacementFlags {
+        has_extern_or_unsafe_io: false,
+        ..flags
+    };
+    if without_extern.is_disallowed_under_current_env()
+        || pkg_extern_libs_reach_elaboration(&cfg.root_pkg)
+    {
+        return true;
+    }
+    !(src().is_some_and(|s| crate::splitter::root_source_externs_all_allowlisted(module_name, &s))
+        && crate::splitter::ffi_cache_sources_digest(pkg_root).is_some())
+}
+
 pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     cfg: &ProjectConfig,
     pkg_root: &Path,
@@ -319,7 +355,13 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     ) {
         true
     } else if is_root_pkg {
-        analysis.root_runtime_flags.is_disallowed_under_current_env()
+        root_runtime_replacement_disallowed(
+            cfg,
+            pkg_root,
+            module_name,
+            analysis.root_runtime_flags,
+            || fs::read_to_string(src_path).ok(),
+        )
     } else if is_git_pinned {
         false
     } else if !analysis.elab_host_effects_allow_pure_macros {
@@ -390,7 +432,13 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
                 crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
             )
         } else {
-            crate::splitter::source_has_disallowed_root_runtime_replacement_attribute(src_raw)
+            root_runtime_replacement_disallowed(
+                cfg,
+                pkg_root,
+                module_name,
+                crate::splitter::scan_raw_root_runtime_replacement_flags(src_raw),
+                || Some(src_raw.to_string()),
+            )
         }
     } else if is_git_pinned {
         false

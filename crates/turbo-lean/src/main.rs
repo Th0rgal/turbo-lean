@@ -1121,6 +1121,7 @@ fn run(cli: Cli) -> Result<()> {
             "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY_FROM_CONFIG",
             "TURBO_LEAN_ALLOWED_FFI",
             "TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG",
+            splitter::FFI_CACHE_SOURCES_ENV,
             splitter::TRUSTED_HOST_EFFECTS_ENV,
             "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
             splitter::TRUSTED_PURE_ELAB_ENV,
@@ -1209,6 +1210,8 @@ fn run(cli: Cli) -> Result<()> {
             .filter(|s| !s.trim().is_empty())
     };
     let mut config_kernel_setting: Option<String> = None;
+    // `[ffi] cache_sources` comes only from the project config read below.
+    std::env::remove_var(splitter::FFI_CACHE_SOURCES_ENV);
     if let Some(ref dir) = dir {
         let config = splitter::read_project_config(dir, rev)?.unwrap_or_default();
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
@@ -1254,6 +1257,14 @@ fn run(cli: Cli) -> Result<()> {
             std::env::set_var("TURBO_LEAN_ALLOWED_FFI", allow.unwrap_or_default().join(","));
             std::env::set_var("TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG", "1");
         }
+        // `[ffi] cache_sources = ["c/shim.c", "c/include/**"]`: opt-in to caching root-package
+        // modules whose only runtime replacement is allowlisted `@[extern]`; the listed files are
+        // bound into their module keys. Config only (base-pinned with `--base`), never inherited.
+        let cache_sources = shm_cache::toml_string_array(&config, "ffi", "cache_sources");
+        std::env::set_var(
+            splitter::FFI_CACHE_SOURCES_ENV,
+            cache_sources.unwrap_or_default().join(","),
+        );
         if rev.is_some()
             || std::env::var_os(splitter::TRUSTED_HOST_EFFECTS_ENV).is_none()
             || host_effects_from_config
