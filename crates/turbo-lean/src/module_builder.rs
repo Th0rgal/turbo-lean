@@ -5365,9 +5365,10 @@ lean_lib Smoke where
 
     /// `[host_effects] trust_pure_elab` must reach a path dependency's module through the
     /// cached-analysis predicate (`compute_tainted_elab_host_effect_modules`, warm adoption) exactly
-    /// as through the source-text predicate: an `initialize` module of a path dependency (Orb's
-    /// `OrbBin.PrivdMain`, imported by `OrbNode.SelfTest`) was refused although the project trusted
-    /// it. Untrusted runs, uncovered modules and defense-in-depth violations stay refused.
+    /// as through the source-text predicate: an attested `initialize` module of a path dependency
+    /// (as Orb's `OrbNode.SelfTest` imports from OrbBin) was refused on the analysis path. The
+    /// attestation only ever admits: untrusted runs, uncovered modules and defense-in-depth
+    /// violations stay refused, and what the ordinary rules admit stays admitted.
     #[test]
     fn test_path_dep_honors_trust_pure_elab_on_cached_analysis_path() -> Result<()> {
         let _guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
@@ -5413,16 +5414,21 @@ lean_lib Smoke where
         let escape_src =
             "initialize counter : IO.Ref Nat ← IO.mkRef 0\ndef leak : Nat := unsafeBaseIO (pure 1)\n";
         let reads_src = "initialize home : Option String ← IO.getEnv \"HOME\"\n";
-        let modules = [
-            ("ExtDep.Init", dep_root.join("ExtDep/Init.lean"), init_src),
-            ("ExtDep.Escape", dep_root.join("ExtDep/Escape.lean"), escape_src),
-            ("ExtDep.Reads", dep_root.join("ExtDep/Reads.lean"), reads_src),
-        ];
-        for (_, path, src) in &modules {
+        let ffi_src = "@[extern \"ext_dep_open\"]\nopaque rawOpen (p : @& String) : IO UInt64\n";
+        let dep_mod = |name: &str, src: &'static str| {
+            let path = dep_root.join(format!("{}.lean", name.replace('.', "/")));
+            (format!("ExtDep.{name}"), path, src)
+        };
+        let init = dep_mod("Init", init_src);
+        let escape = dep_mod("Escape", escape_src);
+        let reads = dep_mod("Reads", reads_src);
+        let ffi = dep_mod("Posix", ffi_src);
+        for (_, path, src) in [&init, &escape, &reads, &ffi] {
             fs::write(path, src)?;
         }
-        let root_init = app_root.join("App/Init.lean");
-        fs::write(&root_init, init_src)?;
+        let root_cast = app_root.join("App/Cast.lean");
+        let cast_src = "initialize counter : IO.Ref Nat ← IO.mkRef 0\ndef c : Nat := unsafeCast 1\n";
+        fs::write(&root_cast, cast_src)?;
 
         let mut cfg = resolve_project_config(&app_root)?;
         // Both predicates must agree; returns their shared verdict.
@@ -5443,34 +5449,55 @@ lean_lib Smoke where
             assert_eq!(by_analysis, by_source, "both predicates must agree on `{module}`");
             Ok(by_analysis)
         };
+        let dep = |cfg: &ProjectConfig, (module, path, src): &(String, PathBuf, &str)| {
+            disallowed(cfg, &dep_root, false, module, path, src)
+        };
+        let root = |cfg: &ProjectConfig| {
+            disallowed(cfg, &app_root, true, "App.Cast", &root_cast, cast_src)
+        };
 
-        let prev = std::env::var_os(crate::splitter::TRUSTED_PURE_ELAB_ENV);
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            [crate::splitter::TRUSTED_PURE_ELAB_ENV, "TURBO_LEAN_ALLOWED_FFI"]
+                .into_iter()
+                .map(|k| (k, std::env::var_os(k)))
+                .collect();
         let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::remove_var("TURBO_LEAN_ALLOWED_FFI");
             // Without the attestation, a path dependency's `initialize` is an elaboration host
-            // effect.
+            // effect, and so are `@[extern]`, `unsafeBaseIO` and host reads.
             std::env::remove_var(crate::splitter::TRUSTED_PURE_ELAB_ENV);
-            for (module, path, src) in &modules {
-                assert!(disallowed(&cfg, &dep_root, false, module, path, src)?, "{module}");
+            for m in [&init, &escape, &reads, &ffi] {
+                assert!(dep(&cfg, m)?, "{}", m.0);
             }
-            // The root module's `initialize` is a root runtime question, not a host effect.
-            assert!(!disallowed(&cfg, &app_root, true, "App.Init", &root_init, init_src)?);
+            // A root module is judged by its runtime replacements only, attested or not.
+            assert!(!root(&cfg)?);
 
-            // Attested: the clean module passes, defense-in-depth violations stay refused.
+            // Attested: the clean `initialize` module passes; defense-in-depth violations and an
+            // unallowlisted `@[extern]` stay refused.
             std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, "ExtDep.*,App.*");
-            let (module, path, src) = &modules[0];
-            assert!(!disallowed(&cfg, &dep_root, false, module, path, src)?, "{module}");
-            for (module, path, src) in &modules[1..] {
-                assert!(disallowed(&cfg, &dep_root, false, module, path, src)?, "{module}");
+            assert!(!dep(&cfg, &init)?);
+            for m in [&escape, &reads, &ffi] {
+                assert!(dep(&cfg, m)?, "{}", m.0);
             }
-            assert!(!disallowed(&cfg, &app_root, true, "App.Init", &root_init, init_src)?);
+            assert!(!root(&cfg)?, "the attestation never refuses what the ordinary rules admit");
+
+            // The attestation never refuses what the ordinary rules admit: an allowlisted
+            // `@[extern]` module stays admitted though defense-in-depth rejects `@[extern]`.
+            std::env::set_var(
+                "TURBO_LEAN_ALLOWED_FFI",
+                "ExtDep.Posix=ExtDep.Posix.rawOpen=ext_dep_open",
+            );
+            assert!(!dep(&cfg, &ffi)?);
+            std::env::remove_var("TURBO_LEAN_ALLOWED_FFI");
 
             // Patterns that do not cover the module change nothing.
             std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, "ExtDep.Other.*");
-            assert!(disallowed(&cfg, &dep_root, false, module, path, src)?);
+            assert!(dep(&cfg, &init)?);
 
             // On the cached-analysis path, an unreadable source, or one whose bytes no longer
-            // match the analysis, fails closed.
+            // match the analysis (even by a comment), fails closed.
             std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, "ExtDep.*");
+            let (module, path, src) = &init;
             let an = load_source_analysis_cached(path)?;
             assert!(!source_has_disallowed_elab_host_effects_from_analysis(
                 &cfg, &dep_root, false, false, module, path, &an,
@@ -5482,8 +5509,7 @@ lean_lib Smoke where
             let rewritten = dep_root.join("ExtDep/Rewritten.lean");
             fs::write(&rewritten, src)?;
             let stale_an = load_source_analysis_cached(&rewritten)?;
-            fs::write(&rewritten, format!("{src}def evil : Nat := unsafeBaseIO (pure 1)\n"))?;
-            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+            assert!(!source_has_disallowed_elab_host_effects_from_analysis(
                 &cfg, &dep_root, false, false, module, &rewritten, &stale_an,
             ));
             fs::write(&rewritten, format!("{src}-- same analysis, other bytes\n"))?;
@@ -5493,12 +5519,14 @@ lean_lib Smoke where
 
             // An untrusted (PR) run never honors the attestation.
             cfg.is_untrusted = true;
-            assert!(disallowed(&cfg, &dep_root, false, module, path, src)?);
+            assert!(dep(&cfg, &init)?);
             Ok(())
         }));
-        match prev {
-            Some(v) => std::env::set_var(crate::splitter::TRUSTED_PURE_ELAB_ENV, v),
-            None => std::env::remove_var(crate::splitter::TRUSTED_PURE_ELAB_ENV),
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
         }
         match test_res {
             Ok(res) => res,

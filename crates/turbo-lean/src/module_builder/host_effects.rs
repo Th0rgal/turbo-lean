@@ -337,25 +337,30 @@ pub(super) fn root_runtime_replacement_disallowed(
         && crate::splitter::ffi_cache_sources_digest(pkg_root).is_some())
 }
 
-/// The `[host_effects] trust_pure_elab` verdict, shared by the cached-analysis and source-text
-/// predicates below so root and path-dependency modules get the same policy on both paths.
-/// `Some(disallowed)` when a trusted run's configured patterns cover `module_name`: the module is
-/// then judged only by the mandatory defense-in-depth check, and an unreadable source fails
-/// closed. `None` (the ordinary rules apply) in an untrusted run or for an uncovered module.
-fn pure_elab_trust_verdict(
+/// Whether `[host_effects] trust_pure_elab` leaves a path-dependency module refused. Both
+/// predicates below combine it with their ordinary rules by `&&`, so the attestation can only
+/// admit a module the ordinary rules refuse, never refuse one they admit, and it means the same on
+/// the cached-analysis and source-text paths.
+///
+/// Root modules do not consult it: the defense-in-depth check refuses everything
+/// `root_runtime_replacement_disallowed` refuses, so it could never admit one more.
+///
+/// The attestation admits only in a trusted run, for a module its configured patterns cover, when
+/// the source (`src`) passes the mandatory defense-in-depth check. An unreadable source refuses.
+fn pure_elab_trust_refuses(
     cfg: &ProjectConfig,
     module_name: &str,
     src: impl FnOnce() -> Option<String>,
-) -> Option<bool> {
-    (!cfg.is_untrusted && crate::splitter::pure_elab_trusted(module_name)).then(|| {
-        src().is_none_or(|s| {
+) -> bool {
+    cfg.is_untrusted
+        || !crate::splitter::pure_elab_trusted(module_name)
+        || src().is_none_or(|s| {
             crate::splitter::source_violates_pure_elab_defense_in_depth(
                 &s,
                 crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
                 crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
             )
         })
-    })
 }
 
 pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
@@ -367,7 +372,7 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     src_path: &Path,
     analysis: &CachedSourceAnalysis,
 ) -> bool {
-    // The source text judged under `trust_pure_elab`: exactly the bytes `analysis` describes, so a
+    // Source text read back to refine the analysis: exactly the bytes `analysis` describes, so a
     // file rewritten after it was analysed fails closed instead of being judged on other text.
     let analysed_src = || {
         fs::read(src_path)
@@ -384,33 +389,29 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     ) {
         true
     } else if is_root_pkg {
-        pure_elab_trust_verdict(cfg, module_name, analysed_src).unwrap_or_else(|| {
-            root_runtime_replacement_disallowed(
-                cfg,
-                pkg_root,
-                module_name,
-                analysis.root_runtime_flags,
-                || fs::read_to_string(src_path).ok(),
-            )
-        })
+        root_runtime_replacement_disallowed(
+            cfg,
+            pkg_root,
+            module_name,
+            analysis.root_runtime_flags,
+            analysed_src,
+        )
     } else if is_git_pinned {
         false
-    } else if let Some(disallowed) = pure_elab_trust_verdict(cfg, module_name, analysed_src) {
-        disallowed
-    } else if !analysis.elab_host_effects_allow_pure_macros {
-        false
-    } else if !cfg.is_untrusted
-        && crate::splitter::module_has_allowed_ffi(module_name)
-        && fs::read_to_string(src_path).is_ok_and(|src_raw| {
-            !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
-                module_name,
-                &src_raw,
-            )
-        })
-    {
-        false
     } else {
-        true
+        let allowed_ffi_only = || {
+            !cfg.is_untrusted
+                && crate::splitter::module_has_allowed_ffi(module_name)
+                && analysed_src().is_some_and(|src_raw| {
+                    !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                        module_name,
+                        &src_raw,
+                    )
+                })
+        };
+        analysis.elab_host_effects_allow_pure_macros
+            && !allowed_ffi_only()
+            && pure_elab_trust_refuses(cfg, module_name, analysed_src)
     }
 }
 
@@ -458,35 +459,27 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
     if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) {
         true
     } else if is_root_pkg {
-        pure_elab_trust_verdict(cfg, module_name, || Some(src_raw.to_string())).unwrap_or_else(
-            || {
-                root_runtime_replacement_disallowed(
-                    cfg,
-                    pkg_root,
-                    module_name,
-                    crate::splitter::scan_raw_root_runtime_replacement_flags(src_raw),
-                    || Some(src_raw.to_string()),
-                )
-            },
+        root_runtime_replacement_disallowed(
+            cfg,
+            pkg_root,
+            module_name,
+            crate::splitter::scan_raw_root_runtime_replacement_flags(src_raw),
+            || Some(src_raw.to_string()),
         )
     } else if is_git_pinned {
         false
-    } else if let Some(disallowed) =
-        pure_elab_trust_verdict(cfg, module_name, || Some(src_raw.to_string()))
-    {
-        disallowed
-    } else if !crate::splitter::source_may_execute_elab_host_effects(src_raw, false) {
-        false
-    } else if !cfg.is_untrusted
-        && crate::splitter::module_has_allowed_ffi(module_name)
-        && !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
-            module_name,
-            src_raw,
-        )
-    {
-        false
     } else {
-        true
+        let allowed_ffi_only = || {
+            !cfg.is_untrusted
+                && crate::splitter::module_has_allowed_ffi(module_name)
+                && !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    module_name,
+                    src_raw,
+                )
+        };
+        crate::splitter::source_may_execute_elab_host_effects(src_raw, false)
+            && !allowed_ffi_only()
+            && pure_elab_trust_refuses(cfg, module_name, || Some(src_raw.to_string()))
     }
 }
 
