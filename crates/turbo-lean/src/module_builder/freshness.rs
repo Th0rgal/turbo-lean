@@ -5277,9 +5277,13 @@ pub(crate) fn lookup_cached_artifact_file_hash(
     let window = current_memo_window();
     let memo = PER_FILE_ARTIFACT_HASH_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = memo.lock() {
-        if let Some((w, entry)) = g.get(&canon_bytes) {
-            if *w == window
-                && entry.stat == cur_sig
+        // Keyed like the shm entry below (canonical path and a fresh, never memoized stat
+        // signature with subsecond timestamps), which already outlives memo windows and
+        // processes. Requiring the current window as well sent every lookup after a module
+        // publication (each bumps the window) back to the verified shm read, once per dependency
+        // file per module of a cached build.
+        if let Some((_, entry)) = g.get(&canon_bytes) {
+            if entry.stat == cur_sig
                 && (!need_imports || entry.olean_imports.is_some())
             {
                 return Some(entry.clone());

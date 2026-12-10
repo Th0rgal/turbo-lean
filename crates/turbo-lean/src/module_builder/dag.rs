@@ -8363,7 +8363,9 @@ pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str)
 /// Lake's `LeanLib.isBuildableModule`: one of the library's globs matches the module, or the
 /// module lies under a root that one of the globs selects.
 pub(crate) fn lib_can_build_module(lib: &LeanLibConfig, mod_name: &str) -> bool {
-    let under = |m: &str, p: &str| m.starts_with(&format!("{}.", p));
+    let under = |m: &str, p: &str| {
+        m.len() > p.len() && m.as_bytes()[p.len()] == b'.' && m.starts_with(p)
+    };
     let matches = |m: &str| {
         lib.globs.iter().any(|g| match g {
             GlobSpec::One(x) => m == x,
