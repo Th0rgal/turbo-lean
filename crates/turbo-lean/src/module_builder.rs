@@ -4465,6 +4465,9 @@ lean_lib Smoke where
         fs::write(dir.join("c/include/shim.h"), "int shim_open(void);\n")?;
         // The recipe stands in for the archive Lake would build from `c/`.
         fs::write(dir.join("native.a"), "!<arch>\nshim")?;
+        // An untrusted run reads the prebuilt archive instead of running the recipe.
+        fs::create_dir_all(dir.join(".lake/build/lib"))?;
+        fs::write(dir.join(".lake/build/lib/libshim.a"), "!<arch>\nprebuilt")?;
         let native = "@[extern \"shim_open\"]\nopaque rawOpen : IO UInt32\n";
         fs::write(dir.join("Native.lean"), native)?;
         fs::write(dir.join("User.lean"), "import Native\ndef useIt : IO UInt32 := rawOpen\n")?;
