@@ -10983,14 +10983,39 @@ pub fn build_module_dag_with_trust(
     is_untrusted: bool,
 ) -> Result<ModuleDag> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    build_module_dag_inner(cfg, targets, is_untrusted, false)
+    build_module_dag_inner(cfg, targets, is_untrusted, false, false)
 }
 
 pub(crate) fn build_module_dag_for_trusted_statement(
     cfg: &ProjectConfig,
     targets: &[String],
 ) -> Result<ModuleDag> {
-    build_module_dag_inner(cfg, targets, false, true)
+    build_module_dag_inner(cfg, targets, false, true, false)
+}
+
+/// The DAG `export --cone` selects trusted actions from: dependency-package modules are expanded
+/// into explicit nodes, as in an untrusted build, so the cone carries their `module_unit`
+/// actions to a cold consumer.
+///
+/// Unlike an untrusted build, it admits packages with dynamic Lake recipes (root custom targets,
+/// those of precompiling packages, dynamic `extern_lib`s), but only from a trusted configuration:
+/// resolving one ran those recipes (`materialize_lake_recipes`), folded the outputs that can reach
+/// a module into its config digest and so into every module key, and
+/// `validate_materialized_artifacts`, which every DAG build runs, fails closed on a recipe that is
+/// not materialized or an archive that changed since. The export then only selects actions the
+/// store holds as `trusted` under keys computed from that configuration, the ones its trusted
+/// producer built and stored; every consumer recomputes keys from its own configuration before
+/// it reuses one.
+pub(crate) fn build_module_dag_for_cone_export(
+    cfg: &ProjectConfig,
+    targets: &[String],
+) -> Result<ModuleDag> {
+    anyhow::ensure!(
+        !cfg.is_untrusted,
+        "Cone export needs a trusted configuration with materialized Lake recipes"
+    );
+    let _untrusted_shm_guard = crate::shm_cache::enter_untrusted_shm_bypass();
+    build_module_dag_inner(cfg, targets, true, false, true)
 }
 
 pub(super) fn build_module_dag_inner(
@@ -10998,8 +11023,9 @@ pub(super) fn build_module_dag_inner(
     targets: &[String],
     is_untrusted: bool,
     allow_prebuilt_dep_pkgs: bool,
+    admit_materialized_recipes: bool,
 ) -> Result<ModuleDag> {
-    if is_untrusted {
+    if is_untrusted && !(admit_materialized_recipes && !cfg.is_untrusted) {
         anyhow::ensure!(
             std::iter::once(&cfg.root_pkg)
                 .chain(&cfg.dep_pkgs)

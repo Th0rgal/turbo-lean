@@ -4452,6 +4452,74 @@ lean_lib Smoke where
         Ok(())
     }
 
+    /// `export --cone` expands dependency packages like an untrusted build, but must still export
+    /// the trusted actions of a package with dynamic Lake recipes (a root `target`, an
+    /// `extern_lib`) once this trusted configuration has materialized them. It refuses an
+    /// untrusted or unmaterialized configuration, exports only actions the store holds as
+    /// trusted, and an untrusted build still rejects the recipes.
+    #[test]
+    fn test_cone_export_admits_materialized_lake_recipes() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("cone_export_recipes");
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("A.lean"), "def answer : Nat := 42\n")?;
+        fs::write(dir.join("payload"), "first")?;
+        fs::write(dir.join("native.a"), "!<arch>\n")?;
+        fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\nopen System (FilePath)\npackage hybrid\ntarget generated pkg : FilePath := do\n  inputTextFile (pkg.dir / \"payload\")\nextern_lib libnative pkg := do\n  inputTextFile (pkg.dir / \"native.a\")\n@[default_target]\nlean_lib A\n")?;
+        let canon = dir.canonicalize()?;
+        let cfg = resolve_project_config(&canon)?;
+
+        // An untrusted build never runs the recipes.
+        let err = build_module_dag_with_trust(&cfg, &[], true).unwrap_err().to_string();
+        assert!(err.contains("dynamic Lake recipes"), "{err}");
+        // The cone export admits them only from a trusted configuration whose recipes are
+        // materialized (and unchanged since).
+        let cone = build_module_dag_for_cone_export(&cfg, &["A".to_string()])?;
+        assert!(cone.nodes.contains_key("A"));
+        let mut untrusted = cfg.clone();
+        untrusted.is_untrusted = true;
+        let mut unmaterialized_target = cfg.clone();
+        unmaterialized_target.root_pkg.inputs.retain(|i| i.name != "generated");
+        let mut unmaterialized_extern = cfg.clone();
+        unmaterialized_extern.root_pkg.extern_libs[0].static_artifact_blake3 = None;
+        for bad in [&untrusted, &unmaterialized_target, &unmaterialized_extern] {
+            assert!(build_module_dag_for_cone_export(bad, &["A".to_string()]).is_err());
+        }
+
+        // The trusted producer's action is exported.
+        let mut trusted_store = TurboStore::open(Some(&canon.join(".store-trusted")))?;
+        let rep = build_project_modules_native(
+            &mut trusted_store,
+            &canon,
+            &[],
+            "trusted",
+            1,
+            false,
+            true,
+            None,
+        )?;
+        assert_eq!(rep.modules_compiled, 1);
+        let filter = build_cone_export_filter(&trusted_store, &canon, "A")?;
+        let actions = filter.allowed_actions.expect("a cone export is scoped");
+        assert!(!actions.is_empty());
+        for key in &actions {
+            assert!(trusted_store.get_cached_action(key, "trusted")?.is_some());
+        }
+
+        // The key binds the recipe's output: once it changes, no stored action matches.
+        fs::write(dir.join("payload"), "second")?;
+        let filter = build_cone_export_filter(&trusted_store, &canon, "A")?;
+        assert!(filter.allowed_actions.expect("scoped").is_empty());
+        fs::write(dir.join("payload"), "first")?;
+
+        // A store without the producer's trusted action exports nothing.
+        let empty_store = TurboStore::open(Some(&canon.join(".store-empty")))?;
+        let filter = build_cone_export_filter(&empty_store, &canon, "A")?;
+        assert!(filter.allowed_actions.expect("scoped").is_empty());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     /// `[ffi] cache_sources`: a root module whose only runtime replacement is allowlisted
     /// `@[extern]` becomes cacheable (with its dependents), its key binds the shim sources and the
     /// allowlist in both trust domains, and every other shape stays uncached.

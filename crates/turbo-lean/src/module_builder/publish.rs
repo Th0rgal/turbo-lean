@@ -8301,11 +8301,10 @@ pub fn build_cone_export_filter(
         }
     }
     let cfg = resolve_project_config_with_trust(&canon_dir, false)?;
-    // Use `is_untrusted = true` solely during cone DAG expansion so dependency-package
-    // modules with fresh `.olean`s on disk are expanded as explicit `ModuleNode`s in
-    // `dag.topological_order` (rather than pruned into `external_olean_deps`), ensuring
+    // Expand dependency-package modules with fresh `.olean`s on disk as explicit `ModuleNode`s
+    // in `dag.topological_order` (rather than pruned into `external_olean_deps`), so
     // `--cone <Target>` exports portable `module_unit` actions for a cold destination machine.
-    let dag = build_module_dag_with_trust(&cfg, &[target.to_string()], true)?;
+    let dag = build_module_dag_for_cone_export(&cfg, &[target.to_string()])?;
     let preserve_project = crate::lake_build::worktree_auto_link_disabled(&canon_dir);
 
     let mut tier_digests: HashMap<String, ModuleArtifactTierDigests> = HashMap::new();
