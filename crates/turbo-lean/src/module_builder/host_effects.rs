@@ -372,6 +372,11 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
     src_path: &Path,
     analysis: &CachedSourceAnalysis,
 ) -> bool {
+    // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module and
+    // its importers are built but never cached.
+    if analysis.hygiene.waived_as_test_module(module_name) {
+        return true;
+    }
     // Source text read back to refine the analysis: exactly the bytes `analysis` describes, so a
     // file rewritten after it was analysed fails closed instead of being judged on other text.
     let analysed_src = || {
@@ -456,7 +461,12 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) {
+    if crate::splitter::hygiene_test_module(module_name)
+        && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
+            .waived_as_test_module(module_name)
+    {
+        true
+    } else if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) {
         true
     } else if is_root_pkg {
         root_runtime_replacement_disallowed(
@@ -1740,7 +1750,7 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
                         )
                     })?;
                     anyhow::ensure!(
-                        !hygiene.effective_has_checking_weakening(),
+                        !hygiene.checking_weakening_for_module(mod_name),
                         "Soundness hygiene violation in imported module `{mod_name}` ({}): {:?}",
                         standalone_src.display(),
                         hygiene.disallowed_items_under(allowed_axioms)
@@ -1776,7 +1786,7 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
         if is_git_pinned_dep {
             !hygiene.has_checking_weakening_option
         } else {
-            !hygiene.effective_has_checking_weakening()
+            !hygiene.checking_weakening_for_module(mod_name)
         },
         "Soundness hygiene violation in imported module `{mod_name}` ({}): {:?}",
         spec.src_path.display(),

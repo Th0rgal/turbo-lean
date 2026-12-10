@@ -719,6 +719,28 @@ pub const ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_ALLOW_MACRO_CMD";
 pub const ALLOW_MACRO_CMD_FROM_CONFIG_ENV: &str = "TURBO_LEAN_ALLOW_MACRO_CMD_FROM_CONFIG";
 pub const CLI_ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_CLI_ALLOW_MACRO_CMD";
 
+/// `[hygiene] test_modules = ["App.Tests.*"]`: test modules whose top-level `run_cmd` /
+/// `run_elab` / `run_meta` turbo-lean builds (uncached) instead of refusing. Set from the project
+/// config only.
+pub(crate) const HYGIENE_TEST_MODULES_ENV: &str = "TURBO_LEAN_HYGIENE_TEST_MODULES";
+
+pub(crate) fn hygiene_test_module(module: &str) -> bool {
+    normalized_policy_env_vec(HYGIENE_TEST_MODULES_ENV)
+        .iter()
+        .any(|p| glob_match(p, module))
+}
+
+/// `reject_checking_weakening`, with `[hygiene] test_modules` applied to `module`.
+pub(crate) fn reject_checking_weakening_for_module(module: &str, source: &str) -> anyhow::Result<()> {
+    let report = audit_hygiene(&strip_lean_comments(source));
+    anyhow::ensure!(
+        !report.checking_weakening_for_module(module),
+        "Soundness hygiene violation: {}",
+        report.disallowed_items().join(", ")
+    );
+    Ok(())
+}
+
 pub fn allow_macro_cmd_enabled() -> bool {
     crate::zygote::inbound_setting(ALLOW_MACRO_CMD_ENV)
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
@@ -863,6 +885,25 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
 impl HygieneReport {
     /// Dynamic checking-weakening predicate honoring active `TURBO_LEAN_ALLOW_MACRO_CMD` policy
     /// even when evaluated on a cached `HygieneReport` from SHM / source-analysis memos.
+    /// `effective_has_checking_weakening` for module `module`, waiving only top-level
+    /// `run_cmd` / `run_elab` / `run_meta` (and macros that expand to them) in modules listed in
+    /// `[hygiene] test_modules`. Checking-weakening options (`debug.*`, `weak.*`,
+    /// `warn.sorry false`), syntax-quoted commands and delimiter atoms are never waived. A waived
+    /// module is treated as having elaboration host effects, so it and everything importing it
+    /// stay out of the module cache.
+    pub(crate) fn checking_weakening_for_module(&self, module: &str) -> bool {
+        self.effective_has_checking_weakening() && !self.waived_as_test_module(module)
+    }
+
+    /// Whether `[hygiene] test_modules` waives this report's checking-weakening for `module`.
+    pub(crate) fn waived_as_test_module(&self, module: &str) -> bool {
+        self.has_unquoted_checking_weakening_cmd
+            && !self.has_checking_weakening_option
+            && !self.has_quoted_checking_weakening_cmd
+            && !self.has_delimiter_syntax_atom
+            && hygiene_test_module(module)
+    }
+
     pub fn effective_has_checking_weakening(&self) -> bool {
         if self.has_checking_weakening_option || self.has_unquoted_checking_weakening_cmd {
             return true;
@@ -14776,6 +14817,41 @@ mod tests {
             "def text := \"run_elab; set_option debug.skipKernelTC true\"",
         ] {
             assert!(reject_checking_weakening(command).is_ok(), "{command}");
+        }
+    }
+
+    /// `[hygiene] test_modules` waives only top-level `run_cmd`/`run_elab`/`run_meta` in listed
+    /// modules; options, quoted commands and unlisted modules stay refused.
+    #[test]
+    fn test_hygiene_test_modules_waive_only_top_level_run_cmd() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(HYGIENE_TEST_MODULES_ENV);
+        let run_cmd = "run_cmd do\n  let env ← Lean.getEnv\n  pure ()\n";
+        let weak_option = "set_option debug.skipKernelTC true\nrun_cmd pure ()\n";
+        let quoted = "macro \"m\" : command => `(run_cmd pure ())\n";
+        let report = |src: &str| audit_hygiene(&strip_lean_comments(src));
+
+        std::env::remove_var(HYGIENE_TEST_MODULES_ENV);
+        assert!(report(run_cmd).checking_weakening_for_module("App.Tests.A"));
+        assert!(reject_checking_weakening_for_module("App.Tests.A", run_cmd).is_err());
+
+        std::env::set_var(HYGIENE_TEST_MODULES_ENV, "App.Tests.*");
+        assert!(!report(run_cmd).checking_weakening_for_module("App.Tests.A"));
+        assert!(report(run_cmd).waived_as_test_module("App.Tests.A"));
+        assert!(reject_checking_weakening_for_module("App.Tests.A", run_cmd).is_ok());
+        // Unlisted modules, checking-weakening options and quoted commands stay refused.
+        assert!(report(run_cmd).checking_weakening_for_module("App.Core"));
+        assert!(report(weak_option).checking_weakening_for_module("App.Tests.A"));
+        assert!(!report(weak_option).waived_as_test_module("App.Tests.A"));
+        assert!(!report(quoted).waived_as_test_module("App.Tests.A"));
+        // A clean listed module is not "waived" (nothing to waive), so it may still be cached.
+        assert!(!report("def x : Nat := 1\n").waived_as_test_module("App.Tests.A"));
+
+        match prev {
+            Some(v) => std::env::set_var(HYGIENE_TEST_MODULES_ENV, v),
+            None => std::env::remove_var(HYGIENE_TEST_MODULES_ENV),
         }
     }
 

@@ -9980,9 +9980,9 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                                         })
                                         .map_err(|e| format!("{e:#}"))?;
                                 }
-                            } else if an.hygiene.effective_has_checking_weakening() {
+                            } else if an.hygiene.checking_weakening_for_module(&cur.module_name) {
                                 let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
-                                splitter::reject_checking_weakening(&raw)
+                                splitter::reject_checking_weakening_for_module(&cur.module_name, &raw)
                                     .with_context(|| {
                                         format!(
                                             "Module {} ({})",
@@ -10020,7 +10020,7 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                                     })
                                     .map_err(|e| format!("{e:#}"))?;
                             } else {
-                                splitter::reject_checking_weakening(src)
+                                splitter::reject_checking_weakening_for_module(&cur.module_name, src)
                                     .with_context(|| {
                                         format!(
                                             "Module {} ({})",
