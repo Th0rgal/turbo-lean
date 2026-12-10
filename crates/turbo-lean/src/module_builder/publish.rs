@@ -7698,15 +7698,27 @@ pub(crate) fn build_project_modules_native_with_options(
                                 dur_ms,
                                 stdout_str,
                             } => (|| {
+                                // `[hygiene] test_modules`: a module whose `run_cmd` was waived is
+                                // tainted (never cached or published), so its test fixtures
+                                // (probe axioms, inline externs) need not pass the publication
+                                // gate; Lean's kernel still checked every declaration it added.
+                                let audit_exempt = crate::splitter::hygiene_test_module(&mod_name)
+                                    && load_source_analysis_cached(&node.src_path)
+                                        .is_ok_and(|an| an.hygiene.waived_as_test_module(&mod_name));
                                 if let Err(audit_err) = mod_audit_res {
-                                    wipe_node_locked(node, preserve_lake)?;
-                                    return Err(audit_err);
+                                    if !audit_exempt {
+                                        wipe_node_locked(node, preserve_lake)?;
+                                        return Err(audit_err);
+                                    }
+                                    eprintln!(
+                                        "[turbo-lean] test module `{mod_name}` is outside the publication gate (built, never cached): {audit_err:#}"
+                                    );
                                 }
                                 let post_audit_dig = compute_olean_artifact_set_digest_with_policy(
                                     &node.olean_path,
                                     preserve_lake,
                                 )?;
-                                if post_audit_dig != dig || !snap_matches_dig(&dig) {
+                                if post_audit_dig != dig || (!audit_exempt && !snap_matches_dig(&dig)) {
                                     wipe_node_locked(node, preserve_lake)?;
                                     anyhow::bail!(
                                             "Artifact digest mutated during `.olean` kernel audit for `{}`",
@@ -7748,8 +7760,8 @@ pub(crate) fn build_project_modules_native_with_options(
                                 report.modules_compiled += 1;
                                 hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
-                                let cas_store_opt = (!tainted_elab_host_effect_mods
-                                    .contains(&mod_name))
+                                let cas_store_opt = (!audit_exempt
+                                    && !tainted_elab_host_effect_mods.contains(&mod_name))
                                 .then(|| {
                                     fs::read_to_string(&node.src_path)
                                         .ok()
