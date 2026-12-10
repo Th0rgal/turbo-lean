@@ -1,4 +1,5 @@
 import ConLecheBridge.Soundness
+import ConLecheBridge.ClosureExtension
 import Lean
 
 namespace ConLecheBridge.Audit
@@ -37,6 +38,10 @@ def bridgedTheorems : List Name :=
   , ``ConLecheBridge.driver_turbo_ndjson_exit_zero_model_exists
   , ``ConLecheBridge.driver_turbo_olean_exit_zero_model_exists
   , ``ConLecheBridge.driver_turbo_olean_false_never_exits_zero
+  , ``ConLecheBridge.readOleans_restricted_closure_thm_in_prepared_filled_stream
+  , ``ConLecheBridge.driver_turbo_olean_constant_exit_zero_checks_named_theorem
+  , ``ConLecheBridge.driver_turbo_olean_constant_false_never_exits_zero
+  , ``ConLecheBridge.checkDecls_extension_accepts_prefix_with_model
   ]
 
 def minAuditedTheorems : Nat := 31
