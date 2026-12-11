@@ -1214,6 +1214,7 @@ fn replay_untrusted_cuts_audited(
             &targets,
             None,
             &[],
+            None,
         )?;
         anyhow::ensure!(
             reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out,
@@ -1518,6 +1519,7 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
         &chain,
         &stub,
         &[],
+        None,
     )
     .with_context(|| cuts_rejected("identity pin"))?;
     anyhow::ensure!(

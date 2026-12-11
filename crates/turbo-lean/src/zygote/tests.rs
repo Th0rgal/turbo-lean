@@ -10695,6 +10695,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 &[],
                 &[],
                 false,
+                None,
             )
             .expect("live ZygoteWorker race_candidates wire round-trip");
             assert!(rep.ok, "race_candidates cap={cap} must succeed: {rep:?}");
