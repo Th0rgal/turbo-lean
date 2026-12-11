@@ -917,10 +917,23 @@ pub(super) fn eval_with_zygote_pool_attempt(
     } else {
         effective_lean_path.clone()
     };
+    let worker_env_val = |k: &str| -> String {
+        env_vars
+            .get(k)
+            .cloned()
+            .or_else(|| std::env::var(k).ok())
+            .unwrap_or_default()
+    };
+    let fork_env_tag = format!(
+        "fork={}:{}:{}",
+        worker_env_val("TURBO_LEAN_ZYGOTE_FORK"),
+        worker_env_val("TURBO_LEAN_ZYGOTE_FORK_SHARDS"),
+        worker_env_val("TURBO_LEAN_RACE_FORK_JOBS"),
+    );
     let pool_key = (
         toolchain_policy.clone(),
         worker_scope_key,
-        format!("{}#{}", closure_pool_digest, imports_csv),
+        format!("{}#{}#{}", closure_pool_digest, imports_csv, fork_env_tag),
     );
     let verified_cache_policy = match &args_digest_opt {
         Some(ad) => format!("{}#opts:{}", toolchain_policy, ad),
