@@ -1195,44 +1195,29 @@ pub(crate) fn per_worker_lean_num_threads(
     }
 }
 
-/// Fair-share per-worker `LEAN_NUM_THREADS` / `-j` budget with critical-path slack.
+/// Fair-share per-worker `LEAN_NUM_THREADS` / `-j` budget.
 ///
-/// Prevents `pool * 4` thread oversubscription on both trusted and untrusted (`bwrap`) builds:
-/// - Base share is `max(1, cores / active_workers)`.
-/// - When `is_critical_path` is true and slack cores exist, grants the module up to
-///   `fair_share + slack` (capped at `<= 4` when `is_untrusted` so 256 MiB per-thread stacks
-///   + `.olean` mappings stay inside the 12 GiB `RLIMIT_DATA` cap).
+/// Prevents `pool * configured` thread oversubscription on both trusted and untrusted
+/// (`bwrap`) builds. The share is `div_ceil(cores, pool)` with no slack giveback: the
+/// scheduler marks nearly every module critical, and leftover cores (`7 % 4`) used to
+/// become extra threads on every worker. A configured `LEAN_NUM_THREADS` is a cap, never
+/// a floor, including when one worker is in flight. Untrusted builds stay `<= 4` so
+/// 256 MiB per-thread stacks plus `.olean` mappings fit the 12 GiB `RLIMIT_DATA` cap.
 pub(crate) fn per_worker_lean_num_threads_with_slack(
     raw_env: Option<&str>,
     host_cores: usize,
     active_workers: usize,
-    is_critical_path: bool,
+    _is_critical_path: bool,
     is_untrusted: bool,
 ) -> usize {
     let pool = active_workers.max(1);
     let cores = host_cores.max(1);
-    let fair_share = (cores / pool).max(1);
-    let budget = if pool <= 1 {
-        cores
-    } else if is_critical_path {
-        let slack = cores.saturating_sub(fair_share.saturating_mul(pool));
-        (fair_share + slack.max(usize::from(cores > pool))).min(cores)
-    } else {
-        fair_share
-    };
-    let capped = if is_untrusted {
-        budget.min(4)
-    } else {
-        let configured = raw_env
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0);
-        match configured {
-            Some(c) if pool <= 1 => c,
-            Some(c) => c.min(budget),
-            None => budget,
-        }
-    };
-    capped.max(1)
+    let share = cores.div_ceil(pool).max(1).min(cores);
+    let budget = if is_untrusted { share.min(4) } else { share };
+    let configured = raw_env
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    configured.map_or(budget, |c| c.min(budget)).max(1)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2709,6 +2694,20 @@ pub(crate) fn node_source_has_disallowed_elab_host_effects(
     )
 }
 
+fn node_source_has_disallowed_elab_host_effects_cached(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+) -> bool {
+    load_source_analysis_cached(&node.src_path)
+        .ok()
+        .map(|an| node_source_has_disallowed_elab_host_effects_from_analysis(cfg, node, &an))
+        .unwrap_or_else(|| {
+            fs::read_to_string(&node.src_path)
+                .map(|s| node_source_has_disallowed_elab_host_effects(cfg, node, &s))
+                .unwrap_or(true)
+        })
+}
+
 pub(super) fn compute_tainted_elab_host_effect_modules(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -2719,14 +2718,7 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
         let Some(node) = dag.nodes.get(mod_name) else {
             continue;
         };
-        let self_tainted = load_source_analysis_cached(&node.src_path)
-            .ok()
-            .map(|an| node_source_has_disallowed_elab_host_effects_from_analysis(cfg, node, &an))
-            .unwrap_or_else(|| {
-                fs::read_to_string(&node.src_path)
-                    .map(|s| node_source_has_disallowed_elab_host_effects(cfg, node, &s))
-                    .unwrap_or(true)
-            });
+        let self_tainted = node_source_has_disallowed_elab_host_effects_cached(cfg, node);
         let dag_dep_tainted = node.direct_dag_deps.iter().any(|d| tainted.contains(d));
         let ext_dep_tainted = node.external_olean_deps.iter().any(|(_, olean_path)| {
             *ext_tainted_memo
@@ -2873,9 +2865,8 @@ pub(crate) fn adaptive_scheduler_audit_batch_size(
     if is_untrusted {
         8
     } else {
-        // In trusted mode, allow large overlapped batches (matching `coalesce_snapshot`)
-        // so snapshot materialization + union kernel replay amortize across waves without
-        // stalling audit dispatch behind a smaller cap.
+        // Trusted mode audits one wave per process. A large batch amortizes snapshot
+        // materialization without splitting that process.
         128
     }
 }
@@ -3326,6 +3317,32 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     live_lean_path_env: &str,
     is_untrusted: bool,
 ) -> Result<AuditBatchWorkerResult> {
+    run_audit_or_replay_batch_worker_bound_with_csimp_origins(
+        store_root,
+        cfg,
+        dag,
+        mod_names,
+        snap,
+        live_lean_path_env,
+        is_untrusted,
+        &HashSet::new(),
+    )
+}
+
+/// `fresh_local` names modules this trusted build just compiled (not restored from
+/// CAS, adopted from a pre-existing `.olean`, or imported). Those skip the per-module
+/// `Kernel.Environment.replay` child inside `--audit-modules`; the policy audit still
+/// runs. Everything else keeps the full replay.
+pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp_origins(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    mod_names: &[String],
+    snap: &std::sync::Arc<crate::zygote::ClosureSnapshot>,
+    live_lean_path_env: &str,
+    is_untrusted: bool,
+    fresh_local: &HashSet<String>,
+) -> Result<AuditBatchWorkerResult> {
     let (snap_lp, snap_dir) =
         crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_replay")?;
     let pinned_fd = crate::zygote::snapshot_pinned_dir_raw_fd(snap);
@@ -3395,9 +3412,23 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         }
     }
 
+    // A module compiled by this trusted build, with no host-effecting macro command, was
+    // just type-checked by `lean`. Replaying its kernel environment again is the audit
+    // tail. Pre-existing, restored, imported, untrusted, and macro-command modules stay
+    // on the full replay.
+    let fresh_local_audit = |m: &String| -> bool {
+        !is_untrusted
+            && fresh_local.contains(m)
+            && !crate::splitter::allow_macro_cmd_enabled()
+            && dag.nodes.get(m).is_some_and(|n| {
+                !node_source_has_disallowed_elab_host_effects_cached(cfg, n)
+            })
+    };
     let need_replay_audit: Vec<String> = audit
         .iter()
-        .filter(|m| is_untrusted || !snap_replayed.contains(*m))
+        .filter(|m| {
+            (is_untrusted || !snap_replayed.contains(*m)) && !fresh_local_audit(m)
+        })
         .cloned()
         .collect();
     let need_replay_dep: Vec<String> = replay_sorted
@@ -3536,7 +3567,8 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         let mut all_ok = true;
         for m in mods {
             let single_skip_replay = (is_untrusted && pre_replayed)
-                || (!is_untrusted && (pre_replayed || snap_replayed.contains(m)));
+                || (!is_untrusted
+                    && (pre_replayed || snap_replayed.contains(m) || fresh_local_audit(m)));
             let single_res =
                 crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")
                     .and_then(|_| {
@@ -3574,7 +3606,10 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
         let chunk_skip_replay = (is_untrusted && pre_replayed)
             || (!is_untrusted
-                && (pre_replayed || chunk.iter().all(|m| snap_replayed.contains(m))));
+                && (pre_replayed
+                    || chunk
+                        .iter()
+                        .all(|m| snap_replayed.contains(m) || fresh_local_audit(m))));
         match run_audit_chunk_subprocess_with_csimp(
             store_root,
             cfg,
@@ -3597,7 +3632,10 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 let mut run_half = |half: &[String]| -> Result<()> {
                     let half_skip_replay = (is_untrusted && pre_replayed)
                         || (!is_untrusted
-                            && (pre_replayed || half.iter().all(|m| snap_replayed.contains(m))));
+                            && (pre_replayed
+                                || half
+                                    .iter()
+                                    .all(|m| snap_replayed.contains(m) || fresh_local_audit(m))));
                     let _ = crate::zygote::ensure_bound_audit_closure(
                         snap,
                         "sched_audit_before_chunk",
@@ -3934,6 +3972,29 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     is_untrusted: bool,
     epoch: &mut crate::zygote::EpochAuditClosure,
 ) -> Result<AuditBatchWorkerResult> {
+    run_audit_or_replay_batch_worker_with_epoch_origins(
+        store_root,
+        cfg,
+        dag,
+        mod_names,
+        lean_path_env,
+        is_untrusted,
+        epoch,
+        &HashSet::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_audit_or_replay_batch_worker_with_epoch_origins(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    mod_names: &[String],
+    lean_path_env: &str,
+    is_untrusted: bool,
+    epoch: &mut crate::zygote::EpochAuditClosure,
+    fresh_local: &HashSet<String>,
+) -> Result<AuditBatchWorkerResult> {
     if mod_names.is_empty() {
         return Ok(AuditBatchWorkerResult {
             outcomes: HashMap::new(),
@@ -3951,7 +4012,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     ) {
         Ok(snap) => {
             let snap = std::sync::Arc::new(snap);
-            run_audit_or_replay_batch_worker_bound_with_csimp(
+            run_audit_or_replay_batch_worker_bound_with_csimp_origins(
                 store_root,
                 cfg,
                 dag,
@@ -3959,6 +4020,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                 &snap,
                 lean_path_env,
                 is_untrusted,
+                fresh_local,
             )
         }
         Err(batch_err) if mod_names.len() == 1 => {
@@ -3982,7 +4044,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                 ) {
                     Ok(snap) => {
                         let snap = std::sync::Arc::new(snap);
-                        match run_audit_or_replay_batch_worker_bound_with_csimp(
+                        match run_audit_or_replay_batch_worker_bound_with_csimp_origins(
                             store_root,
                             cfg,
                             dag,
@@ -3990,6 +4052,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                             &snap,
                             lean_path_env,
                             is_untrusted,
+                            fresh_local,
                         ) {
                             Ok(mut sub) => {
                                 if let Some(v) = sub.outcomes.remove(m) {

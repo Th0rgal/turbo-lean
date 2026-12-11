@@ -19130,6 +19130,12 @@ end Fixture
         assert_eq!(per_worker_lean_num_threads(Some("2"), 8, 2), 2);
         assert_eq!(per_worker_lean_num_threads(Some("8"), 8, 1), 8);
         assert_eq!(per_worker_lean_num_threads(None, 8, 1), 8);
+        // `available_parallelism` 7, jobs 4: leftover cores are not given back, and a
+        // configured `LEAN_NUM_THREADS` does not raise the share when one worker is in flight.
+        assert_eq!(per_worker_lean_num_threads_with_slack(Some("4"), 7, 4, true, false), 2);
+        assert_eq!(per_worker_lean_num_threads_with_slack(Some("4"), 7, 1, true, false), 4);
+        assert_eq!(per_worker_lean_num_threads_with_slack(None, 7, 4, false, false), 2);
+        assert_eq!(per_worker_lean_num_threads_with_slack(Some("8"), 8, 4, true, true), 2);
     }
 
     #[test]
