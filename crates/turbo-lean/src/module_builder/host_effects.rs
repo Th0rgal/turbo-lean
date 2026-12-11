@@ -3317,32 +3317,6 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     live_lean_path_env: &str,
     is_untrusted: bool,
 ) -> Result<AuditBatchWorkerResult> {
-    run_audit_or_replay_batch_worker_bound_with_csimp_origins(
-        store_root,
-        cfg,
-        dag,
-        mod_names,
-        snap,
-        live_lean_path_env,
-        is_untrusted,
-        &HashSet::new(),
-    )
-}
-
-/// `fresh_local` names modules this trusted build just compiled (not restored from
-/// CAS, adopted from a pre-existing `.olean`, or imported). Those skip the per-module
-/// `Kernel.Environment.replay` child inside `--audit-modules`; the policy audit still
-/// runs. Everything else keeps the full replay.
-pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp_origins(
-    store_root: &Path,
-    cfg: &ProjectConfig,
-    dag: &ModuleDag,
-    mod_names: &[String],
-    snap: &std::sync::Arc<crate::zygote::ClosureSnapshot>,
-    live_lean_path_env: &str,
-    is_untrusted: bool,
-    fresh_local: &HashSet<String>,
-) -> Result<AuditBatchWorkerResult> {
     let (snap_lp, snap_dir) =
         crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_replay")?;
     let pinned_fd = crate::zygote::snapshot_pinned_dir_raw_fd(snap);
@@ -3412,23 +3386,9 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp_origins(
         }
     }
 
-    // A module compiled by this trusted build, with no host-effecting macro command, was
-    // just type-checked by `lean`. Replaying its kernel environment again is the audit
-    // tail. Pre-existing, restored, imported, untrusted, and macro-command modules stay
-    // on the full replay.
-    let fresh_local_audit = |m: &String| -> bool {
-        !is_untrusted
-            && fresh_local.contains(m)
-            && !crate::splitter::allow_macro_cmd_enabled()
-            && dag.nodes.get(m).is_some_and(|n| {
-                !node_source_has_disallowed_elab_host_effects_cached(cfg, n)
-            })
-    };
     let need_replay_audit: Vec<String> = audit
         .iter()
-        .filter(|m| {
-            (is_untrusted || !snap_replayed.contains(*m)) && !fresh_local_audit(m)
-        })
+        .filter(|m| is_untrusted || !snap_replayed.contains(*m))
         .cloned()
         .collect();
     let need_replay_dep: Vec<String> = replay_sorted
@@ -3567,8 +3527,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp_origins(
         let mut all_ok = true;
         for m in mods {
             let single_skip_replay = (is_untrusted && pre_replayed)
-                || (!is_untrusted
-                    && (pre_replayed || snap_replayed.contains(m) || fresh_local_audit(m)));
+                || (!is_untrusted && (pre_replayed || snap_replayed.contains(m)));
             let single_res =
                 crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")
                     .and_then(|_| {
@@ -3606,10 +3565,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp_origins(
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
         let chunk_skip_replay = (is_untrusted && pre_replayed)
             || (!is_untrusted
-                && (pre_replayed
-                    || chunk
-                        .iter()
-                        .all(|m| snap_replayed.contains(m) || fresh_local_audit(m))));
+                && (pre_replayed || chunk.iter().all(|m| snap_replayed.contains(m))));
         match run_audit_chunk_subprocess_with_csimp(
             store_root,
             cfg,
@@ -3632,10 +3588,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp_origins(
                 let mut run_half = |half: &[String]| -> Result<()> {
                     let half_skip_replay = (is_untrusted && pre_replayed)
                         || (!is_untrusted
-                            && (pre_replayed
-                                || half
-                                    .iter()
-                                    .all(|m| snap_replayed.contains(m) || fresh_local_audit(m))));
+                            && (pre_replayed || half.iter().all(|m| snap_replayed.contains(m))));
                     let _ = crate::zygote::ensure_bound_audit_closure(
                         snap,
                         "sched_audit_before_chunk",
@@ -3963,6 +3916,7 @@ pub(super) fn run_audit_or_replay_batch_worker(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     store_root: &Path,
     cfg: &ProjectConfig,
@@ -3971,29 +3925,6 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     lean_path_env: &str,
     is_untrusted: bool,
     epoch: &mut crate::zygote::EpochAuditClosure,
-) -> Result<AuditBatchWorkerResult> {
-    run_audit_or_replay_batch_worker_with_epoch_origins(
-        store_root,
-        cfg,
-        dag,
-        mod_names,
-        lean_path_env,
-        is_untrusted,
-        epoch,
-        &HashSet::new(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_audit_or_replay_batch_worker_with_epoch_origins(
-    store_root: &Path,
-    cfg: &ProjectConfig,
-    dag: &ModuleDag,
-    mod_names: &[String],
-    lean_path_env: &str,
-    is_untrusted: bool,
-    epoch: &mut crate::zygote::EpochAuditClosure,
-    fresh_local: &HashSet<String>,
 ) -> Result<AuditBatchWorkerResult> {
     if mod_names.is_empty() {
         return Ok(AuditBatchWorkerResult {
@@ -4012,7 +3943,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch_origins(
     ) {
         Ok(snap) => {
             let snap = std::sync::Arc::new(snap);
-            run_audit_or_replay_batch_worker_bound_with_csimp_origins(
+            run_audit_or_replay_batch_worker_bound_with_csimp(
                 store_root,
                 cfg,
                 dag,
@@ -4020,7 +3951,6 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch_origins(
                 &snap,
                 lean_path_env,
                 is_untrusted,
-                fresh_local,
             )
         }
         Err(batch_err) if mod_names.len() == 1 => {
@@ -4044,7 +3974,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch_origins(
                 ) {
                     Ok(snap) => {
                         let snap = std::sync::Arc::new(snap);
-                        match run_audit_or_replay_batch_worker_bound_with_csimp_origins(
+                        match run_audit_or_replay_batch_worker_bound_with_csimp(
                             store_root,
                             cfg,
                             dag,
@@ -4052,7 +3982,6 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch_origins(
                             &snap,
                             lean_path_env,
                             is_untrusted,
-                            fresh_local,
                         ) {
                             Ok(mut sub) => {
                                 if let Some(v) = sub.outcomes.remove(m) {

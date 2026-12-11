@@ -6032,12 +6032,7 @@ pub(crate) fn build_project_modules_native_with_options(
     let audit_pool_size = 1;
     enum AuditWorkerJob {
         PrewarmZygote,
-        Batch {
-            mods: Vec<(String, u64)>,
-            /// Modules in `mods` this trusted build just compiled. Only those may take
-            /// `--audit-modules --skip-child-replay`; restored and adopted `.olean`s do not.
-            fresh_local: HashSet<String>,
-        },
+        Batch(Vec<(String, u64)>),
     }
     let audit_work_queue: std::sync::Mutex<VecDeque<AuditWorkerJob>> =
         std::sync::Mutex::new(VecDeque::new());
@@ -6170,14 +6165,11 @@ pub(crate) fn build_project_modules_native_with_options(
                         AuditWorkerJob::PrewarmZygote => {
                             let _ = ensure_zygote(&mut zygote_ready);
                         }
-                        AuditWorkerJob::Batch {
-                            mods: batch_mods,
-                            fresh_local,
-                        } => {
+                        AuditWorkerJob::Batch(batch_mods) => {
                             let batch_names: Vec<String> =
                                 batch_mods.iter().map(|(m, _)| m.clone()).collect();
                             let res = ensure_zygote(&mut zygote_ready).and_then(|()| {
-                                run_audit_or_replay_batch_worker_with_epoch_origins(
+                                run_audit_or_replay_batch_worker_with_epoch(
                                     store_root_ref,
                                     cfg_ref,
                                     dag_ref,
@@ -6185,7 +6177,6 @@ pub(crate) fn build_project_modules_native_with_options(
                                     lp_ref,
                                     is_untrusted,
                                     &mut epoch_closure,
-                                    &fresh_local,
                                 )
                             });
                             let _ = tx.send(SchedulerEvent::AuditBatchFinished { batch_mods, res });
@@ -7088,16 +7079,6 @@ pub(crate) fn build_project_modules_native_with_options(
                     });
                 }
                     if !batch_mods.is_empty() {
-                        // One audit process is in flight (`audit_pool_size` is 1). Holding a
-                        // short batch until 24 modules accumulate leaves that process idle
-                        // through the compile wave, then pays the audit as a serial tail.
-                        let coalesce_snapshot = false;
-                        if coalesce_snapshot {
-                        for m in batch_mods.into_iter().rev() {
-                            pending_audit_queue.push_front(m);
-                        }
-                        break;
-                    }
                     if profile_phases {
                         eprintln!(
                             "[turbo-lean][profile] audit_dispatch: n={} (elapsed={}ms)",
@@ -7113,21 +7094,8 @@ pub(crate) fn build_project_modules_native_with_options(
                                 (m, ep)
                             })
                             .collect();
-                        let fresh_local = batch_with_epochs
-                            .iter()
-                            .filter(|(m, _)| {
-                                matches!(
-                                    pending_audit_meta.get(m),
-                                    Some(PendingAuditOrigin::Compiled { .. })
-                                )
-                            })
-                            .map(|(m, _)| m.clone())
-                            .collect();
                         let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.push_back(AuditWorkerJob::Batch {
-                            mods: batch_with_epochs,
-                            fresh_local,
-                        });
+                        guard.push_back(AuditWorkerJob::Batch(batch_with_epochs));
                     }
                     audit_work_cv.notify_one();
                     in_flight_audits += 1;
@@ -7152,7 +7120,7 @@ pub(crate) fn build_project_modules_native_with_options(
                     let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
                     let dropped =                     guard
                         .iter()
-                        .filter(|j| matches!(j, AuditWorkerJob::Batch { .. }))
+                        .filter(|j| matches!(j, AuditWorkerJob::Batch(_)))
                         .count();
                     guard.clear();
                     in_flight_audits = in_flight_audits.saturating_sub(dropped);
