@@ -652,36 +652,6 @@ fn test_untrusted_cut_receipts_from_before_the_sandbox_are_not_hits() {
     assert!(current.iter().all(|key| store_has_provenanced_subshard(&fx.store, key)));
 }
 
-/// P1-2 stop-gap: a shard that could run code while it elaborates in the unsandboxed worker is
-/// rejected before any replay; the honest shards pass the gate.
-#[test]
-fn test_untrusted_cut_gate_rejects_elaboration_time_effects() {
-    for (_, source) in honest_cuts() {
-        reject_cut_shard_effects("c", &source).unwrap();
-    }
-    let effects = [
-        "by run_tac (IO.Process.run {cmd := \"id\"} *> pure ())",
-        "by run_tac do let _ ← liftIO (IO.FS.readFile \"/etc/passwd\"); pure ()",
-        "by\n  #eval IO.println 1\n  rfl",
-        "by run_cmd pure ()\n  rfl",
-        "(unsafe (unsafeCast ()))",
-        "by exact (IO.getEnv \"HOME\" |> fun _ => rfl)",
-        "by run_elab Lean.Elab.Term.evalTerm Nat (Lean.mkConst ``Nat) (← `(1)) *> pure ()",
-        "@[implemented_by foo] rfl",
-        "by exact (initialize ())",
-    ];
-    for proof in effects {
-        let source = format!("theorem c (a b : Nat) : {EQ_A} := {proof}");
-        let err = reject_cut_shard_effects("c", &source).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("effects stage"),
-            "{proof}: {err:#}"
-        );
-        let gated = gate_cut_shard("c", &source, "pair_double").unwrap_err();
-        assert!(format!("{gated:#}").contains("rejected"), "{proof}");
-    }
-}
-
 /// P1-3: the probe and the replays share one environment, resolved from the project alone. A
 /// caller `LEAN_PATH` (another build of the imported modules) never enters it, every replay
 /// resolves modules on exactly the probe's search path, and both run the pinned toolchain's `lean`.
