@@ -906,7 +906,7 @@ jobs:
         run: |
           set -euo pipefail
           t0=$(date +%s)
-          TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --project-dir lean --json
+          LEAN_NUM_THREADS=2 TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --project-dir lean --json
           t1=$(date +%s)
           echo "[timing] turbo-lean build: $((t1 - t0))s"
           ./target/release/turbo-lean check lean/TurboLean/Reflection.lean --decl lookup_chain_sound --project-dir lean --json
@@ -992,7 +992,7 @@ jobs:
           if [ -f .turbo-pack/cache.tlpack ]; then
             ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
           fi
-          TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --project-dir lean --json
+          LEAN_NUM_THREADS=2 TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --project-dir lean --json
           ./target/release/turbo-lean seed-shards --project-dir lean --json
           ./target/release/turbo-lean status --json
           ./target/release/turbo-lean gc --max-reclaimable-bytes 2147483648 --json
