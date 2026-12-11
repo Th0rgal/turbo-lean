@@ -645,18 +645,20 @@ fn test_untrusted_subgoal_cuts_receipts_bind_imported_modules() {
         return;
     };
     let _env = env_lock();
-    // The project's own search path, the only one the probe and the replays use, starts at this
-    // library directory.
-    let lib = fx.dir.join("proj/.lake/build/lib/lean");
+    // `Imp` is a module of the project: its source sits under `proj`, the root the probe and the
+    // replays resolve imports from, and `-R` names that root. The project's own search path, the
+    // only one they use, starts at the library directory its `.olean` goes to.
+    let proj = fx.dir.join("proj");
+    let lib = proj.join(".lake/build/lib/lean");
     fs::create_dir_all(&lib).unwrap();
     let compile = |fx: &CutsFixture, value: u8| {
-        let source = fx.dir.join("Imp.lean");
+        let source = proj.join("Imp.lean");
         fs::write(&source, format!("def impN : Nat := {value}\n")).unwrap();
         let built = Command::new(&fx.lean_bin)
             .envs(&fx.env_vars)
             .arg(&source)
             .arg("-R")
-            .arg(&fx.dir)
+            .arg(&proj)
             .arg("-o")
             .arg(lib.join("Imp.olean"))
             .output()
@@ -664,11 +666,31 @@ fn test_untrusted_subgoal_cuts_receipts_bind_imported_modules() {
         let stderr = String::from_utf8_lossy(&built.stderr);
         assert!(built.status.success(), "compiling Imp: {stderr}");
     };
+    // The import digest a verify binds into its receipt keys, resolved the way a verify does.
+    let imports = |fx: &CutsFixture| {
+        let file = proj.join("UntrustedSubgoalCuts.lean");
+        let env = UntrustedCutEnv::resolve(&proj, &file).unwrap();
+        compute_imported_olean_interface_hashes(&fx.prefix, &proj, Some(env.lean_path.as_str()))
+    };
     fx.prefix = format!("import Imp\n{CUTS_PREFIX}");
     let shards = honest_cuts();
     let hits = |fx: &mut CutsFixture| fx.verify(&shards).unwrap().hits;
     compile(&fx, 2);
     assert_eq!(hits(&mut fx), 0, "nothing to reuse yet");
+    // The receipts the first verify stored are keyed on a non-empty digest of `Imp`, so the
+    // recompile below is what moves their keys.
+    let digest = imports(&fx);
+    assert!(
+        !digest.is_empty(),
+        "no import digest enters the receipt keys"
+    );
+    for (label, source) in &shards {
+        let key = untrusted_cut_store_key(CUTS_TOOLCHAIN, &digest, &fx.prefix, label, source);
+        assert!(
+            store_has_provenanced_subshard(&fx.store, &key),
+            "{label}: {digest:?}"
+        );
+    }
     assert_eq!(hits(&mut fx), 3, "the same module serves every receipt");
     compile(&fx, 3);
     assert_eq!(hits(&mut fx), 0, "a changed module serves no receipt");
