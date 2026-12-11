@@ -3633,7 +3633,15 @@ impl TurboStore {
             if out.rel_path.starts_with("thm:") {
                 continue;
             }
-            let src = self.ensure_blob_uncompressed(&out.blob_hash)?;
+            let dst = canon_root.join(&out.rel_path);
+            let is_exe_bin = matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
+                || is_lake_build_bin_executable_path(&dst);
+            // Mutable sidecars (every root `.lake/build/` path) are byte-copied, so an already
+            // uncompressed CAS blob must not be rewritten in place just to seal a hardlink inode.
+            let src = self.ensure_blob_uncompressed_with_promote(
+                &out.blob_hash,
+                !is_mutable_sidecar_dest(&dst, is_exe_bin),
+            )?;
             if !matches!(
                 probe_blob_digest(&src, &out.blob_hash, out.size_bytes),
                 BlobDisk::Intact
@@ -3646,9 +3654,6 @@ impl TurboStore {
                     out.blob_hash
                 );
             }
-            let dst = canon_root.join(&out.rel_path);
-            let is_exe_bin = matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
-                || is_lake_build_bin_executable_path(&dst);
             let dst_in_lake_build = is_exe_bin || is_non_package_lake_build_path(&dst);
 
             let already_valid_in_place = if dst_in_lake_build {
@@ -3813,6 +3818,17 @@ impl TurboStore {
     /// Ensure a CAS blob on disk is uncompressed (if it was cold-compressed with `TLZ1`),
     /// atomically rewriting it back to raw `0o444` bytes in the Hot tier so it can be hardlinked.
     pub fn ensure_blob_uncompressed(&self, blob_hash: &str) -> Result<PathBuf> {
+        self.ensure_blob_uncompressed_with_promote(blob_hash, true)
+    }
+
+    /// `promote_for_hardlink` rewrites an already-uncompressed blob created by another process so
+    /// the in-process exclusive-inode registry can hardlink it. Copy/sidecar destinations skip that
+    /// rewrite: `TLZ1` bodies are still decompressed, but raw blobs are left in place.
+    fn ensure_blob_uncompressed_with_promote(
+        &self,
+        blob_hash: &str,
+        promote_for_hardlink: bool,
+    ) -> Result<PathBuf> {
         let src = self.blob_path(blob_hash);
         let mut f = match open_regular_nofollow(&src) {
             Ok((file, _)) => file,
@@ -3867,7 +3883,7 @@ impl TurboStore {
                     params![meta.ino() as i64, now_unix(), blob_hash],
                 );
             }
-        } else {
+        } else if promote_for_hardlink {
             #[cfg(unix)]
             if let Ok(meta) = f.metadata() {
                 if !is_exclusively_created_immutable_cas_inode(&meta, blob_hash) {
@@ -6553,6 +6569,18 @@ pub(crate) fn try_reflink_or_hardlink(
     install_blob_to_path_checked(src, dst, None, expected_len, false)
 }
 
+fn is_mutable_sidecar_dest(dst: &Path, is_exe_bin: bool) -> bool {
+    let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    is_exe_bin
+        || fname == ".turbo_verified_sources.json"
+        || fname.ends_with(".trace")
+        || fname.ends_with(".hash")
+        || fname.ends_with(".c")
+        || fname.ends_with(".rsp")
+        || fname.ends_with(".setup.json")
+        || is_non_package_lake_build_path(dst)
+}
+
 fn install_blob_to_path_checked(
     src: &Path,
     dst: &Path,
@@ -6571,14 +6599,7 @@ fn install_blob_to_path_checked(
         .unwrap_or_else(|| "artifact".to_string());
     let stem = format!(".{}.tl_tmp", fname);
     let is_exe_bin = force_executable || is_lake_build_bin_executable_path(dst);
-    let is_mutable_sidecar = is_exe_bin
-        || fname == ".turbo_verified_sources.json"
-        || fname.ends_with(".trace")
-        || fname.ends_with(".hash")
-        || fname.ends_with(".c")
-        || fname.ends_with(".rsp")
-        || fname.ends_with(".setup.json")
-        || is_non_package_lake_build_path(dst);
+    let is_mutable_sidecar = is_mutable_sidecar_dest(dst, is_exe_bin);
 
     let verify_bytes = |bytes: &[u8]| -> Result<()> {
         if expected_len.is_some_and(|n| bytes.len() as u64 != n) {

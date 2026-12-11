@@ -1035,7 +1035,7 @@ pub fn atomic_write_shm(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
         debug_log_cache_err(stage, &e);
         Err(e)
     };
-    if let Err(e) = tmp_f.write_all(bytes).and_then(|()| tmp_f.sync_all()) {
+    if let Err(e) = tmp_f.write_all(bytes) {
         drop(tmp_f);
         return fail("atomic_write_shm(write)", e);
     }
@@ -1137,8 +1137,51 @@ fn is_safe_single_shm_segment(seg: &str) -> bool {
 }
 
 #[cfg(unix)]
+fn private_dir_cache_key(meta: &fs::Metadata) -> (u64, u64, u32, u32) {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.uid(),
+        meta.mode() & 0o777,
+    )
+}
+
+/// A remembered private directory still has to be opened `O_NOFOLLOW|O_DIRECTORY`: `fstat` must
+/// match `(dev, ino, uid, mode & 0o777)` and that inode must still be the path's. `lstat` alone
+/// is not a hit.
+#[cfg(unix)]
+fn cached_private_dir_still_verified(dir: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(cache) = VERIFIED_PRIVATE_DIR_CACHE.get() else {
+        return false;
+    };
+    let Ok(guard) = cache.lock() else {
+        return false;
+    };
+    let Some(expected) = guard.get(dir).copied() else {
+        return false;
+    };
+    drop(guard);
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    let Ok(dir_f) = opts.open(dir) else {
+        return false;
+    };
+    let Ok(meta) = dir_f.metadata() else {
+        return false;
+    };
+    private_dir_cache_key(&meta) == expected && inode_matches_nofollow(&dir_f, dir)
+}
+
+#[cfg(unix)]
 fn verify_or_create_private_dir_one(dir: &Path, create_if_missing: bool) -> Option<()> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if !create_if_missing && cached_private_dir_still_verified(dir) {
+        return Some(());
+    }
 
     match fs::symlink_metadata(dir) {
         Ok(sym_meta) => {
@@ -1168,6 +1211,14 @@ fn verify_or_create_private_dir_one(dir: &Path, create_if_missing: bool) -> Opti
     }
     if !inode_matches_nofollow(&dir_f, dir) {
         return None;
+    }
+    let cache = VERIFIED_PRIVATE_DIR_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 64 {
+            g.clear();
+        }
+        g.insert(dir.to_path_buf(), private_dir_cache_key(&meta));
     }
     Some(())
 }
@@ -1289,8 +1340,9 @@ pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) ->
 }
 
 /// Atomically write `bytes` to `<persistent_cache_root>/<subdir>/<file_name>` with `0o600`
-/// permissions inside a verified `0o700` `euid`-owned directory using unique temp + `sync_all` +
-/// `rename`, refusing non-regular/symlink targets.
+/// permissions inside a verified `0o700` `euid`-owned directory using unique temp + `rename`,
+/// refusing non-regular/symlink targets. The store is an ephemeral advisory cache: `rename`
+/// already prevents torn reads, so the write is not `fsync`ed.
 pub(crate) fn write_verified_private_store_file(
     subdir: &str,
     file_name: &str,
@@ -1333,7 +1385,7 @@ pub(crate) fn write_verified_private_store_file(
             return Err(e);
         }
     }
-    if let Err(e) = tmp_f.write_all(bytes).and_then(|()| tmp_f.sync_all()) {
+    if let Err(e) = tmp_f.write_all(bytes) {
         drop(tmp_f);
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -1412,6 +1464,44 @@ pub(crate) fn force_non_local_fs_for_test() -> ForceNonLocalFsGuard {
 
 static LOCAL_FS_DEV_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
     std::sync::OnceLock::new();
+
+/// Private staging directories already verified this process (`0o700`, euid-owned, non-symlink,
+/// inode stable). A later `symlink_metadata` that no longer matches drops the entry, so a replaced
+/// directory is re-checked in full. Never caches a failed verification.
+static VERIFIED_PRIVATE_DIR_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, u64, u32, u32)>>,
+> = std::sync::OnceLock::new();
+
+/// Bytes of a verified private file, keyed by `(parent_dev, parent_ino, filename)`. A changed
+/// inode, size, mode, mtime, or ctime misses and re-reads. Writes into a namespace drop every
+/// entry whose filename lives under that namespace's directory inode.
+static VERIFIED_SHM_FILE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (u64, u64, String),
+            (u64, u64, u64, u32, i64, i64, i64, i64, Vec<u8>),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+fn drop_verified_shm_namespace(subdir: &str) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(cache) = VERIFIED_SHM_FILE_CACHE.get() else {
+        return;
+    };
+    let parent = staging_shm_dir().join(subdir);
+    let Ok(meta) = fs::symlink_metadata(&parent) else {
+        if let Ok(mut g) = cache.lock() {
+            g.clear();
+        }
+        return;
+    };
+    let (dev, ino) = (meta.dev(), meta.ino());
+    if let Ok(mut g) = cache.lock() {
+        g.retain(|(d, i, _), _| !(*d == dev && *i == ino));
+    }
+}
 
 /// Local-filesystem allowlist for cross-process shm persistence (P4-H3 C12): returns `true` only
 /// when `statfs` confirms a local kernel filesystem (ext2/3/4, XFS, Btrfs, tmpfs, overlayfs, ZFS
@@ -1549,20 +1639,55 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         verify_private_parent_chain(sub_path)?;
+        let parent_meta = fs::symlink_metadata(sub_path).ok()?;
+        let file_name = file_path.file_name()?.to_str()?.to_string();
+        let cache_key = (parent_meta.dev(), parent_meta.ino(), file_name);
 
         let sym_meta = fs::symlink_metadata(file_path).ok()?;
         if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
             return None;
         }
+        let euid = unsafe { libc::geteuid() };
+        if sym_meta.nlink() != 1 || sym_meta.uid() != euid || (sym_meta.mode() & 0o077) != 0 {
+            return None;
+        }
+        let mtime = sym_meta.mtime();
+        let mtime_nsec = sym_meta.mtime_nsec();
+        let ctime = sym_meta.ctime();
+        let ctime_nsec = sym_meta.ctime_nsec();
+        {
+            let cache = VERIFIED_SHM_FILE_CACHE
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(g) = cache.lock() {
+                if let Some((dev, ino, size, mode, mt, mtn, ct, ctn, bytes)) = g.get(&cache_key) {
+                    if *dev == sym_meta.dev()
+                        && *ino == sym_meta.ino()
+                        && *size == sym_meta.len()
+                        && *mode == (sym_meta.mode() & 0o777)
+                        && *mt == mtime
+                        && *mtn == mtime_nsec
+                        && *ct == ctime
+                        && *ctn == ctime_nsec
+                    {
+                        return Some(bytes.clone());
+                    }
+                }
+            }
+        }
         let mut opts = fs::OpenOptions::new();
         opts.read(true).custom_flags(libc::O_NOFOLLOW);
         let mut f = opts.open(file_path).ok()?;
         let meta = f.metadata().ok()?;
-        let euid = unsafe { libc::geteuid() };
         if !meta.file_type().is_file()
             || meta.nlink() != 1
             || meta.uid() != euid
             || (meta.mode() & 0o077) != 0
+            || meta.dev() != sym_meta.dev()
+            || meta.ino() != sym_meta.ino()
+            || meta.mtime() != mtime
+            || meta.mtime_nsec() != mtime_nsec
+            || meta.ctime() != ctime
+            || meta.ctime_nsec() != ctime_nsec
         {
             return None;
         }
@@ -1571,6 +1696,27 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
         }
         let mut buf = Vec::with_capacity(meta.len() as usize);
         f.read_to_end(&mut buf).ok()?;
+        let cache = VERIFIED_SHM_FILE_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= 8192 {
+                g.clear();
+            }
+            g.insert(
+                cache_key,
+                (
+                    meta.dev(),
+                    meta.ino(),
+                    meta.len(),
+                    meta.mode() & 0o777,
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                    buf.clone(),
+                ),
+            );
+        }
         Some(buf)
     }
     #[cfg(not(unix))]
@@ -1655,6 +1801,7 @@ pub fn write_verified_private_shm_file(
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
+    drop_verified_shm_namespace(subdir);
     Ok(())
 }
 

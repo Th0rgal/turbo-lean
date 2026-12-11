@@ -6986,13 +6986,10 @@ pub(crate) fn build_project_modules_native_with_options(
                         {
                             let preserve_lake = preserve_project
                                 || package_is_read_only(&canon_dir, &node.pkg_root);
-                            let pre_dig_ok = compute_olean_artifact_set_digest_with_policy(
-                                &node.olean_path,
-                                preserve_lake,
-                            )
-                            .ok()
-                            .as_deref()
-                                == Some(expected_dig.as_str());
+                            let pre_dig = replay_batch
+                                .audit_artifact_set_digest(&node.olean_path, preserve_lake)
+                                .ok();
+                            let pre_dig_ok = pre_dig.as_deref() == Some(expected_dig.as_str());
                             let fast_auth_opt = if pre_dig_ok {
                                 let binds_policy =
                                     replay_batch.is_root_module_olean(&node.olean_path);
@@ -7018,12 +7015,16 @@ pub(crate) fn build_project_modules_native_with_options(
                                 None
                             };
                             if let Some(fast_auth) = fast_auth_opt {
-                                let post_dig_ok = compute_olean_artifact_set_digest_with_policy(
-                                    &node.olean_path,
-                                    preserve_lake,
-                                )
-                                .ok()
-                                .as_deref()
+                                // The file was just digested above and authority verification re-stats
+                                // it. Recompute only when that stat moved; a same-stat hit is the same
+                                // bytes, not a skipped check.
+                                let post_dig_ok = replay_batch
+                                    .artifact_digest_if_stat_unchanged(
+                                        &node.olean_path,
+                                        preserve_lake,
+                                        pre_dig.as_deref(),
+                                    )
+                                    .as_deref()
                                     == Some(expected_dig.as_str())
                                     && replay_batch.verify_fast_store_authority(&fast_auth);
                                 if post_dig_ok {
