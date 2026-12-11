@@ -1142,7 +1142,9 @@ pub(crate) struct UntrustedCutsVerdict {
 /// imports (`imports`, as the check path feeds the splitter) and the element itself. The `trusted`
 /// receipt table is one flat key space and a current receipt skips the replay, so a key the planner
 /// chose could alias another consumer's receipt, and one blind to the imports would hit after an
-/// imported module changed. The replays pass no Lean options, so that component stays empty.
+/// imported module changed. The replays pass no Lean options, so that component stays empty. The
+/// `v4` prefix retires every receipt a replay minted outside the sandbox, which no longer stands
+/// in for one that ran inside it.
 pub(crate) fn untrusted_cut_store_key(
     toolchain: &str,
     imports: &[String],
@@ -1155,7 +1157,7 @@ pub(crate) fn untrusted_cut_store_key(
     let env = format!("{}:{}", hash(&imports.join("\n")), hash(env_source));
     let step = format!("{label}:{}", hash(source));
     let key = fission(toolchain, &env, &step, &[]);
-    format!("untrusted-cuts-v3:{key}")
+    format!("untrusted-cuts-v4:{key}")
 }
 
 /// Replay `items` (`(step_label, receipt_key, decl_source)`) one by one over `env_source` with no
@@ -1167,6 +1169,9 @@ pub(crate) fn untrusted_cut_store_key(
 /// replay; a key with a current receipt is a hit. With `pinned` (`(declaration, kernel type hash)`)
 /// each replay's own reply must also elaborate that declaration to that hash, the receipt records
 /// the hash, and only a receipt that carries it is a hit. Returns `(hits, newly_verified)`.
+///
+/// The text is untrusted, so each replay runs in a worker under `bwrap` (`sandbox`), never in the
+/// shared pool: elaboration can run code, and the worker is all that stands between it and the host.
 #[allow(clippy::too_many_arguments)]
 fn replay_untrusted_cuts_audited(
     store: &mut TurboStore,
@@ -1174,6 +1179,7 @@ fn replay_untrusted_cuts_audited(
     lean_path: &str,
     env_vars: &HashMap<String, String>,
     lean_bin: &Path,
+    sandbox: &crate::zygote::UntrustedSandboxSpec,
     env_source: &str,
     items: &[(String, String, String)],
     pinned: Option<&(String, String)>,
@@ -1214,7 +1220,7 @@ fn replay_untrusted_cuts_audited(
             &targets,
             None,
             &[],
-            None,
+            Some(sandbox),
         )?;
         anyhow::ensure!(
             reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out,
@@ -1493,12 +1499,15 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
         })
         .with_context(|| cuts_rejected("identity"))?;
 
+    let sandbox = crate::zygote::UntrustedSandboxSpec {
+        project_dir: project_dir.to_path_buf(),
+    };
     let replay = |store: &mut TurboStore,
                   env: &str,
                   items: &[(String, String, String)],
                   pin: Option<&(String, String)>| {
         replay_untrusted_cuts_audited(
-            store, toolchain, lean_path, env_vars, lean_bin, env, items, pin,
+            store, toolchain, lean_path, env_vars, lean_bin, &sandbox, env, items, pin,
         )
     };
     let item = |(label, source): &(String, String)| {
@@ -1519,7 +1528,7 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
         &chain,
         &stub,
         &[],
-        None,
+        Some(&sandbox),
     )
     .with_context(|| cuts_rejected("identity pin"))?;
     anyhow::ensure!(

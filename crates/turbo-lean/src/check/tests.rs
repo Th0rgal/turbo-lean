@@ -252,7 +252,7 @@ struct CutsFixture {
 
 impl CutsFixture {
     /// `None`, after saying so, without a Lean toolchain or the working `bwrap` that the sandboxed
-    /// identity probe fails closed without.
+    /// identity probe and replays fail closed without.
     fn open(tag: &str) -> Option<Self> {
         Self::open_with(tag, true)
     }
@@ -297,6 +297,13 @@ impl CutsFixture {
         // Worker compilation is fixture setup, before any request deadline starts.
         crate::zygote::ensure_zygote_binary(&fx.store, &fx.lean_bin, &fx.env_vars).unwrap();
         Some(fx)
+    }
+
+    /// Where the replays of this fixture's project run: the `bwrap` the verify path uses.
+    fn sandbox(&self) -> crate::zygote::UntrustedSandboxSpec {
+        crate::zygote::UntrustedSandboxSpec {
+            project_dir: self.dir.join("proj"),
+        }
     }
 
     fn verify(&mut self, shards: &[(String, String)]) -> Result<UntrustedCutsVerdict> {
@@ -481,12 +488,14 @@ impl CutsFixture {
                 (label.clone(), key, source.clone())
             })
             .collect();
+        let sandbox = self.sandbox();
         replay_untrusted_cuts_audited(
             &mut self.store,
             CUTS_TOOLCHAIN,
             "",
             &self.env_vars,
             &self.lean_bin,
+            &sandbox,
             env,
             &items,
             None,
@@ -503,7 +512,7 @@ fn premise_cut() -> Vec<(String, String)> {
 /// stubbed replay would admit the prefix `sorry` as a checkpoint.
 #[test]
 fn test_untrusted_cut_replay_rejects_sorry_reached_through_prefix() {
-    let Some(mut fx) = CutsFixture::open_with("sorry_prefix_replay", false) else {
+    let Some(mut fx) = CutsFixture::open("sorry_prefix_replay") else {
         return;
     };
     let _env = env_lock();
@@ -561,12 +570,14 @@ fn test_untrusted_subgoal_cuts_discharge_pins_the_attested_kernel_type() {
     let (chain, item) =
         cut_discharge_item(CUTS_TOOLCHAIN, &[], &fx.prefix, &fx.name, &shards, probe);
     let other = (format!("UntrustedCuts.{}", fx.name), "0".repeat(64));
+    let sandbox = fx.sandbox();
     let replayed = replay_untrusted_cuts_audited(
         &mut fx.store,
         CUTS_TOOLCHAIN,
         "",
         &fx.env_vars,
         &fx.lean_bin,
+        &sandbox,
         &chain,
         &[item],
         Some(&other),
@@ -764,12 +775,14 @@ fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
     let probe = cut_discharge_probe(&fx.signature, &fx.name, &["n", "concl"]).unwrap();
     let (chain, item) =
         cut_discharge_item(CUTS_TOOLCHAIN, &[], &fx.prefix, &fx.name, &rebound, probe);
+    let sandbox = fx.sandbox();
     let replayed = replay_untrusted_cuts_audited(
         &mut fx.store,
         CUTS_TOOLCHAIN,
         "",
         &fx.env_vars,
         &fx.lean_bin,
+        &sandbox,
         &chain,
         &[item],
         None,
