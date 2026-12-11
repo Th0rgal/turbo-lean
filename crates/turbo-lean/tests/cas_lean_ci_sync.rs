@@ -503,7 +503,7 @@ impl Drop for MockCas {
 fn build(cache: &Path, dir: &Path) {
     run_ok(
         cache,
-        &["--json", "build", "--project-dir", dir.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", dir.to_str().unwrap()],
         &[],
     );
 }

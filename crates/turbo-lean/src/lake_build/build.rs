@@ -1139,6 +1139,34 @@ pub fn run_build_command_with_diagnostics(
     seed_shards: bool,
     diagnostics_out: Option<&Path>,
 ) -> Result<()> {
+    run_build_command_with_diagnostics_and_audit(
+        store,
+        json_output,
+        targets,
+        project_dir,
+        trust_domain,
+        pin_level,
+        seed_shards,
+        diagnostics_out,
+        true,
+    )
+}
+
+/// `turbo-lean build` with explicit kernel-audit mode (`audit = false` runs fast-local build
+/// matching `lake build`'s local trust model under `"local_unaudited"` CAS isolation;
+/// `audit = true` runs full `Kernel.Environment.replay` + `KernelGate` and mints `"trusted"` CAS).
+#[allow(clippy::too_many_arguments)]
+pub fn run_build_command_with_diagnostics_and_audit(
+    store: &mut TurboStore,
+    json_output: bool,
+    targets: Vec<String>,
+    project_dir: PathBuf,
+    trust_domain: String,
+    pin_level: i64,
+    seed_shards: bool,
+    diagnostics_out: Option<&Path>,
+    audit: bool,
+) -> Result<()> {
     let native = run_build(
         store,
         json_output,
@@ -1147,6 +1175,7 @@ pub fn run_build_command_with_diagnostics(
         trust_domain.clone(),
         pin_level,
         seed_shards,
+        audit,
     )?;
     let Some(out) = diagnostics_out else {
         return Ok(());
@@ -1168,6 +1197,7 @@ pub fn run_build_command_with_diagnostics(
 }
 
 /// Builds `targets`; returns the native module builder's report when it settled them.
+#[allow(clippy::too_many_arguments)]
 fn run_build(
     store: &mut TurboStore,
     json_output: bool,
@@ -1176,7 +1206,13 @@ fn run_build(
     trust_domain: String,
     pin_level: i64,
     seed_shards: bool,
+    audit: bool,
 ) -> Result<Option<crate::module_builder::NativeBuildReport>> {
+    if seed_shards && !audit {
+        anyhow::bail!(
+            "`turbo-lean build --seed-shards` requires `--audit` so seeded theorem shards carry full kernel replay attestation"
+        );
+    }
     // One top-level command, one Lake-input memo window.
     crate::module_builder::reset_lake_inputs_tag_memo();
     let t0 = Instant::now();
@@ -1197,6 +1233,17 @@ fn run_build(
         );
     };
     let is_untrusted = trust_domain.starts_with("untrusted");
+    let effective_audit = audit || is_untrusted;
+    let audit_mode = if effective_audit {
+        "kernel_replay"
+    } else {
+        "fast_local"
+    };
+    let effective_trust_domain = if !effective_audit && trust_domain == "trusted" {
+        "local_unaudited".to_string()
+    } else {
+        trust_domain.clone()
+    };
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let mut resolved_exe_targets: Vec<crate::module_builder::ResolvedExeLinkTarget> = Vec::new();
     let mut module_prep_targets: Vec<String> = targets.clone();
@@ -1216,15 +1263,16 @@ fn run_build(
             crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets)
         };
         if !targets.is_empty() && (is_untrusted || exe_t.is_empty()) {
-            let build_report = crate::module_builder::build_project_modules_native(
+            let build_report = crate::module_builder::build_project_modules_native_with_audit(
                 store,
                 &canon_dir,
                 &targets,
-                &trust_domain,
+                &effective_trust_domain,
                 pin_level,
                 is_untrusted,
                 json_output,
                 None,
+                effective_audit,
             )?;
             let env_key = TurboStore::compute_lake_env_key(&canon_dir);
             let resolved_env = resolve_or_share_lake_env(store, &canon_dir, &env_key)?;
@@ -1241,7 +1289,7 @@ fn run_build(
                     store,
                     &canon_dir,
                     &toolchain,
-                    &trust_domain,
+                    &effective_trust_domain,
                     &build_report.cone_source_paths,
                 )?
                 .1
@@ -1257,6 +1305,8 @@ fn run_build(
                 "command": "build",
                 "decl_name": project_name,
                 "status": if cache_hit { "cache_hit" } else { "built" },
+                "audited": effective_audit,
+                "audit_mode": audit_mode,
                 "cache_hit": cache_hit,
                 "accepted": true,
                 "target_cone_scoped": true,
@@ -1273,6 +1323,8 @@ fn run_build(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "status": if cache_hit { "cache_hit" } else { "built" },
+                        "audited": effective_audit,
+                        "audit_mode": audit_mode,
                         "build_engine": "native_module_dag",
                         "target_cone_scoped": true,
                         "targets": targets,
@@ -1307,14 +1359,19 @@ fn run_build(
         &canon_dir,
         &toolchain,
         &targets,
-        &trust_domain,
+        &effective_trust_domain,
     )?;
 
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
     let outcome = if has_external_dep_build {
         None
     } else {
-        Some(store.acquire_singleflight(&action_key, &toolchain, "module_full", &trust_domain)?)
+        Some(store.acquire_singleflight(
+            &action_key,
+            &toolchain,
+            "module_full",
+            &effective_trust_domain,
+        )?)
     };
     let link_resolved_executables =
         |exe_targets: &[crate::module_builder::ResolvedExeLinkTarget]| -> Result<()> {
@@ -1344,13 +1401,15 @@ fn run_build(
     match outcome {
         Some(SingleflightOutcome::CacheHit { outputs, coalesced }) => {
             let linked = store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
-            ensure_materialized_outputs_replayed_in_store(
-                store,
-                &canon_dir,
-                &outputs,
-                &file_hashes,
-                &targets,
-            )?;
+            if effective_audit {
+                ensure_materialized_outputs_replayed_in_store(
+                    store,
+                    &canon_dir,
+                    &outputs,
+                    &file_hashes,
+                    &targets,
+                )?;
+            }
             for entry in outputs.iter().filter(|_| !json_output) {
                 if !entry.rel_path.ends_with(".trace") || entry.rel_path.contains("/packages/") {
                     continue;
@@ -1377,20 +1436,28 @@ fn run_build(
                     .iter()
                     .any(|t| !t.binary_path.starts_with(&canon_dir)));
             if missing_exe {
-                let _ = crate::module_builder::build_project_modules_native(
+                let _ = crate::module_builder::build_project_modules_native_with_audit(
                     store,
                     &canon_dir,
                     &module_prep_targets,
-                    &trust_domain,
+                    &effective_trust_domain,
                     pin_level,
                     false,
                     json_output,
                     Some(&file_hashes),
+                    effective_audit,
                 )?;
                 link_resolved_executables(&resolved_exe_targets)?;
             }
             let seeded_shards = if seed_shards {
-                seed_project_theorem_shards(store, &canon_dir, &toolchain, &trust_domain, false)?.1
+                seed_project_theorem_shards(
+                    store,
+                    &canon_dir,
+                    &toolchain,
+                    &effective_trust_domain,
+                    false,
+                )?
+                .1
             } else {
                 0
             };
@@ -1401,6 +1468,8 @@ fn run_build(
                 "command": "build",
                 "decl_name": project_name,
                 "status": "cache_hit",
+                "audited": effective_audit,
+                "audit_mode": audit_mode,
                 "cache_hit": true,
                 "accepted": true,
                 "coalesced_singleflight": coalesced,
@@ -1415,6 +1484,8 @@ fn run_build(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "status": "cache_hit",
+                        "audited": effective_audit,
+                        "audit_mode": audit_mode,
                         "coalesced_singleflight": coalesced,
                         "action_key": action_key,
                         "interface_hash": interface_hash,
@@ -1441,18 +1512,20 @@ fn run_build(
             let mut build_report = crate::module_builder::NativeBuildReport::default();
             let oleans_up_to_date = targets.is_empty()
                 && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
-                && are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes);
+                && (!effective_audit
+                    || are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes));
             let t_native = std::time::Instant::now();
             if !oleans_up_to_date {
-                build_report = crate::module_builder::build_project_modules_native(
+                build_report = crate::module_builder::build_project_modules_native_with_audit(
                     store,
                     &canon_dir,
                     &module_prep_targets,
-                    &trust_domain,
+                    &effective_trust_domain,
                     pin_level,
                     is_untrusted,
                     json_output,
                     Some(&file_hashes),
+                    effective_audit,
                 )?;
             }
             let native_ms = t_native.elapsed().as_millis();
@@ -1530,7 +1603,7 @@ fn run_build(
                     &reg_blobs,
                     &outputs,
                     dur_ms,
-                    &trust_domain,
+                    &effective_trust_domain,
                     pin_level,
                     lake_env_to_put,
                     None,
@@ -1552,7 +1625,7 @@ fn run_build(
                         store,
                         &canon_dir,
                         &toolchain,
-                        &trust_domain,
+                        &effective_trust_domain,
                         &build_report.cone_source_paths,
                     )?
                     .1
@@ -1561,7 +1634,7 @@ fn run_build(
                         store,
                         &canon_dir,
                         &toolchain,
-                        &trust_domain,
+                        &effective_trust_domain,
                         false,
                     )?
                     .1
@@ -1588,6 +1661,8 @@ fn run_build(
                 "command": "build",
                 "decl_name": project_name,
                 "status": "built",
+                "audited": effective_audit,
+                "audit_mode": audit_mode,
                 "cache_hit": false,
                 "accepted": true,
                 "action_key": action_key,
@@ -1604,6 +1679,8 @@ fn run_build(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "status": "built",
+                        "audited": effective_audit,
+                        "audit_mode": audit_mode,
                         "build_engine": "native_module_dag",
                         "action_key": action_key,
                         "interface_hash": interface_hash,
