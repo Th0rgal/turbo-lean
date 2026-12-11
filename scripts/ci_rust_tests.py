@@ -361,35 +361,31 @@ def list_integration_test_counts(targets: Sequence[str], env: dict[str, str]) ->
     return counts
 
 
-def run_suite(jobs: int, shard: tuple[int, int] | None = None, plan_only: bool = False) -> int:
+def run_suite(
+    jobs: int,
+    shard: tuple[int, int] | None = None,
+    plan_only: bool = False,
+    unit_only: bool = False,
+) -> int:
+    if unit_only and shard is not None:
+        raise ValueError("--unit-only cannot be combined with --shard")
     env = clean_env()
     overall_t0 = time.monotonic()
-    shard_tag = f"shard {shard[0]}/{shard[1]}" if shard else "full"
+    shard_tag = "unit-only" if unit_only else (f"shard {shard[0]}/{shard[1]}" if shard else "full")
 
-    # 1. Pre-compile all test targets once (a no-op when `build-core` shipped prebuilt binaries).
-    print(f"[ci_rust_tests] ({shard_tag}) Pre-compiling Rust test binaries (--release --locked --no-run)...", flush=True)
+    # 1. Pre-compile test targets once (a no-op when `build-core` shipped prebuilt binaries).
+    precompile_cmd = (
+        ["cargo", "test", "--release", "--locked", "--bin", "turbo-lean", "--no-run"]
+        if unit_only
+        else ["cargo", "test", "--release", "--locked", "--no-run"]
+    )
+    print(f"[ci_rust_tests] ({shard_tag}) Pre-compiling Rust test binaries ({' '.join(precompile_cmd[2:])})...", flush=True)
     _, build_s = run_cmd(
-        ["cargo", "test", "--release", "--locked", "--no-run"],
+        precompile_cmd,
         env=env,
         label="cargo test --no-run",
     )
     print(f"[ci_rust_tests] Compiled test binaries in {build_s:.1f}s", flush=True)
-
-    # 2. Discover integration test targets and verify all SERIAL_INTEGRATION_TESTS exist.
-    integration_bins = discover_integration_tests()
-    missing_serial = sorted(SERIAL_INTEGRATION_TESTS - set(integration_bins))
-    if missing_serial:
-        raise RuntimeError(f"Unknown SERIAL_INTEGRATION_TESTS entries: {missing_serial}")
-    parallel_int_bins = [b for b in integration_bins if b not in SERIAL_INTEGRATION_TESTS]
-    serial_int_bins = [b for b in integration_bins if b in SERIAL_INTEGRATION_TESTS]
-
-    # 3. Query ground-truth listed test counts for the whole workspace & `--bin turbo-lean`.
-    all_list_out, _ = run_cmd(
-        ["cargo", "test", "--release", "--locked", "--", "--list", "--format", "terse"],
-        env=env,
-        label="list all workspace tests",
-    )
-    expected_workspace_total = len(parse_listed_tests(all_list_out))
 
     bin_list_out, _ = run_cmd(
         ["cargo", "test", "--release", "--locked", "--bin", "turbo-lean", "--", "--list", "--format", "terse"],
@@ -398,39 +394,67 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None, plan_only: bool =
     )
     bin_listed_names = parse_listed_tests(bin_list_out)
     expected_bin_total = len(bin_listed_names)
-    expected_int_total = expected_workspace_total - expected_bin_total
     exp_bin_par, exp_bin_ser = partition_bin_test_names(bin_listed_names)
 
-    # Per-binary integration ground truth: every shard cross-checks its own slice against
-    # these counts, so spreading the binaries over shards keeps the exact-count property.
-    int_counts = list_integration_test_counts(integration_bins, env)
-    verify_exact_count("integration:listed-total", sum(int_counts.values()), expected_int_total)
-
-    if shard is None:
+    if unit_only:
+        parallel_int_bins: list[str] = []
+        serial_int_bins: list[str] = []
+        int_counts: dict[str, int] = {}
+        expected_int_total = 0
+        expected_workspace_total = expected_bin_total
         selected_serial = exp_bin_ser
         run_bin_parallel = True
-        selected_int: list[tuple[bool, str]] = [(False, b) for b in parallel_int_bins] + [
-            (True, b) for b in serial_int_bins
-        ]
-        expected_shard_total = expected_workspace_total
+        selected_int = []
+        expected_shard_total = expected_bin_total
         shard_serial_sizes = [len(exp_bin_ser)]
     else:
-        idx, total = shard
-        k = idx - 1
-        serial_shards = split_serial_bin_shards(exp_bin_ser, total)
-        integration_shards = assign_integration_shards(parallel_int_bins, serial_int_bins, total)
-        verify_shard_partition(serial_shards, integration_shards, exp_bin_ser, integration_bins)
-        selected_serial = serial_shards[k]
-        # The single parallel `--bin` bucket (one cargo invocation filtered by `--skip`)
-        # runs on the first shard; every other shard carries integration binaries instead.
-        run_bin_parallel = k == 0
-        selected_int = integration_shards[k]
-        expected_shard_total = (
-            len(selected_serial)
-            + (len(exp_bin_par) if run_bin_parallel else 0)
-            + sum(int_counts[t] for _, t in selected_int)
+        # 2. Discover integration test targets and verify all SERIAL_INTEGRATION_TESTS exist.
+        integration_bins = discover_integration_tests()
+        missing_serial = sorted(SERIAL_INTEGRATION_TESTS - set(integration_bins))
+        if missing_serial:
+            raise RuntimeError(f"Unknown SERIAL_INTEGRATION_TESTS entries: {missing_serial}")
+        parallel_int_bins = [b for b in integration_bins if b not in SERIAL_INTEGRATION_TESTS]
+        serial_int_bins = [b for b in integration_bins if b in SERIAL_INTEGRATION_TESTS]
+
+        # 3. Query ground-truth listed test counts for the whole workspace.
+        all_list_out, _ = run_cmd(
+            ["cargo", "test", "--release", "--locked", "--", "--list", "--format", "terse"],
+            env=env,
+            label="list all workspace tests",
         )
-        shard_serial_sizes = [len(s) for s in serial_shards]
+        expected_workspace_total = len(parse_listed_tests(all_list_out))
+        expected_int_total = expected_workspace_total - expected_bin_total
+
+        # Per-binary integration ground truth: every shard cross-checks its own slice against
+        # these counts, so spreading the binaries over shards keeps the exact-count property.
+        int_counts = list_integration_test_counts(integration_bins, env)
+        verify_exact_count("integration:listed-total", sum(int_counts.values()), expected_int_total)
+
+        if shard is None:
+            selected_serial = exp_bin_ser
+            run_bin_parallel = True
+            selected_int = [(False, b) for b in parallel_int_bins] + [
+                (True, b) for b in serial_int_bins
+            ]
+            expected_shard_total = expected_workspace_total
+            shard_serial_sizes = [len(exp_bin_ser)]
+        else:
+            idx, total = shard
+            k = idx - 1
+            serial_shards = split_serial_bin_shards(exp_bin_ser, total)
+            integration_shards = assign_integration_shards(parallel_int_bins, serial_int_bins, total)
+            verify_shard_partition(serial_shards, integration_shards, exp_bin_ser, integration_bins)
+            selected_serial = serial_shards[k]
+            # The single parallel `--bin` bucket (one cargo invocation filtered by `--skip`)
+            # runs on the first shard; every other shard carries integration binaries instead.
+            run_bin_parallel = k == 0
+            selected_int = integration_shards[k]
+            expected_shard_total = (
+                len(selected_serial)
+                + (len(exp_bin_par) if run_bin_parallel else 0)
+                + sum(int_counts[t] for _, t in selected_int)
+            )
+            shard_serial_sizes = [len(s) for s in serial_shards]
 
     sel_par_int = [t for serial, t in selected_int if not serial]
     sel_ser_int = [t for serial, t in selected_int if serial]
@@ -743,6 +767,10 @@ class CiRustTestsSelfTest(unittest.TestCase):
             else:
                 os.environ["RUST_TEST_THREADS"] = old
 
+    def test_unit_only_rejects_shard_combination(self) -> None:
+        with self.assertRaises(ValueError):
+            run_suite(2, shard=(1, 2), plan_only=True, unit_only=True)
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -763,6 +791,11 @@ def main() -> int:
         ),
     )
     ap.add_argument(
+        "--unit-only",
+        action="store_true",
+        help="Run only the exact-count `--bin turbo-lean` unit/FFI/codegen partition (skipping integration test binaries)",
+    )
+    ap.add_argument(
         "--plan",
         action="store_true",
         help="Print the resolved shard partition and expected counts, then exit without running tests",
@@ -773,7 +806,12 @@ def main() -> int:
             unittest.defaultTestLoader.loadTestsFromTestCase(CiRustTestsSelfTest)
         )
         return 0 if res.wasSuccessful() else 1
-    return run_suite(args.jobs, shard=parse_shard_spec(args.shard), plan_only=args.plan)
+    return run_suite(
+        args.jobs,
+        shard=parse_shard_spec(args.shard),
+        plan_only=args.plan,
+        unit_only=args.unit_only,
+    )
 
 
 if __name__ == "__main__":
