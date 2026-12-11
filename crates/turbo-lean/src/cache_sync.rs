@@ -3429,7 +3429,7 @@ pub fn run_cache_command(
 pub const CAS_MANIFEST_SCHEMA: u32 = 1;
 pub const DEFAULT_CAS_BRANCH: &str = "main";
 pub const DEFAULT_CAS_AUDIENCE: &str = "https://cas.lean.ci";
-const CAS_WORKERS: usize = 8;
+const CAS_WORKERS: usize = 32;
 const CAS_MISSING_BATCH: usize = 65_536;
 const MAX_CAS_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_CAS_RAW_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -3783,6 +3783,8 @@ impl CasClient {
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
                 .timeout(Duration::from_secs(600))
+                .max_idle_connections(CAS_WORKERS * 2)
+                .max_idle_connections_per_host(CAS_WORKERS)
                 .redirects(0)
                 .build(),
             token: std::sync::OnceLock::new(),
@@ -3844,31 +3846,42 @@ impl CasClient {
         body: Option<&[u8]>,
     ) -> Result<CasReply> {
         let url = format!("{}{path}", self.base);
-        let mut req = self
-            .agent
-            .request(method, &url)
-            .set("User-Agent", "turbo-lean-cas");
-        if let Some(ct) = content_type {
-            req = req.set("Content-Type", ct);
-        }
-        if auth {
-            if let Some(tok) = self.token() {
-                req = req.set("Authorization", &format!("Bearer {tok}"));
+        let idempotent = matches!(method, "GET" | "HEAD" | "PUT");
+        let max_attempts = if idempotent { 3 } else { 1 };
+        let mut last_err = None;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                std::thread::sleep(Duration::from_millis(100 * (1u64 << (attempt - 1))));
+            }
+            let mut req = self
+                .agent
+                .request(method, &url)
+                .set("User-Agent", "turbo-lean-cas");
+            if let Some(ct) = content_type {
+                req = req.set("Content-Type", ct);
+            }
+            if auth {
+                if let Some(tok) = self.token() {
+                    req = req.set("Authorization", &format!("Bearer {tok}"));
+                }
+            }
+            let res = match body {
+                Some(b) => req.send_bytes(b),
+                None => req.call(),
+            };
+            match res {
+                Ok(resp) => return Ok(CasReply::Ok(Box::new(resp))),
+                Err(ureq::Error::Status(code, resp)) => {
+                    let mut text = String::new();
+                    let _ = resp.into_reader().take(64 * 1024).read_to_string(&mut text);
+                    return Ok(CasReply::Status(code, text));
+                }
+                Err(ureq::Error::Transport(e)) => {
+                    last_err = Some(e);
+                }
             }
         }
-        let res = match body {
-            Some(b) => req.send_bytes(b),
-            None => req.call(),
-        };
-        match res {
-            Ok(resp) => Ok(CasReply::Ok(Box::new(resp))),
-            Err(ureq::Error::Status(code, resp)) => {
-                let mut text = String::new();
-                let _ = resp.into_reader().take(64 * 1024).read_to_string(&mut text);
-                Ok(CasReply::Status(code, text))
-            }
-            Err(ureq::Error::Transport(e)) => anyhow::bail!("{method} {url}: {e}"),
-        }
+        anyhow::bail!("{method} {url}: {}", last_err.unwrap())
     }
 
     /// GET, anonymously first (CDN-cacheable) and with credentials once the repo proves private.
@@ -4247,7 +4260,10 @@ fn cas_push(
         let frame = zstd::stream::encode_all(&raw[..], CAS_ZSTD_LEVEL)?;
         let path = format!("/v1/cas/blobs/{hash}?repo={}", client.repo);
         match client.send("PUT", &path, true, Some("application/zstd"), Some(&frame))? {
-            CasReply::Ok(_) => Ok(frame.len() as u64),
+            CasReply::Ok(resp) => {
+                let _ = std::io::copy(&mut resp.into_reader().take(64 * 1024), &mut std::io::sink());
+                Ok(frame.len() as u64)
+            }
             CasReply::Status(code, text) => {
                 anyhow::bail!(
                     "CAS upload of blob {hash} returned HTTP {code}: {}",
@@ -4384,7 +4400,10 @@ fn cas_push(
     ));
     let already_published =
         match client.send("PUT", &path, true, Some("application/json"), Some(&body))? {
-            CasReply::Ok(_) => false,
+            CasReply::Ok(resp) => {
+                let _ = std::io::copy(&mut resp.into_reader().take(64 * 1024), &mut std::io::sink());
+                false
+            }
             CasReply::Status(409, text) if text.contains("manifest_exists") => true,
             CasReply::Status(code, text) if cas_refused(code) => {
                 return Ok(CasAttempt::Unavailable(format!(
@@ -4432,7 +4451,7 @@ fn cas_fetch_blob(client: &CasClient, hash: &str, size: u64, dest: &Path) -> Res
         let mut limited = (&mut decoder).take(size + 1);
         let mut out = std::io::BufWriter::new(fs::File::create(dest)?);
         let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; 256 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let mut total = 0u64;
         loop {
             let n = limited.read(&mut buf).map_err(|e| {
@@ -4446,6 +4465,11 @@ fn cas_fetch_blob(client: &CasClient, hash: &str, size: u64, dest: &Path) -> Res
             out.write_all(&buf[..n])?;
         }
         out.flush()?;
+        drop(limited);
+        drop(decoder);
+        // Drain to HTTP EOF so ureq recycles the persistent keep-alive TLS socket.
+        let mut eof_sink = [0u8; 256];
+        while counted.read(&mut eof_sink).unwrap_or(0) > 0 {}
         let actual = hasher.finalize().to_hex().to_string();
         if total != size || actual != hash {
             return Err(CasIntegrityError(format!(
