@@ -7078,22 +7078,7 @@ pub(crate) fn build_project_modules_native_with_options(
                         }),
                     });
                 }
-                if !batch_mods.is_empty() {
-                    let coalesce_min = 24usize.min(batch_limit);
-                    let coalesce_snapshot = !is_untrusted
-                        && explicit_audit_batch_cfg.is_none()
-                        && (in_flight_compiles > 0 || !ready_compile_heap.is_empty())
-                        && batch_mods.len() < coalesce_min
-                        && !(in_flight_compiles < compile_pool_size
-                            && batch_mods
-                                .iter()
-                                .any(|m| dependents.get(m).is_some_and(|deps| !deps.is_empty())));
-                    if coalesce_snapshot {
-                        for m in batch_mods.into_iter().rev() {
-                            pending_audit_queue.push_front(m);
-                        }
-                        break;
-                    }
+                    if !batch_mods.is_empty() {
                     if profile_phases {
                         eprintln!(
                             "[turbo-lean][profile] audit_dispatch: n={} (elapsed={}ms)",
@@ -7133,7 +7118,7 @@ pub(crate) fn build_project_modules_native_with_options(
                 }
                 {
                     let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    let dropped = guard
+                    let dropped =                     guard
                         .iter()
                         .filter(|j| matches!(j, AuditWorkerJob::Batch(_)))
                         .count();
