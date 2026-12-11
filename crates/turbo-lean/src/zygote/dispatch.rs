@@ -1166,6 +1166,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             use std::os::unix::process::CommandExt;
             let parent = libc::getpid();
             let inherit_fd = spawn_dir_fd.as_ref().map(|f| f.as_raw_fd());
+            let sandboxed = sandbox.is_some();
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -1177,6 +1178,21 @@ pub(super) fn eval_with_zygote_pool_attempt(
                     let flags = libc::fcntl(fd, libc::F_GETFD);
                     if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if sandboxed {
+                    // `bwrap` hands the sandbox every descriptor it inherits, and a shard could read
+                    // and write through any file the host holds open. Only stdio crosses the exec.
+                    const CLOSE_RANGE_CLOEXEC: usize = 1 << 2;
+                    let all = libc::syscall(libc::SYS_close_range, 3usize, !0u32 as usize, CLOSE_RANGE_CLOEXEC);
+                    if all != 0 {
+                        // A kernel before 5.11 has no such flag: mark the descriptors one by one.
+                        for fd in 3..65536 {
+                            let flags = libc::fcntl(fd, libc::F_GETFD);
+                            if flags >= 0 {
+                                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                            }
+                        }
                     }
                 }
                 Ok(())
