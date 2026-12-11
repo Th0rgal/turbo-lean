@@ -45,7 +45,7 @@ pub struct UntrustedSandboxSpec {
 
 /// Suffix of a pool key's third element: empty for an unsandboxed request, so its key is unchanged,
 /// and the canonical project root for a sandboxed one, whose workers carry mounts built for it.
-fn sandbox_pool_tag(sandbox: Option<&UntrustedSandboxSpec>) -> String {
+pub(super) fn sandbox_pool_tag(sandbox: Option<&UntrustedSandboxSpec>) -> String {
     sandbox.map_or_else(String::new, |spec| {
         let root = fs::canonicalize(&spec.project_dir).unwrap_or_else(|_| spec.project_dir.clone());
         format!("#sandbox={}", root.display())
