@@ -7069,6 +7069,20 @@ pub(crate) struct ReplayLookupBatchCache {
     pub(super) reuse_verified_closures: bool,
     pub(super) batch_resolved_memo: HashMap<String, Option<PathBuf>>,
     pub(super) batch_digest_memo: HashMap<PathBuf, String>,
+    /// Winning `findOLean` directory for a package root, valid only while that directory still
+    /// contains `<pkg>/` or `<pkg>.olean`. A new shadowing directory is found by re-walking
+    /// `dirs` when the recorded winner no longer qualifies.
+    pub(super) pkg_search_root: HashMap<String, PathBuf>,
+    /// Replay digests verified since the last `invalidate_memo`, keyed by the `.olean` stat
+    /// signature they were read under. Shared across the batch so each non-toolchain dependency
+    /// is hashed once instead of once per module that imports it. Cleared on artifact mutation.
+    pub(super) verified_dep_digests:
+        std::cell::RefCell<HashMap<PathBuf, (crate::zygote::OleanFileStatSig, String)>>,
+    /// Artifact-set digest just computed for `path` in this batch, reused by the post-check of
+    /// the same `audit_fast_store_hit` only while the file's stat signature is unchanged.
+    pub(super) fresh_artifact_digest: std::cell::RefCell<
+        Option<(PathBuf, bool, crate::zygote::OleanFileStatSig, String)>,
+    >,
     pub(super) verified_tc_paths: HashMap<PathBuf, crate::zygote::OleanFileStatSig>,
     pub(super) dirs: Vec<PathBuf>,
     pub(super) disallowed_roots: Vec<PathBuf>,
@@ -7133,6 +7147,9 @@ impl ReplayLookupBatchCache {
             reuse_verified_closures: false,
             batch_resolved_memo: HashMap::new(),
             batch_digest_memo: HashMap::new(),
+            pkg_search_root: HashMap::new(),
+            verified_dep_digests: std::cell::RefCell::new(HashMap::new()),
+            fresh_artifact_digest: std::cell::RefCell::new(None),
             verified_tc_paths: HashMap::new(),
             dirs,
             disallowed_roots,
@@ -7164,8 +7181,48 @@ impl ReplayLookupBatchCache {
         }
     }
 
-    pub(super) fn resolve_module_along_dirs(&self, m: &str) -> Option<PathBuf> {
+    fn pkg_winner_still_holds(root: &Path, pkg: &str) -> bool {
+        root.join(pkg).is_dir() || root.join(format!("{pkg}.olean")).is_file()
+    }
+
+    /// `findOLean` using a remembered winning directory. Does not update the memo: a stale winner
+    /// that no longer holds `<pkg>/` or `<pkg>.olean` falls through to a full walk.
+    fn resolve_module_along_dirs_memoized(&self, m: &str) -> Option<PathBuf> {
+        let rel = module_name_to_rel_slash(m);
+        let pkg = rel.split('/').next().unwrap_or_default();
+        if pkg.is_empty() {
+            return None;
+        }
+        if let Some(root) = self.pkg_search_root.get(pkg) {
+            if Self::pkg_winner_still_holds(root, pkg) {
+                let p = root.join(format!("{rel}.olean"));
+                return p.is_file().then_some(p);
+            }
+        }
         resolve_olean_along_search_dirs(&self.dirs, m)
+    }
+
+    pub(super) fn resolve_module_along_dirs(&mut self, m: &str) -> Option<PathBuf> {
+        let rel = module_name_to_rel_slash(m);
+        let pkg = rel.split('/').next().unwrap_or_default();
+        if pkg.is_empty() {
+            return None;
+        }
+        if let Some(root) = self.pkg_search_root.get(pkg).cloned() {
+            if Self::pkg_winner_still_holds(&root, pkg) {
+                let p = root.join(format!("{rel}.olean"));
+                return p.is_file().then_some(p);
+            }
+            self.pkg_search_root.remove(pkg);
+        }
+        let root = self
+            .dirs
+            .iter()
+            .find(|d| Self::pkg_winner_still_holds(d, pkg))?
+            .clone();
+        self.pkg_search_root.insert(pkg.to_string(), root.clone());
+        let p = root.join(format!("{rel}.olean"));
+        p.is_file().then_some(p)
     }
 
     pub(super) fn resolve_module_along_dirs_cached(&mut self, m: &str) -> Option<PathBuf> {
@@ -7209,19 +7266,6 @@ impl ReplayLookupBatchCache {
         false
     }
 
-    pub(super) fn replayed_digest_cached(&mut self, path: &Path) -> Result<String> {
-        if self.batch_read_only {
-            if let Some(hit) = self.batch_digest_memo.get(path) {
-                return Ok(hit.clone());
-            }
-            let dig = compute_replayed_olean_ilean_digest(path)?;
-            self.batch_digest_memo
-                .insert(path.to_path_buf(), dig.clone());
-            return Ok(dig);
-        }
-        compute_replayed_olean_ilean_digest(path)
-    }
-
     pub(super) fn intern_node(&mut self, path: &Path) -> usize {
         if let Some(&id) = self.node_ids.get(path) {
             return id;
@@ -7259,12 +7303,12 @@ impl ReplayLookupBatchCache {
             return true;
         }
         for (m, cached_p) in &entry.resolved_mods {
-            if self.resolve_module_along_dirs(m).as_ref() != Some(cached_p) {
+            if self.resolve_module_along_dirs_memoized(m).as_ref() != Some(cached_p) {
                 return false;
             }
         }
         for (_, dep_p, expected_dig) in &entry.non_tc_mods {
-            let Ok(cur_dig) = compute_replayed_olean_ilean_digest(dep_p) else {
+            let Some(cur_dig) = self.verified_dep_digest(dep_p) else {
                 return false;
             };
             if &cur_dig != expected_dig {
@@ -7345,7 +7389,12 @@ impl ReplayLookupBatchCache {
                             direct_tc.push(m);
                             continue;
                         }
-                        let dep_dig = self.replayed_digest_cached(&path)?;
+                        let dep_dig = self.verified_dep_digest(&path).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Failed to digest non-toolchain import `{}`: fail-closed",
+                                path.display()
+                            )
+                        })?;
                         let cid = self.intern_node(&path);
                         child_ids.push(cid);
                         direct_non_tc.push((m, path, dep_dig));
@@ -7527,19 +7576,105 @@ impl ReplayLookupBatchCache {
             }
         }
         for (m, expected_p) in &auth.resolved_mods {
-            if self.resolve_module_along_dirs(m).as_ref() != Some(expected_p) {
+            if self.resolve_module_along_dirs_memoized(m).as_ref() != Some(expected_p) {
                 return false;
             }
         }
         for (dep_p, expected_dig) in &auth.non_tc_mods {
-            let Ok(cur_dig) = compute_replayed_olean_ilean_digest(dep_p) else {
+            let Some(cur_dig) = self.verified_dep_digest(dep_p) else {
                 return false;
             };
-            if &cur_dig != expected_dig {
+            if cur_dig != *expected_dig {
                 return false;
             }
         }
         true
+    }
+
+    /// Replay digest of `dep_p` if it still has the stat signature under which this batch last
+    /// verified it; otherwise re-hash and remember the new pair until `invalidate_memo`.
+    fn verified_dep_digest(&self, dep_p: &Path) -> Option<String> {
+        let sig = path_olean_stat_sig(dep_p)?;
+        let mut memo = self.verified_dep_digests.borrow_mut();
+        if !crate::zygote::dev_records_subsecond_timestamps(&sig) {
+            memo.remove(dep_p);
+            drop(memo);
+            return compute_replayed_olean_ilean_digest(dep_p).ok();
+        }
+        if let Some((cached_sig, dig)) = memo.get(dep_p) {
+            if cached_sig == &sig {
+                return Some(dig.clone());
+            }
+        }
+        drop(memo);
+        let dig = compute_replayed_olean_ilean_digest(dep_p).ok()?;
+        let sig_after = path_olean_stat_sig(dep_p)?;
+        if sig_after == sig {
+            self.verified_dep_digests
+                .borrow_mut()
+                .insert(dep_p.to_path_buf(), (sig, dig.clone()));
+        }
+        Some(dig)
+    }
+
+    /// Artifact-set digest for the fast-store pre/post check. The second call in the same
+    /// `audit_fast_store_hit` reuses the first when `preserve` and the `.olean` stat match.
+    pub(crate) fn audit_artifact_set_digest(
+        &self,
+        olean_path: &Path,
+        preserve: bool,
+    ) -> Result<String> {
+        let sig = path_olean_stat_sig(olean_path);
+        if let (Some(cur), Some((cached_path, cached_preserve, cached_sig, dig))) = (
+            sig,
+            self.fresh_artifact_digest.borrow().as_ref(),
+        ) {
+            if cached_preserve == &preserve
+                && cached_path == olean_path
+                && cached_sig == &cur
+                && crate::zygote::dev_records_subsecond_timestamps(&cur)
+            {
+                return Ok(dig.clone());
+            }
+        }
+        let dig = compute_olean_artifact_set_digest_with_policy(olean_path, preserve)?;
+        if let Some(after) = path_olean_stat_sig(olean_path) {
+            if Some(after) == sig && crate::zygote::dev_records_subsecond_timestamps(&after) {
+                *self.fresh_artifact_digest.borrow_mut() =
+                    Some((olean_path.to_path_buf(), preserve, after, dig.clone()));
+            } else {
+                *self.fresh_artifact_digest.borrow_mut() = None;
+            }
+        } else {
+            *self.fresh_artifact_digest.borrow_mut() = None;
+        }
+        Ok(dig)
+    }
+
+    /// `just_computed` when `olean_path` still has the stat it was digested under, otherwise a
+    /// fresh digest. A changed stat never reuses the previous value.
+    pub(crate) fn artifact_digest_if_stat_unchanged(
+        &self,
+        olean_path: &Path,
+        preserve: bool,
+        just_computed: Option<&str>,
+    ) -> Option<String> {
+        let cur = path_olean_stat_sig(olean_path)?;
+        if !crate::zygote::dev_records_subsecond_timestamps(&cur) {
+            return self.audit_artifact_set_digest(olean_path, preserve).ok();
+        }
+        if let Some((cached_path, cached_preserve, cached_sig, dig)) =
+            self.fresh_artifact_digest.borrow().as_ref()
+        {
+            if cached_preserve == &preserve
+                && cached_path == olean_path
+                && cached_sig == &cur
+                && just_computed == Some(dig.as_str())
+            {
+                return Some(dig.clone());
+            }
+        }
+        self.audit_artifact_set_digest(olean_path, preserve).ok()
     }
 
     pub(crate) fn is_root_module_olean(&self, olean_path: &Path) -> bool {
@@ -7561,6 +7696,9 @@ impl ReplayLookupBatchCache {
         self.node_header_sigs.clear();
         self.batch_resolved_memo.clear();
         self.batch_digest_memo.clear();
+        self.pkg_search_root.clear();
+        self.verified_dep_digests.borrow_mut().clear();
+        *self.fresh_artifact_digest.borrow_mut() = None;
         self.verified_tc_paths.clear();
     }
 
@@ -7588,7 +7726,7 @@ impl ReplayLookupBatchCache {
         }
         self.refresh_replay_hmac_key(store);
         let key = self.replay_hmac_key?;
-        let dig = compute_replayed_olean_ilean_digest(olean_path).ok()?;
+        let dig = self.verified_dep_digest(olean_path)?;
         let (root_id, env_dig) = self
             .compute_env_digest_and_root(cfg, olean_path, binds_policy)
             .ok()?;
@@ -7601,11 +7739,7 @@ impl ReplayLookupBatchCache {
         ) {
             return None;
         }
-        if compute_replayed_olean_ilean_digest(olean_path)
-            .ok()
-            .as_deref()
-            != Some(dig.as_str())
-        {
+        if self.verified_dep_digest(olean_path).as_deref() != Some(dig.as_str()) {
             return None;
         }
         self.capture_verified_closure_authority(root_id, artifact_digest)
@@ -7656,7 +7790,7 @@ impl ReplayLookupBatchCache {
         }
         self.refresh_replay_hmac_key(store);
         let key = self.replay_hmac_key?;
-        let dig = compute_replayed_olean_ilean_digest(olean_path).ok()?;
+        let dig = self.verified_dep_digest(olean_path)?;
         let (root_id, env_dig) = self
             .compute_env_digest_and_root(cfg, olean_path, binds_policy)
             .ok()?;
@@ -7671,11 +7805,7 @@ impl ReplayLookupBatchCache {
         ) {
             return None;
         }
-        if compute_replayed_olean_ilean_digest(olean_path)
-            .ok()
-            .as_deref()
-            != Some(dig.as_str())
-        {
+        if self.verified_dep_digest(olean_path).as_deref() != Some(dig.as_str()) {
             return None;
         }
         self.capture_verified_closure_authority(root_id, artifact_digest)
