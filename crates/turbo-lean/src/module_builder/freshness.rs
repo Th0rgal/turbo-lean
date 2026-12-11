@@ -5129,7 +5129,7 @@ pub(crate) struct CachedArtifactFileHash {
 }
 
 #[allow(clippy::type_complexity)]
-static PER_FILE_ARTIFACT_HASH_MEMO: OnceLock<
+pub(super) static PER_FILE_ARTIFACT_HASH_MEMO: OnceLock<
     Mutex<HashMap<Vec<u8>, (u64, CachedArtifactFileHash)>>,
 > = OnceLock::new();
 
@@ -5281,18 +5281,30 @@ pub(crate) fn lookup_cached_artifact_file_hash(
     let canon_bytes = canon_artifact_path_bytes(path)?;
     let window = current_memo_window();
     let memo = PER_FILE_ARTIFACT_HASH_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = memo.lock() {
+    let hit = if let Ok(g) = memo.lock() {
+        g.get(&canon_bytes).and_then(|(w, entry)| {
+            if entry.stat == cur_sig && (!need_imports || entry.olean_imports.is_some()) {
+                Some((*w, entry.clone()))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some((w, entry)) = hit {
         // Keyed like the shm entry below (canonical path and a fresh, never memoized stat
         // signature with subsecond timestamps), which already outlives memo windows and
         // processes. Requiring the current window as well sent every lookup after a module
         // publication (each bumps the window) back to the verified shm read, once per dependency
-        // file per module of a cached build.
-        if let Some((_, entry)) = g.get(&canon_bytes) {
-            if entry.stat == cur_sig
-                && (!need_imports || entry.olean_imports.is_some())
-            {
-                return Some(entry.clone());
-            }
+        // file per module of a cached build. Outside the current window, require a local FS and
+        // a stat ctime outside the same-tick trust window (fail-closed on same-tick in-place
+        // overwrites or non-local filesystems).
+        if w == window
+            || (olean_stat_sig_trusted_at(&cur_sig, crate::zygote::wall_clock_ns())
+                && crate::shm_cache::path_is_on_local_fs(path))
+        {
+            return Some(entry);
         }
     }
     if allow_shm
