@@ -3664,50 +3664,131 @@ pub(super) fn compile_embedded_zygote_modules(
     compile_env.insert("LEAN_PATH".to_string(), scratch_lp);
 
     let lean_files = write_zygote_scratch_sources(scratch_dir, modules, tmp_id)?;
-    let mut obj_files = Vec::with_capacity(modules.len());
-    for (m, lean_file) in modules.iter().zip(lean_files.iter()) {
-        let stem = m.rel_path.trim_end_matches(".lean").replace('/', "_");
-        let c_file = scratch_dir.join(format!("{stem}_{tmp_id}.c"));
-        let obj_file = scratch_dir.join(format!("{stem}_{tmp_id}.o"));
-        let mut cmd = Command::new(lean_bin);
-        cmd.arg(format!("--root={}", scratch_dir.display()));
-        if m.emit_olean {
-            let olean_file = zygote_scratch_olean_path(scratch_dir, m);
-            if let Some(parent) = olean_file.parent() {
-                fs::create_dir_all(parent)?;
+    let n = modules.len();
+    let idx_by_mod: std::collections::HashMap<&str, usize> = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.module, i))
+        .collect();
+    // Build the exact in-manifest import DAG so independent modules elaborate in parallel
+    // while every importer strictly waits for its dependencies' `.olean`s. Each module's
+    // `leanc -c` runs asynchronously in the background as soon as its `.c` is emitted.
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, m) in modules.iter().enumerate() {
+        for line in m.src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("import ") {
+                if let Some(target) = rest.split_whitespace().next() {
+                    if let Some(&dep_idx) = idx_by_mod.get(target) {
+                        if dep_idx < i && !deps[i].contains(&dep_idx) {
+                            deps[i].push(dep_idx);
+                        }
+                    }
+                }
             }
-            cmd.arg("-o").arg(olean_file);
         }
-        let out = cmd
-            .arg("-c")
-            .arg(&c_file)
-            .arg(lean_file)
-            .current_dir(&scratch_dir)
-            .envs(&compile_env)
-            .output()
-            .with_context(|| format!("Failed to compile {} ({}) to C", m.module, m.rel_path))?;
-        if !out.status.success() {
-            return Err(compiler_failure(Path::new(m.rel_path), &out));
-        }
-        let c_out = Command::new(leanc_bin)
-            .arg(m.c_opt)
-            .arg("-c")
-            .arg(&c_file)
-            .arg("-o")
-            .arg(&obj_file)
-            .current_dir(&scratch_dir)
-            .envs(&compile_env)
-            .output()
-            .with_context(|| format!("Failed to compile {stem}.c via `leanc {} -c`", m.c_opt))?;
-        if !c_out.status.success() {
-            anyhow::bail!(
-                "`leanc {} -c` failed on {stem}.c:\n{}",
-                m.c_opt,
-                String::from_utf8_lossy(&c_out.stderr)
-            );
-        }
-        obj_files.push(obj_file);
     }
+    let mut wave_of: Vec<usize> = vec![0; n];
+    let mut max_wave = 0usize;
+    for i in 0..n {
+        let w = deps[i]
+            .iter()
+            .map(|&d| wave_of[d] + 1)
+            .max()
+            .unwrap_or(0);
+        wave_of[i] = w;
+        max_wave = max_wave.max(w);
+    }
+    let mut waves: Vec<Vec<usize>> = vec![Vec::new(); if n == 0 { 0 } else { max_wave + 1 }];
+    for (i, &w) in wave_of.iter().enumerate() {
+        waves[w].push(i);
+    }
+
+    let mut obj_files: Vec<PathBuf> = Vec::with_capacity(n);
+    let mut c_files: Vec<PathBuf> = Vec::with_capacity(n);
+    let mut stems: Vec<String> = Vec::with_capacity(n);
+    for m in modules {
+        let stem = m.rel_path.trim_end_matches(".lean").replace('/', "_");
+        c_files.push(scratch_dir.join(format!("{stem}_{tmp_id}.c")));
+        obj_files.push(scratch_dir.join(format!("{stem}_{tmp_id}.o")));
+        stems.push(stem);
+    }
+
+    let compile_env_ref = &compile_env;
+    std::thread::scope(|s| -> Result<()> {
+        let mut c_handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>> =
+            Vec::with_capacity(n);
+        for wave in &waves {
+            let mut lean_handles: Vec<std::thread::ScopedJoinHandle<'_, Result<usize>>> =
+                Vec::with_capacity(wave.len());
+            for &i in wave {
+                let m = &modules[i];
+                let lean_file = &lean_files[i];
+                let c_file = &c_files[i];
+                lean_handles.push(s.spawn(move || {
+                    let mut cmd = Command::new(lean_bin);
+                    cmd.arg(format!("--root={}", scratch_dir.display()));
+                    if m.emit_olean {
+                        let olean_file = zygote_scratch_olean_path(scratch_dir, m);
+                        if let Some(parent) = olean_file.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        cmd.arg("-o").arg(olean_file);
+                    }
+                    let out = cmd
+                        .arg("-c")
+                        .arg(c_file)
+                        .arg(lean_file)
+                        .current_dir(scratch_dir)
+                        .envs(compile_env_ref)
+                        .output()
+                        .with_context(|| {
+                            format!("Failed to compile {} ({}) to C", m.module, m.rel_path)
+                        })?;
+                    if !out.status.success() {
+                        return Err(compiler_failure(Path::new(m.rel_path), &out));
+                    }
+                    Ok(i)
+                }));
+            }
+            for h in lean_handles {
+                let i = h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Zygote `lean -c` worker thread panicked"))??;
+                let m = &modules[i];
+                let c_file = &c_files[i];
+                let obj_file = &obj_files[i];
+                let stem = &stems[i];
+                c_handles.push(s.spawn(move || {
+                    let c_out = Command::new(leanc_bin)
+                        .arg(m.c_opt)
+                        .arg("-c")
+                        .arg(c_file)
+                        .arg("-o")
+                        .arg(obj_file)
+                        .current_dir(scratch_dir)
+                        .envs(compile_env_ref)
+                        .output()
+                        .with_context(|| {
+                            format!("Failed to compile {stem}.c via `leanc {} -c`", m.c_opt)
+                        })?;
+                    if !c_out.status.success() {
+                        anyhow::bail!(
+                            "`leanc {} -c` failed on {stem}.c:\n{}",
+                            m.c_opt,
+                            String::from_utf8_lossy(&c_out.stderr)
+                        );
+                    }
+                    Ok(())
+                }));
+            }
+        }
+        for h in c_handles {
+            h.join()
+                .map_err(|_| anyhow::anyhow!("Zygote `leanc -c` worker thread panicked"))??;
+        }
+        Ok(())
+    })?;
 
     let mut link_cmd = Command::new(leanc_bin);
     for obj_file in &obj_files {
