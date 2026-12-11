@@ -10669,14 +10669,14 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
         let store = TurboStore::open(Some(&tmp_dir.join("store"))).unwrap();
-        let hw_cap = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, MAX_RACE_FORK_CONCURRENCY);
 
         for cap in [4usize, 2usize, 1usize] {
             let mut env_vars = std::collections::HashMap::new();
             env_vars.insert("TURBO_LEAN_ZYGOTE_FORK".to_string(), "1".to_string());
+            env_vars.insert(
+                "TURBO_LEAN_RACE_FORK_JOBS".to_string(),
+                MAX_RACE_FORK_CONCURRENCY.to_string(),
+            );
             let req_tuple =
                 encode_multi_decl_zygote_req(prefix, "race_candidates", &cands, &[], Some(cap))
                     .expect("encode race_candidates");
@@ -10698,11 +10698,10 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             )
             .expect("live ZygoteWorker race_candidates wire round-trip");
             assert!(rep.ok, "race_candidates cap={cap} must succeed: {rep:?}");
-            let expected_effective = cap.min(hw_cap);
             assert_eq!(
                 rep.race_fork_jobs,
-                Some(expected_effective),
-                "ZygoteWorker.lean must parse and honor hex wire cap={cap} (hw_cap={hw_cap}): {rep:?}"
+                Some(cap),
+                "ZygoteWorker.lean must parse and honor hex wire cap={cap}: {rep:?}"
             );
         }
 
