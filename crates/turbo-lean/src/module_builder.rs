@@ -17199,10 +17199,14 @@ globs = ["Down.+"]
             s.conn.query_row(sql, [], |r| r.get(0)).expect("count query")
         };
 
-        // 0. `--seed-shards` without `--audit` must fail closed.
+        // 0. `--seed-shards` and custom `--trust-domain` without `--audit` must fail closed.
         let seed_err = run_b(&mut store, true, false)
             .expect_err("`--seed-shards` without `--audit` must be rejected");
         assert!(format!("{seed_err:#}").contains("--audit"), "{seed_err:#}");
+        let custom_td_err = crate::lake_build::run_build_command_with_diagnostics_and_audit(
+            &mut store, true, vec![], proj_dir.clone(), "custom_team".to_string(), 1, false, None, false,
+        ).expect_err("custom `--trust-domain` without `--audit` must be rejected");
+        assert!(format!("{custom_td_err:#}").contains("--audit"), "{custom_td_err:#}");
 
         // 1. Default fast-local build (`audit = false`): skips `--audit-modules`, writes ZERO
         //    HMAC stamps, and writes ZERO `"trusted"` CAS actions.

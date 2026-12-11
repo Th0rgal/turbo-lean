@@ -1239,8 +1239,13 @@ fn run_build(
     } else {
         "fast_local"
     };
-    let effective_trust_domain = if !effective_audit && trust_domain == "trusted" {
-        "local_unaudited".to_string()
+    let effective_trust_domain = if !effective_audit {
+        match trust_domain.as_str() {
+            "trusted" | "local_unaudited" => "local_unaudited".to_string(),
+            other => anyhow::bail!(
+                "`turbo-lean build --trust-domain {other}` requires `--audit`; fast-local builds may only write to `local_unaudited`"
+            ),
+        }
     } else {
         trust_domain.clone()
     };

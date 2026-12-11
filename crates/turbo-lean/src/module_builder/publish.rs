@@ -5501,8 +5501,8 @@ fn build_project_modules_native_inner(
     let kernel_audit = kernel_audit || is_untrusted;
     if !kernel_audit {
         anyhow::ensure!(
-            trust_domain != "trusted",
-            "fast-local unaudited build must not use `trusted` CAS trust domain"
+            trust_domain == "local_unaudited",
+            "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{trust_domain}`)"
         );
     }
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
