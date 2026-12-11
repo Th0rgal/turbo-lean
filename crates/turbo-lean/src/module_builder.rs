@@ -19852,4 +19852,77 @@ end Fixture
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn test_per_file_artifact_hash_memo_cross_window_guards() -> Result<()> {
+        let dir = make_temp_test_dir("per_file_hash_memo_guards");
+        let file = dir.join("sample.olean");
+        fs::write(&file, b"sample-olean-bytes")?;
+        let cur_sig = path_regular_stat_sig_nofollow(&file)
+            .ok_or_else(|| anyhow::anyhow!("stat sig missing"))?;
+        if !crate::zygote::dev_records_subsecond_timestamps(&cur_sig) {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+        let canon = canon_artifact_path_bytes(&file)
+            .ok_or_else(|| anyhow::anyhow!("canon path missing"))?;
+
+        // Construct a stat sig older than STAT_TRUST_WINDOW_NS without sleeping.
+        let mut trusted_sig = cur_sig;
+        trusted_sig.ctime_sec -= 10;
+        assert!(olean_stat_sig_trusted_at(
+            &trusted_sig,
+            crate::zygote::wall_clock_ns()
+        ));
+
+        let entry = CachedArtifactFileHash {
+            epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            canon_path_bytes: canon.clone(),
+            stat: trusted_sig,
+            blake3: [0u8; 32],
+            lake_hash: 42,
+            olean_magic_ok: true,
+            olean_imports: None,
+            sample_key: None,
+        };
+        // Insert under a stale window so every lookup exercises the cross-window branch.
+        let stale_window = current_memo_window().wrapping_sub(1);
+        let memo =
+            freshness::PER_FILE_ARTIFACT_HASH_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        memo.lock()
+            .unwrap()
+            .insert(canon.clone(), (stale_window, entry.clone()));
+
+        // 1. Cross-window hit on local FS with trusted ctime succeeds.
+        assert!(
+            lookup_cached_artifact_file_hash(&file, trusted_sig, false, false).is_some(),
+            "local FS with trusted ctime must hit across memo windows"
+        );
+
+        // 2. Cross-window hit on non-local FS fails closed.
+        {
+            let _non_local = crate::shm_cache::force_non_local_fs_for_test();
+            assert!(
+                lookup_cached_artifact_file_hash(&file, trusted_sig, false, false).is_none(),
+                "non-local FS must not hit PER_FILE_ARTIFACT_HASH_MEMO across windows"
+            );
+        }
+
+        // 3. Cross-window hit with an untrusted same-tick ctime fails closed.
+        let mut fresh_sig = cur_sig;
+        fresh_sig.ctime_sec = (crate::zygote::wall_clock_ns() / 1_000_000_000) as i64 + 60;
+        let mut fresh_entry = entry;
+        fresh_entry.stat = fresh_sig;
+        memo.lock()
+            .unwrap()
+            .insert(canon.clone(), (stale_window, fresh_entry));
+        assert!(
+            lookup_cached_artifact_file_hash(&file, fresh_sig, false, false).is_none(),
+            "untrusted same-tick ctime must not hit PER_FILE_ARTIFACT_HASH_MEMO across windows"
+        );
+
+        memo.lock().unwrap().remove(&canon);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

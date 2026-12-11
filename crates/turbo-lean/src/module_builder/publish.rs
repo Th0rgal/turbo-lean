@@ -2427,12 +2427,18 @@ pub(super) fn compute_module_setup_load_order(
 }
 
 /// Setup-JSON import information of modules outside the DAG (dependency packages), keyed by
-/// project root, module and resolved external `.olean`. Every cached module's setup walks its
-/// import closure, so a Mathlib project re-resolved each dependency module once per module.
-/// Dependency packages do not change during a command; cleared with the per-file memos.
+/// project root, toolchain githash, trust mode, module, and resolved external `.olean`. Every
+/// cached module's setup walks its import closure, so a Mathlib project re-resolved each
+/// dependency module once per module. Cleared at the start of every native build and with the
+/// per-file memos so long-lived daemon/MCP sessions never serve stale dependency metadata.
 #[allow(clippy::type_complexity)]
 pub(super) static EXT_MODULE_SETUP_INFO_MEMO: OnceLock<
-    Mutex<HashMap<(PathBuf, String, Option<PathBuf>), Option<(PathBuf, bool, Vec<ParsedImport>)>>>,
+    Mutex<
+        HashMap<
+            (PathBuf, String, bool, String, Option<PathBuf>),
+            Option<(PathBuf, bool, Vec<ParsedImport>)>,
+        >,
+    >,
 > = OnceLock::new();
 
 pub(super) fn build_setup_json(
@@ -2534,7 +2540,13 @@ pub(super) fn build_setup_json(
             .iter()
             .find(|(em, _)| em == m)
             .map(|(_, p)| p.clone());
-        let memo_key = (cfg.root_pkg.pkg_root.clone(), m.to_string(), ext_path.clone());
+        let memo_key = (
+            cfg.root_pkg.pkg_root.clone(),
+            cfg.lean_githash.clone(),
+            cfg.is_untrusted,
+            m.to_string(),
+            ext_path.clone(),
+        );
         let memo = EXT_MODULE_SETUP_INFO_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
         if let Some(hit) = memo.lock().ok().and_then(|g| g.get(&memo_key).cloned()) {
             return hit;
@@ -5432,6 +5444,13 @@ pub(crate) fn build_project_modules_native_with_options(
     allow_prebuilt_dep_pkgs: bool,
 ) -> Result<NativeBuildReport> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    // Clear dependency setup-info memo at the start of each native build so long-lived
+    // daemon/MCP processes never reuse stale setup metadata across dep updates or cone installs.
+    if let Some(m) = EXT_MODULE_SETUP_INFO_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
     let canon_dir = canonicalize_dir_cached(project_dir)
         .unwrap_or_else(|| project_dir.to_path_buf());
     let project_name = canon_dir
