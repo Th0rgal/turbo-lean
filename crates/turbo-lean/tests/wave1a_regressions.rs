@@ -2061,3 +2061,74 @@ fn pr_verify_head_snapshot_scopes_exclude_root_symmetrically_with_baseline() {
         "negative control without --exclude scratch/** must hit seed_trusted_dep_fallback: dep=dep_pkg; stderr:\n{neg_stderr}"
     );
 }
+
+#[test]
+fn reexported_host_reader_rebuilds_transitive_elaborator_like_clean_build() {
+    fn project(tmp: &TempDir) -> PathBuf {
+        let root = tmp.path.join("project");
+        fs::create_dir_all(root.join("Dep")).unwrap();
+        fs::write(root.join("lean-toolchain"), TOOLCHAIN).unwrap();
+        fs::write(
+            root.join("lakefile.toml"),
+            "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Dep\"\n[[lean_lib]]\nname = \"Demo\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("Dep/Reexport.lean"), "export IO (getEnv)\n").unwrap();
+        fs::write(
+            root.join("Dep/Read.lean"),
+            "import Dep.Reexport\ndef readKey (k : String) : IO (Option String) := getEnv k\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Demo.lean"),
+            r#"import Lean
+import Dep.Read
+elab "envVal" : term => do
+  return Lean.mkStrLit ((← readKey "TEST_READ").getD "missing")
+def payload : String := envVal
+"#,
+        )
+        .unwrap();
+        fs::write(tmp.path.join("Probe.lean"), "import Demo\n#eval payload\n").unwrap();
+        root
+    }
+
+    fn build(root: &Path, key: &str, targeted: bool) -> String {
+        let tmp = root.parent().unwrap();
+        let mut args = vec!["--json", "build", "--project-dir", root.to_str().unwrap()];
+        if targeted {
+            args.push("Demo");
+        }
+        let out = run_turbo(&tmp.join("cache"), &args, &[("TEST_READ", key)]);
+        assert!(out.status.success(), "{out:?}");
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["modules_compiled"], 3, "{report}");
+        if !targeted {
+            assert_eq!(report["artifacts_stored"], 0, "{report}");
+        }
+        // Read the compiled constant in a separate process without the build's environment.
+        let probe = Command::new("lean")
+            .current_dir(root)
+            .arg(tmp.join("Probe.lean"))
+            .env_remove("TEST_READ")
+            .env("LEAN_PATH", root.join(".lake/build/lib/lean"))
+            .output()
+            .unwrap();
+        assert!(probe.status.success(), "{probe:?}");
+        String::from_utf8(probe.stdout).unwrap().trim().to_owned()
+    }
+
+    let clean = TempDir::new("clean_host_read");
+    let expected = build(&project(&clean), "other", false);
+    assert_eq!(expected, "\"other\"");
+    for targeted in [false, true] {
+        let tmp = TempDir::new("warm_host_read");
+        let root = project(&tmp);
+        assert_eq!(build(&root, "first", targeted), "\"first\"");
+        assert_eq!(
+            build(&root, "other", targeted),
+            expected,
+            "targeted={targeted}"
+        );
+    }
+}

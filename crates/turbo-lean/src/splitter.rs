@@ -4615,16 +4615,65 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
     false
 }
 
+/// An importer can call an exported reader through an arbitrary chain of wrappers.
+/// Mark the binding site even if this file has no execution trigger. Match the
+/// selected IO name, not Lean's unrelated MonadEnv.getEnv or a later command.
+fn binds_host_get_env(unquoted: &str) -> bool {
+    if !contains_lean_ident_segment(unquoted, "getEnv") {
+        return false;
+    }
+    ["export", "open"].iter().any(|cmd| {
+        lean_word_ends(unquoted, cmd, true).any(|end| {
+            let Some((ns, tail)) = take_leading_lean_ident(unquoted[end..].trim_start()) else {
+                return false;
+            };
+            if !matches!(ns, "IO" | "_root_.IO" | "System" | "_root_.System") {
+                return false;
+            }
+            let tail = tail.trim_start();
+            if let Some(names) = tail.strip_prefix('(') {
+                return names.split(')').next().is_some_and(|list| {
+                    list.split_whitespace().any(|name| name == "getEnv")
+                });
+            }
+            if *cmd != "open" {
+                return false;
+            }
+            let Some(("renaming", mut rest)) = take_leading_lean_ident(tail) else {
+                return false;
+            };
+            while let Some((name, after)) = take_leading_lean_ident(rest.trim_start()) {
+                if name == "getEnv" {
+                    return true;
+                }
+                let after = after.trim_start();
+                let Some(alias) = after.strip_prefix('→').or_else(|| after.strip_prefix("->"))
+                else {
+                    break;
+                };
+                let Some((_, after)) = take_leading_lean_ident(alias.trim_start()) else {
+                    break;
+                };
+                let Some(next) = after.trim_start().strip_prefix(',') else {
+                    break;
+                };
+                rest = next;
+            }
+            false
+        })
+    })
+}
+
 /// Returns true if `src` may read external host state (filesystem, environment variables,
 /// subprocesses, sockets, monotonic/wall clocks, randomness, or out-of-package `include_str`)
 /// during elaboration. Runtime-only `IO` definitions without an elaboration-time execution
 /// trigger (`elab`, `#eval`, `#guard_msgs`, `initialize`, `simproc`, `@[command_elab]`, etc.)
-/// remain allowed so library/CLI modules do not taint elaboration caches.
+/// remain allowed except for explicit host reader bindings visible to later code.
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet {
+    if has_unterminated_guillemet || binds_host_get_env(&unquoted) {
         return true;
     }
     if ["#eval", "#eval!"]
@@ -4875,7 +4924,7 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet {
+    if has_unterminated_guillemet || binds_host_get_env(&unquoted) {
         return true;
     }
     // `#eval` can run imported host readers this single-file scan cannot see: always fail closed.
@@ -18239,6 +18288,31 @@ public def api := by
             .is_none(),
             "build_fast_olean_shard_source_with_split must return None for retroactive `attribute [simp] foo`"
         );
+    }
+
+    #[test]
+    fn host_reader_bindings_taint_importers_without_a_local_trigger() {
+        for src in [
+            "export IO (getEnv)",
+            "namespace Alias\nexport\n  «IO» /- gap -/ (println\n  «getEnv»)\nend Alias",
+            "export _root_.IO(getEnv)",
+            "open IO (getEnv) in\ndef readKey := getEnv",
+            "open IO renaming println → logIt,\n  getEnv -> readKey",
+            "open\n  IO renaming «getEnv» → readKey",
+        ] {
+            assert!(source_may_read_host_state(src), "{src}");
+            assert!(pinned_dep_source_may_read_host_state(src), "{src}");
+        }
+        for src in [
+            "export Lean.MonadEnv (getEnv)",
+            "open Lean in\nelab \"x\" : term => do let _ ← getEnv; return .sort .zero",
+            "export IO (println)\ndef f := Lean.getEnv",
+            "export IO (getEnvExtra)",
+            "-- export IO (getEnv)\ndef s := \"export IO (getEnv)\"",
+        ] {
+            assert!(!source_may_read_host_state(src), "{src}");
+            assert!(!pinned_dep_source_may_read_host_state(src), "{src}");
+        }
     }
 
     #[test]

@@ -1368,7 +1368,17 @@ fn run_build(
     )?;
 
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
-    let outcome = if has_external_dep_build {
+    // A module_full hit bypasses the DAG, and a published action would
+    // restore even the transitive importers excluded by the module builder.
+    // Bind the scan to the same root sources used for the action key.
+    let host_sensitive = file_hashes.iter().any(|(rel, digest)| {
+        crate::module_builder::load_source_analysis_cached(&canon_dir.join(rel))
+            .map_or(true, |analysis| {
+                analysis.reads_host_state
+                    || blake3::Hash::from(analysis.blake3).to_hex().as_str() != digest
+            })
+    });
+    let outcome = if has_external_dep_build || host_sensitive {
         None
     } else {
         Some(store.acquire_singleflight(
@@ -1515,7 +1525,8 @@ fn run_build(
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
             let mut build_report = crate::module_builder::NativeBuildReport::default();
-            let oleans_up_to_date = targets.is_empty()
+            let oleans_up_to_date = !host_sensitive
+                && targets.is_empty()
                 && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
                 && (!effective_audit
                     || are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes));
@@ -1581,7 +1592,8 @@ fn run_build(
 
             let t_stage = std::time::Instant::now();
             let dur_ms = t0.elapsed().as_millis() as i64;
-            let (outputs, manifest_hash, linked) = if has_out_of_tree_dep_build_dir(&canon_dir) {
+            let skip_publish = host_sensitive || has_out_of_tree_dep_build_dir(&canon_dir);
+            let (outputs, manifest_hash, linked) = if skip_publish {
                 (Vec::new(), String::new(), 0usize)
             } else {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
@@ -1704,7 +1716,8 @@ fn run_build(
                 );
             } else {
                 println!(
-                    "[turbo-lean] BUILT & CACHED {} ({} artifacts, interface_hash={}.., {} ms)",
+                    "[turbo-lean] {} {} ({} artifacts, interface_hash={}.., {} ms)",
+                    if skip_publish { "BUILT" } else { "BUILT & CACHED" },
                     project_name,
                     linked,
                     &interface_hash[..12],
