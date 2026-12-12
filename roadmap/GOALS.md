@@ -1,5 +1,10 @@
 # `turbo-lean` North-Star Technical Goals (`G1`–`G5`)
 
+> [!IMPORTANT]
+> **Repository Split & Canonical Roadmap Reconciliation (Base `559cef1`)**:
+> - **`LeanNative` is now a standalone repository** at [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native) (split landed at `lean-native@9d700f83d463`, cleaned up in `#665`). Sections below referencing `LeanNative`, `LCNF → LNIR`, `LLVM`/`PTX`/`Metal`/`StableHLO`, and `lean-mlir`/`LNSym`/`sail-riscv-lean` are retained as historical north-star context; active native-compiler work lives in `Th0rgal/lean-native`.
+> - For standalone `Th0rgal/turbo-lean`, the **canonical** strategic plan, honest Step 0 inventory, subsystem stability tiers, and architecture decisions live in [**`roadmap/ROADMAP.md`**](./ROADMAP.md), [**`roadmap/ARCHITECTURE_DECISIONS.md`**](./ARCHITECTURE_DECISIONS.md), [**`roadmap/OPEN_CHALLENGES.md`**](./OPEN_CHALLENGES.md) (`TL-01`..`TL-20`), and [**`benchmarks/scoreboard.json`**](../benchmarks/scoreboard.json).
+
 > **Scope**: This document defines **what** `turbo-lean` and `LeanNative` must achieve across five orthogonal technical pillars. It contains **zero** agent-orchestration heuristics; execution strategies live exclusively in [`MAXWELL_STRATEGIES.md`](./MAXWELL_STRATEGIES.md), and exact machine-checkable theorem contracts live in [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md).
 
 ---

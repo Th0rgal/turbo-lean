@@ -1,0 +1,531 @@
+{
+  "schema": "turbo_lean_strategic_scoreboard_v1",
+  "schema_version": 1,
+  "baseline_rev": "559cef1",
+  "baseline_pr": 761,
+  "generated_utc": "2026-12-12T13:00:00Z",
+  "canonical_docs": {
+    "roadmap": "roadmap/ROADMAP.md",
+    "architecture_decisions": "roadmap/ARCHITECTURE_DECISIONS.md",
+    "open_challenges": "roadmap/OPEN_CHALLENGES.md",
+    "validation_contracts": "roadmap/VALIDATION_CONTRACTS.md"
+  },
+  "taxonomies": {
+    "regimes": [
+      "cold",
+      "warm",
+      "incremental",
+      "audited",
+      "kernel_only"
+    ],
+    "statuses": [
+      "ACHIEVED",
+      "PARTIAL",
+      "NEGATIVE_RESULT",
+      "OPEN_CORRECTNESS_OBLIGATION",
+      "NEXT_MEASURABLE_OPPORTUNITY"
+    ]
+  },
+  "committed_receipts": {
+    "p5_cold_build_vs_lake": "benchmarks/p5_cold_build_vs_lake.json",
+    "p5_cold_build_vs_lake_audited": "benchmarks/p5_cold_build_vs_lake_audited.json",
+    "p4_h3_import_cone_cache": "benchmarks/p4_h3_import_cone_cache.json",
+    "p5_cow_zygote_pool": "benchmarks/p5_cow_zygote_pool.json",
+    "p5_delta_tlpack": "benchmarks/p5_delta_tlpack.json",
+    "alien_corpus_receipt": "benchmarks/alien_corpus_receipt.json",
+    "phase1_cached_leanexport": "benchmarks/phase1_cached_leanexport.json",
+    "h3_con_leche_native_receipt": "benchmarks/h3_con_leche_native_receipt.json"
+  },
+  "blocking_obligations": [
+    {
+      "id": "B1",
+      "source_pr": 761,
+      "source_rev": "559cef1",
+      "program": "C",
+      "challenge_id": "TL-12",
+      "gate": "G1",
+      "status": "OPEN_CORRECTNESS_OBLIGATION",
+      "summary": "Cached NDJSON warm hit checks only non-empty regular file (`alien.accepts(cached_ndjson)`), not cryptographic binding to requested snapshot + exporter (`cached_ndjson = export(requested_snapshot, exporter_identity, semantics)`)."
+    },
+    {
+      "id": "B2",
+      "source_pr": 761,
+      "source_rev": "559cef1",
+      "program": "C",
+      "challenge_id": "TL-12",
+      "gate": "G1",
+      "status": "OPEN_CORRECTNESS_OBLIGATION",
+      "summary": "`winning.entry(rel).or_insert(path)` first-file-wins union is not equivalent to Lean package-root search resolution and skips missing/non-UTF-8 entries without requiring all roots to resolve."
+    },
+    {
+      "id": "B3",
+      "source_pr": 761,
+      "source_rev": "559cef1",
+      "program": "C",
+      "challenge_id": "TL-12",
+      "gate": "G1",
+      "status": "OPEN_CORRECTNESS_OBLIGATION",
+      "summary": "`VerificationReceipt` binds `alien_rev` / `alien_bin_digest`, but omits exporter digest, export format, resolved `.olean` closure digest, NDJSON digest, and partition manifest."
+    }
+  ],
+  "programs": {
+    "A_build_and_elaboration": {
+      "name": "Program A: Build & Elaboration",
+      "challenges": ["TL-01", "TL-02", "TL-03", "TL-04", "TL-05", "TL-06", "TL-07"],
+      "entries": [
+        {
+          "id": "A-01",
+          "workload": "batteries_189mod_cold_build_fast_local",
+          "regime": "cold",
+          "status": "PARTIAL",
+          "challenge_id": "TL-01",
+          "receipt": "benchmarks/p5_cold_build_vs_lake.json",
+          "measured_rev": "456d55e033b76c37b6b6932ada1d2ebc2660959e",
+          "metrics": {
+            "champion_wall_s": 25.13,
+            "baseline_wall_s": 24.06,
+            "baseline_label": "lake_default",
+            "speedup_vs_baseline": 0.96,
+            "delta_s": 1.07,
+            "champion_peak_rss_mib": 652,
+            "baseline_peak_rss_mib": 652,
+            "trials": 5,
+            "jobs": 4
+          },
+          "note": "Fast-local default build (`#751`) is within 1.07 s of `lake_default` with identical 652 MiB peak RSS; target for G3 is <= 23.6 s (<= 0.98x `lake_default`)."
+        },
+        {
+          "id": "A-02",
+          "workload": "batteries_189mod_clean_worktree_warm_cas",
+          "regime": "warm",
+          "status": "PARTIAL",
+          "challenge_id": "TL-05",
+          "receipt": "benchmarks/p5_cold_build_vs_lake.json",
+          "measured_rev": "456d55e033b76c37b6b6932ada1d2ebc2660959e",
+          "metrics": {
+            "champion_wall_s": 0.93,
+            "baseline_wall_s": 24.19,
+            "baseline_label": "lake_default",
+            "lake_artifact_cache_wall_s": 0.12,
+            "speedup_vs_lake_default": 25.89,
+            "ratio_vs_lake_artifact_cache": 0.13,
+            "champion_peak_rss_mib": 85,
+            "cas_hit_rate_pct": 100.0,
+            "trials": 5
+          },
+          "note": "25.89x faster than `lake_default`, but trails `lake_artifact_cache` (0.12 s) due to copy + BLAKE3 re-verification of ~122 MiB root build artifacts."
+        },
+        {
+          "id": "A-03",
+          "workload": "batteries_189mod_large_rebuild_touch_foundational",
+          "regime": "incremental",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-02",
+          "receipt": "benchmarks/p5_cold_build_vs_lake.json",
+          "measured_rev": "456d55e033b76c37b6b6932ada1d2ebc2660959e",
+          "metrics": {
+            "champion_wall_s": 1.80,
+            "baseline_wall_s": 10.28,
+            "baseline_label": "lake_default",
+            "speedup_vs_baseline": 5.72,
+            "champion_peak_rss_mib": 472,
+            "baseline_peak_rss_mib": 601,
+            "cas_hit_rate_pct": 74.6,
+            "trials": 5
+          },
+          "note": "5.72x faster than `lake_default` with lower peak RSS (472 MiB vs 601 MiB)."
+        },
+        {
+          "id": "A-04",
+          "workload": "batteries_189mod_large_rebuild_revert_warm_cas",
+          "regime": "warm",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-05",
+          "receipt": "benchmarks/p5_cold_build_vs_lake.json",
+          "measured_rev": "456d55e033b76c37b6b6932ada1d2ebc2660959e",
+          "metrics": {
+            "champion_wall_s": 0.60,
+            "baseline_wall_s": 10.28,
+            "baseline_label": "lake_default",
+            "speedup_vs_baseline": 17.19,
+            "champion_peak_rss_mib": 85,
+            "cas_hit_rate_pct": 100.0,
+            "trials": 5
+          }
+        },
+        {
+          "id": "A-05",
+          "workload": "import_cone_cache_build_noop_leannative",
+          "regime": "warm",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-03",
+          "receipt": "benchmarks/p4_h3_import_cone_cache.json",
+          "measured_rev": "2d3e4a972366402bfd99516ff618d27adfe88485",
+          "metrics": {
+            "champion_wall_ms": 60.66,
+            "baseline_wall_ms": 438.67,
+            "speedup_vs_baseline": 7.23
+          }
+        },
+        {
+          "id": "A-06",
+          "workload": "import_cone_cache_check_warm_heavy",
+          "regime": "warm",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-03",
+          "receipt": "benchmarks/p4_h3_import_cone_cache.json",
+          "measured_rev": "2d3e4a972366402bfd99516ff618d27adfe88485",
+          "metrics": {
+            "champion_wall_ms": 114.09,
+            "baseline_wall_ms": 436.38,
+            "speedup_vs_baseline": 3.82
+          }
+        },
+        {
+          "id": "A-07",
+          "workload": "import_cone_cache_cold_path_check",
+          "regime": "cold",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-03",
+          "receipt": "benchmarks/p4_h3_import_cone_cache.json",
+          "measured_rev": "2d3e4a972366402bfd99516ff618d27adfe88485",
+          "metrics": {
+            "champion_wall_ms": 1044.48,
+            "baseline_wall_ms": 1209.54,
+            "delta_pct": -13.65,
+            "pairs": 5
+          }
+        }
+      ]
+    },
+    "B_multi_agent_development": {
+      "name": "Program B: Multi-Agent Development",
+      "challenges": ["TL-08", "TL-09", "TL-10", "TL-11"],
+      "entries": [
+        {
+          "id": "B-01",
+          "workload": "cow_zygote_pool_n4",
+          "regime": "warm",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-08",
+          "receipt": "benchmarks/p5_cow_zygote_pool.json",
+          "metrics": {
+            "worktrees": 4,
+            "total_pss_mib": 494.2,
+            "ram_savings_vs_unshared_pct": 73.4,
+            "warm_all_p95_ms": 14.39,
+            "warm_fresh_edit_p95_ms": 15.09,
+            "target_p95_ms": 100.0,
+            "isolation_verified": true
+          }
+        },
+        {
+          "id": "B-02",
+          "workload": "cow_zygote_pool_n8",
+          "regime": "warm",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-08",
+          "receipt": "benchmarks/p5_cow_zygote_pool.json",
+          "metrics": {
+            "worktrees": 8,
+            "total_pss_mib": 336.5,
+            "ram_savings_vs_unshared_pct": 91.0,
+            "warm_all_p95_ms": 13.77,
+            "warm_fresh_edit_p95_ms": 14.86,
+            "concurrent_pool_stats_ms": 79.31,
+            "target_p95_ms": 100.0,
+            "isolation_verified": true
+          },
+          "note": "Meets latency & RAM targets; `concurrent_pool_stats_ms` grew 3.05x from N=4 (26.0 ms) to N=8 (79.3 ms) and should be reduced before N=16."
+        },
+        {
+          "id": "B-03",
+          "workload": "untrusted_subgoal_cut_bwrap_sandbox",
+          "regime": "audited",
+          "status": "PARTIAL",
+          "challenge_id": "TL-09",
+          "receipt": "ROADMAP.md",
+          "metrics": {
+            "implication_chain_verified": true,
+            "bwrap_sandbox_active": false,
+            "tracking_issue": 728
+          },
+          "note": "Kernel implication-chain verification landed in #725; keyword token gate (`reject_cut_shard_effects`) awaits replacement by `bwrap` shard replay (#728)."
+        }
+      ]
+    },
+    "C_verification_and_leanci": {
+      "name": "Program C: Verification & lean.ci",
+      "challenges": ["TL-12", "TL-13", "TL-14", "TL-15"],
+      "entries": [
+        {
+          "id": "C-01",
+          "workload": "batteries_189mod_cold_build_audited",
+          "regime": "audited",
+          "sub_regime": "cold",
+          "status": "PARTIAL",
+          "challenge_id": "TL-14",
+          "receipt": "benchmarks/p5_cold_build_vs_lake_audited.json",
+          "measured_rev": "456d55e033b76c37b6b6932ada1d2ebc2660959e",
+          "metrics": {
+            "champion_wall_s": 36.84,
+            "baseline_wall_s": 23.94,
+            "baseline_label": "lake_default",
+            "fast_local_wall_s": 25.13,
+            "audit_overhead_s": 11.71,
+            "speedup_vs_lake_default": 0.65,
+            "champion_peak_rss_mib": 1578,
+            "trials": 5,
+            "jobs": 4
+          },
+          "note": "+11.71 s delta vs fast-local is independent `Kernel.Environment.replay` + `KernelGate` cost over 189 modules."
+        },
+        {
+          "id": "C-02",
+          "workload": "batteries_189mod_large_rebuild_touch_foundational_audited",
+          "regime": "audited",
+          "sub_regime": "incremental",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-14",
+          "receipt": "benchmarks/p5_cold_build_vs_lake_audited.json",
+          "measured_rev": "456d55e033b76c37b6b6932ada1d2ebc2660959e",
+          "metrics": {
+            "champion_wall_s": 5.73,
+            "baseline_wall_s": 10.17,
+            "baseline_label": "lake_default",
+            "speedup_vs_lake_default": 1.77,
+            "champion_peak_rss_mib": 767,
+            "cas_hit_rate_pct": 74.6,
+            "trials": 5
+          }
+        },
+        {
+          "id": "C-03",
+          "workload": "delta_tlpack_1file_edit_20mod",
+          "regime": "incremental",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-15",
+          "receipt": "benchmarks/p5_delta_tlpack.json",
+          "metrics": {
+            "delta_archive_bytes": 21624,
+            "full_archive_bytes": 713843,
+            "archive_bytes_reduction_pct": 96.97,
+            "blob_count_reduction_pct": 96.2,
+            "hydrate_traces_ms": 122.34,
+            "lake_no_build_ms": 174.78,
+            "lake_no_build_exit_zero": true
+          }
+        },
+        {
+          "id": "C-04",
+          "workload": "pr761_ndjson_binding_and_receipt_provenance",
+          "regime": "audited",
+          "status": "OPEN_CORRECTNESS_OBLIGATION",
+          "challenge_id": "TL-12",
+          "receipt": "benchmarks/phase1_cached_leanexport.json",
+          "measured_rev": "559cef1",
+          "metrics": {
+            "open_blocking_obligations": ["B1", "B2", "B3"]
+          },
+          "note": "Blocks promotion of PR #761 cached NDJSON warm hits out of Experimental (Gate G1)."
+        }
+      ]
+    },
+    "D_alternative_kernel": {
+      "name": "Program D: Alternative Kernel",
+      "challenges": ["TL-16", "TL-17", "TL-18", "TL-19", "TL-20"],
+      "entries": [
+        {
+          "id": "D-01",
+          "workload": "init_668mod_alien_kernel_only",
+          "regime": "kernel_only",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-18",
+          "receipt": "benchmarks/alien_corpus_receipt.json",
+          "measured_rev": "1b44aa649d63908972eb06db283f48118bb37d03",
+          "metrics": {
+            "champion_wall_s": 4.975,
+            "baseline_wall_s": 28.728,
+            "baseline_label": "leanchecker --fresh Init",
+            "speedup_vs_baseline": 5.774,
+            "champion_peak_rss_mib": 2558.8,
+            "agreement_pct": 100.0,
+            "disagreements": 0,
+            "declarations_checked": 58547,
+            "trials": 5
+          }
+        },
+        {
+          "id": "D-02",
+          "workload": "init_668mod_alien_export_plus_check",
+          "regime": "cold",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-18",
+          "receipt": "benchmarks/alien_corpus_receipt.json",
+          "measured_rev": "1b44aa649d63908972eb06db283f48118bb37d03",
+          "metrics": {
+            "champion_wall_s": 14.181,
+            "baseline_wall_s": 28.728,
+            "baseline_label": "leanchecker --fresh Init",
+            "speedup_vs_baseline": 2.026,
+            "agreement_pct": 100.0,
+            "disagreements": 0,
+            "trials": 5
+          }
+        },
+        {
+          "id": "D-03",
+          "workload": "turbo_lean_28mod_alien_kernel_only",
+          "regime": "kernel_only",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-18",
+          "receipt": "benchmarks/alien_corpus_receipt.json",
+          "measured_rev": "1b44aa649d63908972eb06db283f48118bb37d03",
+          "metrics": {
+            "champion_wall_s": 10.218,
+            "baseline_wall_s": 18.035,
+            "baseline_label": "ci-verify --kernel standard",
+            "speedup_vs_baseline": 1.765,
+            "champion_peak_rss_mib": 3158.8,
+            "agreement_pct": 100.0,
+            "disagreements": 0,
+            "declarations_checked": 176096,
+            "trials": 5
+          }
+        },
+        {
+          "id": "D-04",
+          "workload": "turbo_lean_28mod_ci_verify_both_alien_warm_cached",
+          "regime": "warm",
+          "sub_regime": "audited",
+          "status": "PARTIAL",
+          "challenge_id": "TL-12",
+          "receipt": "benchmarks/phase1_cached_leanexport.json",
+          "measured_rev": "559cef1",
+          "metrics": {
+            "champion_wall_s": 50.441,
+            "baseline_wall_s": 84.828,
+            "baseline_label": "pre_pr761_buffered",
+            "speedup_vs_baseline": 1.682,
+            "champion_peak_rss_mib": 1694.1,
+            "leanexport_calls": 0,
+            "alien_calls": 1,
+            "trials": 3
+          },
+          "note": "Warm-only export avoidance (1.68x); status is PARTIAL until B1-B3 close under Gate G1."
+        },
+        {
+          "id": "D-05",
+          "workload": "turbo_lean_28mod_ci_verify_both_alien_cold_streaming",
+          "regime": "cold",
+          "sub_regime": "audited",
+          "status": "NEGATIVE_RESULT",
+          "challenge_id": "TL-18",
+          "receipt": "benchmarks/phase1_cached_leanexport.json",
+          "measured_rev": "559cef1",
+          "metrics": {
+            "champion_wall_s": 90.295,
+            "baseline_wall_s": 84.828,
+            "baseline_label": "pre_pr761_buffered",
+            "delta_pct": 6.44,
+            "champion_peak_rss_mib": 2233.9,
+            "leanexport_calls": 1,
+            "trials": 3
+          },
+          "note": "Cold streaming was +6.44% slower than pre-#761 buffered; PR #761 is strictly warm-only, NOT cold acceleration."
+        },
+        {
+          "id": "D-06",
+          "workload": "spec_lean_check_emit_olean_alien_warm_cached",
+          "regime": "warm",
+          "status": "PARTIAL",
+          "challenge_id": "TL-12",
+          "receipt": "benchmarks/phase1_cached_leanexport.json",
+          "measured_rev": "559cef1",
+          "metrics": {
+            "champion_wall_s": 12.024,
+            "baseline_wall_s": 30.415,
+            "baseline_label": "pre_pr761_buffered",
+            "speedup_vs_baseline": 2.53,
+            "champion_peak_rss_mib": 851.3,
+            "leanexport_calls": 0,
+            "trials": 3
+          },
+          "note": "Warm-only export avoidance (2.53x); blocked on B1-B3."
+        },
+        {
+          "id": "D-07",
+          "workload": "spec_lean_check_emit_olean_alien_cold_streaming",
+          "regime": "cold",
+          "status": "NEGATIVE_RESULT",
+          "challenge_id": "TL-18",
+          "receipt": "benchmarks/phase1_cached_leanexport.json",
+          "measured_rev": "559cef1",
+          "metrics": {
+            "champion_wall_s": 39.218,
+            "baseline_wall_s": 30.415,
+            "baseline_label": "pre_pr761_buffered",
+            "delta_pct": 28.94,
+            "champion_peak_rss_mib": 981.3,
+            "leanexport_calls": 1,
+            "trials": 3
+          },
+          "note": "Cold streaming was +28.94% slower than pre-#761 buffered."
+        },
+        {
+          "id": "D-08",
+          "workload": "turbo_lean_29mod_full_multi_main_ci_verify",
+          "regime": "warm",
+          "status": "ACHIEVED",
+          "challenge_id": "TL-18",
+          "receipt": "benchmarks/phase1_cached_leanexport.json",
+          "measured_rev": "559cef1",
+          "metrics": {
+            "warm_wall_s": 59.149,
+            "cold_parallel_wall_s": 88.919,
+            "baseline_exit_code": 1,
+            "after_exit_code": 0,
+            "ndjson_bytes_total": 1277439926,
+            "alien_calls": 2
+          },
+          "note": "Unblocked full 29-module corpus containing two `main`-defining roots."
+        },
+        {
+          "id": "D-09",
+          "workload": "con_leche_stock_vs_native_160mod_proofs",
+          "regime": "kernel_only",
+          "status": "NEGATIVE_RESULT",
+          "challenge_id": "TL-19",
+          "receipt": "benchmarks/h3_con_leche_native_receipt.json",
+          "measured_rev": "b5796363be4588423da52de8d82e69d354dfaef7",
+          "metrics": {
+            "stock_con_leche_wall_s": 60.367,
+            "native_con_leche_wall_s": 64.775,
+            "speedup_ratio_native_vs_stock": 0.93,
+            "declarations_checked": 253774,
+            "mismatches": 0,
+            "native_symbols": 1388,
+            "native_fraction": 0.027633,
+            "mutants_killed": 6,
+            "byte_flip_agree": 24,
+            "byte_flip_total": 24
+          },
+          "note": "100% verdict parity (0 mismatches, 6/6 mutants killed, 24/24 byte-flip agreement), but partial LeanNative compilation (2.76% symbols) regressed to 0.93x stock `con-leche`."
+        },
+        {
+          "id": "D-10",
+          "workload": "direct_olean_ingestion_and_elaboration_bypass",
+          "regime": "cold",
+          "status": "NEXT_MEASURABLE_OPPORTUNITY",
+          "challenge_id": "TL-18",
+          "receipt": "benchmarks/alien_corpus_receipt.json",
+          "metrics": {
+            "current_export_tax_28mod_s": 22.503,
+            "target_cold_alien_wall_s": 18.0
+          },
+          "note": "Eliminating `lean4export` serialization (~22.5 s cold tax on 28-mod TurboLean) via direct `.olean` reading unlocks true cold alternative-kernel speedup."
+        }
+      ]
+    }
+  }
+}
