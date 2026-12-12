@@ -4999,6 +4999,18 @@ for raw in sys.stdin:
             ..Default::default()
         };
         assert!(eval_reply_cacheable(&ok));
+        // A clean success from before module panic detection is stale on either axis.
+        for (scanner_version, replay_version) in [
+            (5, 3),
+            (5, ZYGOTE_REPLAY_VERSION),
+            (ZYGOTE_SCANNER_VERSION, 3),
+        ] {
+            assert!(!eval_reply_cacheable(&ZygoteEvalReply {
+                scanner_version,
+                replay_version,
+                ..ok.clone()
+            }));
+        }
         // Scanner-vetted but produced before the kernel replay existed: never replayed.
         assert!(!eval_reply_cacheable(&ZygoteEvalReply {
             replay_version: 0,
@@ -10398,9 +10410,9 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = std::mem::size_of::<crate::zygote::BoundedLine>();
         let _ = std::mem::size_of::<crate::zygote::ZygoteImportUnavailable>();
 
-        assert_eq!(crate::zygote::ZYGOTE_SCANNER_VERSION, 5);
-        assert_eq!(crate::zygote::ZYGOTE_REPLAY_VERSION, 3);
-        assert!(crate::zygote::verifier_provenance_ok(5, 3));
+        assert_eq!(crate::zygote::ZYGOTE_SCANNER_VERSION, 6);
+        assert_eq!(crate::zygote::ZYGOTE_REPLAY_VERSION, 4);
+        assert!(crate::zygote::verifier_provenance_ok(6, 4));
         assert!(!crate::zygote::PINNED_FFI_PACKAGES.is_empty());
         assert_eq!(crate::zygote::REQUEST_POLICY_KEYS.len(), 5);
         assert_eq!(crate::zygote::MCP_RUNTIME_POLICY_KEYS.len(), 6);

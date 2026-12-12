@@ -9853,6 +9853,81 @@ mod tests {
     }
 
     #[test]
+    fn pre_panic_guard_decl_receipts_are_cache_misses() -> Result<()> {
+        use crate::zygote::{ZYGOTE_REPLAY_VERSION as R, ZYGOTE_SCANNER_VERSION as S};
+
+        let (dir, mut store) = tmp_store("panic_guard_receipts")?;
+        let hash = "ab".repeat(32);
+        for (scanner, replay, accepted) in [
+            (5, 3, false),
+            (5, R, false),
+            (S, 3, false),
+            (S, R, true),
+        ] {
+            let key = format!("receipt-{scanner}-{replay}");
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "decl": "App.t", "kernel_type_hash": hash,
+                "scanner_version": scanner, "replay_version": replay,
+            }))?;
+            store.put_theorem_shard("tc", &key, "App.t", &bytes, 1)?;
+            assert!(store.get_cached_action_no_hit_bump(&key, "trusted")?.is_some());
+            assert_eq!(
+                store.has_attested_decl_receipt(&key, "trusted", "App.t", &hash),
+                accepted,
+                "{key}"
+            );
+        }
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_panic_guard_olean_authority_is_stale_locally_and_on_import() -> Result<()> {
+        use crate::zygote::ZYGOTE_REPLAY_VERSION as CURRENT;
+
+        let (src_dir, src) = tmp_store("panic_guard_src")?;
+        let (dst_dir, mut dst) = tmp_store("panic_guard_dst")?;
+        let art = "11".repeat(32);
+        let env = "22".repeat(32);
+        let tc = "ab".repeat(20);
+        let allowed = std::collections::HashSet::from([tc.clone()]);
+        let record = |version| -> Result<()> {
+            src.record_kernel_replayed_olean(&art, &env, version, &tc, "Dep.M", &[])?;
+            src.record_kernel_audited_olean(&art, &env, version, &tc, "policy", "Dep.M", &[])
+        };
+        // Genuine v3 MACs over identical inputs must confer no current authority.
+        record(3)?;
+        let key = src.load_verified_replay_hmac_key(&[]).unwrap();
+        let audited = |version| {
+            src.has_kernel_audited_olean_with_key(&key, &art, &env, version, &tc, "policy")
+        };
+        assert!(audited(3));
+        assert!(src.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        let old = src.export_verified_kernel_replayed_oleans(&[])?;
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].replay_version, 3);
+        assert_eq!(dst.import_attested_replayed_oleans(&old, "trusted", &allowed, &[])?, 0);
+        assert!(!dst.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        assert!(!dst.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        assert!(!audited(CURRENT));
+        assert!(!src.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+
+        record(CURRENT)?;
+        assert!(audited(CURRENT));
+        assert!(src.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        let mixed = src.export_verified_kernel_replayed_oleans(&[])?;
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(dst.import_attested_replayed_oleans(&mixed, "trusted", &allowed, &[])?, 1);
+        assert!(dst.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        assert!(!dst.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        drop((src, dst));
+        fs::remove_dir_all(src_dir)?;
+        fs::remove_dir_all(dst_dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_import_attested_replayed_oleans_names_the_entries_it_skips() -> Result<()> {
         use crate::pack::AttestedOleanReplay;
         use std::collections::HashSet;

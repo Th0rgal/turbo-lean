@@ -3188,7 +3188,7 @@ pub(super) fn compute_eval_shm_cache_filename(
     lean_args: &[String],
 ) -> Result<String> {
     let args_digest = crate::module_builder::compute_lean_args_digest(lean_args)?;
-    // v8: scanner v5 + kernel replay + `decl_types` kernel statement hashes + fast-verify/stub-mode.
+    // Bind both verifier versions so stricter diagnostics or replay invalidate cached replies.
     let bytes = serde_json::to_vec(&(
         "eval-shm:v9",
         crate::TURBO_LEAN_BUILD_EPOCH,
