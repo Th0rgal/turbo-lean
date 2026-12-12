@@ -1342,7 +1342,7 @@ pub fn verify_and_run_con_leche_olean(
 }
 
 fn check_alien_workspace_boundary(bin: &Path, workspace_root: Option<&Path>) -> std::result::Result<(), String> {
-    let canon_bin = bin.canonicalize().unwrap_or_else(|_| bin.to_path_buf());
+    let canon_bin = bin.canonicalize().map_err(|e| format!("failed to canonicalize alien binary `{}`: {e}", bin.display()))?;
     if let Some(proj) = workspace_root {
         let canon_proj = proj.canonicalize().map_err(|e| format!("failed to canonicalize workspace `{}`: {e}", proj.display()))?;
         let ws = canon_proj.ancestors().find(|p| p.join(".git").exists()).unwrap_or(&canon_proj);
@@ -1386,7 +1386,8 @@ fn probe_alien_details_with_policy_env(
     let bin = discover_alien_binary_with_bin_env(alien_bin_env).map_err(|e| e.to_string())?;
     check_alien_workspace_boundary(&bin, workspace_root)?;
     let bin_digest = compute_file_sha256_hex(&bin).map_err(|e| e.to_string())?;
-    if let Some(raw) = alien_sha256_env.and_then(OsStr::to_str).filter(|s| !s.trim().is_empty()) {
+    if let Some(raw_os) = alien_sha256_env {
+        let raw = raw_os.to_str().ok_or_else(|| format!("`{ALIEN_SHA256_ENV}` is non-UTF-8 (fail-closed)"))?;
         let allowed = parse_allowlist_sha256s_for(ALIEN_SHA256_ENV, raw)?;
         let lower = bin_digest.to_ascii_lowercase();
         if !allowed.contains(&lower) {

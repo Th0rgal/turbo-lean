@@ -10005,7 +10005,7 @@ fn certify_head_statement_modules_and_replay(
                 .collect();
             let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
             if kernel_prov.kernel_engine == crate::kernel::ResolvedKernelEngine::BothAlien {
-                crate::kernel::verify_and_run_alien_olean(kernel_prov, None, &search_paths, &all_mods, None, &ctx_label)?;
+                crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
                 return Ok(());
             }
             match crate::kernel::verify_and_run_con_leche_olean(

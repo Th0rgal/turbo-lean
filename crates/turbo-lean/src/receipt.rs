@@ -1173,9 +1173,9 @@ fn verify_single_receipt_integrity_and_provenance(
             "{label} receipt kernel provenance check FAILED: `con_leche_bin_digest` cannot be blank"
         );
     }
-    if engine_kind == 1 && bin_digest_state != 0 {
+    if matches!(engine_kind, 1 | 4 | 5) && bin_digest_state != 0 {
         anyhow::bail!(
-            "{label} receipt kernel provenance check FAILED: `kernel_engine` is `standard` but `con_leche_bin_digest` is set"
+            "{label} receipt kernel provenance check FAILED: non-con-leche `kernel_engine` cannot carry `con_leche_bin_digest`"
         );
     }
     let (ar, ad) = (classify_receipt_str_field(receipt.alien_rev.as_deref()), classify_receipt_str_field(receipt.alien_bin_digest.as_deref()));

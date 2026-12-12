@@ -1363,20 +1363,12 @@ def kernelEngineRouteMetaSpec : MetaGateSpec KernelEngineRouteState
 
 theorem kernel_engine_route_fails_closed_without_con_leche
     (s : KernelEngineRouteState)
-    (h_req : s.requestedEngine = 2 ∨ s.requestedEngine = 3)
-    (h_unsupported : s.conLecheSupported = false) :
-    verifyKernelEngineRoute s.requestedEngine s.resolvedEngine s.conLecheSupported s.alienSupported s.trustedPath = false :=
-  kernelEngineRouteMetaSpec.rejects_unsafe s fun ⟨h_ne, h_eq⟩ => by
-    rcases h_req with h | h <;> simp [routeKernelEngine, h, h_unsupported] at h_eq
-    all_goals exact h_ne h_eq.symm
-
-theorem kernel_engine_route_rejects_alien_on_trusted_or_unsupported
-    (s : KernelEngineRouteState)
-    (h_bad : (s.requestedEngine = 4 ∧ (s.trustedPath = true ∨ s.alienSupported = false)) ∨
+    (h_bad : ((s.requestedEngine = 2 ∨ s.requestedEngine = 3) ∧ s.conLecheSupported = false) ∨
+      (s.requestedEngine = 4 ∧ (s.trustedPath = true ∨ s.alienSupported = false)) ∨
       (s.requestedEngine = 5 ∧ s.alienSupported = false)) :
     verifyKernelEngineRoute s.requestedEngine s.resolvedEngine s.conLecheSupported s.alienSupported s.trustedPath = false :=
   kernelEngineRouteMetaSpec.rejects_unsafe s fun ⟨h_ne, h_eq⟩ => by
-    rcases h_bad with ⟨h, h2 | h2⟩ | ⟨h, h2⟩ <;> simp [routeKernelEngine, h, h2] at h_eq
+    rcases h_bad with ⟨h | h, h2⟩ | ⟨h, h2 | h2⟩ | ⟨h, h2⟩ <;> simp [routeKernelEngine, h, h2] at h_eq
     all_goals exact h_ne h_eq.symm
 
 structure ReceiptProvenanceAdmissionState where
