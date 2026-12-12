@@ -4716,7 +4716,7 @@ pub(super) fn compute_module_b_levels(
     ext_tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
 ) -> HashMap<String, u64> {
     let empty_ext_csimp = BTreeMap::new();
-    compute_module_b_levels_with_ext_csimp(
+    compute_module_priorities(
         store,
         cfg,
         dag,
@@ -4727,10 +4727,14 @@ pub(super) fn compute_module_b_levels(
         ext_tier_digests,
         &empty_ext_csimp,
     )
+    .unwrap()
+    .into_iter()
+    .map(|(name, (_, level))| (name, level))
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compute_module_b_levels_with_ext_csimp(
+fn compute_module_priorities(
     store: &TurboStore,
     cfg: &ProjectConfig,
     dag: &ModuleDag,
@@ -4740,12 +4744,15 @@ pub(super) fn compute_module_b_levels_with_ext_csimp(
     preserve_project: bool,
     ext_tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
     ext_csimp_obs: &BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
-) -> HashMap<String, u64> {
+) -> Result<HashMap<String, (usize, u64)>> {
+    use crate::dag_scheduler::{admitted_order, CriticalPathWeightScheduler, ScheduleNode};
     let mut memo_on_disk_digests: HashMap<String, Option<ModuleArtifactTierDigests>> =
         HashMap::new();
     let mut memo_on_disk_csimp: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
         BTreeMap::new();
-    let mut weights: HashMap<String, u64> = HashMap::with_capacity(dag.nodes.len());
+    let names: Vec<_> = dag.nodes.keys().collect();
+    let ids: HashMap<_, _> = names.iter().enumerate().map(|(id, name)| (*name, id)).collect();
+    let mut nodes = Vec::with_capacity(names.len());
     for (mod_name, node) in &dag.nodes {
         let mut cached_dur: Option<u64> = None;
         if !tainted_elab_host_effect_mods.contains(mod_name) {
@@ -4774,23 +4781,28 @@ pub(super) fn compute_module_b_levels_with_ext_csimp(
                 .map(|m| m.len().max(1))
                 .unwrap_or(1)
         });
-        weights.insert(mod_name.clone(), weight.max(1));
+        nodes.push(ScheduleNode {
+            id: ids[mod_name],
+            deps: Vec::new(),
+            weight: weight.max(1),
+        });
     }
-    let mut b_levels: HashMap<String, u64> = HashMap::with_capacity(dag.nodes.len());
-    for mod_name in dag.topological_order.iter().rev() {
-        let w = weights.get(mod_name).copied().unwrap_or(1);
-        let max_dep = dependents
-            .get(mod_name)
-            .map(|deps| {
-                deps.iter()
-                    .filter_map(|v| b_levels.get(v).copied())
-                    .max()
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
-        b_levels.insert(mod_name.clone(), w.saturating_add(max_dep));
+    for (parent, children) in dependents {
+        for child in children {
+            nodes[ids[child]].deps.push(ids[parent]);
+        }
     }
-    b_levels
+    let scheduler = CriticalPathWeightScheduler::new(&nodes);
+    let order = admitted_order(&scheduler, &nodes)
+        .map_err(|err| anyhow::anyhow!("Invalid module schedule: {err:?}"))?;
+    Ok(order
+        .into_iter()
+        .enumerate()
+        .map(|(rank, id)| {
+            let level = scheduler.levels.get(&id).copied().unwrap_or(0);
+            (names[id].clone(), (nodes.len() - rank, level))
+        })
+        .collect())
 }
 
 pub(super) type StagedCasBlobItems = Vec<(String, Vec<u8>, String, String, u64)>;
@@ -5916,7 +5928,7 @@ fn build_project_modules_native_inner(
         }
     }
     let tainted_elab_host_effect_mods = compute_tainted_elab_host_effect_modules(&cfg, &dag);
-    let b_levels = compute_module_b_levels_with_ext_csimp(
+    let priorities = compute_module_priorities(
         store,
         &cfg,
         &dag,
@@ -5926,7 +5938,7 @@ fn build_project_modules_native_inner(
         preserve_project,
         &tier_digests,
         &initial_ext_csimp_obs,
-    );
+    )?;
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] after_blevels: elapsed={}ms",
@@ -6006,7 +6018,8 @@ fn build_project_modules_native_inner(
         }
     }
 
-    let mut ready_compile_heap: BinaryHeap<(u64, Reverse<String>)> = BinaryHeap::new();
+    ready_to_evaluate.make_contiguous().sort_by_key(|name| Reverse(priorities[name].0));
+    let mut ready_compile_heap = BinaryHeap::new();
     let mut compile_keys: HashMap<String, String> = HashMap::new();
     let mut module_epoch: HashMap<String, u64> = HashMap::new();
     let mut pending_audit_queue: VecDeque<String> = VecDeque::new();
@@ -6935,7 +6948,7 @@ fn build_project_modules_native_inner(
                             shared_exp_memo.remove(&(mod_name.clone(), false));
                             shared_exp_memo.remove(&(mod_name.clone(), true));
                         }
-                        let prio = b_levels.get(&mod_name).copied().unwrap_or(1);
+                        let prio = priorities[&mod_name];
                         compile_keys.insert(mod_name.clone(), mod_key);
                         ready_compile_heap.push((prio, Reverse(mod_name)));
                         Ok(())
@@ -6999,9 +7012,9 @@ fn build_project_modules_native_inner(
                     let active_workers = (in_flight_compiles + 1 + ready_compile_heap.len())
                         .min(compile_pool_size)
                         .max(1);
-                    let next_prio = ready_compile_heap.peek().map_or(0, |(p, _)| *p);
+                    let next_prio = ready_compile_heap.peek().map_or(0, |(priority, _)| priority.1);
                     let is_critical_path =
-                        in_flight_compiles == 0 || ready_compile_heap.is_empty() || prio > next_prio;
+                        in_flight_compiles == 0 || ready_compile_heap.is_empty() || prio.1 > next_prio;
                     if !sent_zygote_prewarm {
                         sent_zygote_prewarm = true;
                         let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -7827,7 +7840,7 @@ fn build_project_modules_native_inner(
                                     shared_exp_memo.remove(&(mod_name.clone(), false));
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
-                                    let prio = b_levels.get(&mod_name).copied().unwrap_or(1);
+                                    let prio = priorities[&mod_name];
                                     compile_keys.insert(mod_name.clone(), mod_key);
                                     ready_compile_heap.push((prio, Reverse(mod_name.clone())));
                                     return Ok(None);
