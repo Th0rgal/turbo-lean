@@ -1343,19 +1343,21 @@ structure KernelEngineRouteState where
   requestedEngine   : UInt8
   resolvedEngine    : UInt8
   conLecheSupported : Bool
+  alienSupported    : Bool
+  trustedPath       : Bool
   deriving Repr, DecidableEq, BEq
 
 def kernelEngineRouteMetaSpec : MetaGateSpec KernelEngineRouteState
     (fun s => s.resolvedEngine ≠ 0 ∧
-      routeKernelEngine s.requestedEngine s.conLecheSupported = s.resolvedEngine) where
+      routeKernelEngine s.requestedEngine s.conLecheSupported s.alienSupported s.trustedPath = s.resolvedEngine) where
   gate := fun s =>
-    verifyKernelEngineRoute s.requestedEngine s.resolvedEngine s.conLecheSupported
+    verifyKernelEngineRoute s.requestedEngine s.resolvedEngine s.conLecheSupported s.alienSupported s.trustedPath
   sound := fun s h => by
     simpa [verifyKernelEngineRoute, Bool.and_eq_true, bne_iff_ne, beq_iff_eq] using h
   complete := fun s h => by
     simpa [verifyKernelEngineRoute, Bool.and_eq_true, bne_iff_ne, beq_iff_eq] using h
-  posWitness := ⟨0, 1, false⟩
-  negWitness := ⟨2, 1, false⟩
+  posWitness := ⟨0, 1, false, false, true⟩
+  negWitness := ⟨4, 4, false, true, true⟩
   nonVacuous := rfl
   tight := rfl
 
@@ -1363,9 +1365,18 @@ theorem kernel_engine_route_fails_closed_without_con_leche
     (s : KernelEngineRouteState)
     (h_req : s.requestedEngine = 2 ∨ s.requestedEngine = 3)
     (h_unsupported : s.conLecheSupported = false) :
-    verifyKernelEngineRoute s.requestedEngine s.resolvedEngine s.conLecheSupported = false :=
+    verifyKernelEngineRoute s.requestedEngine s.resolvedEngine s.conLecheSupported s.alienSupported s.trustedPath = false :=
   kernelEngineRouteMetaSpec.rejects_unsafe s fun ⟨h_ne, h_eq⟩ => by
     rcases h_req with h | h <;> simp [routeKernelEngine, h, h_unsupported] at h_eq
+    all_goals exact h_ne h_eq.symm
+
+theorem kernel_engine_route_rejects_alien_on_trusted_or_unsupported
+    (s : KernelEngineRouteState)
+    (h_bad : (s.requestedEngine = 4 ∧ (s.trustedPath = true ∨ s.alienSupported = false)) ∨
+      (s.requestedEngine = 5 ∧ s.alienSupported = false)) :
+    verifyKernelEngineRoute s.requestedEngine s.resolvedEngine s.conLecheSupported s.alienSupported s.trustedPath = false :=
+  kernelEngineRouteMetaSpec.rejects_unsafe s fun ⟨h_ne, h_eq⟩ => by
+    rcases h_bad with ⟨h, h2 | h2⟩ | ⟨h, h2⟩ <;> simp [routeKernelEngine, h, h2] at h_eq
     all_goals exact h_ne h_eq.symm
 
 structure ReceiptProvenanceAdmissionState where
@@ -1382,7 +1393,7 @@ def receiptProvenanceAdmissionMetaSpec : MetaGateSpec ReceiptProvenanceAdmission
       ((s.schemaVersion = 1 ∧ s.hasKernelEngine = false ∧
           s.toolchainState = 0 ∧ s.conLecheRevState = 0) ∨
        (s.schemaVersion = 2 ∧ s.hasKernelEngine = true ∧ s.toolchainState = 2 ∧
-          ((s.engineKind = 1 ∧ s.conLecheRevState = 0) ∨
+          (((s.engineKind = 1 ∨ s.engineKind = 4 ∨ s.engineKind = 5) ∧ s.conLecheRevState = 0) ∨
             ((s.engineKind = 2 ∨ s.engineKind = 3) ∧ s.conLecheRevState = 2))))) where
   gate := fun s =>
     verifyReceiptProvenanceAdmission
@@ -1391,13 +1402,13 @@ def receiptProvenanceAdmissionMetaSpec : MetaGateSpec ReceiptProvenanceAdmission
   sound := fun s h => by
     by_cases hv1 : s.schemaVersion = 1 <;> by_cases hv2 : s.schemaVersion = 2 <;>
       simp [verifyReceiptProvenanceAdmission, hv1, hv2,
-        Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, and_assoc] at h ⊢ <;>
+        Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, and_assoc, or_assoc] at h ⊢ <;>
       exact h
   complete := fun s h => by
     rcases h with ⟨hb, ⟨hv, hk, ht, hc⟩ | ⟨hv, hk, ht, hrev⟩⟩
     · simp [verifyReceiptProvenanceAdmission, hv, hb, hk, ht, hc]
     · simpa [verifyReceiptProvenanceAdmission, hv, hb, hk, ht,
-        Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq] using hrev
+        Bool.and_eq_true, Bool.or_eq_true, beq_iff_eq, or_assoc] using hrev
   posWitness := ⟨2, true, 2, 2, 2, true⟩
   negWitness := ⟨2, true, 2, 2, 0, true⟩
   nonVacuous := rfl
@@ -1416,15 +1427,15 @@ theorem receipt_provenance_admission_rejects_unauthenticated_v1
 theorem receipt_provenance_admission_v2_enforces_engine_revision_consistency
     (s : ReceiptProvenanceAdmissionState)
     (h_v2 : s.schemaVersion = 2)
-    (h_bad : s.engineKind = 0 ∨ s.engineKind > 3 ∨
-      (s.engineKind = 1 ∧ s.conLecheRevState ≠ 0) ∨
+    (h_bad : s.engineKind = 0 ∨ s.engineKind > 5 ∨
+      ((s.engineKind = 1 ∨ s.engineKind = 4 ∨ s.engineKind = 5) ∧ s.conLecheRevState ≠ 0) ∨
       ((s.engineKind = 2 ∨ s.engineKind = 3) ∧ s.conLecheRevState ≠ 2)) :
     verifyReceiptProvenanceAdmission
       s.schemaVersion s.hasKernelEngine s.engineKind
       s.toolchainState s.conLecheRevState s.blake3Matches = false :=
   receiptProvenanceAdmissionMetaSpec.rejects_unsafe s fun ⟨_, h⟩ => by
-    rcases h with ⟨hv, _⟩ | ⟨_, _, _, ⟨_, _⟩ | ⟨_ | _, _⟩⟩ <;>
-      rcases h_bad with hb | hb | ⟨_, _⟩ | ⟨_ | _, _⟩ <;> simp_all <;> omega
+    rcases h with ⟨hv, _⟩ | ⟨_, _, _, ⟨_ | _ | _, _⟩ | ⟨_ | _, _⟩⟩ <;>
+      rcases h_bad with hb | hb | ⟨_ | _ | _, _⟩ | ⟨_ | _, _⟩ <;> simp_all <;> omega
 
 structure KernelAuditAdmissionState where
   oleanState      : UInt8

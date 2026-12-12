@@ -5,15 +5,15 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod c_abi {
-    pub fn route_kernel_engine(requested_engine: u8, con_leche_supported: bool) -> u8 {
-        match (requested_engine, con_leche_supported) {
-            (0, false) => 1,
-            (0, true) => 2,
-            (1, _) => 1,
-            (2, true) => 2,
-            (2, false) => 0,
-            (3, true) => 3,
-            (3, false) => 0,
+    pub fn route_kernel_engine(req: u8, con_leche: bool, alien: bool, trusted: bool) -> u8 {
+        match (req, con_leche, alien, trusted) {
+            (0, false, _, _) => 1,
+            (0, true, _, _) => 2,
+            (1, _, _, _) => 1,
+            (2, true, _, _) => 2,
+            (3, true, _, _) => 3,
+            (4, _, true, false) => 4,
+            (5, _, true, _) => 5,
             _ => 0,
         }
     }
@@ -107,7 +107,10 @@ impl KernelTestFixture {
             .env_remove("TURBO_LEAN_KERNEL_ENGINE_FROM_CONFIG")
             // Never inherit an ambient con-leche override; tests that need one set it explicitly
             // on the spawned `Command` (`.env(kernel::CON_LECHE_BIN_ENV, ..)`).
-            .env_remove(kernel::CON_LECHE_BIN_ENV);
+            .env_remove(kernel::CON_LECHE_BIN_ENV)
+            .env_remove(kernel::ALIEN_BIN_ENV)
+            .env_remove(kernel::ALIEN_SHA256_ENV)
+            .env_remove(kernel::LEAN_EXPORT_BIN_ENV);
         cmd
     }
 }
@@ -1582,4 +1585,75 @@ fn b2_check_emit_olean_auto_exit2_and_exit1_no_poisoned_cas_shards() {
         exit1_keys.is_empty(),
         "check --emit-olean --kernel auto on exit 1 must leave ZERO shards in CAS, found: {exit1_keys:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn alien_kernel_security_gates_exit_codes_and_lockstep_cli() {
+    let f = KernelTestFixture::new("alien_cli");
+    if f.root.canonicalize().unwrap_or_else(|_| f.root.clone()).ancestors().any(|p| p.join(".git").exists()) {
+        return;
+    }
+    let repo = f.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let toolchain = include_str!("../../../lean/lean-toolchain").trim();
+    f.run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    fs::write(repo.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n").unwrap();
+    fs::write(repo.join("Demo.lean"), "theorem sample : 1 + 1 = 2 := rfl\n").unwrap();
+    f.run_git(&repo, &["add", "."]);
+    f.run_git(&repo, &["commit", "-m", "init"]);
+
+    let mock_alien = f.root.join("mock-alien.sh");
+    write_executable_script(&mock_alien, "#!/bin/sh\ncase \"${MOCK_ALIEN_CODE:-0}\" in\n  0) echo 'alien: ok'; exit 0;;\n  1) echo 'alien: reject' >&2; exit 1;;\n  2) echo 'alien: decline' >&2; exit 2;;\n  *) echo 'alien: fatal' >&2; exit \"${MOCK_ALIEN_CODE}\";;\nesac\n");
+    let alien_sha = kernel::compute_file_sha256_hex(&mock_alien).unwrap();
+    let mock_export = f.root.join("mock-lean4export.sh");
+    write_executable_script(&mock_export, "#!/bin/sh\necho '{\"meta\":{\"format\":{\"version\":\"3.0.0\"}}}'\n");
+
+    // 1. Missing TURBO_ALIEN_BIN fails closed.
+    let missing = f.cli("a1").env("PATH", "/nonexistent").args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien"]).output().unwrap();
+    assert_err(&missing, "missing TURBO_ALIEN_BIN must fail closed");
+
+    // 2. SHA-256 digest mismatch fails closed.
+    let bad_sha = f.cli("a2").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, "0".repeat(64)).args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien"]).output().unwrap();
+    assert_err(&bad_sha, "SHA-256 mismatch must fail closed");
+
+    // 3. Workspace-local alien binary refused.
+    let ws_alien = repo.join("alien-local.sh");
+    write_executable_script(&ws_alien, "#!/bin/sh\nexit 0\n");
+    let ws_refused = f.cli("a3").env(kernel::ALIEN_BIN_ENV, &ws_alien).args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien"]).output().unwrap();
+    assert_err(&ws_refused, "workspace-local alien binary must be refused");
+    fs::remove_file(&ws_alien).unwrap();
+
+    // 4. Exit code 2 (decline), 1 (reject), 3 (fatal), 64 (usage) fail closed.
+    let ndjson = f.root.join("sample.ndjson");
+    fs::write(&ndjson, "{}\n").unwrap();
+    for code in ["1", "2", "3", "64"] {
+        std::env::set_var("MOCK_ALIEN_CODE", code);
+        assert!(kernel::verify_ndjson_with_alien(&mock_alien, &ndjson, None).is_err(), "alien exit {code} must fail closed");
+    }
+    std::env::remove_var("MOCK_ALIEN_CODE");
+
+    // 5. `--kernel alien` rejected on trusted `ci-verify` and `pr-verify` paths.
+    let ci_alien = f.cli("a5_ci").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "alien"]).output().unwrap();
+    assert_err(&ci_alien, "ci-verify --kernel alien must fail closed");
+    let pr_alien = f.cli("a5_pr").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).args(["--json", "pr-verify", "--project-dir", repo.to_str().unwrap(), "--base", "main", "--mode", "trusted", "--kernel", "alien"]).output().unwrap();
+    assert_err(&pr_alien, "pr-verify --kernel alien must fail closed");
+
+    // 6. Lockstep `both-alien` accepts on agreement (0 + official accept) and emits verifiable receipt,
+    //    and fails closed on disagreement (1 vs official accept) without emitting a receipt.
+    let ok_receipt = f.root.join("alien-ok-receipt.json");
+    let lock_ok = f.cli("a6_ok").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).env(kernel::LEAN_EXPORT_BIN_ENV, &mock_export).env("MOCK_ALIEN_CODE", "0").args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien", "--receipt", ok_receipt.to_str().unwrap()]).output().unwrap();
+    assert_ok(&lock_ok, "ci-verify --kernel both-alien agreement");
+    let rec_val: Value = serde_json::from_slice(&fs::read(&ok_receipt).unwrap()).unwrap();
+    assert_eq!(rec_val["kernel_engine"], "both-alien");
+    assert_eq!(rec_val["alien_rev"], kernel::PINNED_ALIEN_REV);
+    assert_eq!(rec_val["alien_bin_digest"], alien_sha);
+    let vr = f.cli("a6_vr").args(["--json", "verify-receipt", ok_receipt.to_str().unwrap()]).output().unwrap();
+    assert_ok(&vr, "verify-receipt accepts both-alien receipt");
+
+    let bad_receipt = f.root.join("alien-bad-receipt.json");
+    let lock_bad = f.cli("a6_bad").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).env(kernel::LEAN_EXPORT_BIN_ENV, &mock_export).env("MOCK_ALIEN_CODE", "1").args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien", "--receipt", bad_receipt.to_str().unwrap()]).output().unwrap();
+    assert_err(&lock_bad, "ci-verify --kernel both-alien disagreement must fail closed");
+    assert!(!bad_receipt.exists());
 }

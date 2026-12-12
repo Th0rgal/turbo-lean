@@ -36,6 +36,10 @@ pub struct VerificationReceipt {
     pub con_leche_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub con_leche_bin_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alien_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alien_bin_digest: Option<String>,
     pub interface_hash: String,
     pub action_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +100,10 @@ pub struct ReceiptVerificationReport {
     pub con_leche_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub con_leche_bin_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alien_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alien_bin_digest: Option<String>,
     pub interface_hash: String,
     pub action_key: String,
     pub receipt_blake3: String,
@@ -124,6 +132,8 @@ fn classify_receipt_engine_kind(
         Some(resolved @ crate::kernel::ResolvedKernelEngine::Standard) => (Some(resolved), 1),
         Some(resolved @ crate::kernel::ResolvedKernelEngine::ConLeche) => (Some(resolved), 2),
         Some(resolved @ crate::kernel::ResolvedKernelEngine::Both) => (Some(resolved), 3),
+        Some(resolved @ crate::kernel::ResolvedKernelEngine::Alien) => (Some(resolved), 4),
+        Some(resolved @ crate::kernel::ResolvedKernelEngine::BothAlien) => (Some(resolved), 5),
         None => (None, 0),
     }
 }
@@ -529,6 +539,17 @@ fn bind_con_leche_bin_digest(base_hash: &str, bin_digest: Option<&str>) -> Strin
     h.finalize().to_hex().to_string()
 }
 
+fn bind_alien_provenance_hash(base_hash: &str, rev: Option<&str>, bin_digest: Option<&str>) -> String {
+    if rev.is_none() && bin_digest.is_none() { return base_hash.to_owned(); }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-receipt-alien-provenance-v1\n");
+    for v in [base_hash, rev.unwrap_or(""), bin_digest.unwrap_or("")] {
+        h.update(&(v.len() as u64).to_le_bytes());
+        h.update(v.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
 impl VerificationReceipt {
     fn base_receipt_hash_with_csimp(
         &self,
@@ -564,10 +585,22 @@ impl VerificationReceipt {
                     self.forbidden_constructs_found,
                     &self.per_file_interfaces,
                 );
-                bind_con_leche_bin_digest(&base, self.con_leche_bin_digest.as_deref())
+                let with_cl = bind_con_leche_bin_digest(&base, self.con_leche_bin_digest.as_deref());
+                bind_alien_provenance_hash(&with_cl, self.alien_rev.as_deref(), self.alien_bin_digest.as_deref())
             }
         };
         bind_transitive_csimp_posture_digest(&with_active, transitive_csimp_posture_digest)
+    }
+
+    pub fn bind_alien_provenance(&mut self, alien_rev: Option<&str>, alien_bin_digest: Option<&str>) {
+        if alien_rev.is_none() && alien_bin_digest.is_none() { return; }
+        self.alien_rev = alien_rev.map(String::from);
+        self.alien_bin_digest = alien_bin_digest.map(String::from);
+        self.receipt_blake3 = self.base_receipt_hash_with_csimp(
+            self.active_csimp_digest.as_deref(),
+            self.transitive_csimp_posture_digest.as_deref(),
+        );
+        if let Some(sk) = resolve_ed25519_signing_key() { attach_ed25519_signature(self, &sk); }
     }
 
     /// Bind observed entries before signing. A changed digest invalidates any old
@@ -964,6 +997,8 @@ pub fn build_verification_receipt_with_full_provenance(
         lean_toolchain: Some(normalized_tc),
         con_leche_rev: con_leche_rev.map(String::from),
         con_leche_bin_digest: con_leche_bin_digest.map(String::from),
+        alien_rev: None,
+        alien_bin_digest: None,
         interface_hash: interface_hash.to_string(),
         action_key: action_key.to_string(),
         active_csimp_digest,
@@ -1143,6 +1178,13 @@ fn verify_single_receipt_integrity_and_provenance(
             "{label} receipt kernel provenance check FAILED: `kernel_engine` is `standard` but `con_leche_bin_digest` is set"
         );
     }
+    let (ar, ad) = (classify_receipt_str_field(receipt.alien_rev.as_deref()), classify_receipt_str_field(receipt.alien_bin_digest.as_deref()));
+    anyhow::ensure!(receipt.schema_version != 1 || (ar == 0 && ad == 0), "{label} receipt v1 cannot carry alien provenance");
+    anyhow::ensure!(ar != 1 && ad != 1, "{label} receipt `alien_rev`/`alien_bin_digest` cannot be blank");
+    anyhow::ensure!(
+        if matches!(engine_kind, 4 | 5) { ar == 2 && ad == 2 } else { ar == 0 && ad == 0 },
+        "{label} receipt alien provenance mismatch for engine_kind={engine_kind}"
+    );
     if let Some(ref posture) = receipt.transitive_csimp_posture_digest {
         crate::kernel::validate_transitive_csimp_posture_digest(posture).with_context(|| {
             format!("{label} receipt kernel provenance check FAILED: invalid `transitive_csimp_posture_digest`")
@@ -1181,7 +1223,8 @@ fn verify_single_receipt_integrity_and_provenance(
                     receipt.forbidden_constructs_found,
                     &receipt.per_file_interfaces,
                 );
-                bind_con_leche_bin_digest(&base, receipt.con_leche_bin_digest.as_deref())
+                let with_cl = bind_con_leche_bin_digest(&base, receipt.con_leche_bin_digest.as_deref());
+                bind_alien_provenance_hash(&with_cl, receipt.alien_rev.as_deref(), receipt.alien_bin_digest.as_deref())
             }),
         _ => None,
     }
@@ -1397,6 +1440,8 @@ pub fn verify_receipt_file_with_policy(
         lean_toolchain: parsed.lean_toolchain,
         con_leche_rev: parsed.con_leche_rev,
         con_leche_bin_digest: parsed.con_leche_bin_digest,
+        alien_rev: parsed.alien_rev,
+        alien_bin_digest: parsed.alien_bin_digest,
         interface_hash: parsed.interface_hash,
         action_key: parsed.action_key,
         receipt_blake3: parsed.receipt_blake3,

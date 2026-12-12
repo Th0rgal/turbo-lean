@@ -179,7 +179,12 @@ extern "C" {
         admits_bv_decide: u8,
         allow_interactive_sorry: u8,
     ) -> u8;
-    pub fn turbo_spec_route_kernel_engine(requested_engine: u8, con_leche_supported: u8) -> u8;
+    pub fn turbo_spec_route_kernel_engine(
+        requested_engine: u8,
+        con_leche_supported: u8,
+        alien_supported: u8,
+        trusted_path: u8,
+    ) -> u8;
     pub fn turbo_spec_verify_receipt_provenance(
         schema_version: u32,
         has_kernel_engine: u8,
@@ -862,8 +867,20 @@ pub fn verify_pack_trust_admission(
 }
 
 #[inline(always)]
-pub fn route_kernel_engine(requested_engine: u8, con_leche_supported: bool) -> u8 {
-    unsafe { turbo_spec_route_kernel_engine(requested_engine, con_leche_supported as u8) }
+pub fn route_kernel_engine(
+    requested_engine: u8,
+    con_leche_supported: bool,
+    alien_supported: bool,
+    trusted_path: bool,
+) -> u8 {
+    unsafe {
+        turbo_spec_route_kernel_engine(
+            requested_engine,
+            con_leche_supported as u8,
+            alien_supported as u8,
+            trusted_path as u8,
+        )
+    }
 }
 
 #[inline(always)]
@@ -1812,23 +1829,17 @@ mod tests {
 
     #[test]
     fn test_route_kernel_engine_c_abi_gate() {
-        for requested in 0u8..=u8::MAX {
-            for supported in [false, true] {
-                let expected = match (requested, supported) {
-                    (0, false) => 1,
-                    (0, true) => 2,
-                    (1, _) => 1,
-                    (2, true) => 2,
-                    (2, false) => 0,
-                    (3, true) => 3,
-                    (3, false) => 0,
+        for req in 0u8..=u8::MAX {
+            for (cl, al, tr) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true), (true, true, true)] {
+                let expected = match (req, cl, al, tr) {
+                    (0, false, _, _) | (1, _, _, _) => 1,
+                    (0, true, _, _) | (2, true, _, _) => 2,
+                    (3, true, _, _) => 3,
+                    (4, _, true, false) => 4,
+                    (5, _, true, _) => 5,
                     _ => 0,
                 };
-                assert_eq!(
-                    route_kernel_engine(requested, supported),
-                    expected,
-                    "requested={requested}, supported={supported}"
-                );
+                assert_eq!(route_kernel_engine(req, cl, al, tr), expected, "req={req} cl={cl} al={al} tr={tr}");
             }
         }
     }
@@ -1837,7 +1848,7 @@ mod tests {
     fn test_verify_receipt_provenance_c_abi_gate() {
         for schema_version in [0u32, 1, 2, 3, u32::MAX] {
             for has_kernel_engine in [false, true] {
-                for engine_kind in 0u8..=5 {
+                for engine_kind in 0u8..=6 {
                     for toolchain_state in 0u8..=3 {
                         for con_leche_rev_state in 0u8..=3 {
                             for blake3_matches in [false, true] {
@@ -1851,7 +1862,10 @@ mod tests {
                                         2 => {
                                             has_kernel_engine
                                                 && toolchain_state == 2
-                                                && ((engine_kind == 1 && con_leche_rev_state == 0)
+                                                && (((engine_kind == 1
+                                                    || engine_kind == 4
+                                                    || engine_kind == 5)
+                                                    && con_leche_rev_state == 0)
                                                     || ((engine_kind == 2 || engine_kind == 3)
                                                         && con_leche_rev_state == 2))
                                         }
