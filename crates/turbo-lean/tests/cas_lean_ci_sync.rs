@@ -1258,22 +1258,15 @@ fn cas_dep_cones_publish_on_trusted_push_and_install_on_pinned_untrusted_pull() 
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| {
-            m["module"] == "DepCas.Base"
-                && m["outputs"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|o| o["rel_path"] == "lib/lean/DepCas/Base.olean")
-        })
-        .expect("dependency cone entry")
+        .find(|m| m["module"] == "DepConePack.s0")
+        .expect("dependency cone pack shard entry")
         .clone();
     assert_eq!(entry["action"]["output_manifest_hash"].as_str().unwrap().len(), 64);
     assert!(entry["outputs"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|o| o["rel_path"] == "lib/lean/DepCas/Base.trace"));
+        .any(|o| o["rel_path"] == "thm:dep_cone_pack_v1/0" && o["kind"] == "receipt"));
 
     // A fresh consumer: a cold clone with only the dependency's sources.
     let cold = tmp.path.join("cold");

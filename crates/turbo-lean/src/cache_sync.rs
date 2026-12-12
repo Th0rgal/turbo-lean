@@ -4171,26 +4171,44 @@ fn cas_push(
             sizes.insert(o.blob_hash.clone(), o.size_bytes);
         }
     }
-    // Dependency-cone files are uploaded from the dependency build they were verified in, and
-    // each module's authority environment digest from a small staged blob.
-    let env_stage = TempStageDir::new("dep-cone-env")?;
+    // Dependency-cone files are bundled per cone key into zstd-compressed `TLCP` v1 pack shards
+    // (~32 MiB raw each) so large dependency closures transfer in tens of blobs instead of 40k+.
+    let pack_stage = TempStageDir::new("dep-cone-packs")?;
     let mut dep_files: HashMap<String, PathBuf> = HashMap::new();
-    let mut env_blobs: HashMap<String, (String, u64)> = HashMap::new();
+    let mut by_cone_key: BTreeMap<&str, Vec<&crate::module_builder::DepConePublication>> =
+        BTreeMap::new();
+    let mut csimp_cands: HashMap<String, Vec<PathBuf>> = HashMap::new();
     for c in dep_cones {
-        for (_, f, path) in &c.files {
-            sizes.insert(f.blake3.clone(), f.size);
-            dep_files.insert(f.blake3.clone(), path.clone());
-        }
+        by_cone_key.entry(c.key.as_str()).or_default().push(c);
         if let Some(cs) = &c.csimp_posture {
-            sizes.insert(cs.blob_hash.clone(), cs.size_bytes);
+            if !csimp_cands.contains_key(&cs.blob_hash) {
+                csimp_cands.insert(cs.blob_hash.clone(), local_blob_candidates(store, &cs.blob_hash)?);
+            }
         }
-        let bytes = c.env_digest.as_bytes();
-        let hash = blake3::hash(bytes).to_hex().to_string();
-        let path = env_stage.path().join(&hash);
-        fs::write(&path, bytes)?;
-        sizes.insert(hash.clone(), bytes.len() as u64);
-        dep_files.insert(hash.clone(), path);
-        env_blobs.insert(c.module.clone(), (hash, bytes.len() as u64));
+    }
+    let cone_groups: Vec<(&str, Vec<&crate::module_builder::DepConePublication>)> =
+        by_cone_key.into_iter().collect();
+    let encoded_cones = run_parallel(&cone_groups, |(key, group)| {
+        let shards = crate::module_builder::encode_dep_cone_pack_shards(
+            key,
+            group,
+            crate::module_builder::DEP_CONE_PACK_TARGET_BYTES,
+            |cs| read_local_blob(&csimp_cands[&cs.blob_hash], &cs.blob_hash, cs.size_bytes),
+        )?;
+        let mut staged = Vec::with_capacity(shards.len());
+        for (idx, bytes) in shards.into_iter().enumerate() {
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            let path = pack_stage.path().join(format!("{key}_{idx}_{hash}"));
+            fs::write(&path, &bytes)?;
+            staged.push((idx, hash, bytes.len() as u64, path));
+        }
+        Ok(((*key).to_string(), staged))
+    })?;
+    for (_, shards) in &encoded_cones {
+        for (_, hash, size, path) in shards {
+            sizes.insert(hash.clone(), *size);
+            dep_files.insert(hash.clone(), path.clone());
+        }
     }
     let hashes: Vec<String> = sizes.keys().cloned().collect();
 
@@ -4326,56 +4344,33 @@ fn cas_push(
             }
         })
         .collect();
-    // Dependency-cone modules: `action_key` is the cone entry key of the module, and
-    // `output_manifest_hash` the cone key, so a consumer recognises them.
-    let mut dep_cone_modules = 0usize;
-    for c in dep_cones {
-        let rel = crate::module_builder::module_name_to_rel_slash(&c.module);
-        let mut outputs: Vec<CasOutput> = c
-            .files
-            .iter()
-            .map(|(suffix, f, _)| CasOutput {
-                blob_hash: f.blake3.clone(),
-                kind: crate::module_builder::dep_cone_file_kind(suffix).to_string(),
-                size_bytes: f.size,
-                rel_path: format!("lib/lean/{rel}.{suffix}"),
-                zstd: true,
-            })
-            .collect();
-        if let Some(cs) = &c.csimp_posture {
-            outputs.push(CasOutput {
-                blob_hash: cs.blob_hash.clone(),
-                kind: "csimp_posture".to_string(),
-                size_bytes: cs.size_bytes,
-                rel_path: "thm:csimp_posture".to_string(),
-                zstd: true,
+    // Dependency-cone pack shards: `action_key` binds `(cone_key, shard_idx)` and
+    // `output_manifest_hash` carries `cone_key` so consumers match their own pinned packages.
+    let dep_cone_modules = dep_cones.len();
+    for (key, shards) in encoded_cones {
+        for (idx, hash, size, _) in shards {
+            modules.push(CasModule {
+                module: crate::module_builder::dep_cone_pack_module_name(idx),
+                action_key: crate::module_builder::dep_cone_pack_entry_key(&key, idx),
+                direct_deps: Vec::new(),
+                outputs: vec![CasOutput {
+                    blob_hash: hash,
+                    kind: "receipt".to_string(),
+                    size_bytes: size,
+                    rel_path: crate::module_builder::dep_cone_pack_rel_path(idx),
+                    zstd: true,
+                }],
+                action: CasActionMeta {
+                    toolchain_githash: lean_toolchain.to_string(),
+                    kind: "module_unit".to_string(),
+                    output_manifest_hash: key.clone(),
+                    fencing_token: 0,
+                    duration_ms: 0,
+                    peak_pss_bytes: 0,
+                    heartbeats: 0,
+                },
             });
         }
-        if let Some((hash, size)) = env_blobs.get(&c.module) {
-            outputs.push(CasOutput {
-                blob_hash: hash.clone(),
-                kind: "receipt".to_string(),
-                size_bytes: *size,
-                rel_path: DEP_CONE_ENV_REL_PATH.to_string(),
-                zstd: true,
-            });
-        }
-        modules.push(CasModule {
-            module: c.module.clone(),
-            action_key: crate::module_builder::dep_cone_entry_key(&c.key, &c.module),
-            direct_deps: c.imports.clone(),
-            outputs,
-            action: CasActionMeta {
-                toolchain_githash: lean_toolchain.to_string(),
-                kind: "module_unit".to_string(),
-                output_manifest_hash: c.key.clone(),
-                fencing_token: 0,
-                duration_ms: 0,
-                peak_pss_bytes: 0,
-                heartbeats: 0,
-            },
-        });
-        dep_cone_modules += 1;
     }
     let manifest = CasManifest {
         schema: CAS_MANIFEST_SCHEMA,
@@ -4623,12 +4618,11 @@ fn cas_pull(
     // Dependency-cone entries are never imported as module actions: they are installed below,
     // and only for this project's own cone keys.
     let is_cone_entry = |m: &CasModule| {
+        let key = m.action.output_manifest_hash.to_ascii_lowercase();
         m.action.kind == "module_unit"
-            && crate::module_builder::is_dep_cone_entry(
-                &m.action_key,
-                &m.action.output_manifest_hash,
-                &m.module,
-            )
+            && (crate::module_builder::is_dep_cone_entry(&m.action_key, &key, &m.module)
+                || crate::module_builder::parse_dep_cone_pack_entry(&m.action_key, &key, &m.module)
+                    .is_some())
     };
     let selected: Vec<&CasModule> = if cone.is_empty() {
         manifest.modules.iter().collect()
@@ -4901,11 +4895,43 @@ fn cas_pull_dep_cones(
         csimp: Option<(String, u64)>,
         env: Option<(String, u64)>,
     }
-    let mut planned: Vec<Planned> = Vec::new();
+    let mut planned_packs: Vec<(String, usize, String, u64)> = Vec::new();
+    let mut seen_pack_shards: HashSet<(String, usize)> = HashSet::new();
+    let mut packed_keys: HashSet<String> = HashSet::new();
     let mut to_fetch: BTreeMap<String, u64> = BTreeMap::new();
     for m in &manifest.modules {
         let key = m.action.output_manifest_hash.to_ascii_lowercase();
+        if m.action.kind != "module_unit" || !keys.contains_key(&key) {
+            continue;
+        }
+        let Some(idx) =
+            crate::module_builder::parse_dep_cone_pack_entry(&m.action_key, &key, &m.module)
+        else {
+            continue;
+        };
+        if m.outputs.len() != 1
+            || !cas_output_is_valid(&m.outputs[0])
+            || m.outputs[0].kind != "receipt"
+            || m.outputs[0].rel_path != crate::module_builder::dep_cone_pack_rel_path(idx)
+            || !seen_pack_shards.insert((key.clone(), idx))
+        {
+            return Err(CasIntegrityError(format!(
+                "Dependency cone pack entry `{}` is invalid or duplicated",
+                m.module
+            ))
+            .into());
+        }
+        let hash = m.outputs[0].blob_hash.to_ascii_lowercase();
+        let size = m.outputs[0].size_bytes;
+        to_fetch.insert(hash.clone(), size);
+        packed_keys.insert(key.clone());
+        planned_packs.push((key, idx, hash, size));
+    }
+    let mut planned: Vec<Planned> = Vec::new();
+    for m in &manifest.modules {
+        let key = m.action.output_manifest_hash.to_ascii_lowercase();
         if m.action.kind != "module_unit"
+            || packed_keys.contains(&key)
             || !crate::module_builder::is_dep_cone_entry(&m.action_key, &key, &m.module)
         {
             continue;
@@ -4983,7 +5009,7 @@ fn cas_pull_dep_cones(
             env,
         });
     }
-    if planned.is_empty() {
+    if planned_packs.is_empty() && planned.is_empty() {
         return Ok(None);
     }
     let blob_dir = stage.join("dep-cone-blobs");
@@ -4993,6 +5019,31 @@ fn cas_pull_dep_cones(
         cas_fetch_blob(client, hash, *size, &blob_dir.join(hash))
     })?;
     let mut cones: BTreeMap<String, Vec<DepConeInstallModule>> = BTreeMap::new();
+    if !planned_packs.is_empty() {
+        planned_packs.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
+        let pack_stage = stage.join("dep-cone-pack-files");
+        fs::create_dir_all(&pack_stage)?;
+        let decoded = run_parallel(&planned_packs, |(key, idx, hash, _)| {
+            let raw = fs::read(blob_dir.join(hash))?;
+            let mods =
+                crate::module_builder::decode_dep_cone_pack_shard(key, &raw, &pack_stage, *idx)
+                    .map_err(|e| anyhow::Error::new(CasIntegrityError(format!("{e:#}"))))?;
+            Ok((key.clone(), mods))
+        })?;
+        let mut seen_mods: HashSet<(String, String)> = HashSet::new();
+        for (key, mods) in decoded {
+            for m in mods {
+                if !seen_mods.insert((key.clone(), m.module.clone())) {
+                    return Err(CasIntegrityError(format!(
+                        "Duplicate module `{}` across dependency cone pack shards",
+                        m.module
+                    ))
+                    .into());
+                }
+                cones.entry(key.clone()).or_default().push(m);
+            }
+        }
+    }
     for p in planned {
         let files = p
             .files
