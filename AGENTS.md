@@ -1,5 +1,8 @@
 # AGENTS.md — Architectural Charter (`turbo-lean` ⟷ `lean-native` ⟷ `lean-sys` ⟷ `orb`)
 
+> **Using TurboLean in another Lean project?** Run `turbo-lean setup` and `turbo-lean doctor`, then follow [docs/AGENT_ONBOARDING.md](docs/AGENT_ONBOARDING.md).
+> The rest of this file is the **contributor charter** for working on this repository itself.
+
 ## 1. Symbiosis & Architectural Roles
 
 `turbo-lean`, [`lean-native`](https://github.com/Th0rgal/lean-native), [`lean-sys`](https://github.com/Th0rgal/lean-sys), and [`orb`](https://github.com/Th0rgal/orb) form a co-designed formal verification, native compilation, and systems runtime stack for Lean 4:

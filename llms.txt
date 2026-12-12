@@ -1,0 +1,19 @@
+# turbo-lean
+
+> Incremental, content-addressed verifier for Lean 4 proofs with an MCP server for coding agents. Kernel-checked results; fail-closed trust model.
+
+Install (prebuilt binary to ~/.local/bin/turbo-lean; needs elan and git >= 2.46):
+  curl -fsSL https://raw.githubusercontent.com/Th0rgal/turbo-lean/main/install.sh | sh
+Register the MCP server with Claude Code / Codex (OpenCode: manual step is printed):
+  turbo-lean setup
+Verify the install (toolchain, git, bwrap, MCP handshake, registration):
+  turbo-lean doctor
+Then restart the agent session. Use MCP tools, not `lake build`, for edit/check loops:
+  turbo_check_decl {file, decl}  - check one declaration or file (compact diagnostics, proof-state diff)
+  turbo_agent_step, turbo_try_candidates, turbo_auto_close, turbo_diagnose_file  - proof-search helpers
+  turbo_fast_check (counterexamples), turbo_audit_spec (spec quality), turbo_pr_verify (PR gate)
+CLI equivalent: turbo-lean check FILE --decl NAME --project-dir .
+
+- [Agent onboarding runbook](docs/AGENT_ONBOARDING.md): install, MCP setup, first check, trust model ([host_effects] trust procedure), git >= 2.46, troubleshooting
+- [README](README.md): capabilities, CLI reference, GitHub Action
+- [Trusted base](docs/TRUSTED_BASE.md): what is and is not trusted
