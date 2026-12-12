@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contract, replay CLI, and negative/malformed tests for bench_agent_trace.py."""
+"""Contract, replay CLI, pin-drift, and promotion-block tests for bench_agent_trace.py."""
 from __future__ import annotations
 import copy, json, subprocess, sys, tempfile, unittest
 from pathlib import Path
@@ -11,8 +11,7 @@ HEX40_A, HEX40_B, BIN_LAKE, BIN_LEAN, BIN_TURBO = "a" * 40, "b" * 40, "1" * 64, 
 HOST = {"arch": "x86_64", "kernel": "6.8.0", "cpu": "Ryzen-9", "vcpus": 16, "ram_gib": 64.0, "swap_gib": 0.0}
 
 def _make_run(trace: dict, wall_by_arm: dict[str, float] | None = None) -> dict:
-    wall = wall_by_arm or {"stock_lake": 10.0, "turbo_isolated": 12.0, "turbo_shared": 5.0}
-    base_tree, runs = trace["corpus"]["base_tree_sha256"], []
+    wall, base_tree, runs = wall_by_arm or {"stock_lake": 10.0, "turbo_isolated": 12.0, "turbo_shared": 5.0}, trace["corpus"]["base_tree_sha256"], []
     for w in bat.WORKER_LADDER:
         for arm in bat.ARMS:
             st = {"cache_topology": bat.EXPECTED_TOPOLOGY[arm][-1], "timeout_s": 60.0, "max_memory_mb": 4096.0, "cold_reset_each_round": True, "forbid_sorry": True, "forbid_native_decide": True, "policy_bypass": False, "bin_sha256": BIN_LAKE if arm == "stock_lake" else BIN_TURBO, **({} if arm == "stock_lake" else {"csimp_policy": "pinned_v1", "audit_policy": "strict", "kernel_mode": "standard"})}
@@ -28,64 +27,72 @@ def _cli(*args: str) -> int: return subprocess.run([sys.executable, str(SCRIPT),
 
 class TestAgentTraceContract(unittest.TestCase):
     def setUp(self) -> None:
-        self.trace, self.run = bat.build_trace(), _make_run(bat.build_trace())
+        self.trace, self.run = bat.build_trace(min_rounds=2), _make_run(bat.build_trace(min_rounds=2))
 
-    def test_freeze_deterministic_and_corpus_dir(self) -> None:
-        self.assertEqual((len(self.trace["edits"]), json.dumps(self.trace, sort_keys=True)), (69, json.dumps(bat.build_trace(), sort_keys=True)))
+    def test_freeze_corpus_pins_and_unconditional_promotion_block(self) -> None:
+        t5 = bat.build_trace()
+        self.assertEqual((t5["min_rounds"], len(t5["edits"]), json.dumps(t5, sort_keys=True)), (5, 69, json.dumps(bat.build_trace(), sort_keys=True)))
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            for e in self.trace["edits"]:
+            (root / "lean-toolchain").write_text(bat.PINNED_CORPUS["lean_toolchain"] + "\n", encoding="utf-8")
+            for e in t5["edits"]:
                 p = root / e["rel_path"]
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(f"-- real file {e['module']}\n", encoding="utf-8")
             real_t = bat.build_trace(corpus_dir=root)
-            self.assertEqual(real_t["corpus"]["digest_mode"], "corpus_files")
-            self.assertNotEqual(real_t["trace_sha256"], self.trace["trace_sha256"])
-            (root / self.trace["edits"][0]["rel_path"]).unlink()
+            rep_real = bat.score_run(real_t, _make_run(real_t))
+            self.assertEqual((real_t["corpus"]["digest_mode"], rep_real["contract_ok"], rep_real["promotion_claims_enabled"], rep_real["promotion_blocked_reasons"]), ("corpus_files", True, False, [bat.OFFLINE_PROMOTION_BLOCK]))
+            self.assertTrue(real_t["trace_sha256"] != t5["trace_sha256"] and all(not c["can_claim_win"] and c["verdict"] != "win" for w in rep_real["comparisons"].values() for c in w.values()))
+            (root / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+            with self.assertRaises(bat.FormatError): bat.build_trace(corpus_dir=root)
+            (root / "lean-toolchain").write_text(bat.PINNED_CORPUS["lean_toolchain"] + "\n", encoding="utf-8")
+            (root / ".git").mkdir()
             with self.assertRaises(bat.FormatError): bat.build_trace(corpus_dir=root)
         with self.assertRaises(bat.FormatError): bat.build_trace(waves=1)
 
-    def test_valid_full_ladder_scoring_and_metrics(self) -> None:
+    def test_diagnostics_preserved_without_win_claims(self) -> None:
         rep = bat.score_run(self.trace, self.run)
-        self.assertTrue(rep["contract_ok"] and rep["ladder_complete"] and rep["provenance_ok"])
-        c64 = rep["cells"]["64"]["turbo_shared"]
-        self.assertEqual((c64["verified_valid_edits"], c64["failures"]["total_failures"]), (120, 0))
+        c64, cmp64 = rep["cells"]["64"]["turbo_shared"], rep["comparisons"]["64"]
+        self.assertTrue(rep["contract_ok"] and rep["ladder_complete"] and rep["provenance_ok"] and not rep["promotion_claims_enabled"] and c64["tail"]["p50_s"] <= c64["tail"]["p95_s"] <= c64["tail"]["max_s"])
+        self.assertEqual((rep["promotion_blocked_reasons"], c64["verified_valid_edits"], c64["failures"]["total_failures"]), ([bat.OFFLINE_PROMOTION_BLOCK, "synthetic_spec_stub", "fewer_than_5_rounds"], 120, 0))
         self.assertAlmostEqual(c64["successes_per_machine_hour"], 120 * 3600.0 / 10.0, places=3)
-        self.assertTrue(c64["tail"]["p50_s"] <= c64["tail"]["p95_s"] <= c64["tail"]["max_s"])
-        cmp64 = rep["comparisons"]["64"]
-        self.assertEqual((cmp64["turbo_shared_vs_stock_lake"]["verdict"], cmp64["turbo_shared_vs_stock_lake"]["can_claim_win"]), ("win", True))
-        self.assertEqual((cmp64["turbo_isolated_vs_stock_lake"]["verdict"], cmp64["turbo_isolated_vs_stock_lake"]["can_claim_win"]), ("loss", False))
+        self.assertEqual((cmp64["turbo_shared_vs_stock_lake"]["verdict"], cmp64["turbo_shared_vs_stock_lake"]["can_claim_win"], cmp64["turbo_shared_vs_stock_lake"]["speedup"], cmp64["turbo_isolated_vs_stock_lake"]["verdict"], cmp64["turbo_isolated_vs_stock_lake"]["can_claim_win"]), ("diagnostic_faster", False, 2.0, "diagnostic_slower", False))
+        self.assertTrue(all(not c["can_claim_win"] and c["verdict"] != "win" for w in rep["comparisons"].values() for c in w.values()))
 
-    def test_negative_gates_block_false_wins(self) -> None:
+    def test_negative_gates_and_pin_drift_rejected(self) -> None:
         sv, sb, sr, sp = (_slot(self.trace, k) for k in ("valid_edit", "broken_proof", "repaired_control", "pollution_probe"))
         mchk = lambda s, arm="turbo_shared", **kw: (lambda r: _chk(_cell(r, 16, arm), s).update(kw))
         cases = [
-            ("policy_refusal_valid", mchk(sv, status="policy_refused", error_code="csimp_refused"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("policy_refusal_broken", mchk(sb, status="policy_refused"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("mislabelled_policy_broken", mchk(sb, status="proof_rejected", error_code="csimp_refused"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("repaired_control_fail", mchk(sr, status="policy_refused"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("wrong_accept_broken", mchk(sb, status="verified"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("wrong_reject_valid", mchk(sv, status="proof_rejected"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("unsound_accept_valid", mchk(sv, soundness_clean=False), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("omitted_slot_dropped", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["checks"].pop(0), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("unapplied_noop_edit", lambda r: _chk(_cell(r, 16, "turbo_shared"), sv).update(applied_after_sha256=_chk(_cell(r, 16, "turbo_shared"), sv)["applied_before_sha256"]), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("sqlite_lock_failure", lambda r: [_chk(_cell(r, 16, "turbo_shared"), sv, i).update(status="lock_error", error_code="SQLITE_BUSY") for i in (0, 1)], "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("pollution_probe_fail", mchk(sp, status="infra_error"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("isolation_leak", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["isolation"].update(cross_worker_leakage=1), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("sqlite_integrity_fail", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["isolation"].update(sqlite_integrity_ok=False), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("dirty_tree_reset", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["reset"].update(post_clean_tree_sha256="f" * 64), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("dirty_edit_reset", mchk(sv, post_edit_reset_sha256="e" * 64), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("dispatch_order_drift", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["dispatch_order"].reverse(), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("invalid_baseline_lake", mchk(sb, arm="stock_lake", status="verified"), "invalid_baseline", "turbo_shared_vs_stock_lake"),
-            ("incomparable_timeout", lambda r: _cell(r, 16, "turbo_shared")["settings"].update(timeout_s=120.0), "incomparable", "turbo_shared_vs_stock_lake"),
-            ("incomparable_host", lambda r: _cell(r, 16, "turbo_shared").update(host={**HOST, "vcpus": 64}), "incomparable", "turbo_shared_vs_stock_lake"),
+            ("policy_refusal_valid", mchk(sv, status="policy_refused", error_code="csimp_refused"), "invalid_candidate"),
+            ("policy_refusal_broken", mchk(sb, status="policy_refused"), "invalid_candidate"),
+            ("mislabelled_policy_broken", mchk(sb, status="proof_rejected", error_code="csimp_refused"), "invalid_candidate"),
+            ("repaired_control_fail", mchk(sr, status="policy_refused"), "invalid_candidate"),
+            ("wrong_accept_broken", mchk(sb, status="verified"), "invalid_candidate"),
+            ("wrong_reject_valid", mchk(sv, status="proof_rejected"), "invalid_candidate"),
+            ("unsound_accept_valid", mchk(sv, soundness_clean=False), "invalid_candidate"),
+            ("omitted_slot_dropped", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["checks"].pop(0), "invalid_candidate"),
+            ("unapplied_noop_edit", lambda r: _chk(_cell(r, 16, "turbo_shared"), sv).update(applied_after_sha256=_chk(_cell(r, 16, "turbo_shared"), sv)["applied_before_sha256"]), "invalid_candidate"),
+            ("sqlite_lock_failure", lambda r: [_chk(_cell(r, 16, "turbo_shared"), sv, i).update(status="lock_error", error_code="SQLITE_BUSY") for i in (0, 1)], "invalid_candidate"),
+            ("pollution_probe_fail", mchk(sp, status="infra_error"), "invalid_candidate"),
+            ("isolation_leak", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["isolation"].update(cross_worker_leakage=1), "invalid_candidate"),
+            ("sqlite_integrity_fail", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["isolation"].update(sqlite_integrity_ok=False), "invalid_candidate"),
+            ("dirty_tree_reset", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["reset"].update(post_clean_tree_sha256="f" * 64), "invalid_candidate"),
+            ("dirty_edit_reset", mchk(sv, post_edit_reset_sha256="e" * 64), "invalid_candidate"),
+            ("dispatch_order_drift", lambda r: _cell(r, 16, "turbo_shared")["rounds"][0]["dispatch_order"].reverse(), "invalid_candidate"),
+            ("invalid_baseline_lake", mchk(sb, arm="stock_lake", status="verified"), "invalid_baseline"),
+            ("incomparable_timeout", lambda r: _cell(r, 16, "turbo_shared")["settings"].update(timeout_s=120.0), "incomparable"),
+            ("incomparable_host", lambda r: _cell(r, 16, "turbo_shared").update(host={**HOST, "vcpus": 64}), "incomparable"),
             ("incomparable_csimp", lambda r: _cell(r, 16, "turbo_shared")["settings"].update(csimp_policy="relaxed"), "incomparable", "turbo_shared_vs_turbo_isolated"),
-            ("policy_bypass", lambda r: _cell(r, 16, "turbo_shared")["settings"].update(policy_bypass=True), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("wrong_topology", lambda r: _cell(r, 16, "turbo_shared")["settings"].update(cache_topology="per_worker_isolated"), "invalid_candidate", "turbo_shared_vs_stock_lake"),
-            ("corpus_rev_mismatch", lambda r: r["provenance"].update(corpus_rev="c" * 40), "invalid_both", "turbo_shared_vs_stock_lake"),
-            ("missing_arm_cell", lambda r: r["runs"].remove(_cell(r, 16, "turbo_shared")), "missing_arm", "turbo_shared_vs_stock_lake"),
+            ("ladder_pin_drift_n64", lambda r: [_cell(r, 64, a)["settings"].update(timeout_s=120.0) for a in bat.ARMS], "incomparable"),
+            ("policy_bypass", lambda r: _cell(r, 16, "turbo_shared")["settings"].update(policy_bypass=True), "invalid_candidate"),
+            ("wrong_topology", lambda r: _cell(r, 16, "turbo_shared")["settings"].update(cache_topology="per_worker_isolated"), "invalid_candidate"),
+            ("corpus_rev_drift", lambda r: r["provenance"].update(corpus_rev="c" * 40), "invalid_both"),
+            ("toolchain_pin_drift", lambda r: r["provenance"].update(lean_toolchain="leanprover/lean4:v4.36.0"), "invalid_both"),
+            ("non_distinct_bins", lambda r: r["provenance"].update(lake_bin_sha256=BIN_TURBO), "invalid_both"),
+            ("missing_arm_cell", lambda r: r["runs"].remove(_cell(r, 16, "turbo_shared")), "missing_arm"),
         ]
-        for name, mut, exp_verdict, pair in cases:
+        for case in cases:
+            name, mut, exp_verdict, pair = case[0], case[1], case[2], (case[3] if len(case) > 3 else "turbo_shared_vs_stock_lake")
             with self.subTest(case=name):
                 bad = copy.deepcopy(self.run)
                 mut(bad)
@@ -95,33 +102,30 @@ class TestAgentTraceContract(unittest.TestCase):
                 self.assertEqual(cmp16["verdict"], exp_verdict)
                 if name == "sqlite_lock_failure": self.assertEqual(rep["cells"]["16"]["turbo_shared"]["failures"]["failed_slots_stable"], [sv])
 
-    def test_malformed_and_tampered_inputs_fail_closed(self) -> None:
-        tampered, unpaired = copy.deepcopy(self.trace), copy.deepcopy(self.trace)
+    def test_malformed_and_trace_pin_drift_fail_closed(self) -> None:
+        def _reseal(mut) -> dict:
+            t = copy.deepcopy(self.trace); mut(t); t["trace_sha256"] = bat.canonical_trace_digest(t); return t
+        tampered = copy.deepcopy(self.trace)
         tampered["edits"][0]["snippet"] += " "
-        unpaired["edits"] = [e for e in unpaired["edits"] if e["kind"] != "repaired_control"]
-        unpaired["dispatch_order"] = [e["slot"] for e in unpaired["edits"]]
-        unpaired["trace_sha256"] = bat.canonical_trace_digest(unpaired)
-        for bad_t in (tampered, unpaired):
+        for bad_t in (tampered, _reseal(lambda t: t["corpus"].update(rev="0" * 40)), _reseal(lambda t: t["corpus"].update(lean_toolchain="leanprover/lean4:v4.36.0")), _reseal(lambda t: t["corpus"].update(base_tree_sha256="f" * 64)), _reseal(lambda t: t["edits"][0].update(module="Fake.Mod", rel_path="Fake/Mod.lean")), _reseal(lambda t: (t.update(edits=[e for e in t["edits"] if e["kind"] != "repaired_control"]), t.update(dispatch_order=[e["slot"] for e in t["edits"]])))):
             with self.assertRaises(bat.FormatError): bat.verify_trace(bad_t)
         for bad_mut in (lambda r: r.update(trace_sha256="0" * 64), lambda r: _cell(r, 1, "stock_lake").update(workers=True), lambda r: _chk(_cell(r, 1, "stock_lake"), 1).update(worker_id=1), lambda r: _cell(r, 1, "stock_lake")["rounds"][0].update(wall_s=0.0), lambda r: r["runs"].append(copy.deepcopy(_cell(r, 1, "stock_lake")))):
-            bad = copy.deepcopy(self.run)
-            bad_mut(bad)
+            bad = copy.deepcopy(self.run); bad_mut(bad)
             with self.assertRaises(bat.FormatError): bat.score_run(self.trace, bad)
         with tempfile.TemporaryDirectory() as td:
             for name, raw in (("dup.json", '{"a":1,"a":2}'), ("nan.json", '{"x":NaN}'), ("list.json", "[]")):
-                f = Path(td) / name
-                f.write_text(raw, encoding="utf-8")
+                f = Path(td) / name; f.write_text(raw, encoding="utf-8")
                 with self.assertRaises(bat.FormatError): bat.load_json_strict(f)
 
     def test_replay_cli_exit_codes_and_deferred_run(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            tf, rf, bf, out = d / "trace.json", d / "run.json", d / "bad.json", d / "rep.json"
-            self.assertEqual((_cli("freeze", "--out", str(tf)), _cli("verify-trace", "--trace", str(tf))), (0, 0))
+            tf, rf, bf, out = (Path(td) / n for n in ("trace.json", "run.json", "bad.json", "rep.json"))
+            self.assertEqual((_cli("freeze", "--min-rounds", "2", "--out", str(tf)), _cli("verify-trace", "--trace", str(tf))), (0, 0))
             t = json.loads(tf.read_text(encoding="utf-8"))
             rf.write_text(json.dumps(_make_run(t)), encoding="utf-8")
             self.assertEqual(_cli("replay", "--trace", str(tf), "--run", str(rf), "--out", str(out)), 0)
-            self.assertTrue(json.loads(out.read_text(encoding="utf-8"))["contract_ok"])
+            rep = json.loads(out.read_text(encoding="utf-8"))
+            self.assertTrue(rep["contract_ok"] and not rep["promotion_claims_enabled"])
             bad = _make_run(t)
             _chk(_cell(bad, 64, "turbo_shared"), _slot(t, "valid_edit")).update(status="policy_refused")
             bf.write_text(json.dumps(bad), encoding="utf-8")
