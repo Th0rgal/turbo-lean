@@ -1068,10 +1068,11 @@ def _resolve_turbo_lean_bin(explicit: str | None) -> str:
 class _McpStdioClient:
     """Minimal Content-Length framed JSON-RPC 2.0 client over ``turbo-lean mcp`` stdio."""
 
-    def __init__(self, bin_path: str, project_dir: Path) -> None:
-        env = os.environ.copy()
-        # Run directly against the requested binary rather than forwarding to a host daemon.
-        env["TURBO_LEAN_NO_DAEMON"] = "1"
+    def __init__(self, bin_path: str, project_dir: Path, env: dict | None = None) -> None:
+        if env is None:
+            env = os.environ.copy()
+            # Run directly against the requested binary rather than forwarding to a host daemon.
+            env["TURBO_LEAN_NO_DAEMON"] = "1"
         # Route stderr to an unlinked temp file rather than a 64 KiB OS pipe so long
         # multi-obligation runs can never deadlock on unread stderr output.
         self._stderr_file = tempfile.TemporaryFile(mode="w+b")

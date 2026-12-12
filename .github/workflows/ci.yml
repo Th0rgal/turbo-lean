@@ -63,6 +63,7 @@ jobs:
           python3 scripts/check_con_leche_bridge_sync.py
           python3 scripts/ffi_allowlist.py --self-test
           python3 scripts/bench_mcp_eval.py --self-test
+          python3 scripts/bench_onboarding.py --self-test
       - id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
