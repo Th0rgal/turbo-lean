@@ -26,21 +26,19 @@ pub struct BlobEntry {
 /// entire manifest before accepting a cache hit; an opt-out must not hide stale
 /// or missing artifacts behind a successful no-op restoration.
 pub(crate) fn reuse_worktree_outputs(worktree_root: &Path, outputs: &[BlobEntry]) -> Result<usize> {
+    use std::os::unix::io::AsRawFd;
+    let mut root_fd: Option<File> = None;
     for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
-        anyhow::ensure!(
-            crate::materialize_plan::is_safe_rel_path(&out.rel_path),
-            "Refusing unsafe relative path `{}` in CAS manifest",
-            out.rel_path
-        );
-        let path = worktree_root.join(&out.rel_path);
-        anyhow::ensure!(
-            fs::read(&path).ok().is_some_and(|bytes| {
-                bytes.len() as u64 == out.size_bytes
-                    && blake3::hash(&bytes).to_hex().as_str() == out.blob_hash
-            }),
-            "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first",
-            path.display()
-        );
+        anyhow::ensure!(crate::materialize_plan::is_safe_rel_path(&out.rel_path),
+            "Refusing unsafe relative path `{}` in CAS manifest", out.rel_path);
+        let rfd = match root_fd.as_ref() {
+            Some(fd) => fd,
+            None => root_fd.insert(open_dir_fd(&worktree_root.canonicalize().unwrap_or_else(|_| worktree_root.to_path_buf()), true)?),
+        };
+        let ok = open_rel_parent_dir_nofollow(rfd, &out.rel_path, false)
+            .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
+            .is_ok_and(|(mut f, m)| m.len() == out.size_bytes && verify_fd_digest(&mut f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok());
+        anyhow::ensure!(ok, "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first", worktree_root.join(&out.rel_path).display());
     }
     Ok(0)
 }
@@ -3652,17 +3650,27 @@ impl TurboStore {
             is_safe_rel_path, propose_verified_plan, ArtifactReq, ExistingArtifact,
             HardlinkAndSkipVerifiedPlanner, MaterializeMode,
         };
+        use std::os::unix::io::AsRawFd;
         let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
-        let root_dev = fs::metadata(&canon_root).ok().map(|m| m.dev());
-        let cached_or_read_digest = |p: &Path, meta: &fs::Metadata, expected_len: u64| -> Option<String> {
+        let mut root_fd = open_dir_fd(&canon_root, true).ok();
+        let root_dev = root_fd.as_ref().and_then(|d| d.metadata().ok()).map(|m| m.dev());
+        let cached_or_fd_digest = |p: &Path, f: &mut File, meta: &fs::Metadata, expected_len: u64| -> Option<String> {
             let sig = crate::zygote::OleanFileStatSig::from_meta(meta);
             crate::module_builder::lookup_cached_artifact_file_hash(p, sig, false, allow_shm)
                 .map(|h| blake3::Hash::from(h.blake3).to_hex().to_string())
-                .or_else(|| {
-                    read_regular_nofollow(p)
-                        .filter(|(b, _)| b.len() as u64 == expected_len)
-                        .map(|(b, _)| blake3::hash(&b).to_hex().to_string())
-                })
+                .or_else(|| verify_fd_digest(f, None, Some(expected_len)).ok())
+        };
+        let dest_policy_ok = |dst_in_lake_build: bool, is_exe_bin: bool, hash: &str, sm: Option<&fs::Metadata>, dm: &fs::Metadata| -> bool {
+            if dst_in_lake_build {
+                let same_ino = sm.is_some_and(|s| s.dev() == dm.dev() && s.ino() == dm.ino());
+                !same_ino && dm.nlink() == 1 && (dm.permissions().mode() & 0o200) != 0
+                    && (!is_exe_bin || (dm.permissions().mode() & 0o111) != 0)
+            } else if let Some(s) = sm {
+                let dst_owned = is_exclusively_created_immutable_cas_inode(dm, hash);
+                dst_owned && ((s.dev() == dm.dev() && s.ino() == dm.ino()
+                    && is_exclusively_created_immutable_cas_inode(s, hash))
+                    || s.dev() != dm.dev())
+            } else { false }
         };
         let mut reqs = Vec::with_capacity(outputs.len());
         let mut existing = Vec::new();
@@ -3675,11 +3683,14 @@ impl TurboStore {
                 || is_lake_build_bin_executable_path(&dst));
             let dst_in_lake_build = safe && (is_exe_bin || is_non_package_lake_build_path(&dst));
             let src = self.blob_path(&out.blob_hash);
-            let src_meta = fs::symlink_metadata(&src).ok().filter(|m| m.is_file());
-            let same_fs = safe && src_meta.as_ref().is_some_and(|sm| {
-                dst.parent().and_then(|p| p.ancestors().find_map(|a| fs::metadata(a).ok()))
-                    .map(|m| m.dev()).or(root_dev) == Some(sm.dev())
-            });
+            let src_meta = open_regular_nofollow(&src).ok().map(|(_, m)| m);
+            let parent_open = if safe {
+                root_fd.as_ref().and_then(|rfd| open_rel_parent_dir_nofollow(rfd, &out.rel_path, false).ok())
+            } else { None };
+            let dst_dev = parent_open.as_ref().and_then(|(d, _)| d.metadata().ok()).map(|m| m.dev())
+                .or(root_dev)
+                .or_else(|| canon_root.ancestors().find_map(|a| fs::metadata(a).ok()).map(|m| m.dev()));
+            let same_fs = safe && src_meta.as_ref().is_some_and(|sm| dst_dev == Some(sm.dev()));
             reqs.push(ArtifactReq {
                 dest: out.rel_path.clone(), expected_digest: out.blob_hash.clone(), required: true,
                 expected_size: out.size_bytes,
@@ -3687,61 +3698,69 @@ impl TurboStore {
                 same_fs_hardlink_ok: same_fs,
             });
             if !safe { continue; }
-            if let Some(dm) = fs::symlink_metadata(&dst).ok().filter(|m| m.is_file()) {
-                let (policy_compatible, verified_digest) = if dst_in_lake_build {
-                    let same_ino = src_meta.as_ref().is_some_and(|sm| sm.dev() == dm.dev() && sm.ino() == dm.ino());
-                    let ok = !same_ino && dm.nlink() == 1 && (dm.permissions().mode() & 0o200) != 0
-                        && (!is_exe_bin || (dm.permissions().mode() & 0o111) != 0);
-                    let dig = (ok && dm.len() == out.size_bytes)
-                        .then(|| cached_or_read_digest(&dst, &dm, out.size_bytes)).flatten();
-                    (ok, dig)
-                } else if let (Ok((_, sm)), Ok((_, dm2))) = (open_regular_nofollow(&src), open_regular_nofollow(&dst)) {
-                    let dst_owned = is_exclusively_created_immutable_cas_inode(&dm2, &out.blob_hash);
-                    if dst_owned && sm.dev() == dm2.dev() && sm.ino() == dm2.ino()
-                        && is_exclusively_created_immutable_cas_inode(&sm, &out.blob_hash)
-                    {
-                        (true, Some(out.blob_hash.clone()))
-                    } else if dst_owned && sm.dev() != dm2.dev() && dm2.len() == out.size_bytes {
-                        (true, cached_or_read_digest(&dst, &dm2, out.size_bytes))
-                    } else { (false, None) }
-                } else { (false, None) };
+            if let Some(Ok((mut dst_f, dm))) = parent_open.as_ref().map(|(d, leaf)| open_regular_at_nofollow(d.as_raw_fd(), leaf)) {
+                let policy_compatible = dest_policy_ok(dst_in_lake_build, is_exe_bin, &out.blob_hash, src_meta.as_ref(), &dm);
+                let verified_digest = if policy_compatible && dm.len() == out.size_bytes {
+                    if !dst_in_lake_build && src_meta.as_ref().is_some_and(|s| s.dev() == dm.dev() && s.ino() == dm.ino()) {
+                        Some(out.blob_hash.clone())
+                    } else {
+                        cached_or_fd_digest(&dst, &mut dst_f, &dm, out.size_bytes)
+                    }
+                } else { None };
                 existing.push(ExistingArtifact {
-                    dest: out.rel_path.clone(), size_bytes: dm.len(),
-                    mtime_ns: i128::from(dm.mtime()) * 1_000_000_000 + i128::from(dm.mtime_nsec()),
-                    ino: dm.ino(), dev: dm.dev(), verified_digest, policy_compatible,
+                    dest: out.rel_path.clone(), size_bytes: dm.len(), verified_digest, policy_compatible,
                 });
             }
             out_by_dest.insert(out.rel_path.as_str(), (out, src, dst, is_exe_bin, dst_in_lake_build));
         }
         let plan = propose_verified_plan(&HardlinkAndSkipVerifiedPlanner, &reqs, &existing)?;
 
-        let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_MATERIALIZE_PLAN_EXEC_HOOK.with(|h| h.borrow().clone()) {
+            hook(&canon_root);
+        }
+
         let mut linked = 0usize;
         let mut db_updates: Vec<(&str, &str, &'static str)> = Vec::new();
         for op in &plan {
             let &(out, ref src_path, ref dst, is_exe_bin, dst_in_lake_build) = out_by_dest
                 .get(op.dest.as_str()).ok_or_else(|| anyhow::anyhow!("Validated op `{}` missing", op.dest))?;
             if op.mode == MaterializeMode::SkipExistingVerified {
-                anyhow::ensure!(fs::symlink_metadata(src_path).is_ok_and(|m| m.is_file()),
-                    "CAS blob {} is missing or symlinked; refusing to reuse", out.blob_hash);
-                if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
-                    db_updates.push((&out.rel_path, &out.blob_hash, if dst_in_lake_build { "copy" } else { "hardlink" }));
+                let src_meta = verify_cas_source_or_evict_torn(src_path, &out.blob_hash, out.size_bytes)?;
+                let skip_ok = root_fd.as_ref().is_some_and(|rfd| {
+                    open_rel_parent_dir_nofollow(rfd, &out.rel_path, false)
+                        .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
+                        .is_ok_and(|(mut dst_f, dm)| {
+                            dest_policy_ok(dst_in_lake_build, is_exe_bin, &out.blob_hash, Some(&src_meta), &dm)
+                                && dm.len() == out.size_bytes
+                                && verify_fd_digest(&mut dst_f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok()
+                        })
+                });
+                if skip_ok {
+                    if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
+                        db_updates.push((&out.rel_path, &out.blob_hash, if dst_in_lake_build { "copy" } else { "hardlink" }));
+                    }
+                    linked += 1;
+                    continue;
                 }
-                linked += 1;
-                continue;
             }
-            let src = self.ensure_blob_uncompressed_with_promote(&out.blob_hash, op.mode == MaterializeMode::Hardlink)?;
-            if let Some(parent) = dst.parent() {
-                if created_dirs.insert(parent.to_path_buf()) { fs::create_dir_all(parent)?; }
+            let src = self.ensure_blob_uncompressed_with_promote(&out.blob_hash, !is_mutable_sidecar_dest(dst, is_exe_bin))?;
+            if !fs::symlink_metadata(&src).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o222) == 0) {
+                verify_cas_source_or_evict_torn(&src, &out.blob_hash, out.size_bytes)?;
             }
-            let mode = match install_verified_blob_to_path_with_kind(&src, dst, &out.blob_hash, out.size_bytes, is_exe_bin) {
+            let rfd = match root_fd.as_ref() {
+                Some(fd) => fd,
+                None => {
+                    fs::create_dir_all(&canon_root)?;
+                    root_fd.insert(open_dir_fd(&canon_root.canonicalize()?, true)?)
+                }
+            };
+            let (parent_fd, leaf_c) = open_rel_parent_dir_nofollow(rfd, &out.rel_path, true)
+                .with_context(|| format!("Refusing symlinked or invalid parent for `{}`", out.rel_path))?;
+            let mode = match install_blob_in_dir_checked(&src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin) {
                 Ok(m) => m,
                 Err(e) => {
-                    if !matches!(probe_blob_digest(&src, &out.blob_hash, out.size_bytes), BlobDisk::Intact) {
-                        #[cfg(unix)]
-                        unseal_cas_inode_at_path(&src);
-                        let _ = fs::remove_file(&src);
-                    }
+                    let _ = verify_cas_source_or_evict_torn(&src, &out.blob_hash, out.size_bytes);
                     return Err(e);
                 }
             };
@@ -3766,22 +3785,28 @@ impl TurboStore {
             }) else {
                 continue;
             };
+            let unlink_rel = |rel: &str| {
+                if let Some(rfd) = root_fd.as_ref() {
+                    if let Ok((pdir, leaf)) = open_rel_parent_dir_nofollow(rfd, rel, false) {
+                        unlinkat_in_dir(&pdir, &leaf);
+                    }
+                }
+            };
             for suffix in ["ltar", "ltar.hash", "bc", "bc.hash"] {
                 let ir_rel = format!("{prefix}/ir/{rel_no_ext}.{suffix}");
-                if !output_rel_paths.contains(ir_rel.as_str()) {
-                    let _ = fs::remove_file(canon_root.join(&ir_rel));
-                }
+                if !output_rel_paths.contains(ir_rel.as_str()) { unlink_rel(&ir_rel); }
             }
             let c_rel = format!("{prefix}/ir/{rel_no_ext}.c");
             if !output_rel_paths.contains(c_rel.as_str()) {
-                let trace_dst = canon_root.join(&out.rel_path);
-                let trace_outputs_null = fs::read(&trace_dst)
-                    .ok()
+                let trace_outputs_null = root_fd.as_ref()
+                    .and_then(|rfd| open_rel_parent_dir_nofollow(rfd, &out.rel_path, false).ok())
+                    .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf).ok())
+                    .and_then(|(mut f, _)| { let mut b = Vec::new(); f.read_to_end(&mut b).ok().map(|_| b) })
                     .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                     .is_some_and(|tv| tv.get("outputs") == Some(&serde_json::Value::Null));
                 if trace_outputs_null {
-                    let _ = fs::remove_file(canon_root.join(&c_rel));
-                    let _ = fs::remove_file(canon_root.join(format!("{c_rel}.hash")));
+                    unlink_rel(&c_rel);
+                    unlink_rel(&format!("{c_rel}.hash"));
                 }
             }
         }
@@ -5375,37 +5400,37 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 /// Allocate a unique staging file `<dir>/<stem>.<pid>.<seq>.<nanos>.tmp` with `O_CREAT | O_EXCL`
 /// (`create_new(true)`), retrying up to 8 times if a crashed predecessor with a recycled PID left
 /// a colliding filename on disk.
-fn open_unique_staging_file(dir: &Path, stem: &str, mode: u32) -> std::io::Result<(File, PathBuf)> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn open_unique_staging_file_at(dir_fd: libc::c_int, stem: &str, mode: u32) -> std::io::Result<(File, std::ffi::CString)> {
+    use std::os::unix::io::FromRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     for _attempt in 0..8u64 {
         let nanos = next_staging_nanos();
         #[cfg(test)]
-        let seq = if STAGING_NANOS_HOOK.with(|h| h.borrow().is_some()) {
-            _attempt
-        } else {
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        };
+        let seq = if STAGING_NANOS_HOOK.with(|h| h.borrow().is_some()) { _attempt } else { SEQ.fetch_add(1, Ordering::Relaxed) };
         #[cfg(not(test))]
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("{stem}.{}.{seq}.{nanos}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&path)
-        {
-            Ok(file) => return Ok((file, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        let name = std::ffi::CString::new(format!("{stem}.{}.{seq}.{nanos}.tmp", std::process::id()))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in staging name"))?;
+        let fd = unsafe {
+            libc::openat(dir_fd, name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode as libc::c_uint)
+        };
+        if fd >= 0 {
+            return Ok((unsafe { File::from_raw_fd(fd) }, name));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate a unique staging file",
-    ))
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate a unique staging file"))
+}
+
+fn open_unique_staging_file(dir: &Path, stem: &str, mode: u32) -> std::io::Result<(File, PathBuf)> {
+    use std::os::unix::io::AsRawFd;
+    let dfd = open_dir_fd(dir, false)?;
+    let (file, name) = open_unique_staging_file_at(dfd.as_raw_fd(), stem, mode)?;
+    Ok((file, dir.join(name.to_string_lossy().as_ref())))
 }
 
 /// Stage into a unique temporary file `<stage_dir>/<stem>.<pid>.<seq>.<nanos>.tmp`, populate it via
@@ -5523,6 +5548,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK: std::cell::RefCell<Option<BeforeBlobInstallHook>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_MATERIALIZE_PLAN_EXEC_HOOK: std::cell::RefCell<Option<std::sync::Arc<dyn Fn(&Path) + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_materialize_exec_hook(hook: Option<std::sync::Arc<dyn Fn(&Path) + Send + Sync>>) {
+    BEFORE_MATERIALIZE_PLAN_EXEC_HOOK.with(|h| *h.borrow_mut() = hook);
 }
 
 #[cfg(test)]
@@ -5545,29 +5577,58 @@ pub(crate) fn clear_after_blob_verify_before_rename_hook() {
     AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
 }
 
+fn open_dir_fd(dir: &Path, nofollow: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    OpenOptions::new().read(true).custom_flags(flags).open(dir)
+}
+
+fn open_rel_parent_dir_nofollow(root_fd: &File, rel_path: &str, create: bool) -> std::io::Result<(File, std::ffi::CString)> {
+    use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    if !crate::materialize_plan::is_safe_rel_path(rel_path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe relative path"));
+    }
+    let mut segs = rel_path.split('/');
+    let leaf = segs.next_back().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty path"))?;
+    let leaf_c = CString::new(leaf).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"))?;
+    let mut cur = root_fd.try_clone()?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    for seg in segs {
+        let seg_c = CString::new(seg).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"))?;
+        let mut fd = unsafe { libc::openat(cur.as_raw_fd(), seg_c.as_ptr(), flags) };
+        if fd < 0 && create && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            if unsafe { libc::mkdirat(cur.as_raw_fd(), seg_c.as_ptr(), 0o755) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) { return Err(err); }
+            }
+            fd = unsafe { libc::openat(cur.as_raw_fd(), seg_c.as_ptr(), flags) };
+        }
+        if fd < 0 { return Err(std::io::Error::last_os_error()); }
+        cur = unsafe { File::from_raw_fd(fd) };
+    }
+    Ok((cur, leaf_c))
+}
+
+fn open_regular_at_nofollow(dir_fd: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<(File, fs::Metadata)> {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let f = unsafe { File::from_raw_fd(fd) };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "opened descriptor is not a regular file"));
+    }
+    Ok((f, meta))
+}
+
 /// Open `path` without following symlinks (`O_NOFOLLOW`) and verify the opened descriptor is a
 /// regular file (`S_ISREG` / `meta.is_file()`).
 pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let sym = fs::symlink_metadata(path)?;
-    if sym.file_type().is_symlink() || !sym.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} opened descriptor is not a regular file", path.display()),
-        ));
-    }
-    Ok((f, meta))
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    open_regular_at_nofollow(libc::AT_FDCWD, &c)
 }
 
 /// Read all bytes from `path` only if it resolves directly (`O_NOFOLLOW`) to a regular file.
@@ -5578,37 +5639,73 @@ pub(crate) fn read_regular_nofollow(path: &Path) -> Option<(Vec<u8>, fs::Metadat
     Some((buf, meta))
 }
 
-/// Create a hardlink at `dst` to `src` without following symlinks (`linkat(..., 0)`), rejecting
-/// non-regular source inodes.
-pub(crate) fn link_regular_nofollow(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let (_, meta) = open_regular_nofollow(src)?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to hardlink non-regular source",
-        ));
+fn verify_fd_digest(f: &mut File, expected_hash: Option<&str>, expected_len: Option<u64>) -> std::io::Result<String> {
+    let mut h = blake3::Hasher::new();
+    let n = std::io::copy(f, &mut h)?;
+    if expected_len.is_some_and(|exp| n != exp) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "length mismatch"));
     }
-    let src_c = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in source path")
-    })?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in dest path")
-    })?;
-    if unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            src_c.as_ptr(),
-            libc::AT_FDCWD,
-            dst_c.as_ptr(),
-            0,
-        )
-    } != 0
-    {
+    let dig = h.finalize().to_hex().to_string();
+    if expected_hash.is_some_and(|eh| dig != eh) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "digest mismatch"));
+    }
+    Ok(dig)
+}
+
+fn verify_cas_source_or_evict_torn(src: &Path, expected_hash: &str, expected_len: u64) -> Result<fs::Metadata> {
+    use std::io::Seek;
+    let (mut f, meta) = open_regular_nofollow(src)
+        .with_context(|| format!("CAS blob {expected_hash} is missing or symlinked; refusing to link"))?;
+    let ro = (meta.permissions().mode() & 0o222) == 0;
+    let mut ok = ro && meta.len() == expected_len && verify_fd_digest(&mut f, Some(expected_hash), Some(expected_len)).is_ok();
+    if !ok && ro && meta.len() >= 12 {
+        let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+        ok = f.seek(std::io::SeekFrom::Start(0)).is_ok() && f.read_to_end(&mut b).is_ok()
+            && &b[..4] == b"TLZ1" && u64::from_le_bytes(b[4..12].try_into().unwrap()) == expected_len
+            && decompress_tlz1(&b).is_some_and(|r| r.len() as u64 == expected_len && blake3::hash(&r).to_hex().as_str() == expected_hash);
+    }
+    if ok { return Ok(meta); }
+    let (dev, ino) = (meta.dev(), meta.ino());
+    drop(f);
+    if fs::symlink_metadata(src).is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
+        unseal_cas_inode(dev, ino);
+        let _ = fs::remove_file(src);
+    }
+    anyhow::bail!("CAS blob {expected_hash} is missing or torn; refusing to link")
+}
+
+fn link_regular_nofollow_at(src: &Path, dst_dir_fd: libc::c_int, dst_c: &std::ffi::CStr) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    open_regular_nofollow(src)?;
+    let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in source path"))?;
+    if unsafe { libc::linkat(libc::AT_FDCWD, src_c.as_ptr(), dst_dir_fd, dst_c.as_ptr(), 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Create a hardlink at `dst` to `src` without following symlinks (`linkat(..., 0)`), rejecting
+/// non-regular source inodes.
+pub(crate) fn link_regular_nofollow(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in dest path"))?;
+    link_regular_nofollow_at(src, libc::AT_FDCWD, &dst_c)
+}
+
+fn renameat_in_dir(dir_fd: &File, from: &std::ffi::CStr, to: &std::ffi::CStr) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = dir_fd.as_raw_fd();
+    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn unlinkat_in_dir(dir_fd: &File, name: &std::ffi::CStr) {
+    use std::os::unix::io::AsRawFd;
+    let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
 }
 
 #[cfg(unix)]
@@ -6557,22 +6654,6 @@ pub(crate) fn install_verified_blob_to_path(
     install_blob_to_path_checked(src, dst, Some(expected_hash), Some(expected_len), false)
 }
 
-pub(crate) fn install_verified_blob_to_path_with_kind(
-    src: &Path,
-    dst: &Path,
-    expected_hash: &str,
-    expected_len: u64,
-    force_executable: bool,
-) -> Result<&'static str> {
-    install_blob_to_path_checked(
-        src,
-        dst,
-        Some(expected_hash),
-        Some(expected_len),
-        force_executable,
-    )
-}
-
 #[cfg(test)]
 pub(crate) fn try_reflink_or_hardlink(
     src: &Path,
@@ -6601,15 +6682,30 @@ fn install_blob_to_path_checked(
     expected_len: Option<u64>,
     force_executable: bool,
 ) -> Result<&'static str> {
+    use std::os::unix::ffi::OsStrExt;
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent_fd = open_dir_fd(parent, false)?;
+    let leaf = dst.file_name().ok_or_else(|| anyhow::anyhow!("destination {} has no filename", dst.display()))?;
+    let leaf_c = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| anyhow::anyhow!("NUL in dest filename"))?;
+    install_blob_in_dir_checked(src, &parent_fd, &leaf_c, dst, expected_hash, expected_len, force_executable)
+}
+
+fn install_blob_in_dir_checked(
+    src: &Path,
+    parent_fd: &File,
+    leaf_c: &std::ffi::CStr,
+    dst: &Path,
+    expected_hash: Option<&str>,
+    expected_len: Option<u64>,
+    force_executable: bool,
+) -> Result<&'static str> {
+    use std::os::unix::io::AsRawFd;
     #[cfg(test)]
     if let Some(hook) = BEFORE_BLOB_INSTALL_HOOK.with(|h| h.borrow().clone()) {
         hook(src, dst);
     }
     let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    let fname = dst
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "artifact".to_string());
+    let fname = dst.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "artifact".to_string());
     let stem = format!(".{}.tl_tmp", fname);
     let is_exe_bin = force_executable || is_lake_build_bin_executable_path(dst);
     let is_mutable_sidecar = is_mutable_sidecar_dest(dst, is_exe_bin);
@@ -6619,12 +6715,28 @@ fn install_blob_to_path_checked(
             anyhow::bail!("CAS blob changed while linking into {}", dst.display());
         }
         if expected_hash.is_some_and(|h| blake3::hash(bytes).to_hex().as_str() != h) {
-            anyhow::bail!(
-                "CAS blob digest mismatch while installing into {}",
-                dst.display()
-            );
+            anyhow::bail!("CAS blob digest mismatch while installing into {}", dst.display());
         }
         Ok(())
+    };
+    let try_ficlone = |dst_file: &mut File, src_file: &File, expected_cap: usize| -> std::io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Seek;
+            const FICLONE: libc::c_ulong = 0x40049409;
+            if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
+                if dst_file.seek(std::io::SeekFrom::Start(0)).is_ok() {
+                    let mut cloned_buf = Vec::with_capacity(expected_cap);
+                    if dst_file.read_to_end(&mut cloned_buf).is_ok() && verify_bytes(&cloned_buf).is_ok() {
+                        return Ok(true);
+                    }
+                }
+                dst_file.set_len(0)?;
+                dst_file.seek(std::io::SeekFrom::Start(0))?;
+            }
+        }
+        let _ = (dst_file, src_file, expected_cap);
+        Ok(false)
     };
 
     if is_mutable_sidecar {
@@ -6637,122 +6749,74 @@ fn install_blob_to_path_checked(
             verify_bytes(&b)?;
             (b, f)
         };
-        let (mut dst_file, tmp_dst) = open_unique_staging_file(parent, &stem, perm_mode)?;
+        let (mut dst_file, tmp_name) = open_unique_staging_file_at(parent_fd.as_raw_fd(), &stem, perm_mode)?;
         let install_res = (|| -> Result<&'static str> {
-            #[cfg(target_os = "linux")]
-            {
-                use std::io::Seek;
-                use std::os::unix::io::AsRawFd;
-                const FICLONE: libc::c_ulong = 0x40049409;
-                if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0
-                {
-                    if dst_file.seek(std::io::SeekFrom::Start(0)).is_ok() {
-                        let mut cloned_buf = Vec::with_capacity(src_bytes.len());
-                        if dst_file.read_to_end(&mut cloned_buf).is_ok()
-                            && verify_bytes(&cloned_buf).is_ok()
-                        {
-                            #[cfg(test)]
-                            if let Some(hook) =
-                                AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone())
-                            {
-                                hook(src, dst);
-                            }
-                            drop(dst_file);
-                            fs::rename(&tmp_dst, dst)?;
-                            return Ok("reflink");
-                        }
-                    }
-                    dst_file.set_len(0)?;
-                    dst_file.seek(std::io::SeekFrom::Start(0))?;
-                }
-            }
-            let _ = &src_file;
-            dst_file.write_all(&src_bytes)?;
+            let mode = if try_ficlone(&mut dst_file, &src_file, src_bytes.len())? {
+                "reflink"
+            } else {
+                dst_file.write_all(&src_bytes)?;
+                "copy"
+            };
             #[cfg(test)]
             if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) {
                 hook(src, dst);
             }
             drop(dst_file);
-            fs::rename(&tmp_dst, dst)?;
-            Ok("copy")
+            renameat_in_dir(parent_fd, &tmp_name, leaf_c)?;
+            Ok(mode)
         })();
-        let _ = fs::remove_file(&tmp_dst);
+        unlinkat_in_dir(parent_fd, &tmp_name);
         return install_res;
     }
 
-    // 1. Try immutable hardlink (`linkat(..., 0)`, no symlink following) to a private staging path
-    //    ONLY when the staged inode is proven in-process to have been created exclusively by
-    //    `turbo-lean` via `O_CREAT | O_EXCL` (`is_exclusively_created_immutable_cas_inode`).
-    //    Externally supplied files (even with `0o444` or forged `user.*` xattrs) fall through to
-    //    fresh-inode isolation so retained writable fds can never mutate `dst` between verification
-    //    and rename or after return.
-    if let Ok(tmp_link) = reserve_unique_staging_path(parent, &stem) {
-        if link_regular_nofollow(src, &tmp_link).is_ok() {
-            enum HardlinkAttempt {
-                Linked,
-                UnstampedFallback,
-                Corrupt(anyhow::Error),
+    // 1. Try immutable hardlink (`linkat(..., 0)`, no symlink following) to a private staging name
+    //    inside `parent_fd`, always verifying descriptor-based BLAKE3 digest and exclusive seal.
+    let mut staged_link = None;
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LINK_SEQ: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..16u64 {
+            let Ok(name) = std::ffi::CString::new(format!(
+                "{stem}.{}.{}.{}.tmp", std::process::id(), LINK_SEQ.fetch_add(1, Ordering::Relaxed), next_staging_nanos()
+            )) else { break; };
+            match link_regular_nofollow_at(src, parent_fd.as_raw_fd(), &name) {
+                Ok(()) => { staged_link = Some(name); break; }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
             }
-            let hardlink_res = (|| -> HardlinkAttempt {
-                let Ok((mut f, meta)) = open_regular_nofollow(&tmp_link) else {
-                    return HardlinkAttempt::UnstampedFallback;
-                };
-                if expected_len.is_some_and(|n| meta.len() != n) {
-                    return HardlinkAttempt::Corrupt(anyhow::anyhow!(
-                        "CAS blob changed while linking into {}",
-                        dst.display()
-                    ));
-                }
-                #[cfg(unix)]
-                let sealed_fast_hit = expected_hash
-                    .is_some_and(|h| is_exclusively_created_immutable_cas_inode(&meta, h));
-                #[cfg(not(unix))]
-                let sealed_fast_hit = false;
-                if !sealed_fast_hit {
-                    let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-                    if let Err(e) = f.read_to_end(&mut b) {
-                        return HardlinkAttempt::Corrupt(e.into());
-                    }
-                    if let Err(e) = verify_bytes(&b) {
-                        return HardlinkAttempt::Corrupt(e);
-                    }
-                    #[cfg(unix)]
-                    {
-                        let computed;
-                        let hash_for_stamp = match expected_hash {
-                            Some(h) => h,
-                            None => {
-                                computed = blake3::hash(&b).to_hex().to_string();
-                                computed.as_str()
-                            }
-                        };
-                        if !is_exclusively_created_immutable_cas_inode(&meta, hash_for_stamp) {
-                            return HardlinkAttempt::UnstampedFallback;
-                        }
-                    }
-                    #[cfg(not(unix))]
-                    if (meta.permissions().mode() & 0o222) != 0 {
-                        return HardlinkAttempt::UnstampedFallback;
-                    }
-                }
-                #[cfg(test)]
-                if let Some(hook) =
-                    AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone())
-                {
-                    hook(src, dst);
-                }
-                drop(f);
-                match fs::rename(&tmp_link, dst) {
-                    Ok(()) => HardlinkAttempt::Linked,
-                    Err(_) => HardlinkAttempt::UnstampedFallback,
-                }
-            })();
-            let _ = fs::remove_file(&tmp_link);
-            match hardlink_res {
-                HardlinkAttempt::Linked => return Ok("hardlink"),
-                HardlinkAttempt::Corrupt(e) => return Err(e),
-                HardlinkAttempt::UnstampedFallback => {}
+        }
+    }
+    if let Some(tmp_name) = staged_link {
+        enum HardlinkAttempt { Linked, UnstampedFallback, Corrupt(anyhow::Error) }
+        let hardlink_res = (|| -> HardlinkAttempt {
+            let Ok((mut f, meta)) = open_regular_at_nofollow(parent_fd.as_raw_fd(), &tmp_name) else {
+                return HardlinkAttempt::UnstampedFallback;
+            };
+            if expected_len.is_some_and(|n| meta.len() != n) {
+                return HardlinkAttempt::Corrupt(anyhow::anyhow!("CAS blob changed while linking into {}", dst.display()));
             }
+            let hash_for_stamp = match verify_fd_digest(&mut f, expected_hash, expected_len) {
+                Ok(h) => h,
+                Err(e) => return HardlinkAttempt::Corrupt(anyhow::anyhow!("CAS blob digest mismatch while installing into {}: {e}", dst.display())),
+            };
+            if !is_exclusively_created_immutable_cas_inode(&meta, &hash_for_stamp) {
+                return HardlinkAttempt::UnstampedFallback;
+            }
+            #[cfg(test)]
+            if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) {
+                hook(src, dst);
+            }
+            drop(f);
+            match renameat_in_dir(parent_fd, &tmp_name, leaf_c) {
+                Ok(()) => HardlinkAttempt::Linked,
+                Err(_) => HardlinkAttempt::UnstampedFallback,
+            }
+        })();
+        unlinkat_in_dir(parent_fd, &tmp_name);
+        match hardlink_res {
+            HardlinkAttempt::Linked => return Ok("hardlink"),
+            HardlinkAttempt::Corrupt(e) => return Err(e),
+            HardlinkAttempt::UnstampedFallback => {}
         }
     }
 
@@ -6763,27 +6827,16 @@ fn install_blob_to_path_checked(
         let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
         f.read_to_end(&mut b)?;
         verify_bytes(&b)?;
-        let h = match expected_hash {
-            Some(eh) => eh.to_string(),
-            None => blake3::hash(&b).to_hex().to_string(),
-        };
+        let h = expected_hash.map(str::to_string).unwrap_or_else(|| blake3::hash(&b).to_hex().to_string());
         (b, f, h)
     };
 
     // If hardlinking was unavailable (e.g. EXDEV across filesystems) and `dst` already exists as an
     // exclusively created store-owned `0o444` file with identical verified bytes, preserve `dst`.
-    if let Ok((mut dst_f, dst_meta)) = open_regular_nofollow(dst) {
-        let dst_owned = {
-            #[cfg(unix)]
-            {
-                is_exclusively_created_immutable_cas_inode(&dst_meta, &effective_hash)
-            }
-            #[cfg(not(unix))]
-            {
-                (dst_meta.permissions().mode() & 0o222) == 0
-            }
-        };
-        if dst_owned && dst_meta.len() == src_bytes.len() as u64 {
+    if let Ok((mut dst_f, dst_meta)) = open_regular_at_nofollow(parent_fd.as_raw_fd(), leaf_c) {
+        if is_exclusively_created_immutable_cas_inode(&dst_meta, &effective_hash)
+            && dst_meta.len() == src_bytes.len() as u64
+        {
             let mut db = Vec::with_capacity(src_bytes.len());
             if dst_f.read_to_end(&mut db).is_ok() && db == src_bytes {
                 return Ok("hardlink");
@@ -6791,65 +6844,27 @@ fn install_blob_to_path_checked(
         }
     }
 
-    // 2. Stage into a fresh `O_CREAT | O_EXCL` temp file (FICLONE from verified `src_file` when on
-    //    a CoW FS and re-verified on the independent snapshot, otherwise write `src_bytes`), seal
-    //    in-process exclusive immutability + `chmod 0o444`, and atomically rename onto `dst`.
-    let (mut dst_file, tmp_dst) = open_unique_staging_file(parent, &stem, 0o600)?;
-    #[cfg(unix)]
+    // 2. Stage into a fresh `O_CREAT | O_EXCL` temp file inside `parent_fd`, seal, and `renameat`.
+    let (mut dst_file, tmp_name) = open_unique_staging_file_at(parent_fd.as_raw_fd(), &stem, 0o600)?;
+    let tmp_path_hint = parent.join(tmp_name.to_string_lossy().as_ref());
     let mut sealed_key: Option<ExclusivelyCreatedCasKey> = None;
     let install_res = (|| -> Result<&'static str> {
-        let mut finalize_immutable = |f: &File| -> std::io::Result<()> {
-            #[cfg(unix)]
-            {
-                sealed_key = Some(seal_exclusively_created_cas_inode(
-                    f,
-                    &tmp_dst,
-                    0o444,
-                    &effective_hash,
-                )?);
-            }
-            Ok(())
+        let mode = if try_ficlone(&mut dst_file, &src_file, src_bytes.len())? {
+            "reflink"
+        } else {
+            dst_file.write_all(&src_bytes)?;
+            "copy"
         };
-        #[cfg(target_os = "linux")]
-        {
-            use std::io::Seek;
-            use std::os::unix::io::AsRawFd;
-            const FICLONE: libc::c_ulong = 0x40049409;
-            if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
-                if dst_file.seek(std::io::SeekFrom::Start(0)).is_ok() {
-                    let mut cloned_buf = Vec::with_capacity(src_bytes.len());
-                    if dst_file.read_to_end(&mut cloned_buf).is_ok()
-                        && verify_bytes(&cloned_buf).is_ok()
-                    {
-                        finalize_immutable(&dst_file)?;
-                        #[cfg(test)]
-                        if let Some(hook) =
-                            AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone())
-                        {
-                            hook(src, dst);
-                        }
-                        drop(dst_file);
-                        fs::rename(&tmp_dst, dst)?;
-                        return Ok("reflink");
-                    }
-                }
-                dst_file.set_len(0)?;
-                dst_file.seek(std::io::SeekFrom::Start(0))?;
-            }
-        }
-        let _ = &src_file;
-        dst_file.write_all(&src_bytes)?;
-        finalize_immutable(&dst_file)?;
+        sealed_key = Some(seal_exclusively_created_cas_inode(&dst_file, &tmp_path_hint, 0o444, &effective_hash)?);
         #[cfg(test)]
         if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) {
             hook(src, dst);
         }
         drop(dst_file);
-        fs::rename(&tmp_dst, dst)?;
-        Ok("copy")
+        renameat_in_dir(parent_fd, &tmp_name, leaf_c)?;
+        Ok(mode)
     })();
-    let _ = fs::remove_file(&tmp_dst);
-    #[cfg(unix)]
+    unlinkat_in_dir(parent_fd, &tmp_name);
     if install_res.is_err() {
         if let Some((dev, ino)) = sealed_key {
             unseal_cas_inode(dev, ino);
