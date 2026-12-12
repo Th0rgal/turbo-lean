@@ -342,6 +342,7 @@ class KernelGateAudit(unittest.TestCase):
     def audit(self, *args: str) -> dict:
         res = subprocess.run([str(ZYGOTE), "--audit-modules", *args], env=self.env,
                              capture_output=True, text=True, timeout=120)
+        self.assertNotIn("PANIC", res.stderr, res.stderr)
         return json.loads(res.stdout.strip().splitlines()[-1])
 
     def assert_rejected(self, mod: str, needle: str, *extra: str) -> None:
