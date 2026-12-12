@@ -23,7 +23,8 @@ real-user path) lets turbo-lean start its shared daemon, stopped after each tria
 
 Every child runs with an allowlisted environment (PATH, LANG/LC_*, TERM, a
 throwaway HOME, the user's ELAN_HOME and this trial's isolated TURBO_LEAN_* and
-TMPDIR), so the real HOME, XDG dirs and agent configs are never read or written.
+TMPDIR; install.sh alone also sees TURBO_LEAN_REPO / TURBO_LEAN_RELEASE_TAG), so the
+real HOME, XDG dirs and agent configs are never read or written.
 Each trial gets a fresh materialization of the project: --project-mode copy
 (`cp -a`), or worktree (`git worktree add --detach`, the root package's .lake
 copied, .lake/packages symlinked to the original, which is fingerprinted before
@@ -317,8 +318,10 @@ class Trial:
         else:
             src = shlex.quote(a.install_script)
             sh = f"curl -fsSL {src} | sh" if "://" in a.install_script else f"sh {src}"
+            # Only the installer's own release selectors pass through (e.g. a fork test release).
+            sel = {k: os.environ[k] for k in ("TURBO_LEAN_REPO", "TURBO_LEAN_RELEASE_TAG") if k in os.environ}
             r = run_cmd(["bash", "-o", "pipefail", "-c", sh],
-                        dict(self.env, TURBO_LEAN_INSTALL_DIR=str(self.bin.parent)))
+                        dict(self.env, TURBO_LEAN_INSTALL_DIR=str(self.bin.parent), **sel))
         ver = run_cmd([str(self.bin), "--version"], self.env) if r["rc"] == 0 else r
         self.version = ver.get("out", "").strip()
         return self.record("install", (time.perf_counter() - t0) * 1000.0,
