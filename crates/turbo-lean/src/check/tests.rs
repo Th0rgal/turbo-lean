@@ -350,12 +350,32 @@ impl Drop for CutsFixture {
     }
 }
 
+/// The whole error chain when the set was rejected with `stage` first in it, else why not. Every
+/// reason starts with the name of the case, so a red names it.
+fn rejected_at(
+    case: &str,
+    result: Result<UntrustedCutsVerdict>,
+    stage: &str,
+) -> std::result::Result<String, String> {
+    let error = match result {
+        Ok(verdict) => {
+            return Err(format!(
+                "{case}: the set must be rejected at the {stage} stage: {verdict:?}"
+            ))
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    let head = format!("Untrusted subgoal cuts rejected at the {stage} stage");
+    if error.starts_with(&head) {
+        Ok(error)
+    } else {
+        Err(format!("{case}: got {error}"))
+    }
+}
+
 /// The set must be rejected, with `stage` first in the error chain; returns the whole chain.
 fn assert_rejected_at(case: &str, result: Result<UntrustedCutsVerdict>, stage: &str) -> String {
-    let error = format!("{:#}", result.expect_err("the set must be rejected"));
-    let head = format!("Untrusted subgoal cuts rejected at the {stage} stage");
-    assert!(error.starts_with(&head), "{case}: got {error}");
-    error
+    rejected_at(case, result, stage).unwrap_or_else(|reason| panic!("{reason}"))
 }
 
 #[test]
@@ -471,6 +491,11 @@ fn proves_outside_the_sandbox(fx: &CutsFixture, shard: &(String, String)) -> Res
 /// ordinary pool shows that it does on the host. The same shard through
 /// `verify_untrusted_subgoal_cuts` fails at the shard replay, mints no receipt and leaves no trace
 /// on the host.
+///
+/// Every host artifact the cases aim at is one this test makes, or a fixed system path. None comes
+/// from the environment of the run: the sandbox has the path to each of its mounts, so a directory
+/// above one (a home directory above the toolchain, on a runner that installs it there) exists in
+/// it, and only an entry that the test put in a directory shows whether the host's contents do.
 #[test]
 fn test_untrusted_cut_sandbox_contains_elaboration_time_effects() {
     let Some(mut fx) = open_with_host_effects("sandbox_effects") else {
@@ -480,10 +505,14 @@ fn test_untrusted_cut_sandbox_contains_elaboration_time_effects() {
     let proj = fx.dir.join("proj");
     let bwrap = crate::module_builder::probe_bwrap_sandbox(&proj).unwrap();
     // The host paths the shards aim at: a directory no mount of the sandbox covers, the read-only
-    // project root, a file in the host's staging directory and a TCP listener.
+    // project root, an entry of the directory that holds the project (the sandbox has that
+    // directory, as the path to its mount of the project), a file in the host's staging directory
+    // and a TCP listener.
     let outside = fx.dir.join("outside");
     fs::create_dir_all(&outside).unwrap();
     let written = [outside.join("written.txt"), proj.join("written.txt")];
+    let entry = format!("host-entry-{}", crate::pack::next_tmp_id());
+    fs::write(fx.dir.join(&entry), "x").unwrap();
     let staging = crate::shm_cache::ensure_verified_private_staging_dir(None).unwrap();
     let staged = staging.join(format!("sandbox-probe-{}", crate::pack::next_tmp_id()));
     fs::write(&staged, "host staging bytes").unwrap();
@@ -493,7 +522,7 @@ fn test_untrusted_cut_sandbox_contains_elaboration_time_effects() {
     let port = listener.local_addr().unwrap().port();
     let path = |p: &Path| lean_literal(&p.display().to_string());
     // Each case: its name, the tactic that has the effect, and the trace it leaves on the host.
-    let mut cases: Vec<(&str, String, Option<HostTrace<'_>>)> = vec![
+    let cases: Vec<(&str, String, Option<HostTrace<'_>>)> = vec![
         ("read /etc/passwd", "host_read \"/etc/passwd\"".into(), None),
         ("read the staging directory", format!("host_read {}", path(&staged)), None),
         ("inspect pid 1", format!("host_pid1 {}", path(&bwrap)), None),
@@ -512,28 +541,41 @@ fn test_untrusted_cut_sandbox_contains_elaboration_time_effects() {
             format!("host_connect {port}"),
             Some(HostTrace::Connection(&listener)),
         ),
+        (
+            "list the directory that holds the project",
+            format!("host_list {} {}", path(&fx.dir), lean_literal(&entry)),
+            None,
+        ),
     ];
-    match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && home != "/tmp" => {
-            let list = format!("host_list {}", lean_literal(&home));
-            cases.push(("list the home directory", list, None));
-        }
-        _ => eprintln!("skipping the home directory case: HOME is unset or is /tmp"),
-    }
+    // Every case is judged, and every case that fails is named, so one red shows them all.
+    let mut problems = Vec::new();
     for (name, tactic, trace) in &cases {
         let shards = with_shard(0, effect_cut(tactic));
-        let control = proves_outside_the_sandbox(&fx, &shards[0]);
-        assert!(control.is_ok(), "{name}: the control must succeed on the host: {control:?}");
-        if let Some(trace) = trace {
-            assert!(trace.take(), "{name}: the control left no trace on the host");
+        if let Err(why) = proves_outside_the_sandbox(&fx, &shards[0]) {
+            problems.push(format!(
+                "{name}: the control must succeed on the host: {why}"
+            ));
+            continue;
         }
-        assert_rejected_at(name, fx.verify(&shards), "shard replay");
-        let key = fx.receipt_keys(&shards).swap_remove(0);
-        assert!(!fx.store.has_theorem_shard(&key), "{name}: a receipt was minted");
         if let Some(trace) = trace {
-            assert!(!trace.take(), "{name}: the sandbox let the effect reach the host");
+            if !trace.take() {
+                problems.push(format!("{name}: the control left no trace on the host"));
+            }
+        }
+        if let Err(reason) = rejected_at(name, fx.verify(&shards), "shard replay") {
+            problems.push(reason);
+        }
+        let key = fx.receipt_keys(&shards).swap_remove(0);
+        if fx.store.has_theorem_shard(&key) {
+            problems.push(format!("{name}: a receipt was minted"));
+        }
+        if let Some(trace) = trace {
+            if trace.take() {
+                problems.push(format!("{name}: the sandbox let the effect reach the host"));
+            }
         }
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// The text gates defend the logic of the chain and `bwrap` the host, so an effect the sandbox

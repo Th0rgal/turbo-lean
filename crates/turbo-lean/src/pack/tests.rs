@@ -121,12 +121,17 @@ pub(crate) fn session_fixture_root() -> &'static Path {
     .as_path()
 }
 
-/// A project module whose tactics each do one thing to the host while they elaborate: read, list
-/// or write a path, look at the process table, open a TCP connection, start a process, read an
-/// environment variable. It stands for the project elaborators a shard can call once the prefix
-/// imports them; they run in the worker from the module's compiled IR, which `run_tac` cannot (the
-/// worker's environment cannot compile a new definition). The connection is made by a child
-/// process: Lean's own socket promises never resolve in the worker.
+/// A project module whose tactics each do one thing to the host while they elaborate: read a path,
+/// look for an entry in a directory, write a path, look at the process table, open a TCP
+/// connection, start a process, read an environment variable. It stands for the project elaborators
+/// a shard can call once the prefix imports them; they run in the worker from the module's compiled
+/// IR, which `run_tac` cannot (the worker's environment cannot compile a new definition). The
+/// connection is made by a child process: Lean's own socket promises never resolve in the worker.
+///
+/// `host_list` succeeds only when the directory shows the named entry. A directory that exists in
+/// the sandbox still shows none of the host's entries: the sandbox has the path to each of its
+/// mounts, so a directory above one (a home directory above the toolchain, say) lists without
+/// error, and a bare listing would say nothing about whether the host's contents are visible.
 pub(crate) const HOST_EFFECTS_LEAN: &str = r#"import Lean
 open Lean Elab Tactic
 
@@ -134,9 +139,10 @@ elab "host_read " path:str : tactic => do
   let _ ← IO.FS.readFile path.getString
   pure ()
 
-elab "host_list " path:str : tactic => do
-  let _ ← System.FilePath.readDir path.getString
-  pure ()
+elab "host_list " path:str entry:str : tactic => do
+  let entries ← System.FilePath.readDir path.getString
+  unless entries.any (·.fileName == entry.getString) do
+    throwError "the directory shows no entry {entry.getString}"
 
 elab "host_write " path:str : tactic =>
   IO.FS.writeFile path.getString "x"
