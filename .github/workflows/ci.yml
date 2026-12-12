@@ -941,6 +941,22 @@ jobs:
           t2=$(date +%s)
           echo "[timing] sharding/agent-step/audit-spec: $((t2 - t1))s"
 
+      - name: Onboarding benchmark (fresh user, warm worker, 10 s budget)
+        run: |
+          set -euo pipefail
+          python3 -I scripts/bench_onboarding.py --turbo-lean-bin target/release/turbo-lean \
+            --fixture generated --worker warm --daemon on --trials 3 --budget-ms 10000 \
+            --machine-label "ci-${{ runner.arch }}" --out onboarding-receipt.json
+
+      - name: Upload onboarding benchmark receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: onboarding-receipt-${{ runner.arch }}
+          path: onboarding-receipt.json
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Dogfood Composite GitHub Action (action.yml) on TurboLean/Spec.lean
         uses: ./
         with:
