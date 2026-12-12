@@ -841,10 +841,60 @@ pub struct TurboStore {
     inflight_staged_shards: std::cell::RefCell<Option<StagedTheoremShards>>,
 }
 
+fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let start = std::time::Instant::now();
+    for attempt in 0..8 {
+        match op() {
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code),
+                    Some(DatabaseBusy | DatabaseLocked)
+                ) && start.elapsed().as_secs() < 30 =>
+            {
+                let delay = 1 << attempt;
+                let jitter = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos() as u64
+                    % delay;
+                std::thread::sleep(std::time::Duration::from_millis(delay + jitter));
+            }
+            result => return result,
+        }
+    }
+    op()
+}
+
+fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    sqlite_busy_retry(|| {
+        Ok(rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    })
+}
+
+fn begin_bulk_write(conn: &Connection) -> Result<()> {
+    let result = sqlite_busy_retry(|| {
+        Ok(conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF; BEGIN IMMEDIATE;",
+        )?)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+    }
+    result
+}
+
 impl TurboStore {
+    fn upsert(&self, sql: &str, values: &[&dyn rusqlite::ToSql]) -> Result<usize> {
+        sqlite_busy_retry(|| Ok(self.conn.execute(sql, values)?))
+    }
+
     pub fn init_schema(&self) -> Result<()> {
-        self.conn.execute_batch(WORKTREE_LEASES_DDL)?;
-        Ok(())
+        sqlite_busy_retry(|| Ok(self.conn.execute_batch(WORKTREE_LEASES_DDL)?))
     }
 
     pub fn open(custom_root: Option<&Path>) -> Result<Self> {
@@ -853,130 +903,79 @@ impl TurboStore {
             None => crate::shm_cache::cache_root(),
         };
 
+        let conn = sqlite_busy_retry(|| Self::open_db(&root))?;
+        let mut store = Self {
+            root,
+            conn,
+            inflight_staged_shards: std::cell::RefCell::new(None),
+        };
+        crate::pack::replay_pending_deferred_packs(&mut store)?;
+
+        Ok(store)
+    }
+
+    fn open_db(root: &Path) -> Result<Connection> {
         let db_path = root.join("state.db");
-        let mut db_warm = fs::metadata(&db_path)
-            .map(|m| m.len() >= 4096)
-            .unwrap_or(false);
-        let mut from_template = false;
-        let (template_path, uid) = template_shm_path();
-        if !db_warm {
-            crate::pack::purge_orphan_locks_sidecars_on_cold_db_durable(&root)?;
-            ensure_store_locks_dir_durable(&root)?;
+        let has_header = || fs::metadata(&db_path).is_ok_and(|meta| meta.len() >= 4096);
+        let lock_init = || -> Result<File> {
+            let locks = File::open(ensure_store_locks_dir_durable(root)?)?;
+            locks.lock()?;
+            Ok(locks)
+        };
+        let mut guard = if has_header() { None } else { Some(lock_init()?) };
+        if !has_header() {
+            let (template_path, _) = template_shm_path();
+            crate::pack::purge_orphan_locks_sidecars_on_cold_db_durable(root)?;
             for sub in ["blobs", "staging"] {
-                match fs::create_dir(root.join(sub)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.into()),
-                }
+                fs::create_dir_all(root.join(sub))?;
             }
-            sync_dir(&root)?;
+            sync_dir(root)?;
             if template_path.exists() {
-                let tmp_db = root.join(format!(
-                    "state.db.init.{}.{}",
-                    std::process::id(),
-                    crate::pack::next_tmp_id()
-                ));
-                if fs::copy(&template_path, &tmp_db).is_ok() {
-                    #[cfg(unix)]
-                    let claimed = unsafe {
-                        use std::ffi::CString;
-                        use std::os::unix::ffi::OsStrExt;
-                        match (
-                            CString::new(tmp_db.as_os_str().as_bytes()),
-                            CString::new(db_path.as_os_str().as_bytes()),
-                        ) {
-                            (Ok(c_src), Ok(c_dst)) => {
-                                #[cfg(target_os = "linux")]
-                                let rc = libc::syscall(
-                                    libc::SYS_renameat2,
-                                    libc::AT_FDCWD,
-                                    c_src.as_ptr(),
-                                    libc::AT_FDCWD,
-                                    c_dst.as_ptr(),
-                                    libc::RENAME_NOREPLACE,
-                                );
-                                #[cfg(not(target_os = "linux"))]
-                                let rc = libc::link(c_src.as_ptr(), c_dst.as_ptr());
-                                rc == 0
-                            }
-                            _ => false,
-                        }
-                    };
-                    #[cfg(not(unix))]
-                    let claimed = !db_path.exists() && fs::rename(&tmp_db, &db_path).is_ok();
-                    let _ = fs::remove_file(&tmp_db);
-                    db_warm = claimed
-                        || fs::metadata(&db_path)
-                            .map(|m| m.len() >= 4096)
-                            .unwrap_or(false);
-                    from_template = claimed;
+                let tmp = root.join(format!("state.db.init.{}", crate::pack::next_tmp_id()));
+                if fs::copy(&template_path, &tmp).is_ok() {
+                    let _ = fs::hard_link(&tmp, &db_path);
                 }
+                let _ = fs::remove_file(tmp);
             }
         }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
-        let _ = conn.set_db_config(
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
             true,
-        );
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(30));
-
-        if db_warm {
-            conn.execute_batch(
-                "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 30000; PRAGMA foreign_keys = ON;
-                 PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;",
-            )?;
-            if !from_template {
-                let uver: i64 = conn
-                    .query_row("PRAGMA user_version", [], |r| r.get(0))
-                    .unwrap_or(0);
-                if uver < 2 {
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 2;",
-                        WORKTREE_LEASES_DDL
-                    ))?;
-                }
-                if uver < 3 {
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 3;",
-                        KERNEL_REPLAYED_OLEANS_DDL
-                    ))?;
-                }
-                if uver < 4 {
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 4;",
-                        KERNEL_REPLAYED_OLEANS_AUTH_DDL
-                    ))?;
-                }
-                if uver < 7 {
-                    let _ = conn.execute("DELETE FROM file_stat_cache", []);
-                    let _ = conn.execute("DELETE FROM file_split_cache", []);
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 7;",
-                        KERNEL_AUDITED_OLEANS_AUTH_DDL
-                    ))?;
-                }
-                if uver < 8 {
-                    let _ = conn.execute("DELETE FROM file_stat_cache", []);
-                    let _ = conn.execute("DELETE FROM file_split_cache", []);
-                    let _ = conn.execute("DELETE FROM lake_env_cache", []);
-                    let _ = conn.execute("DELETE FROM inflight_leases", []);
-                    let _ = conn.execute("DELETE FROM attestations", []);
-                    let _ = conn.execute("DELETE FROM action_outputs", []);
-                    let _ = conn.execute("DELETE FROM actions", []);
-                    let _ = conn.execute("DELETE FROM kernel_replayed_oleans", []);
-                    let _ = conn.execute("DELETE FROM kernel_replayed_oleans_auth", []);
-                    let _ = conn.execute("DELETE FROM kernel_audited_oleans_auth", []);
-                    let _ = fs::remove_file(root.join("file_splits.sst"));
-                    crate::pack::purge_pre_epoch_locks_sidecars_durable(&root)?;
-                    conn.execute_batch("PRAGMA user_version = 8;")?;
-                }
+        )?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
+             PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;",
+        )?;
+        let version = || conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
+        if version()? < 8 {
+            if guard.is_none() {
+                guard = Some(lock_init()?);
             }
-        } else {
-            conn.execute_batch(&format!(
-                "PRAGMA busy_timeout = 30000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-                 PRAGMA foreign_keys = ON; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;
-                 BEGIN;
+            let uver = version()?;
+            if uver < 8 {
+                Self::initialize_schema(&conn, root, uver)?;
+            }
+        }
+        drop(guard);
+        Ok(conn)
+    }
+
+    fn initialize_schema(conn: &Connection, root: &Path, uver: i64) -> Result<()> {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        let has_table = |name: &str| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        if uver == 0 && !has_table("actions")? {
+            let (template_path, uid) = template_shm_path();
+            let schema = format!(
+                "BEGIN IMMEDIATE;
                  CREATE TABLE IF NOT EXISTS meta_counters (name TEXT PRIMARY KEY, val INTEGER NOT NULL);
                  INSERT OR IGNORE INTO meta_counters (name, val) VALUES ('fencing_seq', 1), ('coalesced_waits', 0);
                  CREATE TABLE IF NOT EXISTS blobs (
@@ -1026,35 +1025,61 @@ impl TurboStore {
                      size_bytes INTEGER NOT NULL, split_key TEXT NOT NULL, updated_at INTEGER NOT NULL
                  );
                  PRAGMA user_version = 8;
-                 COMMIT;
-                 PRAGMA wal_checkpoint(TRUNCATE);",
+                 COMMIT;",
                 WORKTREE_LEASES_DDL,
                 KERNEL_REPLAYED_OLEANS_DDL,
                 KERNEL_REPLAYED_OLEANS_AUTH_DDL,
                 KERNEL_AUDITED_OLEANS_AUTH_DDL
-            ))?;
+            );
+            conn.execute_batch(&schema)?;
             if !template_path.exists() {
-                if let Some(shm_base) = template_path.parent() {
-                    let tmp_tpl = shm_base.join(format!(
-                        "turbo_lean_tpl_tmp_{}_{}.db",
-                        uid,
-                        std::process::id()
-                    ));
-                    if fs::copy(&db_path, &tmp_tpl).is_ok() {
-                        let _ = fs::rename(&tmp_tpl, &template_path);
-                    }
+                let tmp = template_path.with_file_name(format!(
+                    "turbo_lean_tpl_tmp_{uid}_{}.db",
+                    crate::pack::next_tmp_id()
+                ));
+                let created = Connection::open(&tmp).and_then(|template| {
+                    template.execute_batch("PRAGMA journal_mode = WAL;")?;
+                    template.execute_batch(&schema)
+                });
+                if created.is_ok() {
+                    let _ = fs::rename(&tmp, &template_path);
+                }
+                let _ = fs::remove_file(tmp);
+            }
+        } else {
+            crate::pack::purge_pre_epoch_locks_sidecars_durable(root)?;
+            let tx = write_tx(conn)?;
+            for (since, ddl) in [
+                (2, WORKTREE_LEASES_DDL),
+                (3, KERNEL_REPLAYED_OLEANS_DDL),
+                (4, KERNEL_REPLAYED_OLEANS_AUTH_DDL),
+                (7, KERNEL_AUDITED_OLEANS_AUTH_DDL),
+            ] {
+                if uver < since {
+                    tx.execute_batch(ddl)?;
                 }
             }
+            for table in [
+                "file_stat_cache",
+                "file_split_cache",
+                "lake_env_cache",
+                "inflight_leases",
+                "attestations",
+                "action_outputs",
+                "actions",
+                "kernel_replayed_oleans",
+                "kernel_replayed_oleans_auth",
+                "kernel_audited_oleans_auth",
+            ] {
+                if has_table(table)? {
+                    tx.execute(&format!("DELETE FROM {table}"), [])?;
+                }
+            }
+            let _ = fs::remove_file(root.join("file_splits.sst"));
+            tx.execute_batch("PRAGMA user_version = 8;")?;
+            tx.commit()?;
         }
-
-        let mut store = Self {
-            root,
-            conn,
-            inflight_staged_shards: std::cell::RefCell::new(None),
-        };
-        crate::pack::replay_pending_deferred_packs(&mut store)?;
-
-        Ok(store)
+        Ok(())
     }
 
     /// Compute the deterministic BLAKE3 cache key for `file_split_cache` from an existing
@@ -1455,7 +1480,7 @@ impl TurboStore {
     ) -> Result<()> {
         let env_json = serde_json::to_string(env_map)?;
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO lake_env_cache (project_key, env_json, updated_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(project_key) DO UPDATE SET
@@ -1601,7 +1626,7 @@ impl TurboStore {
         }
 
         if !hit_keys_in_order.is_empty() {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = write_tx(&self.conn)?;
             {
                 let mut upd_action = tx.prepare_cached(
                     "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
@@ -1663,7 +1688,7 @@ impl TurboStore {
             }
         }
         if !hits.is_empty() {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = write_tx(&self.conn)?;
             {
                 let mut upd = tx.prepare_cached(
                     "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
@@ -1905,7 +1930,7 @@ impl TurboStore {
             return Ok(None);
         }
 
-        if let Ok(tx) = self.conn.unchecked_transaction() {
+        if let Ok(tx) = write_tx(&self.conn) {
             if let Err(error) = tx.execute(
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                 params![action_key],
@@ -1944,7 +1969,7 @@ impl TurboStore {
             if let Ok(done_bytes) = fs::read(&done_path) {
                 if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                     if self.done_outputs_valid(action_key, trust_domain, &outputs) {
-                        if let Ok(tx) = self.conn.unchecked_transaction() {
+                        if let Ok(tx) = write_tx(&self.conn) {
                             if let Err(error) = tx.execute(
                                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                                 params![action_key],
@@ -2023,7 +2048,7 @@ impl TurboStore {
                     if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                         if self.done_outputs_valid(action_key, trust_domain, &outputs) {
                             if !counted_by_leader {
-                                if let Ok(tx) = self.conn.unchecked_transaction() {
+                                if let Ok(tx) = write_tx(&self.conn) {
                                     let _ = tx.execute(
                                         "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                                         params![action_key],
@@ -2123,7 +2148,7 @@ impl TurboStore {
         let (inode, size) = self.ensure_immutable_blob_on_disk(&hash, bytes)?;
         let now = now_unix();
 
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
              ON CONFLICT(blob_hash) DO UPDATE SET
@@ -2179,7 +2204,7 @@ impl TurboStore {
             });
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         {
             let mut ins_blob = tx.prepare_cached(
                 "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
@@ -2231,7 +2256,7 @@ impl TurboStore {
             }
         }
         let now = now_unix();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         {
             let mut ins_blob = tx.prepare_cached(
                 "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
@@ -2303,7 +2328,7 @@ impl TurboStore {
     pub fn invalidate_action_for_reattestation(&self, action_key: &str) -> Result<()> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         self.remove_singleflight_markers(action_key);
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         tx.execute(
             "DELETE FROM action_outputs WHERE action_key = ?1",
             params![action_key],
@@ -2399,7 +2424,7 @@ impl TurboStore {
         if action_keys.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         {
             let mut upd = tx.prepare_cached(
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
@@ -2528,17 +2553,7 @@ impl TurboStore {
             let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL;");
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
         };
-        if let Err(e) = self
-            .conn
-            .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;")
-        {
-            restore_pragmas();
-            return Err(e.into());
-        }
-        if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE;") {
-            restore_pragmas();
-            return Err(e.into());
-        }
+        begin_bulk_write(&self.conn)?;
         let res = (|| -> Result<()> {
             let end_fencing_token: i64 = {
                 let mut upd_seq = self.conn.prepare_cached(
@@ -2764,7 +2779,7 @@ impl TurboStore {
         let _ = self
             .conn
             .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         tx.execute(
             "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
             [],
@@ -2867,9 +2882,7 @@ impl TurboStore {
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
-        self.conn.execute_batch(
-            "PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF; BEGIN IMMEDIATE;",
-        )?;
+        begin_bulk_write(&self.conn)?;
         let mut act_updated = 0usize;
         let commit_res = (|| -> Result<()> {
             let fencing_token: i64 = {
@@ -2972,7 +2985,7 @@ impl TurboStore {
     ) -> Result<()> {
         let axioms_json = serde_json::to_string(axioms)?;
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(action_key, checker_name) DO UPDATE SET
@@ -3025,7 +3038,7 @@ impl TurboStore {
             toolchain_hash,
         );
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO kernel_replayed_oleans_auth (
                 artifact_digest, environment_digest, replay_version, toolchain_hash, module_name, replay_mac, verified_at
              )
@@ -3161,7 +3174,7 @@ impl TurboStore {
             policy_digest,
         );
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO kernel_audited_oleans_auth (
                 artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest, module_name, audit_mac, verified_at
              )
@@ -3331,7 +3344,7 @@ impl TurboStore {
             return Ok(0);
         };
         let now = now_unix();
-        let tx = self.conn.transaction()?;
+        let tx = write_tx(&self.conn)?;
         let mut installed = 0usize;
         {
             let mut ins = tx.prepare_cached(
@@ -3439,7 +3452,7 @@ impl TurboStore {
         let _ = self
             .conn
             .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
 
         tx.execute(
             "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
@@ -3795,7 +3808,7 @@ impl TurboStore {
             return Ok(linked);
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         record_worktree_outputs_and_supersede(&tx, &wt_id, &root_str, project_name, now, outputs)?;
         if !db_updates.is_empty() {
             let mut ins_inst = tx.prepare_cached(
@@ -3986,7 +3999,7 @@ impl TurboStore {
         let now = now_unix();
         let pid = std::process::id() as i64;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         tx.execute(
             "INSERT INTO worktree_leases (worktree_id, worktree_path, pid, head_commit, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -5082,7 +5095,7 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
         "untrusted"
     };
     let now = now_unix();
-    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF; BEGIN IMMEDIATE;")?;
+    begin_bulk_write(conn)?;
     let res = (|| -> Result<(usize, usize)> {
         let mut ins_blob = conn.prepare_cached(
             "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
@@ -5213,7 +5226,7 @@ pub fn batch_put_file_splits(
         return Ok(());
     }
     let now = now_unix();
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO file_split_cache (file_hash, split_json, hygiene_issues_json, updated_at) VALUES (?1, ?2, ?3, ?4)
@@ -5287,7 +5300,7 @@ pub fn batch_put_file_stats(
         return Ok(());
     }
     let now = now_unix();
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO file_stat_cache (path_key, mtime_sec, mtime_nsec, size_bytes, split_key, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -6860,6 +6873,64 @@ fn install_blob_to_path_checked(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn shared_db_burst() -> Result<()> {
+        const WORKERS: usize = 16;
+        let root = std::env::temp_dir().join(format!("tl-burst-{}", crate::pack::next_tmp_id()));
+        let db = root.join("state.db");
+        for phase in ["fresh", "warm", "migration", "interrupted"] {
+            if phase == "migration" {
+                Connection::open(&db)?.execute_batch("PRAGMA user_version = 7;")?;
+            } else if phase == "interrupted" {
+                fs::remove_dir_all(&root)?;
+                fs::create_dir_all(&root)?;
+                Connection::open(&db)?.execute_batch("PRAGMA journal_mode = WAL;")?;
+            }
+            let barrier = std::sync::Barrier::new(WORKERS);
+            std::thread::scope(|scope| {
+                for worker in 0..WORKERS {
+                    let root = &root;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut store = TurboStore::open(Some(root)).unwrap();
+                        for round in 0..4 {
+                            let key = format!("{phase}-{worker}-{round}");
+                            let keys = std::slice::from_ref(&key);
+                            assert!(store
+                                .batch_get_theorem_shards_readonly(keys, "trusted")
+                                .unwrap()
+                                .is_empty());
+                            store
+                                .put_theorem_shard("tc", &key, &key, key.as_bytes(), 1)
+                                .unwrap();
+                            assert!(store
+                                .batch_get_theorem_shards_readonly(keys, "trusted")
+                                .unwrap()
+                                .contains_key(&key));
+                        }
+                    });
+                }
+            });
+            let store = TurboStore::open(Some(&root))?;
+            let count: usize = store
+                .conn
+                .query_row("SELECT count(*) FROM actions", [], |row| row.get(0))?;
+            assert_eq!(count, WORKERS * 4 * if phase == "warm" { 2 } else { 1 });
+            let _writer = write_tx(&store.conn)?;
+            let reader = TurboStore::open(Some(&root))?;
+            reader.conn.execute_batch("PRAGMA query_only = ON;")?;
+            assert_eq!(
+                reader
+                    .batch_get_theorem_shards_readonly(&[format!("{phase}-0-0")], "trusted")?
+                    .len(),
+                1
+            );
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     fn tmp_store(name: &str) -> Result<(PathBuf, TurboStore)> {
         let dir = std::env::temp_dir().join(format!("turbo_lean_{}_{}", name, std::process::id()));

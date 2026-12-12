@@ -1097,7 +1097,6 @@ pub fn verify_subshards_out_of_core(
     let (mut disk_cached_hits, mut newly_verified) = (0usize, 0usize);
     for (step_label, sub_shard_key, sub_decl_source) in subshards {
         if store_has_provenanced_subshard(store, sub_shard_key) {
-            let _ = store.batch_increment_action_hits(std::slice::from_ref(sub_shard_key));
             disk_cached_hits += 1;
             continue;
         }
@@ -1197,7 +1196,6 @@ fn replay_untrusted_cuts_audited(
             |(_, hash)| store.has_attested_decl_receipt(key, "trusted", label, hash),
         );
         if hit {
-            let _ = store.batch_increment_action_hits(std::slice::from_ref(key));
             hits += 1;
             continue;
         }
