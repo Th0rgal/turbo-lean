@@ -16,6 +16,7 @@
 pub mod c_abi;
 pub mod cache_sync;
 mod check;
+pub mod dag_scheduler;
 mod db;
 pub mod fast_check;
 pub mod kernel;
