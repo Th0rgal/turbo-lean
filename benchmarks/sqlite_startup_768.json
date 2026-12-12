@@ -1,0 +1,96 @@
+{
+  "schema": "turbo_lean_sqlite_startup_v1",
+  "local_cli": {
+    "protocol": "Linux shared host, debug CLI, 16 concurrent status processes, 20 alternating A/B pairs per condition per run; template allowed. Fresh root, preinitialized root, or interrupted (pre-existing zero-byte state.db). No daemon. See scripts/bench_sqlite_startup.py.",
+    "interpretation": "Counts are failing processes, not independent samples. Only the interrupted case reproduced SQLITE_BUSY. No other errors. Every post-burst integrity check passed with schema 8.",
+    "runs": [
+      {
+        "raw_jsonl_sha256": ["872a83fb094eb83987c17019f42d249a60c103c09840c328f00fe60ad21a62e1", "61b6d9881d219fa2173f2722a7f99001c86a6bff125fd7c9d72672f24c6d38d5"],
+        "sqlite_busy_per_burst": {
+          "fresh": {
+            "A": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "B": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          },
+          "warm": {
+            "A": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "B": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          },
+          "interrupted": {
+            "A": [2, 14, 0, 0, 0, 1, 2, 4, 3, 6, 2, 1, 1, 8, 5, 1, 8, 1, 1, 9],
+            "B": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          }
+        }
+      },
+      {
+        "raw_jsonl_sha256": ["b768f3bff7e9045f827bdc35385fdd829b241a1a410a676c16d5d7fe4f6c13e5"],
+        "sqlite_busy_per_burst": {
+          "fresh": {
+            "A": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "B": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          },
+          "warm": {
+            "A": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            "B": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          },
+          "interrupted": {
+            "A": [4, 13, 8, 4, 6, 3, 4, 8, 0, 0, 3, 5, 9, 0, 2, 0, 10, 3, 1, 5],
+            "B": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+          }
+        }
+      }
+    ],
+    "revisions": ["d3052846d8e87d3a25ab3fb19c80d4ce84621fd5", "c37b8c79c55054006e176c42d434d62c739fd94c"],
+    "binary_sha256": ["23abce0c063c203a6dfd62406abc6cbf052bdf3d8b56700cd55067665549d1df", "cc04bb961096701807fed4e57c6a3f87bf15ea53f1b699ab6877305bc4e3e528"],
+    "platform": "Linux-6.8.0-147-generic-x86_64-with-glibc2.39",
+    "affinity": 8
+  },
+  "integrated_release": {
+    "source": "Reconstructed Batteries trace on an 8-vCPU VM, release builds, Lean 4.35.0 workload. Aggregate transcribed from worker; only N16 paired times independently checksum-verified. Not comparable to historical policy.",
+    "archive_transfer": "harvest_provider_output_missing; raw archive not independently verified",
+    "reported_archive_sha256": "36a9ea19b59399526d871a24617db2039a21002bdfa083fecac181ae6f6f8e10",
+    "base_tree": "6db5d77f22725be56757fee2d520fbb7a77d9e98",
+    "merged_tree": "cd9922dd15a6b9ba504621e52e68b29d447c89a8",
+    "batteries": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+    "batches": 175,
+    "checks": 2800,
+    "probes": 1050,
+    "locks": 0,
+    "turbo_valid": [930, 2325],
+    "lake_valid": [300, 300],
+    "turbo_verified_slots": [1, 2, 4, 6, 8, 9],
+    "csimp_refused_slots": [3, 5, 7, 10, 11, 12, 13, 16],
+    "audit_refused_slots": [14, 15],
+    "broken_slot16": "Lake rejected proof 20/20, Turbo blocked on policy 155/155 including repaired control; separate Range bad-good-bad passed 175/175",
+    "shared_wall_delta_pct": {
+      "1": 0.67,
+      "4": 10.49,
+      "8": -8.84,
+      "16": -5.441,
+      "16_sync": 4.158
+    },
+    "median_absolute_AA_pct": {
+      "16": 7.8,
+      "16_sync": 8.622
+    },
+    "conclusion": "No demonstrated end-to-end speedup. Both N16 deltas lie within median absolute repeat variation. Policy refusals are not verified edits or proof rejections.",
+    "paired_seconds_sha256_compact_json": "c0c4a7dd4b43fff3f65636a728e13f042d3b548a0044ba18ec789bd4a5503c01",
+    "paired_seconds": {
+      "ordinary": {
+        "A": [3.9164525209999965, 3.6308416269999952, 3.5599849200000335, 4.010232858999984, 3.951500589000034],
+        "B": [3.717795852999984, 3.433287977999953, 3.286960704999956, 4.086616080999988, 3.282587872000022],
+        "AA": [3.6109866049999937, 3.8509417279999525, 4.277164772999981, 4.338110819999997, 3.6784461170000213]
+      },
+      "synchronized": {
+        "A": [3.231609060999972, 5.141739497000117, 3.2715743559999737, 3.7485692830000517, 3.323123571999986, 3.2457142170001134, 3.6572825199998533, 3.0029205800001364, 3.7429382210000313, 3.504738854000152],
+        "B": [3.579034836999881, 3.4151709179998306, 4.083244794000166, 3.5255735010000535, 3.572646099000167, 3.271916651000083, 3.124600026000053, 3.3552737239999715, 3.455758756000023, 3.9649971700000606],
+        "AA": [3.472945473999971, 3.6506928730000254, 3.257958920999954, 3.7046923119999065, 3.3905594790001032, 3.357314446000146, 3.234698377000086, 3.6307436929998858, 3.376993898000137, 3.1303209870000046]
+      },
+      "order": "rounds 1..n; odd A,B,AA; even B,A,AA; AA is repeat A",
+      "delta_pct": "median_i(100*(B[i]/A[i]-1))",
+      "noise_pct": "median_i(abs(100*(AA[i]/A[i]-1)))",
+      "signed_AA_pct": "median_i(100*(AA[i]/A[i]-1))",
+      "db_initialized_by_daemon_before_timing": false,
+      "setup": "Fresh HOME, TURBO_LEAN_HOME and staging each run; no prestarted daemon; per-build empty SQLite template and helper binaries warm."
+    }
+  }
+}
