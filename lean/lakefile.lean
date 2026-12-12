@@ -22,7 +22,9 @@ lean_lib «TurboLean» where
     `TurboLean.Proofs.AxiomAudit,
     `TurboLean.Tests.ZygoteWorkerSplitPin,
     `TurboLean.Tests.KernelAuditCtorIdxTests,
-    `TurboLean.Tests.NestedContainerTests
+    `TurboLean.Tests.NestedContainerTests,
+    `TurboLean.Checker.ClosedSubst,
+    `TurboLean.Checker.ClosedSubstTests
   ]
   globs := #[
     .one `TurboLean,
@@ -44,7 +46,8 @@ lean_lib «TurboLean» where
     .one `TurboLean.ElabAudit,
     .one `TurboLean.ProvedRuns,
     .submodules `TurboLean.Proofs,
-    .submodules `TurboLean.Tests
+    .submodules `TurboLean.Tests,
+    .submodules `TurboLean.Checker
   ]
 
 @[default_target]
@@ -55,3 +58,7 @@ lean_exe «turbo-zygote» where
 @[default_target]
 lean_exe «turbo-lean-native» where
   root := `TurboLean.Orchestrator
+
+@[default_target]
+lean_exe «bench-closed-subst» where
+  root := `TurboLean.Bench.ClosedSubst
