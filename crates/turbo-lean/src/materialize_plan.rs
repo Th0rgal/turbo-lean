@@ -199,6 +199,16 @@ mod tests {
         {
             use std::os::unix::ffi::OsStrExt;
             use std::os::unix::fs::PermissionsExt;
+            let app = BlobEntry { kind: "exe".into(), rel_path: ".lake/build/bin/app".into(), ..root_e.clone() };
+            let bin = wt_dir.join(&app.rel_path);
+            fs::create_dir_all(bin.parent().unwrap())?;
+            fs::write(&bin, &root_b)?;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o641))?;
+            assert_eq!(bin.metadata()?.nlink(), 1);
+            assert_eq!(store.materialize_into_worktree(&wt_dir, "proj", &[app])?, 1);
+            assert_eq!(bin.metadata()?.mode() & 0o700, 0o700);
+            assert_eq!(fs::read(&bin)?, root_b);
+
             let (pkg_dst, root_dst) = (wt_dir.join(&pkg_e.rel_path), wt_dir.join(&root_e.rel_path));
             let (pkg_cas, root_cas) = (store.blob_path(&pkg_h), store.blob_path(&root_h));
             assert_eq!(fs::metadata(&pkg_dst)?.ino(), fs::metadata(&pkg_cas)?.ino());

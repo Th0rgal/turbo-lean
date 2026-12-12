@@ -3676,8 +3676,9 @@ impl TurboStore {
         let dest_policy_ok = |dst_in_lake_build: bool, is_exe_bin: bool, hash: &str, sm: Option<&fs::Metadata>, dm: &fs::Metadata| -> bool {
             if dst_in_lake_build {
                 let same_ino = sm.is_some_and(|s| s.dev() == dm.dev() && s.ino() == dm.ino());
-                !same_ino && dm.nlink() == 1 && (dm.permissions().mode() & 0o200) != 0
-                    && (!is_exe_bin || (dm.permissions().mode() & 0o111) != 0)
+                let required = if is_exe_bin { 0o700 } else { 0o200 };
+                !same_ino && dm.nlink() == 1 && dm.mode() & required == required
+                    && (!is_exe_bin || dm.uid() == unsafe { libc::geteuid() })
             } else if let Some(s) = sm {
                 let dst_owned = is_exclusively_created_immutable_cas_inode(dm, hash);
                 dst_owned && ((s.dev() == dm.dev() && s.ino() == dm.ino()
