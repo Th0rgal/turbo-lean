@@ -309,7 +309,9 @@ pub struct ZygoteEvalReply {
 /// Version of the host-side reply vetting (`StderrScan` + `mark_runtime_panic` + `decl_types`).
 /// Bump whenever a reply that an older host accepted could now be rejected, so persisted replies
 /// are not replayed.
-pub(crate) const ZYGOTE_SCANNER_VERSION: u32 = 5;
+/// v6: reject module audit successes accompanied by runtime panic diagnostics.
+/// A v5 receipt can carry a clean JSON verdict from a panicked worker.
+pub(crate) const ZYGOTE_SCANNER_VERSION: u32 = 6;
 
 /// Version of the independent kernel replay of newly added declarations (worker
 /// `kernelReplayNewDecls`, dependency/module audits via `--kernel-replay-module`). Verdicts
@@ -319,7 +321,10 @@ pub(crate) const ZYGOTE_SCANNER_VERSION: u32 = 5;
 /// too; v1 outputs may import an unreplayed dependency `.olean`.
 /// v3: duplicate realized theorems in Lean 4.36 `module` closures are audited for axioms and
 /// kernel-checked under fresh names rather than skipped when already present in `base`.
-pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 3;
+/// v4: module audits and direct kernel replays reject runtime panics even on exit 0.
+/// Local audit and replay MACs and portable replay attestations have no scanner
+/// version, so they also need a new replay version to exclude pre-guard evidence.
+pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 4;
 
 /// Fail-closed provenance gate for every persisted verifier verdict: it must have been vetted
 /// by the current stderr scanner *and* produced under the current kernel replay.

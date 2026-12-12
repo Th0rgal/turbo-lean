@@ -2796,6 +2796,12 @@ pub(super) fn parse_worker_audit_reply_with_csimp(
                 && reply.violations.is_empty()
                 && reply.audited.as_deref() == Some(mod_names) =>
         {
+            crate::zygote::check_module_diagnostics(
+                &stdout_str,
+                &stderr_str,
+                Some(json_line),
+                mod_names,
+            )?;
             // Backwards-compatible fallback if an older stub worker emitted only `csimp_entries`
             // without `module_csimp` for a single module.
             if reply.module_csimp.is_empty() && !reply.csimp_entries.is_empty() && mod_names.len() == 1 {
@@ -2835,6 +2841,22 @@ pub(super) fn parse_worker_audit_reply_with_csimp(
             );
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn scheduler_audit_rejects_panicked_success() {
+    use std::os::unix::process::ExitStatusExt;
+    let modules = ["App.Main".to_string()];
+    let mut out = std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: br#"{"ok":true,"audited":["App.Main"],"violations":[],"csimp_entries":[["PANIC at example","f","g"]]}"#.to_vec(),
+        stderr: Vec::new(),
+    };
+    let entries = parse_worker_audit_reply_with_csimp(&out, &modules).unwrap();
+    assert_eq!(entries["App.Main"], ["global:f->g:PANIC at example"]);
+    out.stderr = b"PANIC at Lean.EnvExtension.panicUnloggedWrite".to_vec();
+    assert!(parse_worker_audit_reply_with_csimp(&out, &modules).is_err());
 }
 
 pub(super) fn scheduler_audit_batch_size() -> usize {
@@ -3755,6 +3777,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                     audit_rlimit_mb
                 )
             );
+            crate::zygote::check_replay_diagnostics(&out, std::slice::from_ref(m))?;
             let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_replay_after_single")?;
             Ok(())
         })();
