@@ -863,7 +863,7 @@ pub(super) fn par_map_indexed<T: Send, F: Fn(usize) -> T + Sync>(
         }
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_default())
+            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect()
     });
     let mut indexed: Vec<(usize, T)> = chunks.into_iter().flatten().collect();

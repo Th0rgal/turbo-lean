@@ -176,9 +176,15 @@ pub(crate) struct LakeClosureCache {
     pub(super) pinned_memo: HashMap<(PathBuf, String, String, bool, bool), PinnedMemoRecord>,
     pub(super) cutoff_pins: HashMap<(PathBuf, String), CutoffPinBaseline>,
     pub(super) clean_git_pin_memo: HashMap<PathBuf, bool>,
+    /// Per-module `module_closure_depends_on_lake_inputs` results with the source files (and the
+    /// stat signature each was read under) they were derived from, as a bitset over
+    /// `tracked_src_pool`. Unioning children word-wise keeps a Mathlib-sized cone linear: the
+    /// former per-module `Vec` merged with a linear-scan dedup was cubic (≈20 s per check).
+    pub(super) input_dep_memo: HashMap<(PathBuf, String), (bool, Vec<u64>)>,
     #[allow(clippy::type_complexity)]
-    pub(super) input_dep_memo:
-        HashMap<(PathBuf, String), (bool, Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>)>,
+    pub(super) tracked_src_pool: Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>,
+    #[allow(clippy::type_complexity)]
+    pub(super) tracked_src_ids: HashMap<(PathBuf, Option<crate::zygote::OleanFileStatSig>), usize>,
     #[allow(clippy::type_complexity)]
     pub(super) workspace_lake_inputs: Option<(String, Vec<(PathBuf, crate::zygote::OleanFileStatSig)>)>,
     pub(super) verified_toolchain_mods: HashMap<String, crate::zygote::OleanFileStatSig>,
@@ -463,7 +469,41 @@ impl LakeClosureCache {
         .0
     }
 
-    #[allow(clippy::type_complexity)]
+    /// Add `(path, sig)` to `bits`, interning the pair. A path re-read under another signature
+    /// gets a new id, so a set holding the stale pair never validates again.
+    fn track_src(
+        &mut self,
+        bits: &mut Vec<u64>,
+        path: PathBuf,
+        sig: Option<crate::zygote::OleanFileStatSig>,
+    ) {
+        let next = self.tracked_src_pool.len();
+        let id = *self
+            .tracked_src_ids
+            .entry((path.clone(), sig))
+            .or_insert(next);
+        if id == next {
+            self.tracked_src_pool.push((path, sig));
+        }
+        if bits.len() <= id / 64 {
+            bits.resize(id / 64 + 1, 0);
+        }
+        bits[id / 64] |= 1u64 << (id % 64);
+    }
+
+    /// Every tracked source still has the subsecond-timestamped stat signature it was read under.
+    fn tracked_srcs_unchanged(&self, bits: &[u64]) -> bool {
+        bits.iter().enumerate().all(|(w, &word)| {
+            (0..64usize).filter(|&b| word & (1u64 << b) != 0).all(|b| {
+                let (p, expected_sig) = &self.tracked_src_pool[w * 64 + b];
+                expected_sig.is_some_and(|es| {
+                    crate::zygote::dev_records_subsecond_timestamps(&es)
+                        && path_regular_stat_sig_nofollow(p) == Some(es)
+                })
+            })
+        })
+    }
+
     pub(super) fn module_closure_depends_on_lake_inputs_inner(
         &mut self,
         cfg: &ProjectConfig,
@@ -471,20 +511,15 @@ impl LakeClosureCache {
         src_by_path: &HashMap<PathBuf, String>,
         visiting: &mut HashSet<(PathBuf, String)>,
         verified_this_call: &mut HashSet<(PathBuf, String)>,
-    ) -> (bool, Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>) {
+    ) -> (bool, Vec<u64>) {
         let key = (spec.pkg_root.clone(), spec.module_name.clone());
-        if let Some((cached_res, tracked)) = self.input_dep_memo.get(&key).cloned() {
+        if let Some((cached_res, tracked)) = self.input_dep_memo.get(&key) {
             let valid = verified_this_call.contains(&key)
-                || (!tracked.is_empty()
-                    && tracked.iter().all(|(p, expected_sig)| {
-                        expected_sig.is_some_and(|es| {
-                            crate::zygote::dev_records_subsecond_timestamps(&es)
-                                && path_regular_stat_sig_nofollow(p) == Some(es)
-                        })
-                    }));
+                || (tracked.iter().any(|&w| w != 0) && self.tracked_srcs_unchanged(tracked));
             if valid {
+                let hit = (*cached_res, tracked.clone());
                 verified_this_call.insert(key);
-                return (cached_res, tracked);
+                return hit;
             }
             self.input_dep_memo.remove(&key);
         }
@@ -492,12 +527,12 @@ impl LakeClosureCache {
             return (true, Vec::new());
         }
         let had_cycle_ancestor = visiting.len() > 1;
-        let mut tracked_stats: Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)> = Vec::new();
+        let mut tracked_stats: Vec<u64> = Vec::new();
         let res = (|| -> bool {
             let cur_sig = path_regular_stat_sig_nofollow(&spec.src_path);
             let hdr_to_walk: HeaderInfo;
             if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
-                tracked_stats.push((spec.src_path.clone(), cur_sig));
+                self.track_src(&mut tracked_stats, spec.src_path.clone(), cur_sig);
                 if module_directly_depends_on_lake_inputs_from_analysis(
                     cfg,
                     &spec.pkg_root,
@@ -522,7 +557,7 @@ impl LakeClosureCache {
                 } else {
                     return true;
                 };
-                tracked_stats.push((spec.src_path.clone(), cur_sig));
+                self.track_src(&mut tracked_stats, spec.src_path.clone(), cur_sig);
                 if module_directly_depends_on_lake_inputs(
                     cfg,
                     &spec.pkg_root,
@@ -552,10 +587,11 @@ impl LakeClosureCache {
                                 visiting,
                                 verified_this_call,
                             );
-                        for item in sub_tracked {
-                            if !tracked_stats.iter().any(|(p, _)| p == &item.0) {
-                                tracked_stats.push(item);
-                            }
+                        if tracked_stats.len() < sub_tracked.len() {
+                            tracked_stats.resize(sub_tracked.len(), 0);
+                        }
+                        for (w, sub_w) in tracked_stats.iter_mut().zip(&sub_tracked) {
+                            *w |= sub_w;
                         }
                         if sub_res {
                             return true;
@@ -3177,6 +3213,10 @@ pub(crate) fn dep_pkg_import_pins_consistent(
     };
     let worktree_opt_out = crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root);
     let mut seen: HashMap<(PathBuf, String), (String, Option<PinnedMemoRecord>)> = HashMap::new();
+    // One traversal validates each lake-input closure memo once (as `ensure_project_imports_fresh`
+    // does), instead of re-stat'ing a module's whole source closure for every module it reaches.
+    let no_src = HashMap::new();
+    let mut input_dep_verified: HashSet<(PathBuf, String)> = HashSet::new();
     let mut stack = vec![(spec, OwnedImportPinSpec::from_spec(pin_spec))];
     let use_global_memo = cache.cutoff_pins.is_empty()
         && !cache.post_lake_refresh
@@ -3191,8 +3231,14 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             continue;
         }
         let rel_src = spec_rel_src(&cur);
-        let dep_closure_input_free = !cur.is_root_pkg
-            && !cache.module_closure_depends_on_lake_inputs(cfg, &cur);
+        let closure_input_free = !cache
+            .module_closure_depends_on_lake_inputs_with_src_cache_and_verified(
+                cfg,
+                &cur,
+                &no_src,
+                &mut input_dep_verified,
+            );
+        let dep_closure_input_free = !cur.is_root_pkg && closure_input_free;
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, validated_entry) = {
             let Some(cached_manifest) = load_cached_pkg_manifest(
                 &mut cache.manifests,
@@ -3242,9 +3288,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
         let entry_opt = match validated_entry {
             Some(e) => Some(e),
             None => match raw_pkg_matched_entry {
-                Some(raw_e) if !cache.module_closure_depends_on_lake_inputs(cfg, &cur) => {
-                    Some(raw_e)
-                }
+                Some(raw_e) if closure_input_free => Some(raw_e),
                 _ => None,
             },
         };
@@ -3354,7 +3398,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             || dep_closure_input_free
             || (!strict_policy
                 && cache.allow_stale_manifest_hydration
-                && !cache.module_closure_depends_on_lake_inputs(cfg, &cur));
+                && closure_input_free);
         let artifacts_ok = (!strict_policy || !cur.is_root_pkg || entry.kernel_audited)
             && entry_inputs_ok
             && entry_artifacts_current(cfg, &olean_path, &entry);

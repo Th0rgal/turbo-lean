@@ -322,17 +322,24 @@ impl IdentityElaborationContext {
                         .map(|spec| spec.src_path)
                 })
                 .unwrap_or_else(|| path.with_extension("lean"));
-            let source = fs::read_to_string(&src_path).ok()?;
-            if splitter::source_may_read_host_state(&source)
-                || crate::module_builder::source_uses_include_str(&source)
+            // The stat-keyed source analysis computes these same predicates, header, and
+            // BLAKE3 from the file's bytes; re-reading and re-scanning every source of a
+            // Mathlib cone cost seconds per check. It refuses symlinks, so analyse a
+            // symlinked source's target: the bytes a followed read returns.
+            let analysis = crate::module_builder::load_source_analysis_cached(&src_path)
+                .or_else(|_| {
+                    crate::module_builder::load_source_analysis_cached(&fs::canonicalize(
+                        &src_path,
+                    )?)
+                })
+                .ok()?;
+            if analysis.reads_host_state
+                || analysis.uses_include_str
+                || analysis.header.header_error.is_some()
             {
                 return None;
             }
-            let source_header = crate::module_builder::parse_header_info(&source);
-            if source_header.header_error.is_some() {
-                return None;
-            }
-            pending.extend(source_header.imports);
+            pending.extend(analysis.header.imports.iter().cloned());
             pending.extend(
                 crate::module_builder::read_olean_binary_imports_cached(&path)
                     .ok()?
@@ -343,7 +350,7 @@ impl IdentityElaborationContext {
             pins.push((
                 import,
                 path.clone(),
-                blake3::hash(source.as_bytes()).to_hex().to_string(),
+                blake3::Hash::from(analysis.blake3).to_hex().to_string(),
                 crate::module_builder::compute_olean_artifact_set_digest_with_policy(&path, true)
                     .ok()?,
             ));
