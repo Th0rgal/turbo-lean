@@ -132,6 +132,8 @@ pub(crate) fn session_fixture_root() -> &'static Path {
 /// the sandbox still shows none of the host's entries: the sandbox has the path to each of its
 /// mounts, so a directory above one (a home directory above the toolchain, say) lists without
 /// error, and a bare listing would say nothing about whether the host's contents are visible.
+/// `host_spawn` fails the shard when its process has already exited, so that a process that never
+/// started is named by the shard's own error.
 pub(crate) const HOST_EFFECTS_LEAN: &str = r#"import Lean
 open Lean Elab Tactic
 
@@ -157,8 +159,11 @@ elab "host_connect " port:num : tactic => do
     throwError "the connection failed"
 
 elab "host_spawn " seconds:str : tactic => do
-  let _ ← IO.Process.spawn { cmd := "sleep", args := #[seconds.getString], stdin := .null, stdout := .null, stderr := .null }
-  pure ()
+  let child ← IO.Process.spawn { cmd := "sleep", args := #[seconds.getString], stdin := .null, stdout := .null, stderr := .null }
+  IO.sleep 200
+  match (← child.tryWait) with
+  | some code => throwError "the process exited with code {code}"
+  | none => pure ()
 
 elab "host_env " name:str value:str : tactic => do
   unless (← IO.getEnv name.getString) == some value.getString do

@@ -11173,6 +11173,91 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         true
     }
 
+    /// A process of the host's table: its id, its state letter and its command line.
+    #[cfg(target_os = "linux")]
+    struct TableProcess {
+        pid: u32,
+        state: char,
+        args: Vec<Vec<u8>>,
+    }
+
+    /// The processes below `root`, children and their children and so on, as the host's `/proc`
+    /// shows them. A sandbox's processes are in it too, under host ids and with host parents, so
+    /// the tree under the `bwrap` the pool tracks is the sandbox's whole process tree. A process
+    /// whose command line cannot be read is listed with an empty one, so it stays in the tree.
+    #[cfg(target_os = "linux")]
+    fn descendants_of(root: u32) -> Vec<TableProcess> {
+        let table: Vec<(u32, u32, char)> = fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+                let stat = fs::read(entry.path().join("stat")).ok()?;
+                let stat = String::from_utf8_lossy(&stat);
+                // The command name comes first and may hold spaces, parentheses and bytes that are
+                // not UTF-8; the state and the parent id follow the last parenthesis.
+                let (_, rest) = stat.rsplit_once(") ")?;
+                let mut fields = rest.split(' ');
+                let state = fields.next()?.chars().next()?;
+                let parent = fields.next()?.parse().ok()?;
+                Some((pid, parent, state))
+            })
+            .collect();
+        let mut tree = vec![root];
+        let mut next = 0;
+        while next < tree.len() {
+            let parent = tree[next];
+            next += 1;
+            for (pid, _, _) in table.iter().filter(|(_, ppid, _)| *ppid == parent) {
+                if !tree.contains(pid) {
+                    tree.push(*pid);
+                }
+            }
+        }
+        tree.into_iter()
+            .skip(1)
+            .filter_map(|pid| {
+                let state = table.iter().find(|(id, _, _)| *id == pid)?.2;
+                let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let args = cmdline.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+                Some(TableProcess { pid, state, args })
+            })
+            .collect()
+    }
+
+    /// The tree as text, for a failure message: one `pid state command line` entry per process,
+    /// each command line cut at 120 characters.
+    #[cfg(target_os = "linux")]
+    fn describe_processes(processes: &[TableProcess]) -> String {
+        let one = |p: &TableProcess| {
+            let args: Vec<_> = p.args.iter().map(|a| String::from_utf8_lossy(a)).collect();
+            let line: String = args.join(" ").trim_end().chars().take(120).collect();
+            format!("{} {} {}", p.pid, p.state, line)
+        };
+        let all: Vec<_> = processes.iter().map(one).collect();
+        format!("[{}]", all.join("; "))
+    }
+
+    /// The ids of the processes below `root` that carry `needle` as an argument. A process that a
+    /// shard has just started shows its own command line only once its `exec` has run, and the
+    /// worker's reply does not wait for that, so this waits up to ten seconds for the first one.
+    #[cfg(target_os = "linux")]
+    fn wait_for_descendants_with_arg(root: u32, needle: &str) -> Vec<u32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let found: Vec<u32> = descendants_of(root)
+                .into_iter()
+                .filter(|p| p.args.iter().any(|arg| arg == needle.as_bytes()))
+                .map(|p| p.pid)
+                .collect();
+            if !found.is_empty() || std::time::Instant::now() >= deadline {
+                return found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// A project for the sandbox tests, with a store of its own, the toolchain's `lean` and a
     /// compiled `HostEffects`. `None`, after saying so, without a Lean toolchain or a working
     /// `bwrap`.
@@ -11272,8 +11357,10 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let sandboxed = audit(Some(&spec), &leak, "leak_fd");
         assert!(sandboxed.import_ok && !sandboxed.ok, "{sandboxed:?}");
 
-        // A last shard succeeds and starts a process that would run for a day.
-        let token = format!("86400.{}", std::process::id());
+        // A last shard succeeds and starts a process that would run for a day. Its token is this
+        // test's own: the death test's is `86400.<pid>`, and a plain `cargo test` runs both in one
+        // process.
+        let token = format!("86399.{}", std::process::id());
         let spawn = shard("spawn_sleeper", format!("host_spawn {token:?}"));
         let spawned = audit(Some(&spec), &spawn, "spawn_sleeper");
         assert!(spawned.import_ok && spawned.ok, "{spawned:?}");
@@ -11310,18 +11397,26 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert!(is_bwrap(sandbox_pids[0]), "{:?}", program(sandbox_pids[0]));
         assert!(!is_bwrap(trusted_pids[0]), "{:?}", program(trusted_pids[0]));
 
-        // The shard's process is there while the worker is pooled, and gone, with the worker, once
-        // its entry is dropped.
-        let sleepers = processes_with_arg(&token);
-        assert_eq!(sleepers.len(), 1, "the shard's process must exist to be reaped");
+        // The shard's process is in the sandbox's process tree while the worker is pooled, and
+        // gone, with the tree, once its entry is dropped. The tree is the one under the `bwrap` the
+        // pool tracks, and the shard's process is the one in it that carries the token this test
+        // minted; the finder waits for it, since it shows the token only after its `exec`.
+        let sleepers = wait_for_descendants_with_arg(sandbox_pids[0], &token);
+        assert_eq!(
+            sleepers.len(),
+            1,
+            "the shard's process must be in the sandbox to be reaped; the sandbox holds {}, \
+             and the host's table has {:?} with the token",
+            describe_processes(&descendants_of(sandbox_pids[0])),
+            processes_with_arg(&token)
+        );
         assert!(owned_process_alive(sleepers[0]));
+        let tree: Vec<u32> = std::iter::once(sandbox_pids[0])
+            .chain(descendants_of(sandbox_pids[0]).into_iter().map(|p| p.pid))
+            .collect();
         let removed = ZYGOTE_POOL.get().unwrap().lock().unwrap().remove(sandbox_key);
         drop(removed);
-        let alive = || {
-            let mut pids = processes_with_arg(&token);
-            pids.push(sandbox_pids[0]);
-            pids.into_iter().any(owned_process_alive)
-        };
+        let alive = || tree.iter().copied().any(owned_process_alive);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while alive() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
