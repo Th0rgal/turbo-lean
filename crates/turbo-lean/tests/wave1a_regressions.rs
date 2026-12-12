@@ -2093,25 +2093,36 @@ def payload : String := envVal
         root
     }
 
-    fn build(root: &Path, key: &str, targeted: bool) -> String {
+    fn build(root: &Path, key: &str, flags: &[&str]) -> String {
         let tmp = root.parent().unwrap();
         let mut args = vec!["--json", "build", "--project-dir", root.to_str().unwrap()];
-        if targeted {
-            args.push("Demo");
+        args.extend_from_slice(flags);
+        if tmp.join("input").exists() {
+            fs::write(tmp.join("input"), key).unwrap();
         }
         let out = run_turbo(&tmp.join("cache"), &args, &[("TEST_READ", key)]);
-        assert!(out.status.success(), "{out:?}");
+        assert!(out.status.success(), "{flags:?} {out:?}");
         let report: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(report["modules_compiled"], 3, "{report}");
-        if !targeted {
+        if !flags.contains(&"Demo") {
             assert_eq!(report["artifacts_stored"], 0, "{report}");
+        }
+        if flags.contains(&"--audit") {
+            assert_eq!(report["audited"], true, "{report}");
         }
         // Read the compiled constant in a separate process without the build's environment.
         let probe = Command::new("lean")
             .current_dir(root)
             .arg(tmp.join("Probe.lean"))
             .env_remove("TEST_READ")
-            .env("LEAN_PATH", root.join(".lake/build/lib/lean"))
+            .env(
+                "LEAN_PATH",
+                std::env::join_paths([
+                    root.join(".lake/build/lib/lean"),
+                    root.join(".lake/packages/dep/.lake/build/lib/lean"),
+                ])
+                .unwrap(),
+            )
             .output()
             .unwrap();
         assert!(probe.status.success(), "{probe:?}");
@@ -2119,16 +2130,108 @@ def payload : String := envVal
     }
 
     let clean = TempDir::new("clean_host_read");
-    let expected = build(&project(&clean), "other", false);
+    let expected = build(&project(&clean), "other", &[]);
     assert_eq!(expected, "\"other\"");
-    for targeted in [false, true] {
+    for case in ["default", "target", "excluded", "dependency", "alias", "file", "audit"] {
         let tmp = TempDir::new("warm_host_read");
         let root = project(&tmp);
-        assert_eq!(build(&root, "first", targeted), "\"first\"");
-        assert_eq!(
-            build(&root, "other", targeted),
-            expected,
-            "targeted={targeted}"
-        );
+        let flags: &[&str] = match case {
+            "target" => &["Demo"],
+            "excluded" => &["--exclude", "Dep/Reexport.lean"],
+            "audit" => &["--audit"],
+            "dependency" => {
+                let dep = root.join(".lake/packages/dep");
+                fs::create_dir_all(&dep).unwrap();
+                fs::rename(root.join("Dep"), dep.join("Dep")).unwrap();
+                fs::write(dep.join("lean-toolchain"), TOOLCHAIN).unwrap();
+                fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n").unwrap();
+                fs::write(
+                    root.join("lakefile.toml"),
+                    r#"name = "demo"
+defaultTargets = ["Demo"]
+[[require]]
+name = "dep"
+path = ".lake/packages/dep"
+[[lean_lib]]
+name = "Demo"
+"#,
+                )
+                .unwrap();
+                let manifest = serde_json::json!({
+                    "version": "1.1.0", "packagesDir": ".lake/packages",
+                    "lakeDir": ".lake", "name": "demo",
+                    "packages": [{
+                        "type": "path", "name": "dep", "dir": ".lake/packages/dep",
+                        "configFile": "lakefile.toml", "inherited": false
+                    }]
+                });
+                fs::write(root.join("lake-manifest.json"), manifest.to_string()).unwrap();
+                &[]
+            }
+            "file" => {
+                let input = tmp.path.join("input");
+                fs::write(&input, "").unwrap();
+                fs::write(root.join("Dep/Reexport.lean"), "export IO.FS (readFile)\n").unwrap();
+                fs::write(
+                    root.join("Dep/Read.lean"),
+                    format!("import Dep.Reexport\ndef readKey (_ : String) : IO (Option String) := some <$> readFile {input:?}\n"),
+                ).unwrap();
+                &[]
+            }
+            "alias" => {
+                fs::write(root.join("Dep/Reexport.lean"),
+                    "open IO renaming println -> «1», getEnv -> readAlias\ndef readEnv := readAlias\n").unwrap();
+                fs::write(root.join("Dep/Read.lean"),
+                    "import Dep.Reexport\ndef readKey := readEnv\n").unwrap();
+                &[]
+            }
+            _ => &[],
+        };
+        assert_eq!(build(&root, "first", flags), "\"first\"", "{case}");
+        assert_eq!(build(&root, "other", flags), expected, "{case}");
+        if case == "audit" {
+            // A trusted prior build must never bypass the untrusted sandbox gate.
+            let out = run_turbo(
+                &tmp.path.join("cache"),
+                &["--json", "build", "--project-dir", root.to_str().unwrap(),
+                  "--trust-domain", "untrusted:host-reader"],
+                &[("TEST_READ", "third")],
+            );
+            if out.status.success() {
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(report["audited"], true, "{report}");
+                assert_eq!(report["modules_compiled"], 3, "{report}");
+                assert_eq!(report["artifacts_stored"], 0, "{report}");
+            } else {
+                assert!(String::from_utf8_lossy(&out.stderr)
+                    .contains("working bubblewrap"), "{out:?}");
+            }
+        }
     }
+}
+
+#[test]
+fn unrelated_host_reader_does_not_block_whole_action_reuse() {
+    let tmp = TempDir::new("clean_cone");
+    let root = tmp.path.join("project");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(root.join("lakefile.toml"),
+        "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n").unwrap();
+    fs::write(root.join("Scratch.lean"), "export IO (getEnv)\n#eval 1 + 1\n").unwrap();
+    fs::write(root.join("Demo.lean"), r#"import Lean
+open Lean
+elab "envVal" : term => do
+  let env ← getEnv
+  return Lean.mkStrLit (toString env.mainModule)
+def payload : String := envVal
+"#).unwrap();
+    let run = || {
+        let out = run_turbo(&tmp.path.join("cache"),
+            &["--json", "build", "--project-dir", root.to_str().unwrap()], &[]);
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert!(run()["artifacts_stored"].as_u64().unwrap() > 0);
+    assert_eq!(run()["status"], "cache_hit");
 }
