@@ -2315,16 +2315,29 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
       throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{modName}` failed kernel check: {msg}"
 
 /-- Evaluate the captured output of a `--kernel-replay-module` child process.
-    Exit 0 with runtime panic output on stderr fails closed rather than producing
-    accepted kernel-replay evidence; non-panic stderr diagnostics do not invalidate
-    a clean exit 0. -/
+    Exit 0 with runtime panic output on stderr or stdout (direct replay emits no JSON)
+    fails closed rather than producing accepted kernel-replay evidence; non-panic
+    diagnostics do not invalidate a clean exit 0. -/
 def evalKernelReplayChildOutput (child : IO.Process.Output) : Except String Unit :=
   if child.exitCode != 0 then
     .error s!"kernel replay child exited {child.exitCode}: {child.stderr}"
-  else if isRuntimePanicText child.stderr then
-    .error s!"kernel replay child exited 0 with runtime panic on stderr: {child.stderr.trimAscii.toString}"
   else
-    .ok ()
+    let stderrPanic := isRuntimePanicText child.stderr
+    let stdoutPanic := isRuntimePanicText child.stdout
+    if stderrPanic || stdoutPanic then
+      let errTail := child.stderr.trimAscii.toString
+      let outTail := child.stdout.trimAscii.toString
+      let detail :=
+        if errTail.isEmpty then outTail
+        else if outTail.isEmpty then errTail
+        else s!"{errTail}\n{outTail}"
+      let channel :=
+        if stderrPanic && stdoutPanic then "stderr/stdout"
+        else if stderrPanic then "stderr"
+        else "stdout"
+      .error s!"kernel replay child exited 0 with runtime panic on {channel}: {detail}"
+    else
+      .ok ()
 
 def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Name))
     (ffiAllow : Array (Name × Name × String) := #[])

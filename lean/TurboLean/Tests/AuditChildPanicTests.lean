@@ -2,15 +2,17 @@ import Lean
 import TurboLean.ZygoteWorker
 
 /-!
-# Kernel-gate regression tests: exit-0 child processes with runtime panic stderr
+# Kernel-gate regression tests: exit-0 child processes with runtime panic output
 
 Guards the two nested Lean child-process boundaries in `TurboLean.ZygoteWorker`:
-1. `replayOnce` (`--kernel-replay-module`) via `evalKernelReplayChildOutput`, and
-2. `auditModuleSlice` / `runSubSlice` (bisected `--audit-modules`) via `evalAuditSubSliceChildOutput`,
+1. `replayOnce` (`--kernel-replay-module`) via `evalKernelReplayChildOutput` (checks both
+   stderr and stdout, since direct replay emits no JSON), and
+2. `auditModuleSlice` / `runSubSlice` (bisected `--audit-modules`) via `evalAuditSubSliceChildOutput`
+   (checks stderr only, keeping JSON names on stdout out of panic classification),
 
-both reusing `isRuntimePanicText`. Exit 0 with runtime panic output on stderr must fail
-closed and never yield accepted kernel-replay or `csimp_entries` / `module_csimp` evidence,
-while legitimate non-panic diagnostics, strict JSON validation, and non-zero failure
+both reusing `isRuntimePanicText`. Exit 0 with runtime panic output must fail closed and
+never yield accepted kernel-replay or `csimp_entries` / `module_csimp` evidence, while
+legitimate non-panic diagnostics, JSON names, strict JSON validation, and non-zero failure
 reporting remain intact.
 -/
 
@@ -61,13 +63,35 @@ def checkAuditChildPanicGuards : CoreM Unit := do
     match evalKernelReplayChildOutput (mkOut 0 "" s) with
     | .ok () => pure ()
     | .error e => check s!"replay exit-0 benign stderr {repr s}" false e
+    match evalKernelReplayChildOutput (mkOut 0 s "") with
+    | .ok () => pure ()
+    | .error e => check s!"replay exit-0 benign stdout {repr s}" false e
 
   for s in panicSamples do
     match evalKernelReplayChildOutput (mkOut 0 "" s) with
     | .ok () => check s!"replay exit-0 panic stderr rejected ({repr s})" false "unexpected ok"
     | .error e =>
       check s!"replay exit-0 panic stderr preserves diagnostic ({repr s})"
-        (hasSub e "exited 0" && hasSub e "runtime panic" && hasSub e s.trimAscii.toString) e
+        (hasSub e "exited 0" && hasSub e "runtime panic on stderr" && hasSub e s.trimAscii.toString) e
+    match evalKernelReplayChildOutput (mkOut 0 s "") with
+    | .ok () => check s!"replay exit-0 panic stdout rejected ({repr s})" false "unexpected ok"
+    | .error e =>
+      check s!"replay exit-0 panic stdout preserves diagnostic ({repr s})"
+        (hasSub e "exited 0" && hasSub e "runtime panic on stdout" && hasSub e s.trimAscii.toString) e
+
+  -- Exit-0 with benign stderr + panic stdout preserves both diagnostics and rejects.
+  match evalKernelReplayChildOutput (mkOut 0 "PANIC at Lean.Kernel: stdout boom\n" "warning: benign diag\n") with
+  | .ok () => check "replay exit-0 benign stderr + panic stdout rejected" false "unexpected ok"
+  | .error e =>
+    check "replay exit-0 benign stderr + panic stdout preserves both"
+      (hasSub e "runtime panic on stdout" && hasSub e "warning: benign diag" && hasSub e "PANIC at Lean.Kernel: stdout boom") e
+
+  -- Exit-0 with panic on both stderr and stdout reports stderr/stdout and preserves both.
+  match evalKernelReplayChildOutput (mkOut 0 "INTERNAL PANIC: out\n" "PANIC at Err: err\n") with
+  | .ok () => check "replay exit-0 panic stderr+stdout rejected" false "unexpected ok"
+  | .error e =>
+    check "replay exit-0 panic stderr+stdout preserves both"
+      (hasSub e "runtime panic on stderr/stdout" && hasSub e "PANIC at Err: err" && hasSub e "INTERNAL PANIC: out") e
 
   -- Non-zero exit preserves existing `kernel replay child exited <code>: <stderr>` reporting.
   let nzClean := "duplicate realized theorem `t` failed\n"
@@ -99,6 +123,20 @@ def checkAuditChildPanicGuards : CoreM Unit := do
     check s!"sub-slice exit-0 benign stderr accepted ({repr s})"
       (vs.isEmpty && cs == expectedCSimp && mcs == expectedModCSimp)
       s!"vs={vs} cs={cs} mcs={mcs}"
+
+  -- JSON names inside audit sub-batch stdout must NOT trigger panic classification.
+  let panicNamedMods : Array String := #["PANIC at Mod"]
+  let panicNamedJson : String :=
+    "{\"ok\":true,\"audited\":[\"PANIC at Mod\"],\"violations\":[]," ++
+    "\"csimp_entries\":[[\"INTERNAL PANIC\",\"PANIC at lhs\",\"invalid environment extension\"]]," ++
+    "\"module_csimp\":{\"PANIC at Mod\":[\"global:PANIC at lhs->invalid environment extension:INTERNAL PANIC\"]}}\n"
+  let (vsJsonNames, csJsonNames, mcsJsonNames) :=
+    evalAuditSubSliceChildOutput panicNamedMods false (mkOut 0 panicNamedJson "warning: benign\n")
+  check "sub-slice JSON names containing panic substrings stay out of panic classification"
+    (vsJsonNames.isEmpty &&
+      csJsonNames == [("INTERNAL PANIC", "PANIC at lhs", "invalid environment extension")] &&
+      mcsJsonNames == [("PANIC at Mod", ["global:PANIC at lhs->invalid environment extension:INTERNAL PANIC"])])
+    s!"vs={vsJsonNames} cs={csJsonNames} mcs={mcsJsonNames}"
 
   -- Exit-0 with runtime panic stderr rejects and yields zero csimp / module_csimp evidence.
   for s in panicSamples do
