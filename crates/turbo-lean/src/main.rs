@@ -559,6 +559,12 @@ enum Commands {
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
     },
+    /// Build the proof worker for a project's toolchain (run detached by `setup`)
+    #[command(hide = true)]
+    PrewarmWorker {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
     /// Inspect or reset live multi-agent /dev/shm latency, bottleneck, and token-efficiency analytics
     Analytics {
         /// Reset accumulated analytics counters
@@ -647,6 +653,12 @@ fn main() -> Result<()> {
             dry_run,
         } => return onboarding::run_setup(*agent, *scope, project_dir, *dry_run, cli.json),
         Commands::Doctor { project_dir } => return onboarding::run_doctor(project_dir, cli.json),
+        Commands::PrewarmWorker { project_dir } => {
+            let note = zygote::ensure_worker_for_project(project_dir, cli.cache_dir.as_deref())?;
+            let note = note.as_deref().unwrap_or("already built");
+            eprintln!("turbo-lean: proof worker ready ({note})");
+            return Ok(());
+        }
         _ => {}
     }
     let _lifecycle = if matches!(
@@ -2108,6 +2120,18 @@ fn run(cli: Cli) -> Result<()> {
                 std::env::set_var(kernel::KERNEL_ENGINE_ENV, sel.as_str());
                 std::env::remove_var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV);
             }
+            // Build the proof worker (and the `--allow-macro-cmd` plugins) before `--timeout`
+            // or any request budget starts: the check's clock runs from process start, so it
+            // restarts after this process built or waited for the worker.
+            let _budget_restart = if remote_http.is_none() {
+                let built = zygote::ensure_worker_for_project(&project_dir, Some(&store.root))?;
+                if splitter::allow_macro_cmd_enabled() {
+                    zygote::ensure_poison_plugins_for_project(&project_dir, &store.root)?;
+                }
+                built.map(|_| phase_timing::activate_phase_timer(&phase_timing::PhaseTimer::new()))
+            } else {
+                None
+            };
             if timeout > 0 {
                 let file_disp = file.display().to_string();
                 let decl_disp = decl.clone();
@@ -2735,7 +2759,7 @@ fn run(cli: Cli) -> Result<()> {
 
         Commands::Daemon { .. } => unreachable!("handled before opening SQLite store"),
         Commands::RemotePrebuild { .. } => unreachable!("handled before opening SQLite store"),
-        Commands::Setup { .. } | Commands::Doctor { .. } => {
+        Commands::Setup { .. } | Commands::Doctor { .. } | Commands::PrewarmWorker { .. } => {
             unreachable!("handled before opening SQLite store")
         }
     }

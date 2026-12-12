@@ -712,6 +712,11 @@ pub(super) fn eval_with_zygote_pool_inner_with_context_ext(
     if !eval_mode && !diagnose_hotspots {
         crate::splitter::reject_checking_weakening(shard_source)?;
     }
+    // A one-time worker compile happens before the request clock starts, never inside its
+    // budget; its failure is the request's error (and is not retried by this process).
+    if let Ok(tools) = crate::module_builder::ToolchainExecutables::from_lean(lean_bin) {
+        ensure_zygote_binary(store, &tools.lean, env_vars)?;
+    }
     let request_started = std::time::Instant::now();
     crate::module_builder::validate_lean_args(lean_args)?;
     let base_stub_mode = if diagnose_hotspots {

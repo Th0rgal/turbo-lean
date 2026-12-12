@@ -42,6 +42,8 @@ turbo-lean build                                             # once, if the proj
 turbo-lean check Proj/Basic.lean --decl my_theorem --project-dir .
 ```
 
+The first check on a toolchain needs TurboLean's proof worker, compiled once per toolchain (about 45 s). Run from the project root (or with `--project-dir`), `turbo-lean setup` starts that build in the background and returns; `turbo-lean doctor` shows it as `proof_worker` (built, building or not built). A `check` that arrives during the build waits for it before its timeout starts. An MCP call waits up to 30 s, then answers with an error result saying the worker is still compiling: nothing was checked, call the tool again.
+
 Or, from an agent session with MCP, call `turbo_check_decl` with `{"file": "/abs/path/Proj/Basic.lean", "decl": "my_theorem"}` (omit `decl` to check the whole file). A passing result means the Lean kernel accepted the declaration with no `sorryAx` and only standard axioms. On failure the diagnostics are compacted and include a `+`/`-`/`~` proof-state diff against your previous attempt (pass it back as `prior_goals`).
 
 ## Trust model
@@ -108,6 +110,8 @@ Set `TURBO_LEAN_GIT` before running `turbo-lean setup` so the MCP server inherit
 | `Trusted Git unavailable ... Git >= 2.46` | See [Git requirement](#git-requirement). |
 | `Refusing to trust stale external host-effect dependency module(s)` | Follow the [procedure](#procedure-when-check-refuses-host-effect-modules). |
 | `doctor` reports the toolchain as not usable | Run the `elan toolchain install <toolchain>` line it prints (the project's `lean-toolchain`). TurboLean refuses toolchains older than Lean 4.31 (`resolve_toolchain_compiler_with_roots` in `crates/turbo-lean/src/module_builder/dag.rs`). |
+| A tool answers `TurboLean is compiling its proof worker` | The one-time worker build for this toolchain is still running (about 45 s); call the tool again. `turbo-lean doctor` shows `proof_worker`; the background build started by `setup` or the MCP server logs to `fastcheck_bins/prewarm.log` in the cache directory (`~/.cache/turbo-lean` by default). |
+| `the proof worker build for ... failed` with a cleared-environment note | The worker is compiled with only `PATH`, `HOME`, `TMPDIR`, `LEAN_PATH` and `LEAN_SYSROOT` set, so a toolchain whose `leanc` is a wrapper needing other variables (e.g. Nix's `NIX_*`) cannot build it; use an elan-installed toolchain. A failed build is retried at most every 10 minutes by a running MCP server or daemon. |
 | First `check` on a large project (Mathlib) is slow or times out | Run `turbo-lean build` once to warm the caches. By default each Lean request gets 90 s and the checking phase 15 min in total; the one-time import replay of a large dependency such as Mathlib is not counted. To raise it, set `TURBO_LEAN_TIMEOUT_MS` or `turbo-lean check --timeout SECONDS`: a total budget from the start of the check, import replay included. |
 | `not enough free disk space to snapshot the import closure` | The closure snapshot cache needs room for one copy of the imported `.olean` files: free space on that filesystem, or point `TURBO_LEAN_CACHE_DIR` at a larger one. Until then `check` runs without a snapshot (nothing cached for that closure) and audits refuse. |
 | `pr-verify` / `ci-verify` says bubblewrap is unavailable | `sudo apt install bubblewrap` (Linux only; not needed for `check` or MCP). |

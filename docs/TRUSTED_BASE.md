@@ -63,6 +63,21 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
   `Lean.ofReduceBool` / `Lean.ofReduceNat` (`native_decide`), `Lean.trustCompiler`, `unsafe`,
   unpaired `_unsafe_rec` hijacks, non-core nested inductives, unpinned `@[csimp]`, and unpinned
   `@[extern]` / `@[implemented_by]` declarations.
+- **Worker binary cache**: the gate runs in a binary compiled on first use from the sources the CLI
+  embeds, and cached per user as `fastcheck_bins/turbo_zygote_<key>`. Only regular files owned by the
+  user and not group/other-writable, whose BLAKE3 still matches the `turbo_zygote_<key>.blake3` seal
+  (mode 0600) written when they were published (fsynced, then atomically renamed), are executed. A
+  store binary that fails this is deleted and rebuilt; a shared-dir copy that fails it is skipped. The key ([`compute_zygote_bin_name`](../crates/turbo-lean/src/zygote/worker.rs)) digests
+  every input of that binary: each embedded module's name, path, `.olean` emission, C optimization
+  level and source, in link order; a build-time digest of `zygote/worker.rs` (module manifest and
+  compile/link recipe); os and arch; and the toolchain `lean` path plus the size and mtime of `lean`,
+  `leanc`, `lib/lean/libleanshared*` and `lib/lean/libLake_shared*` (plus the elan selection for a
+  `lean` outside a toolchain layout). Every compile step runs with a cleared environment
+  ([`zygote_compile_env`](../crates/turbo-lean/src/zygote/worker.rs)): only `PATH` (toolchain `bin`,
+  then fixed system directories), `HOME`, `TMPDIR`, `LEAN_PATH` (scratch dir, then the toolchain) and
+  `LEAN_SYSROOT` (the toolchain root), so no project or caller variable reaches a cached worker. The CLI
+  build epoch is not part of the key: a new CLI reuses the worker when these inputs are unchanged. The
+  `--allow-macro-cmd` poison-gate plugin is keyed, built and sealed the same way.
 - **In-repo kernel soundness proofs**: [`lean/TurboLean/Proofs/AxiomAudit.lean`](../lean/TurboLean/Proofs/AxiomAudit.lean)
   (`#verify_turbo_lean_axioms`, enforced by [`scripts/ci_verify.sh`](../scripts/ci_verify.sh))
   mechanically audits all `26` registered theorems across [`lean/TurboLean/ConLeche.lean`](../lean/TurboLean/ConLeche.lean),

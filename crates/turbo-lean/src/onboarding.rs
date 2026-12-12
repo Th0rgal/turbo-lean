@@ -464,15 +464,33 @@ pub(crate) fn run_setup(
         reports.push((agent, status, detail));
     }
     let failed = reports.iter().any(|(_, s, _)| *s == "error");
-    // ONBOARDING-HOOK(T3): start the background proof-worker pre-build here, once the agents are
-    // registered and before the next-step message below is printed.
+    // The first check needs the proof worker (a one-time ~45 s compile): start it now in a
+    // detached process, so it is ready or nearly so when the agent first calls a tool.
+    let worker = if dry_run {
+        None
+    } else {
+        Some(
+            match crate::zygote::spawn_detached_prewarm(&project_root, None) {
+                Ok(crate::zygote::Prewarm::NotLeanProject) => None,
+                Ok(crate::zygote::Prewarm::AlreadyBuilt) => Some("already built".to_string()),
+                Ok(crate::zygote::Prewarm::AlreadyBuilding) => Some("already building".to_string()),
+                Ok(crate::zygote::Prewarm::Started(log)) => Some(format!(
+                    "building in the background for {} (log: {})",
+                    crate::lake_build::detect_toolchain(&project_root),
+                    log.display()
+                )),
+                Err(e) => Some(format!("not started ({e:#}); the first check builds it")),
+            },
+        )
+        .flatten()
+    };
     let next = "restart your agent session, then call the `turbo_check_decl` MCP tool (run `turbo-lean doctor` to verify)";
     if json_out {
         let agents: Vec<Value> = reports
             .iter()
             .map(|(a, s, d)| json!({"agent": a.name(), "status": s, "detail": d}))
             .collect();
-        let doc = json!({"ok": !failed, "dry_run": dry_run, "binary": exe, "agents": agents, "next": next});
+        let doc = json!({"ok": !failed, "dry_run": dry_run, "binary": exe, "agents": agents, "proof_worker": worker, "next": next});
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         if dry_run {
@@ -486,6 +504,9 @@ pub(crate) fn run_setup(
             for agent in AGENTS {
                 println!("  {:<9} {}", agent.name(), manual_hint(agent, &exe));
             }
+        }
+        if let Some(worker) = &worker {
+            println!("Proof worker: {worker}");
         }
         println!("Next: {next}.");
     }
@@ -527,8 +548,10 @@ impl Check {
 }
 
 fn mcp_handshake(exe: &Path) -> Result<(String, usize)> {
+    // Outside any Lean project, so the server does not start a proof worker build.
     let mut child = Command::new(exe)
         .arg("mcp")
+        .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -647,6 +670,27 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
             None,
         )
     });
+
+    if let Ok(Some(status)) = crate::zygote::worker_status(&root, None) {
+        let tc = crate::lake_build::detect_toolchain(&root);
+        checks.push(match status {
+            crate::zygote::WorkerStatus::Built => {
+                Check::new("proof_worker", Status::Ok, format!("built for {tc}"), None)
+            }
+            crate::zygote::WorkerStatus::Building => Check::new(
+                "proof_worker",
+                Status::Ok,
+                format!("building for {tc} in the background (one-time, ~45 s)"),
+                None,
+            ),
+            crate::zygote::WorkerStatus::Missing => Check::new(
+                "proof_worker",
+                Status::Warn,
+                format!("not built yet for {tc}: the first check compiles it (one-time, ~45 s)"),
+                Some("turbo-lean setup (starts the build in the background)"),
+            ),
+        });
+    }
 
     checks.push(match crate::trusted_tools::resolve_trusted_git_uncached(&root) {
         Ok(git) => Check::new("git", Status::Ok, format!("trusted git >= 2.46 at {}", git.display()), None),

@@ -743,7 +743,7 @@ pub fn serve_cas_http_with_auth(
         let store_root_owned = store_root.map(|p| p.to_path_buf());
         let prewarm = std::thread::spawn(move || {
             if let Ok(bg_store) = TurboStore::open(store_root_owned.as_deref()) {
-                let lp = std::env::current_dir()
+                let lean_dir = std::env::current_dir()
                     .ok()
                     .map(|r| r.join("lean"))
                     .filter(|p| {
@@ -759,12 +759,17 @@ pub fn serve_cas_http_with_auth(
                                 p.join(".lake/build/lib/lean/TurboLean/Reflection.olean")
                                     .exists()
                             })
-                    })
+                    });
+                // The FastCheck harness's toolchain, else the served project's.
+                let toolchain = crate::lake_build::detect_toolchain(
+                    lean_dir.as_deref().unwrap_or(Path::new(".")),
+                );
+                let lp = lean_dir
                     .map(|p| crate::lake_build::resolve_remote_lean_path(&p, None))
                     .unwrap_or_default();
                 let (env_vars, lean_bin) = match resolve_server_lean_env_and_bin(
                     &bg_store,
-                    "leanprover/lean4:v4.36.0",
+                    &toolchain,
                     &lp,
                 ) {
                     Ok(resolved) => resolved,
@@ -780,13 +785,14 @@ pub fn serve_cas_http_with_auth(
                     std::thread::scope(|s| {
                         let root_ref = store_root_owned.as_deref();
                         let lp_ref = &lp;
+                        let tc_ref = &toolchain;
                         let env_ref = &env_vars;
                         let bin_ref = &lean_bin;
                         let h1 = s.spawn(move || {
                             if let Ok(st1) = TurboStore::open(root_ref) {
                                 let _ = crate::zygote::eval_with_zygote_pool(
                                     &st1,
-                                    "leanprover/lean4:v4.36.0",
+                                    tc_ref,
                                     lp_ref,
                                     env_ref,
                                     bin_ref,
@@ -799,7 +805,7 @@ pub fn serve_cas_http_with_auth(
                             if let Ok(st2) = TurboStore::open(root_ref) {
                                 let _ = crate::zygote::eval_with_zygote_pool(
                                     &st2,
-                                    "leanprover/lean4:v4.36.0",
+                                    tc_ref,
                                     lp_ref,
                                     env_ref,
                                     bin_ref,

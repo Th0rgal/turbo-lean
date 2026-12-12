@@ -6640,6 +6640,11 @@ for raw in sys.stdin:
         // scenario) single-module runs answer a clean audit reply. Counts the
         // subprocess runs the ladder makes.
         use std::os::unix::fs::PermissionsExt;
+        // The stub's failed exits land in the process-wide child-exit ledger, which other
+        // tests assert on: hold the shared lock like the other ledger tests.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_cap_bisect_{}_{}",
             std::process::id(),
@@ -6722,8 +6727,7 @@ for raw in sys.stdin:
                 calls = calls.display(),
                 single_arm = single_arm,
             );
-            fs::write(&stub_path, script).unwrap();
-            fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+            install_test_worker(&stub_path, &script);
         };
         let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
@@ -6799,6 +6803,11 @@ for raw in sys.stdin:
     #[cfg(unix)]
     fn test_whole_batch_attribution_skips_unrelated_leaf_failures() {
         use std::os::unix::fs::PermissionsExt;
+        // The stub's failed exits land in the process-wide child-exit ledger, which other
+        // tests assert on: hold the shared lock like the other ledger tests.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_cap_leaf_{}_{}",
             std::process::id(),
@@ -6868,8 +6877,7 @@ for raw in sys.stdin:
         // a single-module run fails with a plain kernel rejection (no allocation
         // wording, no JSON reply).
         let script = "#!/bin/sh\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo \"kernel rejected declaration Stub.bad\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
-        fs::write(&stub_path, script).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        install_test_worker(&stub_path, &script);
         let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
             .map(|s| s.to_string())
@@ -6988,8 +6996,7 @@ for raw in sys.stdin:
         // cap-shaped); the 2-module halves and the singles die under the applied cap
         // with the allocation signature.
         let script = "#!/bin/sh\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" -ge 3 ]; then\n  echo \"stub reader: outer batch died for a non-allocation reason\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
-        fs::write(&stub_path, script).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        install_test_worker(&stub_path, &script);
         let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
             .map(|s| s.to_string())
@@ -9359,7 +9366,6 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         log: &Path,
         kill_closure_marker: &Path,
     ) {
-        use std::os::unix::fs::PermissionsExt;
         let worker =
             ensure_zygote_binary_at(store_root, &cfg.lean_bin, &build_auditor_bootstrap_env(cfg))
                 .expect("prepare zygote worker");
@@ -9380,8 +9386,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             marker = kill_closure_marker.display(),
             real = real.display()
         );
-        fs::write(&worker, script).unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        install_test_worker(&worker, &script);
         // A fork that raced the write can hold the shim open for writing until it execs. Run one
         // unlogged probe until it starts, so the first real invocation cannot fail with ETXTBSY.
         for attempt in 0u32.. {

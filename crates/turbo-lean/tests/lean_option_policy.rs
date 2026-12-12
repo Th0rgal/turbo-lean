@@ -582,22 +582,22 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("turbo_zygote_")
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("turbo_zygote_") && !name.contains('.')
         })
         .unwrap();
     let real = dir.join("real-auditor");
     fs::copy(&worker, &real).unwrap();
     let wrapper = dir.join("unavailable-worker");
-    fs::write(
-        &wrapper,
-        "#!/bin/sh\ncase \"$1\" in --*) exec \"$TURBO_LEAN_TEST_REAL_AUDITOR\" \"$@\" ;; esac\nwhile IFS= read -r _request; do\n  printf '\\n[TurboLean.ZygoteWorker] reply\\n' >&2\n  echo '{\"ok\":false,\"import_ok\":false,\"env_cache_hit\":false,\"import_us\":0,\"elab_us\":0,\"errors\":[\"import unavailable\"]}'\ndone\n",
-    )
-    .unwrap();
+    let script = "#!/bin/sh\ncase \"$1\" in --*) exec \"$TURBO_LEAN_TEST_REAL_AUDITOR\" \"$@\" ;; esac\nwhile IFS= read -r _request; do\n  printf '\\n[TurboLean.ZygoteWorker] reply\\n' >&2\n  echo '{\"ok\":false,\"import_ok\":false,\"env_cache_hit\":false,\"import_us\":0,\"elab_us\":0,\"errors\":[\"import unavailable\"]}'\ndone\n";
+    fs::write(&wrapper, script).unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::rename(wrapper, worker).unwrap();
+    fs::rename(wrapper, &worker).unwrap();
+    // Sealed like a real build, so turbo-lean runs the wrapper instead of rebuilding.
+    let mut seal = worker.into_os_string();
+    seal.push(".blake3");
+    fs::write(&seal, blake3::hash(script.as_bytes()).to_hex().as_str()).unwrap();
+    fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
     let (server, addr) = start_option_server(&dir, Some(&real));
     let good = post(
         &addr,

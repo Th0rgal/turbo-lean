@@ -910,6 +910,22 @@ fn main() {
     assert_eq!(build_epoch.len(), 64);
     println!("cargo:rustc-env=TURBO_LEAN_BUILD_EPOCH={build_epoch}");
 
+    // The zygote worker cache key hashes its embedded Lean sources at runtime; this digest
+    // covers the Rust side of its build: the module manifest and the compile/link recipe,
+    // which all live in `zygote/worker.rs`. Unrelated CLI edits must not rebuild the worker.
+    let mut recipe_hasher = blake3::Hasher::new();
+    recipe_hasher.update(b"turbo-zygote-recipe:v1\0");
+    hash_epoch_file(
+        &mut recipe_hasher,
+        "src/zygote/worker.rs",
+        &manifest_dir.join("src/zygote/worker.rs"),
+        true,
+    );
+    println!(
+        "cargo:rustc-env=TURBO_LEAN_ZYGOTE_RECIPE_DIGEST={}",
+        recipe_hasher.finalize().to_hex()
+    );
+
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=turbo_spec_cabi");
 

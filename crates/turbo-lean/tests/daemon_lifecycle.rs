@@ -55,6 +55,45 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Replace the cached worker binary `path` with `script` (a new inode, never the shared one)
+/// and seal it the way a real build does, so turbo-lean runs it instead of rebuilding.
+fn install_worker_shim(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = path.with_extension("shim_tmp");
+    fs::write(&tmp, script).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(&tmp, path).unwrap();
+    let mut seal = path.as_os_str().to_os_string();
+    seal.push(".blake3");
+    fs::write(&seal, blake3::hash(script.as_bytes()).to_hex().as_str()).unwrap();
+    fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// `cmd` run under `umask <mask>` (through `sh`), with the same environment and directory.
+fn with_umask(cmd: &Command, mask: &str) -> Command {
+    let mut wrapped = Command::new("sh");
+    wrapped
+        .arg("-c")
+        .arg(format!("umask {mask}; exec \"$0\" \"$@\""))
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => wrapped.env(key, value),
+            None => wrapped.env_remove(key),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    wrapped
+}
+
+/// A cached worker binary (`turbo_zygote_<key>`, not its seal or a renamed copy).
+fn is_worker_bin(name: &str) -> bool {
+    name.starts_with("turbo_zygote_") && !name.contains('.')
+}
+
 #[test]
 fn child_wait_deadline_kills_and_reaps() {
     let mut child = ChildGuard(Command::new("sleep").arg("30").spawn().unwrap());
@@ -84,6 +123,11 @@ impl Fixture {
         let staging = Path::new("/dev/shm").join(format!("turbo-lifecycle-{tag}"));
         fs::create_dir_all(root.join("home")).unwrap();
         fs::create_dir_all(&staging).unwrap();
+        // Private whatever the umask: turbo-lean refuses a group/other-writable staging dir.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             root.join("lakefile.toml"),
@@ -519,7 +563,6 @@ fn expiry_boundary_checks_succeed_smoke() {
 
 #[test]
 fn unavailable_zygote_fallback_obeys_check_timeout_and_reaps_lean() {
-    use std::os::unix::fs::PermissionsExt;
     let _serial = LIFECYCLE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -541,26 +584,26 @@ fn unavailable_zygote_fallback_obeys_check_timeout_and_reaps_lean() {
         .flatten()
         .collect();
     for entry in bins {
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("turbo_zygote_")
-        {
-            let tmp = entry.path().with_extension("replacement");
+        if is_worker_bin(&entry.file_name().to_string_lossy()) {
             // Only the worker protocol is unavailable: trusted `.olean` reader modes
             // (identity readout, audits) still run the real binary.
             let real = entry.path().with_extension("real");
             fs::rename(entry.path(), &real).unwrap();
-            fs::write(&tmp, format!(r#"#!/bin/sh
+            install_worker_shim(
+                &entry.path(),
+                &format!(
+                    r#"#!/bin/sh
 case "$1" in --*) exec '{}' "$@";; esac
 while IFS= read -r request; do
   echo unavailable >> '{}'
   printf '\n[TurboLean.ZygoteWorker] reply\n' >&2
   echo '{{"ok":false,"import_ok":false,"env_cache_hit":false,"import_us":0,"elab_us":0,"errors":["import unavailable"]}}'
 done
-"#, real.display(), marker.display())).unwrap();
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::rename(tmp, entry.path()).unwrap();
+"#,
+                    real.display(),
+                    marker.display()
+                ),
+            );
             replaced += 1;
         }
     }
@@ -845,19 +888,11 @@ fn crashed_zygote_worker_fails_closed_without_stock_lean_fallback() {
         let mut n = 0;
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("turbo_zygote_")
-                {
-                    let tmp = entry.path().with_extension("crash_replacement");
-                    fs::write(
-                        &tmp,
-                        format!("#!/bin/sh\necho crash >> '{}'\nexit 1\n", marker.display()),
-                    )
-                    .unwrap();
-                    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
-                    fs::rename(tmp, entry.path()).unwrap();
+                if is_worker_bin(&entry.file_name().to_string_lossy()) {
+                    install_worker_shim(
+                        &entry.path(),
+                        &format!("#!/bin/sh\necho crash >> '{}'\nexit 1\n", marker.display()),
+                    );
                     n += 1;
                 }
             }
@@ -1070,7 +1105,6 @@ fn crashed_zygote_worker_fails_closed_without_stock_lean_fallback() {
 
 #[test]
 fn decl_identity_probe_and_reader_share_timeout_budget() {
-    use std::os::unix::fs::PermissionsExt;
     let _serial = LIFECYCLE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1119,20 +1153,16 @@ fn decl_identity_probe_and_reader_share_timeout_budget() {
         .collect();
     for entry in bins {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("turbo_zygote_") && entry.path().is_file() {
+        if is_worker_bin(&name) && entry.path().is_file() {
             let real = entry.path().with_extension("real_id");
             fs::rename(entry.path(), &real).unwrap();
-            let tmp = entry.path().with_extension("wrap_id");
-            fs::write(
-                &tmp,
-                format!(
+            install_worker_shim(
+                &entry.path(),
+                &format!(
                     "#!/bin/sh\nif [ \"$1\" = \"--decl-identity\" ]; then sleep 30; exit 1; fi\nexec '{}' \"$@\"\n",
                     real.display()
                 ),
-            )
-            .unwrap();
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::rename(tmp, entry.path()).unwrap();
+            );
             wrapped += 1;
         }
     }
@@ -1169,25 +1199,150 @@ fn decl_identity_probe_and_reader_share_timeout_budget() {
 fn call_mcp(
     f: &Fixture,
     arguments: serde_json::Value,
-    configure: impl FnOnce(&mut Command),
+    configure: impl Fn(&mut Command),
 ) -> serde_json::Value {
     let input = f.root.join("mcp-input.jsonl");
     fs::write(&input, format!("{}\n", serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "turbo_audit_spec", "arguments": arguments}}))).unwrap();
-    let mut cmd = f.command();
-    cmd.arg("mcp").stdin(fs::File::open(input).unwrap());
-    configure(&mut cmd);
-    let output = f.run(cmd);
+    // A cold proof worker answers "retry shortly" after 30 s; retry like an agent would.
+    for _ in 0..10 {
+        let mut cmd = f.command();
+        cmd.arg("mcp").stdin(fs::File::open(&input).unwrap());
+        configure(&mut cmd);
+        let output = f.run(cmd);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        // The log also holds the server's stderr (e.g. proof worker build progress).
+        let reply = output
+            .stdout
+            .split(|b| *b == b'\n')
+            .find(|line| line.starts_with(b"{"))
+            .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&output.stdout)));
+        let rpc: serde_json::Value = serde_json::from_slice(reply).unwrap();
+        let text = rpc
+            .pointer("/result/content/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("{rpc}"));
+        if !text.starts_with("TurboLean is compiling its proof worker") {
+            return serde_json::from_str(text).unwrap();
+        }
+        assert_eq!(rpc["result"]["isError"], true, "{rpc}");
+    }
+    panic!("the proof worker never finished building");
+}
+
+/// `setup` starts the one-time proof worker build in a detached process and returns at once
+/// (all under umask 002); `doctor` reports it; a check arriving meanwhile waits for that build outside its
+/// `--timeout` budget (shorter than the build) and succeeds, and the worker ends up built.
+#[test]
+fn setup_starts_detached_worker_build_that_check_and_doctor_see() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = LIFECYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    // A private TMPDIR and CAS: no shared worker binary to reuse, so the build is cold.
+    let tmp = f.root.join("tmp");
+    fs::create_dir(&tmp).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    // Ubuntu's default umask (user-private groups): the worker, its seal and the stores must
+    // still be accepted as private.
+    let cmd = |args: &[&str]| {
+        let mut cmd = f.command();
+        cmd.env("TMPDIR", &tmp).args(args);
+        with_umask(&cmd, "002")
+    };
+    let worker_status = || {
+        let out = cmd(&["doctor", "--json", "--project-dir", "."])
+            .output()
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stdout)));
+        let checks = doc["checks"].as_array().cloned().unwrap_or_default();
+        let worker = checks.iter().find(|c| c["name"] == "proof_worker");
+        worker.unwrap_or_else(|| panic!("{doc}"))["detail"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(worker_status().starts_with("not built yet"));
+    let wait_status = |prefix: &str| {
+        let start = Instant::now();
+        loop {
+            let status = worker_status();
+            if status.starts_with(prefix) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{status}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+
+    let started = Instant::now();
+    let setup = f.run(cmd(&[
+        "setup",
+        "--agent",
+        "claude",
+        "--scope",
+        "project",
+        "--project-dir",
+        ".",
+    ]));
+    let setup_took = started.elapsed();
+    let setup_out = String::from_utf8_lossy(&setup.stdout);
+    assert!(setup.status.success(), "{setup_out}");
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        setup_out.contains("Proof worker: building in the background for leanprover/lean4:v4.36.0"),
+        "{setup_out}"
     );
-    let rpc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let text = rpc
-        .pointer("/result/content/0/text")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("{rpc}"));
-    serde_json::from_str(text).unwrap()
+    assert!(
+        setup_took < Duration::from_secs(5),
+        "setup waited for the build: {setup_took:?}"
+    );
+    evidence(format!("setup returned in {setup_took:?}"));
+
+    wait_status("building for leanprover/lean4:v4.36.0");
+    let started = Instant::now();
+    let check = f.run(cmd(&[
+        "check",
+        "Quick.lean",
+        "--project-dir",
+        ".",
+        "--json",
+        "--timeout",
+        "30",
+    ]));
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(check.status.success(), "{check_out}");
+    assert!(
+        check_out.contains("waiting for the proof worker build"),
+        "{check_out}"
+    );
+    assert!(
+        !check_out.contains("building the proof worker"),
+        "{check_out}"
+    );
+    evidence(format!(
+        "check --timeout 30 during the background build: {:?}",
+        started.elapsed()
+    ));
+
+    assert!(worker_status().starts_with("built for leanprover/lean4:v4.36.0"));
+    let log = fs::read_to_string(f.root.join("cas/fastcheck_bins/prewarm.log")).unwrap();
+    assert!(log.contains("turbo-lean: proof worker ready"), "{log}");
+    let again = f.run(cmd(&[
+        "setup",
+        "--agent",
+        "claude",
+        "--scope",
+        "project",
+        "--project-dir",
+        ".",
+    ]));
+    assert!(String::from_utf8_lossy(&again.stdout).contains("Proof worker: already built"));
+    f.stop();
 }
 
 #[test]
