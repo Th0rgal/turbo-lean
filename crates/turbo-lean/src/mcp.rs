@@ -3300,6 +3300,7 @@ pub fn execute_mcp_try_candidates_with_prior_goals(
                         &[shard.rooted_name()],
                         timeout_ms,
                         &exec_env.lean_args,
+                        None,
                     ) {
                         Ok(r) => r,
                         Err(e) => {
@@ -3792,6 +3793,7 @@ pub fn execute_mcp_auto_close(
                     &[shard.rooted_name()],
                     timeout_ms,
                     &exec_env.lean_args,
+                    None,
                 ) {
                     Ok(r) => r,
                     Err(e) => {

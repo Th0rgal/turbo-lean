@@ -10695,6 +10695,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 &[],
                 &[],
                 false,
+                None,
             )
             .expect("live ZygoteWorker race_candidates wire round-trip");
             assert!(rep.ok, "race_candidates cap={cap} must succeed: {rep:?}");
@@ -11123,4 +11124,377 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
         let _ = fs::remove_dir_all(&tmp_root);
         Ok(())
+    }
+
+    /// A trusted request keys exactly as it did before sandboxed workers existed, and a sandboxed
+    /// one adds the canonical project root, so two projects never share a sandboxed worker.
+    #[test]
+    fn test_sandbox_pool_tag_leaves_trusted_keys_unchanged() {
+        let root = std::env::temp_dir().join(format!("turbo_sandbox_tag_{}", next_tmp_id()));
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let spec = |dir: &Path| UntrustedSandboxSpec {
+            project_dir: dir.to_path_buf(),
+        };
+        assert_eq!(sandbox_pool_tag(None), "");
+        let tag = sandbox_pool_tag(Some(&spec(&root)));
+        assert!(tag.starts_with("#sandbox="), "{tag}");
+        assert_ne!(tag, sandbox_pool_tag(Some(&spec(&other))));
+        assert_eq!(sandbox_pool_tag(Some(&spec(&other.join("..")))), tag);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Host ids of the processes that carry `needle` as one argument of their command line.
+    #[cfg(target_os = "linux")]
+    fn processes_with_arg(needle: &str) -> Vec<u32> {
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+                let cmdline = fs::read(entry.path().join("cmdline")).ok()?;
+                let found = cmdline.split(|b| *b == 0).any(|arg| arg == needle.as_bytes());
+                found.then_some(pid)
+            })
+            .collect()
+    }
+
+    /// Whether every process that carries `needle` as an argument is gone within ten seconds.
+    #[cfg(target_os = "linux")]
+    fn processes_with_arg_gone(needle: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !processes_with_arg(needle).is_empty() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A process of the host's table: its id, its state letter and its command line.
+    #[cfg(target_os = "linux")]
+    struct TableProcess {
+        pid: u32,
+        state: char,
+        args: Vec<Vec<u8>>,
+    }
+
+    /// The processes below `root`, children and their children and so on, as the host's `/proc`
+    /// shows them. A sandbox's processes are in it too, under host ids and with host parents, so
+    /// the tree under the `bwrap` the pool tracks is the sandbox's whole process tree. A process
+    /// whose command line cannot be read is listed with an empty one, so it stays in the tree.
+    #[cfg(target_os = "linux")]
+    fn descendants_of(root: u32) -> Vec<TableProcess> {
+        let table: Vec<(u32, u32, char)> = fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+                let stat = fs::read(entry.path().join("stat")).ok()?;
+                let stat = String::from_utf8_lossy(&stat);
+                // The command name comes first and may hold spaces, parentheses and bytes that are
+                // not UTF-8; the state and the parent id follow the last parenthesis.
+                let (_, rest) = stat.rsplit_once(") ")?;
+                let mut fields = rest.split(' ');
+                let state = fields.next()?.chars().next()?;
+                let parent = fields.next()?.parse().ok()?;
+                Some((pid, parent, state))
+            })
+            .collect();
+        let mut tree = vec![root];
+        let mut next = 0;
+        while next < tree.len() {
+            let parent = tree[next];
+            next += 1;
+            for (pid, _, _) in table.iter().filter(|(_, ppid, _)| *ppid == parent) {
+                if !tree.contains(pid) {
+                    tree.push(*pid);
+                }
+            }
+        }
+        tree.into_iter()
+            .skip(1)
+            .filter_map(|pid| {
+                let state = table.iter().find(|(id, _, _)| *id == pid)?.2;
+                let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let args = cmdline.split(|b| *b == 0).map(<[u8]>::to_vec).collect();
+                Some(TableProcess { pid, state, args })
+            })
+            .collect()
+    }
+
+    /// The tree as text, for a failure message: one `pid state command line` entry per process,
+    /// each command line cut at 120 characters.
+    #[cfg(target_os = "linux")]
+    fn describe_processes(processes: &[TableProcess]) -> String {
+        let one = |p: &TableProcess| {
+            let args: Vec<_> = p.args.iter().map(|a| String::from_utf8_lossy(a)).collect();
+            let line: String = args.join(" ").trim_end().chars().take(120).collect();
+            format!("{} {} {}", p.pid, p.state, line)
+        };
+        let all: Vec<_> = processes.iter().map(one).collect();
+        format!("[{}]", all.join("; "))
+    }
+
+    /// The ids of the processes below `root` that carry `needle` as an argument. A process that a
+    /// shard has just started shows its own command line only once its `exec` has run, and the
+    /// worker's reply does not wait for that, so this waits up to ten seconds for the first one.
+    #[cfg(target_os = "linux")]
+    fn wait_for_descendants_with_arg(root: u32, needle: &str) -> Vec<u32> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let found: Vec<u32> = descendants_of(root)
+                .into_iter()
+                .filter(|p| p.args.iter().any(|arg| arg == needle.as_bytes()))
+                .map(|p| p.pid)
+                .collect();
+            if !found.is_empty() || std::time::Instant::now() >= deadline {
+                return found;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A project for the sandbox tests, with a store of its own, the toolchain's `lean` and a
+    /// compiled `HostEffects`. `None`, after saying so, without a Lean toolchain or a working
+    /// `bwrap`.
+    #[cfg(target_os = "linux")]
+    fn open_sandbox_project(
+        tag: &str,
+    ) -> Option<(PathBuf, TurboStore, crate::check::UntrustedCutEnv)> {
+        let dir = std::env::temp_dir().join(format!("turbo_sandbox_{tag}_{}", next_tmp_id()));
+        let proj = dir.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        let store = TurboStore::open(Some(&dir.join("store"))).unwrap();
+        let resolve = || crate::check::UntrustedCutEnv::resolve(&proj, &proj.join("Probe.lean"));
+        let bwrap = crate::module_builder::probe_bwrap_sandbox(&proj);
+        let (Ok(first), Some(_)) = (resolve(), bwrap) else {
+            eprintln!("skipping the sandbox {tag} test: no Lean toolchain or no working bwrap");
+            let _ = fs::remove_dir_all(&dir);
+            return None;
+        };
+        // The project's search path names its library directory once `HostEffects` is in it.
+        crate::pack::tests::compile_host_effects(&proj, &first.lean_bin, &first.env_vars);
+        let env = resolve().unwrap();
+        ensure_zygote_binary(&store, &env.lean_bin, &env.env_vars).expect("prepare test worker");
+        Some((dir, store, env))
+    }
+
+    /// The worker of an untrusted replay is a `bwrap` process with a pool entry of its own: a
+    /// trusted request with the same inputs is served by another worker, which sees the host
+    /// environment, and a descriptor the host holds open, that the sandboxed one is cleared of.
+    /// What a shard starts inside the sandbox goes with the worker's entry, so a process it spawns
+    /// cannot outlive it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_sandboxed_worker_has_its_own_pool_entry_and_takes_its_sandbox_with_it() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((dir, store, env)) = open_sandbox_project("pool") else {
+            return;
+        };
+        let proj = dir.join("proj");
+        // A policy tag of this test's own keeps its pool entries apart from every other test's.
+        let policy_tag = format!("SandboxPool{}", next_tmp_id());
+        let mut env_vars = env.env_vars.clone();
+        env_vars.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let var = format!("TURBO_LEAN_SANDBOX_PROBE_{}", next_tmp_id());
+        let _var = EnvVarGuard::set(&var, "visible");
+        let spec = UntrustedSandboxSpec {
+            project_dir: proj.clone(),
+        };
+        let audit = |sandbox: Option<&UntrustedSandboxSpec>, source: &str, decl: &str| {
+            eval_with_zygote_pool_for_target_axiom_audit(
+                &store,
+                &env.toolchain,
+                "",
+                &env_vars,
+                &env.lean_bin,
+                source,
+                &[decl.to_string()],
+                None,
+                &[],
+                sandbox,
+            )
+            .unwrap()
+        };
+
+        // The `bwrap` of a worker binds the project and enters it, so the canonical project root is
+        // one of its arguments, and no other sandbox of this test is up before its first request.
+        let proj_arg = fs::canonicalize(&proj).unwrap().display().to_string();
+        assert!(processes_with_arg(&proj_arg).is_empty());
+
+        // A shard succeeds exactly when the planted variable is in its worker's environment, or
+        // when the descriptor of a host file left open without close-on-exec is in its table.
+        let secret = dir.join("secret.txt");
+        fs::write(&secret, "host bytes").unwrap();
+        let leaked = fs::File::open(&secret).unwrap();
+        let leaked_fd = std::os::unix::io::AsRawFd::as_raw_fd(&leaked);
+        unsafe {
+            let flags = libc::fcntl(leaked_fd, libc::F_GETFD);
+            assert!(flags >= 0 && libc::fcntl(leaked_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == 0);
+        }
+        let shard = |name: &str, tactic: String| {
+            format!("import HostEffects\ntheorem {name} : True := by\n  {tactic}\n  trivial\n")
+        };
+        let echo = shard("echo_env", format!("host_env {var:?} \"visible\""));
+        let sandboxed = audit(Some(&spec), &echo, "echo_env");
+        let errors = sandboxed.errors.join("\n");
+        assert!(!sandboxed.ok && errors.contains("not visible"), "{sandboxed:?}");
+        let trusted = audit(None, &echo, "echo_env");
+        assert!(trusted.import_ok && trusted.ok, "{trusted:?}");
+        let leak = shard("leak_fd", format!("host_read \"/proc/self/fd/{leaked_fd}\""));
+        let trusted = audit(None, &leak, "leak_fd");
+        assert!(trusted.import_ok && trusted.ok, "{trusted:?}");
+        let sandboxed = audit(Some(&spec), &leak, "leak_fd");
+        assert!(sandboxed.import_ok && !sandboxed.ok, "{sandboxed:?}");
+
+        // A last shard succeeds and starts a process that would run for a day. Its token is this
+        // test's own: the death test's is `86400.<pid>`, and a plain `cargo test` runs both in one
+        // process.
+        let token = format!("86399.{}", std::process::id());
+        let spawn = shard("spawn_sleeper", format!("host_spawn {token:?}"));
+        let spawned = audit(Some(&spec), &spawn, "spawn_sleeper");
+        assert!(spawned.import_ok && spawned.ok, "{spawned:?}");
+        // The worker stays pooled, and the search by project root finds its sandbox.
+        assert!(!processes_with_arg(&proj_arg).is_empty(), "the search finds no live sandbox");
+
+        // Two pool entries, one worker each: the keys differ by the sandbox suffix alone, and only
+        // the sandboxed worker is a `bwrap` process.
+        let entries = || -> Vec<((String, String, String), Vec<u32>)> {
+            let pool = ZYGOTE_POOL.get().unwrap().lock().unwrap();
+            let ours = pool.iter().filter(|(key, _)| key.0.contains(&policy_tag));
+            ours.map(|(key, workers)| (key.clone(), workers.iter().map(|w| w.pid()).collect()))
+                .collect()
+        };
+        let pooled = entries();
+        assert_eq!(pooled.len(), 2, "{pooled:?}");
+        let (sandboxed_entry, trusted_entry): (Vec<_>, Vec<_>) = pooled
+            .iter()
+            .partition(|(key, _)| key.2.contains("#sandbox="));
+        assert_eq!((sandboxed_entry.len(), trusted_entry.len()), (1, 1), "{pooled:?}");
+        let ((sandbox_key, sandbox_pids), (trusted_key, trusted_pids)) =
+            (sandboxed_entry[0], trusted_entry[0]);
+        assert_eq!((sandbox_pids.len(), trusted_pids.len()), (1, 1), "{pooled:?}");
+        assert_eq!(
+            sandbox_key.2,
+            format!("{}{}", trusted_key.2, sandbox_pool_tag(Some(&spec)))
+        );
+        let program = |pid: u32| {
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+            let first = cmdline.split(|b| *b == 0).next().unwrap_or_default();
+            PathBuf::from(String::from_utf8_lossy(first).into_owned())
+        };
+        let is_bwrap = |pid: u32| program(pid).file_name().is_some_and(|name| name == "bwrap");
+        assert!(is_bwrap(sandbox_pids[0]), "{:?}", program(sandbox_pids[0]));
+        assert!(!is_bwrap(trusted_pids[0]), "{:?}", program(trusted_pids[0]));
+
+        // The shard's process is in the sandbox's process tree while the worker is pooled, and
+        // gone, with the tree, once its entry is dropped. The tree is the one under the `bwrap` the
+        // pool tracks, and the shard's process is the one in it that carries the token this test
+        // minted; the finder waits for it, since it shows the token only after its `exec`.
+        let sleepers = wait_for_descendants_with_arg(sandbox_pids[0], &token);
+        assert_eq!(
+            sleepers.len(),
+            1,
+            "the shard's process must be in the sandbox to be reaped; the sandbox holds {}, \
+             and the host's table has {:?} with the token",
+            describe_processes(&descendants_of(sandbox_pids[0])),
+            processes_with_arg(&token)
+        );
+        assert!(owned_process_alive(sleepers[0]));
+        let tree: Vec<u32> = std::iter::once(sandbox_pids[0])
+            .chain(descendants_of(sandbox_pids[0]).into_iter().map(|p| p.pid))
+            .collect();
+        let removed = ZYGOTE_POOL.get().unwrap().lock().unwrap().remove(sandbox_key);
+        drop(removed);
+        let alive = || tree.iter().copied().any(owned_process_alive);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while alive() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive(), "the sandbox outlived its pool entry");
+        drop(ZYGOTE_POOL.get().unwrap().lock().unwrap().remove(trusted_key));
+        drop(leaked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    const SANDBOX_DEATH_DIR_ENV: &str = "TURBO_TEST_SANDBOX_DEATH_DIR";
+    #[cfg(target_os = "linux")]
+    const SANDBOX_DEATH_TOKEN_ENV: &str = "TURBO_TEST_SANDBOX_DEATH_TOKEN";
+
+    /// A sandboxed worker does not outlive the process that pooled it: when that process dies,
+    /// `bwrap` takes the worker, and what its shard started, down with it. The host process is a
+    /// child (the test binary again, see `test_sandbox_death_child`) that is killed from here once
+    /// its worker is up.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_sandbox_dies_with_its_host_process() {
+        use crate::worktree_test_support::TestChild;
+        let Some((dir, store, _env)) = open_sandbox_project("death") else {
+            return;
+        };
+        drop(store);
+        let proj_arg = fs::canonicalize(dir.join("proj")).unwrap().display().to_string();
+        let token = format!("86400.{}", std::process::id());
+        let mut command = TestChild::command("zygote::tests::test_sandbox_death_child").unwrap();
+        command
+            .env(SANDBOX_DEATH_DIR_ENV, &dir)
+            .env(SANDBOX_DEATH_TOKEN_ENV, &token);
+        let mut child = TestChild::spawn(&mut command).unwrap();
+        child.wait_for(&dir.join("ready")).unwrap();
+        // The control: while its host process lives, the sandbox and the shard's process are there.
+        assert!(!processes_with_arg(&proj_arg).is_empty(), "no sandbox is up");
+        assert!(!processes_with_arg(&token).is_empty(), "the shard's process is not up");
+        drop(child);
+        assert!(processes_with_arg_gone(&proj_arg), "the sandbox outlived its host process");
+        assert!(processes_with_arg_gone(&token), "the shard's process outlived its host process");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The host process of `test_sandbox_dies_with_its_host_process`, a no-op in a normal sweep: it
+    /// pools a sandboxed worker whose shard starts a process that would run for a day, says so in
+    /// a `ready` file and waits to be killed.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_sandbox_death_child() {
+        let (Some(dir), Ok(token)) = (
+            std::env::var_os(SANDBOX_DEATH_DIR_ENV).map(PathBuf::from),
+            std::env::var(SANDBOX_DEATH_TOKEN_ENV),
+        ) else {
+            return;
+        };
+        let proj = dir.join("proj");
+        let store = TurboStore::open(Some(&dir.join("store"))).unwrap();
+        let env = crate::check::UntrustedCutEnv::resolve(&proj, &proj.join("Probe.lean")).unwrap();
+        ensure_zygote_binary(&store, &env.lean_bin, &env.env_vars).unwrap();
+        let spec = UntrustedSandboxSpec { project_dir: proj };
+        let source = format!(
+            "import HostEffects\ntheorem spawn_sleeper : True := by\n  host_spawn {token:?}\n  trivial\n"
+        );
+        let reply = eval_with_zygote_pool_for_target_axiom_audit(
+            &store,
+            &env.toolchain,
+            "",
+            &env.env_vars,
+            &env.lean_bin,
+            &source,
+            &["spawn_sleeper".to_string()],
+            None,
+            &[],
+            Some(&spec),
+        )
+        .unwrap();
+        assert!(reply.import_ok && reply.ok, "{reply:?}");
+        fs::write(dir.join("ready"), b"").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(120));
     }

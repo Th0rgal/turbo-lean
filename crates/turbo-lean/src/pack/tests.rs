@@ -121,6 +121,81 @@ pub(crate) fn session_fixture_root() -> &'static Path {
     .as_path()
 }
 
+/// A project module whose tactics each do one thing to the host while they elaborate: read a path,
+/// look for an entry in a directory, write a path, look at the process table, open a TCP
+/// connection, start a process, read an environment variable. It stands for the project elaborators
+/// a shard can call once the prefix imports them; they run in the worker from the module's compiled
+/// IR, which `run_tac` cannot (the worker's environment cannot compile a new definition). The
+/// connection is made by a child process: Lean's own socket promises never resolve in the worker.
+///
+/// `host_list` succeeds only when the directory shows the named entry. A directory that exists in
+/// the sandbox still shows none of the host's entries: the sandbox has the path to each of its
+/// mounts, so a directory above one (a home directory above the toolchain, say) lists without
+/// error, and a bare listing would say nothing about whether the host's contents are visible.
+/// `host_spawn` fails the shard when its process has already exited, so that a process that never
+/// started is named by the shard's own error.
+pub(crate) const HOST_EFFECTS_LEAN: &str = r#"import Lean
+open Lean Elab Tactic
+
+elab "host_read " path:str : tactic => do
+  let _ ← IO.FS.readFile path.getString
+  pure ()
+
+elab "host_list " path:str entry:str : tactic => do
+  let entries ← System.FilePath.readDir path.getString
+  unless entries.any (·.fileName == entry.getString) do
+    throwError "the directory shows no entry {entry.getString}"
+
+elab "host_write " path:str : tactic =>
+  IO.FS.writeFile path.getString "x"
+
+elab "host_pid1 " bwrap:str : tactic => do
+  if (← IO.FS.readFile "/proc/1/cmdline").startsWith bwrap.getString then
+    throwError "pid 1 is the sandbox"
+
+elab "host_connect " port:num : tactic => do
+  let child ← IO.Process.spawn { cmd := "bash", args := #["-c", s!"exec 3<>/dev/tcp/127.0.0.1/{port.getNat}"], stdin := .null, stdout := .null, stderr := .null }
+  if (← child.wait) != 0 then
+    throwError "the connection failed"
+
+elab "host_spawn " seconds:str : tactic => do
+  let child ← IO.Process.spawn { cmd := "sleep", args := #[seconds.getString], stdin := .null, stdout := .null, stderr := .null }
+  IO.sleep 200
+  match (← child.tryWait) with
+  | some code => throwError "the process exited with code {code}"
+  | none => pure ()
+
+elab "host_env " name:str value:str : tactic => do
+  unless (← IO.getEnv name.getString) == some value.getString do
+    throwError "the variable is not visible"
+
+elab "host_nothing" : tactic => pure ()
+"#;
+
+/// Compiles [`HOST_EFFECTS_LEAN`] as the module `HostEffects` into the library directory of the
+/// project at `proj`, where the project's own search path finds it.
+pub(crate) fn compile_host_effects(
+    proj: &Path,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+) {
+    let lib = proj.join(".lake/build/lib/lean");
+    fs::create_dir_all(&lib).unwrap();
+    let source = proj.join("HostEffects.lean");
+    fs::write(&source, HOST_EFFECTS_LEAN).unwrap();
+    let built = std::process::Command::new(lean_bin)
+        .envs(env_vars)
+        .arg(&source)
+        .arg("-R")
+        .arg(proj)
+        .arg("-o")
+        .arg(lib.join("HostEffects.olean"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(built.status.success(), "compiling HostEffects: {stderr}");
+}
+
 struct ScopedEnvClear(&'static [&'static str]);
 impl Drop for ScopedEnvClear {
     fn drop(&mut self) {

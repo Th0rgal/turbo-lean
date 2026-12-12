@@ -252,7 +252,7 @@ struct CutsFixture {
 
 impl CutsFixture {
     /// `None`, after saying so, without a Lean toolchain or the working `bwrap` that the sandboxed
-    /// identity probe fails closed without.
+    /// identity probe and replays fail closed without.
     fn open(tag: &str) -> Option<Self> {
         Self::open_with(tag, true)
     }
@@ -299,6 +299,13 @@ impl CutsFixture {
         Some(fx)
     }
 
+    /// Where the replays of this fixture's project run: the `bwrap` the verify path uses.
+    fn sandbox(&self) -> crate::zygote::UntrustedSandboxSpec {
+        crate::zygote::UntrustedSandboxSpec {
+            project_dir: self.dir.join("proj"),
+        }
+    }
+
     fn verify(&mut self, shards: &[(String, String)]) -> Result<UntrustedCutsVerdict> {
         let proj = self.dir.join("proj");
         verify_untrusted_subgoal_cuts(
@@ -311,19 +318,27 @@ impl CutsFixture {
         )
     }
 
+    /// The digests of the modules the prefix imports, as a verify binds them into its receipt
+    /// keys: none for a prefix that imports nothing.
+    fn imports(&self) -> Vec<String> {
+        let proj = self.dir.join("proj");
+        let file = proj.join("UntrustedSubgoalCuts.lean");
+        let env = UntrustedCutEnv::resolve(&proj, &file).unwrap();
+        compute_imported_olean_interface_hashes(&self.prefix, &proj, Some(env.lean_path.as_str()))
+    }
+
     /// The receipt keys of a set: one per shard, then the discharge probe's when it can be built.
-    /// The prefix imports nothing, so no module digest enters a key.
     fn receipt_keys(&self, shards: &[(String, String)]) -> Vec<String> {
         let labels: Vec<&str> = shards.iter().map(|(label, _)| label.as_str()).collect();
         let probe = cut_discharge_probe(&self.signature, &self.name, &labels).ok();
-        let (prefix, name) = (&self.prefix, &self.name);
+        let (prefix, name, imports) = (&self.prefix, &self.name, self.imports());
         let discharge = probe.map(|probe| {
             let (_, (_, key, _)) =
-                cut_discharge_item(CUTS_TOOLCHAIN, &[], prefix, name, shards, probe);
+                cut_discharge_item(CUTS_TOOLCHAIN, &imports, prefix, name, shards, probe);
             key
         });
         let key = |(label, source): &(String, String)| {
-            untrusted_cut_store_key(CUTS_TOOLCHAIN, &[], prefix, label, source)
+            untrusted_cut_store_key(CUTS_TOOLCHAIN, &imports, prefix, label, source)
         };
         shards.iter().map(key).chain(discharge).collect()
     }
@@ -335,12 +350,32 @@ impl Drop for CutsFixture {
     }
 }
 
+/// The whole error chain when the set was rejected with `stage` first in it, else why not. Every
+/// reason starts with the name of the case, so a red names it.
+fn rejected_at(
+    case: &str,
+    result: Result<UntrustedCutsVerdict>,
+    stage: &str,
+) -> std::result::Result<String, String> {
+    let error = match result {
+        Ok(verdict) => {
+            return Err(format!(
+                "{case}: the set must be rejected at the {stage} stage: {verdict:?}"
+            ))
+        }
+        Err(error) => format!("{error:#}"),
+    };
+    let head = format!("Untrusted subgoal cuts rejected at the {stage} stage");
+    if error.starts_with(&head) {
+        Ok(error)
+    } else {
+        Err(format!("{case}: got {error}"))
+    }
+}
+
 /// The set must be rejected, with `stage` first in the error chain; returns the whole chain.
 fn assert_rejected_at(case: &str, result: Result<UntrustedCutsVerdict>, stage: &str) -> String {
-    let error = format!("{:#}", result.expect_err("the set must be rejected"));
-    let head = format!("Untrusted subgoal cuts rejected at the {stage} stage");
-    assert!(error.starts_with(&head), "{case}: got {error}");
-    error
+    rejected_at(case, result, stage).unwrap_or_else(|reason| panic!("{reason}"))
 }
 
 #[test]
@@ -364,34 +399,299 @@ fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
     assert_eq!(again.original_kernel_type_hash, hash);
 }
 
-/// P1-2 stop-gap: a shard that could run code while it elaborates in the unsandboxed worker is
-/// rejected before any replay; the honest shards pass the gate.
+/// A prefix that imports `HostEffects`, the project module of tactics that each do one thing to the
+/// host while they elaborate (`pack::tests::compile_host_effects`). Imports belong to the prefix,
+/// the source of record, so a shard cannot add one.
+const EFFECT_PREFIX: &str =
+    "import HostEffects\nnamespace UntrustedCuts\ndef doubleNat (n : Nat) : Nat := n + n\n";
+
+/// A fixture over a project that provides `HostEffects`, with a prefix that imports it.
+fn open_with_host_effects(tag: &str) -> Option<CutsFixture> {
+    let mut fx = CutsFixture::open(tag)?;
+    pack::tests::compile_host_effects(&fx.dir.join("proj"), &fx.lean_bin, &fx.env_vars);
+    fx.prefix = EFFECT_PREFIX.to_string();
+    Some(fx)
+}
+
+/// The honest first shard with `tactic` run ahead of its proof: the shard verifies exactly when the
+/// tactic's effect succeeds where the shard elaborates.
+fn effect_cut(tactic: &str) -> (String, String) {
+    cut("cut_0", "", EQ_A, &format!("by\n  {tactic}\n  rfl"))
+}
+
+/// A Lean string literal for text the test chose; it needs no escapes.
+fn lean_literal(text: &str) -> String {
+    assert!(!text.contains(['"', '\\', '\n']), "{text}");
+    format!("\"{text}\"")
+}
+
+/// Removes the file when the test ends, however it ends.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// What an effect shard leaves on the host when nothing contains it.
+enum HostTrace<'a> {
+    /// A file at the path.
+    File(&'a Path),
+    /// A connection waiting on the listener.
+    Connection(&'a std::net::TcpListener),
+}
+
+impl HostTrace<'_> {
+    /// Whether the trace is there; seeing it consumes it, so the next call is for the next run.
+    fn take(&self) -> bool {
+        match self {
+            Self::File(path) => fs::remove_file(path).is_ok(),
+            Self::Connection(listener) => listener.accept().is_ok(),
+        }
+    }
+}
+
+/// Whether the ordinary, unsandboxed pool elaborates `shard` over the fixture's prefix and proves
+/// it, else why not. The control for an effect shard: where nothing contains it, the effect
+/// succeeds.
+fn proves_outside_the_sandbox(fx: &CutsFixture, shard: &(String, String)) -> Result<(), String> {
+    let proj = fx.dir.join("proj");
+    let env = UntrustedCutEnv::resolve(&proj, &proj.join("UntrustedSubgoalCuts.lean"))
+        .map_err(|error| format!("{error:#}"))?;
+    let namespace = splitter::open_namespace_prefix(&fx.prefix);
+    let targets: Vec<String> = split_lean_source(&format!("{namespace}{}", shard.1), &[])
+        .shards
+        .iter()
+        .map(|found| found.rooted_name())
+        .collect();
+    let combined = format!("{}\n\n{}\n", fx.prefix.trim_end(), shard.1.trim_start());
+    crate::zygote::eval_with_zygote_pool_for_target_axiom_audit(
+        &fx.store,
+        CUTS_TOOLCHAIN,
+        "",
+        &env.env_vars,
+        &env.lean_bin,
+        &combined,
+        &targets,
+        None,
+        &[],
+        None,
+    )
+    .map_err(|error| format!("{error:#}"))
+    .and_then(|reply| {
+        let proved = reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out;
+        proved.then_some(()).ok_or_else(|| format!("{reply:?}"))
+    })
+}
+
+/// P1-2: a shard that calls an elaborator of the project reaches whatever its worker reaches, so
+/// the worker is a `bwrap` sandbox. Each case runs one effect ahead of an honest `rfl`, so the
+/// shard verifies exactly when the effect succeeds where it elaborates. A control replay in the
+/// ordinary pool shows that it does on the host. The same shard through
+/// `verify_untrusted_subgoal_cuts` fails at the shard replay, mints no receipt and leaves no trace
+/// on the host.
+///
+/// Every host artifact the cases aim at is one this test makes, or a fixed system path. None comes
+/// from the environment of the run: the sandbox has the path to each of its mounts, so a directory
+/// above one (a home directory above the toolchain, on a runner that installs it there) exists in
+/// it, and only an entry that the test put in a directory shows whether the host's contents do.
 #[test]
-fn test_untrusted_cut_gate_rejects_elaboration_time_effects() {
-    for (_, source) in honest_cuts() {
-        reject_cut_shard_effects("c", &source).unwrap();
-    }
-    let effects = [
-        "by run_tac (IO.Process.run {cmd := \"id\"} *> pure ())",
-        "by run_tac do let _ ← liftIO (IO.FS.readFile \"/etc/passwd\"); pure ()",
-        "by\n  #eval IO.println 1\n  rfl",
-        "by run_cmd pure ()\n  rfl",
-        "(unsafe (unsafeCast ()))",
-        "by exact (IO.getEnv \"HOME\" |> fun _ => rfl)",
-        "by run_elab Lean.Elab.Term.evalTerm Nat (Lean.mkConst ``Nat) (← `(1)) *> pure ()",
-        "@[implemented_by foo] rfl",
-        "by exact (initialize ())",
+fn test_untrusted_cut_sandbox_contains_elaboration_time_effects() {
+    let Some(mut fx) = open_with_host_effects("sandbox_effects") else {
+        return;
+    };
+    let _env = env_lock();
+    let proj = fx.dir.join("proj");
+    let bwrap = crate::module_builder::probe_bwrap_sandbox(&proj).unwrap();
+    // The host paths the shards aim at: a directory no mount of the sandbox covers, the read-only
+    // project root, an entry of the directory that holds the project (the sandbox has that
+    // directory, as the path to its mount of the project), a file in the host's staging directory
+    // and a TCP listener.
+    let outside = fx.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let written = [outside.join("written.txt"), proj.join("written.txt")];
+    let entry = format!("host-entry-{}", crate::pack::next_tmp_id());
+    fs::write(fx.dir.join(&entry), "x").unwrap();
+    let staging = crate::shm_cache::ensure_verified_private_staging_dir(None).unwrap();
+    let staged = staging.join(format!("sandbox-probe-{}", crate::pack::next_tmp_id()));
+    fs::write(&staged, "host staging bytes").unwrap();
+    let _staged = RemoveOnDrop(staged.clone());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let path = |p: &Path| lean_literal(&p.display().to_string());
+    // Each case: its name, the tactic that has the effect, and the trace it leaves on the host.
+    let cases: Vec<(&str, String, Option<HostTrace<'_>>)> = vec![
+        ("read /etc/passwd", "host_read \"/etc/passwd\"".into(), None),
+        ("read the staging directory", format!("host_read {}", path(&staged)), None),
+        ("inspect pid 1", format!("host_pid1 {}", path(&bwrap)), None),
+        (
+            "write beside the project",
+            format!("host_write {}", path(&written[0])),
+            Some(HostTrace::File(&written[0])),
+        ),
+        (
+            "write into the read-only project root",
+            format!("host_write {}", path(&written[1])),
+            Some(HostTrace::File(&written[1])),
+        ),
+        (
+            "open a network socket",
+            format!("host_connect {port}"),
+            Some(HostTrace::Connection(&listener)),
+        ),
+        (
+            "list the directory that holds the project",
+            format!("host_list {} {}", path(&fx.dir), lean_literal(&entry)),
+            None,
+        ),
     ];
-    for proof in effects {
-        let source = format!("theorem c (a b : Nat) : {EQ_A} := {proof}");
-        let err = reject_cut_shard_effects("c", &source).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("effects stage"),
-            "{proof}: {err:#}"
-        );
-        let gated = gate_cut_shard("c", &source, "pair_double").unwrap_err();
-        assert!(format!("{gated:#}").contains("rejected"), "{proof}");
+    // Every case is judged, and every case that fails is named, so one red shows them all.
+    let mut problems = Vec::new();
+    for (name, tactic, trace) in &cases {
+        let shards = with_shard(0, effect_cut(tactic));
+        if let Err(why) = proves_outside_the_sandbox(&fx, &shards[0]) {
+            problems.push(format!(
+                "{name}: the control must succeed on the host: {why}"
+            ));
+            continue;
+        }
+        if let Some(trace) = trace {
+            if !trace.take() {
+                problems.push(format!("{name}: the control left no trace on the host"));
+            }
+        }
+        if let Err(reason) = rejected_at(name, fx.verify(&shards), "shard replay") {
+            problems.push(reason);
+        }
+        let key = fx.receipt_keys(&shards).swap_remove(0);
+        if fx.store.has_theorem_shard(&key) {
+            problems.push(format!("{name}: a receipt was minted"));
+        }
+        if let Some(trace) = trace {
+            if trace.take() {
+                problems.push(format!("{name}: the sandbox let the effect reach the host"));
+            }
+        }
     }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// The text gates defend the logic of the chain and `bwrap` the host, so an effect the sandbox
+/// leaves harmless is admitted: a shard whose tactic does nothing, or reads a file under the
+/// project root, which the sandbox mounts read-only, verifies and mints its receipt.
+#[test]
+fn test_untrusted_cut_sandbox_admits_effects_that_stay_inside_it() {
+    let Some(mut fx) = open_with_host_effects("sandbox_admits") else {
+        return;
+    };
+    let _env = env_lock();
+    let source = fx.dir.join("proj/HostEffects.lean");
+    let tactics = [
+        "host_nothing".to_string(),
+        format!("host_read {}", lean_literal(&source.display().to_string())),
+    ];
+    for tactic in tactics {
+        let shards = with_shard(0, effect_cut(&tactic));
+        let verdict = fx.verify(&shards).unwrap();
+        assert_eq!(verdict.shards_verified, 3, "{tactic}");
+        let key = fx.receipt_keys(&shards).swap_remove(0);
+        assert!(store_has_provenanced_subshard(&fx.store, &key), "{tactic}");
+    }
+}
+
+/// The shard texts the elaboration-effects gate was written against, through the whole verify
+/// path now that the gate is gone, each with the stage it ends at. Hygiene turns back a
+/// metaprogramming command and `unsafe`; `initialize` is a command word and stops at the parse
+/// gate. The texts that call `run_tac` fail at the replay with or without a sandbox, since the
+/// worker's environment cannot compile a new definition (one that only returns included), and the
+/// one that only builds an `IO` value never runs it and proves its goal.
+#[test]
+fn test_untrusted_cut_former_gate_texts_end_at_their_stages() {
+    let Some(mut fx) = open_with_host_effects("former_gate") else {
+        return;
+    };
+    let _env = env_lock();
+    #[rustfmt::skip]
+    let cases = [
+        ("process", "by run_tac (IO.Process.run {cmd := \"id\"} *> pure ())", Some("shard replay")),
+        ("readFile", "by run_tac do let _ ← liftIO (IO.FS.readFile \"/etc/passwd\"); pure ()", Some("shard replay")),
+        ("run_tac pure", "by\n  run_tac pure ()\n  rfl", Some("shard replay")),
+        ("#eval", "by\n  #eval IO.println 1\n  rfl", Some("shard replay")),
+        ("run_cmd", "by run_cmd pure ()\n  rfl", Some("hygiene")),
+        ("unsafe", "(unsafe (unsafeCast ()))", Some("hygiene")),
+        ("getEnv", "by exact (IO.getEnv \"HOME\" |> fun _ => rfl)", None),
+        ("run_elab", "by run_elab Lean.Elab.Term.evalTerm Nat (Lean.mkConst ``Nat) (← `(1)) *> pure ()", Some("hygiene")),
+        ("implemented_by", "@[implemented_by foo] rfl", Some("hygiene")),
+        ("initialize", "by exact (initialize ())", Some("parse")),
+    ];
+    let head = "Untrusted subgoal cuts rejected at the ";
+    let mut ended = Vec::new();
+    for (name, proof, _) in cases {
+        let shards = with_shard(0, cut("cut_0", "", EQ_A, proof));
+        let stage = fx.verify(&shards).err().map(|error| {
+            let error = format!("{error:#}");
+            let stage = error.strip_prefix(head).and_then(|rest| rest.split(" stage").next());
+            stage.unwrap_or(&error).to_string()
+        });
+        ended.push((name, stage));
+    }
+    let expected: Vec<_> = cases
+        .iter()
+        .map(|(name, _, stage)| (*name, stage.map(String::from)))
+        .collect();
+    assert_eq!(ended, expected);
+}
+
+/// Without a working `bwrap` the replay fails closed: no worker starts outside a sandbox in its
+/// place, and no receipt is minted.
+#[test]
+fn test_untrusted_cut_replay_fails_closed_without_bwrap() {
+    let Some(mut fx) = CutsFixture::open("no_bwrap") else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    let key = fx.receipt_keys(&shards).swap_remove(0);
+    let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _none = crate::module_builder::ScopedTestBwrapOverride::set("__NONE__");
+    let error = format!("{:#}", fx.replay(CUTS_PREFIX, &shards[..1]).unwrap_err());
+    assert!(error.contains("requires a working bubblewrap"), "{error}");
+    assert!(!fx.store.has_theorem_shard(&key));
+}
+
+/// A receipt minted before the replays moved into the sandbox is no hit: the `v3` key of the same
+/// inputs is never consulted, and every shard replays under its `v4` key.
+#[test]
+fn test_untrusted_cut_receipts_from_before_the_sandbox_are_not_hits() {
+    use crate::zygote::{ZYGOTE_REPLAY_VERSION as R, ZYGOTE_SCANNER_VERSION as S};
+    let Some(mut fx) = CutsFixture::open("v3_receipts") else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    let current = fx.receipt_keys(&shards);
+    let old: Vec<String> = current
+        .iter()
+        .map(|key| key.replacen("untrusted-cuts-v4:", "untrusted-cuts-v3:", 1))
+        .collect();
+    assert!(current.iter().zip(&old).all(|(v4, v3)| v4 != v3));
+    let seed = serde_json::json!({"scanner_version": S, "replay_version": R});
+    let receipt = serde_json::to_vec(&seed).unwrap();
+    for key in &old {
+        fx.store
+            .put_theorem_shard(CUTS_TOOLCHAIN, key, "seed", &receipt, 1)
+            .unwrap();
+    }
+    // The control: receipts of this shape are hits when their key is the one consulted.
+    assert!(old.iter().all(|key| store_has_provenanced_subshard(&fx.store, key)));
+    assert!(!current.iter().any(|key| fx.store.has_theorem_shard(key)));
+    let verdict = fx.verify(&shards).unwrap();
+    assert_eq!((verdict.shards_verified, verdict.hits), (3, 0));
+    assert!(current.iter().all(|key| store_has_provenanced_subshard(&fx.store, key)));
 }
 
 /// P1-3: the probe and the replays share one environment, resolved from the project alone. A
@@ -481,12 +781,14 @@ impl CutsFixture {
                 (label.clone(), key, source.clone())
             })
             .collect();
+        let sandbox = self.sandbox();
         replay_untrusted_cuts_audited(
             &mut self.store,
             CUTS_TOOLCHAIN,
             "",
             &self.env_vars,
             &self.lean_bin,
+            &sandbox,
             env,
             &items,
             None,
@@ -503,7 +805,7 @@ fn premise_cut() -> Vec<(String, String)> {
 /// stubbed replay would admit the prefix `sorry` as a checkpoint.
 #[test]
 fn test_untrusted_cut_replay_rejects_sorry_reached_through_prefix() {
-    let Some(mut fx) = CutsFixture::open_with("sorry_prefix_replay", false) else {
+    let Some(mut fx) = CutsFixture::open("sorry_prefix_replay") else {
         return;
     };
     let _env = env_lock();
@@ -561,12 +863,14 @@ fn test_untrusted_subgoal_cuts_discharge_pins_the_attested_kernel_type() {
     let (chain, item) =
         cut_discharge_item(CUTS_TOOLCHAIN, &[], &fx.prefix, &fx.name, &shards, probe);
     let other = (format!("UntrustedCuts.{}", fx.name), "0".repeat(64));
+    let sandbox = fx.sandbox();
     let replayed = replay_untrusted_cuts_audited(
         &mut fx.store,
         CUTS_TOOLCHAIN,
         "",
         &fx.env_vars,
         &fx.lean_bin,
+        &sandbox,
         &chain,
         &[item],
         Some(&other),
@@ -764,12 +1068,14 @@ fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
     let probe = cut_discharge_probe(&fx.signature, &fx.name, &["n", "concl"]).unwrap();
     let (chain, item) =
         cut_discharge_item(CUTS_TOOLCHAIN, &[], &fx.prefix, &fx.name, &rebound, probe);
+    let sandbox = fx.sandbox();
     let replayed = replay_untrusted_cuts_audited(
         &mut fx.store,
         CUTS_TOOLCHAIN,
         "",
         &fx.env_vars,
         &fx.lean_bin,
+        &sandbox,
         &chain,
         &[item],
         None,

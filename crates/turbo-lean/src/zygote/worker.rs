@@ -4003,6 +4003,7 @@ pub fn eval_with_zygote_pool_with_args(
         lean_args,
         &[],
         false,
+        None,
     )
 }
 
@@ -4063,6 +4064,7 @@ pub fn eval_with_zygote_pool_opts_with_args(
         lean_args,
         &[],
         false,
+        None,
     )
 }
 
