@@ -625,6 +625,173 @@ mod tests {
         Ok(())
     }
 
+    /// Mathlib/Verity shape: `dep_lint`'s `lake-manifest.json` lists an unimported git-pinned
+    /// sibling `dep_cli` (0 modules in the cone) alongside an imported sibling `dep_used`.
+    /// `install_dep_cones` + `dep_cone_set` must retain `dep_lint` and record replay authority for
+    /// both `dep_used` and `dep_lint` despite `dep_cli` having no cone, while still dropping
+    /// `dep_lint` fail-closed if `dep_used` (which `dep_lint` `.olean`-imports) is damaged.
+    #[test]
+    fn test_dep_cone_retains_authority_with_unimported_manifest_sibling_and_drops_missing_imported(
+    ) -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct ResetConeRoot;
+        impl Drop for ResetConeRoot {
+            fn drop(&mut self) {
+                set_dep_cone_store_root(None);
+            }
+        }
+        let _reset = ResetConeRoot;
+        set_dep_cone_store_root(None);
+        let dir = make_temp_test_dir("dep_cone_unimported_sibling");
+        let (proj, dep_lint) = make_git_pinned_dep_project(
+            &dir,
+            &[("Top", "import DepUsed.Base\ndef topVal : Nat := usedVal + 1\n")],
+            (
+                "lakefile.toml",
+                "name = \"dep_lint\"\ndefaultTargets = [\"DepLint\"]\n[[lean_lib]]\nname = \"DepLint\"\n",
+            ),
+            &[],
+        )?;
+        let packages_dir = proj.join(".lake/packages");
+        let rev_cli = "1111111111111111111111111111111111111111";
+        let rev_used = "2222222222222222222222222222222222222222";
+        let dep_cli = packages_dir.join("dep_cli");
+        let dep_used = packages_dir.join("dep_used");
+        fs::create_dir_all(dep_cli.join("DepCli"))?;
+        fs::create_dir_all(dep_used.join("DepUsed"))?;
+        let tc = fs::read_to_string(proj.join("lean-toolchain"))?;
+        fs::write(dep_cli.join("lean-toolchain"), &tc)?;
+        fs::write(
+            dep_cli.join("lakefile.toml"),
+            "name = \"dep_cli\"\ndefaultTargets = [\"DepCli\"]\n[[lean_lib]]\nname = \"DepCli\"\n",
+        )?;
+        fs::write(dep_cli.join("DepCli/Unused.lean"), "def unusedCli : Nat := 9\n")?;
+        mark_trusted_snapshot_git_pinned_dir(&dep_cli, rev_cli);
+
+        fs::write(dep_used.join("lean-toolchain"), &tc)?;
+        fs::write(
+            dep_used.join("lakefile.toml"),
+            "name = \"dep_used\"\ndefaultTargets = [\"DepUsed\"]\n[[lean_lib]]\nname = \"DepUsed\"\n",
+        )?;
+        fs::write(dep_used.join("DepUsed/Base.lean"), "def usedVal : Nat := 41\n")?;
+        mark_trusted_snapshot_git_pinned_dir(&dep_used, rev_used);
+
+        fs::write(
+            dep_lint.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "name": "dep_lint",
+                "lakeDir": ".lake",
+                "packages": [
+                    { "type": "git", "name": "dep_used", "rev": rev_used, "configFile": "lakefile.toml" },
+                    { "type": "git", "name": "dep_cli", "rev": rev_cli, "configFile": "lakefile.toml" }
+                ]
+            })
+            .to_string(),
+        )?;
+        let root_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(proj.join("lake-manifest.json"))?)?;
+        let mut pkgs = root_manifest["packages"].as_array().unwrap().clone();
+        pkgs.push(serde_json::json!({
+            "type": "git", "scope": "", "name": "dep_used", "manifestFile": "lake-manifest.json",
+            "rev": rev_used, "inherited": true, "configFile": "lakefile.toml", "inputRev": rev_used,
+            "url": "https://example.invalid/dep_used"
+        }));
+        pkgs.push(serde_json::json!({
+            "type": "git", "scope": "", "name": "dep_cli", "manifestFile": "lake-manifest.json",
+            "rev": rev_cli, "inherited": true, "configFile": "lakefile.toml", "inputRev": rev_cli,
+            "url": "https://example.invalid/dep_cli"
+        }));
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "name": "app",
+                "lakeDir": ".lake",
+                "packages": pkgs
+            })
+            .to_string(),
+        )?;
+        fs::write(proj.join("App.lean"), "import App.Use\n")?;
+        fs::write(
+            proj.join("App/Use.lean"),
+            "import DepLint.Top\ntheorem t : topVal = 42 := rfl\n",
+        )?;
+
+        let mut producer = TurboStore::open(Some(&dir.join("producer")))?;
+        build_project_modules_native(&mut producer, &proj, &[], "trusted", 1, false, true, None)?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+        let pubs = collect_dep_cone_publications(&producer, &cfg, &dag)?;
+        assert_eq!(pubs.len(), 2, "only DepUsed.Base and DepLint.Top are published");
+
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage)?;
+        let mut by_key: BTreeMap<String, Vec<DepConeInstallModule>> = BTreeMap::new();
+        for p in &pubs {
+            let mut files = BTreeMap::new();
+            for (suffix, f, path) in &p.files {
+                let staged = stage.join(&f.blake3);
+                fs::copy(path, &staged)?;
+                files.insert(suffix.clone(), (f.clone(), staged));
+            }
+            by_key.entry(p.key.clone()).or_default().push(DepConeInstallModule {
+                module: p.module.clone(),
+                files,
+                csimp_posture: None,
+                env_digest: Some(p.env_digest.clone()),
+            });
+        }
+
+        let _ = fs::remove_dir_all(dep_lint.join(".lake"));
+        let _ = fs::remove_dir_all(dep_used.join(".lake"));
+        let consumer_root = dir.join("consumer");
+        let mut consumer = TurboStore::open(Some(&consumer_root))?;
+        set_dep_cone_store_root(Some(&consumer_root));
+        let ucfg = resolve_project_config_with_trust(&proj, true)?;
+        let rep = install_dep_cones(
+            &mut consumer,
+            &ucfg,
+            DepConeSource::Pinned,
+            by_key,
+            &["trusted"],
+        )?;
+        assert_eq!(
+            (rep.cones, rep.modules, rep.replay_authority_rows, rep.modules_without_authority),
+            (2, 2, 2, 0),
+            "unimported sibling dep_cli must not drop dep_lint authority: {rep:?}"
+        );
+        let udag = build_module_dag_with_trust(&ucfg, &[], true)?;
+        assert!(udag.nodes.keys().all(|m| m.starts_with("App")), "{:?}", udag.nodes.keys());
+
+        let used_key = pubs
+            .iter()
+            .find(|p| p.module == "DepUsed.Base")
+            .unwrap()
+            .key
+            .clone();
+        let used_olean = consumer_root
+            .join("dep-cones/pinned")
+            .join(&used_key)
+            .join("lib/lean/DepUsed/Base.olean");
+        let mut perm = fs::metadata(&used_olean)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(&used_olean, perm)?;
+        fs::write(&used_olean, b"corrupted")?;
+        assert!(
+            dep_cone_set(&ucfg).is_empty(),
+            "damaging imported sibling dep_used must drop dep_lint as well"
+        );
+
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// ProofWidgets shape: a pinned dependency library with a `needs` custom target turbo-lean cannot
     /// build, whose component embeds a git-tracked JS file with `include_str`. Without
     /// `[host_effects] trust` its Lake `.olean` is not reused, so the DAG reaches the
@@ -17233,7 +17400,32 @@ globs = ["Down.+"]
         run_b(&mut store, false, true)?;
         assert!(t3.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
         assert!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth") > 0);
-        assert!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'") > 0);
+        let trusted_rows =
+            count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'");
+        assert!(trusted_rows > 0);
+
+        // 3b. Clean-worktree fast-local `build` reuses `trusted` CAS without downgrading rows.
+        store
+            .conn
+            .execute("DELETE FROM actions WHERE trust_domain = 'local_unaudited'", [])?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep_from_trusted = build_project_modules_native_with_audit(
+            &mut store,
+            &proj_dir,
+            &[],
+            "local_unaudited",
+            1,
+            false,
+            true,
+            None,
+            false,
+        )?;
+        assert_eq!(rep_from_trusted.modules_compiled, 0, "{rep_from_trusted:?}");
+        assert_eq!(rep_from_trusted.modules_cached, 2, "{rep_from_trusted:?}");
+        assert_eq!(
+            count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'"),
+            trusted_rows
+        );
 
         // 4. Tampered `.olean` left on disk after fast-local build is rejected by `build --audit`
         //    (when worktree is read-only / preserve-lake, `build --audit` fails closed instead of
