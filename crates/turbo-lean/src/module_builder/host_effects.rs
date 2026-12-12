@@ -2755,6 +2755,125 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
     tainted
 }
 
+/// Fast-local (`!kernel_audit`, `"local_unaudited"` CAS) cache-exclusion predicate.
+///
+/// Matches `lake build`'s local trust model while still excluding `[hygiene] test_modules` waived
+/// `run_cmd` fixtures, negative-control modules, and untraced `include_str`/`include_bin` embeds.
+/// Audited / trusted / untrusted builds never consult this; they keep
+/// [`compute_tainted_elab_host_effect_modules`] and never read `"local_unaudited"` CAS.
+fn fast_local_pkg_covers_includes(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    module_name: &str,
+    src_path: &Path,
+    src_raw_opt: Option<&str>,
+) -> bool {
+    let Some(canon) = canonicalize_dir_cached(pkg_root) else {
+        return false;
+    };
+    let Some(pkg) = std::iter::once(&cfg.root_pkg)
+        .chain(cfg.dep_pkgs.iter())
+        .find(|p| canonicalize_dir_cached(&p.pkg_root).is_some_and(|r| r == canon))
+    else {
+        return false;
+    };
+    match src_raw_opt {
+        Some(src_raw) => module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, src_raw),
+        None => true,
+    }
+}
+
+pub(super) fn source_ineligible_for_fast_local_cache(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    module_name: &str,
+    src_path: &Path,
+    src_raw: &str,
+) -> bool {
+    crate::splitter::hygiene_negative_control_module(module_name)
+        || (crate::splitter::hygiene_test_module(module_name)
+            && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
+                .waived_as_test_module(module_name))
+        || !fast_local_pkg_covers_includes(cfg, pkg_root, module_name, src_path, Some(src_raw))
+}
+
+pub(super) fn path_ineligible_for_fast_local_cache_cached(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    module_name: &str,
+    src_path: &Path,
+) -> bool {
+    if let Ok(an) = load_source_analysis_cached(src_path) {
+        if an.hygiene.waived_as_test_module(module_name)
+            || crate::splitter::hygiene_negative_control_module(module_name)
+        {
+            return true;
+        }
+        if !an.uses_include_str {
+            return !fast_local_pkg_covers_includes(cfg, pkg_root, module_name, src_path, None);
+        }
+    }
+    fs::read_to_string(src_path)
+        .map(|s| source_ineligible_for_fast_local_cache(cfg, pkg_root, module_name, src_path, &s))
+        .unwrap_or(true)
+}
+
+pub(super) fn compute_fast_local_uncacheable_modules(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+) -> HashSet<String> {
+    let mut ext_memo: HashMap<PathBuf, bool> = HashMap::new();
+    let mut excluded: HashSet<String> = HashSet::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            continue;
+        };
+        let self_excl = path_ineligible_for_fast_local_cache_cached(
+            cfg,
+            &node.pkg_root,
+            &node.module_name,
+            &node.src_path,
+        );
+        let dag_dep_excl = node.direct_dag_deps.iter().any(|d| excluded.contains(d));
+        let ext_dep_excl = node.external_olean_deps.iter().any(|(_, olean_path)| {
+            *ext_memo.entry(olean_path.clone()).or_insert_with(|| {
+                resolve_source_spec_for_prebuilt_olean(cfg, olean_path).is_some_and(|spec| {
+                    path_ineligible_for_fast_local_cache_cached(
+                        cfg,
+                        &spec.pkg_root,
+                        &spec.module_name,
+                        &spec.src_path,
+                    )
+                })
+            })
+        });
+        if self_excl || dag_dep_excl || ext_dep_excl {
+            excluded.insert(mod_name.clone());
+        }
+    }
+    excluded
+}
+
+pub(super) fn node_cache_excluded_for_mode(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    kernel_audit: bool,
+) -> bool {
+    if kernel_audit {
+        fs::read_to_string(&node.src_path)
+            .map(|s| node_source_has_disallowed_elab_host_effects(cfg, node, &s))
+            .unwrap_or(true)
+    } else {
+        fs::read_to_string(&node.src_path)
+            .map(|s| {
+                source_ineligible_for_fast_local_cache(
+                    cfg, &node.pkg_root, &node.module_name, &node.src_path, &s,
+                )
+            })
+            .unwrap_or(true)
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct WorkerZygoteAuditReply {
     pub(super) ok: bool,

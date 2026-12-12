@@ -8621,6 +8621,26 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     probe_manifest_cache: &mut HashMap<PathBuf, Option<Result<VerifiedDepManifest, ()>>>,
     precomputed_ws_inputs: Option<&str>,
 ) -> Option<String> {
+    probe_warm_on_disk_module_candidate_with_policy(
+        cfg, dag, node, preserve_lake, olean_digests, tier_digests, raw_imp_dynlibs,
+        exp_memo, probe_manifest_cache, precomputed_ws_inputs, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probe_warm_on_disk_module_candidate_with_policy(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    node: &ModuleNode,
+    preserve_lake: bool,
+    olean_digests: &HashMap<String, String>,
+    tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
+    raw_imp_dynlibs: &[PathBuf],
+    exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
+    probe_manifest_cache: &mut HashMap<PathBuf, Option<Result<VerifiedDepManifest, ()>>>,
+    precomputed_ws_inputs: Option<&str>,
+    fast_local_unaudited: bool,
+) -> Option<String> {
     if cfg.lean_githash.is_empty()
         || cfg.lean_githash == "lean-not-installed"
         || cfg.lean_githash.len() != 40
@@ -8631,30 +8651,39 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     if blake3::hash(src_raw.as_bytes()).to_hex().as_str() != node.src_blake3 {
         return None;
     }
-    if node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw) {
+    let ineligible = if fast_local_unaudited {
+        source_ineligible_for_fast_local_cache(
+            cfg, &node.pkg_root, &node.module_name, &node.src_path, &src_raw,
+        )
+    } else {
+        node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw)
+    };
+    if ineligible {
         return None;
     }
     let header = parse_header_info(&src_raw);
     if header.header_error.is_some() || header.is_module != node.is_module {
         return None;
     }
-    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src_raw));
-    let sorry_ok = !node.is_root_pkg || !hygiene.has_sorry;
-    let axiom_ok = !hygiene.has_axiom
-        || !node.is_root_pkg
-        || splitter::HygieneReport::has_custom_axiom_policy();
-    let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
-        !hygiene.has_checking_weakening_option
-    } else {
-        !hygiene.checking_weakening_for_module(&node.module_name)
-    };
-    if !sorry_ok
-        || !axiom_ok
-        || (node.is_root_pkg && hygiene.native_violation())
-        || (node.is_root_pkg && hygiene.has_trust_compiler)
-        || !checking_weakening_ok
-    {
-        return None;
+    if !fast_local_unaudited {
+        let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src_raw));
+        let sorry_ok = !node.is_root_pkg || !hygiene.has_sorry;
+        let axiom_ok = !hygiene.has_axiom
+            || !node.is_root_pkg
+            || splitter::HygieneReport::has_custom_axiom_policy();
+        let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
+            !hygiene.has_checking_weakening_option
+        } else {
+            !hygiene.checking_weakening_for_module(&node.module_name)
+        };
+        if !sorry_ok
+            || !axiom_ok
+            || (node.is_root_pkg && hygiene.native_violation())
+            || (node.is_root_pkg && hygiene.has_trust_compiler)
+            || !checking_weakening_ok
+        {
+            return None;
+        }
     }
     if node.is_module {
         let ir_path = node.olean_path.with_extension("ir");

@@ -5916,11 +5916,21 @@ fn build_project_modules_native_inner(
         }
     }
     let tainted_elab_host_effect_mods = compute_tainted_elab_host_effect_modules(&cfg, &dag);
+    let fast_local_uncacheable_mods = if kernel_audit {
+        HashSet::new()
+    } else {
+        compute_fast_local_uncacheable_modules(&cfg, &dag)
+    };
+    let cache_excluded_mods = if kernel_audit {
+        &tainted_elab_host_effect_mods
+    } else {
+        &fast_local_uncacheable_mods
+    };
     let b_levels = compute_module_b_levels_with_ext_csimp(
         store,
         &cfg,
         &dag,
-        &tainted_elab_host_effect_mods,
+        cache_excluded_mods,
         &dependents,
         trust_domain,
         preserve_project,
@@ -6146,7 +6156,7 @@ fn build_project_modules_native_inner(
             compiled: std::sync::Arc::clone(&hb_compiled),
             cached: std::sync::Arc::clone(&hb_cached),
             total: dag.nodes.len(),
-            tainted: tainted_elab_host_effect_mods.len(),
+            tainted: cache_excluded_mods.len(),
         },
     );
     let scheduler_res: Result<()> = std::thread::scope(|s| {
@@ -6466,24 +6476,32 @@ fn build_project_modules_native_inner(
                                 &dynlib_digests,
                                 dep_csimp_posture_digest.as_deref(),
                             )?;
-                        let node_has_elab_host_effects = tainted_elab_host_effect_mods
-                            .contains(&mod_name)
-                            || load_source_analysis_cached(&node.src_path)
-                                .ok()
-                                .map(|an| {
-                                    node_source_has_disallowed_elab_host_effects_from_analysis(
-                                        &cfg, node, &an,
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .map(|s| {
-                                            node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, &s,
-                                            )
-                                        })
-                                        .unwrap_or(true)
-                                });
+                        let node_has_elab_host_effects = cache_excluded_mods.contains(&mod_name)
+                            || if kernel_audit {
+                                load_source_analysis_cached(&node.src_path)
+                                    .ok()
+                                    .map(|an| {
+                                        node_source_has_disallowed_elab_host_effects_from_analysis(
+                                            &cfg, node, &an,
+                                        )
+                                    })
+                                    .unwrap_or_else(|| {
+                                        fs::read_to_string(&node.src_path)
+                                            .map(|s| {
+                                                node_source_has_disallowed_elab_host_effects(
+                                                    &cfg, node, &s,
+                                                )
+                                            })
+                                            .unwrap_or(true)
+                                    })
+                            } else {
+                                path_ineligible_for_fast_local_cache_cached(
+                                    &cfg,
+                                    &node.pkg_root,
+                                    &node.module_name,
+                                    &node.src_path,
+                                )
+                            };
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
@@ -6831,7 +6849,7 @@ fn build_project_modules_native_inner(
                                     } else {
                                         (&probe_olean_digests, &probe_tier_digests)
                                     };
-                                    probe_warm_on_disk_module_candidate(
+                                    probe_warm_on_disk_module_candidate_with_policy(
                                         &cfg,
                                         &dag,
                                         node,
@@ -6842,6 +6860,7 @@ fn build_project_modules_native_inner(
                                         &mut shared_exp_memo,
                                         &mut probe_manifest_cache,
                                         cached_ws_inputs_digest.as_deref(),
+                                        !kernel_audit,
                                     )
                                 };
                                 if let Some(warm_dig) = warm_opt {
@@ -7887,19 +7906,9 @@ fn build_project_modules_native_inner(
                                 }
                                 report.modules_up_to_date_reused += 1;
                                 hb_cached.fetch_add(1, Ordering::Relaxed);
-                                let warm_cas_store_opt = (!tainted_elab_host_effect_mods
-                                    .contains(&mod_name))
-                                .then(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .ok()
-                                        .filter(|s| {
-                                            !node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, s,
-                                            )
-                                        })
-                                        .map(|_| (mod_key, 0, existing_log))
-                                })
-                                .flatten();
+                                let warm_cas_store_opt = (!cache_excluded_mods.contains(&mod_name)
+                                    && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
+                                    .then_some((mod_key, 0, existing_log));
                                 Ok(Some((dig, warm_cas_store_opt)))
                             })(
                             ),
@@ -7988,18 +7997,9 @@ fn build_project_modules_native_inner(
                                 hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
                                 let cas_store_opt = (!audit_exempt
-                                    && !tainted_elab_host_effect_mods.contains(&mod_name))
-                                .then(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .ok()
-                                        .filter(|s| {
-                                            !node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, s,
-                                            )
-                                        })
-                                        .map(|_| (mod_key, dur_ms, trace_log))
-                                })
-                                .flatten();
+                                    && !cache_excluded_mods.contains(&mod_name)
+                                    && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
+                                    .then_some((mod_key, dur_ms, trace_log));
                                 Ok(Some((dig, cas_store_opt)))
                             })(),
                         };

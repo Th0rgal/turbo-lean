@@ -17449,6 +17449,86 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_fast_local_incremental_cache_eligibility_preserves_audited_fail_closed() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_cache_elig");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(proj_dir.join("Elig"))?;
+        fs::write(proj_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj_dir.join("lakefile.toml"),
+            "name = \"elig\"\ndefaultTargets = [\"Elig\"]\n[[lean_lib]]\nname = \"Elig\"\nglobs = [\"Elig.+\"]\n",
+        )?;
+        // Module A uses `#eval` + `initialize`/`IO.FS` (tainted under audited policy); B imports A.
+        fs::write(
+            proj_dir.join("Elig/A.lean"),
+            "def f (s : IO.FS.Stream) : IO Unit := s.flush\ninitialize ref : IO.Ref Nat ← IO.mkRef 0\n#eval (1 + 1)\ndef valA : Nat := 42\n",
+        )?;
+        fs::write(
+            proj_dir.join("Elig/B.lean"),
+            "import Elig.A\ntheorem thmB : valA = 42 := rfl\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let build = |s: &mut TurboStore, targets: &[String], audit: bool| {
+            let td = if audit { "trusted" } else { "local_unaudited" };
+            build_project_modules_native_with_audit(
+                s, &proj_dir, targets, td, 1, false, true, None, audit,
+            )
+        };
+        let count_trusted_units = |s: &TurboStore| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted' AND kind = 'module_unit'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count query")
+        };
+
+        // 1. Cold fast-local build compiles both, caches in `local_unaudited`, mints ZERO `trusted`
+        //    module CAS entries, and does not stamp tainted modules into verified manifest.
+        let rep1 = build(&mut store, &[], false)?;
+        assert_eq!(rep1.modules_compiled, 2, "{rep1:?}");
+        assert_eq!(count_trusted_units(&store), 0);
+        assert!(!proj_dir.join(".lake/build/.turbo_verified_sources.json").is_file());
+
+        // 2. Unchanged fast-local rebuild hits `local_unaudited` CAS (0 compiled).
+        let rep2 = build(&mut store, &[], false)?;
+        assert_eq!((rep2.modules_compiled, rep2.modules_cached), (0, 2), "{rep2:?}");
+
+        // 3. Clean `.lake/build` + warm `local_unaudited` CAS restores both (0 compiled).
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep3 = build(&mut store, &[], false)?;
+        assert_eq!((rep3.modules_compiled, rep3.modules_cached), (0, 2), "{rep3:?}");
+
+        // 4. Empty CAS + warm `.lake/build` reuses both via Lake sidecar/trace (0 compiled).
+        let mut empty_store = TurboStore::open(Some(&dir.join("empty_store")))?;
+        let rep4 = build(&mut empty_store, &[], false)?;
+        assert_eq!((rep4.modules_compiled, rep4.modules_up_to_date_reused), (0, 2), "{rep4:?}");
+
+        // 5. Audited build (`--audit` / `trusted`) on the SAME workspace & store stays fail-closed:
+        //    refuses `local_unaudited` CAS & warm reuse, recompiles both, mints ZERO `trusted` units.
+        let rep5 = build(&mut store, &[], true)?;
+        assert_eq!(
+            (rep5.modules_compiled, rep5.modules_cached, rep5.modules_up_to_date_reused),
+            (2, 0, 0),
+            "{rep5:?}"
+        );
+        assert_eq!(count_trusted_units(&store), 0);
+
+        // 6. Untraced `include_str` remains uncached even in fast-local mode.
+        fs::write(proj_dir.join("data.txt"), "hello")?;
+        fs::write(proj_dir.join("Elig/Inc.lean"), "def s : String := include_str \"../data.txt\"\n")?;
+        let inc_t = vec!["Elig.Inc".to_string()];
+        assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
+        assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_hygiene_negative_control_modules_build_uncached_without_stamps_or_leakage() -> Result<()>
     {
         let _guard = native_build_env_guard();
