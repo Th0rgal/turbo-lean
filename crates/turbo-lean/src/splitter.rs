@@ -4617,87 +4617,111 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
     false
 }
 
-/// Recognize explicit host reader bindings before looking for a local
-/// execution trigger. A downstream elaborator can call even a renamed wrapper.
-/// This is a conservative lexical check, not Lean name resolution.
-fn binds_host_reader(src: &str, pinned: bool) -> bool {
-    let binds = |cmd: &str| {
-        lean_word_ends(src, cmd, true).any(|end| {
-            let Some((ns, tail)) = take_leading_lean_ident(src[end..].trim_start()) else {
-                return false;
-            };
-            let ns = ns.strip_prefix("_root_.").unwrap_or(ns);
-            let host_name = |name: &str| {
-                let full = format!("{ns}.{name}");
-                if ns == "System.FilePath" && HOST_READ_SEGMENTS.contains(&name) {
-                    return true;
-                }
-                QUALIFIED_HOST_READS.iter().any(|q| {
-                    full == *q || full.strip_prefix(q).is_some_and(|s| s.starts_with('.'))
-                })
-            };
-            let tail = tail.trim_start();
-            if let Some(names) = tail.strip_prefix('(') {
-                return names.split(')').next().is_some_and(|list| {
-                    list.split_whitespace().any(host_name)
-                });
-            }
-            if cmd != "open" {
-                return false;
-            }
-            let Some(("renaming", mut rest)) = take_leading_lean_ident(tail) else {
-                // Simple and hiding opens can expose a bare reader. Require
-                // a corresponding use, not just a mention of the namespace.
-                if matches!(ns, "IO.FS" | "System.FilePath" | "IO.Process" | "System.Process") {
-                    return HOST_READ_SEGMENTS.iter().chain(["output", "run", "spawn"].iter())
-                        .any(|name| contains_lean_word(tail, name));
-                }
-                return QUALIFIED_HOST_READS.iter().any(|q| {
-                    q.strip_prefix(ns).and_then(|s| s.strip_prefix('.'))
-                        .is_some_and(|name| contains_lean_word(tail, name))
-                });
-            };
-            while let Some((name, after)) = take_leading_lean_ident(rest.trim_start()) {
-                if host_name(name) {
-                    return true;
-                }
-                let after = after.trim_start();
-                let Some(alias) = after.strip_prefix('→').or_else(|| after.strip_prefix("->"))
-                else {
-                    break;
-                };
-                // Scrubbed «1», a.«!» etc. need not start with an identifier letter.
-                let after = alias.trim_start().trim_start_matches(|c| is_lean_id_rest(c) || c == '.');
-                let Some(next) = after.trim_start().strip_prefix(',') else {
-                    break;
-                };
-                rest = next;
-            }
-            false
+/// Match exposed names, including a namespace prefix (e.g. FS.readFile).
+/// The input has comments, literals and punctuation inside quoted names scrubbed.
+fn host_member(ns: &str, name: &str) -> bool {
+    let full = format!("{ns}.{name}");
+    (ns == "System.FilePath" && HOST_READ_SEGMENTS.contains(&name))
+        || QUALIFIED_HOST_READS.iter().any(|q| {
+            full == *q || full.strip_prefix(q).is_some_and(|s| s.starts_with('.'))
         })
+}
+
+fn opened_reader(ns: &str, body: &str) -> bool {
+    let uses = |name: &str| {
+        for end in lean_word_ends(body, name, false) {
+            let before = &body[..end - name.len()];
+            let after = body[end..].trim_start();
+            if before.ends_with('.') {
+                continue;
+            }
+            // Ignore local binders and nullary Lean environment queries.
+            if matches!(name, "random" | "now" | "run" | "output")
+                && (matches!(before.split_whitespace().next_back(), Some("def" | "let" | "abbrev"))
+                    || (after.starts_with(':') && !before.contains(":="))) {
+                return false;
+            }
+            if name != "getEnv" || !before.trim_end().ends_with('←')
+                || !(after.is_empty() || after.starts_with([';', ')', ','])
+                    || matches!(after.split_whitespace().next(), Some("pure" | "return" | "let"))) {
+                return true;
+            }
+        }
+        false
     };
-    if binds("export") {
-        return true;
+    match ns {
+        "IO.FS" | "System.FilePath" => HOST_READ_SEGMENTS.iter().any(|n| uses(n)),
+        "IO.Process" | "System.Process" => ["output", "run", "spawn"].iter().any(|n| uses(n)),
+        _ => (ns == "System" && HOST_READ_SEGMENTS.iter().any(|n| uses(&format!("FilePath.{n}"))))
+            || QUALIFIED_HOST_READS.iter().any(|q| {
+                q.strip_prefix(ns).and_then(|s| s.strip_prefix('.')).is_some_and(uses)
+            }),
     }
-    if !binds("open") {
+}
+
+/// Lexical, not name resolution. An exported reader or a local open used by a
+/// wrapper (including main) can feed an elaborator several imports away.
+fn binds_host_reader(src: &str, pinned: bool) -> bool {
+    if (!src.contains("open") && !src.contains("export"))
+        || !["IO", "System", "ByteArray", "Std", "DateTime"].iter().any(|ns| src.contains(ns))
+    {
         return false;
     }
-    // A local open alone exports nothing. Preserve runtime-only main and
-    // pinned linter registration, without exempting any other wrapper or trigger.
     let chunks = top_level_command_chunks(src);
-    let registered = |name: &str| pinned && chunks.iter().any(|chunk| {
-        chunk_is_pure_linter_registration(chunk)
-            && chunk.split_whitespace().last() == Some(name)
-    });
-    chunks.iter().any(|chunk| {
-        if pinned && chunk_is_pure_linter_registration(chunk) {
-            return false;
+    // Work backwards from pure registrations through their helper definitions.
+    // The pinned per-command execution checks still run independently below.
+    let mut linter = vec![false; chunks.len()];
+    if pinned && src.contains("addLinter") {
+        for (i, chunk) in chunks.iter().enumerate().rev() {
+            let hdr = chunk_decl_header(chunk);
+            linter[i] = chunk_is_pure_linter_registration(chunk)
+                || (!hdr.instance && !unquoted_has_elab_exec_trigger(chunk)
+                    && matches!(hdr.names.as_slice(), [name] if {
+                        let mut refs = (i + 1..chunks.len())
+                            .filter(|&j| contains_lean_ident_segment(&chunks[j], name)).peekable();
+                        refs.peek().is_some() && refs.all(|j| linter[j])
+                    }));
         }
-        let hdr = chunk_decl_header(chunk);
-        let cli = matches!(header_tokens(chunk).as_slice(), ["def", "main", ":", "IO", "Unit" | "UInt32", ..]);
-        unquoted_has_elab_exec_trigger(chunk) || hdr.instance
-            || (!cli && hdr.names.iter().any(|n| !registered(n)))
-            || (hdr.names.is_empty() && ["def", "abbrev", "alias"].iter().any(|w| contains_lean_word(chunk, w)))
+    }
+    chunks.iter().enumerate().any(|(i, chunk)| {
+        ["export", "open"].iter().any(|&cmd| lean_word_ends(chunk, cmd, true).any(|end| {
+            let decl = &chunk[end - cmd.len()..];
+            let local = strip_leading_open_in(decl);
+            let count = local.map_or(usize::MAX, |s| usize::from(s.trim().is_empty()));
+            let visible = |here: &str, check: &dyn Fn(&str) -> bool| {
+                check(local.unwrap_or(here)) || chunks.iter().enumerate().skip(i + 1).take(count)
+                    .any(|(j, c)| !linter[j] && check(c))
+            };
+            let mut rest = chunk[end..].trim_start();
+            while let Some((ns, tail)) = take_leading_lean_ident(rest) {
+                if COMMAND_START_WORDS.contains(&ns) {
+                    break;
+                }
+                let ns = ns.strip_prefix("_root_.").unwrap_or(ns);
+                rest = tail.trim_start();
+                if let Some(list) = rest.strip_prefix('(') {
+                    let Some((names, after)) = list.split_once(')') else { return true };
+                    return names.split_whitespace().any(|name| host_member(ns, name)
+                        && (cmd == "export" || visible(after, &|c| contains_lean_word(c, name))));
+                }
+                if cmd == "export" {
+                    break;
+                }
+                if let Some(("renaming", items)) = take_leading_lean_ident(rest) {
+                    // Ignore destinations: scrubbed quoted names can include gaps.
+                    return items.split(',').any(|item| take_leading_lean_ident(item.trim_start())
+                        .is_some_and(|(name, _)| host_member(ns, name)));
+                }
+                if matches!(ns, "IO.FS" | "System.FilePath" | "IO.Process" | "System.Process")
+                    || QUALIFIED_HOST_READS.iter().any(|q| q.starts_with(ns)) {
+                    let here = if rest.starts_with("hiding") { "" } else { rest };
+                    if visible(here, &|c| opened_reader(ns, c)) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }))
     })
 }
 
@@ -18330,6 +18354,19 @@ public def api := by
     #[test]
     fn host_reader_bindings_taint_importers_without_a_local_trigger() {
         for src in [
+            "open IO (getEnv)\ndef main : IO Unit := do let _ ← getEnv \"X\"; pure ()",
+            "open IO (getEnv)\ndef main : IO UInt32 := do return if (← getEnv \"TEST_READ\").isSome then 1 else 0",
+            "open Nat IO in\ndef readKey (k : String) : IO (Option String) := getEnv k",
+            "open Nat IO.FS in def readKey p := readFile p",
+            "open IO in def readKey (p : System.FilePath) : IO String := FS.readFile p",
+            "open IO in def runCmd := Process.output",
+            "open System in def ex p := FilePath.pathExists p",
+            "open IO\nexport FS (readFile)",
+            "open IO\nexport Process (output)",
+            "open IO renaming println -> a.«foo bar», getEnv -> readKey\ndef readEnv := readKey",
+            "open IO (getEnv) in opaque readKey : String → BaseIO (Option String) := getEnv",
+            "open IO (getEnv) in irreducible_def readKey := getEnv",
+            "open IO (getEnv) in instance : Reader where read := getEnv",
             "export IO (getEnv)",
             "namespace Alias\nexport\n  «IO» /- gap -/ (println\n  «getEnv»)\nend Alias",
             "export _root_.IO(getEnv)",
@@ -18353,11 +18390,18 @@ public def api := by
             assert!(pinned_dep_source_may_read_host_state(src), "{src}");
         }
         for src in [
+            "open System.FilePath\ndef run (output : Nat) := output",
+            "open IO.FS\ndef run (output : Nat) := output",
+            "open IO in def greet := println \"hi\"\nopen Lean in def f : MetaM Unit := do let _ ← getEnv; pure ()",
+            "open System\ndef f : Lean.MetaM Unit := do let env ← getEnv; pure ()",
+            "open System\ndef f : Lean.MetaM Unit := do\n  let env ← getEnv\n  pure ()",
+            "open IO hiding getEnv\ndef f := 42",
+            "open ByteArray\ndef f (random : Nat) := random",
+            "open DateTime\ndef now := 1",
             "export Lean.MonadEnv (getEnv)",
             "open Lean in\nelab \"x\" : term => do let _ ← getEnv; return .sort .zero",
             "export IO (println)\ndef f := Lean.getEnv",
             "export IO (getEnvExtra)",
-            "open IO (getEnv)\ndef main : IO Unit := do let _ ← getEnv \"X\"; pure ()",
             "open IO renaming println -> getEnv\ndef f := getEnv",
             "-- export IO (getEnv)\ndef s := \"export IO (getEnv)\"",
         ] {
@@ -18371,6 +18415,11 @@ public def api := by
         assert!(!pinned_dep_source_may_read_host_state(
             "open IO (getEnv)\ndef l : Linter where run := fun _ => do let _ ← getEnv \"X\"; pure ()\ninitialize addLinter l\n"
         ));
+        for (header, read) in [("open IO (getEnv)", "getEnv"), ("open IO.FS", "readFile")] {
+            let src = format!("{header}\ndef help := {read} \"X\"\ndef l : Linter where run := fun _ => do let _ ← help; pure ()\ninitialize addLinter l\n");
+            assert!(!pinned_dep_source_may_read_host_state(&src));
+            assert!(pinned_dep_source_may_read_host_state(&format!("{src}initialize y ← help")));
+        }
         // Positive: Mathlib-shaped linters (read in a `def` called only by a registered linter).
         for src in [
             "import Lean\nopen Lean Elab Command Linter\ndef isInRoot (n : Name) : IO Bool := do\n  let s ← IO.FS.readFile \"Mathlib.lean\"\n  return s.length > 0\ninitialize inRootMutex : Std.Mutex (Option Bool) ← Std.Mutex.new none\ndef headerLinter : Linter where run := fun _ => do\n  let _ ← isInRoot `X\n  pure ()\ninitialize addLinter headerLinter\n",
