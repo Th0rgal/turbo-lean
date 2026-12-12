@@ -3,7 +3,9 @@
   "schema_version": 1,
   "baseline_rev": "559cef1",
   "baseline_pr": 761,
-  "generated_utc": "2026-12-12T15:12:00Z",
+  "snapshot_rev": "5e011cb94f8d051714e749b9a64e27e961015297",
+  "snapshot_pr": 771,
+  "generated_utc": "2026-12-12T19:01:58Z",
   "canonical_docs": {
     "roadmap": "roadmap/ROADMAP.md",
     "architecture_decisions": "roadmap/ARCHITECTURE_DECISIONS.md",
@@ -27,6 +29,7 @@
     ]
   },
   "committed_receipts": {
+    "sqlite_startup_768": "benchmarks/sqlite_startup_768.json",
     "program_b_multi_agent_scaling": "benchmarks/program_b_multi_agent_scaling.json",
     "p5_cold_build_vs_lake": "benchmarks/p5_cold_build_vs_lake.json",
     "p5_cold_build_vs_lake_audited": "benchmarks/p5_cold_build_vs_lake_audited.json",
@@ -46,7 +49,10 @@
       "challenge_id": "TL-12",
       "gate": "G1",
       "status": "OPEN_CORRECTNESS_OBLIGATION",
-      "summary": "Cached NDJSON warm hit checks only non-empty regular file (`alien.accepts(cached_ndjson)`), not cryptographic binding to requested snapshot + exporter (`cached_ndjson = export(requested_snapshot, exporter_identity, semantics)`)."
+      "summary_scope": "historical #761 defect",
+      "summary": "Cached NDJSON warm hit checks only non-empty regular file (`alien.accepts(cached_ndjson)`), not cryptographic binding to requested snapshot + exporter (`cached_ndjson = export(requested_snapshot, exporter_identity, semantics)`).",
+      "mitigation_pr": 764,
+      "mitigation": "Authenticated export manifests bind cached bytes to exporter, format, search path, roots and closure. Review exporter trust, stable inputs and node-key isolation."
     },
     {
       "id": "B2",
@@ -56,7 +62,10 @@
       "challenge_id": "TL-12",
       "gate": "G1",
       "status": "OPEN_CORRECTNESS_OBLIGATION",
-      "summary": "`winning.entry(rel).or_insert(path)` first-file-wins union is not equivalent to Lean package-root search resolution and skips missing/non-UTF-8 entries without requiring all roots to resolve."
+      "summary_scope": "historical #761 defect",
+      "summary": "`winning.entry(rel).or_insert(path)` first-file-wins union is not equivalent to Lean package-root search resolution and skips missing/non-UTF-8 entries without requiring all roots to resolve.",
+      "mitigation_pr": 764,
+      "mitigation": "Ordered package ownership replaces first-file selection. Verify shadowing and invalid roots against pinned Lean."
     },
     {
       "id": "B3",
@@ -66,7 +75,10 @@
       "challenge_id": "TL-12",
       "gate": "G1",
       "status": "OPEN_CORRECTNESS_OBLIGATION",
-      "summary": "`VerificationReceipt` binds `alien_rev` / `alien_bin_digest`, but omits exporter digest, export format, resolved `.olean` closure digest, NDJSON digest, and partition manifest."
+      "summary_scope": "historical #761 defect",
+      "summary": "`VerificationReceipt` binds `alien_rev` / `alien_bin_digest`, but omits exporter digest, export format, resolved `.olean` closure digest, NDJSON digest, and partition manifest.",
+      "mitigation_pr": 764,
+      "mitigation": "The optional v2 extension binds export identity, closure, NDJSON and partition count. Require provenance and validate partition coverage independently because legacy absence can verify."
     }
   ],
   "programs": {
@@ -260,6 +272,7 @@
           "status": "NEGATIVE_RESULT",
           "challenge_id": "TL-08",
           "receipt": "benchmarks/program_b_multi_agent_scaling.json",
+          "measured_rev": "559cef1",
           "metrics": {
             "agents": [1, 4, 8, 16],
             "rounds_per_arm": [3, 3, 2, 2],
@@ -268,6 +281,23 @@
             "expected_successful_per_round": 15
           },
           "note": "Exploratory CLI baseline, not a CoW pool promotion test. Shared Turbo trails isolated Turbo and cached Lake at every concurrency. Slot 16 is intentionally invalid; valid slot 10 also fails in shared mode even at N=1 without lock errors. The staggered N=16 diagnostic still verified only 14 valid edits. Aggregate receipt only; repeat with paired runs and retain per-edit logs."
+        },
+        {
+          "id": "B-05",
+          "workload": "debug_status_interrupted_sqlite_startup",
+          "regime": "cold",
+          "status": "PARTIAL",
+          "challenge_id": "TL-08",
+          "receipt": "benchmarks/sqlite_startup_768.json",
+          "baseline_rev": "d305284",
+          "measured_rev": "c37b8c79",
+          "metrics": {
+            "bursts_per_arm_per_run": 20,
+            "processes_per_burst": 16,
+            "baseline_busy_processes": [69, 88],
+            "candidate_busy_processes": [0, 0]
+          },
+          "note": "Cold CLI startup with a pre-existing zero-byte state.db only. Fresh and warm controls had zero locks on both revisions. The reconstructed release trace had policy refusals (930/2325 valid Turbo successes) and both N=16 deltas were within repeat noise. No speedup or throughput claim. B-04 remains historical."
         }
       ]
     },
@@ -344,7 +374,7 @@
           "metrics": {
             "open_blocking_obligations": ["B1", "B2", "B3"]
           },
-          "note": "Blocks promotion of PR #761 cached NDJSON warm hits out of Experimental (Gate G1)."
+          "note": "Historical #761 timing predates #764 mitigations. G1 remains open pending independent validation under ADR-006."
         }
       ]
     },
