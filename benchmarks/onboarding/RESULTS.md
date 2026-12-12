@@ -1,0 +1,88 @@
+# Onboarding benchmark: results ledger
+
+This file is the single source of truth for onboarding measurements. Every benchmark phase adds a section here, and later phases are compared with the baseline below. The baseline is not re-measured.
+
+## Protocol (the same for every phase)
+
+**Projects:** both are already compiled with `lake build` before timing starts.
+- **A:** standalone Lean project, toolchain `leanprover/lean4:v4.36.0`, no dependencies. Theorems:
+  - `Arith/Basic.lean`: `two_mul_sumTo`
+  - `Arith/Lists.lean`: `rev_rev`, `rev_append`, `length_rev`
+- **B:** Mathlib project (mathlib rev `31ce06ea`, fetched with `lake exe cache get`), toolchain `leanprover/lean4:v4.37.0-rc1`. Theorems in `Geo/Basic.lean`: `amgm2`, `sq_sum_nonneg`, `sum_range_id`.
+
+**Simulated user:** a coding agent given only `https://github.com/Th0rgal/turbo-lean`.
+- No prior TurboLean install.
+- A fresh `TURBO_LEAN_HOME`.
+- MCP configured only at project scope.
+- Existing `~/.elan`, `~/.cargo` and `~/.cache/mathlib` are allowed.
+
+**Measured:**
+- Time to the first verified proof, split into categories.
+- A warm re-check.
+- A re-check after editing one tactic.
+- MCP handshake and first `tools/call`.
+- Errors, guessed steps and human interventions.
+
+## Phase 0: baseline (`main` @ `559cef17`, measured 2026-12-12)
+
+**Host:** 8-core x86_64, Ubuntu 24.04, git 2.43.0. Load average was 20–50 during the run because other agents were running alongside, so absolute times are inflated. Idle reference points from CI and lock-file history:
+- Cold `cargo build`: 214 s
+- Cold `lake build`: 88 s
+- Worker compile: about 45 s
+
+| Metric | A (standalone, v4.36.0) | B (Mathlib, v4.37.0-rc1) |
+|---|---|---|
+| **Time to first verified proof** | **1,366.6 s** | **2,576 s** |
+| Rust build (`cargo install`) | 1,105.4 s | 1,117 s |
+| First check | 96.6 s (worker compiled on first use) | 599 s: two failures, then a 435 s timeout, then a 122 s success |
+| Cache init | none | 593 s (`hydrate-traces`; may not have been needed) |
+| Troubleshooting | – | 99 s building git 2.47 from source |
+| Reading docs | 16.9 s | 14 s |
+| Agent overhead | about 146 s | about 120 s |
+| Warm re-check | 0.31 s | 44.9–56.7 s |
+| Re-check after editing one tactic | 1.32–1.46 s (decl), 1.71–1.88 s (file) | 53.7 s (CLI); MCP 139–152 s |
+| MCP handshake + `tools/list` | 0.04 s, 13 tools | 3 ms, 13 tools |
+| MCP `turbo_check_decl` | 0.26–1.83 s | 88–152 s |
+| Peak memory during a check | – | about 2.1 GB |
+| Extra disk | 8.4 MB | 3.1 GB (copied import closure) |
+| Human interventions or guesses | 2: install method, MCP config format | 5: install method, MCP config, git ≥ 2.46, `[host_effects] trust` list, `TURBO_LEAN_TIMEOUT_MS=900000` |
+
+### Errors observed
+- **No install section and no prebuilt binary.** The only release is `turbo-lean-cache`, which holds `.tlpack` files only.
+- **No MCP setup docs.** `turbo-lean mcp` is mentioned only in `benchmarks/mcp_eval/README.md`.
+- **Git too old:** `trusted Git unavailable … git version 2.43.0 … verification requires Git >= 2.46 (GIT_NO_LAZY_FETCH): fail-closed`.
+- **Dependencies refused:** `Refusing to trust stale external host-effect dependency module(s) …`. This listed 1,967 modules in a 350 KB message, and the fix it suggests ("rebuild the dependency") is the wrong one.
+- **Timeout:** `declaration identity unconfirmed … Lean request timed out … (90 s default)`.
+- **Version mismatch:** MCP `serverInfo.version` reports 0.5.0 while the CLI reports 0.1.0.
+- **`pool.check` bug:** called with `file` and `decl`, it returns "Missing required 'worktree' or 'file'".
+- **`daemon stop` hung** for more than 120 s (A).
+- **Staging location:** `/dev/shm` staging ignores `TURBO_LEAN_HOME`.
+- **Names:** `--decl` requires the fully qualified name.
+
+### Bottlenecks, in order
+1. Building from source (about 1,100 s).
+2. Compiling the worker on first use, inside the 90 s request timeout.
+3. Mathlib projects refused because of host effects.
+4. The git ≥ 2.46 requirement.
+5. A fixed `import_refresh` of about 40 s per Mathlib check.
+6. No install or MCP docs.
+7. Closure copies taking 3.1 GB.
+
+## Targets
+
+| Metric | After P0 | After P1 |
+|---|---|---|
+| A: first verified proof | about 50 s on the first setup for a toolchain; < 10 s afterwards | same |
+| A: re-check after an edit | ≤ 2 s (no regression) | same |
+| B: first verified proof | about 2 min | < 1 min |
+| B: warm check / re-check after an edit | – | < 2 s / < 5 s |
+| B: extra disk | – | < 100 MB |
+| Human interventions | 0 | 0 |
+
+## Phase 1: after P0
+
+_Not run yet._
+
+## Phase 2: after P1
+
+_Not run yet._
