@@ -1,8 +1,8 @@
-# Matched Multi-Agent Edit-Trace Contract (`Program B`, Stage 1)
+# Matched Multi-Agent Edit-Trace Contract (`Program B`)
 
 `scripts/bench_agent_trace.py` implements **Stage 1** of the Program B matched multi-agent benchmark contract: deterministic trace freezing (`freeze`) and canonical trace verification (`verify-trace`) for the `1/4/8/16/32/64`-worker ladder across `stock_lake`, `turbo_isolated`, and `turbo_shared`.
 
-Offline replay/scoring and live execution are intentionally excluded from this PR (prior draft preserved in git history at `72f5000` for separate reviewed follow-up PRs); this module makes **no** performance or promotion claims.
+`scripts/score_agent_trace.py` implements **Stage 2** offline diagnostics for recorded runs. Neither script executes the workload or authorizes performance claims.
 
 ## Workload & Corpus Binding
 - **Canonical workload (`program_b_batteries_matched_v1`)**: default `4` waves × (`10` independent + `3` `overlap-A` `Vector` + `2` `overlap-B` `UnionFind` valid edits + `1` `BinomialHeap` `broken_proof` + `1` paired same-module `repaired_control`) + `1` `Range` `pollution_probe` = `69` slots (`>= 64` to saturate `N=64`), default `min_rounds = 5`, overlap-first `dispatch_order`.
@@ -24,10 +24,60 @@ python3 scripts/bench_agent_trace.py verify-trace --trace /tmp/synth.json --allo
 python3 -m unittest -v scripts/test_bench_agent_trace.py
 ```
 
-## Follow-Up Stage 2 Scoring API Contract
-The Stage 2 repaired scoring module will consume a trace validated by `verify_trace(trace, corpus_dir=..., allow_synthetic=...)` and enforce:
-1. Worker-coverage accounting (`distinct_workers_active`, failing when workers sit unused on saturated queues).
-2. Single canonical host/provenance source of truth (no silent per-cell host overrides concealing provenance contradictions; top-level `provenance_ok` reflects cell-level binary/policy pin checks).
-3. Positive allowlist for `broken_proof` rejection reasons (never accepting `lock_error`/`infra_error` as proof rejection) and explicit per-check vs per-arm failure accounting.
-4. Finite unrounded arithmetic (`math.isfinite` guard, no rounding-induced `ZeroDivisionError` or overflow to `inf`), typed JSON/numeric equality (`60 == 60.0` without false drift), and per-check latency bounds (`latency_s <= timeout_s`, bounded vs round wall).
-5. Promotion claims gated separately on `corpus_bound == true`, independent live-runner artifact binding, `rounds >= 5`, and paired A/A noise-band verification.
+## Stage 2 offline replay
+
+Supply a frozen trace and a separately recorded run. The scorer writes a JSON report to stdout. Exit code 0 means the records satisfy the diagnostic contract, 1 means evidence failed a gate, and 2 means invalid input, verification failure or usage error.
+
+```sh
+python3 -B scripts/score_agent_trace.py --trace /tmp/trace.json --run /tmp/run.json \
+  --corpus-dir /path/to/batteries-b35 > /tmp/score.json
+
+# Explicitly unbound test fixture with its own matching run
+python3 -B scripts/score_agent_trace.py --trace /tmp/synth.json --run /tmp/synth-run.json \
+  --allow-synthetic > /tmp/synth-score.json
+
+python3 -B -m unittest -v scripts.test_score_agent_trace scripts.test_bench_agent_trace
+```
+
+**Independently verify the trace before scoring.** The CLI loads strict JSON, calls the producer's `verify_trace` to reconstruct the workload, and checks the run's trace digest. Duplicate keys, non-finite numbers and non-object roots fail. Direct Python callers must perform the same verification on the unchanged trace. A matching digest alone cannot establish the workload. For synthetic fixtures only, omit `corpus_dir` and pass `allow_synthetic=True` to both functions.
+
+```python
+import json
+from pathlib import Path
+from scripts.bench_agent_trace import load_json_strict, verify_trace
+from scripts.score_agent_trace import score_run
+
+trace = load_json_strict(Path("/tmp/trace.json"))
+verify_trace(trace, corpus_dir=Path("/path/to/batteries-b35"))
+run = load_json_strict(Path("/tmp/run.json"))
+json.dumps(run, allow_nan=False)  # Reject overflow such as 1e999 even in unused fields.
+report = score_run(trace, run)
+```
+
+### Run schema
+
+See [the smoke fixture](../scripts/test_score_agent_trace.py) for a complete example. Use lowercase hexadecimal digests, integer IDs and JSON booleans. The root contains `schema` equal to `turbo_lean_agent_run_v1`, `trace_sha256`, `provenance` and a `runs` array.
+
+| Record | Required evidence |
+| --- | --- |
+| Provenance | 40-digit `turbo_lean_rev`, `turbo_lean_tree_sha` and `corpus_rev`, matching `lean_toolchain` and `digest_mode`, distinct `lake_bin_sha256`, `lean_bin_sha256` and `turbo_bin_sha256`, `execution_adapter` and `host`. |
+| Host | `arch`, `kernel`, `cpu`, integer `vcpus`, `ram_gib` and `swap_gib`. Any cell host must match this record. |
+| Cell | Exactly one entry per `workers` and `arm` combination, with `settings` and ordered `rounds`. All cells must use the same round count at least as large as the trace minimum. |
+| Settings | Match positive `timeout_s` and `max_memory_mb` across the ladder. Require `cold_reset_each_round`, `forbid_sorry` and `forbid_native_decide` true and `policy_bypass` false. Pin `bin_sha256` to Lake for stock and Turbo otherwise. Match `csimp_policy`, `audit_policy` and `kernel_mode` across Turbo cells. |
+| Cache | Keep `cache_topology` constant per arm. Stock uses `lake_default` or `lake_artifact_cache`, isolated uses `per_worker_isolated`, and shared uses `shared_pool`. |
+| Round | Zero-based `round_index`, trace `dispatch_order`, `wall_s`, `cpu_s`, `peak_rss_mib`, `mem_available_min_mib`, `disk_free_min_gib`, `reset`, `isolation` and `checks`. |
+| Reset | Both `pre_clean_tree_sha256` and `post_clean_tree_sha256` match the trace's `corpus.base_tree_sha256`, `cache_reset_verified` is true and `stale_artifacts_found` is zero. |
+| Isolation | Require zero `cross_worker_leakage`, true `workspace_paths_disjoint` and `pollution_probe_ok`, and true `sqlite_integrity_ok` for Turbo. |
+| Check | One per trace `slot`, with zero-based `worker_id`, `latency_s`, `status`, `soundness_clean`, `error_code`, `applied_before_sha256`, `applied_after_sha256` and `post_edit_reset_sha256`. Applied hashes match the edit and reset restores its before hash. |
+
+A passing check requires clean soundness, an empty error code and the expected status. Only a broken proof expects `proof_rejected`. All other roles expect `verified`. Failure statuses include `omitted`, `policy_refused`, `timeout`, `lock_error` and `infra_error`. Each worker must have a non-omitted check in each round.
+
+### Measurements and limits
+
+- `latency_s` measures active check service, excluding queue time. Each worker has one serial slot. Each duration must fit both the timeout and round wall time. Sum non-omitted durations separately per worker per round and require each sum to fit the wall time. Replay sums the decoded decimal representations exactly. Worker coverage and these bounds cannot establish concurrent execution.
+- Each round requires positive elapsed `wall_s` and positive consumed CPU seconds `cpu_s`. Zero CPU invalidates the cell and suppresses its CPU rate. Rates divide verified valid edits by total machine or CPU hours, including time spent on controls.
+- `peak_rss_mib` is the largest sampled private resident size of **one worker process** during the round, in bytes divided by 2²⁰. Exclude shared pages and swap. The value must be positive and at most `host.ram_gib × 1024`. Summing process RSS can count shared pages multiple times. `max_memory_mb` is a matched per-check configuration value only. Replay cannot establish enforcement, sampling accuracy or unsampled peaks. Available memory and free disk minima are nonnegative observations.
+
+The `turbo_lean_agent_score_v1` report includes `contract_ok`, corpus binding, provenance reasons, missing cells, per-cell resources, latency tails and pairwise diagnostics. `total_failures` counts each failed or missing round-slot pair once. Cause buckets can overlap. Round and cell failures remain visible in `invalid_reasons` without creating slot failures. Latency tails retain non-omitted checks even on invalid arms.
+
+**Promotion is always disabled.** Neither a valid contract nor a diagnostic speedup verifies the run's origin, binaries or live controls. Performance conclusions require independent runner and artifact verification and paired A/A noise measurements.
