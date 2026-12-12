@@ -1055,6 +1055,127 @@ jobs:
           ./target/release/turbo-lean --json cache push --project-dir lean --tag turbo-lean-cache --keep 5 | tee "$RUNNER_TEMP/publication.json"
           jq -e '.cas.modules > 0 and .cas.blobs > 0' "$RUNNER_TEMP/publication.json" >/dev/null
 
+  # Apple Silicon prebuilt CLI. Main push only, parallel to the Linux legs and not in the `verify`
+  # roll-up. Its artifact is published by `publish-darwin`, not `publish-binaries`, so a macOS
+  # runner outage, queue or timeout never delays the Linux assets (and a failure here is visible).
+  # Only `check`, the MCP server and the daemon run on macOS; `pr-verify`/`ci-verify` fail closed
+  # without bubblewrap (asserted below). `macos-14` is no longer offered, hence `macos-15`.
+  build-macos:
+    needs: impact
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Build macOS arm64 binary (main push only)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # Keep the binary loadable on macOS 13+ even though the runner is newer.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Restore Lean toolchain, Cargo registry, and build artifacts
+        id: restore-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            lean/.lake/build
+            lean/.lake/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+
+      - name: Setup Lean 4 toolchain
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
+          [ -x "$HOME/.elan/bin/elan" ] || curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # Only the library: a bare `lake build` also links the `turbo-zygote`/`turbo-lean-native`
+      # executables, which compile lean-sys's C shim (it uses SOCK_CLOEXEC, absent on macOS). The CLI
+      # needs only the TurboLean/LeanSys oleans and LeanSys/Spec.c that `build.rs` consumes.
+      - name: Build TurboLean Lean library and turbo-lean CLI
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          (cd lean && lake build TurboLean)
+          t1=$(date +%s)
+          echo "[timing] lake build TurboLean: $((t1 - t0))s"
+          cargo build --release --locked -p turbo-lean
+          echo "[timing] cargo build --release --locked: $(($(date +%s) - t1))s"
+          ls -l target/release/turbo-lean
+
+      - name: Smoke test the built turbo-lean
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/target/release:$PATH"
+          VERSION="$(turbo-lean --version)"
+          echo "$VERSION"
+          case "$VERSION" in
+            *"(${EXPECTED_SHA:0:8})") ;;
+            *) echo "::error::turbo-lean --version is '$VERSION', expected commit ${EXPECTED_SHA:0:8}" >&2; exit 1 ;;
+          esac
+          # A scratch project, like a user's: `lean/` itself needs the lean-sys shim, which the macOS job does not build.
+          # The first request pays the cold zygote start (50-90 s on a runner); the default budget is 90 s.
+          mkdir -p "$RUNNER_TEMP/proj"
+          cp lean/lean-toolchain "$RUNNER_TEMP/proj/"
+          printf 'theorem one_add_one : 1 + 1 = 2 := rfl\n' > "$RUNNER_TEMP/proj/T.lean"
+          (cd "$RUNNER_TEMP/proj" && TURBO_LEAN_TIMEOUT_MS=300000 turbo-lean check T.lean --decl one_add_one --project-dir . | tee "$GITHUB_WORKSPACE/check.log")
+          grep -Eq 'SHARD (VERIFIED|CACHE HIT)' check.log
+          # Fail-closed on macOS: the untrusted gates need bubblewrap, which does not exist here.
+          if out="$(turbo-lean ci-verify --mode untrusted --project-dir . 2>&1)"; then
+            echo "::error::ci-verify --mode untrusted passed on macOS" >&2; exit 1
+          fi
+          echo "$out" | grep -q 'bubblewrap'
+          # Onboarding surface: doctor and the MCP handshake, and `setup` without touching the runner's agents.
+          turbo-lean doctor --project-dir lean | tee doctor.log
+          grep -Eq 'mcp_handshake: initialize \+ tools/list OK: .*, [0-9]+ tools' doctor.log
+          home="$(mktemp -d)"
+          HOME="$home" turbo-lean setup --agent all --dry-run | tee setup.log
+          grep -q 'Dry run' setup.log
+          test -z "$(ls -A "$home")"
+
+      - name: Package prebuilt turbo-lean release asset
+        env:
+          COMMIT: ${{ github.sha }}
+        run: scripts/release_binary.sh package target/release/turbo-lean aarch64 darwin release-binary
+
+      - name: Upload prebuilt turbo-lean release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-darwin-aarch64
+          path: release-binary/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Save Lean toolchain, Cargo registry, and build artifacts
+        if: steps.restore-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            lean/.lake/build
+            lean/.lake/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
+
   # Rolling `turbo-lean-bin` pre-release of the prebuilt CLI (installed by the root `install.sh`).
   # Runs on push to main in Th0rgal/turbo-lean only after every verification job, x86_64 and arm64,
   # is green. Deliberately not in the `verify` roll-up: that would put arm64 on its critical path.
@@ -1088,6 +1209,51 @@ jobs:
           path: release-binary
 
       # Users can check a download with `gh attestation verify <asset>.tar.gz --repo Th0rgal/turbo-lean`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-binary/*.tar.gz
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd release-binary && sha256sum -c ./*.sha256)
+          scripts/release_binary.sh publish turbo-lean-bin release-binary
+
+  # The darwin asset, published on its own so that macOS runner capacity never gates the Linux
+  # assets. Same gates and steps as `publish-binaries`; `release_binary.sh publish` keeps the
+  # per-asset `.commit` guard, so the two jobs may finish in either order. Its own concurrency
+  # group: a pending run in a shared group would cancel the other job's pending run.
+  publish-darwin:
+    needs: [impact, build-core, rust-tests, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, build-test-arm64, rust-tests-arm64, build-macos]
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Publish darwin binary (main push only)
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: publish-darwin
+      cancel-in-progress: false
+    steps:
+      - name: Checkout release script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts/release_binary.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download prebuilt darwin release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: release-darwin-aarch64
+          path: release-binary
+
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

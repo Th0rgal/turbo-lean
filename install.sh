@@ -15,6 +15,8 @@ main() {
 
   case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) os= ;; esac
   case "$(uname -m)" in x86_64 | amd64) arch=x86_64 ;; aarch64 | arm64) arch=aarch64 ;; *) arch= ;; esac
+  # Under Rosetta (an x86_64 shell on Apple Silicon) `uname -m` lies; the arm64 binary is the right one.
+  [ "$os$arch" != darwinx86_64 ] || [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" != 1 ] || arch=aarch64
   [ -n "$os" ] && [ -n "$arch" ] || from_source "no prebuilt turbo-lean for $(uname -m)-$(uname -s)"
 
   if command -v curl >/dev/null 2>&1; then fetch() { curl -fsSL --retry 3 -o "$2" "$1"; }

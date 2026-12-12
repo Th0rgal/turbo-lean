@@ -1,6 +1,7 @@
 """Offline tests for the root install.sh and scripts/release_binary.sh (stubbed curl, uname, objdump)."""
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ class InstallTest(unittest.TestCase):
         self.stub("objdump", self.objdump(("0x00", "GLIBC_2.34")))
         self.stub("curl", 'while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done\n'
                           'cp "$DL/$(basename "$1")" "$out"')
+        self.stub("sysctl", 'echo "${PROC_TRANSLATED:-0}"')
         self.stub("uname", 'if [ "$1" = -s ]; then echo "${UNAME_S:-Linux}"; else echo "${UNAME_M:-x86_64}"; fi')
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", HOME=str(self.root),
                         DL=str(self.dl), TURBO_LEAN_INSTALL_DIR=str(self.dest))
@@ -66,6 +68,29 @@ class InstallTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("cargo install --locked --git https://github.com/Th0rgal/turbo-lean turbo-lean", proc.stderr)
             self.assertEqual(os.listdir(self.dest), [])
+
+    def test_apple_silicon_installs_the_darwin_asset_and_intel_macs_build_from_source(self):
+        subprocess.run(["bash", ROOT / "scripts/release_binary.sh", "package", self.root / "turbo-lean", "aarch64", "darwin", self.dl],
+                       env=dict(self.env, COMMIT="a" * 40), check=True, capture_output=True)
+        proc = self.install(UNAME_S="Darwin", UNAME_M="arm64")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(os.listdir(self.dest), ["turbo-lean"])
+        os.remove(self.dest / "turbo-lean")
+        # An x86_64 shell under Rosetta on Apple Silicon still gets the arm64 binary.
+        proc = self.install(UNAME_S="Darwin", UNAME_M="x86_64", PROC_TRANSLATED="1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        os.remove(self.dest / "turbo-lean")
+        proc = self.install(UNAME_S="Darwin", UNAME_M="x86_64")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("cargo install --locked", proc.stderr)
+        self.assertEqual(os.listdir(self.dest), [])
+
+    @unittest.skipIf(shutil.which("gtar"), "GNU tar is installed as gtar")
+    def test_darwin_packaging_demands_gnu_tar(self):
+        proc = subprocess.run(["bash", ROOT / "scripts/release_binary.sh", "package", self.root / "turbo-lean", "aarch64", "darwin", self.root / "o"],
+                              env=dict(self.env, UNAME_S="Darwin", COMMIT="a" * 40), capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("install GNU tar", proc.stderr)
 
     def test_missing_asset_prints_source_fallback(self):
         proc = self.install(UNAME_M="aarch64")  # linux-aarch64 asset was never published in dl/

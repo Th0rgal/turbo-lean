@@ -6,6 +6,10 @@
 # Env: GLIBC_MAX (default 2.34), COMMIT (default git HEAD), GH_TOKEN/GITHUB_REPOSITORY (publish).
 set -euo pipefail
 
+# macOS ships bsdtar and no sha256sum; the reproducible-archive flags below are GNU tar's (`gtar`, preinstalled on GitHub's macOS runners).
+tar=tar; command -v gtar >/dev/null 2>&1 && tar=gtar
+sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
 # glibc gate (linux only). The loader refuses a binary whose (non-weak) GLIBC_ version requirement is
 # missing, and a requirement is only weak if the linker flagged it (vna_flags 0x2), which LLD does not
 # do even for weak references, so read the version requirements, not the symbol table. Also fails on
@@ -29,12 +33,13 @@ package() {
   local bin=$1 arch=$2 os=$3 out=$4 name
   name="turbo-lean-$arch-$os"
   gate "$bin" "$os"
+  [[ "$tar" == gtar || "$(uname -s)" != Darwin ]] || { echo "release_binary.sh: macOS bsdtar lacks --owner/--mtime; install GNU tar (brew install gnu-tar)" >&2; return 1; }
   mkdir -p "$out"
   stage=$(mktemp -d)
   trap 'rm -rf "${stage:-}"' EXIT
   install -m 755 "$bin" "$stage/turbo-lean"
-  tar --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - -C "$stage" turbo-lean | gzip -9n > "$out/$name.tar.gz"
-  (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+  "$tar" --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - -C "$stage" turbo-lean | gzip -9n > "$out/$name.tar.gz"
+  (cd "$out" && sha256 "$name.tar.gz" > "$name.tar.gz.sha256")
   echo "${COMMIT:-$(git rev-parse HEAD)}" > "$out/$name.commit"
   ls -l "$out/$name".*
 }
