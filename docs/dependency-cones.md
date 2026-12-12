@@ -22,12 +22,14 @@ run, such as ProofWidgets' `widgetJsAll`.
   its own `lake-manifest.json` bytes, `[host_effects] trust`, and, for every package that
   manifest lists, its name and key. Recipe inputs (JS sources, lockfiles) are files of the pinned
   revision. Producer and consumer compute the key the same way in both trust domains.
-- **Wire format.** Cone modules are ordinary entries of the commit's CAS manifest: `action_key`
-  is the cone entry key of the module, `output_manifest_hash` the cone key, and the outputs are the
-  module's `lib/lean/<Module>.{olean,ilean,olean.server,olean.private,ir,ir.sig,trace}` files and
-  their Lake `.hash` sidecars, its `@[csimp]` observation, and `thm:dep_cone_env`: the digest of
-  the import-closure environment the producer's authority was granted under. No server change is
-  needed.
+- **Wire format.** Cone files are bundled per cone key into deterministic ~32 MiB (`TLCP` v1) zstd
+  pack shards (`module = "DepConePack.s<idx>"`, `action_key = dep_cone_pack_entry_key(key, idx)`,
+  `output_manifest_hash = key`, `rel_path = "thm:dep_cone_pack_v1/<idx>"`). Each shard carries the
+  modules' `lib/lean/<Module>.{olean,ilean,olean.server,olean.private,ir,ir.sig,trace}` files and
+  their Lake `.hash` sidecars, their `@[csimp]` observations, and their import-closure environment
+  digests, reducing multi-thousand-module cone transfers from 40k+ HTTP requests to tens of parallel
+  shard fetches. Consumers still accept legacy per-module cone manifest entries for backward
+  compatibility. No server change is needed.
 - **Consumer.** `cache pull` (or `[cache] auto_pull`) installs the cones whose key matches one of
   the project's packages into the store, after checking every file's BLAKE3. It records
   kernel-replay authority for a module only when its closure resolves entirely to cone files and

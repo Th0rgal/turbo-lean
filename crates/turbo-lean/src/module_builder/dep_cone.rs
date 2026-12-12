@@ -19,6 +19,10 @@ use std::sync::{Arc, RwLock};
 /// Bumped whenever what a key binds, or what a published cone means, changes.
 pub(crate) const DEP_CONE_KEY_SCHEMA: &str = "turbo-lean-dep-cone-key-v1";
 const DEP_CONE_ENTRY_SCHEMA: &str = "turbo-lean-dep-cone-entry-v1";
+const DEP_CONE_PACK_ENTRY_SCHEMA: &str = "turbo-lean-dep-cone-pack-entry-v1";
+const DEP_CONE_PACK_MAGIC: &[u8; 8] = b"TLCP\x00\x00\x00\x01";
+/// Target uncompressed byte cap per cone pack shard (~8-10 MiB zstd, well under 100 MiB proxy limits).
+pub(crate) const DEP_CONE_PACK_TARGET_BYTES: usize = 32 * 1024 * 1024;
 const DEP_CONE_INDEX_SCHEMA: u32 = 1;
 /// The files a cone module may carry, as suffixes of `<Module/Path>` under `lib/lean`: what Lean
 /// loads, and the Lake trace and hash sidecars an importer's Lake trace is computed from.
@@ -134,6 +138,35 @@ pub(crate) fn dep_cone_entry_key(key: &str, module: &str) -> String {
 /// Whether a manifest entry is a dependency-cone module of `key`.
 pub(crate) fn is_dep_cone_entry(action_key: &str, key: &str, module: &str) -> bool {
     is_hex64(key) && is_plain_module_name(module) && dep_cone_entry_key(key, module) == action_key
+}
+
+pub(crate) fn dep_cone_pack_module_name(shard_idx: usize) -> String {
+    format!("DepConePack.s{shard_idx}")
+}
+
+pub(crate) fn dep_cone_pack_rel_path(shard_idx: usize) -> String {
+    format!("thm:dep_cone_pack_v1/{shard_idx}")
+}
+
+pub(crate) fn dep_cone_pack_entry_key(key: &str, shard_idx: usize) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(DEP_CONE_PACK_ENTRY_SCHEMA.as_bytes());
+    update_lp(&mut h, b"key", key.as_bytes());
+    update_lp(&mut h, b"shard", &(shard_idx as u64).to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+/// Returns `Some(shard_idx)` when `(action_key, key, module)` is a `dep-cone-pack-v1` manifest entry.
+pub(crate) fn parse_dep_cone_pack_entry(
+    action_key: &str,
+    key: &str,
+    module: &str,
+) -> Option<usize> {
+    if !is_hex64(key) {
+        return None;
+    }
+    let idx: usize = module.strip_prefix("DepConePack.s")?.parse().ok()?;
+    (dep_cone_pack_entry_key(key, idx) == action_key).then_some(idx)
 }
 
 /// The package's cone key and the manifest names of the packages it requires.
@@ -338,6 +371,15 @@ fn blake3_file(path: &Path) -> Result<String> {
 
 static VERIFIED_FILES: OnceLock<Mutex<HashMap<PathBuf, (FileSig, String)>>> =
     OnceLock::new();
+
+pub(crate) fn record_verified_file(path: &Path, blake3_hex: &str) {
+    if let Some(sig) = file_sig(path) {
+        let memo = VERIFIED_FILES.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut g) = memo.lock() {
+            g.insert(path.to_path_buf(), (sig, blake3_hex.to_string()));
+        }
+    }
+}
 
 /// Whether `path` is a regular file holding exactly `want` (re-hashed whenever its stat changes).
 fn file_matches(path: &Path, want: &DepConeFile) -> bool {
@@ -1000,6 +1042,7 @@ pub(crate) fn install_dep_cones(
                                 m.module
                             );
                             copy_file_atomically(src, &dest, 0o444)?;
+                            record_verified_file(&dest, &f.blake3);
                             report.files_written += 1;
                         }
                         entry.insert(suffix.to_string(), f.clone());
@@ -1285,4 +1328,290 @@ pub(crate) fn collect_dep_cone_publications(
         }
     }
     Ok(candidates.into_values().collect())
+}
+
+/// Encode `pubs` (all belonging to cone `key`) into deterministic `TLCP` v1 shards capped at
+/// `target_bytes` raw per shard (single modules larger than `target_bytes` occupy their own shard).
+pub(crate) fn encode_dep_cone_pack_shards(
+    key: &str,
+    pubs: &[&DepConePublication],
+    target_bytes: usize,
+    read_csimp: impl Fn(&BlobEntry) -> Result<Vec<u8>>,
+) -> Result<Vec<Vec<u8>>> {
+    let key_lc = key.to_ascii_lowercase();
+    anyhow::ensure!(is_hex64(&key_lc), "Invalid dep-cone key `{key}`");
+    let mut sorted: Vec<&DepConePublication> = pubs.to_vec();
+    sorted.sort_by(|a, b| a.module.cmp(&b.module));
+    sorted.dedup_by(|a, b| a.module == b.module);
+
+    let mut shards: Vec<Vec<u8>> = Vec::new();
+    let new_header = || {
+        let mut buf = Vec::with_capacity(76);
+        buf.extend_from_slice(DEP_CONE_PACK_MAGIC);
+        buf.extend_from_slice(key_lc.as_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf
+    };
+    let mut cur = new_header();
+    let mut cur_mods = 0u32;
+
+    for p in sorted {
+        anyhow::ensure!(p.key.eq_ignore_ascii_case(&key_lc), "Mismatched cone key");
+        let mod_bytes = p.module.as_bytes();
+        let env_lc = p.env_digest.to_ascii_lowercase();
+        anyhow::ensure!(
+            mod_bytes.len() <= u16::MAX as usize && is_hex64(&env_lc),
+            "Invalid cone module metadata for `{}`",
+            p.module
+        );
+        let csimp_bytes = match &p.csimp_posture {
+            Some(b) => read_csimp(b)?,
+            None => Vec::new(),
+        };
+        let mut sorted_files: Vec<&(String, DepConeFile, PathBuf)> = p.files.iter().collect();
+        sorted_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&(mod_bytes.len() as u16).to_le_bytes());
+        rec.extend_from_slice(mod_bytes);
+        rec.extend_from_slice(&(env_lc.len() as u16).to_le_bytes());
+        rec.extend_from_slice(env_lc.as_bytes());
+        rec.extend_from_slice(&(csimp_bytes.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&csimp_bytes);
+        rec.extend_from_slice(&(sorted_files.len() as u16).to_le_bytes());
+        for (suffix, f, path) in sorted_files {
+            let raw = fs::read(path)
+                .with_context(|| format!("Failed to read cone file {}", path.display()))?;
+            let b3 = f.blake3.to_ascii_lowercase();
+            anyhow::ensure!(
+                raw.len() as u64 == f.size
+                    && is_hex64(&b3)
+                    && blake3::hash(&raw).to_hex().as_str() == b3,
+                "Dependency cone file {} changed during pack encoding",
+                path.display()
+            );
+            rec.extend_from_slice(&(suffix.len() as u16).to_le_bytes());
+            rec.extend_from_slice(suffix.as_bytes());
+            rec.extend_from_slice(b3.as_bytes());
+            rec.extend_from_slice(&f.size.to_le_bytes());
+            rec.extend_from_slice(&raw);
+        }
+
+        if cur_mods > 0
+            && (cur.len().saturating_add(rec.len()) > target_bytes || cur_mods == u16::MAX as u32)
+        {
+            cur[72..76].copy_from_slice(&cur_mods.to_le_bytes());
+            shards.push(cur);
+            cur = new_header();
+            cur_mods = 0;
+        }
+        cur.extend_from_slice(&rec);
+        cur_mods += 1;
+    }
+    if cur_mods > 0 {
+        cur[72..76].copy_from_slice(&cur_mods.to_le_bytes());
+        shards.push(cur);
+    }
+    Ok(shards)
+}
+
+/// Unpack and BLAKE3-verify every file of a `TLCP` v1 dependency-cone pack shard into `stage_dir`.
+pub(crate) fn decode_dep_cone_pack_shard(
+    expected_key: &str,
+    bytes: &[u8],
+    stage_dir: &Path,
+    shard_idx: usize,
+) -> Result<Vec<DepConeInstallModule>> {
+    let key_lc = expected_key.to_ascii_lowercase();
+    anyhow::ensure!(is_hex64(&key_lc), "Invalid expected cone key");
+    anyhow::ensure!(
+        bytes.len() >= 76 && &bytes[..8] == DEP_CONE_PACK_MAGIC,
+        "Malformed dep-cone pack shard {shard_idx}: bad magic"
+    );
+    let hdr_key = std::str::from_utf8(&bytes[8..72]).unwrap_or("");
+    anyhow::ensure!(
+        hdr_key == key_lc,
+        "Dep-cone pack shard {shard_idx} key mismatch: expected {key_lc}, got {hdr_key}"
+    );
+    let mod_count = u32::from_le_bytes(bytes[72..76].try_into().unwrap()) as usize;
+    anyhow::ensure!(
+        (1..=65535).contains(&mod_count),
+        "Dep-cone pack shard {shard_idx} invalid module count {mod_count}"
+    );
+    let mut pos = 76usize;
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+        let end = pos
+            .checked_add(n)
+            .filter(|&e| e <= bytes.len())
+            .ok_or_else(|| anyhow::anyhow!("Truncated dep-cone pack shard {shard_idx}"))?;
+        let s = &bytes[*pos..end];
+        *pos = end;
+        Ok(s)
+    };
+
+    let mut out = Vec::with_capacity(mod_count);
+    let mut seen_mods = HashSet::with_capacity(mod_count);
+    for m_idx in 0..mod_count {
+        let mod_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let module = std::str::from_utf8(take(&mut pos, mod_len)?)
+            .context("Non-UTF8 module in dep-cone pack")?
+            .to_string();
+        anyhow::ensure!(
+            is_plain_module_name(&module) && seen_mods.insert(module.clone()),
+            "Invalid or duplicate module `{module}` in dep-cone pack"
+        );
+        let env_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        let env_raw = std::str::from_utf8(take(&mut pos, env_len)?)
+            .context("Non-UTF8 env digest in dep-cone pack")?;
+        let env_digest = if env_len == 0 {
+            None
+        } else {
+            let lc = env_raw.to_ascii_lowercase();
+            anyhow::ensure!(is_hex64(&lc), "Invalid env digest for `{module}`");
+            Some(lc)
+        };
+        let csimp_len = u32::from_le_bytes(take(&mut pos, 4)?.try_into().unwrap()) as usize;
+        anyhow::ensure!(csimp_len <= 16 * 1024 * 1024, "Oversized csimp blob in dep-cone pack");
+        let csimp_slice = take(&mut pos, csimp_len)?;
+        let csimp_posture = (!csimp_slice.is_empty()).then(|| csimp_slice.to_vec());
+
+        let file_count = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+        anyhow::ensure!(
+            (1..=DEP_CONE_SUFFIXES.len()).contains(&file_count),
+            "Invalid file count {file_count} for `{module}` in dep-cone pack"
+        );
+        let mut files = BTreeMap::new();
+        for _ in 0..file_count {
+            let suf_len = u16::from_le_bytes(take(&mut pos, 2)?.try_into().unwrap()) as usize;
+            let suffix = std::str::from_utf8(take(&mut pos, suf_len)?)
+                .context("Non-UTF8 suffix in dep-cone pack")?;
+            anyhow::ensure!(
+                DEP_CONE_SUFFIXES.contains(&suffix),
+                "Disallowed suffix `{suffix}` for `{module}` in dep-cone pack"
+            );
+            let b3 = std::str::from_utf8(take(&mut pos, 64)?)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            anyhow::ensure!(is_hex64(&b3), "Invalid file BLAKE3 for `{module}`");
+            let size = u64::from_le_bytes(take(&mut pos, 8)?.try_into().unwrap());
+            anyhow::ensure!(
+                size <= 1024 * 1024 * 1024,
+                "Oversized file ({size} bytes) for `{module}` in dep-cone pack"
+            );
+            let raw = take(&mut pos, size as usize)?;
+            anyhow::ensure!(
+                blake3::hash(raw).to_hex().as_str() == b3,
+                "BLAKE3 mismatch for `{module}.{suffix}` in dep-cone pack"
+            );
+            let staged = stage_dir.join(format!("{key_lc}_{shard_idx}_{m_idx}.{suffix}"));
+            fs::write(&staged, raw)?;
+            record_verified_file(&staged, &b3);
+            let f = DepConeFile { blake3: b3, size };
+            anyhow::ensure!(
+                files.insert(suffix.to_string(), (f, staged)).is_none(),
+                "Duplicate suffix `{suffix}` for `{module}` in dep-cone pack"
+            );
+        }
+        anyhow::ensure!(
+            files.contains_key("olean"),
+            "Dep-cone pack module `{module}` lacks `.olean`"
+        );
+        out.push(DepConeInstallModule {
+            module,
+            files,
+            csimp_posture,
+            env_digest,
+        });
+    }
+    anyhow::ensure!(
+        pos == bytes.len(),
+        "Trailing bytes in dep-cone pack shard {shard_idx}"
+    );
+    Ok(out)
+}
+
+#[cfg(test)]
+mod pack_tests {
+    use super::*;
+
+    #[test]
+    fn dep_cone_pack_shards_roundtrip_multi_shard_and_reject_tamper() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl_dep_cone_pack_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let key = "a".repeat(64);
+        let env_a = "b".repeat(64);
+        let env_b = "c".repeat(64);
+        let f1 = dir.join("A.olean");
+        let f1_tr = dir.join("A.trace");
+        let f2 = dir.join("B.olean");
+        fs::write(&f1, vec![0x41u8; 512])?;
+        fs::write(&f1_tr, b"trace-a")?;
+        fs::write(&f2, vec![0x42u8; 512])?;
+        let mk_file = |p: &Path| -> Result<(DepConeFile, PathBuf)> {
+            let raw = fs::read(p)?;
+            Ok((
+                DepConeFile {
+                    blake3: blake3::hash(&raw).to_hex().to_string(),
+                    size: raw.len() as u64,
+                },
+                p.to_path_buf(),
+            ))
+        };
+        let (df1, p1) = mk_file(&f1)?;
+        let (df1_tr, p1_tr) = mk_file(&f1_tr)?;
+        let (df2, p2) = mk_file(&f2)?;
+        let pub_a = DepConePublication {
+            key: key.clone(),
+            module: "Pkg.ModA".into(),
+            imports: vec![],
+            files: vec![("olean".into(), df1, p1), ("trace".into(), df1_tr, p1_tr)],
+            csimp_posture: Some(BlobEntry {
+                blob_hash: "d".repeat(64),
+                kind: "csimp_posture".into(),
+                size_bytes: 2,
+                rel_path: "thm:csimp_posture".into(),
+            }),
+            env_digest: env_a.clone(),
+        };
+        let pub_b = DepConePublication {
+            key: key.clone(),
+            module: "Pkg.ModB".into(),
+            imports: vec!["Pkg.ModA".into()],
+            files: vec![("olean".into(), df2, p2)],
+            csimp_posture: None,
+            env_digest: env_b.clone(),
+        };
+        // Small cap forces multi-shard splitting across ModA and ModB.
+        let shards = encode_dep_cone_pack_shards(&key, &[&pub_b, &pub_a], 600, |_| Ok(b"{}".to_vec()))?;
+        assert_eq!(shards.len(), 2, "expected 2 shards under 600-byte target cap");
+        assert_eq!(
+            parse_dep_cone_pack_entry(
+                &dep_cone_pack_entry_key(&key, 1),
+                &key,
+                &dep_cone_pack_module_name(1)
+            ),
+            Some(1)
+        );
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage)?;
+        let m0 = decode_dep_cone_pack_shard(&key, &shards[0], &stage, 0)?;
+        let m1 = decode_dep_cone_pack_shard(&key, &shards[1], &stage, 1)?;
+        assert_eq!(m0.len(), 1);
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m0[0].module, "Pkg.ModA");
+        assert_eq!(m0[0].env_digest.as_deref(), Some(env_a.as_str()));
+        assert_eq!(m0[0].csimp_posture.as_deref(), Some(b"{}".as_slice()));
+        assert_eq!(m1[0].module, "Pkg.ModB");
+        assert_eq!(m1[0].env_digest.as_deref(), Some(env_b.as_str()));
+
+        // Wrong expected key or flipped payload byte fails closed.
+        assert!(decode_dep_cone_pack_shard(&"e".repeat(64), &shards[0], &stage, 0).is_err());
+        let mut tampered = shards[0].clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(decode_dep_cone_pack_shard(&key, &tampered, &stage, 0).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
