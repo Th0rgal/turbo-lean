@@ -195,6 +195,8 @@ struct CasState {
     authed_requests: usize,
     /// Cut this blob's response off halfway (a dropped connection).
     truncate_blob: Option<String>,
+    /// Transient HTTP 500 responses to inject on `PUT /v1/cas/blobs/*` before succeeding.
+    transient_put_500s: usize,
     /// Audiences requested from the mock Actions OIDC endpoint.
     oidc_audiences: Vec<String>,
 }
@@ -274,6 +276,13 @@ fn handle(
         ("PUT", ["v1", "cas", "blobs", h]) => {
             if !authed {
                 return (401, b"{}".to_vec());
+            }
+            if st.transient_put_500s > 0 {
+                st.transient_put_500s -= 1;
+                return (
+                    500,
+                    br#"{"code":"internal","error":"Storage error: error sending request"}"#.to_vec(),
+                );
             }
             let raw = zstd::stream::decode_all(&body[..]).expect("client sends zstd");
             if blake3::hash(&raw).to_hex().as_str() != *h {
@@ -1325,4 +1334,28 @@ fn cas_dep_cones_publish_on_trusted_push_and_install_on_pinned_untrusted_pull() 
     assert!(cold
         .join(".lake/packages/dep_cas/.lake/build/lib/lean/DepCas/Base.olean")
         .is_file());
+}
+
+#[test]
+#[cfg(unix)]
+fn cas_push_retries_transient_blob_upload_500() {
+    let tmp = TempDir::new("retry_500");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+
+    cas.state.lock().unwrap().transient_put_500s = 2;
+    let pushed = push(&warm, &repo, &cas);
+    assert_eq!(pushed["transport"], "cas", "{pushed}");
+    assert_eq!(cas.state.lock().unwrap().transient_put_500s, 0);
+    let put_calls = cas
+        .log()
+        .iter()
+        .filter(|l| l.starts_with("PUT /v1/cas/blobs/"))
+        .count();
+    let unique_blobs = cas.uploaded_blobs().len();
+    assert_eq!(put_calls, unique_blobs + 2, "expected 2 retried PUTs");
 }
