@@ -1401,8 +1401,7 @@ use super::*;
         let dst = dir.join("snapshot.olean");
         fs::write(&src, b"immutable only by mode")?;
         fs::set_permissions(&src, fs::Permissions::from_mode(0o444))?;
-        let hash = blake3::hash(b"immutable only by mode").to_hex().to_string();
-        assert!(!link_immutable_snapshot_file(&src, &dst, &hash).unwrap());
+        assert!(!link_unwritable(&src, &dst, false));
         assert!(!dst.exists());
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -3594,6 +3593,95 @@ use super::*;
         );
         assert_eq!(ctx2.closure.label(), ctx.closure.label());
         assert_eq!(fs::read(snap.dir.join("Priv.olean")).unwrap(), a);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Snapshots of different import sets keep one copy of each `.olean`, the sealed blob,
+    /// which their files hardlink (or reflink) instead of copying. A snapshot built while a live
+    /// closure shares a blob inode copies instead of linking, so that closure's verified
+    /// `ctime`s never move and it stays `Bound`. A tampered blob is caught, rebuilt from the
+    /// source and never imported.
+    #[test]
+    fn test_closure_snapshots_share_sealed_blobs_without_unbinding_live_closures() {
+        let Some((tmp_dir, _store, env_vars, lean_bin)) = open_test_zygote_env("snap_links") else {
+            return;
+        };
+        struct ResetCacheBase;
+        impl Drop for ResetCacheBase {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetCacheBase;
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE
+            .with(|c| *c.borrow_mut() = Some(tmp_dir.join("cache/closure-realm")));
+        let lib = tmp_dir.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        let mut srcs = Vec::new();
+        for (name, body) in [
+            ("LkA", "def lkA : Nat := 1\n"),
+            ("LkB", "def lkB : Nat := 2\n"),
+            ("LkC", "def lkC : Nat := 3\n"),
+        ] {
+            let bytes = compile_test_olean(&lean_bin, &lib, name, body);
+            fs::write(lib.join(format!("{name}.olean")), &bytes).unwrap();
+            srcs.push(bytes);
+        }
+        let lp = lib.to_string_lossy().to_string();
+        let resolve = |imports: &str| {
+            resolve_zygote_context("leanprover/lean4:v4.36.0", &lp, &env_vars, &lean_bin, imports)
+        };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let id = |p: &Path| fs::metadata(p).map(|m| (m.dev(), m.ino())).unwrap();
+        let blob_a = || {
+            let hash = blake3::hash(&srcs[0]).to_hex().to_string();
+            closure_snapshot_root().join(CLOSURE_BLOB_DIR).join(hash)
+        };
+
+        let probe = tmp_dir.join("reflink-probe");
+        fs::write(&probe, b"x").unwrap();
+        let reflinks = reflink_file(&probe, &tmp_dir.join("reflink-probe.clone")).unwrap();
+        let a = resolve("LkA");
+        let a_file = a.closure.materialized.as_ref().expect("A").dir.join("LkA.olean");
+        let blob = fs::metadata(blob_a()).unwrap();
+        assert!(blob.permissions().readonly() && blob.uid() == unsafe { libc::geteuid() });
+        assert_eq!(id(&a_file) == id(&blob_a()), !reflinks, "linked unless reflinked");
+        // B is built while A is live: a private copy, and A keeps its proof.
+        let b = resolve("LkA,LkB");
+        let b_file = b.closure.materialized.as_ref().expect("B").dir.join("LkA.olean");
+        assert_ne!(id(&b_file), id(&blob_a()), "no link while a live closure shares the blob");
+        assert_eq!(fs::read(&b_file).unwrap(), srcs[0]);
+        assert_eq!(a.closure.binding(), ClosureBinding::Bound);
+        assert_eq!(b.closure.binding(), ClosureBinding::Bound);
+        drop((a, b));
+        // With no live closure, a new import set links the same blob: no new byte copy.
+        let c = resolve("LkA,LkC");
+        let c_dir = c.closure.materialized.as_ref().expect("C").dir.clone();
+        assert_eq!(id(&c_dir.join("LkA.olean")) == id(&blob_a()), !reflinks);
+        assert_eq!(c.closure.binding(), ClosureBinding::Bound);
+        // A byte flipped in the shared blob: C is unbound, and the next use rebuilds the blob
+        // from the source instead of importing the corrupt bytes.
+        let blob_path = blob_a();
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut bytes = fs::read(&blob_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&blob_path, &bytes).unwrap();
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o400)).unwrap();
+        if !reflinks {
+            assert_eq!(c.closure.binding(), ClosureBinding::Changed);
+        }
+        drop(c);
+        let c2 = resolve("LkA,LkC");
+        let c2_dir = c2.closure.materialized.as_ref().expect("C rebuilt").dir.clone();
+        assert_eq!(c2_dir, c_dir, "same label: same bytes");
+        assert_eq!(fs::read(c2_dir.join("LkA.olean")).unwrap(), srcs[0]);
+        if !reflinks {
+            // A clone kept C's bytes, so only a linked C needed the blob again.
+            assert_eq!(fs::read(blob_a()).unwrap(), srcs[0]);
+        }
+        assert_eq!(c2.closure.binding(), ClosureBinding::Bound);
+        drop(c2);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 

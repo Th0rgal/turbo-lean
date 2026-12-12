@@ -109,6 +109,7 @@ Set `TURBO_LEAN_GIT` before running `turbo-lean setup` so the MCP server inherit
 | `Refusing to trust stale external host-effect dependency module(s)` | Follow the [procedure](#procedure-when-check-refuses-host-effect-modules). |
 | `doctor` reports the toolchain as not usable | Run the `elan toolchain install <toolchain>` line it prints (the project's `lean-toolchain`). TurboLean refuses toolchains older than Lean 4.31 (`resolve_toolchain_compiler_with_roots` in `crates/turbo-lean/src/module_builder/dag.rs`). |
 | First `check` on a large project (Mathlib) is slow or times out | Run `turbo-lean build` once to warm the caches. The per-request budget is 90 s by default: raise it with `TURBO_LEAN_TIMEOUT_MS=900000` or `turbo-lean check --timeout SECONDS`. |
+| `not enough free disk space to snapshot the import closure` | The closure snapshot cache needs room for one copy of the imported `.olean` files: free space on that filesystem, or point `TURBO_LEAN_CACHE_DIR` at a larger one. Until then `check` runs without a snapshot (nothing cached for that closure) and audits refuse. |
 | `pr-verify` / `ci-verify` says bubblewrap is unavailable | `sudo apt install bubblewrap` (Linux only; not needed for `check` or MCP). |
 | `claude`/`codex` CLI not found by `setup` | Install the CLI, or use the manual equivalents in [MCP setup](#mcp-setup). |
 | OpenCode tools missing | OpenCode is configured manually; check with `opencode mcp list`. |

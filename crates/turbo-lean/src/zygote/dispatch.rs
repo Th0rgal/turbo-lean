@@ -356,6 +356,14 @@ pub(super) fn toolchain_lib_dir(lean_bin: &Path) -> Option<PathBuf> {
         .filter(|p| p.exists())
 }
 
+/// Too little disk to snapshot the closure: like any unmaterialized closure it runs unbound
+/// (nothing cached under a snapshot label), but say why rather than fill the disk silently.
+fn warn_unmaterialized(closure: &ClosureSnapshot) {
+    if let Some(msg) = &closure.materialize_error {
+        eprintln!("turbo-lean: warning: {msg}; checking without a closure snapshot");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_zygote_context(
     toolchain: &str,
@@ -444,6 +452,7 @@ pub(crate) fn resolve_zygote_context(
     // The worker imports a verified private copy of the closure, so later changes to the
     // search path cannot reach it; the copy's manifest digest labels its env and verdicts.
     closure.materialize(tc_lib.as_deref());
+    warn_unmaterialized(&closure);
     run_digest_test_hook("after_closure_snapshot");
     let imported_digest = match closure.label() {
         Some(label) => format!("snap:{label}"),
@@ -4847,7 +4856,7 @@ fn ensure_cow_base_master(
     base_label: &str,
     base_imports_csv: &str,
     base_module_hashes: &std::collections::BTreeMap<String, String>,
-    base_closure: ClosureSnapshot,
+    mut base_closure: ClosureSnapshot,
     effective_lean_path: &str,
     deadline: std::time::Instant,
 ) -> Result<std::sync::Arc<CowBaseEntry>> {
@@ -4937,6 +4946,9 @@ fn ensure_cow_base_master(
         .as_ref()
         .map(|m| m.dir_dev_ino)
         .unwrap_or((0, 0));
+    // The entry pins the snapshot for the master's lifetime but never reads its binding
+    // again: it must not keep later snapshots from linking blobs.
+    base_closure.release_links_lease();
     let entry = std::sync::Arc::new(CowBaseEntry {
         base_label: base_label.to_string(),
         toolchain_policy: toolchain_policy.to_string(),
@@ -5139,6 +5151,7 @@ fn attach_worktree_internal(
     let mut base_closure =
         ClosureSnapshot::take(&base_imports_csv, &effective_lean_path, tc_lib.as_deref());
     base_closure.materialize(tc_lib.as_deref());
+    warn_unmaterialized(&base_closure);
     let base_label = base_closure
         .label()
         .map(String::from)

@@ -252,6 +252,8 @@ pub(super) struct FileRead {
     pub(super) parsed_imports: Option<(Vec<crate::module_builder::ParsedImport>, bool)>,
     /// `fstat` was identical before and after the read.
     pub(super) stable: bool,
+    /// The opened object had no write permission bit.
+    pub(super) readonly: bool,
 }
 
 /// Digest a file through one open handle: canonicalize, open once, `fstat`, read, `fstat`
@@ -298,6 +300,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
                     deps: hit.deps,
                     parsed_imports: hit.parsed_imports,
                     stable: true,
+                    readonly: pre_meta.permissions().readonly(),
                 }));
             }
         }
@@ -344,6 +347,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
         deps,
         parsed_imports,
         stable,
+        readonly: pre_meta.permissions().readonly(),
     }))
 }
 
@@ -602,6 +606,8 @@ pub(crate) struct ClosureSnapshot {
     pub(crate) materialized: Option<MaterializedClosure>,
     /// Materialization read other bytes than the scan hashed.
     pub(super) materialize_changed: bool,
+    /// Materialization was refused before writing (low disk space): the actionable reason.
+    pub(crate) materialize_error: Option<String>,
 }
 
 /// A verified, immutable copy of a closure's non-toolchain `.olean`s and companions.
@@ -647,6 +653,10 @@ pub(crate) struct MaterializedClosure {
     #[cfg(unix)]
     #[allow(dead_code)]
     pub(super) lease_fd: Option<std::os::unix::io::OwnedFd>,
+    /// Shared `lock_blob_links` lease, held while any snapshot file shares its inode with a
+    /// blob (or another snapshot), so no link or unlink moves a verified `ctime`; never read.
+    #[allow(dead_code)]
+    pub(super) links_lease: Option<LinksLock>,
 }
 
 #[cfg(unix)]
@@ -1153,6 +1163,7 @@ impl ClosureSnapshot {
             fences,
             materialized: None,
             materialize_changed: false,
+            materialize_error: None,
         }
     }
 
@@ -1167,6 +1178,7 @@ impl ClosureSnapshot {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
             Err(SnapshotError::Io) => {}
+            Err(SnapshotError::LowDisk(msg)) => self.materialize_error = Some(msg),
         }
     }
 
@@ -1184,6 +1196,16 @@ impl ClosureSnapshot {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
             Err(SnapshotError::Io) => {}
+            Err(SnapshotError::LowDisk(msg)) => self.materialize_error = Some(msg),
+        }
+    }
+
+    /// Drop the shared `lock_blob_links` lease of a snapshot whose `binding` is never read
+    /// again (a long-lived CoW base entry), so it does not keep later snapshots from linking
+    /// blobs. Its bytes stay immutable: a link only moves an inode's `ctime`.
+    pub(super) fn release_links_lease(&mut self) {
+        if let Some(m) = self.materialized.as_mut() {
+            m.links_lease = None;
         }
     }
 
@@ -1272,7 +1294,21 @@ pub(super) enum SnapshotError {
     /// A source file no longer holds the bytes the scan hashed.
     Changed,
     Io,
+    /// Refused before writing: too little free disk space (the actionable message).
+    LowDisk(String),
 }
+
+/// An audit closure refused for low disk space: propagated, never retried module by module.
+#[derive(Debug)]
+pub(crate) struct ClosureLowDisk(pub(crate) String);
+
+impl std::fmt::Display for ClosureLowDisk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ClosureLowDisk {}
 
 impl From<std::io::Error> for SnapshotError {
     fn from(_: std::io::Error) -> Self {
@@ -1280,7 +1316,8 @@ impl From<std::io::Error> for SnapshotError {
     }
 }
 
-/// Snapshots kept beyond the current one before the least recently used are collected.
+/// Snapshots kept beyond the current one before the least recently used are collected (links
+/// to shared blobs: each costs its directory entries, not its bytes).
 pub(super) const CLOSURE_SNAPSHOT_KEEP: usize = 32;
 /// Snapshots used within this window are never collected (a pooled worker may still use one).
 pub(super) const CLOSURE_SNAPSHOT_MIN_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
@@ -1697,10 +1734,10 @@ pub(crate) fn purge_snapshot_dir(dir: &Path) {
 ///
 /// Every file comes from a private content-addressed blob (`<root>/blobs/<blake3>`): a copy
 /// of the resolved source (a reflink where the filesystem supports one), re-hashed through
-/// its own handle before it is published read-only under its hash. The snapshot tree is made
-/// of hardlinks to blobs, so an edit to one module copies only the changed files. Blobs are
-/// never hardlinked to sources: Lean `mmap`s `.olean`s, and an in-place rewrite of a shared
-/// inode would reach a cached env's untouched pages. Whatever the source path does after the
+/// its own handle before it is published read-only under its hash; snapshot files reflink
+/// or (`place_snapshot_file`) hardlink it, so it is the only copy. Blobs are never hardlinked
+/// to mutable sources: Lean `mmap`s `.olean`s, and an in-place rewrite of a shared inode
+/// would reach a cached env's untouched pages. Whatever the source path does after the
 /// copy (rewritten, renamed over, symlink retargeted, a shadow appearing earlier on the
 /// search path) the worker only sees verified blobs. The tree is published by an atomic
 /// `rename` and re-verified on every use (cheaply, through the `fstat`-keyed memo), including
@@ -1776,69 +1813,26 @@ fn materialize_closure_inner(
          -> Result<Option<(PathBuf, OleanFileStatSig)>, SnapshotError> {
             let path = dir.join(rel);
             match read_file_digest_opts(&path, false).map_err(|_| SnapshotError::Io)? {
-                // Opened by its canonical path: a symlink inside the snapshot is not ours.
-                Some(r) if Some(&r.hash) == hash.as_ref() && r.stable && r.canon == path => {
+                // Opened by its canonical path: a symlink inside the snapshot is not ours. A
+                // writable file is not sealed: its inode may be shared with a blob.
+                Some(r)
+                    if Some(&r.hash) == hash.as_ref()
+                        && r.stable
+                        && r.canon == path
+                        && r.readonly =>
+                {
                     Ok(Some((path, r.sig)))
                 }
                 None if hash.is_none() => Ok(None),
                 _ => Err(SnapshotError::Changed),
             }
         };
-        let par_workers = if files.len() >= 32 && !has_active_digest_test_hook() {
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(4)
-                .min(files.len())
-        } else {
-            1
-        };
-        if par_workers <= 1 {
-            let mut verified = Vec::with_capacity(files.len());
-            for item in &files {
-                if let Some(v) = verify_one(item)? {
-                    verified.push(v);
-                }
-            }
-            return Ok(verified);
-        }
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let aborted = std::sync::atomic::AtomicBool::new(false);
-        type VerifiedFile = Result<Option<(PathBuf, OleanFileStatSig)>, SnapshotError>;
-        let slots: Vec<std::sync::Mutex<Option<VerifiedFile>>> =
-            (0..files.len()).map(|_| std::sync::Mutex::new(None)).collect();
-        std::thread::scope(|s| {
-            for _ in 0..par_workers {
-                s.spawn(|| loop {
-                    if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= files.len() {
-                        break;
-                    }
-                    let res = verify_one(&files[idx]);
-                    if res.is_err() {
-                        aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    if let Ok(mut g) = slots[idx].lock() {
-                        *g = Some(res);
-                    }
-                });
-            }
-        });
-        let mut verified = Vec::with_capacity(files.len());
-        for slot in slots {
-            match slot.into_inner().unwrap_or(None) {
-                Some(Ok(Some(v))) => verified.push(v),
-                Some(Ok(None)) => {}
-                Some(Err(e)) => return Err(e),
-                None => return Err(SnapshotError::Changed),
-            }
-        }
-        Ok(verified)
+        let verified = par_try_map(files.len(), |idx| verify_one(&files[idx]))?;
+        Ok(verified.into_iter().flatten().collect())
     };
     let finish = |verified_dirs: Vec<(PathBuf, OleanFileStatSig)>,
-                  verified_files: Vec<(PathBuf, OleanFileStatSig)>|
+                  verified_files: Vec<(PathBuf, OleanFileStatSig)>,
+                  links_lease: Option<LinksLock>|
      -> Result<MaterializedClosure, SnapshotError> {
         let _ = ensure_private_dir(&root.join(CLOSURE_BLOB_DIR))?;
         let fence_probe_dir = ensure_private_dir(&root.join(CLOSURE_SNAPSHOT_USAGE_DIR))?;
@@ -1875,6 +1869,15 @@ fn materialize_closure_inner(
         // merely because its `.last-used` marker went idle while the run still needs it.
         #[cfg(unix)]
         let lease_fd = acquire_closure_snapshot_lease(&root, &label);
+        // The blob-link lease is needed only while a snapshot file shares its inode: a private
+        // copy (one link) never gains another name, as nothing links to a snapshot file.
+        #[cfg(unix)]
+        let links_lease = links_lease.filter(|_| {
+            use std::os::unix::fs::MetadataExt;
+            verified_files
+                .iter()
+                .any(|(p, _)| fs::symlink_metadata(p).map_or(true, |m| m.nlink() > 1))
+        });
         Ok(MaterializedClosure {
             fence,
             label: label.clone(),
@@ -1892,25 +1895,58 @@ fn materialize_closure_inner(
             files: verified_files,
             #[cfg(unix)]
             lease_fd,
+            links_lease,
         })
     };
+    let blobs = ensure_private_dir(&root.join(CLOSURE_BLOB_DIR))?;
     if dir.is_dir() {
+        // Verified under the shared `lock_blob_links` lease, kept while the handle lives.
+        let links_lease = lock_blob_links(&blobs, false);
         if let Ok(verified_files) = verify(&dir) {
             if let Ok(verified_dirs) = seal_and_stat_snapshot_dirs(&dir) {
                 mark_closure_snapshot_used_in(&root, &label)?;
-                if let Ok(mat) = finish(verified_dirs, verified_files) {
+                if let Ok(mat) = finish(verified_dirs, verified_files, links_lease) {
                     return Ok(mat);
                 }
             }
         }
-        // Not what its name says (a source rewritten in place through a hardlink, tampered
-        // permissions, or partially collected): unseal and rebuild it.
-        purge_snapshot_dir(&dir);
+        // Not what its name says (tampered bytes or permissions, or partially collected):
+        // move it aside (its files may share blob inodes) and rebuild it.
+        retire_snapshot_dir(&root, &dir);
     }
-    let blobs = ensure_private_dir(&root.join(CLOSURE_BLOB_DIR))?;
     let use_epoch_fastpath = epoch.is_some() && !has_active_digest_test_hook();
     let tmp = root.join(format!(".tmp-{}-{}", std::process::id(), next_tmp_id()));
+    // (relative name, hash, source, snapshot file, source length, its device, immutable)
+    let copy_jobs: Vec<(&Path, &str, &Path, PathBuf, u64, u64, bool)> = files
+        .iter()
+        .filter_map(|(rel, hash, src)| {
+            let hash = hash.as_deref()?;
+            let file = fs::File::open(src).ok();
+            let meta = file.as_ref().and_then(|f| f.metadata().ok());
+            let (len, dev) =
+                meta.map_or((0, 0), |m| (m.len(), OleanFileStatSig::from_meta(&m).dev));
+            let immutable = file.is_some_and(|f| immutable_source(&f));
+            let dst = tmp.join(rel);
+            Some((rel.as_path(), hash, src.as_path(), dst, len, dev, immutable))
+        })
+        .collect();
+    // Refuse to start filling the disk: the blobs still missing (none for an immutable source
+    // or one whose filesystem clones into the realm), plus the epoch path's snapshot copies.
+    let closure_bytes: u64 = copy_jobs.iter().map(|j| j.4).sum();
+    let mut need = if use_epoch_fastpath { closure_bytes } else { 0 };
+    let mut clones = std::collections::HashMap::new();
+    for &(_, hash, src, _, len, dev, immutable) in &copy_jobs {
+        if !immutable && fs::symlink_metadata(blobs.join(hash)).is_err() {
+            let clone = clones.entry(dev);
+            if !*clone.or_insert_with(|| reflinks_into(src, &blobs)) {
+                need += len;
+            }
+        }
+    }
+    check_closure_disk_space(&blobs, need)?;
     let mut preverified_sigs: Option<std::collections::HashMap<PathBuf, OleanFileStatSig>> = None;
+    // `LOCK_EX` on the blob links while this run links blobs into `tmp`.
+    let mut links: Option<LinksLock> = None;
     let built = (|| -> Result<(), SnapshotError> {
         #[cfg(unix)]
         {
@@ -1919,20 +1955,10 @@ fn materialize_closure_inner(
         }
         #[cfg(not(unix))]
         fs::create_dir(&tmp)?;
-        let mut parents = std::collections::BTreeSet::new();
-        let mut copy_jobs: Vec<(&Path, &str, &Path, PathBuf)> = Vec::with_capacity(files.len());
-        for (rel, hash, src) in &files {
-            let Some(hash) = hash.as_deref() else {
-                continue;
-            };
-            let dst = tmp.join(rel);
-            if let Some(parent) = dst.parent() {
-                if parent != tmp {
-                    parents.insert(parent.to_path_buf());
-                }
-            }
-            copy_jobs.push((rel.as_path(), hash, src.as_path(), dst));
-        }
+        let parents: std::collections::BTreeSet<&Path> = copy_jobs
+            .iter()
+            .filter_map(|(_, _, _, dst, ..)| dst.parent().filter(|p| *p != tmp))
+            .collect();
         for parent in parents {
             #[cfg(unix)]
             {
@@ -1940,10 +1966,10 @@ fn materialize_closure_inner(
                 fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
-                    .create(&parent)?;
+                    .create(parent)?;
             }
             #[cfg(not(unix))]
-            fs::create_dir_all(&parent)?;
+            fs::create_dir_all(parent)?;
         }
         if use_epoch_fastpath {
             // Resolve/populate epoch-verified blobs first so the parallel copy+hash stage
@@ -1952,7 +1978,7 @@ fn materialize_closure_inner(
             let mut resolved_blobs: Vec<(PathBuf, Option<OleanFileStatSig>)> =
                 Vec::with_capacity(copy_jobs.len());
             let mut newly_verified: Vec<(String, PathBuf, OleanFileStatSig)> = Vec::new();
-            for &(_, hash, src, _) in &copy_jobs {
+            for &(_, hash, src, ..) in &copy_jobs {
                 let hit = ep.verified_blobs.get(hash).and_then(|(p, sig, fence)| {
                     if sig.ctime_ns() >= *fence {
                         return None;
@@ -1999,112 +2025,39 @@ fn materialize_closure_inner(
                     }
                 }
             }
-            let par_workers = if copy_jobs.len() >= 16 {
-                std::thread::available_parallelism()
-                    .map(|n| n.get().min(8))
-                    .unwrap_or(4)
-                    .min(copy_jobs.len())
-            } else {
-                1
-            };
-            let slots: Vec<std::sync::Mutex<Option<Result<OleanFileStatSig, SnapshotError>>>> =
-                (0..copy_jobs.len())
-                    .map(|_| std::sync::Mutex::new(None))
-                    .collect();
-            if par_workers <= 1 {
-                for (idx, (_, hash, _, dst)) in copy_jobs.iter().enumerate() {
-                    let (ref blob, blob_sig) = resolved_blobs[idx];
-                    let res = copy_and_verify_snapshot_blob(blob, blob_sig, hash, dst);
-                    if let Err(e) = res {
-                        return Err(e);
-                    }
-                    if let Ok(mut g) = slots[idx].lock() {
-                        *g = Some(res);
-                    }
-                }
-            } else {
-                let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                let aborted = std::sync::atomic::AtomicBool::new(false);
-                std::thread::scope(|s| {
-                    for _ in 0..par_workers {
-                        s.spawn(|| loop {
-                            if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                                break;
-                            }
-                            let idx =
-                                next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= copy_jobs.len() {
-                                break;
-                            }
-                            let (_, hash, _, ref dst) = copy_jobs[idx];
-                            let (ref blob, blob_sig) = resolved_blobs[idx];
-                            let res = copy_and_verify_snapshot_blob(blob, blob_sig, hash, dst);
-                            if res.is_err() {
-                                aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            if let Ok(mut g) = slots[idx].lock() {
-                                *g = Some(res);
-                            }
-                        });
-                    }
-                });
-            }
-            let mut sig_map = std::collections::HashMap::with_capacity(copy_jobs.len());
-            for (idx, (rel, _, _, _)) in copy_jobs.iter().enumerate() {
-                match slots[idx].lock().ok().and_then(|mut g| g.take()) {
-                    Some(Ok(sig)) => {
-                        sig_map.insert((*rel).to_path_buf(), sig);
-                    }
-                    Some(Err(e)) => return Err(e),
-                    None => return Err(SnapshotError::Changed),
-                }
-            }
+            // Private copies: the epoch memo keys on `ctime`, which linking blobs would move.
+            let sigs = par_try_map(copy_jobs.len(), |idx| {
+                let (_, hash, _, ref dst, ..) = copy_jobs[idx];
+                let (ref blob, blob_sig) = resolved_blobs[idx];
+                copy_and_verify_snapshot_blob(blob, blob_sig, hash, dst)
+            })?;
+            let rels = copy_jobs.iter().map(|(rel, ..)| rel.to_path_buf());
+            let sig_map = rels.zip(sigs).collect();
             preverified_sigs = Some(sig_map);
             return Ok(());
         }
-        let par_workers = if copy_jobs.len() >= 32 && !has_active_digest_test_hook() {
-            std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(4)
-                .min(copy_jobs.len())
-        } else {
-            1
-        };
-        if par_workers <= 1 {
-            for (_, hash, src, dst) in &copy_jobs {
-                copy_verified_snapshot_file(&blobs, hash, src, dst)?;
-            }
-        } else {
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let first_err: std::sync::Mutex<Option<SnapshotError>> = std::sync::Mutex::new(None);
-            let aborted = std::sync::atomic::AtomicBool::new(false);
-            std::thread::scope(|s| {
-                for _ in 0..par_workers {
-                    s.spawn(|| loop {
-                        if aborted.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= copy_jobs.len() {
-                            break;
-                        }
-                        let (_, hash, src, ref dst) = copy_jobs[idx];
-                        if let Err(e) = copy_verified_snapshot_file(&blobs, hash, src, dst) {
-                            aborted.store(true, std::sync::atomic::Ordering::Relaxed);
-                            if let Ok(mut g) = first_err.lock() {
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
-                            }
-                            break;
-                        }
-                    });
-                }
-            });
-            if let Some(e) = first_err.into_inner().unwrap_or(None) {
-                return Err(e);
-            }
+        // Phase 1, unlocked: the one copy of each source's bytes, as a sealed blob (none for
+        // an immutable source).
+        let made = par_try_map(copy_jobs.len(), |idx| {
+            let (_, hash, src, .., immutable) = copy_jobs[idx];
+            (!immutable)
+                .then(|| ensure_closure_blob(&blobs, hash, src))
+                .transpose()
+        })?;
+        // Phase 2: clone those bytes, or link them under `LOCK_EX`; copy them only while a
+        // live closure holds that lock shared.
+        links = lock_blob_links(&blobs, true);
+        let first_blob = made.iter().flatten().next();
+        let reflinks = first_blob.is_some_and(|b| reflinks_into(b, &blobs));
+        if links.is_none() && !reflinks {
+            check_closure_disk_space(&blobs, closure_bytes)?;
         }
+        let linked = links.is_some();
+        par_try_map(copy_jobs.len(), |idx| {
+            let (_, hash, src, ref dst, ..) = copy_jobs[idx];
+            let blob = made[idx].as_deref();
+            place_snapshot_file(&blobs, hash, src, blob, dst, linked, reflinks)
+        })?;
         Ok(())
     })();
     if let Err(e) = built {
@@ -2140,123 +2093,279 @@ fn materialize_closure_inner(
         }
         Ok(verified)
     };
-    let (verified_dirs, verified_files) = match fs::rename(&tmp, &dir) {
-        Ok(()) => {
-            if let Some(ref sigs) = preverified_sigs {
-                let res = seal_and_stat_snapshot_dirs(&dir)
-                    .and_then(|vd| verify_preverified(&dir, sigs).map(|vf| (vd, vf)));
-                match res {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        purge_snapshot_dir(&dir);
-                        return Err(e);
-                    }
-                }
-            } else {
-                match verify(&dir)
-                    .and_then(|vf| seal_and_stat_snapshot_dirs(&dir).map(|vd| (vd, vf)))
-                {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        purge_snapshot_dir(&dir);
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        Err(_) => {
-            // Published concurrently by another request: use that one if it verifies.
-            purge_snapshot_dir(&tmp);
-            match verify(&dir)
-                .and_then(|vf| seal_and_stat_snapshot_dirs(&dir).map(|vd| (vd, vf)))
-            {
-                Ok(pair) => pair,
-                Err(e) => {
-                    purge_snapshot_dir(&dir);
-                    return Err(e);
-                }
-            }
-        }
-    };
+    let published = fs::rename(&tmp, &dir).is_ok();
+    if !published {
+        // Published concurrently by another request: use that one if it verifies.
+        purge_snapshot_dir(&tmp);
+    }
+    // Release `LOCK_EX` (the collection retakes it), then verify under the shared lease.
+    drop(links);
     mark_closure_snapshot_used_in(&root, &label)?;
     collect_closure_snapshots(&root, &label);
-    finish(verified_dirs, verified_files)
+    let links_lease = lock_blob_links(&blobs, false);
+    let verified = match (&preverified_sigs, published) {
+        (Some(sigs), true) => seal_and_stat_snapshot_dirs(&dir)
+            .and_then(|vd| verify_preverified(&dir, sigs).map(|vf| (vd, vf))),
+        _ => verify(&dir).and_then(|vf| seal_and_stat_snapshot_dirs(&dir).map(|vd| (vd, vf))),
+    };
+    let (verified_dirs, verified_files) = match verified {
+        Ok(pair) => pair,
+        Err(e) => {
+            retire_snapshot_dir(&root, &dir);
+            return Err(e);
+        }
+    };
+    finish(verified_dirs, verified_files, links_lease)
 }
 
 pub(super) const CLOSURE_BLOB_DIR: &str = "blobs";
 
-/// Populate `dst` as a snapshot-private read-only inode holding `hash` (reflink/copy from the
-/// verified blob cache, never a shared hardlink whose `ctime` would advance on sibling link/unlink).
-pub(super) fn copy_verified_snapshot_file(
+/// Least headroom a materialization leaves free beyond the bytes it writes.
+pub(super) const CLOSURE_MIN_HEADROOM: u64 = 512 << 20;
+
+/// The refusal, if any, to write `need` bytes into `dir` with `avail` free: below
+/// `need + max(need / 10, CLOSURE_MIN_HEADROOM)`; nothing to write is never refused.
+pub(super) fn closure_disk_refusal(dir: &Path, avail: u64, need: u64) -> Option<String> {
+    const MIB: u64 = 1 << 20;
+    let headroom = (need / 10).max(CLOSURE_MIN_HEADROOM);
+    (need > 0 && avail < need.saturating_add(headroom)).then(|| {
+        format!(
+            "not enough free disk space to snapshot the import closure: it needs {} MiB plus \
+             {} MiB of headroom in {} but only {} MiB are free; free some space, or set \
+             TURBO_LEAN_CACHE_DIR to a cache on a larger filesystem",
+            need.div_ceil(MIB),
+            headroom.div_ceil(MIB),
+            dir.display(),
+            avail / MIB
+        )
+    })
+}
+
+/// `closure_disk_refusal` against the free space of `dir`'s filesystem.
+fn check_closure_disk_space(dir: &Path, need: u64) -> Result<(), SnapshotError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_dir =
+            std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| SnapshotError::Io)?;
+        let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        if need > 0 && unsafe { libc::statvfs(c_dir.as_ptr(), st.as_mut_ptr()) } == 0 {
+            let st = unsafe { st.assume_init() };
+            let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+            if let Some(msg) = closure_disk_refusal(dir, avail, need) {
+                return Err(SnapshotError::LowDisk(msg));
+            }
+        }
+    }
+    let _ = (dir, need);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) type LinksLock = std::os::unix::io::OwnedFd;
+#[cfg(not(unix))]
+pub(super) type LinksLock = ();
+
+/// `flock` on the blob directory: linking or unlinking a blob inode moves the `ctime` that
+/// `MaterializedClosure::binding` checks, so it takes `LOCK_EX` (`exclusive`, never waited
+/// for) while a closure sharing an inode holds `LOCK_SH` from before it verifies until dropped.
+pub(super) fn lock_blob_links(blobs: &Path, exclusive: bool) -> Option<LinksLock> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(blobs)
+            .ok()?;
+        let op = if exclusive {
+            libc::LOCK_EX | libc::LOCK_NB
+        } else {
+            libc::LOCK_SH
+        };
+        loop {
+            if unsafe { libc::flock(dir.as_raw_fd(), op) } == 0 {
+                return Some(dir.into());
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (blobs, exclusive);
+        None
+    }
+}
+
+/// Move a snapshot that failed verification out of the way without unlinking anything (its
+/// files may share blob inodes): the collector purges it under `LOCK_EX`.
+fn retire_snapshot_dir(root: &Path, dir: &Path) {
+    let aside = root.join(format!(
+        ".tmp-retired-{}-{}",
+        std::process::id(),
+        next_tmp_id()
+    ));
+    let _ = fs::rename(dir, aside);
+}
+
+/// `job(i)` for every `i < n`, on up to 8 threads once `n >= 32` (serially while a digest test
+/// hook is active), stopping at the first error.
+fn par_try_map<T: Send>(
+    n: usize,
+    job: impl Fn(usize) -> Result<T, SnapshotError> + Sync,
+) -> Result<Vec<T>, SnapshotError> {
+    let par_workers = if n >= 32 && !has_active_digest_test_hook() {
+        std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4)
+            .min(n)
+    } else {
+        1
+    };
+    if par_workers <= 1 {
+        return (0..n).map(job).collect();
+    }
+    let slots: Vec<std::sync::Mutex<Option<T>>> = (0..n).map(|_| Default::default()).collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let first_err: std::sync::Mutex<Option<SnapshotError>> = std::sync::Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..par_workers {
+            s.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= n || first_err.lock().map_or(true, |g| g.is_some()) {
+                    break;
+                }
+                match job(idx) {
+                    Ok(v) => *slots[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(v),
+                    Err(e) => {
+                        if let Ok(mut g) = first_err.lock() {
+                            g.get_or_insert(e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or(Some(SnapshotError::Io)) {
+        return Err(e);
+    }
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .ok()
+                .flatten()
+                .ok_or(SnapshotError::Changed)
+        })
+        .collect()
+}
+
+/// Place `hash`'s bytes at `dst`, sealed read-only, without another copy where possible: a
+/// reflink of the blob where `reflinks` (a private inode), else under `LOCK_EX` (`linked`) a
+/// hardlink to the immutable source (`blob` is `None`) or to the sealed blob, else a copy.
+pub(super) fn place_snapshot_file(
     blobs: &Path,
     hash: &str,
     src: &Path,
+    blob: Option<&Path>,
     dst: &Path,
+    linked: bool,
+    reflinks: bool,
 ) -> Result<(), SnapshotError> {
-    if link_immutable_snapshot_file(src, dst, hash)? {
+    if linked && blob.is_none() && link_unwritable(src, dst, false) {
         return Ok(());
     }
-    let blob = ensure_closure_blob(blobs, hash, src)?;
-    copy_file_reflink(&blob, dst).map_err(|_| SnapshotError::Changed)?;
+    let blob = match blob {
+        // Collected between the phases (before this run took `LOCK_EX`): make it again.
+        Some(b) if fs::symlink_metadata(b).is_ok() => b.to_path_buf(),
+        _ => ensure_closure_blob(blobs, hash, src)?,
+    };
+    if !(reflinks && reflink_file(&blob, dst).map_err(|_| SnapshotError::Changed)?) {
+        if linked && link_unwritable(&blob, dst, true) {
+            return Ok(());
+        }
+        fs::copy(&blob, dst).map_err(|_| SnapshotError::Changed)?;
+    }
     let mut perms = fs::metadata(dst)?.permissions();
     perms.set_readonly(true);
     fs::set_permissions(dst, perms)?;
     Ok(())
 }
 
-pub(super) fn link_immutable_snapshot_file(src: &Path, dst: &Path, hash: &str) -> Result<bool, SnapshotError> {
+/// Hardlink `dst` to `src` if that inode can never be written again: a `blob` we own with no
+/// write bit (nothing reopens a realm file for writing; a blob that lost its seal or its hash
+/// is replaced, never rewritten), or a read-only fs-verity or read-only-mount source. The link
+/// is kept only if it reached the inode that was checked.
+pub(super) fn link_unwritable(src: &Path, dst: &Path, blob: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(file) = fs::File::open(src) else {
+            return false;
+        };
+        let Ok(m) = file.metadata() else {
+            return false;
+        };
+        let owned = m.uid() == unsafe { libc::geteuid() };
+        let unwritable = m.is_file()
+            && m.permissions().readonly()
+            && if blob { owned } else { immutable_source(&file) };
+        if !unwritable || fs::hard_link(src, dst).is_err() {
+            return false;
+        }
+        let same =
+            fs::symlink_metadata(dst).is_ok_and(|d| (d.dev(), d.ino()) == (m.dev(), m.ino()));
+        if !same {
+            let _ = fs::remove_file(dst);
+        }
+        same
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst, blob);
+        false
+    }
+}
+
+/// Whether `file`'s bytes cannot change in place: an fs-verity file, or one on a read-only
+/// mount.
+fn immutable_source(file: &fs::File) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::{fs::MetadataExt, io::AsRawFd};
-        let file = fs::File::open(src)?;
-        let before = file.metadata()?;
+        use std::os::unix::io::AsRawFd;
         let mut flags: libc::c_long = 0;
-        let verity = unsafe { libc::ioctl(file.as_raw_fd(), 0x80086601 as libc::c_ulong, &mut flags) } == 0 && flags & 0x00100000 != 0;
+        let verity =
+            unsafe { libc::ioctl(file.as_raw_fd(), 0x80086601 as libc::c_ulong, &mut flags) } == 0
+                && flags & 0x00100000 != 0;
         let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        let readonly_fs = unsafe {
-            libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
-                && stat.assume_init().f_flag & libc::ST_RDONLY != 0
-        };
-        if (!verity && !readonly_fs) || !before.permissions().readonly() {
-            return Ok(false);
-        }
-        if fs::hard_link(src, dst).is_err() {
-            return Ok(false);
-        }
-        let verified = read_file_digest_opts(dst, false)
-            .ok()
-            .flatten()
-            .is_some_and(|r| {
-                r.stable
-                    && r.hash == hash
-                    && r.sig.dev == before.dev()
-                    && r.sig.ino == before.ino()
-                    && fs::metadata(dst).is_ok_and(|after| {
-                        after.len() == before.len()
-                            && after.mtime() == before.mtime()
-                            && after.mtime_nsec() == before.mtime_nsec()
-                    })
-            });
-        if !verified {
-            let _ = fs::remove_file(dst);
-            return Err(SnapshotError::Changed);
-        }
-        Ok(true)
+        verity
+            || unsafe {
+                libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
+                    && stat.assume_init().f_flag & libc::ST_RDONLY != 0
+            }
     }
     #[cfg(not(target_os = "linux"))]
-    { let _ = (src, dst, hash); Ok(false) }
+    {
+        let _ = file;
+        false
+    }
 }
 
 /// The verified blob holding `hash`, copied from `src` if not yet present.
 pub(super) fn ensure_closure_blob(blobs: &Path, hash: &str, src: &Path) -> Result<PathBuf, SnapshotError> {
     let blob = blobs.join(hash);
     match read_file_digest_opts(&blob, false) {
-        Ok(Some(r)) if r.hash == hash && r.stable => return Ok(blob),
+        Ok(Some(r)) if r.hash == hash && r.stable && r.readonly => return Ok(blob),
         Ok(None) => {}
-        // Not what its name says: replace it.
-        _ => {
+        // Not what its name says, or no longer sealed: replace it. Unlocked, the unlink moves
+        // the `ctime` of a closure linking it, which imported these bad bytes: unbound anyway.
+        Ok(Some(r)) if r.stable => {
             let _ = fs::remove_file(&blob);
         }
+        // Unreadable, or read while another run linked it: never unlink a possibly good blob.
+        _ => return Err(SnapshotError::Io),
     }
     let tmp = blobs.join(format!(".tmp-{}-{}", std::process::id(), next_tmp_id()));
     let res = (|| -> Result<(), SnapshotError> {
@@ -2277,16 +2386,35 @@ pub(super) fn ensure_closure_blob(blobs: &Path, hash: &str, src: &Path) -> Resul
                 .map_err(|_| SnapshotError::Io)?;
             let c_blob = std::ffi::CString::new(blob.as_os_str().as_bytes())
                 .map_err(|_| SnapshotError::Io)?;
+            // On Linux one no-replace rename publishes it: the blob never has a second name
+            // whose later unlink would move its `ctime` once a snapshot links it.
+            #[cfg(target_os = "linux")]
+            if unsafe {
+                libc::renameat2(
+                    libc::AT_FDCWD,
+                    c_tmp.as_ptr(),
+                    libc::AT_FDCWD,
+                    c_blob.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            } == 0
+            {
+                return Ok(());
+            }
+            // Elsewhere, link then unlink the temp name. A snapshot linked to the blob in
+            // between sees its `ctime` move: it fails closed as `Changed` and is rebuilt.
             if unsafe { libc::link(c_tmp.as_ptr(), c_blob.as_ptr()) } == 0 {
                 let _ = fs::remove_file(&tmp);
                 return Ok(());
             }
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
-                if let Ok(Some(r)) = read_file_digest_opts(&blob, false) {
-                    if r.hash == hash && r.stable {
+                match read_file_digest_opts(&blob, false) {
+                    Ok(Some(r)) if r.hash == hash && r.stable && r.readonly => {
                         let _ = fs::remove_file(&tmp);
                         return Ok(());
                     }
+                    Ok(Some(r)) if r.stable => {}
+                    _ => return Err(SnapshotError::Io),
                 }
             }
         }
@@ -2371,6 +2499,38 @@ fn copy_and_verify_snapshot_blob(
     Ok(dst_sig)
 }
 
+/// Clone `src` into a new file `dst` (`FICLONE`, sharing its extents): `Ok(false)`, leaving
+/// no `dst`, where the filesystem cannot.
+pub(super) fn reflink_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    let from = fs::File::open(src)?;
+    let to = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
+            return Ok(true);
+        }
+    }
+    drop(to);
+    fs::remove_file(dst)?;
+    Ok(false)
+}
+
+/// Whether `src` clones into `dir` without copying its bytes (a throwaway `FICLONE` probe).
+fn reflinks_into(src: &Path, dir: &Path) -> bool {
+    let probe = dir.join(format!(
+        ".tmp-probe-{}-{}",
+        std::process::id(),
+        next_tmp_id()
+    ));
+    let cloned = reflink_file(src, &probe).unwrap_or(false);
+    let _ = fs::remove_file(&probe);
+    cloned
+}
+
 /// Copy `src` to a new file `dst`: a reflink (`FICLONE`) when the filesystem supports it,
 /// otherwise a byte copy. Either way `dst` is an independent inode.
 pub(crate) fn copy_file_reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -2415,7 +2575,13 @@ pub(super) fn fence_after_in(dir: &Path, newest: i128) -> Option<i128> {
 /// see `acquire_closure_snapshot_lease`) is never evicted, however idle its `.last-used`
 /// marker: concurrent workers must not lose the snapshot they imported out from under their
 /// run. Orphaned lease files whose snapshot is gone are collected again once uncontended.
+///
+/// Blobs, and dirs whose files share an inode, go only under `LOCK_EX` from `lock_blob_links`.
 pub(super) fn collect_closure_snapshots(root: &Path, keep: &str) {
+    let blobs = root.join(CLOSURE_BLOB_DIR);
+    let links = lock_blob_links(&blobs, true);
+    let exclusive = links.is_some() || fs::symlink_metadata(&blobs).is_err();
+    let collectable = |dir: &Path| exclusive || shares_no_inode(dir);
     let Ok(rd) = fs::read_dir(root) else { return };
     let now = std::time::SystemTime::now();
     let idle = |p: &Path| {
@@ -2432,7 +2598,7 @@ pub(super) fn collect_closure_snapshots(root: &Path, keep: &str) {
         let name = e.file_name().to_string_lossy().to_string();
         let path = e.path();
         if name.starts_with(".tmp-") {
-            if idle(&path) > 6 * CLOSURE_SNAPSHOT_MIN_IDLE {
+            if idle(&path) > 6 * CLOSURE_SNAPSHOT_MIN_IDLE && collectable(&path) {
                 purge_snapshot_dir(&path);
             }
         } else if name.ends_with(LOCK_SUFFIX) {
@@ -2463,7 +2629,7 @@ pub(super) fn collect_closure_snapshots(root: &Path, keep: &str) {
             if removed >= excess {
                 break;
             }
-            if *age > CLOSURE_SNAPSHOT_MIN_IDLE {
+            if *age > CLOSURE_SNAPSHOT_MIN_IDLE && collectable(path) {
                 #[cfg(unix)]
                 let Some(eviction_lock) = SnapshotEvictionLock::try_acquire(root, name, true) else {
                     continue;
@@ -2480,6 +2646,8 @@ pub(super) fn collect_closure_snapshots(root: &Path, keep: &str) {
     // Blobs no snapshot links any more (link count 1), once idle.
     #[cfg(unix)]
     for e in fs::read_dir(root.join(CLOSURE_BLOB_DIR))
+        .ok()
+        .filter(|_| links.is_some())
         .into_iter()
         .flatten()
         .flatten()
@@ -2504,6 +2672,26 @@ pub(super) fn collect_closure_snapshots(root: &Path, keep: &str) {
         }
         #[cfg(not(unix))]
         let _ = (label, fs::remove_file(path));
+    }
+}
+
+/// Whether no file under `dir` shares its inode with another name (link count 1 throughout),
+/// so removing it moves no `ctime` a live closure verified.
+fn shares_no_inode(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::read_dir(dir).is_ok_and(|rd| {
+            rd.flatten().all(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => shares_no_inode(&e.path()),
+                _ => e.metadata().is_ok_and(|m| m.nlink() == 1),
+            })
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
     }
 }
 
@@ -2701,6 +2889,74 @@ pub(super) fn hex_encode_bytes(bytes: &[u8]) -> String {
 #[cfg(all(test, unix))]
 mod snapshot_tests {
     use super::*;
+
+    /// The disk guard refuses below `need + max(need / 10, 512 MiB)` free, never with nothing
+    /// to write, and says what to do.
+    #[test]
+    fn closure_disk_refusal_follows_need_plus_headroom() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let dir = Path::new("/cache");
+        for (avail, need, refused) in [
+            (0, 0, false),
+            (GIB + 512 * MIB, GIB, false),
+            (GIB + 512 * MIB - 1, GIB, true),
+            (11 * GIB, 10 * GIB, false),
+            (11 * GIB - 1, 10 * GIB, true),
+        ] {
+            let got = closure_disk_refusal(dir, avail, need).is_some();
+            assert_eq!(got, refused, "avail {avail}, need {need}");
+        }
+        let msg = closure_disk_refusal(dir, GIB, 3 * GIB).unwrap();
+        assert!(
+            msg.contains("3072 MiB plus 512 MiB") && msg.contains("only 1024 MiB"),
+            "{msg}"
+        );
+        assert!(msg.contains("TURBO_LEAN_CACHE_DIR"), "{msg}");
+    }
+
+    /// Every placed snapshot file is sealed, whichever branch placed it, and shares the blob
+    /// inode only when linked (`LOCK_EX`) without a clone; a blob that lost its seal is never
+    /// linked and is replaced, and one collected since phase 1 is made again.
+    #[test]
+    fn place_snapshot_file_seals_every_branch() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_snap_place_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let blobs = dir.join(CLOSURE_BLOB_DIR);
+        fs::create_dir_all(&blobs).unwrap();
+        let src = dir.join("Src.olean");
+        fs::write(&src, b"sealed bytes").unwrap();
+        let hash = blake3::hash(b"sealed bytes").to_hex().to_string();
+        let blob = ensure_closure_blob(&blobs, &hash, &src).unwrap();
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+        assert_ne!(ino(&blob), ino(&src), "never the source inode");
+        assert!(!link_unwritable(&src, &dir.join("src-link"), false));
+        let clones = reflinks_into(&blob, &blobs);
+        let cases = [(true, true), (false, true), (true, false), (false, false)];
+        for (i, (linked, reflink)) in cases.into_iter().enumerate() {
+            if i == 3 {
+                fs::remove_file(&blob).unwrap();
+            }
+            let dst = dir.join(format!("placed{i}"));
+            place_snapshot_file(&blobs, &hash, &src, Some(&blob), &dst, linked, reflink).unwrap();
+            let sealed = fs::metadata(&dst).unwrap().permissions().readonly();
+            assert!(sealed, "placed{i}");
+            assert_eq!(fs::read(&dst).unwrap(), b"sealed bytes");
+            let shared = linked && !(reflink && clones);
+            assert_eq!(ino(&dst) == ino(&blob), shared, "placed{i}");
+        }
+        let (sealed, _pin) = (ino(&blob), fs::File::open(&blob).unwrap());
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!link_unwritable(&blob, &dir.join("unsealed"), true));
+        let again = ensure_closure_blob(&blobs, &hash, &src).unwrap();
+        assert!(fs::metadata(&again).unwrap().permissions().readonly());
+        assert_ne!(ino(&again), sealed, "unsealed: replaced, not reused");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// The stat-keyed memo must avoid the byte read on an unchanged file, then fail closed as
     /// soon as its timestamps (same-size, same-inode overwrite), length, or inode change.
@@ -2938,6 +3194,8 @@ mod snapshot_tests {
     /// An active run's snapshot (shared flock lease on `<label>.lock`) must survive a concurrent
     /// collection pass however idle its `.last-used` marker, becoming collectable again once
     /// the lease is released; uncontended orphan lease files are collected, held ones kept.
+    /// A live closure's shared blob lock keeps only what shares a blob inode: the private
+    /// snapshots and temp dirs still go, so the cache stays at its budget.
     #[test]
     fn collect_closure_snapshots_honors_flock_leases_and_orphan_locks() {
         let root = std::env::temp_dir().join(format!(
@@ -2959,12 +3217,23 @@ mod snapshot_tests {
             fs::write(&marker, b"").unwrap();
             backdate(&marker, age_secs);
         };
-        // 40 snapshots past the idle window; `leased` is the OLDEST of them all.
+        // 40 snapshots past the idle window; `leased` and `linked` are the OLDEST of them all.
         let mut labels: Vec<String> = (0..40).map(|i| format!("snap{i:03}")).collect();
         labels.push("leased".to_string());
+        labels.push("linked".to_string());
         for label in &labels {
-            stage(label, if label == "leased" { 1900 } else { 900 });
+            let oldest = label == "leased" || label == "linked";
+            stage(label, if oldest { 1900 } else { 900 });
         }
+        let blobs = root.join(CLOSURE_BLOB_DIR);
+        fs::create_dir_all(&blobs).unwrap();
+        fs::hard_link(root.join("linked/P.olean"), blobs.join("b")).unwrap();
+        fs::create_dir_all(root.join(".tmp-old")).unwrap();
+        fs::write(root.join(".tmp-old/P.olean"), b"x").unwrap();
+        let old = std::time::SystemTime::now() - 7 * CLOSURE_SNAPSHOT_MIN_IDLE;
+        let tmp_old = fs::File::open(root.join(".tmp-old")).unwrap();
+        tmp_old.set_modified(old).unwrap();
+        let live = lock_blob_links(&blobs, false).expect("shared blob lock");
         let lease = acquire_closure_snapshot_lease(&root, "leased").expect("lease acquired");
         assert!(closure_snapshot_lease_held(&root, "leased"));
         fs::write(root.join("orph.lock"), b"").unwrap();
@@ -2975,12 +3244,20 @@ mod snapshot_tests {
             root.join("leased").is_dir(),
             "a leased snapshot must survive collection even as the oldest candidate"
         );
+        assert!(root.join("linked").is_dir() && blobs.join("b").exists());
+        assert!(
+            !root.join(".tmp-old").exists(),
+            "a private temp dir goes under LOCK_SH"
+        );
+        drop(live);
         let remaining = fs::read_dir(&root)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| {
                 let n = e.file_name().to_string_lossy().to_string();
-                n != CLOSURE_SNAPSHOT_USAGE_DIR && !n.ends_with(LOCK_SUFFIX)
+                n != CLOSURE_SNAPSHOT_USAGE_DIR
+                    && n != CLOSURE_BLOB_DIR
+                    && !n.ends_with(LOCK_SUFFIX)
             })
             .count();
         assert_eq!(
@@ -3003,7 +3280,7 @@ mod snapshot_tests {
         }
         collect_closure_snapshots(&root, "");
         assert!(
-            !root.join("leased").exists(),
+            !root.join("leased").exists() && !root.join("linked").exists(),
             "a snapshot must be collectable once its lease is released"
         );
         assert!(
