@@ -95,10 +95,19 @@ impl Agent {
 
     /// The entry `setup` wants (a subset of what the agent stores: it adds fields such as `env`).
     fn want_entry(self, exe: &str) -> Value {
-        match self {
+        self.want_entry_with(exe, trusted_git_env())
+    }
+
+    /// `want_entry` that passes `git` (a vetted `TURBO_LEAN_GIT`) on to the MCP server's environment.
+    fn want_entry_with(self, exe: &str, git: Option<&str>) -> Value {
+        let mut entry = match self {
             Agent::Codex => json!({"command": exe, "args": ["mcp"]}),
             _ => json!({"type": "stdio", "command": exe, "args": ["mcp"]}),
+        };
+        if let Some(git) = git {
+            entry["env"] = json!({"TURBO_LEAN_GIT": git});
         }
+        entry
     }
 
     /// `<agent> mcp add ...` arguments registering `entry`. Replacing an entry goes through
@@ -157,6 +166,46 @@ fn json_subset(want: &Value, have: &Value) -> bool {
             .all(|(k, v)| h.get(k).is_some_and(|hv| json_subset(v, hv))),
         _ => want == have,
     }
+}
+
+/// `TURBO_LEAN_GIT` as the agents should see it: the canonical path, only if it passes the same
+/// vetting as at runtime (outside any checkout, git >= 2.46). Otherwise say why and pass nothing.
+fn vetted_git(raw: &Path, project: &Path) -> Option<String> {
+    match crate::trusted_tools::outside_checkout(raw, project)
+        .and_then(crate::trusted_tools::checked_git)
+    {
+        Ok(path) => Some(path.to_string_lossy().into_owned()),
+        Err(e) => {
+            eprintln!("turbo-lean: not passing TURBO_LEAN_GIT to the MCP server: {e:#}");
+            None
+        }
+    }
+}
+
+fn trusted_git_env() -> Option<&'static str> {
+    static GIT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if cfg!(test) {
+        return None; // unit tests must not depend on the developer's environment
+    }
+    GIT.get_or_init(|| {
+        let raw = std::env::var_os("TURBO_LEAN_GIT")?;
+        vetted_git(Path::new(&raw), &std::env::current_dir().ok()?)
+    })
+    .as_deref()
+}
+
+/// `old` (what the agent stores) updated with `want`; `env` is merged key by key so the user's other variables survive.
+fn merge_entry(old: &Value, want: &Value) -> Value {
+    let mut merged = old.clone();
+    let mut env = old["env"].as_object().cloned().unwrap_or_default();
+    env.extend(want["env"].as_object().cloned().unwrap_or_default());
+    if let Some(m) = merged.as_object_mut() {
+        m.extend(want.as_object().cloned().unwrap_or_default());
+        if !env.is_empty() {
+            m.insert("env".into(), Value::Object(env));
+        }
+    }
+    merged
 }
 
 fn entry_state(existing: Option<&Value>, want: &Value) -> Entry {
@@ -220,12 +269,19 @@ fn write_json_entry(path: &Path, entry: &Value) -> Result<()> {
     .with_context(|| format!("cannot write {}", path.display()))
 }
 
+fn opencode_hint(exe: &str, git: Option<&str>) -> String {
+    let environment = git.map_or(String::new(), |g| {
+        format!(", \"environment\": {}", json!({"TURBO_LEAN_GIT": g}))
+    });
+    format!(
+        "add a local server named `{SERVER}` to the `mcp` section of opencode.json: \
+         {{\"type\": \"local\", \"command\": [\"{exe}\", \"mcp\"]{environment}}} (nesting depends on your OpenCode version, see https://opencode.ai/docs/mcp-servers/)"
+    )
+}
+
 fn manual_hint(agent: Agent, exe: &str) -> String {
     if agent == Agent::OpenCode {
-        return format!(
-            "add a local server named `{SERVER}` to the `mcp` section of opencode.json: \
-             {{\"type\": \"local\", \"command\": [\"{exe}\", \"mcp\"]}} (nesting depends on your OpenCode version, see https://opencode.ai/docs/mcp-servers/)"
-        );
+        return opencode_hint(exe, trusted_git_env());
     }
     let args = agent.cli_add(&agent.want_entry(exe), false);
     format!(
@@ -281,11 +337,8 @@ fn configure_via_cli(agent: Agent, exe: &str, dry_run: bool) -> Result<Outcome> 
     };
     let mut desired = want;
     if let Some(old) = &existing {
-        let mut merged = old.clone();
-        merged
-            .as_object_mut()
-            .context("existing entry is not a table")?
-            .extend(desired.as_object().cloned().unwrap_or_default());
+        anyhow::ensure!(old.is_object(), "existing entry is not a table");
+        let merged = merge_entry(old, &desired);
         // `codex mcp add` can carry only command, args and env; never drop other fields silently.
         let extra: Vec<&String> = merged
             .as_object()
@@ -348,7 +401,10 @@ fn configure(
                 Entry::Stale => "updated",
             };
             if !dry_run {
-                write_json_entry(&path, &want)?;
+                let entry = existing
+                    .as_ref()
+                    .map_or(want.clone(), |old| merge_entry(old, &want));
+                write_json_entry(&path, &entry)?;
             }
             Ok((status, path.display().to_string()))
         }
@@ -602,7 +658,8 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
                  clean git-pinned, so `[host_effects] trust` cannot apply and those projects are refused"
             ),
             Some(
-                "Ubuntu: sudo add-apt-repository ppa:git-core/ppa && sudo apt install git; macOS: brew install git; \
+                "Ubuntu: sudo add-apt-repository ppa:git-core/ppa && sudo apt install git; macOS: brew install git, then mkdir -p ~/.local/libexec && cp -L \"$(brew --prefix)/bin/git\" ~/.local/libexec/git and export \
+                 TURBO_LEAN_GIT=~/.local/libexec/git, then run `turbo-lean setup` (Homebrew's own tree is a git checkout and is refused; copy again after `brew upgrade git`); \
                  or export TURBO_LEAN_GIT=/abs/path/to/git (outside any checkout)",
             ),
         ),
@@ -825,6 +882,59 @@ mod tests {
             configure(Agent::OpenCode, Scope::User, &dir, "/bin/tl", false).unwrap();
         assert_eq!(status, "manual");
         assert!(hint.contains("opencode.ai/docs/mcp-servers"), "{hint}");
+    }
+
+    /// An executable named `git` in a fresh temp dir that reports `version`.
+    fn fake_git(tag: &str, version: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_dir(tag).join("git");
+        std::fs::write(&path, format!("#!/bin/sh\necho 'git version {version}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn vetted_git_is_passed_on_only_when_it_passes_the_runtime_checks() {
+        let project = std::env::current_dir().unwrap();
+        let good = fake_git("git_ok", "2.50.1");
+        assert_eq!(
+            vetted_git(&good, &project),
+            Some(good.canonicalize().unwrap().to_string_lossy().into_owned())
+        );
+        assert_eq!(vetted_git(&fake_git("git_old", "2.34.1"), &project), None);
+        assert_eq!(vetted_git(Path::new("relative/git"), &project), None);
+        assert_eq!(vetted_git(Path::new("/nonexistent/git"), &project), None);
+    }
+
+    #[test]
+    fn git_env_is_registered_merged_with_user_env_and_idempotent() {
+        let git = "/opt/g/git";
+        let want = Agent::Claude.want_entry_with("/bin/tl", Some(git));
+        assert_eq!(want["env"], json!({"TURBO_LEAN_GIT": git}));
+        assert!(Agent::Claude
+            .want_entry_with("/bin/tl", None)
+            .get("env")
+            .is_none());
+        // A stored entry without the variable is stale; the update keeps the user's other variables.
+        let old = json!({"type": "stdio", "command": "/bin/tl", "args": ["mcp"], "env": {"MINE": "1", "TURBO_LEAN_GIT": "/old/git"}, "timeout": 5});
+        assert_eq!(entry_state(Some(&old), &want), Entry::Stale);
+        let merged = merge_entry(&old, &want);
+        assert_eq!(merged["env"], json!({"MINE": "1", "TURBO_LEAN_GIT": git}));
+        assert_eq!(merged["timeout"], 5);
+        assert_eq!(entry_state(Some(&merged), &want), Entry::Current);
+        assert_eq!(merge_entry(&merged, &want), merged);
+        // Without a git to pass, the user's env is untouched.
+        let plain = Agent::Claude.want_entry_with("/new/tl", None);
+        assert_eq!(merge_entry(&old, &plain)["env"], old["env"]);
+        // The flags the agent CLIs get.
+        let codex = Agent::Codex.want_entry_with("/bin/tl", Some(git));
+        assert_eq!(
+            Agent::Codex.cli_add(&codex, false).unwrap().join(" "),
+            format!("mcp add turbo-lean --env TURBO_LEAN_GIT={git} -- /bin/tl mcp")
+        );
+        assert!(opencode_hint("/bin/tl", Some(git))
+            .contains("\"environment\": {\"TURBO_LEAN_GIT\":\"/opt/g/git\"}"));
+        assert!(!opencode_hint("/bin/tl", None).contains("environment"));
     }
 
     #[test]

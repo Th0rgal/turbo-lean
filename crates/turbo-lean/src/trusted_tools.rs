@@ -163,7 +163,7 @@ fn parse_git_version(out: &str) -> Option<(u32, u32)> {
     Some((major, minor_digits.parse().ok()?))
 }
 
-fn checked_git(path: PathBuf) -> Result<PathBuf> {
+pub(crate) fn checked_git(path: PathBuf) -> Result<PathBuf> {
     let out = Command::new(&path)
         .arg("version")
         .env_clear()

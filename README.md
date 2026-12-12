@@ -24,7 +24,7 @@ turbo-lean setup    # registers the MCP server with every Claude Code / Codex / 
 turbo-lean doctor   # checks toolchain, git >= 2.46, bwrap, MCP handshake, registration (--json)
 ```
 
-- Needs [elan](https://github.com/leanprover/elan) with the project's toolchain and **git >= 2.46** (Ubuntu: `sudo add-apt-repository ppa:git-core/ppa && sudo apt install git`; macOS: `brew install git`; or `export TURBO_LEAN_GIT=/abs/path/to/git`).
+- Needs [elan](https://github.com/leanprover/elan) with the project's toolchain and **git >= 2.46** (Ubuntu: `sudo add-apt-repository ppa:git-core/ppa && sudo apt install git`; macOS: `brew install git`, then copy it out of Homebrew's tree, which is itself a git checkout and is refused (copy again after `brew upgrade git`): `mkdir -p ~/.local/libexec && cp -L "$(brew --prefix)/bin/git" ~/.local/libexec/git`, and `export TURBO_LEAN_GIT=~/.local/libexec/git`; or `export TURBO_LEAN_GIT=/abs/path/to/git`; export it before `turbo-lean setup` so the agents' MCP server inherits it).
 - Manual MCP equivalent: `claude mcp add -s user turbo-lean -- ~/.local/bin/turbo-lean mcp` or `codex mcp add turbo-lean -- ~/.local/bin/turbo-lean mcp` (use the absolute path). Then restart the agent session.
 - Use the MCP tools (`turbo_check_decl`, `turbo_agent_step`, ...) or `turbo-lean check FILE --decl NAME` for edit/check loops, **not** `lake build`.
 - Mathlib-style projects may need `[host_effects] trust` in `turbo-lean.toml`; the agent procedure and who may set which trust knob are in [docs/AGENT_ONBOARDING.md](docs/AGENT_ONBOARDING.md#trust-model).
@@ -57,7 +57,7 @@ Full agent runbook: [docs/AGENT_ONBOARDING.md](docs/AGENT_ONBOARDING.md) (also [
 
 ## Supported Architectures
 
-`turbo-lean` builds and runs natively on `x86_64` and `aarch64` Linux hosts (and Apple Silicon macOS for development). `.tlpack` CAS bundles record the exporting host's architecture: portable artifacts (`.olean`, `.ilean`, `.c`, expr shards) import across architectures, while a pack carrying native objects from a different architecture is refused at import. CI runs the full build, partitioned Rust test suite, Lean/axiom gates, and self-verification on `x86_64`, a native build-and-test leg on `ubuntu-24.04-arm`, and an `aarch64-unknown-linux-gnu` cross-check.
+`turbo-lean` builds and runs natively on `x86_64` and `aarch64` Linux hosts (and Apple Silicon macOS: the prebuilt `install.sh` binary supports `check`, the MCP server and the daemon; `pr-verify` / `ci-verify` in untrusted mode fail closed because bubblewrap is Linux-only, and there is no prebuilt binary for Intel Macs). `.tlpack` CAS bundles record the exporting host's architecture: portable artifacts (`.olean`, `.ilean`, `.c`, expr shards) import across architectures, while a pack carrying native objects from a different architecture is refused at import. CI runs the full build, partitioned Rust test suite, Lean/axiom gates, and self-verification on `x86_64`, a native build-and-test leg on `ubuntu-24.04-arm`, and an `aarch64-unknown-linux-gnu` cross-check.
 
 ---
 

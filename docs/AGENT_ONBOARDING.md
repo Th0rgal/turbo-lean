@@ -94,8 +94,10 @@ TurboLean runs git only through a trusted wrapper that requires git ≥ 2.46 (`c
 Check with `turbo-lean doctor`. Remedies:
 
 - Ubuntu/Debian: `sudo add-apt-repository ppa:git-core/ppa && sudo apt install git`
-- macOS: `brew install git`
+- macOS: `brew install git`, then copy the binary out of Homebrew's tree (`mkdir -p ~/.local/libexec && cp -L "$(brew --prefix)/bin/git" ~/.local/libexec/git`) and `export TURBO_LEAN_GIT=~/.local/libexec/git` (copy again after `brew upgrade git`). Homebrew's own prefix is a git checkout, so TurboLean refuses the symlink in `/opt/homebrew/bin`, and Apple's `/usr/bin/git` was 2.39 on the macOS 15 runners we tested (`check` and MCP still work with it, but edit-locality is disabled and every edit re-checks its dependents).
 - Any system: install git ≥ 2.46 anywhere **outside** the project checkout and `export TURBO_LEAN_GIT=/abs/path/to/git`.
+
+Set `TURBO_LEAN_GIT` before running `turbo-lean setup` so the MCP server inherits it: `setup` vets the path with the same checks as at runtime and, if it passes, registers it as the server's `env` (OpenCode: `environment`, added by hand). A value that fails the checks is reported and not registered. After changing it, rerun `setup`.
 
 ## Troubleshooting
 
