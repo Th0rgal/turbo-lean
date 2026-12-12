@@ -27,6 +27,11 @@ pub struct BlobEntry {
 /// or missing artifacts behind a successful no-op restoration.
 pub(crate) fn reuse_worktree_outputs(worktree_root: &Path, outputs: &[BlobEntry]) -> Result<usize> {
     for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
+        anyhow::ensure!(
+            crate::materialize_plan::is_safe_rel_path(&out.rel_path),
+            "Refusing unsafe relative path `{}` in CAS manifest",
+            out.rel_path
+        );
         let path = worktree_root.join(&out.rel_path);
         anyhow::ensure!(
             fs::read(&path).ok().is_some_and(|bytes| {
@@ -3643,113 +3648,103 @@ impl TurboStore {
             }
         }
 
+        use crate::materialize_plan::{
+            is_safe_rel_path, propose_verified_plan, ArtifactReq, ExistingArtifact,
+            HardlinkAndSkipVerifiedPlanner, MaterializeMode,
+        };
+        let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
+        let root_dev = fs::metadata(&canon_root).ok().map(|m| m.dev());
+        let cached_or_read_digest = |p: &Path, meta: &fs::Metadata, expected_len: u64| -> Option<String> {
+            let sig = crate::zygote::OleanFileStatSig::from_meta(meta);
+            crate::module_builder::lookup_cached_artifact_file_hash(p, sig, false, allow_shm)
+                .map(|h| blake3::Hash::from(h.blake3).to_hex().to_string())
+                .or_else(|| {
+                    read_regular_nofollow(p)
+                        .filter(|(b, _)| b.len() as u64 == expected_len)
+                        .map(|(b, _)| blake3::hash(&b).to_hex().to_string())
+                })
+        };
+        let mut reqs = Vec::with_capacity(outputs.len());
+        let mut existing = Vec::new();
+        let mut out_by_dest: std::collections::HashMap<&str, (&BlobEntry, PathBuf, PathBuf, bool, bool)> =
+            std::collections::HashMap::with_capacity(outputs.len());
+        for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
+            let safe = is_safe_rel_path(&out.rel_path);
+            let dst = if safe { canon_root.join(&out.rel_path) } else { PathBuf::new() };
+            let is_exe_bin = safe && (matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
+                || is_lake_build_bin_executable_path(&dst));
+            let dst_in_lake_build = safe && (is_exe_bin || is_non_package_lake_build_path(&dst));
+            let src = self.blob_path(&out.blob_hash);
+            let src_meta = fs::symlink_metadata(&src).ok().filter(|m| m.is_file());
+            let same_fs = safe && src_meta.as_ref().is_some_and(|sm| {
+                dst.parent().and_then(|p| p.ancestors().find_map(|a| fs::metadata(a).ok()))
+                    .map(|m| m.dev()).or(root_dev) == Some(sm.dev())
+            });
+            reqs.push(ArtifactReq {
+                dest: out.rel_path.clone(), expected_digest: out.blob_hash.clone(), required: true,
+                expected_size: out.size_bytes,
+                require_detached: !safe || is_mutable_sidecar_dest(&dst, is_exe_bin),
+                same_fs_hardlink_ok: same_fs,
+            });
+            if !safe { continue; }
+            if let Some(dm) = fs::symlink_metadata(&dst).ok().filter(|m| m.is_file()) {
+                let (policy_compatible, verified_digest) = if dst_in_lake_build {
+                    let same_ino = src_meta.as_ref().is_some_and(|sm| sm.dev() == dm.dev() && sm.ino() == dm.ino());
+                    let ok = !same_ino && dm.nlink() == 1 && (dm.permissions().mode() & 0o200) != 0
+                        && (!is_exe_bin || (dm.permissions().mode() & 0o111) != 0);
+                    let dig = (ok && dm.len() == out.size_bytes)
+                        .then(|| cached_or_read_digest(&dst, &dm, out.size_bytes)).flatten();
+                    (ok, dig)
+                } else if let (Ok((_, sm)), Ok((_, dm2))) = (open_regular_nofollow(&src), open_regular_nofollow(&dst)) {
+                    let dst_owned = is_exclusively_created_immutable_cas_inode(&dm2, &out.blob_hash);
+                    if dst_owned && sm.dev() == dm2.dev() && sm.ino() == dm2.ino()
+                        && is_exclusively_created_immutable_cas_inode(&sm, &out.blob_hash)
+                    {
+                        (true, Some(out.blob_hash.clone()))
+                    } else if dst_owned && sm.dev() != dm2.dev() && dm2.len() == out.size_bytes {
+                        (true, cached_or_read_digest(&dst, &dm2, out.size_bytes))
+                    } else { (false, None) }
+                } else { (false, None) };
+                existing.push(ExistingArtifact {
+                    dest: out.rel_path.clone(), size_bytes: dm.len(),
+                    mtime_ns: i128::from(dm.mtime()) * 1_000_000_000 + i128::from(dm.mtime_nsec()),
+                    ino: dm.ino(), dev: dm.dev(), verified_digest, policy_compatible,
+                });
+            }
+            out_by_dest.insert(out.rel_path.as_str(), (out, src, dst, is_exe_bin, dst_in_lake_build));
+        }
+        let plan = propose_verified_plan(&HardlinkAndSkipVerifiedPlanner, &reqs, &existing)?;
+
         let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         let mut linked = 0usize;
         let mut db_updates: Vec<(&str, &str, &'static str)> = Vec::new();
-
-        for out in outputs {
-            if out.rel_path.starts_with("thm:") {
-                continue;
-            }
-            let dst = canon_root.join(&out.rel_path);
-            let is_exe_bin = matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
-                || is_lake_build_bin_executable_path(&dst);
-            // Mutable sidecars (every root `.lake/build/` path) are byte-copied, so an already
-            // uncompressed CAS blob must not be rewritten in place just to seal a hardlink inode.
-            let src = self.ensure_blob_uncompressed_with_promote(
-                &out.blob_hash,
-                !is_mutable_sidecar_dest(&dst, is_exe_bin),
-            )?;
-            if !matches!(
-                probe_blob_digest(&src, &out.blob_hash, out.size_bytes),
-                BlobDisk::Intact
-            ) {
-                #[cfg(unix)]
-                unseal_cas_inode_at_path(&src);
-                let _ = fs::remove_file(&src);
-                anyhow::bail!(
-                    "CAS blob {} is missing or torn; refusing to link",
-                    out.blob_hash
-                );
-            }
-            let dst_in_lake_build = is_exe_bin || is_non_package_lake_build_path(&dst);
-
-            let already_valid_in_place = if dst_in_lake_build {
-                match (fs::symlink_metadata(&src), fs::symlink_metadata(&dst)) {
-                    (Ok(src_meta), Ok(dst_meta)) if src_meta.is_file() && dst_meta.is_file() => {
-                        let same_ino =
-                            src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino();
-                        let exec_ok = !is_exe_bin || (dst_meta.permissions().mode() & 0o111) != 0;
-                        !same_ino
-                            && dst_meta.nlink() == 1
-                            && (dst_meta.permissions().mode() & 0o200) != 0
-                            && exec_ok
-                            && src_meta.len() == dst_meta.len()
-                            && existing_map.get(&out.rel_path) == Some(&out.blob_hash)
-                            && read_regular_nofollow(&dst).is_some_and(|(b, _)| {
-                                b.len() as u64 == out.size_bytes
-                                    && blake3::hash(&b).to_hex().as_str() == out.blob_hash
-                            })
-                    }
-                    _ => false,
-                }
-            } else {
-                match (open_regular_nofollow(&src), open_regular_nofollow(&dst)) {
-                    (Ok((_src_f, src_meta)), Ok((mut dst_f, dst_meta))) => {
-                        let dst_owned =
-                            is_exclusively_created_immutable_cas_inode(&dst_meta, &out.blob_hash);
-                        (src_meta.dev() == dst_meta.dev()
-                            && src_meta.ino() == dst_meta.ino()
-                            && dst_owned
-                            && is_exclusively_created_immutable_cas_inode(
-                                &src_meta,
-                                &out.blob_hash,
-                            ))
-                            || (src_meta.dev() != dst_meta.dev()
-                                && dst_owned
-                                && src_meta.len() == dst_meta.len()
-                                && {
-                                    let mut b = Vec::with_capacity(
-                                        dst_meta.len().min(64 * 1024 * 1024) as usize,
-                                    );
-                                    dst_f.read_to_end(&mut b).is_ok()
-                                        && b.len() as u64 == out.size_bytes
-                                        && blake3::hash(&b).to_hex().as_str() == out.blob_hash
-                                })
-                    }
-                    _ => false,
-                }
-            };
-
-            if already_valid_in_place {
+        for op in &plan {
+            let &(out, ref src_path, ref dst, is_exe_bin, dst_in_lake_build) = out_by_dest
+                .get(op.dest.as_str()).ok_or_else(|| anyhow::anyhow!("Validated op `{}` missing", op.dest))?;
+            if op.mode == MaterializeMode::SkipExistingVerified {
+                anyhow::ensure!(fs::symlink_metadata(src_path).is_ok_and(|m| m.is_file()),
+                    "CAS blob {} is missing or symlinked; refusing to reuse", out.blob_hash);
                 if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
-                    db_updates.push((
-                        &out.rel_path,
-                        &out.blob_hash,
-                        if dst_in_lake_build {
-                            "copy"
-                        } else {
-                            "hardlink"
-                        },
-                    ));
+                    db_updates.push((&out.rel_path, &out.blob_hash, if dst_in_lake_build { "copy" } else { "hardlink" }));
                 }
                 linked += 1;
                 continue;
             }
-
+            let src = self.ensure_blob_uncompressed_with_promote(&out.blob_hash, op.mode == MaterializeMode::Hardlink)?;
             if let Some(parent) = dst.parent() {
-                if created_dirs.insert(parent.to_path_buf()) {
-                    fs::create_dir_all(parent)?;
-                }
+                if created_dirs.insert(parent.to_path_buf()) { fs::create_dir_all(parent)?; }
             }
-
-            let mode = install_verified_blob_to_path_with_kind(
-                &src,
-                &dst,
-                &out.blob_hash,
-                out.size_bytes,
-                is_exe_bin,
-            )?;
+            let mode = match install_verified_blob_to_path_with_kind(&src, dst, &out.blob_hash, out.size_bytes, is_exe_bin) {
+                Ok(m) => m,
+                Err(e) => {
+                    if !matches!(probe_blob_digest(&src, &out.blob_hash, out.size_bytes), BlobDisk::Intact) {
+                        #[cfg(unix)]
+                        unseal_cas_inode_at_path(&src);
+                        let _ = fs::remove_file(&src);
+                    }
+                    return Err(e);
+                }
+            };
             if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
                 db_updates.push((&out.rel_path, &out.blob_hash, mode));
             }
@@ -6708,30 +6703,37 @@ fn install_blob_to_path_checked(
                         dst.display()
                     ));
                 }
-                let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-                if let Err(e) = f.read_to_end(&mut b) {
-                    return HardlinkAttempt::Corrupt(e.into());
-                }
-                if let Err(e) = verify_bytes(&b) {
-                    return HardlinkAttempt::Corrupt(e);
-                }
                 #[cfg(unix)]
-                {
-                    let computed;
-                    let hash_for_stamp = match expected_hash {
-                        Some(h) => h,
-                        None => {
-                            computed = blake3::hash(&b).to_hex().to_string();
-                            computed.as_str()
+                let sealed_fast_hit = expected_hash
+                    .is_some_and(|h| is_exclusively_created_immutable_cas_inode(&meta, h));
+                #[cfg(not(unix))]
+                let sealed_fast_hit = false;
+                if !sealed_fast_hit {
+                    let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+                    if let Err(e) = f.read_to_end(&mut b) {
+                        return HardlinkAttempt::Corrupt(e.into());
+                    }
+                    if let Err(e) = verify_bytes(&b) {
+                        return HardlinkAttempt::Corrupt(e);
+                    }
+                    #[cfg(unix)]
+                    {
+                        let computed;
+                        let hash_for_stamp = match expected_hash {
+                            Some(h) => h,
+                            None => {
+                                computed = blake3::hash(&b).to_hex().to_string();
+                                computed.as_str()
+                            }
+                        };
+                        if !is_exclusively_created_immutable_cas_inode(&meta, hash_for_stamp) {
+                            return HardlinkAttempt::UnstampedFallback;
                         }
-                    };
-                    if !is_exclusively_created_immutable_cas_inode(&meta, hash_for_stamp) {
+                    }
+                    #[cfg(not(unix))]
+                    if (meta.permissions().mode() & 0o222) != 0 {
                         return HardlinkAttempt::UnstampedFallback;
                     }
-                }
-                #[cfg(not(unix))]
-                if (meta.permissions().mode() & 0o222) != 0 {
-                    return HardlinkAttempt::UnstampedFallback;
                 }
                 #[cfg(test)]
                 if let Some(hook) =

@@ -17,6 +17,7 @@ lean_lib «TurboLean» where
     `TurboLean.ConLeche,
     `TurboLean.ElabAudit,
     `TurboLean.ProvedRuns,
+    `TurboLean.Contracts.MaterializePlan,
     `TurboLean.Proofs.KernelElabProofs,
     `TurboLean.Proofs.ProvedRunsProofs,
     `TurboLean.Proofs.AxiomAudit,
@@ -46,6 +47,7 @@ lean_lib «TurboLean» where
     .one `TurboLean.ConLeche,
     .one `TurboLean.ElabAudit,
     .one `TurboLean.ProvedRuns,
+    .submodules `TurboLean.Contracts,
     .submodules `TurboLean.Proofs,
     .submodules `TurboLean.Tests,
     .submodules `TurboLean.Checker

@@ -1,0 +1,241 @@
+//! Certified CAS materialization planner mirroring `lean/TurboLean/Contracts/MaterializePlan.lean`.
+
+use anyhow::{ensure, Result};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializeMode {
+    Hardlink,
+    Copy,
+    SkipExistingVerified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactReq {
+    pub dest: String,
+    pub expected_digest: String,
+    pub required: bool,
+    pub expected_size: u64,
+    pub require_detached: bool,
+    pub same_fs_hardlink_ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExistingArtifact {
+    pub dest: String,
+    pub size_bytes: u64,
+    pub mtime_ns: i128,
+    pub ino: u64,
+    pub dev: u64,
+    pub verified_digest: Option<String>,
+    pub policy_compatible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaterializeOp {
+    pub dest: String,
+    pub source_digest: String,
+    pub mode: MaterializeMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaterializeStats {
+    pub skipped_files: usize,
+    pub hardlinked_files: usize,
+    pub copied_files: usize,
+    pub bytes_copied: u64,
+    pub bytes_avoided_copy: u64,
+}
+
+pub trait MaterializeStrategy {
+    fn propose_plan(&self, reqs: &[ArtifactReq], existing: &[ExistingArtifact]) -> Vec<MaterializeOp>;
+}
+
+/// Safe relative path check matching `TurboLean.Contracts.isSafeRelPath` 1-to-1.
+pub fn is_safe_rel_path(p: &str) -> bool {
+    !p.is_empty()
+        && !p.starts_with('/')
+        && !p.chars().any(|c| c == '\\' || c == '\0')
+        && p.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+/// Fail-closed validator matching `TurboLean.Contracts.validateMaterializePlan` 1-to-1.
+pub fn validate_materialize_plan(reqs: &[ArtifactReq], plan: &[MaterializeOp]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(plan.len());
+    for op in plan {
+        if !is_safe_rel_path(&op.dest) || !seen.insert(op.dest.as_str()) {
+            return false;
+        }
+        if !reqs.iter().any(|r| r.dest == op.dest && r.expected_digest == op.source_digest) {
+            return false;
+        }
+    }
+    reqs.iter().filter(|r| r.required).all(|r| {
+        plan.iter().any(|op| op.dest == r.dest && op.source_digest == r.expected_digest)
+    })
+}
+
+pub fn propose_verified_plan<S: MaterializeStrategy>(
+    strategy: &S,
+    reqs: &[ArtifactReq],
+    existing: &[ExistingArtifact],
+) -> Result<Vec<MaterializeOp>> {
+    let plan = strategy.propose_plan(reqs, existing);
+    ensure!(validate_materialize_plan(reqs, &plan), "MaterializePlan validator rejected plan");
+    Ok(plan)
+}
+
+pub fn summarize_plan(reqs: &[ArtifactReq], plan: &[MaterializeOp]) -> MaterializeStats {
+    let sizes: HashMap<&str, u64> = reqs.iter().map(|r| (r.dest.as_str(), r.expected_size)).collect();
+    let mut s = MaterializeStats::default();
+    for op in plan {
+        let sz = sizes.get(op.dest.as_str()).copied().unwrap_or(0);
+        match op.mode {
+            MaterializeMode::SkipExistingVerified => { s.skipped_files += 1; s.bytes_avoided_copy += sz; }
+            MaterializeMode::Hardlink => { s.hardlinked_files += 1; s.bytes_avoided_copy += sz; }
+            MaterializeMode::Copy => { s.copied_files += 1; s.bytes_copied += sz; }
+        }
+    }
+    s
+}
+
+/// Candidate 1: always byte-copies every requested artifact.
+pub struct FullCopyBaseline;
+impl MaterializeStrategy for FullCopyBaseline {
+    fn propose_plan(&self, reqs: &[ArtifactReq], _: &[ExistingArtifact]) -> Vec<MaterializeOp> {
+        reqs.iter()
+            .map(|r| MaterializeOp { dest: r.dest.clone(), source_digest: r.expected_digest.clone(), mode: MaterializeMode::Copy })
+            .collect()
+    }
+}
+
+/// Candidate 2: skips verified existing artifacts and prefers same-FS zero-copy hardlinks
+/// (falling back to atomic copy on EXDEV or detached mutable targets).
+pub struct HardlinkAndSkipVerifiedPlanner;
+impl MaterializeStrategy for HardlinkAndSkipVerifiedPlanner {
+    fn propose_plan(&self, reqs: &[ArtifactReq], existing: &[ExistingArtifact]) -> Vec<MaterializeOp> {
+        let ex_map: HashMap<&str, &ExistingArtifact> = existing.iter().map(|e| (e.dest.as_str(), e)).collect();
+        reqs.iter().map(|r| {
+            let skip = ex_map.get(r.dest.as_str()).is_some_and(|e| {
+                e.policy_compatible && e.size_bytes == r.expected_size
+                    && e.verified_digest.as_deref() == Some(r.expected_digest.as_str())
+            });
+            let mode = if skip { MaterializeMode::SkipExistingVerified }
+                else if !r.require_detached && r.same_fs_hardlink_ok { MaterializeMode::Hardlink }
+                else { MaterializeMode::Copy };
+            MaterializeOp { dest: r.dest.clone(), source_digest: r.expected_digest.clone(), mode }
+        }).collect()
+    }
+}
+
+/// Candidate 3 (adversarial test-only): emits `../escape.olean` traversal or mismatched digest.
+#[cfg(test)]
+pub struct DefectiveTraversalCandidate { pub wrong_digest: bool }
+#[cfg(test)]
+impl MaterializeStrategy for DefectiveTraversalCandidate {
+    fn propose_plan(&self, reqs: &[ArtifactReq], _: &[ExistingArtifact]) -> Vec<MaterializeOp> {
+        if self.wrong_digest {
+            reqs.iter().map(|r| MaterializeOp {
+                dest: r.dest.clone(), source_digest: "0000_wrong_digest".into(), mode: MaterializeMode::Copy,
+            }).collect()
+        } else {
+            vec![MaterializeOp {
+                dest: "../escape.olean".into(),
+                source_digest: reqs.first().map(|r| r.expected_digest.clone()).unwrap_or_default(),
+                mode: MaterializeMode::Copy,
+            }]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{BlobEntry, TurboStore};
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    fn req(dest: &str, dig: &str, sz: u64, detached: bool, same_fs: bool) -> ArtifactReq {
+        ArtifactReq { dest: dest.into(), expected_digest: dig.into(), required: true,
+            expected_size: sz, require_detached: detached, same_fs_hardlink_ok: same_fs }
+    }
+
+    #[test]
+    fn test_materialize_plan_rejects_defective_traversal_and_mutants() {
+        let reqs = vec![
+            req(".lake/build/lib/lean/A.olean", "dig_a", 1024, true, true),
+            req(".lake/build/lib/lean/A.ilean", "dig_b", 256, true, true),
+        ];
+        for cand in [DefectiveTraversalCandidate { wrong_digest: false }, DefectiveTraversalCandidate { wrong_digest: true }] {
+            assert!(!validate_materialize_plan(&reqs, &cand.propose_plan(&reqs, &[])));
+            assert!(propose_verified_plan(&cand, &reqs, &[]).is_err());
+        }
+        assert!(propose_verified_plan(&FullCopyBaseline, &[req("../escape.olean", "d", 64, false, true)], &[]).is_err());
+        assert!(propose_verified_plan(&FullCopyBaseline, &[req("/etc/passwd", "d", 64, false, true)], &[]).is_err());
+        let dup = vec![
+            MaterializeOp { dest: reqs[0].dest.clone(), source_digest: "dig_a".into(), mode: MaterializeMode::Copy },
+            MaterializeOp { dest: reqs[0].dest.clone(), source_digest: "dig_a".into(), mode: MaterializeMode::Copy },
+            MaterializeOp { dest: reqs[1].dest.clone(), source_digest: "dig_b".into(), mode: MaterializeMode::Copy },
+        ];
+        assert!(!validate_materialize_plan(&reqs, &dup));
+        assert!(!validate_materialize_plan(&reqs, &dup[..1])); // missing required
+        let mut extra = FullCopyBaseline.propose_plan(&reqs, &[]);
+        extra.push(MaterializeOp { dest: ".lake/build/lib/lean/X.olean".into(), source_digest: "x".into(), mode: MaterializeMode::Copy });
+        assert!(!validate_materialize_plan(&reqs, &extra));
+    }
+
+    #[test]
+    fn test_materialize_plan_hardlink_skip_semantics_and_copy_reduction() -> Result<()> {
+        let reqs = vec![
+            req(".lake/build/lib/lean/Warm.olean", "dig_warm", 4_000_000, true, true),
+            req(".lake/packages/dep/.lake/build/lib/lean/Dep.olean", "dig_dep", 8_000_000, false, true),
+            req(".lake/packages/dep/.lake/build/lib/lean/Exdev.olean", "dig_exdev", 500_000, false, false),
+            req(".lake/build/lib/lean/Stale.olean", "dig_fresh", 250_000, true, true),
+        ];
+        let existing = vec![
+            ExistingArtifact { dest: reqs[0].dest.clone(), size_bytes: 4_000_000, mtime_ns: 1, ino: 11, dev: 1, verified_digest: Some("dig_warm".into()), policy_compatible: true },
+            ExistingArtifact { dest: reqs[3].dest.clone(), size_bytes: 250_000, mtime_ns: 1, ino: 12, dev: 1, verified_digest: Some("dig_stale".into()), policy_compatible: true },
+        ];
+        let base = summarize_plan(&reqs, &propose_verified_plan(&FullCopyBaseline, &reqs, &existing)?);
+        let fast_plan = propose_verified_plan(&HardlinkAndSkipVerifiedPlanner, &reqs, &existing)?;
+        let fast = summarize_plan(&reqs, &fast_plan);
+        assert_eq!(fast_plan.iter().map(|o| o.mode).collect::<Vec<_>>(), vec![
+            MaterializeMode::SkipExistingVerified, MaterializeMode::Hardlink,
+            MaterializeMode::Copy, MaterializeMode::Copy,
+        ]);
+        assert_eq!((base.bytes_copied, fast.bytes_copied, fast.bytes_avoided_copy), (12_750_000, 750_000, 12_000_000));
+        Ok(())
+    }
+
+    #[test]
+    fn test_materialize_plan_worktree_warm_restore_and_traversal_gate() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("turbo_lean_mat_plan_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (cache_dir, wt_dir) = (dir.join("cache"), dir.join("wt"));
+        fs::create_dir_all(&wt_dir)?;
+        let mut store = TurboStore::open(Some(&cache_dir))?;
+        let (pkg_b, root_b) = (vec![0x42u8; 256 * 1024], vec![0x24u8; 128 * 1024]);
+        let pkg_h = store.store_immutable_blob(&pkg_b, "olean", "trusted", 0)?;
+        let root_h = store.store_immutable_blob(&root_b, "olean", "trusted", 0)?;
+        let evil = [BlobEntry { blob_hash: pkg_h.clone(), kind: "olean".into(), size_bytes: pkg_b.len() as u64, rel_path: "../escape.olean".into() }];
+        assert!(store.materialize_into_worktree(&wt_dir, "proj", &evil).is_err());
+        assert!(!dir.join("escape.olean").exists());
+        let entries = [
+            BlobEntry { blob_hash: pkg_h.clone(), kind: "olean".into(), size_bytes: pkg_b.len() as u64, rel_path: ".lake/packages/dep/.lake/build/lib/lean/Dep.olean".into() },
+            BlobEntry { blob_hash: root_h.clone(), kind: "olean".into(), size_bytes: root_b.len() as u64, rel_path: ".lake/build/lib/lean/Root.olean".into() },
+        ];
+        assert_eq!(store.materialize_into_worktree(&wt_dir, "proj", &entries)?, 2);
+        #[cfg(unix)]
+        {
+            let (pkg_dst, root_dst) = (wt_dir.join(&entries[0].rel_path), wt_dir.join(&entries[1].rel_path));
+            assert_eq!(fs::metadata(&pkg_dst)?.ino(), fs::metadata(store.blob_path(&pkg_h))?.ino());
+            let root_ino = fs::metadata(&root_dst)?.ino();
+            assert_eq!(store.materialize_into_worktree(&wt_dir, "proj", &entries)?, 2);
+            assert_eq!(fs::metadata(&root_dst)?.ino(), root_ino);
+            assert_eq!(fs::metadata(&pkg_dst)?.ino(), fs::metadata(store.blob_path(&pkg_h))?.ino());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+}

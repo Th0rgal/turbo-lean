@@ -756,6 +756,11 @@ pub(super) fn wipe_existing_module_artifacts(node: &ModuleNode) {
 }
 
 pub(super) fn wipe_existing_module_artifacts_opts(node: &ModuleNode, preserve_c_obj: bool) {
+    wipe_existing_module_artifacts_except(node, preserve_c_obj, &HashSet::new());
+}
+pub(super) fn wipe_existing_module_artifacts_except(
+    node: &ModuleNode, preserve_c_obj: bool, keep: &HashSet<PathBuf>,
+) {
     clear_search_dir_canonical_memo();
     let srv_path = PathBuf::from(format!("{}.server", node.olean_path.display()));
     let priv_path = PathBuf::from(format!("{}.private", node.olean_path.display()));
@@ -764,20 +769,10 @@ pub(super) fn wipe_existing_module_artifacts_opts(node: &ModuleNode, preserve_c_
     let ltar_path = node.c_path.with_extension("ltar");
     let bc_path = node.c_path.with_extension("bc");
     let setup_path = module_setup_json_path(node);
-    for p in [
-        &node.olean_path,
-        &node.ilean_path,
-        &srv_path,
-        &priv_path,
-        &ir_path,
-        &ir_sig_path,
-        &node.c_path,
-        &ltar_path,
-        &bc_path,
-    ] {
-        let _ = fs::remove_file(p);
-        let _ = fs::remove_file(format!("{}.hash", p.display()));
-        let _ = fs::remove_file(format!("{}.trace", p.display()));
+    for p in [&node.olean_path, &node.ilean_path, &srv_path, &priv_path, &ir_path, &ir_sig_path, &node.c_path, &ltar_path, &bc_path] {
+        for cand in [p.clone(), PathBuf::from(format!("{}.hash", p.display())), PathBuf::from(format!("{}.trace", p.display()))] {
+            if !keep.contains(&cand) { let _ = fs::remove_file(&cand); }
+        }
     }
     if !preserve_c_obj {
         wipe_module_c_object_artifacts(node);
@@ -6611,6 +6606,10 @@ fn build_project_modules_native_inner(
                                     .collect();
                                 let allow_shm_hash =
                                     !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
+                                let expected_set: HashSet<PathBuf> = checked_outputs
+                                    .iter()
+                                    .map(|e| target_root.join(&e.rel_path))
+                                    .collect();
                                 let verify_on_disk_matches = || -> bool {
                                     if !validate_materialized_module_artifacts(node, preserve_lake) {
                                         return false;
@@ -6629,10 +6628,6 @@ fn build_project_modules_native_inner(
                                     {
                                         return false;
                                     }
-                                    let expected_set: HashSet<PathBuf> = checked_outputs
-                                        .iter()
-                                        .map(|e| target_root.join(&e.rel_path))
-                                        .collect();
                                     // Ensure no stale unexpected companion file exists on disk.
                                     for (_, art_p) in olean_artifact_paths(&node.olean_path) {
                                         if !expected_set.contains(&art_p)
@@ -6685,20 +6680,14 @@ fn build_project_modules_native_inner(
                                                                     == c_entry.blob_hash
                                                         })
                                                     });
-                                            wipe_existing_module_artifacts_opts(
-                                                node,
-                                                preserve_c_obj,
-                                            );
+                                            wipe_existing_module_artifacts_except(node, preserve_c_obj, &expected_set);
                                             shared_exp_memo.remove(&(mod_name.clone(), false));
                                             shared_exp_memo.remove(&(mod_name.clone(), true));
-                                            store.materialize_into_worktree(
-                                                target_root,
-                                                &project_name,
-                                                &outputs,
-                                            )?;
-                                            if !node.needs_c {
-                                                let _ = fs::remove_file(&node.c_path);
+                                            store.materialize_into_worktree(target_root, &project_name, &checked_outputs)?;
+                                            if max_lakefile_mtime.is_some_and(|lm| fs::metadata(&node.olean_path).and_then(|m| m.modified()).ok().is_some_and(|om| om < lm)) {
+                                                let _ = fs::OpenOptions::new().write(true).open(&node.olean_path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
                                             }
+                                            if !node.needs_c { let _ = fs::remove_file(&node.c_path); }
                                         }
                                     }
                                 }
@@ -6721,30 +6710,33 @@ fn build_project_modules_native_inner(
                                                 &checked_outputs,
                                             )?;
                                         }
-                                        let hashes_ok = validate_materialized_module_artifacts(
-                                            node,
-                                            preserve_lake,
-                                        ) && checked_outputs.iter().all(|entry| {
-                                            let p = target_root.join(&entry.rel_path);
-                                            hash_single_artifact_file_cached(
-                                                &p,
-                                                false,
-                                                allow_shm_hash,
-                                            )
-                                            .is_ok_and(|h| {
-                                                h.stat.size == entry.size_bytes
-                                                    && blake3::Hash::from(h.blake3)
-                                                        .to_hex()
-                                                        .as_str()
-                                                        == entry.blob_hash
-                                            })
-                                        });
+                                        let mut verified_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::with_capacity(checked_outputs.len());
+                                        let hashes_ok = validate_materialized_module_artifacts(node, preserve_lake)
+                                            && checked_outputs.iter().all(|entry| {
+                                                let p = target_root.join(&entry.rel_path);
+                                                hash_single_artifact_file_cached(&p, false, allow_shm_hash).is_ok_and(|h| {
+                                                    let ok = h.stat.size == entry.size_bytes
+                                                        && blake3::Hash::from(h.blake3).to_hex().as_str() == entry.blob_hash;
+                                                    if ok { verified_hashes.insert(p, h.blake3); }
+                                                    ok
+                                                })
+                                            });
                                         if hashes_ok {
-                                            compute_module_artifact_tier_digests_locked(
-                                                &node.olean_path,
-                                                Some(&_flock_guard),
-                                            )
-                                            .map(|td| Some((td, trace_log, csimp_obs)))
+                                            let art_paths = olean_artifact_paths(&node.olean_path);
+                                            let direct: Option<Vec<Option<[u8; 32]>>> = art_paths.iter().map(|(_, ap)| {
+                                                verified_hashes.get(ap).copied().map(Some)
+                                                    .or_else(|| fs::symlink_metadata(ap).is_err().then_some(None))
+                                            }).collect();
+                                            if let Some(dh) = direct.filter(|h| h[0].is_some()) {
+                                                Ok(Some((ModuleArtifactTierDigests {
+                                                    full: compose_tagged_artifact_digest(b"olean-art-v2\n", &art_paths, &dh, &[0, 1, 2, 3, 4, 5]),
+                                                    dep_export: compose_tagged_artifact_digest(b"olean-export-v2\n", &art_paths, &dh, &[0, 4, 5]),
+                                                    dep_meta: compose_tagged_artifact_digest(b"olean-meta-v1\n", &art_paths, &dh, &[0, 4, 5]),
+                                                }, trace_log, csimp_obs)))
+                                            } else {
+                                                compute_module_artifact_tier_digests_locked(&node.olean_path, Some(&_flock_guard))
+                                                    .map(|td| Some((td, trace_log, csimp_obs)))
+                                            }
                                         } else {
                                             Ok(None)
                                         }
