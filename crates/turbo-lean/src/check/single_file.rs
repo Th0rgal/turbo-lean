@@ -79,7 +79,7 @@ pub(super) fn check_single_file(
         let mut lookup_keys = Vec::with_capacity(file_shard_keys.len() * 2);
         lookup_keys.extend(file_shard_keys.iter().cloned());
         lookup_keys.extend(client_attested_keys.iter().cloned());
-        store.batch_get_theorem_shards(&lookup_keys, "trusted")?
+        store.batch_get_theorem_shards_readonly(&lookup_keys, "trusted")?
     } else {
         HashMap::new()
     };

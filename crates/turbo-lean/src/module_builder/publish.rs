@@ -745,9 +745,9 @@ pub(crate) fn module_co_noexport_path(node: &ModuleNode) -> PathBuf {
 
 pub(super) fn wipe_module_c_object_artifacts(node: &ModuleNode) {
     for p in [module_co_export_path(node), module_co_noexport_path(node)] {
-        let _ = fs::remove_file(&p);
-        let _ = fs::remove_file(format!("{}.hash", p.display()));
-        let _ = fs::remove_file(format!("{}.trace", p.display()));
+        crate::db::remove_artifact(&p);
+        crate::db::remove_artifact(format!("{}.hash", p.display()));
+        crate::db::remove_artifact(format!("{}.trace", p.display()));
     }
 }
 
@@ -771,20 +771,20 @@ pub(super) fn wipe_existing_module_artifacts_except(
     let setup_path = module_setup_json_path(node);
     for p in [&node.olean_path, &node.ilean_path, &srv_path, &priv_path, &ir_path, &ir_sig_path, &node.c_path, &ltar_path, &bc_path] {
         for cand in [p.clone(), PathBuf::from(format!("{}.hash", p.display())), PathBuf::from(format!("{}.trace", p.display()))] {
-            if !keep.contains(&cand) { let _ = fs::remove_file(&cand); }
+            if !keep.contains(&cand) { crate::db::remove_artifact(&cand); }
         }
     }
     if !preserve_c_obj {
         wipe_module_c_object_artifacts(node);
     }
     if let Some(so_path) = module_dynlib_so_path(node) {
-        let _ = fs::remove_file(&so_path);
-        let _ = fs::remove_file(format!("{}.hash", so_path.display()));
-        let _ = fs::remove_file(format!("{}.trace", so_path.display()));
-        let _ = fs::remove_file(format!("{}.rsp", so_path.display()));
+        crate::db::remove_artifact(&so_path);
+        crate::db::remove_artifact(format!("{}.hash", so_path.display()));
+        crate::db::remove_artifact(format!("{}.trace", so_path.display()));
+        crate::db::remove_artifact(format!("{}.rsp", so_path.display()));
     }
-    let _ = fs::remove_file(&setup_path);
-    let _ = fs::remove_file(node.olean_path.with_extension("trace"));
+    crate::db::remove_artifact(&setup_path);
+    crate::db::remove_artifact(node.olean_path.with_extension("trace"));
 }
 
 pub fn lake_murmur64a(data: &[u8], seed: u64) -> u64 {
@@ -6684,10 +6684,8 @@ fn build_project_modules_native_inner(
                                             shared_exp_memo.remove(&(mod_name.clone(), false));
                                             shared_exp_memo.remove(&(mod_name.clone(), true));
                                             store.materialize_into_worktree(target_root, &project_name, &checked_outputs)?;
-                                            if max_lakefile_mtime.is_some_and(|lm| fs::metadata(&node.olean_path).and_then(|m| m.modified()).ok().is_some_and(|om| om < lm)) {
-                                                let _ = fs::OpenOptions::new().write(true).open(&node.olean_path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
-                                            }
-                                            if !node.needs_c { let _ = fs::remove_file(&node.c_path); }
+                                            if let Some(limit) = max_lakefile_mtime { crate::db::refresh_artifact(&node.olean_path, limit)?; }
+                                            if !node.needs_c { crate::db::remove_artifact(&node.c_path); }
                                         }
                                     }
                                 }
@@ -7851,8 +7849,8 @@ fn build_project_modules_native_inner(
                                         })?;
                                         let _flock_guard =
                                             acquire_publish_flock(&node.pkg_root, false)?;
-                                        let _ = fs::remove_file(&node.c_path);
-                                        let _ = fs::remove_file(&c_hash_path);
+                                        crate::db::remove_artifact(&node.c_path);
+                                        crate::db::remove_artifact(&c_hash_path);
                                     }
                                 }
                                 let existing_log = read_existing_trace_log(node);

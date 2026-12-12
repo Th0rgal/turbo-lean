@@ -1,6 +1,8 @@
 /-
   TurboLean.Contracts.MaterializePlan: Frozen Lean 4 contract for CAS materialization plans.
 -/
+import TurboLean.PolicyGates
+
 namespace TurboLean.Contracts
 
 inductive MaterializeMode where
@@ -39,10 +41,8 @@ def opDeclared (reqs : List ArtifactReq) (op : MaterializeOp) : Bool :=
 
 /-- Fail-closed validator: safe paths, unique dests, required coverage, declared digests only. -/
 def validateMaterializePlan (reqs : List ArtifactReq) (plan : MaterializePlan) : Bool :=
-  plan.all (fun op => isSafeRelPath op.dest) &&
-  noDupDests (plan.map MaterializeOp.dest) &&
-  reqs.all (reqCovered plan) &&
-  plan.all (opDeclared reqs)
+  PolicyGates.validateMaterializePlanC (plan.all (fun op => isSafeRelPath op.dest))
+    (noDupDests (plan.map MaterializeOp.dest)) (reqs.all (reqCovered plan)) (plan.all (opDeclared reqs))
 
 theorem noDupDests_sound : ∀ ds : List String, noDupDests ds = true → ds.Nodup
   | [], _ => .nil
@@ -59,7 +59,7 @@ theorem validateMaterializePlan_sound (reqs : List ArtifactReq) (plan : Material
       ∃ op ∈ plan, op.dest = req.dest ∧ op.sourceDigest = req.expectedDigest) ∧
     (∀ op ∈ plan,
       ∃ req ∈ reqs, req.dest = op.dest ∧ req.expectedDigest = op.sourceDigest) := by
-  simp only [validateMaterializePlan, Bool.and_eq_true] at h
+  simp only [validateMaterializePlan, PolicyGates.validateMaterializePlanC, Bool.and_eq_true] at h
   rcases h with ⟨⟨⟨hSafe, hNoDup⟩, hCov⟩, hDecl⟩
   refine ⟨?_, noDupDests_sound _ hNoDup, ?_, ?_⟩
   · simpa [List.all_eq_true] using hSafe

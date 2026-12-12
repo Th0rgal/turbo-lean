@@ -1,4 +1,4 @@
-//! Certified CAS materialization planner mirroring `lean/TurboLean/Contracts/MaterializePlan.lean`.
+//! Lean proves the plan predicate, not Rust fact extraction, digest checks or filesystem effects.
 
 use anyhow::{ensure, Result};
 use std::collections::{HashMap, HashSet};
@@ -46,18 +46,15 @@ pub fn is_safe_rel_path(p: &str) -> bool {
         && p.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
-/// Fail-closed validator matching `TurboLean.Contracts.validateMaterializePlan` 1-to-1.
 pub fn validate_materialize_plan(reqs: &[ArtifactReq], plan: &[MaterializeOp]) -> bool {
-    let mut seen: HashSet<&str> = HashSet::with_capacity(plan.len());
-    for op in plan {
-        if !is_safe_rel_path(&op.dest) || !seen.insert(op.dest.as_str())
-            || !reqs.iter().any(|r| r.dest == op.dest && r.expected_digest == op.source_digest)
-        {
-            return false;
-        }
-    }
-    reqs.iter().filter(|r| r.required)
-        .all(|r| plan.iter().any(|op| op.dest == r.dest && op.source_digest == r.expected_digest))
+    let pairs = plan.iter().map(|op| (&op.dest, &op.source_digest)).collect::<HashMap<_, _>>();
+    let declared = reqs.iter().map(|req| (&req.dest, &req.expected_digest)).collect::<HashSet<_>>();
+    unsafe { crate::c_abi::turbo_spec_validate_materialize_plan(
+        plan.iter().all(|op| is_safe_rel_path(&op.dest)) as u8,
+        (pairs.len() == plan.len()) as u8,
+        reqs.iter().all(|req| !req.required || pairs.get(&req.dest) == Some(&&req.expected_digest)) as u8,
+        plan.iter().all(|op| declared.contains(&(&op.dest, &op.source_digest))) as u8,
+    ) != 0 }
 }
 
 pub fn propose_verified_plan<S: MaterializeStrategy>(
