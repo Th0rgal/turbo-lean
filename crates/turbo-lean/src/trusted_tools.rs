@@ -204,7 +204,7 @@ fn checked_git(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn resolve_trusted_git_uncached(project: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_trusted_git_uncached(project: &Path) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("TURBO_LEAN_GIT") {
         let raw = Path::new(&path);
         let vetted = outside_checkout(raw, project)

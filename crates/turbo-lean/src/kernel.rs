@@ -1358,7 +1358,7 @@ fn check_alien_workspace_boundary(bin: &Path, workspace_root: Option<&Path>) -> 
     Ok(())
 }
 
-fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+pub(crate) fn find_on_path(names: &[&str]) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
         .find(|c| is_executable_file(c))

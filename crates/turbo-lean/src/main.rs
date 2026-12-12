@@ -24,6 +24,7 @@ mod lake_build;
 pub mod matryoshka;
 pub mod mcp;
 pub mod module_builder;
+mod onboarding;
 mod pack;
 pub mod phase_timing;
 mod pr_verify;
@@ -536,6 +537,27 @@ enum Commands {
         #[arg(long)]
         project_dir: Option<PathBuf>,
     },
+    /// Register the MCP server with this machine's coding agents (Claude Code, Codex, OpenCode)
+    Setup {
+        /// Agent to configure (`auto` = every detected agent; `all` = try all three)
+        #[arg(long, value_enum, default_value = "auto")]
+        agent: onboarding::AgentChoice,
+        /// `user` registers once for every project; `project` writes `.mcp.json` (Claude Code only) in the project root of `--project-dir`
+        #[arg(long, value_enum, default_value = "user")]
+        scope: onboarding::Scope,
+        /// Project directory for `--scope project`
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Show what would change without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Diagnose the install: toolchain, git >= 2.46, bwrap, MCP handshake and agent registration
+    Doctor {
+        /// Project directory (defaults to the current one)
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
     /// Inspect or reset live multi-agent /dev/shm latency, bottleneck, and token-efficiency analytics
     Analytics {
         /// Reset accumulated analytics counters
@@ -615,6 +637,16 @@ fn main() -> Result<()> {
     // `check` and `agent-step` vouch for declarations, not for the modules that use them: when the
     if matches!(&cli.command, Commands::Daemon { .. }) {
         return run(cli);
+    }
+    match &cli.command {
+        Commands::Setup {
+            agent,
+            scope,
+            project_dir,
+            dry_run,
+        } => return onboarding::run_setup(*agent, *scope, project_dir, *dry_run, cli.json),
+        Commands::Doctor { project_dir } => return onboarding::run_doctor(project_dir, cli.json),
+        _ => {}
     }
     let _lifecycle = if matches!(
         &cli.command,
@@ -2702,5 +2734,8 @@ fn run(cli: Cli) -> Result<()> {
 
         Commands::Daemon { .. } => unreachable!("handled before opening SQLite store"),
         Commands::RemotePrebuild { .. } => unreachable!("handled before opening SQLite store"),
+        Commands::Setup { .. } | Commands::Doctor { .. } => {
+            unreachable!("handled before opening SQLite store")
+        }
     }
 }

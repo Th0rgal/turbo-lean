@@ -4430,7 +4430,7 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
             mcp_tool_schema("turbo_pr_verify", "Git-aware incremental PR verifier: diffs against `--base` and verifies modified theorem proofs in isolation.", json!({"project_dir":{"type":"string","default":"."},"base":{"type":"string","default":"HEAD"},"mode":{"type":"string","default":"trusted"},"disallow_statement_changes":{"type":"boolean","default":false},"exclude":{"type":"array","items":{"type":"string"}}}), &[]),
             mcp_tool_schema("turbo_agent_analytics", "Read or reset the shared `/dev/shm` multi-agent telemetry, token-savings, and declaration bottleneck ledger.", json!({"reset":{"type":"boolean","default":false}}), &[]),
             mcp_tool_schema("pool.attach", "Attach a git worktree to the shared-RAM Copy-on-Write Zygote pool, warming one shared base worker per (toolchain_policy, base_label) and pre-forking a CoW child.", json!({"worktree":{"type":"string"},"lean_path":{"type":"string"}}), &["worktree"]),
-            mcp_tool_schema("pool.check", "Verify a Lean file or declaration inside an attached worktree via its CoW-forked child with verdict caching bound to (base_label, delta_label, policy_digest) and compact `+`/`-`/`~` proof-state diffs.", json!({"worktree":{"type":"string"},"file":{"type":"string"},"decl":{"type":"string"},"timeout_ms":{"type":"integer"},"prior_goals":{"type":"string"}}), &["worktree", "file"]),
+            mcp_tool_schema("pool.check", "Verify a Lean file or declaration inside an attached worktree via its CoW-forked child with verdict caching bound to (base_label, delta_label, policy_digest) and compact `+`/`-`/`~` proof-state diffs.", json!({"worktree":{"type":"string","description":"Attached worktree root (default: the request's project_dir, else the Lake project root containing `file`)"},"file":{"type":"string"},"decl":{"type":"string"},"timeout_ms":{"type":"integer"},"prior_goals":{"type":"string"}}), &["file"]),
             mcp_tool_schema("pool.stats", "Return live CoW Zygote pool base count, active forks, /proc/<pid>/smaps_rollup shared/private RSS bytes, and p50/p95 warm check latency.", json!({}), &[]),
             mcp_tool_schema("pool.evict", "Evict a warmed CoW Zygote base or attached worktree (and its associated verdicts) by base_label, delta_label, worktree path, or '*'.", json!({"label":{"type":"string"}}), &["label"]),
         ]
@@ -4488,7 +4488,7 @@ pub fn handle_mcp_jsonrpc_request(
             "jsonrpc": "2.0", "id": id,
             "result": {
                 "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "turbo-lean-mcp", "version": "0.5.0" },
+                "serverInfo": { "name": "turbo-lean-mcp", "version": env!("CARGO_PKG_VERSION") },
                 "capabilities": { "tools": {} }
             }
         })),
@@ -4932,8 +4932,20 @@ pub fn handle_mcp_jsonrpc_request(
                     }
                 }
                 "pool.check" => {
-                    let wt_str = args.get("worktree").and_then(|v| v.as_str()).unwrap_or("");
                     let file_str = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                    // `worktree` defaults to the Lake root of an absolute `file`; the request's
+                    // `project_dir` only anchors a relative one.
+                    let wt_owned = match args.get("worktree").and_then(|v| v.as_str()) {
+                        Some(w) if !w.trim().is_empty() => w.to_string(),
+                        _ if file_str.trim().is_empty() => String::new(),
+                        _ => match project_dir {
+                            Some(dir) if Path::new(file_str).is_relative() => dir.to_path_buf(),
+                            _ => crate::lake_build::find_project_root(Path::new(file_str)),
+                        }
+                        .to_string_lossy()
+                        .into_owned(),
+                    };
+                    let wt_str = wt_owned.as_str();
                     let decl = args.get("decl").and_then(|v| v.as_str());
                     let prior_goals = args.get("prior_goals").and_then(|v| v.as_str());
                     let timeout_ms = args
@@ -4945,7 +4957,7 @@ pub fn handle_mcp_jsonrpc_request(
                             serde_json::json!({
                                 "ok": false,
                                 "status": "error",
-                                "error": "Missing required `worktree` or `file` argument"
+                                "error": "Missing required `file` argument"
                             }),
                             true,
                         )
@@ -5334,7 +5346,10 @@ mod tests {
             .expect("initialize must return a response");
         assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "turbo-lean-mcp");
-        assert_eq!(init_resp["result"]["serverInfo"]["version"], "0.5.0");
+        assert_eq!(
+            init_resp["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
 
         // 2. Test `tools/list` returns the 13 universal MCP tools
         let list_req =
@@ -5539,6 +5554,38 @@ mod tests {
             serde_json::from_str(ci_spooled.lines().next().unwrap()).unwrap();
         assert_eq!(ci_json["ci"], true);
         assert_eq!(ci_json["static_features"]["ci"], true);
+    }
+
+    #[test]
+    fn test_mcp_pool_check_defaults_worktree_to_lake_project_root() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("pool_check_default_worktree");
+        let proj = std::env::temp_dir().join(format!(
+            "turbo_lean_pool_check_default_wt_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        let file = proj.join("Missing.lean");
+        let resp = handle_mcp_jsonrpc_request(
+            &serde_json::json!({
+                "jsonrpc": "2.0", "id": 94, "method": "tools/call",
+                "params": { "name": "pool.check", "arguments": { "file": file, "decl": "d" } }
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+        // The worktree was inferred from `file`, so the request reached the worktree check.
+        let reported = fs::canonicalize(payload["worktree"].as_str().unwrap()).unwrap();
+        assert_eq!(reported, fs::canonicalize(&proj).unwrap(), "{payload}");
+        assert!(!text.contains("Missing required"), "{text}");
+        let _ = fs::remove_dir_all(&proj);
     }
 
     #[test]

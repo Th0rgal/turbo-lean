@@ -2984,7 +2984,7 @@ pub(super) fn regular_file_matches_bytes_0644(dst_p: &Path, content: &[u8]) -> b
     fs::read(dst_p).is_ok_and(|existing| existing == content)
 }
 
-pub(super) fn write_file_atomic(dst_p: &Path, content: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomic(dst_p: &Path, content: &[u8]) -> Result<()> {
     if regular_file_matches_bytes_0644(dst_p, content) {
         return Ok(());
     }
