@@ -4366,6 +4366,7 @@ pub fn try_stateless_agent_step_cex(
         &canon_dir,
         std::slice::from_ref(&canon_resolved),
     )?;
+    let _lean_phase = crate::zygote::LeanPhaseGuard::start();
     for shard in &target_shards {
         crate::check::confirm_decl_identity_with_budget(
             &src_text,
@@ -4440,6 +4441,7 @@ pub fn evaluate_agent_step_value(
             &canon_dir,
             std::slice::from_ref(&canon_resolved),
         )?;
+        let _lean_phase = crate::zygote::LeanPhaseGuard::start();
         let st_path_opt = fs::metadata(&canon_resolved)
             .ok()
             .map(|m| crate::db::TurboStore::extract_file_stat_tuple(&m))

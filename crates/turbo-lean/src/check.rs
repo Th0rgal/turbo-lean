@@ -566,6 +566,7 @@ pub(crate) fn run_check_command_inner(
         import_res?;
         phase_timer.record_span_since("import_refresh", import_started);
     }
+    let _lean_phase = crate::zygote::LeanPhaseGuard::start();
     let split_started = Instant::now();
     let file_stat_tuple: Option<(i64, i64, i64)> = fs::metadata(&canon_resolved_initial)
         .ok()

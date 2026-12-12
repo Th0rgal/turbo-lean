@@ -3009,10 +3009,79 @@ use super::*;
         assert_eq!(audit_timeout_ms(true), 120_000);
         assert_eq!(audit_timeout_ms(false), 300_000);
         let expired_audit = std::time::Instant::now() - std::time::Duration::from_secs(301);
-        assert_eq!(decl_identity_reader_budget_ms(true, Some(expired_audit)), 0);
-        assert_eq!(
-            decl_identity_reader_budget_ms(false, Some(expired_audit)),
-            0
+        {
+            // An explicit request timeout is charged for the time already spent.
+            let _req = McpTimeoutGuard::new(Some(300_000));
+            assert_eq!(decl_identity_reader_budget_ms(true, Some(expired_audit)), 0);
+            assert_eq!(
+                decl_identity_reader_budget_ms(false, Some(expired_audit)),
+                0
+            );
+        }
+        {
+            // ... counted from the start of the check, even once the Lean phase is marked.
+            let _req = McpTimeoutGuard::new(Some(600_000));
+            let _phase = LeanPhaseGuard::start();
+            assert_eq!(
+                decl_identity_reader_budget_ms(true, Some(expired_audit)),
+                120_000
+            );
+            let left = decl_identity_reader_budget_ms(false, Some(expired_audit));
+            assert!((290_000..=299_000).contains(&left), "{left}");
+            let left = remaining_timeout_ms(None, expired_audit);
+            assert!((290_000..=299_000).contains(&left), "{left}");
+        }
+    }
+
+    /// Without an explicit timeout, each Lean request gets 90 s and each identity reader its audit
+    /// budget, all capped by 15 min counted from the Lean-phase mark (after `import_refresh`), so a
+    /// long import replay is not charged and a loop of timing-out requests stays bounded.
+    #[test]
+    fn test_default_lean_phase_budget_bounds_requests_but_not_import_refresh() {
+        let _req = McpTimeoutGuard::new(None);
+        if invocation_timeout_ms().is_some() {
+            return;
+        }
+        let ago = |ms: u64| {
+            std::time::Instant::now().checked_sub(std::time::Duration::from_millis(ms))
+        };
+        let Some(check_started) = ago(20 * 60 * 1000) else {
+            return;
+        };
+
+        // A 20 min import refresh before the mark leaves the full per-request budgets.
+        {
+            let _phase = LeanPhaseGuard::start();
+            assert_eq!(remaining_timeout_ms(None, check_started), 90_000);
+            assert_eq!(
+                decl_identity_reader_budget_ms(false, Some(check_started)),
+                300_000
+            );
+        }
+        // Without a mark the cap counts from the start of the check: still bounded.
+        assert_eq!(remaining_timeout_ms(None, check_started), 0);
+        assert_eq!(decl_identity_reader_budget_ms(false, Some(check_started)), 0);
+
+        // Requests that each time out after their whole budget stop once 15 min are spent.
+        let mut spent = 0;
+        let mut requests = 0;
+        loop {
+            let _phase = LeanPhaseGuard::resume(ago(spent));
+            let budget = remaining_timeout_ms(None, check_started);
+            if budget == 0 {
+                let err = run_lean_command(&mut Command::new("must-not-be-spawned"), Some(budget))
+                    .unwrap_err();
+                assert!(err.to_string().contains("15 min in total"), "{err}");
+                break;
+            }
+            assert!(budget <= 90_000);
+            spent += budget;
+            requests += 1;
+            assert!(requests <= 15, "default cap must stop the loop");
+        }
+        assert!(
+            (DEFAULT_LEAN_PHASE_BUDGET_MS - 1_000..=DEFAULT_LEAN_PHASE_BUDGET_MS).contains(&spent),
+            "{spent}"
         );
     }
 
