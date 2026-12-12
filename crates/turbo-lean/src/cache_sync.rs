@@ -3847,7 +3847,7 @@ impl CasClient {
     ) -> Result<CasReply> {
         let url = format!("{}{path}", self.base);
         let idempotent = matches!(method, "GET" | "HEAD" | "PUT");
-        let max_attempts = if idempotent { 3 } else { 1 };
+        let max_attempts = if idempotent { 4 } else { 1 };
         let mut last_err = None;
         for attempt in 0..max_attempts {
             if attempt > 0 {
@@ -3874,6 +3874,9 @@ impl CasClient {
                 Err(ureq::Error::Status(code, resp)) => {
                     let mut text = String::new();
                     let _ = resp.into_reader().take(64 * 1024).read_to_string(&mut text);
+                    if attempt + 1 < max_attempts && matches!(code, 429 | 500 | 502 | 503 | 504) {
+                        continue;
+                    }
                     return Ok(CasReply::Status(code, text));
                 }
                 Err(ureq::Error::Transport(e)) => {
