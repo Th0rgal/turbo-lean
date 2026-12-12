@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 extern "C" {
+    pub fn turbo_spec_validate_materialize_plan(safe: u8, unique: u8, covered: u8, declared: u8) -> u8;
     pub fn turbo_spec_is_closed_section_needed(min_needed_idx: u64, target_idx: u64) -> u8;
     pub fn turbo_spec_precompute_min_needed_idx(
         sec_close: u64,

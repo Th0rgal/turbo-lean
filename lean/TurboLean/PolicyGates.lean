@@ -10,6 +10,10 @@
 
 namespace TurboLean.PolicyGates
 
+@[inline, export turbo_spec_validate_materialize_plan]
+def validateMaterializePlanC (safe unique covered declared : Bool) : Bool :=
+  safe && unique && covered && declared
+
 @[inline]
 def canSafelyFissionHavePrologue (prologueContainsIntro : Bool) : Bool := !prologueContainsIntro
 

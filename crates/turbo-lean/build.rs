@@ -7,6 +7,7 @@ use std::process::Command;
 mod leansys_pin;
 
 const TURBO_EXPORTS: &[&str] = &[
+    "turbo_spec_validate_materialize_plan",
     "turbo_spec_is_closed_section_needed",
     "turbo_spec_precompute_min_needed_idx",
     "turbo_spec_can_fission_have",
