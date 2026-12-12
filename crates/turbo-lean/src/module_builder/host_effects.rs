@@ -3142,6 +3142,7 @@ pub(super) type ModuleSnapshotAuthority = (std::sync::Arc<crate::zygote::Closure
 pub(super) enum ModuleAuditAuthority {
     Snapshot(ModuleSnapshotAuthority),
     FastStore(VerifiedFastStoreAuthority),
+    FastLocalUnaudited(String),
 }
 pub(super) type PerModuleAuditOutcome = (Result<()>, Option<ModuleAuditAuthority>);
 pub(super) type AuditBatchWorkerOutcome = HashMap<String, PerModuleAuditOutcome>;

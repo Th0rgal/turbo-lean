@@ -17165,6 +17165,98 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_fast_local_build_soundness_isolation_and_audit_upgrade() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_soundness");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(proj_dir.join("FastLoc"))?;
+        fs::write(proj_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj_dir.join("lakefile.toml"),
+            "name = \"fastloc\"\ndefaultTargets = [\"FastLoc\"]\n[[lean_lib]]\nname = \"FastLoc\"\nglobs = [\"FastLoc.+\"]\n",
+        )?;
+        fs::write(proj_dir.join("FastLoc/A.lean"), "theorem thm_a : True := trivial\n")?;
+        fs::write(
+            proj_dir.join("FastLoc/B.lean"),
+            "import FastLoc.A\ntheorem thm_b : True := thm_a\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let run_b = |s: &mut TurboStore, seed_shards: bool, audit: bool| {
+            crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                s,
+                true,
+                vec![],
+                proj_dir.clone(),
+                "trusted".to_string(),
+                1,
+                seed_shards,
+                None,
+                audit,
+            )
+        };
+        let count_sql = |s: &TurboStore, sql: &str| -> i64 {
+            s.conn.query_row(sql, [], |r| r.get(0)).expect("count query")
+        };
+
+        // 0. `--seed-shards` and custom `--trust-domain` without `--audit` must fail closed.
+        let seed_err = run_b(&mut store, true, false)
+            .expect_err("`--seed-shards` without `--audit` must be rejected");
+        assert!(format!("{seed_err:#}").contains("--audit"), "{seed_err:#}");
+        let custom_td_err = crate::lake_build::run_build_command_with_diagnostics_and_audit(
+            &mut store, true, vec![], proj_dir.clone(), "custom_team".to_string(), 1, false, None, false,
+        ).expect_err("custom `--trust-domain` without `--audit` must be rejected");
+        assert!(format!("{custom_td_err:#}").contains("--audit"), "{custom_td_err:#}");
+
+        // 1. Default fast-local build (`audit = false`): skips `--audit-modules`, writes ZERO
+        //    HMAC stamps, and writes ZERO `"trusted"` CAS actions.
+        let t1 = ScopedSchedulerTrace::start(None);
+        run_b(&mut store, false, false)?;
+        assert!(!t1.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_replayed_oleans_auth"), 0);
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth"), 0);
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'"), 0);
+        assert!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'local_unaudited'") > 0);
+
+        // 2. Warm clean-worktree fast-local build restores from `local_unaudited` CAS with
+        //    ZERO `--audit-modules` subprocesses and ZERO trusted stamps.
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let t2 = ScopedSchedulerTrace::start(None);
+        run_b(&mut store, false, false)?;
+        assert!(!t2.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth"), 0);
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'"), 0);
+
+        // 3. Running `build --audit` right after fast-local on the SAME store MUST execute
+        //    full `--audit-modules` kernel replay and mint HMAC stamps + trusted CAS.
+        let t3 = ScopedSchedulerTrace::start(None);
+        run_b(&mut store, false, true)?;
+        assert!(t3.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        assert!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth") > 0);
+        assert!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'") > 0);
+
+        // 4. Tampered `.olean` left on disk after fast-local build is rejected by `build --audit`
+        //    (when worktree is read-only / preserve-lake, `build --audit` fails closed instead of
+        //    accepting the unaudited artifact).
+        let b_olean = proj_dir.join(".lake/build/lib/lean/FastLoc/B.olean");
+        let orig_b_olean = fs::read(&b_olean)?;
+        fs::write(&b_olean, b"FORGED_OLEAN_BYTES")?;
+        {
+            let _no_link = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+            let forged_err = run_b(&mut store, false, true)
+                .expect_err("`build --audit` must reject tampered `.olean` on disk");
+            assert!(
+                !format!("{forged_err:#}").is_empty(),
+                "expected non-empty rejection error"
+            );
+        }
+        fs::write(&b_olean, orig_b_olean)?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_git_pinned_extern_lib_dep_mixed_manifest_stays_fresh_for_check() -> Result<()> {
         let _env_guard = native_build_env_guard();
         let dir = make_temp_test_dir("git_extern_lib_mixed_manifest");

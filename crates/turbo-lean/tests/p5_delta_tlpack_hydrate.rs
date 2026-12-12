@@ -217,6 +217,7 @@ fn delta_tlpack_1file_edit_exports_only_affected_cone_and_roundtrips() {
         &[
             "--json",
             "build",
+            "--audit",
             "--project-dir",
             proj.to_str().unwrap(),
         ],
@@ -305,6 +306,7 @@ fn delta_tlpack_1file_edit_exports_only_affected_cone_and_roundtrips() {
         &[
             "--json",
             "build",
+            "--audit",
             "--project-dir",
             proj.to_str().unwrap(),
         ],
@@ -387,6 +389,7 @@ fn delta_tlpack_1file_edit_exports_only_affected_cone_and_roundtrips() {
         &[
             "--json",
             "build",
+            "--audit",
             "--project-dir",
             clean_proj.to_str().unwrap(),
         ],
@@ -462,7 +465,7 @@ fn delta_tlpack_base_attestation_fails_closed() {
 
     let _ = run_turbo_json(
         Some(&src_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
 
@@ -498,7 +501,7 @@ fn delta_tlpack_base_attestation_fails_closed() {
     );
     let _ = run_turbo_json(
         Some(&src_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
 
@@ -807,6 +810,7 @@ fn impact_changed_from_and_hydrate_traces_make_lake_up_to_date() {
         &[
             "--json",
             "build",
+            "--audit",
             "--project-dir",
             proj.to_str().unwrap(),
         ],
@@ -1032,7 +1036,7 @@ fn hydrate_traces_rejects_tampered_c_and_stale_manifest_and_honors_cache_dir_def
 
     let _ = run_turbo_json(
         Some(&src_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
 
@@ -1133,6 +1137,7 @@ fn hydrate_traces_rejects_tampered_c_and_stale_manifest_and_honors_cache_dir_def
         &[
             "--json",
             "build",
+            "--audit",
             "--project-dir",
             proj_lib.to_str().unwrap(),
         ],
@@ -1184,7 +1189,7 @@ fn delta_tlpack_untrusted_pr_flow_and_gc_invalidation() {
 
     let _ = run_turbo_json(
         Some(&src_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
     let base_pack = tmp.path.join("base.tlpack");
@@ -1200,7 +1205,7 @@ fn delta_tlpack_untrusted_pr_flow_and_gc_invalidation() {
     );
     let _ = run_turbo_json(
         Some(&src_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
     let delta_pack = tmp.path.join("delta.tlpack");
@@ -1891,7 +1896,7 @@ fn delta_tlpack_untrusted_zstd_repack_does_not_clobber_trusted_base_pack_digest(
 
     let _ = run_turbo_json(
         Some(&src_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
 
@@ -1929,7 +1934,7 @@ fn delta_tlpack_untrusted_zstd_repack_does_not_clobber_trusted_base_pack_digest(
     );
     let _ = run_turbo_json(
         Some(&src_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
     let delta_raw = tmp.path.join("delta_raw.tlpack");
@@ -2047,7 +2052,7 @@ fn hydrate_traces_verified_sources_succeeds_with_transitive_external_dep() {
     );
     let dep_built = run_turbo_json(
         Some(&build_cache),
-        &["--json", "build", "--project-dir", dep.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", dep.to_str().unwrap()],
         &[],
     );
     assert_eq!(dep_built["status"], "built", "dep build: {dep_built}");
@@ -2070,7 +2075,7 @@ fn hydrate_traces_verified_sources_succeeds_with_transitive_external_dep() {
 
     let root_built = run_turbo_json(
         Some(&build_cache),
-        &["--json", "build", "--project-dir", proj.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", proj.to_str().unwrap()],
         &[],
     );
     assert_eq!(root_built["status"], "built", "root build: {root_built}");

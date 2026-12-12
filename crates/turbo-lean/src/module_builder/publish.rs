@@ -5328,7 +5328,32 @@ pub fn build_project_modules_native(
     json_output: bool,
     file_hashes_opt: Option<&BTreeMap<String, String>>,
 ) -> Result<NativeBuildReport> {
-    build_project_modules_native_with_options(
+    build_project_modules_native_with_audit(
+        store,
+        project_dir,
+        targets,
+        trust_domain,
+        pin_level,
+        is_untrusted,
+        json_output,
+        file_hashes_opt,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_project_modules_native_with_audit(
+    store: &mut TurboStore,
+    project_dir: &Path,
+    targets: &[String],
+    trust_domain: &str,
+    pin_level: i64,
+    is_untrusted: bool,
+    json_output: bool,
+    file_hashes_opt: Option<&BTreeMap<String, String>>,
+    kernel_audit: bool,
+) -> Result<NativeBuildReport> {
+    build_project_modules_native_inner(
         store,
         project_dir,
         targets,
@@ -5339,6 +5364,7 @@ pub fn build_project_modules_native(
         file_hashes_opt,
         true,
         false,
+        kernel_audit,
     )
 }
 
@@ -5439,10 +5465,46 @@ pub(crate) fn build_project_modules_native_with_options(
     pin_level: i64,
     is_untrusted: bool,
     json_output: bool,
-    _file_hashes_opt: Option<&BTreeMap<String, String>>,
+    file_hashes_opt: Option<&BTreeMap<String, String>>,
     emit_lake_sidecars: bool,
     allow_prebuilt_dep_pkgs: bool,
 ) -> Result<NativeBuildReport> {
+    build_project_modules_native_inner(
+        store,
+        project_dir,
+        targets,
+        trust_domain,
+        pin_level,
+        is_untrusted,
+        json_output,
+        file_hashes_opt,
+        emit_lake_sidecars,
+        allow_prebuilt_dep_pkgs,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_project_modules_native_inner(
+    store: &mut TurboStore,
+    project_dir: &Path,
+    targets: &[String],
+    trust_domain: &str,
+    pin_level: i64,
+    is_untrusted: bool,
+    json_output: bool,
+    _file_hashes_opt: Option<&BTreeMap<String, String>>,
+    emit_lake_sidecars: bool,
+    allow_prebuilt_dep_pkgs: bool,
+    kernel_audit: bool,
+) -> Result<NativeBuildReport> {
+    let kernel_audit = kernel_audit || is_untrusted;
+    if !kernel_audit {
+        anyhow::ensure!(
+            trust_domain == "local_unaudited",
+            "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{trust_domain}`)"
+        );
+    }
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     // Clear dependency setup-info memo at the start of each native build so long-lived
     // daemon/MCP processes never reuse stale setup metadata across dep updates or cone installs.
@@ -5550,11 +5612,14 @@ pub(crate) fn build_project_modules_native_with_options(
     // Pre-compute digests for external `.olean` dependencies (only populated when `!is_untrusted`)
     // and ensure every external `.olean` carries kernel-replay authority in `TurboStore` DB
     // (`.turbo_verified_sources.json` is freshness-only and never grants replay authority).
-    let mut unverified_external_deps: BTreeSet<String> = dag
-        .nodes
-        .values()
-        .flat_map(|n| n.prebuilt_olean_deps.iter().cloned())
-        .collect();
+    let mut unverified_external_deps: BTreeSet<String> = if kernel_audit {
+        dag.nodes
+            .values()
+            .flat_map(|n| n.prebuilt_olean_deps.iter().cloned())
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     let t_ext = std::time::Instant::now();
     let mut unique_ext_paths: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_ext_mods: HashSet<String> = HashSet::new();
@@ -5629,23 +5694,27 @@ pub(crate) fn build_project_modules_native_with_options(
     // One read-only pass over the external dependency cone, with no artifact written in between
     // (as in `ensure_imported_oleans_replayed_with_roots_and_axioms`): each module is resolved and
     // digested once instead of once per closure that reaches it.
-    replay_batch.set_batch_read_only(true);
-    for node in dag.nodes.values() {
-        for (ext_mod, ext_path) in &node.external_olean_deps {
-            if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
-                if crate::splitter::module_has_allowed_ffi(ext_mod) {
-                    if !replay_batch.is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
+    if kernel_audit {
+        replay_batch.set_batch_read_only(true);
+        for node in dag.nodes.values() {
+            for (ext_mod, ext_path) in &node.external_olean_deps {
+                if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
+                    if crate::splitter::module_has_allowed_ffi(ext_mod) {
+                        if !replay_batch
+                            .is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
+                        {
+                            unverified_external_audit_deps.insert(ext_mod.clone());
+                        }
+                    } else if !replay_batch
+                        .is_replayed_in_store(store, &cfg, &lean_path_env, ext_path)
                     {
-                        unverified_external_audit_deps.insert(ext_mod.clone());
+                        unverified_external_deps.insert(ext_mod.clone());
                     }
-                } else if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path)
-                {
-                    unverified_external_deps.insert(ext_mod.clone());
                 }
             }
         }
+        replay_batch.set_batch_read_only(false);
     }
-    replay_batch.set_batch_read_only(false);
     let ext_digests_ms = t_ext.elapsed().as_millis();
     let t_ext_replay = std::time::Instant::now();
     // Collect cached external `.olean` `@[csimp]` posture from `TurboStore`, and identify any
@@ -5655,27 +5724,30 @@ pub(crate) fn build_project_modules_native_with_options(
         crate::kernel::CompiledModuleCsimpObservation,
     > = BTreeMap::new();
     let mut uncached_ext_csimp_mods: BTreeSet<String> = BTreeSet::new();
-    for (ext_mod, _) in &unique_ext_paths {
-        let cached = olean_digests.get(ext_mod).and_then(|dig| {
-            let ck = crate::zygote::csimp_observation_cache_action_key(dig);
-            store
-                .get_cached_action(&ck, trust_domain)
-                .ok()
-                .flatten()
-                .and_then(|outs| {
-                    crate::zygote::read_cached_csimp_posture_blob(store, &outs)
-                        .ok()
-                        .flatten()
-                })
-        });
-        if let Some(obs) = cached {
-            initial_ext_csimp_obs.insert(ext_mod.clone(), obs);
-        } else {
-            uncached_ext_csimp_mods.insert(ext_mod.clone());
+    if kernel_audit {
+        for (ext_mod, _) in &unique_ext_paths {
+            let cached = olean_digests.get(ext_mod).and_then(|dig| {
+                let ck = crate::zygote::csimp_observation_cache_action_key(dig);
+                store
+                    .get_cached_action(&ck, trust_domain)
+                    .ok()
+                    .flatten()
+                    .and_then(|outs| {
+                        crate::zygote::read_cached_csimp_posture_blob(store, &outs)
+                            .ok()
+                            .flatten()
+                    })
+            });
+            if let Some(obs) = cached {
+                initial_ext_csimp_obs.insert(ext_mod.clone(), obs);
+            } else {
+                uncached_ext_csimp_mods.insert(ext_mod.clone());
+            }
         }
     }
     let unverified_ext_count = unverified_external_deps.len() + unverified_external_audit_deps.len();
-    let need_ext_csimp_dump = !uncached_ext_csimp_mods.is_empty() && cfg.lean_bin.is_file();
+    let need_ext_csimp_dump =
+        kernel_audit && !uncached_ext_csimp_mods.is_empty() && cfg.lean_bin.is_file();
     // Pre-warm the Zygote kernel-reader binary synchronously ONLY when external `.olean` replay
     // or uncached external `.olean` csimp observation needs it immediately; otherwise bootstrap it
     // lazily on the single audit worker thread as soon as the first compile is dispatched.
@@ -6135,7 +6207,8 @@ pub(crate) fn build_project_modules_native_with_options(
         }
 
         let result_tx = event_tx.clone();
-        for _ in 0..audit_pool_size {
+        let audit_worker_count = if kernel_audit { audit_pool_size } else { 0 };
+        for _ in 0..audit_worker_count {
             let tx = event_tx.clone();
             s.spawn(move || {
                 let mut zygote_ready: Option<Result<()>> = if zygote_prewarmed {
@@ -6319,7 +6392,7 @@ pub(crate) fn build_project_modules_native_with_options(
         let mut in_flight_compiles: usize = 0;
         let mut in_flight_audits: usize = 0;
         let mut in_flight_cas: usize = 0;
-        let mut sent_zygote_prewarm: bool = zygote_prewarmed;
+        let mut sent_zygote_prewarm: bool = zygote_prewarmed || !kernel_audit;
         let mut fatal_err: Option<anyhow::Error> = None;
         let mut pending_csimp_obs: HashMap<
             String,
@@ -6421,7 +6494,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                 }
                             }
                         }
-                        if !node_has_elab_host_effects && cas_hit_outputs.is_none() {
+                        if kernel_audit && !node_has_elab_host_effects && cas_hit_outputs.is_none() {
                             if let Some(ref rem_url) = remote_cache_url {
                                 let mut wanted = vec![mod_key.clone()];
                                 if let Some(ref c_key) = fallback_c_key_opt {
@@ -6942,7 +7015,40 @@ pub(crate) fn build_project_modules_native_with_options(
                 }
             }
 
-            while fatal_err.is_none()
+            if !kernel_audit && fatal_err.is_none() && !pending_audit_queue.is_empty() {
+                let mut fast_local_outcomes: AuditBatchWorkerOutcome =
+                    HashMap::with_capacity(pending_audit_queue.len());
+                let mut fast_local_batch_names = Vec::with_capacity(pending_audit_queue.len());
+                while let Some(m) = pending_audit_queue.pop_front() {
+                    let dig = match pending_audit_meta.get(&m) {
+                        Some(
+                            PendingAuditOrigin::CasRestored { dig, .. }
+                            | PendingAuditOrigin::WarmAdopted { dig, .. }
+                            | PendingAuditOrigin::Compiled { dig, .. },
+                        ) => dig.clone(),
+                        None => continue,
+                    };
+                    fast_local_outcomes.insert(
+                        m.clone(),
+                        (Ok(()), Some(ModuleAuditAuthority::FastLocalUnaudited(dig))),
+                    );
+                    let ep = module_epoch.get(&m).copied().unwrap_or(0);
+                    fast_local_batch_names.push((m, ep));
+                }
+                if !fast_local_batch_names.is_empty() {
+                    in_flight_audits += 1;
+                    let _ = result_tx.send(SchedulerEvent::AuditBatchFinished {
+                        batch_mods: fast_local_batch_names,
+                        res: Ok(AuditBatchWorkerResult {
+                            outcomes: fast_local_outcomes,
+                            csimp_observations: HashMap::new(),
+                        }),
+                    });
+                }
+            }
+
+            while kernel_audit
+                && fatal_err.is_none()
                 && in_flight_audits < audit_pool_size
                 && !pending_audit_queue.is_empty()
             {
@@ -7369,7 +7475,12 @@ pub(crate) fn build_project_modules_native_with_options(
                             Some(ModuleAuditAuthority::FastStore(fast_auth)) => replay_batch
                                 .verify_fast_store_authority(fast_auth)
                                 .then(|| fast_auth.artifact_digest.clone()),
-                            None => None,
+                            Some(ModuleAuditAuthority::FastLocalUnaudited(dig))
+                                if !kernel_audit =>
+                            {
+                                Some(dig.clone())
+                            }
+                            Some(ModuleAuditAuthority::FastLocalUnaudited(_)) | None => None,
                         };
                         let snap_matches_dig = |expected_dig: &str| -> bool {
                             auth_dig_opt.as_deref() == Some(expected_dig)
@@ -7889,7 +8000,7 @@ pub(crate) fn build_project_modules_native_with_options(
 
                         match step_res {
                             Ok(Some((accepted_dig, cas_req_opt))) => {
-                                if !is_untrusted {
+                                if kernel_audit && !is_untrusted {
                                     if let Some(ModuleAuditAuthority::Snapshot((
                                         ref snap,
                                         record_rep,
@@ -7932,7 +8043,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                         mod_name.clone(),
                                         (obs.imports.clone(), raw_entries.clone()),
                                     );
-                                    if !is_untrusted {
+                                    if kernel_audit && !is_untrusted {
                                         let _ = crate::zygote::store_compiled_module_csimp_observation(
                                             store,
                                             &cfg.toolchain,
@@ -8174,7 +8285,7 @@ pub(crate) fn build_project_modules_native_with_options(
                             }
                         }
                     }
-                    if fatal_err.is_none() && !pending_snap_records.is_empty() {
+                    if kernel_audit && fatal_err.is_none() && !pending_snap_records.is_empty() {
                         for (_, snap, rep_mods, aud_mods) in pending_snap_records {
                             if let Err(e) = crate::zygote::record_snapshot_modules_in_store(
                                 store,
@@ -8214,7 +8325,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                 hashed_items,
                             ) {
                                 fatal_err = Some(e);
-                            } else if !is_untrusted && trust_domain == "trusted" {
+                            } else if kernel_audit && !is_untrusted && trust_domain == "trusted" {
                                 if let Some(ref rem_url) = remote_cache_url {
                                     let replay_dig = dag.nodes.get(&mod_name).and_then(|n| {
                                         compute_replayed_olean_ilean_digest(&n.olean_path).ok()

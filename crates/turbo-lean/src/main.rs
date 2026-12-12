@@ -130,6 +130,10 @@ enum Commands {
         /// Seed TheoremProofCAS with all verified theorem shards after build completes
         #[arg(long, default_value_t = false)]
         seed_shards: bool,
+        /// Run full independent kernel replay (`Kernel.Environment.replay`) and `KernelGate` audit
+        /// on all built/restored `.olean`s and mint `trusted` CAS authority
+        #[arg(long, default_value_t = false)]
+        audit: bool,
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
@@ -1993,9 +1997,10 @@ fn run(cli: Cli) -> Result<()> {
             trust_domain,
             pin_level,
             seed_shards,
+            audit,
             diagnostics_out,
             ..
-        } => lake_build::run_build_command_with_diagnostics(
+        } => lake_build::run_build_command_with_diagnostics_and_audit(
             &mut store,
             cli.json,
             targets,
@@ -2004,6 +2009,7 @@ fn run(cli: Cli) -> Result<()> {
             pin_level,
             seed_shards,
             diagnostics_out.as_deref(),
+            audit,
         ),
 
         Commands::HydrateTraces { project_dir } => {
