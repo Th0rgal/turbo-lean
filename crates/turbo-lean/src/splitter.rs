@@ -58,6 +58,8 @@ pub struct HygieneReport {
     #[serde(default)]
     pub has_checking_weakening_option: bool,
     #[serde(default)]
+    pub has_kernel_bypass_option: bool,
+    #[serde(default)]
     pub has_unquoted_checking_weakening_cmd: bool,
     #[serde(default)]
     pub has_quoted_checking_weakening_cmd: bool,
@@ -724,8 +726,21 @@ pub const CLI_ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_CLI_ALLOW_MACRO_CMD";
 /// config only.
 pub(crate) const HYGIENE_TEST_MODULES_ENV: &str = "TURBO_LEAN_HYGIENE_TEST_MODULES";
 
+/// `[hygiene] negative_control_modules = ["UnionAxiomsFixture.*", ...]`: intentional negative-
+/// control fixtures (probe axioms, `sorry`, `warn.sorry false`, `local elab`, runtime-replacement
+/// probes) built uncached and outside the publication gate without weakening `debug.*` kernel TC
+/// or allowing any non-listed module to import them. Set from the project config only.
+pub(crate) const HYGIENE_NEGATIVE_CONTROL_MODULES_ENV: &str =
+    "TURBO_LEAN_HYGIENE_NEGATIVE_CONTROL_MODULES";
+
 pub(crate) fn hygiene_test_module(module: &str) -> bool {
     normalized_policy_env_vec(HYGIENE_TEST_MODULES_ENV)
+        .iter()
+        .any(|p| glob_match(p, module))
+}
+
+pub(crate) fn hygiene_negative_control_module(module: &str) -> bool {
+    normalized_policy_env_vec(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV)
         .iter()
         .any(|p| glob_match(p, module))
 }
@@ -815,6 +830,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
     let trust_pure_elab = normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV);
     let test_modules = normalized_policy_env_vec(HYGIENE_TEST_MODULES_ENV);
+    let neg_control_modules = normalized_policy_env_vec(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
     let excludes = active_exclude_patterns();
     let allow_macro_cmd = allow_macro_cmd_enabled();
     if axioms.is_empty()
@@ -826,6 +842,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         && host_effects.is_empty()
         && trust_pure_elab.is_empty()
         && test_modules.is_empty()
+        && neg_control_modules.is_empty()
         && excludes.is_empty()
         && !allow_macro_cmd
     {
@@ -879,6 +896,14 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         }
         h.update(b"\n");
     }
+    if !neg_control_modules.is_empty() {
+        h.update(b"hygiene_negative_control_modules:");
+        for item in &neg_control_modules {
+            h.update(&(item.len() as u64).to_le_bytes());
+            h.update(item.as_bytes());
+        }
+        h.update(b"\n");
+    }
     if allow_macro_cmd {
         h.update(b"allow_macro_cmd:1\n");
     }
@@ -893,7 +918,9 @@ impl HygieneReport {
     /// module is treated as having elaboration host effects, so it and everything importing it
     /// stay out of the module cache.
     pub(crate) fn checking_weakening_for_module(&self, module: &str) -> bool {
-        self.effective_has_checking_weakening() && !self.waived_as_test_module(module)
+        self.effective_has_checking_weakening()
+            && !self.waived_as_test_module(module)
+            && !self.waived_as_negative_control_module(module)
     }
 
     /// Whether `[hygiene] test_modules` waives this report's checking-weakening for `module`.
@@ -903,6 +930,18 @@ impl HygieneReport {
             && !self.has_quoted_checking_weakening_cmd
             && !self.has_delimiter_syntax_atom
             && hygiene_test_module(module)
+    }
+
+    /// Whether `[hygiene] negative_control_modules` waives non-kernel-bypass hygiene checks
+    /// (`warn.sorry false`, `run_cmd`, probe axioms, `sorry`) for `module` while still forbidding
+    /// `debug.*` / `weak.*` (other than `warn.sorry`), `Lean.trustCompiler`, syntax-quoted
+    /// checking-weakening commands, and delimiter syntax atoms.
+    pub(crate) fn waived_as_negative_control_module(&self, module: &str) -> bool {
+        !self.has_kernel_bypass_option
+            && !self.has_trust_compiler
+            && !self.has_quoted_checking_weakening_cmd
+            && !self.has_delimiter_syntax_atom
+            && hygiene_negative_control_module(module)
     }
 
     /// Dynamic checking-weakening predicate honoring active `TURBO_LEAN_ALLOW_MACRO_CMD` policy
@@ -3477,13 +3516,18 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         }
         let mut words = clean_src[pos + "set_option".len()..].split_whitespace();
         let key = words.next().unwrap_or("").replace(['«', '»'], "");
-        if key == "debug"
+        let next_word = words.next();
+        let is_warn_sorry_off =
+            (key == "warn.sorry" || key == "weak.warn.sorry") && next_word != Some("true");
+        let is_kernel_bypass = key == "debug"
             || key.starts_with("debug.")
-            || key.starts_with("weak.")
-            || (key == "warn.sorry" && words.next() != Some("true"))
-        {
+            || (key.starts_with("weak.") && key != "weak.warn.sorry");
+        if is_kernel_bypass || is_warn_sorry_off {
             report.has_checking_weakening = true;
             report.has_checking_weakening_option = true;
+            if is_kernel_bypass {
+                report.has_kernel_bypass_option = true;
+            }
             let line = clean_src[..pos].bytes().filter(|b| *b == b'\n').count() + 1;
             report
                 .flagged_items
@@ -14861,6 +14905,41 @@ mod tests {
         match prev {
             Some(v) => std::env::set_var(HYGIENE_TEST_MODULES_ENV, v),
             None => std::env::remove_var(HYGIENE_TEST_MODULES_ENV),
+        }
+    }
+
+    #[test]
+    fn test_hygiene_negative_control_modules_waive_warn_sorry_but_reject_kernel_bypass() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
+        let warn_sorry =
+            "axiom badAx : False\nset_option warn.sorry false in\ntheorem s : False := by sorry\n";
+        let skip_tc = "set_option debug.skipKernelTC true\ntheorem s : False := by sorry\n";
+        let trust_comp = "def f := Lean.trustCompiler\n";
+        let quoted = "macro \"m\" : command => `(run_cmd pure ())\n";
+        let report = |src: &str| audit_hygiene(&strip_lean_comments(src));
+
+        std::env::remove_var(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
+        assert!(report(warn_sorry).checking_weakening_for_module("UnionAxiomsFixture.Bad"));
+
+        std::env::set_var(
+            HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+            "UnionAxiomsFixture.*,PrintAxioms",
+        );
+        assert!(!report(warn_sorry).checking_weakening_for_module("UnionAxiomsFixture.Bad"));
+        assert!(report(warn_sorry).waived_as_negative_control_module("UnionAxiomsFixture.Bad"));
+        assert!(reject_checking_weakening_for_module("UnionAxiomsFixture.Bad", warn_sorry).is_ok());
+        assert!(report(warn_sorry).checking_weakening_for_module("App.Core"));
+        assert!(report(skip_tc).checking_weakening_for_module("UnionAxiomsFixture.Bad"));
+        assert!(report(trust_comp).has_trust_compiler);
+        assert!(!report(trust_comp).waived_as_negative_control_module("UnionAxiomsFixture.Bad"));
+        assert!(!report(quoted).waived_as_negative_control_module("UnionAxiomsFixture.Bad"));
+
+        match prev {
+            Some(v) => std::env::set_var(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV, v),
+            None => std::env::remove_var(HYGIENE_NEGATIVE_CONTROL_MODULES_ENV),
         }
     }
 
