@@ -15469,7 +15469,7 @@ root = "Main"
         let pair_hook = std::sync::Arc::clone(&pair);
         let hook: std::sync::Arc<NativeSchedulerTestHook> =
             std::sync::Arc::new(move |kind: &str, mods: &[String]| {
-                if kind == "compile_subprocess_start" && mods.iter().any(|m| m == "Fast.Child") {
+                if kind == "compile_subprocess_end" && mods.iter().any(|m| m == "Fast.Child") {
                     let (lk, cv) = &*pair_hook;
                     if let Ok(mut started) = lk.lock() {
                         *started = true;

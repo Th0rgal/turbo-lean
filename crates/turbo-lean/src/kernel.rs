@@ -25,6 +25,11 @@ pub const CON_LECHE_REQUIRED_HELP_FLAGS: [&str; 4] =
     ["--olean", "--search-path", "--verified", "--jobs"];
 pub const CON_LECHE_SEMANTIC_FLAGS: &str = "--verified --olean";
 pub const DEFAULT_MAX_CON_LECHE_JOBS: usize = 8;
+pub const ALIEN_BIN_ENV: &str = "TURBO_ALIEN_BIN";
+pub const ALIEN_SHA256_ENV: &str = "TURBO_ALIEN_SHA256";
+pub const LEAN_EXPORT_BIN_ENV: &str = "TURBO_LEAN_EXPORT_BIN";
+pub const PINNED_ALIEN_REV: &str = "13cd627417c91985ff593a705c3945602a09f19d";
+pub const PINNED_ALIEN_REPO: &str = "https://github.com/tani/alien";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelEngineSelection {
@@ -32,6 +37,8 @@ pub enum KernelEngineSelection {
     Standard,
     ConLeche,
     Both,
+    Alien,
+    BothAlien,
 }
 
 impl KernelEngineSelection {
@@ -41,6 +48,8 @@ impl KernelEngineSelection {
             Self::Standard => "standard",
             Self::ConLeche => "con-leche",
             Self::Both => "both",
+            Self::Alien => "alien",
+            Self::BothAlien => "both-alien",
         }
     }
 
@@ -51,26 +60,20 @@ impl KernelEngineSelection {
             Self::Standard => 1,
             Self::ConLeche => 2,
             Self::Both => 3,
+            Self::Alien => 4,
+            Self::BothAlien => 5,
         }
     }
 
     pub fn parse_selection(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("auto") {
-            Ok(Self::Auto)
-        } else if trimmed.eq_ignore_ascii_case("standard") {
-            Ok(Self::Standard)
-        } else if trimmed.eq_ignore_ascii_case("con-leche")
-            || trimmed.eq_ignore_ascii_case("con_leche")
-        {
-            Ok(Self::ConLeche)
-        } else if trimmed.eq_ignore_ascii_case("both") {
-            Ok(Self::Both)
-        } else {
-            anyhow::bail!(
-                "Invalid kernel engine `{}`: expected one of `auto`, `standard`, `con-leche`, or `both`",
-                trimmed
-            );
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "standard" => Ok(Self::Standard),
+            "con-leche" | "con_leche" => Ok(Self::ConLeche),
+            "both" => Ok(Self::Both),
+            "alien" => Ok(Self::Alien),
+            "both-alien" | "both_alien" | "alien-both" | "alien+standard" | "standard+alien" => Ok(Self::BothAlien),
+            other => anyhow::bail!("Invalid kernel engine `{other}`: expected one of `auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`"),
         }
     }
 }
@@ -113,6 +116,8 @@ pub enum ResolvedKernelEngine {
     Standard,
     ConLeche,
     Both,
+    Alien,
+    BothAlien,
 }
 
 impl ResolvedKernelEngine {
@@ -121,6 +126,8 @@ impl ResolvedKernelEngine {
             Self::Standard => "standard",
             Self::ConLeche => "con-leche",
             Self::Both => "both",
+            Self::Alien => "alien",
+            Self::BothAlien => "both-alien",
         }
     }
 
@@ -130,6 +137,8 @@ impl ResolvedKernelEngine {
             1 => Some(Self::Standard),
             2 => Some(Self::ConLeche),
             3 => Some(Self::Both),
+            4 => Some(Self::Alien),
+            5 => Some(Self::BothAlien),
             _ => None,
         }
     }
@@ -140,8 +149,10 @@ impl ResolvedKernelEngine {
             "standard" => Ok(Self::Standard),
             "con-leche" => Ok(Self::ConLeche),
             "both" => Ok(Self::Both),
+            "alien" => Ok(Self::Alien),
+            "both-alien" => Ok(Self::BothAlien),
             _ => anyhow::bail!(
-                "Invalid resolved kernel_engine `{}`: expected one of `standard`, `con-leche`, or `both`",
+                "Invalid resolved kernel_engine `{}`: expected one of `standard`, `con-leche`, `both`, `alien`, or `both-alien`",
                 trimmed
             ),
         }
@@ -182,11 +193,19 @@ pub struct KernelProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub con_leche_bin_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alien_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alien_bin_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
     /// Resolved `con-leche` executable path bound at resolution time (not serialized into JSON
     /// receipts; paired with `con_leche_bin_digest` to prevent exec-time TOCTOU binary swapping).
     #[serde(skip)]
     pub con_leche_bin_path: Option<PathBuf>,
+    /// Resolved `alien` executable path bound at resolution time (paired with `alien_bin_digest`
+    /// for exec-time TOCTOU rehash).
+    #[serde(skip)]
+    pub alien_bin_path: Option<PathBuf>,
 }
 
 impl KernelProvenance {
@@ -216,6 +235,9 @@ impl KernelProvenance {
             } else {
                 obj.remove("con_leche_bin_digest");
             }
+            for (k, v) in [("alien_rev", &self.alien_rev), ("alien_bin_digest", &self.alien_bin_digest)] {
+                if let Some(val) = v { obj.insert(k.to_string(), serde_json::json!(val)); } else { obj.remove(k); }
+            }
             if let Some(ref reason) = self.fallback_reason {
                 obj.insert("fallback_reason".to_string(), serde_json::json!(reason));
             } else {
@@ -227,21 +249,26 @@ impl KernelProvenance {
     /// Kernel-audit digest bound into theorem-shard cache keys (roadmap G1a / G1c).
     ///
     /// `None` for the standard kernel, which is the domain Lake-seeded and replayed shards are
-    /// recorded under. Any other engine binds its engine name, pinned `con-leche` revision,
+    /// recorded under. Any other engine binds its engine name, pinned kernel revision,
     /// resolved binary digest, semantic flags (excluding `--jobs`), and toolchain under
-    /// domain `"turbo-lean-kernel-audit-v2\n"`, so stock `con-leche` and `con-leche-native`
-    /// (same rev, different binary digest) never collide or poison each other.
+    /// domain `"turbo-lean-kernel-audit-v2\n"`, so stock `con-leche`, `con-leche-native`, and
+    /// `alien` never collide or poison each other.
     pub fn shard_cache_digest(&self) -> Option<String> {
         if self.kernel_engine == ResolvedKernelEngine::Standard {
             return None;
         }
+        let (rev, digest, flags) = if matches!(self.kernel_engine, ResolvedKernelEngine::Alien | ResolvedKernelEngine::BothAlien) {
+            (self.alien_rev.as_deref().unwrap_or(""), self.alien_bin_digest.as_deref().unwrap_or(""), "alien-ndjson")
+        } else {
+            (self.con_leche_rev.as_deref().unwrap_or(""), self.con_leche_bin_digest.as_deref().unwrap_or(""), CON_LECHE_SEMANTIC_FLAGS)
+        };
         let mut h = blake3::Hasher::new();
         h.update(b"turbo-lean-kernel-audit-v2\n");
         for field in [
             self.kernel_engine.as_str(),
-            self.con_leche_rev.as_deref().unwrap_or(""),
-            self.con_leche_bin_digest.as_deref().unwrap_or(""),
-            CON_LECHE_SEMANTIC_FLAGS,
+            rev,
+            digest,
+            flags,
             self.lean_toolchain.as_str(),
         ] {
             h.update(&(field.len() as u64).to_le_bytes());
@@ -253,19 +280,16 @@ impl KernelProvenance {
     /// Canonical kernel provenance tag bound into CI action keys:
     /// `:kernel:{engine}:{rev}:{bin_digest}`.
     pub fn ci_action_kernel_tag(&self) -> String {
-        match self.kernel_engine {
-            ResolvedKernelEngine::Standard => ":kernel:standard:none:none".to_string(),
-            ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => format!(
-                ":kernel:{}:{}:{}",
-                self.kernel_engine.as_str(),
-                self.con_leche_rev.as_deref().unwrap_or("none"),
-                self.con_leche_bin_digest.as_deref().unwrap_or("none"),
-            ),
-        }
+        let (rev, dig) = match self.kernel_engine {
+            ResolvedKernelEngine::Standard => (None, None),
+            ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => (self.con_leche_rev.as_deref(), self.con_leche_bin_digest.as_deref()),
+            ResolvedKernelEngine::Alien | ResolvedKernelEngine::BothAlien => (self.alien_rev.as_deref(), self.alien_bin_digest.as_deref()),
+        };
+        format!(":kernel:{}:{}:{}", self.kernel_engine.as_str(), rev.unwrap_or("none"), dig.unwrap_or("none"))
     }
 
     /// Downgrade provenance to `Standard` after a fail-closed `auto` fallback (e.g. `con-leche`
-    /// exited 2 / unsupported), clearing all `con-leche` fields so `shard_cache_digest() == None`.
+    /// exited 2 / unsupported), clearing all secondary-kernel fields so `shard_cache_digest() == None`.
     pub fn downgrade_to_standard(&self, reason: String) -> Self {
         Self {
             requested_engine: self.requested_engine,
@@ -273,8 +297,11 @@ impl KernelProvenance {
             lean_toolchain: self.lean_toolchain.clone(),
             con_leche_rev: None,
             con_leche_bin_digest: None,
+            alien_rev: None,
+            alien_bin_digest: None,
             fallback_reason: Some(reason),
             con_leche_bin_path: None,
+            alien_bin_path: None,
         }
     }
 }
@@ -461,7 +488,7 @@ fn load_receipt_allowed_sha256s(
     Ok(allowed)
 }
 
-fn parse_allowlist_sha256s(raw: &str) -> std::result::Result<BTreeSet<String>, String> {
+fn parse_allowlist_sha256s_for(env_name: &str, raw: &str) -> std::result::Result<BTreeSet<String>, String> {
     let mut allowed = BTreeSet::new();
     for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
         let t = tok.trim();
@@ -471,17 +498,21 @@ fn parse_allowlist_sha256s(raw: &str) -> std::result::Result<BTreeSet<String>, S
         let lower = t.to_ascii_lowercase();
         if !is_valid_sha256_hex(&lower) {
             return Err(format!(
-                "`{CON_LECHE_ALLOWLIST_SHA256_ENV}` contains invalid SHA-256 digest `{t}` (expected 64 hex chars)"
+                "`{env_name}` contains invalid SHA-256 digest `{t}` (expected 64 hex chars)"
             ));
         }
         allowed.insert(lower);
     }
     if allowed.is_empty() {
         return Err(format!(
-            "`{CON_LECHE_ALLOWLIST_SHA256_ENV}` is set but contains no SHA-256 digests"
+            "`{env_name}` is set but contains no SHA-256 digests"
         ));
     }
     Ok(allowed)
+}
+
+fn parse_allowlist_sha256s(raw: &str) -> std::result::Result<BTreeSet<String>, String> {
+    parse_allowlist_sha256s_for(CON_LECHE_ALLOWLIST_SHA256_ENV, raw)
 }
 
 fn check_con_leche_digest_policy(
@@ -774,11 +805,25 @@ pub fn resolve_kernel_engine_in_workspace(
     lean_toolchain: &str,
     workspace_root: Option<&Path>,
 ) -> Result<KernelProvenance> {
-    resolve_kernel_engine_in_workspace_with_bin_env(
+    resolve_kernel_engine_in_workspace_with_trust(requested, lean_toolchain, workspace_root, false)
+}
+
+pub fn resolve_kernel_engine_in_workspace_with_trust(
+    requested: KernelEngineSelection,
+    lean_toolchain: &str,
+    workspace_root: Option<&Path>,
+    trusted_path: bool,
+) -> Result<KernelProvenance> {
+    resolve_kernel_engine_inner(
         requested,
         lean_toolchain,
         workspace_root,
         std::env::var_os(CON_LECHE_BIN_ENV).as_deref(),
+        std::env::var_os(CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV).as_deref(),
+        std::env::var_os(CON_LECHE_ALLOWLIST_SHA256_ENV).as_deref(),
+        std::env::var_os(ALIEN_BIN_ENV).as_deref(),
+        std::env::var_os(ALIEN_SHA256_ENV).as_deref(),
+        trusted_path,
     )
 }
 
@@ -810,71 +855,67 @@ pub fn resolve_kernel_engine_in_workspace_with_policy_env(
     require_receipt_env: Option<&OsStr>,
     allowlist_env: Option<&OsStr>,
 ) -> Result<KernelProvenance> {
-    let lean_toolchain = normalize_lean_toolchain(lean_toolchain);
-    let probe_res: std::result::Result<ProbedConLeche, String> = match workspace_root {
-        Some(root) => probe_con_leche_details_with_policy_env(
-            requested,
-            &lean_toolchain,
-            Some(root),
-            con_leche_bin_env,
-            require_receipt_env,
-            allowlist_env,
-        ),
-        None => Err(format!(
-            "con-leche backend is not provisioned or supported for toolchain `{lean_toolchain}`"
-        )),
-    };
-    let con_leche_supported = probe_res.is_ok();
-    let routed_tag =
-        crate::c_abi::route_kernel_engine(requested.to_c_abi_tag(), con_leche_supported);
-    let Some(kernel_engine) = ResolvedKernelEngine::from_c_abi_tag(routed_tag) else {
-        let probe_err = probe_res
-            .err()
-            .unwrap_or_else(|| "verified `con-leche` export/replay backend is not provisioned".to_string());
-        anyhow::bail!(
-            "Requested kernel engine `{}` cannot verify target toolchain `{}`: {} (fail-closed kernel gate)",
-            requested.as_str(),
-            lean_toolchain,
-            probe_err
-        );
-    };
-    let (con_leche_rev, con_leche_bin_digest, con_leche_bin_path, fallback_reason) =
-        match kernel_engine {
-            ResolvedKernelEngine::Standard => {
-                let fallback = (requested == KernelEngineSelection::Auto).then(|| {
-                    let detail = probe_res.err().unwrap_or_else(|| {
-                        format!(
-                            "con-leche backend is not provisioned or supported for toolchain `{lean_toolchain}`"
-                        )
-                    });
-                    format!("{detail}; using standard Lean kernel")
-                });
-                (None, None, None, fallback)
-            }
-            ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => {
-                let probed = probe_res.map_err(|_| {
-                    anyhow::anyhow!(
-                        "Kernel routing invariant violated: `{}` resolved without probed `con-leche` binary",
-                        kernel_engine.as_str()
-                    )
-                })?;
-                (
-                    Some(probed.rev),
-                    Some(probed.bin_digest),
-                    Some(probed.binary_path),
-                    None,
-                )
-            }
-        };
-    Ok(KernelProvenance {
-        requested_engine: requested,
-        kernel_engine,
+    resolve_kernel_engine_inner(
+        requested,
         lean_toolchain,
-        con_leche_rev,
-        con_leche_bin_digest,
-        fallback_reason,
-        con_leche_bin_path,
-    })
+        workspace_root,
+        con_leche_bin_env,
+        require_receipt_env,
+        allowlist_env,
+        std::env::var_os(ALIEN_BIN_ENV).as_deref(),
+        std::env::var_os(ALIEN_SHA256_ENV).as_deref(),
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_kernel_engine_inner(
+    requested: KernelEngineSelection,
+    lean_toolchain: &str,
+    workspace_root: Option<&Path>,
+    con_leche_bin_env: Option<&OsStr>,
+    require_receipt_env: Option<&OsStr>,
+    allowlist_env: Option<&OsStr>,
+    alien_bin_env: Option<&OsStr>,
+    alien_sha256_env: Option<&OsStr>,
+    trusted_path: bool,
+) -> Result<KernelProvenance> {
+    let lean_toolchain = normalize_lean_toolchain(lean_toolchain);
+    let probe_res = match workspace_root {
+        Some(root) => probe_con_leche_details_with_policy_env(requested, &lean_toolchain, Some(root), con_leche_bin_env, require_receipt_env, allowlist_env),
+        None => Err(format!("con-leche backend is not provisioned or supported for toolchain `{lean_toolchain}`")),
+    };
+    let alien_res = probe_alien_details_with_policy_env(requested, workspace_root, alien_bin_env, alien_sha256_env);
+    let routed_tag = crate::c_abi::route_kernel_engine(requested.to_c_abi_tag(), probe_res.is_ok(), alien_res.is_ok(), trusted_path);
+    let Some(kernel_engine) = ResolvedKernelEngine::from_c_abi_tag(routed_tag) else {
+        let probe_err = match requested {
+            KernelEngineSelection::Alien if trusted_path => "standalone `alien` kernel is forbidden on trusted CI / `ci-verify` / `pr-verify` paths; use `--kernel both-alien`".to_string(),
+            KernelEngineSelection::Alien | KernelEngineSelection::BothAlien => alien_res.err().unwrap_or_else(|| "optional `alien` kernel is not provisioned".to_string()),
+            _ => probe_res.err().unwrap_or_else(|| "verified `con-leche` export/replay backend is not provisioned".to_string()),
+        };
+        anyhow::bail!("Requested kernel engine `{}` cannot verify target toolchain `{}`: {} (fail-closed kernel gate)", requested.as_str(), lean_toolchain, probe_err);
+    };
+    let mut prov = KernelProvenance {
+        requested_engine: requested, kernel_engine, lean_toolchain: lean_toolchain.clone(),
+        con_leche_rev: None, con_leche_bin_digest: None, alien_rev: None, alien_bin_digest: None,
+        fallback_reason: None, con_leche_bin_path: None, alien_bin_path: None,
+    };
+    match kernel_engine {
+        ResolvedKernelEngine::Standard if requested == KernelEngineSelection::Auto => {
+            let detail = probe_res.err().unwrap_or_else(|| format!("con-leche backend is not provisioned or supported for toolchain `{lean_toolchain}`"));
+            prov.fallback_reason = Some(format!("{detail}; using standard Lean kernel"));
+        }
+        ResolvedKernelEngine::Standard => {}
+        ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => {
+            let p = probe_res.map_err(|_| anyhow::anyhow!("`{}` resolved without probed `con-leche`", kernel_engine.as_str()))?;
+            (prov.con_leche_rev, prov.con_leche_bin_digest, prov.con_leche_bin_path) = (Some(p.rev), Some(p.bin_digest), Some(p.binary_path));
+        }
+        ResolvedKernelEngine::Alien | ResolvedKernelEngine::BothAlien => {
+            let p = alien_res.map_err(|_| anyhow::anyhow!("`{}` resolved without probed `alien`", kernel_engine.as_str()))?;
+            (prov.alien_rev, prov.alien_bin_digest, prov.alien_bin_path) = (Some(p.rev), Some(p.bin_digest), Some(p.binary_path));
+        }
+    }
+    Ok(prov)
 }
 
 pub fn resolve_project_kernel_provenance(
@@ -1208,25 +1249,24 @@ pub enum ConLecheExecutionOutcome {
     },
 }
 
-/// Re-verify a previously resolved `con-leche` binary's SHA-256 right before execution
-/// (TOCTOU guard against swapping the executable between resolution and exec).
-pub fn verify_resolved_con_leche_binary(path: &Path, expected_sha256: &str) -> Result<()> {
+fn verify_resolved_binary(label: &str, path: &Path, expected_sha256: &str) -> Result<()> {
     if !is_executable_file(path) {
-        anyhow::bail!(
-            "Resolved `con-leche` binary is no longer executable at `{}` (fail-closed TOCTOU guard)",
-            path.display()
-        );
+        anyhow::bail!("Resolved `{label}` binary is no longer executable at `{}` (fail-closed TOCTOU guard)", path.display());
     }
     let actual = compute_file_sha256_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
         anyhow::bail!(
-            "`con-leche` binary digest changed between resolution and execution at `{}` (expected {}, got {}; fail-closed TOCTOU guard)",
-            path.display(),
-            expected_sha256,
-            actual
+            "`{label}` binary digest changed between resolution and execution at `{}` (expected {expected_sha256}, got {actual}; fail-closed TOCTOU guard)",
+            path.display()
         );
     }
     Ok(())
+}
+
+/// Re-verify a previously resolved `con-leche` binary's SHA-256 right before execution
+/// (TOCTOU guard against swapping the executable between resolution and exec).
+pub fn verify_resolved_con_leche_binary(path: &Path, expected_sha256: &str) -> Result<()> {
+    verify_resolved_binary("con-leche", path, expected_sha256)
 }
 
 /// Classify a `ConLecheRunReport` under `prov`:
@@ -1299,6 +1339,132 @@ pub fn verify_and_run_con_leche_olean(
         scratch_tmpdir,
     )?;
     evaluate_con_leche_outcome(prov, report, context)
+}
+
+fn check_alien_workspace_boundary(bin: &Path, workspace_root: Option<&Path>) -> std::result::Result<(), String> {
+    let canon_bin = bin.canonicalize().map_err(|e| format!("failed to canonicalize alien binary `{}`: {e}", bin.display()))?;
+    if let Some(proj) = workspace_root {
+        let canon_proj = proj.canonicalize().map_err(|e| format!("failed to canonicalize workspace `{}`: {e}", proj.display()))?;
+        let ws = canon_proj.ancestors().find(|p| p.join(".git").exists()).unwrap_or(&canon_proj);
+        if canon_bin.starts_with(ws) || canon_bin.starts_with(&canon_proj) {
+            return Err(format!("alien binary `{}` is inside workspace `{}` (workspace-boundary refusal)", canon_bin.display(), ws.display()));
+        }
+    }
+    if let Some(git_anc) = canon_bin.ancestors().find(|p| p.join(".git").exists()) {
+        return Err(format!("alien binary `{}` is inside `.git` checkout `{}` (workspace-boundary refusal)", canon_bin.display(), git_anc.display()));
+    }
+    Ok(())
+}
+
+fn find_on_path(names: &[&str]) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|c| is_executable_file(c))
+        .map(|c| c.canonicalize().unwrap_or(c))
+}
+
+pub fn discover_alien_binary_with_bin_env(alien_bin_env: Option<&OsStr>) -> Result<PathBuf> {
+    if let Some(raw) = alien_bin_env.and_then(OsStr::to_str).map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        anyhow::ensure!(is_executable_file(&p), "`{ALIEN_BIN_ENV}` points to missing or non-executable `alien` binary: `{}`", p.display());
+        return Ok(p.canonicalize().unwrap_or(p));
+    }
+    find_on_path(&["alien"]).ok_or_else(|| {
+        anyhow::anyhow!("Optional `alien` kernel binary not found (set `{ALIEN_BIN_ENV}` or install `alien` at rev `{PINNED_ALIEN_REV}`)")
+    })
+}
+
+fn probe_alien_details_with_policy_env(
+    requested: KernelEngineSelection,
+    workspace_root: Option<&Path>,
+    alien_bin_env: Option<&OsStr>,
+    alien_sha256_env: Option<&OsStr>,
+) -> std::result::Result<ProbedConLeche, String> {
+    if !matches!(requested, KernelEngineSelection::Alien | KernelEngineSelection::BothAlien) {
+        return Err("alien probing skipped".to_string());
+    }
+    let bin = discover_alien_binary_with_bin_env(alien_bin_env).map_err(|e| e.to_string())?;
+    check_alien_workspace_boundary(&bin, workspace_root)?;
+    let bin_digest = compute_file_sha256_hex(&bin).map_err(|e| e.to_string())?;
+    if let Some(raw_os) = alien_sha256_env {
+        let raw = raw_os.to_str().ok_or_else(|| format!("`{ALIEN_SHA256_ENV}` is non-UTF-8 (fail-closed)"))?;
+        let allowed = parse_allowlist_sha256s_for(ALIEN_SHA256_ENV, raw)?;
+        let lower = bin_digest.to_ascii_lowercase();
+        if !allowed.contains(&lower) {
+            return Err(format!("alien binary SHA-256 `{lower}` is not in `{ALIEN_SHA256_ENV}` allowlist"));
+        }
+    }
+    Ok(ProbedConLeche { rev: PINNED_ALIEN_REV.to_string(), binary_path: bin, bin_digest })
+}
+
+pub fn verify_resolved_alien_binary(path: &Path, expected_sha256: &str) -> Result<()> {
+    verify_resolved_binary("alien", path, expected_sha256)
+}
+
+pub fn verify_ndjson_with_alien(binary_path: &Path, ndjson_file: &Path, scratch_tmpdir: Option<&Path>) -> Result<String> {
+    anyhow::ensure!(is_executable_file(binary_path), "`alien` binary is missing or not executable: `{}`", binary_path.display());
+    anyhow::ensure!(ndjson_file.is_file(), "`alien` NDJSON file does not exist: `{}`", ndjson_file.display());
+    let mut cmd = Command::new(binary_path);
+    if let Some(ref td) = resolve_scratch_tmpdir(scratch_tmpdir) { cmd.env("TMPDIR", td); }
+    cmd.arg(ndjson_file);
+    let out = output_with_etxtbsy_retry(&mut cmd).with_context(|| format!("Failed to spawn `alien` binary `{}`", binary_path.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() { crate::shm_cache::record_child_exit_status(out.status); }
+    #[cfg(unix)]
+    if let Some(sig) = std::os::unix::process::ExitStatusExt::signal(&out.status) {
+        anyhow::bail!("`alien` terminated by signal {sig} (fail-closed): {stderr}");
+    }
+    match out.status.code() {
+        Some(0) => Ok(stdout),
+        Some(1) => anyhow::bail!("`alien` rejected NDJSON (exit 1): {stderr}"),
+        Some(2) => anyhow::bail!("`alien` declined unsupported feature (exit 2, fail-closed): {stderr}"),
+        Some(3) => anyhow::bail!("`alien` fatal error (exit 3, fail-closed): {stderr}"),
+        Some(64) => anyhow::bail!("`alien` usage error (exit 64, fail-closed): {stderr}"),
+        c => anyhow::bail!("`alien` failed (exit {c:?}, fail-closed): {stderr}"),
+    }
+}
+
+pub fn verify_and_run_alien_ndjson(prov: &KernelProvenance, ndjson_file: &Path, scratch_tmpdir: Option<&Path>, context: &str) -> Result<String> {
+    let bin = prov.alien_bin_path.as_deref().ok_or_else(|| anyhow::anyhow!("`{}` resolved without `alien_bin_path`", prov.kernel_engine.as_str()))?;
+    let dig = prov.alien_bin_digest.as_deref().ok_or_else(|| anyhow::anyhow!("`{}` resolved without `alien_bin_digest`", prov.kernel_engine.as_str()))?;
+    verify_resolved_alien_binary(bin, dig)?;
+    verify_ndjson_with_alien(bin, ndjson_file, scratch_tmpdir).with_context(|| format!("`alien` kernel verification failed for {context}"))
+}
+
+pub fn verify_and_run_alien_olean(
+    prov: &KernelProvenance,
+    workspace_root: Option<&Path>,
+    search_paths: &[PathBuf],
+    root_modules: &[String],
+    scratch_tmpdir: Option<&Path>,
+    context: &str,
+) -> Result<String> {
+    anyhow::ensure!(!root_modules.is_empty(), "`alien` verification requires at least one root module");
+    let exporter = std::env::var_os(LEAN_EXPORT_BIN_ENV)
+        .and_then(|v| v.into_string().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .map(|p| { anyhow::ensure!(is_executable_file(&p), "`{LEAN_EXPORT_BIN_ENV}` not executable: `{}`", p.display()); Ok(p.canonicalize().unwrap_or(p)) })
+        .transpose()?
+        .or_else(|| find_on_path(&["lean4export", "leanexport"]))
+        .ok_or_else(|| anyhow::anyhow!("`leanexport` (`lean4export`) binary not found (set `{LEAN_EXPORT_BIN_ENV}` or install on PATH)"))?;
+    check_alien_workspace_boundary(&exporter, workspace_root).map_err(|e| anyhow::anyhow!("`leanexport` refused: {e}"))?;
+    let joined_sp = std::env::join_paths(search_paths).context("Failed to join `LEAN_PATH` for `leanexport`")?;
+    let ndjson_path = resolve_scratch_tmpdir(scratch_tmpdir).unwrap_or_else(std::env::temp_dir).join(format!(
+        "turbo_alien_{}_{}.ndjson",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    ));
+    let mut cmd = Command::new(&exporter);
+    cmd.env("LEAN_PATH", &joined_sp).args(root_modules.iter().map(|m| m.trim()));
+    let exp_out = output_with_etxtbsy_retry(&mut cmd).with_context(|| format!("Failed to spawn `{}`", exporter.display()))?;
+    anyhow::ensure!(exp_out.status.success(), "`leanexport` failed for {context}: {}", String::from_utf8_lossy(&exp_out.stderr).trim());
+    std::fs::write(&ndjson_path, &exp_out.stdout)?;
+    let res = verify_and_run_alien_ndjson(prov, &ndjson_path, scratch_tmpdir, context);
+    let _ = std::fs::remove_file(&ndjson_path);
+    res
 }
 
 
@@ -1916,7 +2082,7 @@ mod tests {
         let err = KernelEngineSelection::parse_selection("nanoda").unwrap_err();
         assert!(err
             .to_string()
-            .contains("expected one of `auto`, `standard`, `con-leche`, or `both`"));
+            .contains("expected one of `auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`"));
     }
 
     #[test]
@@ -2906,8 +3072,11 @@ exit 0
             con_leche_bin_digest: Some(
                 "2e61dbeb29bb2ae412a8fd4432c39cb7b8ecbe10cb0758a1edaab9dfb721216c".to_string(),
             ),
+            alien_rev: None,
+            alien_bin_digest: None,
             fallback_reason: None,
             con_leche_bin_path: None,
+            alien_bin_path: None,
         };
         let native_prov = KernelProvenance {
             con_leche_bin_digest: Some(
@@ -2932,8 +3101,11 @@ exit 0
                 lean_toolchain: PINNED_CON_LECHE_TOOLCHAIN.to_string(),
                 con_leche_rev: None,
                 con_leche_bin_digest: None,
+                alien_rev: None,
+                alien_bin_digest: None,
                 fallback_reason: None,
                 con_leche_bin_path: None,
+                alien_bin_path: None,
             };
             assert_eq!(
                 std_prov.shard_cache_digest(),
@@ -2948,8 +3120,11 @@ exit 0
                 lean_toolchain: PINNED_CON_LECHE_TOOLCHAIN.to_string(),
                 con_leche_rev: Some(PINNED_CON_LECHE_REV.to_string()),
                 con_leche_bin_digest: Some("a".repeat(64)),
+                alien_rev: None,
+                alien_bin_digest: None,
                 fallback_reason: None,
                 con_leche_bin_path: None,
+                alien_bin_path: None,
             };
             assert!(
                 prov.shard_cache_digest().is_some(),
@@ -2966,8 +3141,11 @@ exit 0
             lean_toolchain: PINNED_CON_LECHE_TOOLCHAIN.to_string(),
             con_leche_rev: rev.map(str::to_string),
             con_leche_bin_digest: digest.map(str::to_string),
+            alien_rev: None,
+            alien_bin_digest: None,
             fallback_reason: None,
             con_leche_bin_path: None,
+            alien_bin_path: None,
         };
         let dig_a = "1".repeat(64);
         let dig_b = "2".repeat(64);
@@ -3193,7 +3371,7 @@ exit 0
         for req in selections {
             for supported in [false, true] {
                 let expected_tag =
-                    crate::c_abi::route_kernel_engine(req.to_c_abi_tag(), supported);
+                    crate::c_abi::route_kernel_engine(req.to_c_abi_tag(), supported, false, false);
                 let expected = ResolvedKernelEngine::from_c_abi_tag(expected_tag);
                 let bin_env = if supported {
                     Some(valid_bin.as_os_str())

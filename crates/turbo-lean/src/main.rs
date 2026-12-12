@@ -173,7 +173,7 @@ enum Commands {
         /// `TURBO_LEAN_TIMEOUT_MS` budget, 90 s by default)
         #[arg(long, default_value_t = 0)]
         timeout: u64,
-        /// Kernel verification engine (`auto`, `standard`, `con-leche`, or `both`)
+        /// Kernel verification engine (`auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`)
         #[arg(long)]
         kernel: Option<String>,
         /// Emit `.olean`, `.ilean`, `.hash`, and Lake `.trace` artifacts into `.lake/build` on 0-sorry module check
@@ -333,7 +333,7 @@ enum Commands {
         /// Optional subdirectory or file scope to restrict verification to (e.g. ProximityPrize/SubmissionUpper)
         #[arg(long)]
         scope: Option<PathBuf>,
-        /// Kernel verification engine (`auto`, `standard`, `con-leche`, or `both`)
+        /// Kernel verification engine (`auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`)
         #[arg(long)]
         kernel: Option<String>,
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
@@ -425,7 +425,7 @@ enum Commands {
         /// Absolute external kernel checker path outside the checkout for dual-auditor cross-checking
         #[arg(long)]
         nanoda_bin: Option<PathBuf>,
-        /// Kernel verification engine (`auto`, `standard`, `con-leche`, or `both`)
+        /// Kernel verification engine (`auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`)
         #[arg(long)]
         kernel: Option<String>,
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)

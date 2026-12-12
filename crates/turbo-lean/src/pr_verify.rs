@@ -4828,10 +4828,11 @@ pub fn run_ci_verify_command(
         "trusted".to_string()
     };
     let toolchain = detect_toolchain(&canon_dir);
-    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
+        true,
     )?;
 
     if is_untrusted && crate::module_builder::probe_bwrap_sandbox(&canon_dir).is_none() {
@@ -5103,6 +5104,7 @@ pub fn run_ci_verify_command(
                 prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
+                    | crate::kernel::ResolvedKernelEngine::BothAlien
             ) {
                 return Ok(false);
             }
@@ -5122,6 +5124,10 @@ pub fn run_ci_verify_command(
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
             let ctx_label = format!("`.olean` module closure {:?}", root_mods);
+            if prov.kernel_engine == crate::kernel::ResolvedKernelEngine::BothAlien {
+                crate::kernel::verify_and_run_alien_olean(prov, Some(&canon_dir), &search_paths, &root_mods, None, &ctx_label)?;
+                return Ok(false);
+            }
             match crate::kernel::verify_and_run_con_leche_olean(
                 prov,
                 &search_paths,
@@ -5340,6 +5346,7 @@ pub fn run_ci_verify_command(
         0,
         per_file_interfaces,
     );
+    ver_receipt.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref());
     let resolved_ci_csimp_posture = match ci_build_csimp_posture {
         Some(p) => Some(p),
         None => crate::zygote::compute_project_transitive_csimp_posture_digest(
@@ -5481,7 +5488,7 @@ fn build_pr_verification_receipt(
         &classification.current_interface_hash
             [..16.min(classification.current_interface_hash.len())]
     );
-    build_verification_receipt_with_full_provenance(
+    let mut rec = build_verification_receipt_with_full_provenance(
         mode,
         kernel_prov.kernel_engine.as_str(),
         &kernel_prov.lean_toolchain,
@@ -5493,7 +5500,9 @@ fn build_pr_verification_receipt(
         total_theorems,
         0,
         classification.per_file_interfaces.clone(),
-    )
+    );
+    rec.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref());
+    rec
 }
 
 fn serialize_shard_receipt_bytes(
@@ -9979,6 +9988,7 @@ fn certify_head_statement_modules_and_replay(
                 kernel_prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
+                    | crate::kernel::ResolvedKernelEngine::BothAlien
             ) || all_mods.is_empty()
             {
                 return Ok(());
@@ -9994,6 +10004,10 @@ fn certify_head_statement_modules_and_replay(
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
             let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
+            if kernel_prov.kernel_engine == crate::kernel::ResolvedKernelEngine::BothAlien {
+                crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
+                return Ok(());
+            }
             match crate::kernel::verify_and_run_con_leche_olean(
                 kernel_prov,
                 &search_paths,
@@ -13693,10 +13707,11 @@ pub fn run_pr_verify_command(
             .then(|| canon_dir.join("lake-manifest.json")),
     };
     let toolchain = detect_toolchain(&canon_dir);
-    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
+        true,
     )?;
     let is_untrusted = mode == "untrusted";
     if !is_untrusted

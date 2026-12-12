@@ -956,6 +956,16 @@ pub(crate) fn run_check_command_inner(
                             }
                         }
                     }
+                } else if matches!(
+                    kernel_prov.kernel_engine,
+                    crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
+                ) {
+                    let (lp, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+                    let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).filter(|p| !p.as_os_str().is_empty()).collect();
+                    crate::kernel::verify_and_run_alien_olean(
+                        &kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),
+                        None, &format!("`--emit-olean` module `{}`", mod_spec.module_name),
+                    )?;
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
                 if let Some(obj) = out_json.as_object_mut() {

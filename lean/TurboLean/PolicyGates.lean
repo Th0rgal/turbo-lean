@@ -107,23 +107,29 @@ def verifyHygieneItemAdmitted
     (itemKind == 4 && allowInteractiveSorry)
 
 /-- Pluggable kernel engine router (`requestedEngine`: `0 = auto`, `1 = standard`,
-    `2 = con-leche`, `3 = both`; returns `0 = rejected_fail_closed`, `1 = standard`,
-    `2 = con-leche`, `3 = both`). -/
+    `2 = con-leche`, `3 = both`, `4 = alien`, `5 = both-alien`; returns
+    `0 = rejected_fail_closed`, `1 = standard`, `2 = con-leche`, `3 = both`,
+    `4 = alien`, `5 = both-alien`). Standalone `alien` (`4`) is fail-closed on
+    trusted paths (`trustedPath = true`); `auto` (`0`) stays strictly
+    `standard | con-leche`. -/
 @[inline]
-def routeKernelEngine (requestedEngine : UInt8) (conLecheSupported : Bool) : UInt8 :=
+def routeKernelEngine (requestedEngine : UInt8) (conLecheSupported alienSupported trustedPath : Bool) : UInt8 :=
   if requestedEngine == 0 then (if conLecheSupported then 2 else 1)
   else if requestedEngine == 1 then 1
   else if requestedEngine == 2 then (if conLecheSupported then 2 else 0)
   else if requestedEngine == 3 then (if conLecheSupported then 3 else 0)
+  else if requestedEngine == 4 then (if !trustedPath && alienSupported then 4 else 0)
+  else if requestedEngine == 5 then (if alienSupported then 5 else 0)
   else 0
 
 @[inline]
 def verifyKernelEngineRoute
-    (requestedEngine resolvedEngine : UInt8) (conLecheSupported : Bool) : Bool :=
-  resolvedEngine != 0 && routeKernelEngine requestedEngine conLecheSupported == resolvedEngine
+    (requestedEngine resolvedEngine : UInt8) (conLecheSupported alienSupported trustedPath : Bool) : Bool :=
+  resolvedEngine != 0 &&
+    routeKernelEngine requestedEngine conLecheSupported alienSupported trustedPath == resolvedEngine
 
 /-- Receipt schema & kernel-provenance admission gate (`schemaVersion`: `1` or `2`;
-    `engineKind`: `0 = invalid`, `1 = standard`, `2 = con-leche`, `3 = both`;
+    `engineKind`: `0 = invalid`, `1 = standard`, `2 = con-leche`, `3 = both`, `4 = alien`, `5 = both-alien`;
     `toolchainState` / `conLecheRevState`: `0 = none`, `1 = some_blank`, `2 = some_nonempty`). -/
 @[inline]
 def verifyReceiptProvenanceAdmission
@@ -134,7 +140,7 @@ def verifyReceiptProvenanceAdmission
       !hasKernelEngine && toolchainState == 0 && conLecheRevState == 0
     else if schemaVersion == 2 then
       hasKernelEngine && toolchainState == 2 &&
-        ((engineKind == 1 && conLecheRevState == 0) ||
+        (((engineKind == 1 || engineKind == 4 || engineKind == 5) && conLecheRevState == 0) ||
           ((engineKind == 2 || engineKind == 3) && conLecheRevState == 2))
     else false
 
@@ -384,8 +390,8 @@ def verifyKernelAuditAdmissionC
   verifyKernelAuditAdmission oleanState readerOk expectedModules auditedModules violationCount
 
 @[inline, export turbo_spec_route_kernel_engine]
-def routeKernelEngineC (requestedEngine : UInt8) (conLecheSupported : Bool) : UInt8 :=
-  routeKernelEngine requestedEngine conLecheSupported
+def routeKernelEngineC (requestedEngine : UInt8) (conLecheSupported alienSupported trustedPath : Bool) : UInt8 :=
+  routeKernelEngine requestedEngine conLecheSupported alienSupported trustedPath
 
 @[inline, export turbo_spec_verify_receipt_provenance]
 def verifyReceiptProvenanceAdmissionC
