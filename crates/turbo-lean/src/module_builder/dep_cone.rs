@@ -464,9 +464,11 @@ fn load_dep_cone_set(
     // Candidate cones whose every file is intact.
     let mut candidates: BTreeMap<String, IncludedDepCone> = BTreeMap::new();
     let mut requires: HashMap<String, Vec<String>> = HashMap::new();
+    let mut damaged: HashSet<String> = HashSet::new();
     for (pkg_root, k) in keys {
         // The first root holding an intact copy of the cone (a damaged one is skipped).
         let mut found = None;
+        let mut saw_damaged = false;
         for root in roots {
             let Some(index) = read_index(root, &k.key) else {
                 continue;
@@ -485,6 +487,7 @@ fn load_dep_cone_set(
                 found = Some((lib_dir, index));
                 break;
             }
+            saw_damaged = true;
             eprintln!(
                 "[turbo-lean] warning: dependency cone {} of `{}` in {} is damaged; not using it",
                 k.key,
@@ -493,6 +496,9 @@ fn load_dep_cone_set(
             );
         }
         let Some((lib_dir, index)) = found else {
+            if saw_damaged {
+                damaged.insert(k.package.clone());
+            }
             continue;
         };
         requires.insert(k.package.clone(), k.requires.clone());
@@ -507,22 +513,53 @@ fn load_dep_cone_set(
             },
         );
     }
-    // A cone is usable only when the cones of every package it requires are.
+    // A cone is usable only when no manifest-required package has a damaged cone on disk and
+    // every `.olean` import of its modules resolves within the intact cones or toolchain
+    // (a manifest-listed package like Mathlib's `Cli` with 0 imported modules has no cone).
+    let tc_search_dirs: Vec<PathBuf> = vec![cfg.toolchain_lib_lean.clone()];
     loop {
+        let available_modules: HashSet<&str> = candidates
+            .values()
+            .flat_map(|c| c.index.modules.keys().map(String::as_str))
+            .collect();
         let drop: Vec<String> = candidates
-            .keys()
-            .filter(|p| {
-                requires
+            .iter()
+            .filter(|(p, cone)| {
+                if requires
                     .get(*p)
-                    .is_some_and(|reqs| reqs.iter().any(|r| !candidates.contains_key(r)))
+                    .is_some_and(|reqs| reqs.iter().any(|r| damaged.contains(r)))
+                {
+                    return true;
+                }
+                cone.index.modules.keys().any(|m| {
+                    let olean = dep_cone_file_path(&cone.lib_dir, m, "olean");
+                    let Ok((imps, _)) = read_olean_binary_imports_cached(&olean) else {
+                        return true;
+                    };
+                    imps.iter().any(|i| {
+                        !available_modules.contains(i.module.as_str())
+                            && !is_unshadowed_toolchain_olean_import(
+                                cfg,
+                                &tc_search_dirs,
+                                &i.module,
+                                false,
+                            )
+                            && !is_builtin_toolchain_module(
+                                &cfg.toolchain_lib_lean,
+                                Some(&cfg.lean_githash),
+                                &i.module,
+                            )
+                    })
+                })
             })
-            .cloned()
+            .map(|(p, _)| p.clone())
             .collect();
         if drop.is_empty() {
             break;
         }
         for p in drop {
             candidates.remove(&p);
+            damaged.insert(p);
         }
     }
     let mut set = DepConeSet::default();

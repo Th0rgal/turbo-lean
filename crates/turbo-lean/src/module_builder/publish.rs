@@ -5724,25 +5724,23 @@ fn build_project_modules_native_inner(
         crate::kernel::CompiledModuleCsimpObservation,
     > = BTreeMap::new();
     let mut uncached_ext_csimp_mods: BTreeSet<String> = BTreeSet::new();
-    if kernel_audit {
-        for (ext_mod, _) in &unique_ext_paths {
-            let cached = olean_digests.get(ext_mod).and_then(|dig| {
-                let ck = crate::zygote::csimp_observation_cache_action_key(dig);
-                store
-                    .get_cached_action(&ck, trust_domain)
-                    .ok()
-                    .flatten()
-                    .and_then(|outs| {
-                        crate::zygote::read_cached_csimp_posture_blob(store, &outs)
-                            .ok()
-                            .flatten()
-                    })
-            });
-            if let Some(obs) = cached {
-                initial_ext_csimp_obs.insert(ext_mod.clone(), obs);
-            } else {
-                uncached_ext_csimp_mods.insert(ext_mod.clone());
-            }
+    for (ext_mod, _) in &unique_ext_paths {
+        let cached = olean_digests.get(ext_mod).and_then(|dig| {
+            let ck = crate::zygote::csimp_observation_cache_action_key(dig);
+            store
+                .get_cached_action(&ck, trust_domain)
+                .ok()
+                .flatten()
+                .and_then(|outs| {
+                    crate::zygote::read_cached_csimp_posture_blob(store, &outs)
+                        .ok()
+                        .flatten()
+                })
+        });
+        if let Some(obs) = cached {
+            initial_ext_csimp_obs.insert(ext_mod.clone(), obs);
+        } else if kernel_audit {
+            uncached_ext_csimp_mods.insert(ext_mod.clone());
         }
     }
     let unverified_ext_count = unverified_external_deps.len() + unverified_external_audit_deps.len();

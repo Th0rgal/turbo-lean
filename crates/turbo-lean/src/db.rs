@@ -1807,8 +1807,10 @@ impl TurboStore {
              FROM actions a
              JOIN action_outputs ao ON ao.action_key = a.action_key
              JOIN blobs b ON b.blob_hash = ao.blob_hash
-             WHERE a.action_key = ?1 AND a.trust_domain = ?2 AND a.status = 'completed'
-               AND (?2 != 'trusted' OR b.trust_domain = 'trusted')
+             WHERE a.action_key = ?1
+               AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted'))
+               AND a.status = 'completed'
+               AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')
              ORDER BY ao.rel_path ASC",
         )?;
         let entries: Vec<BlobEntry> = stmt
@@ -1840,7 +1842,9 @@ impl TurboStore {
             .prepare_cached(
                 "SELECT duration_ms
                  FROM actions
-                 WHERE action_key = ?1 AND trust_domain = ?2 AND status = 'completed' AND kind = 'module_unit'",
+                 WHERE action_key = ?1
+                   AND (trust_domain = ?2 OR (?2 = 'local_unaudited' AND trust_domain = 'trusted'))
+                   AND status = 'completed' AND kind = 'module_unit'",
             )
             .and_then(|mut st| st.query_row(params![action_key, trust_domain], |r| r.get(0)).optional())
             .ok()
@@ -1858,8 +1862,10 @@ impl TurboStore {
              FROM actions a
              JOIN action_outputs ao ON ao.action_key = a.action_key
              JOIN blobs b ON b.blob_hash = ao.blob_hash
-             WHERE a.action_key = ?1 AND a.trust_domain = ?2 AND a.status = 'completed'
-               AND (?2 != 'trusted' OR b.trust_domain = 'trusted')
+             WHERE a.action_key = ?1
+               AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted'))
+               AND a.status = 'completed'
+               AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')
              ORDER BY ao.rel_path ASC",
         )?;
 
@@ -2307,8 +2313,10 @@ impl TurboStore {
              FROM actions a
              JOIN action_outputs ao ON ao.action_key = a.action_key
              JOIN blobs b ON b.blob_hash = ao.blob_hash
-             WHERE a.action_key = ?1 AND a.trust_domain = ?2 AND a.status = 'completed'
-               AND (?2 != 'trusted' OR b.trust_domain = 'trusted')",
+             WHERE a.action_key = ?1
+               AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted'))
+               AND a.status = 'completed'
+               AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')",
         )?;
         let hashes: Vec<String> = stmt
             .query_map(params![action_key, trust_domain], |row| row.get(0))?
