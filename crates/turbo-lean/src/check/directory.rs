@@ -209,7 +209,7 @@ pub(super) fn check_directory(
     }
 
     let cas_lookup_started = Instant::now();
-    let cached_map = store.batch_get_theorem_shards(&all_shard_keys, "trusted")?;
+    let cached_map = store.batch_get_theorem_shards_readonly(&all_shard_keys, "trusted")?;
 
     let mut total_hits = 0usize;
     let mut uncached_files = Vec::new();
