@@ -1,0 +1,61 @@
+# Architecture, CAS Internals & Verification Pipeline
+
+This document collects the deeper internal mechanics of `turbo-lean` that are summarized in [`README.md`](../README.md). For the formal Trusted Computing Base (TCB) boundary and assumptions register, see [`docs/TRUSTED_BASE.md`](TRUSTED_BASE.md); for pinned dependency cones, see [`docs/dependency-cones.md`](dependency-cones.md); for downstream setup, see [`docs/ADOPTION.md`](ADOPTION.md).
+
+---
+
+## 1. Two-Level CAS & Trust-Domain Separation
+
+`turbo-lean` separates local developer builds from audited CI/PR verdicts using strict trust domains:
+
+- **Fast local (`turbo-lean build`)**: Writes to an isolated `"local_unaudited"` CAS domain, skips redundant `Kernel.Environment.replay`, and mints 0 HMAC stamps. Unaudited local artifacts are never exported by `cache push`.
+- **Audited trusted (`turbo-lean build --audit`, `ci-verify`)**: Replays every built or restored `.olean` through `Kernel.Environment.replay` and `KernelGate`, then mints `"trusted"` CAS authority eligible for `cache push` and rolling `.tlpack` publication.
+- **Untrusted PR (`turbo-lean pr-verify --mode untrusted`)**: Executes untrusted Lean elaboration and reverse-dependent re-verification inside a Linux `bubblewrap` (`bwrap`) sandbox, reads policy tables (`[verify]`, `[axioms]`, `[csimp]`, `[ffi]`, `[host_effects]`, `[hygiene]`) strictly from `--base`, and stores only `"untrusted"` actions.
+- **Module private early-cutoff (`#679`)**: Splits each module's public export interface digest from its private proof/body digest so proof-body edits that leave public signatures unchanged avoid cascading downstream rebuilds.
+- **Cross-architecture `.tlpack` bundles**: `turbo-lean` builds and runs natively on `x86_64` and `aarch64` Linux hosts (and Apple Silicon macOS for development). `.tlpack` bundles record the exporting host's architecture: portable artifacts (`.olean`, `.ilean`, `.c`, expr shards) import across architectures, while a pack carrying native objects from a different architecture is refused at import.
+
+### Caching FFI Modules (`[ffi] cache_sources`)
+
+By default, a root-package module with `@[extern]` is never cached, and neither is anything that imports it. A project that does not precompile modules can opt in with `[ffi] cache_sources = ["c/shim.c", "c/include/**"]` (project-relative paths; `dir/**` matches every file under `dir`). A module is cached only when:
+
+1. Every `@[extern "sym"]` in it is allowlisted in `[ffi] allow` (`Module=declaration=c_symbol`).
+2. It has no `attribute [extern]` command and no `unsafeIO` / `unsafeBaseIO` / `unsafePerformIO`.
+3. Every listed path resolves to a regular, non-symlinked file inside the package.
+
+The CAS key binds those files, the bytes of the Lake config file that compiles them, and the module's own `[ffi] allow` entries identically in both trust domains, so an untrusted PR build can reuse what the trusted producer stored while still recording only `untrusted` actions. `Lean.loadDynlib` counts as a host read (keeping the module uncached), and daemon builds currently keep `cache_sources` modules uncached.
+
+---
+
+## 2. Build Diagnostics & Toolchain Hygiene
+
+- **Build diagnostics (`build --diagnostics-out <report.jsonl>`)**: Every module's Lean messages are outputs of its cached action (its Lake `.trace` log and `thm:trace_log` CAS entry) and are printed in Lake's format whether compiled, restored from CAS, or reused. Passing `--diagnostics-out <file>` writes JSON lines (`module`, `origin` = `compiled` | `cached` | `reused`, `severity`, `file`, `line`, `column`, `message`) across the targets' root-package cone for CI warning gates.
+- **Toolchain & option pinning**: Verdict-producing commands resolve `lean`, `lake`, and `leanc` strictly from the installed toolchain (`PATH` restricted to the toolchain plus `/usr/bin:/bin`). Lake compiler flags are validated against a static allowlist (`warn.sorry = true`, `debug.skipKernelTC = false`; disallowed `debug.*`, `internal.*`, and `weak.<disallowed>` options are rejected, and source/lakefile scanners reject `run_elab` / `run_cmd` / `run_meta` bypasses).
+- **Protected-path PR trust tiering (`[verify] protected_paths`)**: `pr-verify` evaluates `[verify] protected_paths`, `max_mechanical_net_loc`, and `max_mechanical_files` strictly from `--base`'s `turbo-lean.toml`, unions `protected_paths` fail-closed with built-in implicit TCB globs (`.github/**`, `turbo-lean.toml`, `TRUSTED.md`, `lakefile.*`, `lean-toolchain`, `**/Spec.lean`, `c/**`, etc.), and emits `trust_tier` (`docs_only` | `mechanical_only` | `spec_or_tcb_delta`), `touched_protected_paths`, `auto_merge_eligible`, and `slop_flags`.
+- **Worktree & telemetry controls**: Pass `--no-auto-worktree-link` (or `[worktree] auto_link = false`) to keep worktree build artifacts isolated without CAS hardlinking. Telemetry is local-only by default and can be disabled with `--no-telemetry`, `TURBO_LEAN_TELEMETRY=off`, or `turbo-lean telemetry disable`.
+
+---
+
+## 3. Specification Auditing, Counterexample Triage & C-ABI Gates
+
+- **Specification auditing (`audit-spec`)**: Checks Lean specs for vacuous hypotheses, tautological definitions, shadow stubs, horizontal packing, and compiled `.olean` axiom hygiene (`turbo-lean --json audit-spec [--policy strict-proofs] [--kernel] <Spec.lean>`).
+- **Proved-vs-executed verification (`audit-spec --kernel --proved-runs`)**: Runs the formally verified Lean 4 decision procedure `TurboLean.ProvedRuns.verifyProvedRunsCertificate` in-process over compiled `.olean` closures to verify module-wide `0 sorryAx`, trace executable reachability across `@[csimp]` / `@[implemented_by]` / LCNF / IR, enforce `twins` anti-legacy universal equivalence linting, and require line-locked BLAKE3/SHA-256 pins in `TRUSTED.md` for every reachable trust boundary (`extern`, `implemented_by`, `unsafe`, `partial`, `axiom`). See [`docs/specs/PROVED_RUNS_SPEC_CARD.md`](specs/PROVED_RUNS_SPEC_CARD.md).
+- **Multi-core CPU `fast-check` & C-ABI decision gates**: Rejects false conjectures locally (`turbo-lean fast-check <file.lean> [--decl <id>] [--backend cpu]`) with Lean-kernel counterexample certification and classifies counterexamples (`CandidateBug | SpecTooStrong | ReferenceDiscrepancy`) through 75 zero-runtime C-ABI symbols (`49 turbo_spec_*` + `26 leansys_*`) compiled straight from [`lean/TurboLean/Spec.lean`](../lean/TurboLean/Spec.lean) (`100/100` tight specs), [`lean/TurboLean/PolicyGates.lean`](../lean/TurboLean/PolicyGates.lean), [`lean/TurboLean/FastCheckCore.lean`](../lean/TurboLean/FastCheckCore.lean), and [`lean-sys`](https://github.com/Th0rgal/lean-sys) into `libturbo_spec_cabi.a`.
+- **Verified kernel soundness bridge ([`verification/con-leche-bridge/`](../verification/con-leche-bridge/))**: Bridges `TurboLean`'s pluggable kernel contract to upstream `leanprover/con-leche` (pinned rev `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0`) with `0 sorryAx` and `0` non-standard axioms, alongside `TurboLean.Proofs.AxiomAudit` (`#verify_turbo_lean_axioms`).
+
+---
+
+## 4. Warm Zygote MCP Daemon & Zero-TCB Accelerators
+
+- **Persistent `turbo-zygote` workers & MCP**: `turbo-lean mcp` exposes agent-ready tools (`turbo_fast_check`, `turbo_agent_step`, `turbo_audit_spec`, `turbo_check_decl`, `turbo_try_candidates`, `turbo_auto_close`, `turbo_diagnose_file`, `turbo_pr_verify`, `turbo_agent_analytics`, `pool.*`) backed by persistent `Command.State` workers and CoW-forked declaration prefix pools.
+- **Zero-TCB tactic accelerators ([`plugins/`](../plugins/))**: External tactic accelerators and counterexample finders run out-of-process over single-line JSONL `stdin`/`stdout` behind `SpeculativeGate` (`untrusted_accelerator_kernel_replay_sound`)—every proposed proof replays through the Lean 4 kernel in a prefix-truncated environment with zero target self-reference.
+- **Reference incremental verification measurements**: Warm single-theorem checks on `lfglabs-dev/verity` (`Uint256.add_comm`, warm `ZygoteWorker`) measured **`2.80 ms`** (`1,280×` vs. `3,587.5 ms` cold `lake env lean`), cached `pr-verify --base HEAD` across `verity` (9,275 shards) measured **`23.89 ms`**, and in-process C-ABI counterexample triage measured **`~3 ns`** vs. `40 µs` JSON-RPC IPC.
+
+---
+
+## 5. Repository Layout
+
+- [`lean/TurboLean/`](../lean/TurboLean/) — Formal specs (`Spec.lean`), C-ABI policy gates (`PolicyGates.lean`, `FastCheckCore.lean`), statement hashing, in-kernel axiom inspector (`Inspector.lean`, `Proofs/AxiomAudit.lean`), proved-runs certificate gate (`ProvedRuns.lean`), and warm `ZygoteWorker`.
+- [`crates/turbo-lean/`](../crates/turbo-lean/) — Rust CLI, MCP server, DAG module scheduler, rolling release CAS sync (`cache_sync.rs`), `bwrap` sandboxed PR verifier, `audit-spec` auditor, CAS/Zygote orchestrator, and C-ABI bridge.
+- [`verification/con-leche-bridge/`](../verification/con-leche-bridge/) — Formal soundness bridge to upstream `leanprover/con-leche`.
+- [`plugins/`](../plugins/) — Reference zero-TCB JSONL-stdio tactic-accelerator plugins.
+- [`docs/TRUSTED_BASE.md`](TRUSTED_BASE.md), [`docs/dependency-cones.md`](dependency-cones.md), [`docs/specs/PROVED_RUNS_SPEC_CARD.md`](specs/PROVED_RUNS_SPEC_CARD.md), & [`roadmap/`](../roadmap/README.md) — TCB boundary, dependency cones, proved-runs spec card, north-star goals ([`GOALS.md`](../roadmap/GOALS.md)), open challenges ([`OPEN_CHALLENGES.md`](../roadmap/OPEN_CHALLENGES.md)), and cheat-proof theorem contracts ([`VALIDATION_CONTRACTS.md`](../roadmap/VALIDATION_CONTRACTS.md)).
