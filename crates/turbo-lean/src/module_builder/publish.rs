@@ -6827,6 +6827,14 @@ fn build_project_modules_native_inner(
                             }
                         } else {
                             if !is_untrusted && !node_has_elab_host_effects {
+                                let wait_for_import_sidecars = !kernel_audit
+                                    && !verified_ready
+                                    && node.olean_path.with_extension("trace").is_file();
+                                if wait_for_import_sidecars {
+                                    evaluated_mods.remove(&mod_name);
+                                    parked_for_compile.insert(mod_name);
+                                    return Ok(());
+                                }
                                 let warm_opt = {
                                     let (active_digests, active_tiers) = if verified_ready {
                                         (&olean_digests, &tier_digests)
