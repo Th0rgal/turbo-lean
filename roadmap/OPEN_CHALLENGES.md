@@ -28,13 +28,39 @@ JSON goes to stdout and test logs to stderr. Validation checks paths and source
 declarations. Only execution checks actual test selection. A dry run reports
 `dry_run` with no evidence. Errors and failed tests exit nonzero.
 
-TL-18 checks Alien pin consistency. TL-16 checks bridge synchronization.
-Other IDs run one exact Cargo test with a private temporary target directory
-and can require a cold build. Use Linux with Cargo, pinned Lean artifacts,
-Git >= 2.46 and working bubblewrap for sandbox tests. Keep TMPDIR outside Git.
-Even `focused_pass` leaves promotion blocked. Review the ID's outstanding
-evidence, scope, frozen dependencies and full criteria separately. This runner
-does not enforce diff scope, certify proofs, measure candidates or clear G1–G7.
+Every result is scoped to the listed reference check. `evidence` describes
+what the command exercises and `outstanding` lists gaps. TL-16 checks bridge
+pins and source tokens. TL-18 compares the Alien revision and repository
+strings. Both report `pin_sync_pass` on success without compiling Lean or
+running a kernel. The other IDs require one exact Cargo test for `focused_pass`.
+Neither result clears a verification gate or promotion. Review scope, frozen
+dependencies, proofs and measurements separately.
+
+Validation covers local Markdown links and explicit repo paths in inline code,
+including scripts and receipts in Verification Gate bullets. Rust source lint
+checks conventional test declarations and module nesting. Only libtest can
+confirm discovery for the active build. The runner rejects explicit skip lines
+and contradictory summaries. A test's silent internal branches can still vary.
+
+Use Linux, Cargo, pinned Lean artifacts, Git >= 2.46 on PATH, zstd for TL-07
+and working bubblewrap for TL-09. Run via this CLI. Copying argv alone omits
+the environment controls. Cargo uses private temporary target, staging and
+Turbo home directories and may perform a cold build. Keep TMPDIR short and
+outside Git. The runner retains trusted PATH, HOME and toolchain homes,
+filters environment overrides and ignores global and system Git configuration.
+Use external confinement for filesystem and network isolation.
+
+### Known limits from the 14c87665 worker run
+
+- TL-03 failed cold during worker compilation and passed warm. Report cold
+  failures separately. The runner never retries or prewarms the worker.
+- TL-08 failed daemon respawn under confinement with EACCES. Its fixture
+  overrides staging and long clone socket paths can reach the per-user
+  shared memory socket directory. Use a private mount namespace for this test.
+- TL-09 skipped without bubblewrap. The runner treats that as failure.
+- TL-05 now uses detached materialization and corruption repair. The prior
+  cross-device fixture writes directly to shared memory and silently allows a
+  same-device substitute. Cross-device and symlink checks remain outstanding.
 
 ## Index (`TL-01`..`TL-20`)
 
@@ -74,7 +100,7 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **Verification Gate**: `cargo test --locked --bin turbo-lean`, `python3 scripts/bench_cold_build_vs_lake.py --check --out benchmarks/p5_cold_build_vs_lake.json`, zero CAS boundary regressions.
 - **Workloads & Metrics**: `cold` Batteries 189-mod wall-clock median (s), total CPU (s), peak RSS (MiB) at `N = 5` interleaved trials.
 - **Promotion Criteria**: Fast-local `cold_build <= 23.6 s` (`<= 0.98×` `lake_default`) with peak RSS `<= 700 MiB` and `CV <= 3.0%` (Gate `G3`).
-- **Current Champion & Prior Negative Results**: Champion `456d55e` (`#751`, `25.13 s`, `0.96×` `lake_default`, `652 MiB` RSS; [`p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: pre-`#744` 24-module audit hold serialized cold builds to `36.84 s` (`1,578 MiB` RSS).
+- **Current Champion & Prior Negative Results**: Champion `456d55e` (`#751`, `25.13 s`, `0.96×` `lake_default`, `652 MiB` RSS; [`benchmarks/p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: pre-`#744` 24-module audit hold serialized cold builds to `36.84 s` (`1,578 MiB` RSS).
 
 ### `TL-02`
 - **ID & Version**: `TL-02` (`v1.0`) — **Exact Dependency-Cone Invalidation Closure & Early Cutoff** *(Certified Vertical Slice 2 candidate)*
@@ -85,7 +111,7 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **Verification Gate**: `cargo test --locked --test pillar1_module_early_cutoff`, strict-proofs audit of the candidate Lean file, `0 sorryAx`, differential check against full cold rebuild on randomized edit graphs.
 - **Workloads & Metrics**: `incremental` Batteries foundational-touch wall-clock (s), false-skip rate (must be `0`), unnecessary-rebuild count.
 - **Promotion Criteria**: Machine-checked soundness proof of invalidation closure (`0` false skips across 1,000+ random DAG edits) and `>= 6.0×` speedup vs `lake_default` (`<= 1.70 s`).
-- **Current Champion & Prior Negative Results**: Champion `#751`/`#758` (`1.80 s` fast-local / `5.72×` faster than `lake_default`, `74.6%` CAS hit rate; [`p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: pruning cones with unimported manifest deps caused false cache misses (fixed in `#758`).
+- **Current Champion & Prior Negative Results**: Champion `#751`/`#758` (`1.80 s` fast-local / `5.72×` faster than `lake_default`, `74.6%` CAS hit rate; [`benchmarks/p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: pruning cones with unimported manifest deps caused false cache misses (fixed in `#758`).
 
 ### `TL-03`
 - **ID & Version**: `TL-03` (`v1.0`) — **Zero-Redundant-`statx` Freshness & Import-Cone Cache**
@@ -96,13 +122,13 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **Verification Gate**: Same-epoch uncached-vs-cached exact output parity, `strace` syscall count regression test, `cargo test --locked --bin turbo-lean`.
 - **Workloads & Metrics**: `warm` no-op build (ms), `warm` heavy check (ms), `cold` check (ms), `statx+readlink` count, `max_opens_per_project_lean`.
 - **Promotion Criteria**: `build_noop <= 40 ms`, `max_opens_per_project_lean <= 1` per invocation, `0` stale-read bugs under mtime-preserving/atomic-rename fault injection.
-- **Current Champion & Prior Negative Results**: Champion `p4_h3` (`build_noop` `60.66 ms` / `7.23×`, `check_warm_heavy` `114.09 ms` / `3.82×`, `cold_path` `-13.65%`; [`p4_h3_import_cone_cache.json`](../benchmarks/p4_h3_import_cone_cache.json)). Prior negative result: advisory `shm_cache` `sync_all` added multi-second warm stalls (removed in `#743`).
+- **Current Champion & Prior Negative Results**: Champion `p4_h3` (`build_noop` `60.66 ms` / `7.23×`, `check_warm_heavy` `114.09 ms` / `3.82×`, `cold_path` `-13.65%`; [`benchmarks/p4_h3_import_cone_cache.json`](../benchmarks/p4_h3_import_cone_cache.json)). Prior negative result: advisory `shm_cache` `sync_all` added multi-second warm stalls (removed in `#743`).
 
 ### `TL-04`
 - **ID & Version**: `TL-04` (`v1.0`) — **Certified DAG Scheduler & Critical-Path Work Stealing** *(Certified Vertical Slice 1)*
 - **Observable Contract**: Given an acyclic module dependency graph `G = (V, E)` and worker budget `W`, the scheduler executes every node `v ∈ V` exactly once, strictly after all `u ∈ deps(v)` have completed, terminates without deadlock, and respects memory/thread caps.
 - **Frozen Semantic Dependencies**: Structural DAG specification in `lean/TurboLean/PolicyGates.lean` / `lean/TurboLean/Spec.lean` (replacing boolean-proxy `verifyDagScheduleStep`), `crates/turbo-lean/src/module_builder/host_effects.rs`.
-- **Reference Baseline**: Current `module_builder/dag.rs` priority queue scheduler (`25.13 s` cold Batteries, `36.84 s` audited).
+- **Reference Baseline**: Current `crates/turbo-lean/src/module_builder/dag.rs` priority queue scheduler (`25.13 s` cold Batteries, `36.84 s` audited).
 - **Candidate Scope**: Existing `crates/turbo-lean/src/dag_scheduler.rs`, integration in `crates/turbo-lean/src/module_builder/dag.rs` plus Lean soundness proofs in `lean/TurboLean/Proofs/`.
 - **Verification Gate**: `0 sorryAx`, strict-proofs audit of the candidate Lean file, mutant-kill test on cycle/premature-dispatch bugs, differential schedule-trace check on Batteries & `TurboLean` DAGs.
 - **Workloads & Metrics**: `cold` & `audited` Batteries critical-path makespan (s), worker idle fraction (%), peak RSS (MiB).
@@ -118,7 +144,7 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **Verification Gate**: `cargo test --locked --test cache_sync_and_protected_paths`, tamper-detection test (mutated CAS blob must fail closed), `python3 scripts/bench_cold_build_vs_lake.py --check --out benchmarks/p5_cold_build_vs_lake.json`.
 - **Workloads & Metrics**: `warm` `clean_worktree_warm_cas` and `large_rebuild_revert_warm_cas` wall-clock median (s) and peak RSS (MiB) on Batteries 189-mod.
 - **Promotion Criteria**: `clean_worktree_warm_cas <= 0.25 s` and `large_rebuild_revert_warm_cas <= 0.20 s` while preserving 100% tamper detection (Gate `G3`).
-- **Current Champion & Prior Negative Results**: Champion `#743`/`#751` (`0.93 s` clean warm, `0.60 s` revert warm, `85 MiB` RSS; [`p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: rewriting + `fsync`ing every uncompressed sidecar blob caused `27.6 s` warm regressions (fixed in `#743`).
+- **Current Champion & Prior Negative Results**: Champion `#743`/`#751` (`0.93 s` clean warm, `0.60 s` revert warm, `85 MiB` RSS; [`benchmarks/p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: rewriting + `fsync`ing every uncompressed sidecar blob caused `27.6 s` warm regressions (fixed in `#743`).
 
 ### `TL-06`
 - **ID & Version**: `TL-06` (`v1.0`) — **Cold Elaboration Distillation & Zero-TCB Tactic Accelerators**
@@ -126,16 +152,16 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **Frozen Semantic Dependencies**: `crates/turbo-lean/src/mcp.rs`, `lean/TurboLean/ElabAudit.lean`, `lean/TurboLean/StatementHash.lean`.
 - **Reference Baseline**: Stock Lean 4 elaboration (`simp`/`omega`/`bv_decide`/`aesop`) without external distillation.
 - **Candidate Scope**: `plugins/*.py` (proposed bitvec_distill_plugin.py, legacy `T-A1`/`A1`), `lean/TurboLean/ElabAudit.lean` kernel-backed `ConstantInfo` `HeaderPin` (legacy `B2`).
-- **Verification Gate**: `python3 scripts/challenge_gate.py run TL-06`, `turbo-lean pr-verify --mode untrusted --disallow-statement-changes`, strict-proofs audit of the candidate Lean file.
+- **Verification Gate**: Live plugin proposal replay through SpeculativeGate, kernel-backed HeaderPin spoofing mutants, `turbo-lean pr-verify --mode untrusted --disallow-statement-changes`, strict-proofs audit of the candidate Lean file.
 - **Workloads & Metrics**: `cold` & `warm` check geomean wall-clock (ms) on `BitVec`/algebra benchmark corpus; `0` statement-spoofing escapes.
 - **Promotion Criteria**: Reproducible `>= 1.0%` end-to-end check geomean speedup (`CV <= 3.0%`) for Track A plugins, or kernel-backed `ConstantInfo` `HeaderPin` discharging `>= 3` macro-spoofing mutants.
-- **Current Champion & Prior Negative Results**: Champion `#716` (`T-B2`, two-sided mutant regression theorems on model `ElabAudit`); `plugins/bitvec_distill_plugin.py` (`T-A1`) remains open. Prior negative result: `ElabAudit.lean` proofs on model types did not yet bind live `Lean.ConstantInfo`.
+- **Current Champion & Prior Negative Results**: Champion `#716` (`T-B2`, two-sided mutant regression theorems on model `ElabAudit`); the proposed bitvec distillation plugin (`T-A1`) remains open. Prior negative result: `ElabAudit.lean` proofs on model types did not yet bind live `Lean.ConstantInfo`.
 
 ### `TL-07`
 - **ID & Version**: `TL-07` (`v1.0`) — **Verified CAS Materialization, TLCP v1 Pack Shards & Atomic Publish** *(Certified Vertical Slice 2)*
 - **Observable Contract**: Publishing and materializing `.olean`/`.ilean` artifacts via 32 MiB zstd TLCP v1 shards is atomic (no partial files visible on crash), digest-verified on read, and strictly non-interfering between `"local_unaudited"` and `"trusted"` CAS namespaces.
 - **Frozen Semantic Dependencies**: `crates/turbo-lean/src/pack/manifest.rs`, `crates/turbo-lean/src/db.rs` namespace rules, `lean/TurboLean/Spec.lean`.
-- **Reference Baseline**: Unbundled per-file CAS publication and current `module_builder/publish.rs` + `#760` TLCP v1 pack writer.
+- **Reference Baseline**: Unbundled per-file CAS publication and current `crates/turbo-lean/src/module_builder/publish.rs` + `#760` TLCP v1 pack writer.
 - **Candidate Scope**: Pure `MaterializationPolicy` trait extracted from `crates/turbo-lean/src/module_builder/publish.rs`, `crates/turbo-lean/src/pack/`, and Lean refinement proof in `lean/TurboLean/Proofs/`.
 - **Verification Gate**: `cargo test --locked --test p5_delta_tlpack_hydrate`, crash/truncation fault-injection suite, `0 sorryAx`, strict-proofs audit of the candidate Lean file.
 - **Workloads & Metrics**: `warm` & `incremental` materialization throughput (MiB/s), shard compression ratio, `0` partial-write or cross-namespace contamination events.
@@ -150,12 +176,12 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **ID & Version**: `TL-08` (`v1.0`) — **Shared-RAM CoW Zygote Pool Scaling (`N=8 → N=16..32`)**
 - **Observable Contract**: Multiple concurrent agent worktrees share a single warm Lean base image via POSIX `fork()` CoW without cross-worktree file, environment, or cache leakage (`isolation_verified == true`).
 - **Frozen Semantic Dependencies**: `crates/turbo-lean/tests/p5_cow_zygote_pool.rs`, `crates/turbo-lean/tests/daemon_lifecycle.rs`, `lean/TurboLean/ZygoteFork.lean`.
-- **Reference Baseline**: `N=8` CoW Zygote pool (`353 MiB` total PSS, `91.0%` RAM savings, `14.86 ms` `warm_fresh_edit` p95; [`p5_cow_zygote_pool.json`](../benchmarks/p5_cow_zygote_pool.json)).
+- **Reference Baseline**: `N=8` CoW Zygote pool (`353 MiB` total PSS, `91.0%` RAM savings, `14.86 ms` `warm_fresh_edit` p95; [`benchmarks/p5_cow_zygote_pool.json`](../benchmarks/p5_cow_zygote_pool.json)).
 - **Candidate Scope**: `crates/turbo-lean/src/zygote/daemon.rs`, `crates/turbo-lean/src/zygote/dispatch.rs`, `crates/turbo-lean/src/zygote/worker.rs`, `crates/turbo-lean/src/zygote/budget.rs`.
 - **Verification Gate**: `cargo test --locked --test p5_cow_zygote_pool --test daemon_lifecycle`, `smaps_rollup` PSS/CoW-bound assertions, worktree isolation checks.
 - **Workloads & Metrics**: `warm` `warm_all` p50/p95 (ms), `warm_fresh_edit` p50/p95 (ms), `concurrent_pool_stats` (ms), total PSS (MiB), RAM savings (%) at `N=8, 16, 32`.
 - **Promotion Criteria**: `N=16` sustains `>= 90%` RAM savings, `warm_fresh_edit` p95 `<= 20 ms`, `isolation_verified == true` (Gate `G4`).
-- **Current Champion & Prior Negative Results**: Champion [`p5_cow_zygote_pool.json`](../benchmarks/p5_cow_zygote_pool.json) (`N=4`: `73.4%` saved, `15.09 ms` p95; `N=8`: `91.0%` saved, `14.86 ms` p95). Prior negative result: `concurrent_pool_stats_ms` grew 3.05× from `N=4` (`26.0 ms`) to `N=8` (`79.3 ms`), indicating lock/dispatch contention to fix before `N=16`.
+- **Current Champion & Prior Negative Results**: Champion [`benchmarks/p5_cow_zygote_pool.json`](../benchmarks/p5_cow_zygote_pool.json) (`N=4`: `73.4%` saved, `15.09 ms` p95; `N=8`: `91.0%` saved, `14.86 ms` p95). Prior negative result: `concurrent_pool_stats_ms` grew 3.05× from `N=4` (`26.0 ms`) to `N=8` (`79.3 ms`), indicating lock/dispatch contention to fix before `N=16`.
 
 ### `TL-09`
 - **ID & Version**: `TL-09` (`v1.0`) — **Sandboxed Untrusted Subgoal-Cut Fission (`bwrap`, `#728`)**
@@ -223,23 +249,23 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **ID & Version**: `TL-14` (`v1.0`) — **Audited Cold Build & `ci-verify` Parallel Replay Overhead**
 - **Observable Contract**: `turbo-lean build --audit`, `ci-verify`, and `pr-verify` perform full `Kernel.Environment.replay` + `KernelGate` axiom/hygiene checks and emit valid HMAC stamps and `VerificationReceipt`s with zero relaxation of the trusted base.
 - **Frozen Semantic Dependencies**: `lean/TurboLean/ZygoteWorker/KernelAudit.lean`, `lean/TurboLean/Inspector.lean`, `docs/TRUSTED_BASE.md`.
-- **Reference Baseline**: `p5_cold_build_vs_lake_audited.json` (`36.84 s` cold Batteries `--audit`, `1,578 MiB` RSS — `+11.71 s` over `25.13 s` fast-local).
+- **Reference Baseline**: `benchmarks/p5_cold_build_vs_lake_audited.json` (`36.84 s` cold Batteries `--audit`, `1,578 MiB` RSS — `+11.71 s` over `25.13 s` fast-local).
 - **Candidate Scope**: `crates/turbo-lean/src/module_builder/dag.rs`, `crates/turbo-lean/src/zygote/audit.rs`, `lean/TurboLean/ZygoteWorker/KernelAudit.lean`.
 - **Verification Gate**: `python3 scripts/test_kernel_gate_audit.py`, `python3 scripts/bench_cold_build_vs_lake.py --check --out benchmarks/p5_cold_build_vs_lake_audited.json`, negative-control axiom/sorry fixtures (`#759`) must still fail closed.
 - **Workloads & Metrics**: `audited` / `cold` Batteries 189-mod wall-clock (s), peak RSS (MiB); `audited` / `incremental` foundational-touch wall-clock (s).
 - **Promotion Criteria**: Reduce `--audit` cold build overhead by `>= 30%` (`<= 33.3 s` on Batteries `-j4`) and peak RSS `<= 1,200 MiB` with `0` audit escapes (Gate `G5`).
-- **Current Champion & Prior Negative Results**: Champion `456d55e` (`36.84 s` cold `--audit`, `5.73 s` incremental `--audit` / `1.77×` faster than `lake_default`; [`p5_cold_build_vs_lake_audited.json`](../benchmarks/p5_cold_build_vs_lake_audited.json)).
+- **Current Champion & Prior Negative Results**: Champion `456d55e` (`36.84 s` cold `--audit`, `5.73 s` incremental `--audit` / `1.77×` faster than `lake_default`; [`benchmarks/p5_cold_build_vs_lake_audited.json`](../benchmarks/p5_cold_build_vs_lake_audited.json)).
 
 ### `TL-15`
 - **ID & Version**: `TL-15` (`v1.0`) — **Delta `tlpack` CI Sync & Transitive `@[csimp]` Attestation**
 - **Observable Contract**: Remote CI cache sync transfers only affected-cone delta `tlpack` shards bound to a verified base attestation, rejects unaudited local blobs on push, and binds transitive compiled-import `@[csimp]` attestations into CAS keys and `VerificationReceipt`s.
 - **Frozen Semantic Dependencies**: `crates/turbo-lean/tests/cas_lean_ci_sync.rs`, `crates/turbo-lean/tests/p5_g1_csimp_posture.rs`, `crates/turbo-lean/tests/p5_delta_tlpack_hydrate.rs`.
-- **Reference Baseline**: `p5_delta_tlpack.json` (`96.97%` byte reduction, `122.34 ms` trace hydration) and Stage A `@[csimp]` posture (`p5_g1_csimp_posture`).
+- **Reference Baseline**: `benchmarks/p5_delta_tlpack.json` (`96.97%` byte reduction, `122.34 ms` trace hydration) and Stage A `@[csimp]` posture (`p5_g1_csimp_posture`).
 - **Candidate Scope**: `crates/turbo-lean/src/cache_sync.rs`, `crates/turbo-lean/src/pack/http_sync.rs`, `crates/turbo-lean/src/receipt.rs`, `lean/TurboLean/ZygoteWorker/KernelAudit.lean`.
 - **Verification Gate**: `cargo test --locked --test cas_lean_ci_sync --test p5_g1_csimp_posture --test p5_delta_tlpack_hydrate`, transitive `@[csimp]` tamper negative test.
 - **Workloads & Metrics**: `incremental` delta `tlpack` export/import latency (ms), transfer byte reduction (%), `lake --no-build` hydration latency (ms).
 - **Promotion Criteria**: Transitive `@[csimp]` bound into CAS keys & `VerificationReceipt` with `100%` tamper rejection and `>= 95%` delta byte reduction on real multi-module repos (Gate `G5`).
-- **Current Champion & Prior Negative Results**: Champion [`p5_delta_tlpack.json`](../benchmarks/p5_delta_tlpack.json) (`21.6 KB` vs `713.8 KB` / `-96.97%`, `122.34 ms` hydrate).
+- **Current Champion & Prior Negative Results**: Champion [`benchmarks/p5_delta_tlpack.json`](../benchmarks/p5_delta_tlpack.json) (`21.6 KB` vs `713.8 KB` / `-96.97%`, `122.34 ms` hydrate).
 
 ---
 
@@ -265,13 +291,13 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **Verification Gate**: `python3 scripts/check_con_leche_bridge_sync.py`, `truncated_olean` + `false_theorem_skip_kernel` + 24-seed byte-flip mutant parity (`100%` agreement).
 - **Workloads & Metrics**: `kernel_only` `.olean` decode throughput (MiB/s), mutant kill rate (`100%`), `0 sorryAx`.
 - **Promotion Criteria**: Discharges `olean_mmap_bridge_sound` over real `.olean` binary layout constraints with `100%` mutant kill rate (Gate `G7`).
-- **Current Champion & Prior Negative Results**: Champion `h3_con_leche_native_receipt.json` (`6/6` mutants killed, `24/24` byte-flip verdict parity).
+- **Current Champion & Prior Negative Results**: Champion `benchmarks/h3_con_leche_native_receipt.json` (`6/6` mutants killed, `24/24` byte-flip verdict parity).
 
 ### `TL-18`
 - **ID & Version**: `TL-18` (`v1.0`) — **Direct `.olean` Ingestion for `tani/alien` (Eliminate Cold Export Tax)**
 - **Observable Contract**: `tani/alien` verifies Lean 4 `.olean` closures directly (or via an incremental per-module binary bridge) with `100%` declaration agreement against `standard` kernel replay and `0` reliance on whole-closure `lean4export` NDJSON serialization.
 - **Frozen Semantic Dependencies**: `scripts/check_alien_pin_sync.py`, `crates/turbo-lean/src/kernel.rs` SHA-256 allowlist & fail-closed standalone ban on CI paths.
-- **Reference Baseline**: `alien_corpus_receipt.json` (`10.22 s` kernel-only vs `32.72 s` `leanexport`+check on 28-mod `TurboLean`) and `phase1_cached_leanexport.json` (`90.30 s` cold streaming vs `84.83 s` before = `+6.44%` slower; `39.22 s` cold `Spec.lean` vs `30.42 s` = `+28.94%` slower).
+- **Reference Baseline**: `benchmarks/alien_corpus_receipt.json` (`10.22 s` kernel-only vs `32.72 s` `leanexport`+check on 28-mod `TurboLean`) and `benchmarks/phase1_cached_leanexport.json` (`90.30 s` cold streaming vs `84.83 s` before = `+6.44%` slower; `39.22 s` cold `Spec.lean` vs `30.42 s` = `+28.94%` slower).
 - **Candidate Scope**: `crates/turbo-lean/src/kernel.rs`, upstream/pinned `tani/alien` `.olean` reader integration, `benchmarks/alien_corpus_receipt.json`.
 - **Verification Gate**: `4/4` security checks (`standalone` rejected, SHA-256 mismatch rejected, `both-alien` verified, `mutate.py` rejected), `0` disagreements on `TurboLean` 29-mod and `Init` 668-mod, Gate `G1` (`B1`–`B3`) satisfied.
 - **Workloads & Metrics**: `cold` end-to-end wall-clock (s), `warm` wall-clock (s), `kernel_only` wall-clock (s), peak RSS (MiB) on 28/29-mod `TurboLean` and 668-mod `Init`.
@@ -282,12 +308,12 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **ID & Version**: `TL-19` (`v1.0`) — **Live `con-leche` Runtime Integration & Toolchain Matrix**
 - **Observable Contract**: `--kernel con-leche`, `--kernel both`, and `--kernel auto` execute pinned upstream `con-leche --olean --verified --jobs=<n>` directly over real `.olean` shards for compatible toolchains, fail closed on incompatible toolchains or digest mismatches, and bind `con_leche_rev` + `con_leche_bin_digest` into `VerificationReceipt`.
 - **Frozen Semantic Dependencies**: `crates/turbo-lean/src/kernel.rs` (`probe_con_leche_support_for_selection`), `scripts/test_kernel_gate_audit.py`, `verification/con-leche-bridge/`.
-- **Reference Baseline**: `h3_con_leche_native_receipt.json` (stock `con-leche` `60.37 s` on 160 `Proofs/**` modules / `253,774` decls; `leanchecker` timed out at `1800 s` on 117 modules).
+- **Reference Baseline**: `benchmarks/h3_con_leche_native_receipt.json` (stock `con-leche` `60.37 s` on 160 `Proofs/**` modules / `253,774` decls; `leanchecker` timed out at `1800 s` on 117 modules).
 - **Candidate Scope**: `crates/turbo-lean/src/kernel.rs`, `crates/turbo-lean/tests/pluggable_kernel_cli.rs`, toolchain compatibility registry.
 - **Verification Gate**: `python3 scripts/test_kernel_gate_audit.py`, `python3 scripts/check_con_leche_bridge_sync.py`, TOCTOU binary-swap negative test, exit-code `1`/`2`/`3` handling tests.
 - **Workloads & Metrics**: `kernel_only` & `cold` `ci-verify --kernel con-leche` / `--kernel both` wall-clock (s), peak RSS (GiB), agreement rate (`100%`).
 - **Promotion Criteria**: End-to-end `ci-verify --kernel both` green on `TurboLean` and `Batteries` (`v4.35.0`/`v4.36.0`) with `0` disagreements and `< 2.5 GiB` peak RSS (Gate `G6`).
-- **Current Champion & Prior Negative Results**: Champion `h3_con_leche_native_receipt.json` (stock `con-leche` `100%` parity, `0` mismatches). **Prior negative result**: partial `LeanNative` compilation (`con-leche-native`, 2.76% native symbols) regressed to `0.93×` (`64.78 s` vs `60.37 s`) because hot kernel loops remained stock-linked.
+- **Current Champion & Prior Negative Results**: Champion `benchmarks/h3_con_leche_native_receipt.json` (stock `con-leche` `100%` parity, `0` mismatches). **Prior negative result**: partial `LeanNative` compilation (`con-leche-native`, 2.76% native symbols) regressed to `0.93×` (`64.78 s` vs `60.37 s`) because hot kernel loops remained stock-linked.
 
 ### `TL-20`
 - **ID & Version**: `TL-20` (`v1.0`) — **Differential Kernel Fuzzing & Dual-Auditor Lockstep Overhead**
@@ -298,7 +324,7 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 - **Verification Gate**: `100%` kill rate on all known unsound/corrupted proof mutants (`mutate.py`, `false_theorem_skip_kernel`, `truncated_olean`), `0` silent downgrades, `verify-receipt` passes.
 - **Workloads & Metrics**: `cold` & `warm` `audited` lockstep `both-alien`/`both` wall-clock (s), peak RSS (MiB), differential fuzz seeds tested (`>= 100`).
 - **Promotion Criteria**: Lockstep `both-alien` / `both` wall-clock `<= 1.15× max(standard, second_kernel)` via concurrent execution, plus `>= 100`-seed differential fuzz receipt with `0` uninvestigated disagreements.
-- **Current Champion & Prior Negative Results**: Champion `alien_corpus_receipt.json` (`100%` agreement, `4/4` security checks) + `h3_con_leche_native_receipt.json` (`24/24` byte-flip parity, `6/6` mutants killed).
+- **Current Champion & Prior Negative Results**: Champion `benchmarks/alien_corpus_receipt.json` (`100%` agreement, `4/4` security checks) + `benchmarks/h3_con_leche_native_receipt.json` (`24/24` byte-flip parity, `6/6` mutants killed).
 
 ---
 
@@ -306,7 +332,7 @@ does not enforce diff scope, certify proofs, measure candidates or clear G1–G7
 
 1. **Pick one challenge (`TL-01`..`TL-20`)**: Verify it does not conflict with active globs in root [`ROADMAP.md`](../ROADMAP.md) and check whether Gate `G1` (`TL-12`) or `G2` (`TL-13`) is a prerequisite for your target subsystem.
 2. **Respect frozen semantic dependencies**: Never weaken a theorem, bypass a fail-closed check, or mix `cold` / `warm` / `incremental` / `audited` / `kernel_only` metrics in a receipt.
-3. **Run the challenge's Verification Gate locally**:
+3. **Collect the evidence required by the challenge’s Verification Gate**. The following commands cover individual checks only.
    - **Docs / JSON / Inventory**:
      ```bash
      python3 scripts/sync_docs_inventory.py --check
