@@ -11098,7 +11098,8 @@ fn build_module_dag_inner_unchecked(
     let mut explicit_dynlib_mods: HashSet<String> = HashSet::new();
     let mut exe_cone_roots: HashSet<String> = HashSet::new();
     let global_emit_c = global_emit_c_enabled();
-    let mut effective_targets: Vec<String> = if targets.is_empty() {
+    let is_default_empty_targets = targets.is_empty();
+    let mut effective_targets: Vec<String> = if is_default_empty_targets {
         default_targets_excluding_cli(root_pkg)
     } else {
         normalize_build_targets(cfg, targets)
@@ -11149,9 +11150,14 @@ fn build_module_dag_inner_unchecked(
                 .default_facets
                 .iter()
                 .any(|f| matches!(f.as_str(), "c" | "static" | "LeanLib.staticFacet"));
-        if force_shared_for_target || (is_default_lib_facet && (precompile || lib_shared_default)) {
-            req_shared.insert((target_pkg.pkg_root.clone(), lib.name.clone()));
-        }
+        let cli_exclude_prefix = if is_default_empty_targets && target_is_root {
+            exclude_prefix_for_pkg(
+                &target_pkg.pkg_root,
+                !crate::splitter::cli_exclude_patterns().is_empty(),
+            )
+        } else {
+            None
+        };
         let extern_digests: Vec<String> = target_pkg
             .extern_libs
             .iter()
@@ -11161,7 +11167,25 @@ fn build_module_dag_inner_unchecked(
                     .map(|h| format!("{}:{}", e.name, h))
             })
             .collect();
+        let mut kept_any = false;
         for (m_name, m_path) in expand_lib_configured_modules(target_pkg, lib)? {
+            if let Some(ref prefix) = cli_exclude_prefix {
+                if m_path
+                    .strip_prefix(&target_pkg.pkg_root)
+                    .ok()
+                    .is_some_and(|rel| {
+                        pkg_file_rel_path_strictly_excluded(
+                            target_pkg,
+                            prefix,
+                            rel,
+                            &crate::splitter::rel_path_excluded_by_cli,
+                        )
+                    })
+                {
+                    continue;
+                }
+            }
+            kept_any = true;
             if force_co_export_for_target {
                 co_mods.insert(m_name.clone());
             }
@@ -11208,6 +11232,11 @@ fn build_module_dag_inner_unchecked(
                 },
                 force_c_for_target || emit_c_default,
             ));
+        }
+        if force_shared_for_target
+            || (kept_any && is_default_lib_facet && (precompile || lib_shared_default))
+        {
+            req_shared.insert((target_pkg.pkg_root.clone(), lib.name.clone()));
         }
         Ok(())
     };
@@ -14388,6 +14417,93 @@ mod tests {
             assert!(why.contains("downloadCacheService"), "{why}");
             Ok(())
         })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Issue #710: whole-project DAG resolution (`targets = &[]`, as used by `pr-verify`'s
+    /// transitive `csimp` posture pass) drops CLI-excluded root modules at module granularity
+    /// even when their owning library contains a tracked symlink or mixes excluded and
+    /// non-excluded globs, while still pulling in any excluded module imported by a
+    /// non-excluded module and failing closed on symlinked `.lean` files.
+    #[test]
+    #[cfg(unix)]
+    fn default_empty_targets_dag_drops_cli_excluded_modules_in_libs_with_symlinks() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cli = std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-dag-cli-exclude-symlink-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let res = (|| -> Result<()> {
+            fs::create_dir_all(dir.join("Smoke/fixtures"))?;
+            fs::create_dir_all(dir.join("Core"))?;
+            let tc = fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain"),
+            )
+            .unwrap_or_else(|_| "leanprover/lean4:v4.36.0\n".to_string());
+            fs::write(dir.join("lean-toolchain"), tc)?;
+            fs::write(
+                dir.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage p\n@[default_target]\nlean_lib Smoke where\n  globs := #[.submodules `Smoke, .one `Core.Kept]\n",
+            )?;
+            fs::write(dir.join("Core/Kept.lean"), "def kept : Nat := 1\n")?;
+            fs::write(dir.join("Smoke/Unimported.lean"), "def unimp : Nat := 2\n")?;
+            fs::write(dir.join("Smoke/Imported.lean"), "def impVal : Nat := 3\n")?;
+            fs::write(dir.join("Smoke/fixtures/real.txt"), "x\n")?;
+            std::os::unix::fs::symlink(
+                "real.txt",
+                dir.join("Smoke/fixtures/remappings.txt"),
+            )?;
+
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "Smoke");
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &dir);
+            let cfg = resolve_project_config(&dir)?;
+            let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+            assert!(dag.nodes.contains_key("Core.Kept"), "{:?}", dag.nodes.keys());
+            assert!(
+                !dag.nodes.contains_key("Smoke.Unimported"),
+                "CLI-excluded module in symlink-bearing lib must not seed whole-project DAG: {:?}",
+                dag.nodes.keys()
+            );
+            assert!(!dag.nodes.contains_key("Smoke.Imported"));
+
+            // Explicit target request still builds the library's modules.
+            let explicit = build_module_dag_with_trust(&cfg, &["Smoke".to_string()], false)?;
+            assert!(explicit.nodes.contains_key("Smoke.Unimported"));
+
+            // If a non-excluded module imports an excluded module, the import walk still pulls it in.
+            fs::write(
+                dir.join("Core/Kept.lean"),
+                "import Smoke.Imported\ndef kept : Nat := impVal\n",
+            )?;
+            let cfg2 = resolve_project_config(&dir)?;
+            let dag2 = build_module_dag_with_trust(&cfg2, &[], false)?;
+            assert!(dag2.nodes.contains_key("Smoke.Imported"));
+            assert!(!dag2.nodes.contains_key("Smoke.Unimported"));
+
+            // A symlinked `.lean` file under `Smoke/` is never trusted as excluded (fail-closed).
+            std::os::unix::fs::symlink(
+                "Unimported.lean",
+                dir.join("Smoke/SymlinkedMod.lean"),
+            )?;
+            let cfg3 = resolve_project_config(&dir)?;
+            let dag3 = build_module_dag_with_trust(&cfg3, &[], false)?;
+            assert!(dag3.nodes.contains_key("Smoke.SymlinkedMod"));
+            Ok(())
+        })();
+        match prev_cli {
+            Some(v) => std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
         let _ = fs::remove_dir_all(&dir);
         res
     }
