@@ -1,6 +1,6 @@
 # `turbo-lean` Architecture Decisions (`roadmap/ARCHITECTURE_DECISIONS.md`)
 
-> **Canonical decisions through `c37b8c79` (#768).** The original baseline is `559cef1` (#761).
+> **Canonical decisions through `5e011cb9` (#771).** The original baseline is `559cef1` (#761).
 > **Companion Documents**: [`ROADMAP.md`](./ROADMAP.md) (4-Program Strategic Roadmap & Promotion Gates `G0`–`G7`), [`OPEN_CHALLENGES.md`](./OPEN_CHALLENGES.md) (`TL-01`..`TL-20` executable autoresearch challenges), [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md) (`V1`–`V5`), [`docs/TRUSTED_BASE.md`](../docs/TRUSTED_BASE.md), and [`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json).
 
 ---
@@ -37,7 +37,7 @@ Every core `turbo-lean` subsystem is classified into one of three maturity tiers
 | **`dep_cone`** | [`crates/turbo-lean/src/module_builder/dep_cone.rs`](../crates/turbo-lean/src/module_builder/dep_cone.rs) | L4 | **`Candidate`** | Transitive import-cone hashing and TLCP v1 32 MiB zstd pack shard bundling (`#760`, `#758`). Soundness of invalidation closure targeted by `TL-02`. |
 | **`freshness`** | [`crates/turbo-lean/src/module_builder/freshness.rs`](../crates/turbo-lean/src/module_builder/freshness.rs), [`crates/turbo-lean/src/lake_build/freshness.rs`](../crates/turbo-lean/src/lake_build/freshness.rs) | L4 | **`Candidate`** | Import-cone and file-digest freshness checks; avoids redundant `statx`/opens (`p4_h3_import_cone_cache.json`). Monolithic (~409 KB + ~303 KB); needs pure policy trait split. |
 | **`publish`** | [`crates/turbo-lean/src/module_builder/publish.rs`](../crates/turbo-lean/src/module_builder/publish.rs) | L4 | **`Candidate`** | Atomic artifact publication and `"local_unaudited"` vs `"trusted"` CAS isolation (`#751`). Monolithic (~389 KB); targeted for `TL-07` verified CAS materialization. |
-| **`db`** | [`crates/turbo-lean/src/db.rs`](../crates/turbo-lean/src/db.rs) | L4 | **`Stable`** | BLAKE3 content-addressed blob/action store, `is_non_package_lake_build_path` security boundary, HMAC replay stamps, and uncompressed sidecar safety (`#743`). #768 serializes SQLite bootstrap and avoids check shard hit writes. Shared throughput remains open. |
+| **`db`** | [`crates/turbo-lean/src/db.rs`](../crates/turbo-lean/src/db.rs) | L4 | **`Stable`** | BLAKE3 content-addressed blob/action store, `is_non_package_lake_build_path` security boundary, HMAC replay stamps, and uncompressed sidecar safety (`#743`). #768 serializes SQLite bootstrap and avoids check shard hit writes. [#771](../benchmarks/sqlite_startup_768.json) demonstrates fewer lock failures on interrupted startup only. Shared throughput remains open. |
 | **`shm_cache`** | [`crates/turbo-lean/src/shm_cache.rs`](../crates/turbo-lean/src/shm_cache.rs) | L4 | **`Candidate`** | Advisory shared-memory import-cone and digest cache; non-blocking (advisory `sync_all` removed in `#743`). Must always remain strictly advisory over `db` truth. |
 | **`zygote`** | [`crates/turbo-lean/src/zygote/`](../crates/turbo-lean/src/zygote/), [`crates/turbo-lean/src/zygote.rs`](../crates/turbo-lean/src/zygote.rs) | L4 | **`Candidate`** | Copy-on-Write (`fork`) multi-agent worker pool (`p5_cow_zygote_pool.json`: 73.4%–91.0% RAM savings, 14.86 ms p95 warm edit at N=8). Untrusted cut shard bwrap sandboxing (`#728`) remains open. |
 | **`check`** | [`crates/turbo-lean/src/check/`](../crates/turbo-lean/src/check/), [`crates/turbo-lean/src/check.rs`](../crates/turbo-lean/src/check.rs) | L4 | **`Stable`** | Single-file, single-declaration, directory, and `agent-step` checking with kernel statement-hash pinning and subgoal-cut implication verification (`#725`). |
@@ -100,7 +100,7 @@ Rather than attempting a monolithic whole-tool verification, `turbo-lean` will p
 | **Slice 2** | [`TL-07`](./OPEN_CHALLENGES.md#tl-07) *(or [`TL-02`](./OPEN_CHALLENGES.md#tl-02))* | **Verified CAS Materialization** *(or **Invalidation Closure**)* | Either (`TL-07`) prove atomic staging, BLAKE3 integrity binding, and `"local_unaudited"`/`"trusted"` non-interference during CAS materialization, or (`TL-02`) prove soundness and completeness of transitive dependency-cone invalidation and early cutoff. |
 | **Slice 3** | [`TL-16`](./OPEN_CHALLENGES.md#tl-16) / [`TL-17`](./OPEN_CHALLENGES.md#tl-17) | **Proved Kernel Primitive** | Certify core alternative-kernel primitives — WHNF/definitional equality reduction (`TL-16`) and sparse `.olean` binary decoding / constant-closure validation (`TL-17`) — grounded in upstream `leanprover/con-leche` without shadow namespaces. |
 
-**Implementation boundary at `c37b8c79`**
+**Implementation boundary at `5e011cb9`**
 
 - Slice 1. [#766 admission contract](../docs/specs/DAG_SCHEDULE_SPEC_CARD.md) proves uniqueness, coverage and dependency order in the Lean list model. Rust still extracts edges, checks coverage and calls the scalar gate per edge. Both weighted and fallback orders face validation. Dispatch readiness, Rust/Lean equivalence and measured speed remain outside that proof.
 - Slice 3. [#765](../lean/TurboLean/Checker/ClosedSubst.lean) proves `substFast_eq` and `inst0Fast_eq` against ConLeche. The [microbenchmark](../benchmarks/closed_subst_receipt.json) includes open and absent arguments. It cannot certify WHNF, DefEq, binary decoding or a deployed checker.
@@ -111,7 +111,7 @@ Rather than attempting a monolithic whole-tool verification, `turbo-lean` will p
 
 **Decision.** #761 recorded warm export savings and cold regressions (see [Program D](./ROADMAP.md#program-d--alternative-kernel-tl-16tl-20)). #764 (`3c729f5`) implemented the three mitigations below. Alien remains experimental. Keep standard replay authoritative on trusted paths.
 
-| #761 defect | Implementation at #768 | Trust and evidence still needed for G1 |
+| #761 defect | Implementation at #771 | Trust and evidence still needed for G1 |
 | --- | --- | --- |
 | B1 accepted nonempty NDJSON | [kernel.rs](../crates/turbo-lean/src/kernel.rs) authenticates the BLAKE3 content digest with HMAC-SHA256 under a key context covering exporter SHA-256, format, ordered search path, roots and closure. An absent export misses, an unsafe node key disables caching, and an existing export with missing or invalid manifest or changed bytes fails closed. Alien rechecks hits. | Trust the exporter, stable inputs during export and private node secret outside the workspace. Authentication proves integrity under those assumptions. It cannot establish exporter semantics. Test stale/swapped payloads and forged manifests. |
 | B2 chose the first file per path | The first search directory containing `Pkg/` or `Pkg.olean` owns the package. Missing requested roots and invalid entries fail closed. The digest covers sorted visible compiled paths and content, including unused modules. | Check resolution differentially against pinned Lean across shadowed packages, missing roots and non-UTF-8 paths. A conservative scan alone cannot prove equivalence. |

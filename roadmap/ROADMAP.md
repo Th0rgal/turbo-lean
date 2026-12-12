@@ -1,14 +1,14 @@
 # `turbo-lean` Strategic Roadmap (`roadmap/ROADMAP.md`)
 
-> **Canonical four-program roadmap through `c37b8c79` (#768).** Historical baseline `559cef1` (#761).
+> **Canonical four-program roadmap through `5e011cb9` (#771).** Historical baseline `559cef1` (#761).
 > **Companion Artifacts**: [`ARCHITECTURE_DECISIONS.md`](./ARCHITECTURE_DECISIONS.md) (5-layer architecture, subsystem stability, PR #761 `B1`–`B3`), [`OPEN_CHALLENGES.md`](./OPEN_CHALLENGES.md) (`TL-01`..`TL-20`), [`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json) (machine-readable scoreboard), and [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md) (`V1`–`V5`).
 > **Scope Note**: Native compiler/backend work (`LeanNative`, `LCNF → LNIR`, `lean-mlir`/`LNSym`/`sail-riscv-lean` bridges) lives in standalone [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
 
 ---
 
-## Current status through `c37b8c79`
+## Current status through `5e011cb9`
 
-#763 (`2558bb9`) published the #761 inventory below. Its statuses and the linked scoreboard describe that snapshot. The following update supersedes its present-tense assessments. **No performance or trust promotion follows from this update.**
+#763 (`2558bb9`) published the #761 inventory below. The scoreboard retains that baseline and adds later evidence by revision. The following update supersedes its present-tense assessments. **No performance or trust promotion follows from this update.**
 
 | Program | Merged on main | Decision |
 | --- | --- | --- |
@@ -17,12 +17,12 @@
 | C | #762 (`a12eab7`) retries transient 429/5xx on idempotent CAS requests. #764 (`3c729f5`) implements B1–B3 for Alien exports. | Retries provide no new trust. See [ADR-006](./ARCHITECTURE_DECISIONS.md#adr-006-pr-761-559cef1-blocking-correctness-obligations-b1b3) for residual G1 evidence and receipt compatibility. |
 | D | #765 (`f0fddb5`) proves closed-argument substitution equivalent to the ConLeche reference with fallback for open arguments. | [11 interleaved trials](../benchmarks/closed_subst_receipt.json) show structural equality, gains on repeated closed arguments and regressions on open or absent arguments. Integration, decoder and full checker results remain open. |
 
-### Open work at this snapshot
+### Evidence by revision
 
-- [#767 release ablation](https://github.com/Th0rgal/turbo-lean/pull/767#issuecomment-7655483923) compared `232cb82` with main. Six pairs on 187 modules gave **−4.97% full restore, +4.95% partial, +16.01% unchanged** wall time. Both compiled 40 modules. The selected 144-module subset reversed those signs. Only the six-module pilot had A/A controls. Timing checksums verified. Raw manifests were unavailable. No general restore win.
-- [#769 matched run](https://github.com/Th0rgal/turbo-lean/pull/769#issuecomment-7657234555) compared merge `d4b521b2` (head `e7e086dd`) with `c37b8c79`, both including #768. Six balanced rounds on Batteries `b4b25a38`, Lean 4.36, four workers, fast-local. Median paired wall changes were **−85.96% unchanged, −81.24% warm restore, −84.38% leaf edit** (40→4, 40→4, 41→5 compiled). Cold was inconclusive (−0.40%, three losses). All 84 manifests and 36 declaration probes agreed by state. No independent replay. Only main ran two extra unchanged controls before restore (median absolute A/A 1.76%). Repeat with symmetric history. Lake won cold, unchanged and edit and rebuilt all 187 after deletion. That rebuild cannot establish artifact-cache superiority.
-- [#770](https://github.com/Th0rgal/turbo-lean/pull/770) records the historical #761 failure. Shared Turbo failed valid slot 10 even serially and logged 16 SQLite locks. CoW pool latency does not measure successful concurrent verification.
-- [#771](https://github.com/Th0rgal/turbo-lean/pull/771) isolates #768. Two debug startup experiments with an existing empty `state.db` reduced lock errors from 69/320 and 88/320 to zero each. Fresh and warm controls saw none. The reconstructed release trace had zero locks but only **930/2,325** valid Turbo successes (policy refusals), versus Lake 300/300. The repaired slot 16 also failed policy, so rejection cannot establish proof sensitivity. N=16 shared and synchronized wall changes (−5.44%, +4.16%) fell inside respective absolute A/A medians (7.80%, 8.62%). Different trace, recovered aggregate, missing raw archive. No historical throughput comparison.
+- [Open #767 release ablation](https://github.com/Th0rgal/turbo-lean/pull/767#issuecomment-7655483923) compared `232cb82` with `c37b8c79`. Six pairs on 187 modules gave **−4.97% full restore, +4.95% partial, +16.01% unchanged** wall time. Both compiled 40 modules. The selected 144-module subset reversed those signs. Only the six-module pilot had A/A controls. Timing checksums verified. Raw manifests were unavailable. No general restore win.
+- [Open #769 matched run](https://github.com/Th0rgal/turbo-lean/pull/769#issuecomment-7657234555) compared merge `d4b521b2` (head `e7e086dd`) with `c37b8c79`, both including #768. Six balanced rounds on Batteries `b4b25a38`, Lean 4.36, four workers, fast-local. Median paired wall changes were **−85.96% unchanged, −81.24% warm restore, −84.38% leaf edit** (40→4, 40→4, 41→5 compiled). Cold was inconclusive (−0.40%, three losses). All 84 manifests and 36 declaration probes agreed by state. No independent replay. Only main ran two extra unchanged controls before restore (median absolute A/A 1.76%). Repeat with symmetric history. Lake won cold, unchanged and edit and rebuilt all 187 after deletion. That rebuild cannot establish artifact-cache superiority.
+- [Merged #770](../benchmarks/program_b_multi_agent_scaling.json) records the historical #761 failure. Shared Turbo failed valid slot 10 even serially and logged 16 SQLite locks. CoW pool latency does not measure successful concurrent verification.
+- [Merged #771](../benchmarks/sqlite_startup_768.json) isolates #768 (`d305284` → `c37b8c79`). Across two debug `status` runs (20 bursts × 16 processes per arm each), lock errors with a pre-existing zero-byte `state.db` fell from 69/320 and 88/320 to zero each. Fresh and warm controls saw none. The reconstructed release trace had zero locks but only **930/2,325** valid Turbo successes (policy refusals), versus Lake 300/300. The repaired slot 16 also failed policy, so rejection cannot establish proof sensitivity. N=16 shared and synchronized wall changes (−5.44%, +4.16%) fell inside respective absolute A/A medians (7.80%, 8.62%). The raw archive was unavailable and the trace differed from #770. No speedup or throughput conclusion.
 
 ### Measurement contract for new receipts
 
