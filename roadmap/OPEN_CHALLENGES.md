@@ -1,119 +1,298 @@
-# Open Challenges & Zero-TCB Accelerator Contributions (`roadmap/OPEN_CHALLENGES.md`)
+# Open Autoresearch Challenges (`roadmap/OPEN_CHALLENGES.md`)
 
-> **Scope**: Concrete, self-contained engineering and formal-verification challenges for external contributors, university research groups, and autonomous coding/proving agents. Every challenge aligns with [`GOALS.md`](./GOALS.md) (`G1`–`G5`) and is evaluated solely through the cheat-proof mechanical gates in [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md) (`V1`–`V5`) and `CONFORMANCE_SUITE.md` (`C1`–`C4`; removed from this repository in the `lean-native` split cleanup, `#665`). Native compiler/backend challenges (`A4`, `A5`, `B3`–`B5`) are developed in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
-
----
-
-## 1. Two Contribution Tracks: Zero-TCB Plugins vs. Core Verification
-
-`turbo-lean` separates **untrusted heuristic search** from **kernel-checked semantic truth**:
-
-| Track | What You Build | Build & Language Footprint | How `turbo-lean` Verifies Your Work |
-| :--- | :--- | :--- | :--- |
-| **Track A — Zero-TCB External Accelerators & LNIR Plugins** *(Fastest Entry)* | Out-of-process JSONL-stdio tactic accelerators, counterexample finders, subgoal-cut planners, `LNIR_WIRE_V1` superoptimizers, and `HardwareCostProfile` JSON profiles (`sdk/accelerator-template/` *(removed from this repository in the `lean-native` split cleanup, `#665`)*, `plugins/*.py`). | Any language (Python 3 stdlib, Rust, C++, Go, JAX/CUDA); **zero Lean 4 compiler build required** (`< 1 s` local validation via `python3 sdk/accelerator-template/validate.py` *(removed from this repository in the `lean-native` split cleanup, `#665`)*). | `SpeculativeGate`: every `rewritten_proof` replays in the Lean 4 kernel (`untrusted_accelerator_kernel_replay_sound`), every `counterexample_found` is checked on concrete witnesses, external `subgoal_cuts` (`sub_decl_source` theorem shards) surface as advisory `rewrite_suggestions` (`applied: false`) in `agent-step` today while built-in `CutFissionAccelerator` / `fission_theorem_have_blocks` replays on `ZygoteWorker`, and every `LNIR` candidate must pass `verifyOptPluginGate` (`SymbolicTV` + 64-state `evalCode` + non-increasing scalar cost). Timeout or invalid output falls back cleanly (`untrusted_accelerator_timeout_fallback`, `untrusted_opt_plugin_reject_fallback`). |
-| **Track B — Core Formal Verification & Compiler Sovereignty** | Verified kernel integration (`con-leche`), elaboration de-trusting (`HeaderPin`, CAS `Expr` replay), `LCNF → LNIR` lowering, Target-IR roundtrips/lowering, upstream ISA/IR bisimulation (`lean-mlir`, `LNSym`, `sail-riscv-lean`), and 3-way differential conformance (`C1`–`C4`). | Lean 4 (`v4.36.0`) + Rust (`crates/turbo-lean/`). | Full Contract `V1`–`V5` gate: `0 sorryAx`, `0 native_decide`, `0 trustCompiler`, `audit-spec --policy strict-proofs`, `check_shadow_semantics.lean`, mutant kills, and 3-way `lean -c` / `evalCode` / native ASan conformance. |
-
-To start immediately on **Track A** without building Lean 4, inspect the reference plugins in [`plugins/`](../plugins/) *(the `LNIR` optimizer plugin SDK `sdk/accelerator-template/` was removed from this repository in the `lean-native` split cleanup, `#665`)*.
+> **Canonical Challenge Registry**: 20 independently executable autoresearch and formal-verification challenges (`TL-01`..`TL-20`) aligned with the 4-Program Strategic Roadmap ([`ROADMAP.md`](./ROADMAP.md)), Architecture Decisions ([`ARCHITECTURE_DECISIONS.md`](./ARCHITECTURE_DECISIONS.md)), Validation Contracts ([`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md)), and machine-readable scoreboard ([`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json)).
+> **Repository Boundary**: Native compiler/backend challenges (legacy `A4`, `A5`, `B3`–`B5`) live in standalone [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
 
 ---
 
-## 2. Track A Challenges — Zero-TCB External Accelerators (`SpeculativeGate`)
+## Index (`TL-01`..`TL-20`)
 
-External tactic plugins connect via out-of-process JSONL-stdio plugins ([`plugins/`](../plugins/)) replayed through `turbo-lean agent-step` / `ZygoteWorker`, and external `LNIR` superoptimizers connect via `runExternalOptPlugin` *(removed from this repository in the `lean-native` split cleanup, `#665`)*. Because `SpeculativeGate` and `verifyOptPluginGate` reject unsound proposals fail-closed in the Lean 4 kernel, **bugs, crashes, or hallucinations in an external plugin cannot compromise soundness**.
-
-### Challenge A1: Domain-Specific Tactic & Proof-Distillation Accelerators (`rewritten_proof`)
-- **Goal Alignment**: `G2` (Cold-path elaboration speedup & zero-dependency proof distillation).
-- **Problem**: General tactics (`simp`, `aesop`, `omega`, `ring`, `bv_decide`) often spend hundreds of milliseconds searching `DiscrTree` or `MetaM` state when a domain-aware external solver (SAT/SMT, Gröbner basis, linear/integer programming, or corpus retrieval over `available_constants`) can emit a minimal `simp only [...]`, `decide`, `bv_decide`, or explicit Farkas/cofactor proof script in `< 10 ms`.
-- **Entrypoints**: [`plugins/verity_yul_plugin.py`](../plugins/verity_yul_plugin.py), [`plugins/riscv_yukon_plugin.py`](../plugins/riscv_yukon_plugin.py), [`plugins/snark_llvm_superopt_plugin.py`](../plugins/snark_llvm_superopt_plugin.py), [`crates/turbo-lean/src/mcp.rs`](../crates/turbo-lean/src/mcp.rs).
-- **Mechanical Acceptance Gate**:
-  1. Passes `python3 sdk/accelerator-template/validate.py` *(removed from this repository in the `lean-native` split cleanup, `#665`)* (schema, budget/timeout, malformed-input, and abstention checks).
-  2. Replays with `0 sorryAx` and pinned kernel statement hashes under `turbo-lean agent-step` / `turbo-lean pr-verify --mode untrusted --disallow-statement-changes`.
-  3. Achieves a reproducible $\ge 1.0\%$ end-to-end warm/cold check geomean improvement on a target Lean 4 benchmark corpus (`AGENTS.md` Rule 7 Amdahl ratchet).
-
-### Challenge A2: Fast Counterexample & Missing-Hypothesis Synthesizers (`counterexample_found`)
-- **Goal Alignment**: `G2` & `G5` (Sub-millisecond false-conjecture refutation and hypothesis repair).
-- **Problem**: Autonomous proof agents waste large token and elaboration budgets attempting to prove false intermediate lemmas (`SpecTooStrong` or `CandidateBug`). External randomized/SIMD/GPU/SMT solvers can refute false `BitVec`, `UInt256`, modular-arithmetic, array-indexing, or RISC-V step-budget goals in `< 5 ms` and propose a tight missing hypothesis (`suggested_hypothesis`).
-- **Entrypoints**: [`plugins/`](../plugins/), [`crates/turbo-lean/src/fast_check.rs`](../crates/turbo-lean/src/fast_check.rs), `CounterexampleTriageInput` in [`lean/TurboLean/Spec.lean`](../lean/TurboLean/Spec.lean).
-- **Mechanical Acceptance Gate**:
-  1. Emits valid `counterexample_found` JSONL certificates with concrete witness assignments within `budget_ms`.
-  2. Zero false refutations on true theorems in the conformance corpus (`witness_refutes_forall` / concrete evaluation gate).
-  3. Suggests non-vacuous hypotheses (`turbo-lean audit-spec` reports `vacuous_specs == 0`).
-
-### Challenge A3: Subgoal-Cut & Lemma-Fission Planners (`subgoal_cuts`)
-- **Goal Alignment**: `G2` (Parallel `ZygoteFork` proof checking & cut fission).
-- **Problem**: Long monolithic tactic blocks serialize elaboration. Today, `splitter::fission_theorem_have_blocks` emits standalone, self-contained `sub_decl_source` theorem shard strings (`theorem <decl_name> <binders><promoted_hyps> : <cut_ty_or_goal> := <rhs>`) replayed in parallel on `ZygoteWorker` by `check.rs`, whereas external JSONL-stdio subgoal-cut planners ([`plugins/`](../plugins/)) surface candidate cuts that must pass full Lean 4 kernel implication-chain and outer-signature verification (`0 sorryAx`, `--disallow-statement-changes`).
-- **Entrypoints**: `fission_theorem_have_blocks` in [`crates/turbo-lean/src/splitter.rs`](../crates/turbo-lean/src/splitter.rs), [`crates/turbo-lean/src/check.rs`](../crates/turbo-lean/src/check.rs), [`crates/turbo-lean/src/fast_check.rs`](../crates/turbo-lean/src/fast_check.rs), `canSafelyFissionHavePrologue` in [`lean/TurboLean/PolicyGates.lean`](../lean/TurboLean/PolicyGates.lean).
-- **Mechanical Acceptance Gate**:
-  1. External planner emits $\ge 2$ standalone `sub_decl_source` theorem shard strings (`theorem <decl_name> ... := ...`, `0 sorryAx`) matching `CutFissionAccelerator`, validated offline via `python3 sdk/accelerator-template/validate.py` *(removed from this repository in the `lean-native` split cleanup, `#665`)* and replaying cleanly through the Lean 4 kernel with promoted hypotheses discharging the original theorem signature.
-  2. For the Track A/B host-integration bridge: untrusted external `SubgoalCuts` pass sound implication-chain + outer-signature verification in `check.rs` (`0 sorryAx`, `disallow-statement-changes`) and achieve a measurable wall-clock reduction on multi-hundred-line tactic proofs under `ZygoteFork` / `ZygoteWorker`.
-
-### Challenge A4: Out-of-Process `LNIR_WIRE_V1` Superoptimizers & E-Graph / SMT Synthesizers
-- **Goal Alignment**: `G3.2` & `G4` (Translation-validated `LNIR → LNIR` optimization).
-- **Problem**: External e-graph engines (`egg`/`egglog`), stochastic MCMC/evolutionary search (`superopt-evolve`), or `BitVec` SMT synthesizers can optimize `LNIRDecl` bodies serialized in the lossless `LNIR_WIRE_V1|` token format (`LeanNative/IR/Codec.lean`) across `x86_64`, `arm64`, `cuda_ptx`, and `apple_metal` without touching the Lean compiler TCB.
-- **Entrypoints** *(removed from this repository in the `lean-native` split cleanup, `#665`)*: `runExternalOptPlugin` / `verifyOptPluginGate` (`lean/LeanNative/Transform/Plugins.lean`), `LNIRModule.toWire` / `LNIRModule.fromWire?` (`lean/LeanNative/IR/Codec.lean`), and `sdk/accelerator-template/`.
-- **Mechanical Acceptance Gate**:
-  1. Candidate `LNIR_WIRE_V1|` round-trips losslessly through `LNIRModule.fromWire?` with identical parameter `(id, ty)` signature and `retTy`.
-  2. Passes `verifyOptPluginGate` (`validateTranslationDecl src cand 64`: UB refinement, return domain, poison refinement, normalized symbolic return value, 64-state `evalCode` equivalence, memory write refinement, and `declScalarCost target cand <= declScalarCost target src`).
-  3. Adversarial/unsound rewrites are deterministically rejected (`adversarialRejected == true` in `lean-native-core plugins --json`).
-  4. Demonstrates a reproducible native throughput improvement on `python3 scripts/bench_rust_parity.py --trials 7` (`docs/BENCH_RUST_PARITY.md`) *(both removed from this repository in the `lean-native` split cleanup, `#665`)* while keeping all 128-seed parity checksums bit-exact.
-
-### Challenge A5: Calibrated Hardware Cost Profiles (`HardwareCostProfile`)
-- **Goal Alignment**: `G3.2` & `G4` (Target-accurate cost ranking without TCB expansion).
-- **Problem**: `HardwareCostProfile` (`lean/LeanNative/Transform/Superopt.lean`) ranks candidate `LNIR` rewrites for `x86_64`, `arm64`, `cuda_ptx`, and `apple_metal`. Because cost profiles only rank candidates that independently pass `fastCheckScalarEquiv` + `symCheckScalarEquiv` (`Law 1`), tuning profiles for Zen 5, Neoverse V2, Apple M3/M4, or NVIDIA Hopper/Blackwell is 100% zero-TCB.
-- **Entrypoints** *(removed from this repository in the `lean-native` split cleanup, `#665`)*: `HardwareCostProfile` (`lean/LeanNative/Transform/Superopt.lean`), `CostAutotuneCLI.lean` (`lean/LeanNative/Driver/CostAutotuneCLI.lean`), and `docs/BENCH_RUST_PARITY.md`.
-- **Mechanical Acceptance Gate**:
-  1. Zero `validate-tv` or 128-seed `PARITY_HASH` regressions.
-  2. Measurable geomean speedup ($\ge 1.0\%$, $\text{CV} \le 3.0\%$) on target hardware via `python3 scripts/bench_rust_parity.py --trials 7` *(removed from this repository in the `lean-native` split cleanup, `#665`)*.
+| ID | Ver | Program | Title | Certified Slice / Gate |
+| :--- | :--- | :--- | :--- | :--- |
+| [`TL-01`](#tl-01) | `v1.0` | **A: Build & Elaboration** | Cold Whole-Package Build Parity & Worker Scheduling | Gate `G3` |
+| [`TL-02`](#tl-02) | `v1.0` | **A: Build & Elaboration** | Exact Dependency-Cone Invalidation Closure & Early Cutoff | **Slice 2 (alt)** / `G7` |
+| [`TL-03`](#tl-03) | `v1.0` | **A: Build & Elaboration** | Zero-Redundant-`statx` Freshness & Import-Cone Cache | Gate `G2`, `G3` |
+| [`TL-04`](#tl-04) | `v1.0` | **A: Build & Elaboration** | Certified DAG Scheduler & Critical-Path Work Stealing | **Slice 1** / `G7` |
+| [`TL-05`](#tl-05) | `v1.0` | **A: Build & Elaboration** | Warm Clean-Worktree Materialization Floor (`0.93 s → <= 0.25 s`) | Gate `G3` |
+| [`TL-06`](#tl-06) | `v1.0` | **A: Build & Elaboration** | Cold Elaboration Distillation & Zero-TCB Tactic Accelerators | Legacy `A1`/`B2`/`T-A1` |
+| [`TL-07`](#tl-07) | `v1.0` | **A: Build & Elaboration** | Verified CAS Materialization, TLCP v1 Shards & Atomic Publish | **Slice 2** / `G7` |
+| [`TL-08`](#tl-08) | `v1.0` | **B: Multi-Agent Dev** | Shared-RAM CoW Zygote Pool Scaling (`N=8 → N=16..32`) | Gate `G4` |
+| [`TL-09`](#tl-09) | `v1.0` | **B: Multi-Agent Dev** | Sandboxed Untrusted Subgoal-Cut Fission (`bwrap`, `#728`) | Gate `G4` / Legacy `A3` |
+| [`TL-10`](#tl-10) | `v1.0` | **B: Multi-Agent Dev** | Fast Counterexample & Missing-Hypothesis Synthesis | Legacy `A2` |
+| [`TL-11`](#tl-11) | `v1.0` | **B: Multi-Agent Dev** | Structural Proof-State Diff & Token-Minimal MCP Compaction | Program B |
+| [`TL-12`](#tl-12) | `v1.0` | **C: Verification & `lean.ci`** | PR #761 Blocking Obligations Closure (`B1`, `B2`, `B3`) | **Gate `G1` (Blocking)** |
+| [`TL-13`](#tl-13) | `v1.0` | **C: Verification & `lean.ci`** | Pure Policy Trait Extraction & Structural `PolicyGates` | **Gate `G2`** |
+| [`TL-14`](#tl-14) | `v1.0` | **C: Verification & `lean.ci`** | Audited Cold Build & `ci-verify` Parallel Replay Overhead | Gate `G5` |
+| [`TL-15`](#tl-15) | `v1.0` | **C: Verification & `lean.ci`** | Delta `tlpack` CI Sync & Transitive `@[csimp]` Attestation | Gate `G5` |
+| [`TL-16`](#tl-16) | `v1.0` | **D: Alternative Kernel** | Proved Kernel Primitive — WHNF / DefEq & Universe Reduction | **Slice 3a** / `G7` |
+| [`TL-17`](#tl-17) | `v1.0` | **D: Alternative Kernel** | Proved Kernel Primitive — Sparse `.olean` Decoder & Closure | **Slice 3b** / `G7` |
+| [`TL-18`](#tl-18) | `v1.0` | **D: Alternative Kernel** | Direct `.olean` Ingestion for `tani/alien` (Eliminate Cold Export Tax) | Gate `G6` |
+| [`TL-19`](#tl-19) | `v1.0` | **D: Alternative Kernel** | Live `con-leche` Runtime Integration & Toolchain Matrix | Gate `G6` / Legacy `B1` |
+| [`TL-20`](#tl-20) | `v1.0` | **D: Alternative Kernel** | Differential Kernel Fuzzing & Dual-Auditor Lockstep Overhead | Gate `G6` |
 
 ---
 
-## 3. Track B Challenges — Core Formal Verification & Compiler Sovereignty (`G1`–`G5`)
+## Program A — Build & Elaboration (`TL-01`..`TL-07`)
 
-Every Track B contribution must obey **Rule 8 (Zero Shadow-Namespace / Zero-Stubbing)** in [`AGENTS.md`](../AGENTS.md) and **Contracts `V1`–`V5`** in [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md). Never introduce local toy namespaces (`namespace ConLeche`, `namespace LeanMLIR`, `namespace LNSym`) to satisfy a signature; missing upstream dependencies must be Vendored/Pinned honestly or escalated as `BLOCKED_MISSING_DEPENDENCY`.
+### `TL-01`
+- **ID & Version**: `TL-01` (`v1.0`) — **Cold Whole-Package Build Parity & Worker Scheduling**
+- **Observable Contract**: `turbo-lean build` produces bit-equivalent `.olean`/`.ilean` outputs to `lake build`, keeps `"local_unaudited"` CAS isolated from `"trusted"` CAS (`0` HMAC stamps, `0` trusted writes), and never exceeds host RAM bounds.
+- **Frozen Semantic Dependencies**: `lean/lean-toolchain` (`v4.35.0` Batteries / `v4.36.0` repo), `crates/turbo-lean/src/db.rs` CAS isolation boundary, `scripts/bench_cold_build_vs_lake.py` harness.
+- **Reference Baseline**: `lake_default` cold build on 189-module `Batteries` (`24.06 s`, `92.8 s` CPU, `652 MiB` RSS, `-j4`, N=5 Latin-square).
+- **Candidate Scope**: `crates/turbo-lean/src/module_builder/dag.rs`, `crates/turbo-lean/src/lake_build/build.rs`, worker thread/process scheduling and `LEAN_NUM_THREADS` sizing.
+- **Verification Gate**: `cargo test --locked --bin turbo-lean`, `python3 scripts/bench_cold_build_vs_lake.py --check`, zero CAS boundary regressions.
+- **Workloads & Metrics**: `cold` Batteries 189-mod wall-clock median (s), total CPU (s), peak RSS (MiB) at `N = 5` interleaved trials.
+- **Promotion Criteria**: Fast-local `cold_build <= 23.6 s` (`<= 0.98×` `lake_default`) with peak RSS `<= 700 MiB` and `CV <= 3.0%` (Gate `G3`).
+- **Current Champion & Prior Negative Results**: Champion `456d55e` (`#751`, `25.13 s`, `0.96×` `lake_default`, `652 MiB` RSS; [`p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: pre-`#744` 24-module audit hold serialized cold builds to `36.84 s` (`1,578 MiB` RSS).
 
-### Challenge B1 (`G1` / Milestone `M2`): Vendored `con-leche` Zero-Copy `.olean` Bridge & Transitive `csimp` Attestation
-- **Problem**: `--kernel <auto|standard|con-leche|both>` and `VerificationReceipt` (`schema_version = 2`) are landed, and [`verification/con-leche-bridge/`](../verification/con-leche-bridge/) pins upstream [`leanprover/con-leche`](https://github.com/leanprover/con-leche) (`501589f5680d9599dee1bcef30a420bc8924c490`, `leanprover/lean4:v4.35.0`) with 31 kernel-verified soundness theorems (`0 sorryAx`, `0` nonstandard axioms) covering `checkDecls`/`streamEnv` set-theoretic model existence, `Empty`/`False`/`Eq` denotational soundness, `prepareD`/`preparePrelude` permutation & pass-through, `.olean` sparse region decoding (`frontierExpr`/`sparseNameP`/`sparseExprP`/`sparseEntry`), deferred theorem-value `fillDecl`/`buildIndex_fill`/`readOleans_filled` closure invariants, arena exit codes (`1`/`2`/`3` vs. `0`), and `turbo-lean`'s exact `--verified --jobs=<n> --olean --search-path=<sp> [--constant=<c>...] -- <roots...>` and NDJSON `runArgs` invocations, while `lean/TurboLean/ConLeche.lean` still verifies a self-contained model. Remaining frontiers include wiring official `con-leche` (+ [`digama0/lean4lean`](https://github.com/digama0/lean4lean) corner cases) directly into `turbo-lean`'s runtime `--kernel con-leche` path over real mmap'd `.olean` / `ConstantInfo` shards for compatible `lean-toolchain`s, plus Stage B transitive compiled-import `@[csimp]` auditing bound into cache keys and `VerificationReceipt`.
-- **Entrypoints**: [`verification/con-leche-bridge/`](../verification/con-leche-bridge/), [`scripts/check_con_leche_bridge_sync.py`](../scripts/check_con_leche_bridge_sync.py), [`lean/TurboLean/ConLeche.lean`](../lean/TurboLean/ConLeche.lean), [`crates/turbo-lean/src/kernel.rs`](../crates/turbo-lean/src/kernel.rs), [`scripts/test_kernel_gate_audit.py`](../scripts/test_kernel_gate_audit.py).
-- **Mechanical Gate**: Discharges `olean_mmap_bridge_sound` and `con_leche_verify_decl_sound` (`Contract V4 M2`) over real `.olean` shards, keeps `scripts/check_con_leche_bridge_sync.py` (`>= 31` unique `bridgedTheorems.Nodup` theorems, `0 sorryAx`) green, passes `scripts/test_kernel_gate_audit.py` and `scripts/test_p0_trust_boundary.py` *(the latter removed from this repository in the `lean-native` split cleanup, `#665`)*, and fails closed on incompatible toolchains.
+### `TL-02`
+- **ID & Version**: `TL-02` (`v1.0`) — **Exact Dependency-Cone Invalidation Closure & Early Cutoff** *(Certified Vertical Slice 2 candidate)*
+- **Observable Contract**: For any source/config/toolchain edit set `E`, the computed rebuild set `R(E)` contains every module whose elaborated `.olean` or transitive interface hash can change, and skips downstream modules when interface hashes are unchanged (early cutoff).
+- **Frozen Semantic Dependencies**: `lean/TurboLean/Spec.lean` interface-hash invariants, `crates/turbo-lean/tests/pillar1_module_early_cutoff.rs`.
+- **Reference Baseline**: Full transitive reverse-dependency closure from `lake` (`large_rebuild_touch_foundational`: `10.28 s` on `lake_default`).
+- **Candidate Scope**: `crates/turbo-lean/src/module_builder/dep_cone.rs`, `crates/turbo-lean/src/lake_build/impact.rs`, and structural Lean proof module in `lean/TurboLean/Proofs/`.
+- **Verification Gate**: `cargo test --locked --test pillar1_module_early_cutoff`, `audit-spec --policy strict-proofs`, `0 sorryAx`, differential check against full cold rebuild on randomized edit graphs.
+- **Workloads & Metrics**: `incremental` Batteries foundational-touch wall-clock (s), false-skip rate (must be `0`), unnecessary-rebuild count.
+- **Promotion Criteria**: Machine-checked soundness proof of invalidation closure (`0` false skips across 1,000+ random DAG edits) and `>= 6.0×` speedup vs `lake_default` (`<= 1.70 s`).
+- **Current Champion & Prior Negative Results**: Champion `#751`/`#758` (`1.80 s` fast-local / `5.72×` faster than `lake_default`, `74.6%` CAS hit rate; [`p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: pruning cones with unimported manifest deps caused false cache misses (fixed in `#758`).
 
-### Challenge B2 (`G2` / Milestone `M3`): `HeaderPin` Surface-vs-Kernel Matcher & `LNIR_EXPR_V1` CAS Proof Replay
-- **Problem**: Macro expansion, custom elaborators, and implicit binder shadowing in `Lean.Elab` can subtly alter a human-written theorem statement, and cold `MetaM` elaboration dominates build latency. We need (1) structural surface-AST round-trip verification against `ConstantInfo.type` (`pp.all = true`, `pp.universes = true`, `pp.explicit = true`, `shadowedBindersCount == 0`) and (2) distilled kernel `Expr` replay from `TurboStore` bypassing `Lean.Elab` on warm hits.
-- **Entrypoints**: [`lean/TurboLean/ElabAudit.lean`](../lean/TurboLean/ElabAudit.lean), [`lean/TurboLean/StatementHash.lean`](../lean/TurboLean/StatementHash.lean), [`crates/turbo-lean/src/audit_spec.rs`](../crates/turbo-lean/src/audit_spec.rs).
-- **Mechanical Gate**: Discharges `header_pin_prevents_statement_spoofing` and `cas_proof_replay_sound` (`Contract V4 M3`; both are discharged in `#452`, stated over the in-repo `ConLeche` model types — `ElabAudit.lean:263,318` — so the kernel-backed `ConstantInfo` version remains), kills $\ge 3$ macro-spoofing / binder-shadowing mutants, and passes `audit-spec --policy strict-proofs`.
+### `TL-03`
+- **ID & Version**: `TL-03` (`v1.0`) — **Zero-Redundant-`statx` Freshness & Import-Cone Cache**
+- **Observable Contract**: Freshness classification (`Fresh` vs `Stale`) is observationally identical to uncached SHA/BLAKE3 re-hashing of all source and `.olean` dependencies; `shm_cache` remains strictly advisory and safe under concurrent writers/crashes.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/db.rs` digest definitions, `scripts/bench_build_loop.py`.
+- **Reference Baseline**: Uncached freshness scan (`2d3e4a97`: `build_noop_leannative` `438.67 ms`, `check_warm_heavy` `436.38 ms`, `14,218` `statx+readlink` syscalls).
+- **Candidate Scope**: `crates/turbo-lean/src/module_builder/freshness.rs`, `crates/turbo-lean/src/lake_build/freshness.rs`, `crates/turbo-lean/src/shm_cache.rs` (after `TL-13` policy trait extraction).
+- **Verification Gate**: Same-epoch uncached-vs-cached exact output parity, `strace` syscall count regression test, `cargo test --locked --bin turbo-lean`.
+- **Workloads & Metrics**: `warm` no-op build (ms), `warm` heavy check (ms), `cold` check (ms), `statx+readlink` count, `max_opens_per_project_lean`.
+- **Promotion Criteria**: `build_noop <= 40 ms`, `max_opens_per_project_lean <= 1` per invocation, `0` stale-read bugs under mtime-preserving/atomic-rename fault injection.
+- **Current Champion & Prior Negative Results**: Champion `p4_h3` (`build_noop` `60.66 ms` / `7.23×`, `check_warm_heavy` `114.09 ms` / `3.82×`, `cold_path` `-13.65%`; [`p4_h3_import_cone_cache.json`](../benchmarks/p4_h3_import_cone_cache.json)). Prior negative result: advisory `shm_cache` `sync_all` added multi-second warm stalls (removed in `#743`).
 
-### Challenge B3 (`G3.1` & `G3.2` / Milestone `M4`): Broader Verified `LCNF → LNIR` Coverage & Full LLVM Heap Codegen
-- **Problem**: `RealLCNFBridge` is proved on scalars, flat tuples, and bounded Stage-1D constructors/ADTs, while `compile-llvm` intentionally fails closed on heap-ADT operations. Open frontiers include general recursive `LCNF` functions, closures / partial applications (`pap` / higher-order `.fvar` calls), `letrec`, signed `Int8/16/32/64`, full `HeapObj` LLVM emission, and grounding `LCNF` evaluation in upstream `digama0/lean4lean`.
-- **Entrypoints** *(removed from this repository in the `lean-native` split cleanup, `#665`)*: `lean/LeanNative/IR/Bridge.lean` (`<= 350 LOC` gate), `lean/LeanNative/Frontend/`, `lean/LeanNative/Semantics/Eval.lean`, and `docs/HEAPOBJ_CONTRACT.md`.
-- **Mechanical Gate**: Preserves `Bridge.lean <= 350 LOC`, `54/54 PASS` in `HeapObjContract.lean`, `0` shadow semantics (`scripts/check_shadow_semantics.lean`), `0 sorryAx` in `AxiomAudit.lean`, and passes 3-way ASan conformance (`live_objects == 0`) on newly supported `LCNF` constructs.
+### `TL-04`
+- **ID & Version**: `TL-04` (`v1.0`) — **Certified DAG Scheduler & Critical-Path Work Stealing** *(Certified Vertical Slice 1)*
+- **Observable Contract**: Given an acyclic module dependency graph `G = (V, E)` and worker budget `W`, the scheduler executes every node `v ∈ V` exactly once, strictly after all `u ∈ deps(v)` have completed, terminates without deadlock, and respects memory/thread caps.
+- **Frozen Semantic Dependencies**: Structural DAG specification in `lean/TurboLean/PolicyGates.lean` / `lean/TurboLean/Spec.lean` (replacing boolean-proxy `verifyDagScheduleStep`), `crates/turbo-lean/src/module_builder/host_effects.rs`.
+- **Reference Baseline**: Current `module_builder/dag.rs` priority queue scheduler (`25.13 s` cold Batteries, `36.84 s` audited).
+- **Candidate Scope**: Pure `DagSchedulerPolicy` trait extracted from `crates/turbo-lean/src/module_builder/dag.rs` plus Lean soundness proofs in `lean/TurboLean/Proofs/`.
+- **Verification Gate**: `0 sorryAx`, `audit-spec --policy strict-proofs`, mutant-kill test on cycle/premature-dispatch bugs, differential schedule-trace check on Batteries & `TurboLean` DAGs.
+- **Workloads & Metrics**: `cold` & `audited` Batteries critical-path makespan (s), worker idle fraction (%), peak RSS (MiB).
+- **Promotion Criteria**: Proved topological soundness + deadlock freedom over structural graphs (Gate `G7`) and `>= 3%` makespan reduction on `cold` or `audited` Batteries without RSS regression.
+- **Current Champion & Prior Negative Results**: Champion `#744` (removed 24-mod audit hold + `LEAN_NUM_THREADS` cap; `25.13 s` fast-local / `36.84 s` audited). Prior negative result: unbounded per-worker Lean thread pools caused RSS spikes and scheduler thrashing.
 
-### Challenge B4 (`G3.3` & `G4` / Milestone `M5`): Unified Proved AST-to-Text Emission & Upstream ISA/IR Bridges
-- **Problem**:
-  1. **Unified AST Pretty-Printing**: Covered PTX scalars, Metal kernels, and the 22-op StableHLO fragment already share typed AST printers and roundtrip proofs (`parse ∘ pp = some`), while standalone string emission paths remain in `Backend/LLVM.lean` (separate from `LLVMEmitVerify`), `Backend/MLIRGPU.lean` (`StableHLOOp.dynamicSlice`/`reduce`), `Backend/Metal.lean`, `Backend/Hybrid.lean`, non-scalar PTX atomic reductions (`dotProduct`), and `Driver/CoreCLI.lean` (`<= 1,000 LOC` gate).
-  2. **Upstream Semantics Bridges** *(maintained in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))*: Extend `verification/lean-mlir-bridge/` (`opencompl/lean-mlir` `LLVM.IntW` & `InstCombine.Op.denote` `add`/`sub`/`mul`/`and`/`or`/`xor`/`shl`/`lshr`/`ashr`/`icmp`/`select`/`zext`/`sext`/`trunc` poison-refinement bisimulation, `udiv`/`urem`/`sdiv`/`srem` UB-vs-poison boundary specs including `i1` all-ones overflow, and compositional `StraightLineBisim` SSA sequence & memory/globals frame invariance, plus `inttoptr`/`ptrtoint` integer pointer casts, inbounds scalar `getelementptr`, aligned `atomicrmw` bisimulation & memory frame laws, integer and pointer (`.ptr as_`) linear-memory `.load`/`.store` operational bisimulation with full pointer-fault/`accessCheck` UB characterization, stack `.alloca` allocation/alignment/disjoint-memory frame laws, store-to-load and `alloca → store → load` sequence roundtrips, poison-value store tainting and disjoint-memory frame laws; 86 kernel-verified theorems), `verification/lnsym-bridge/` (`leanprover/LNSym` ARM64 NEON `PMULL`/`PMULL2`/`EOR`/`EXT` instruction & 28-instruction `Arm.run` bisimulation, $\mathbb{F}_{2^{128}} \cong \mathbb{F}_2[x]/(x^{128}+x^7+x^2+x+1)$ modular reduction soundness & commutative ring laws, multi-lane additive NTT butterfly slice bisimulation, and SHA-512 / AES-SBOX / Rcon / GCM FIPS 180-4, FIPS 197 & SP 800-38D constant certification + `K0` butterfly twiddle; 50 kernel-verified theorems), and `verification/sail-riscv-bridge/` (`opencompl/sail-riscv-lean` RV64 architectural register/PC/`PcAccess`, RV64I base + `*W` ALU/shift/`LUI`/`AUIPC`/branch/`JAL`/`JALR`, full RV64M + `*W` `DIV`/`DIVU`/`REM`/`REMU`/`MUL`/`MULH`/`MULHSU`/`MULHU`/`MULW`/`DIVW`/`DIVUW`/`REMW`/`REMUW`, `Zba`/`Zbb`/`Zbc`/`Zbs` bit-manipulation, RV64I `LOAD`/`STORE` `LB`/`LBU`/`LH`/`LHU`/`LW`/`LWU`/`LD`/`SB`/`SH`/`SW`/`SD` flat-RAM + store-then-load roundtrip, `RVC` `Zca`/`Zcb`/RV64C compressed `C_*`, `Zaamo`/`Zacas`/`Zalrsc` atomics & reservation-parameterized LR/SC, `Zicsr`/privileged-mode checks, `Sv39`/`Sv48` virtual-memory PTE/SATP/TLB + multi-level `pt_walk`/`translate`/`translateAddr` page-table walk & hardware `Svadu` A/D updates, `MRET`/`SRET`/trap-delegation/`trap_handler`/interrupt dispatch, and RV64F/D/Zfinx IEEE-754 full-width 64-bit NaN-boxing + upstream `flenbits = BitVec 8` `.f0..f31` & lossless `Zfinx` `x`-register `FLW`/`FSW`/`FLD`/`FSD`/`C_FL*`/`C_FS*`/`FMV.*`/`FCLASS.*`/`FSGNJ*`/`FMIN.*`/`FMAX.*` bisimulation; 122 kernel-verified theorems) to SoftFloat-backed RV64F/D arithmetic (`FADD`/`FSUB`/`FMUL`/`FDIV`/`FSQRT`/`FMADD`/conversions) and vector (`RVV`) / hypervisor (`H`) extensions.
-- **Entrypoints** *(in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))*: `lean/LeanNative/Backend/`, `verification/{lean-mlir-bridge,lnsym-bridge,sail-riscv-bridge}/`, and `scripts/check_{lean_mlir,lnsym,sail_riscv}_bridge_sync.py`.
-- **Mechanical Gate**: Kernel-proved `parse ∘ pp = some` + canonical injectivity on newly covered constructors, $\Delta\text{LOC} \le 0$ on legacy string emitters (no string-relocation gaming per Rule 8), active emitter mutants `M1`–`M10` killed (`python3 scripts/emitter_mutants.py --unit-tests`), and `check_lean_mlir_bridge_sync.py` / `check_lnsym_bridge_sync.py` / `check_sail_riscv_bridge_sync.py` green with `0 sorryAx` and `0 bv_decide`.
+### `TL-05`
+- **ID & Version**: `TL-05` (`v1.0`) — **Warm Clean-Worktree Materialization Floor**
+- **Observable Contract**: Restoring a clean worktree from warm CAS produces bit-identical `.lake/build/` artifacts with full BLAKE3 integrity guarantee and preserves `db.rs`'s `is_non_package_lake_build_path` symlink/traversal boundary.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/db.rs` security boundary, `crates/turbo-lean/tests/cache_sync_and_protected_paths.rs`.
+- **Reference Baseline**: `lake_artifact_cache` (`0.12 s`, `117 MiB` RSS — hardlinks without BLAKE3 re-verification) vs `turbo-lean build` (`0.93 s`, `85 MiB` RSS — copies + BLAKE3-verifies ~122 MiB).
+- **Candidate Scope**: `crates/turbo-lean/src/db.rs`, `crates/turbo-lean/src/module_builder/publish.rs` (safe reflink/`copy_file_range`, parallel I/O, or read-only immutable CAS hardlink modes with verified provenance).
+- **Verification Gate**: `cargo test --locked --test cache_sync_and_protected_paths`, tamper-detection test (mutated CAS blob must fail closed), `bench_cold_build_vs_lake.py --check`.
+- **Workloads & Metrics**: `warm` `clean_worktree_warm_cas` and `large_rebuild_revert_warm_cas` wall-clock median (s) and peak RSS (MiB) on Batteries 189-mod.
+- **Promotion Criteria**: `clean_worktree_warm_cas <= 0.25 s` and `large_rebuild_revert_warm_cas <= 0.20 s` while preserving 100% tamper detection (Gate `G3`).
+- **Current Champion & Prior Negative Results**: Champion `#743`/`#751` (`0.93 s` clean warm, `0.60 s` revert warm, `85 MiB` RSS; [`p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json)). Prior negative result: rewriting + `fsync`ing every uncompressed sidecar blob caused `27.6 s` warm regressions (fixed in `#743`).
 
-### Challenge B5 (`G5` / Tiers `C1`–`C4`): Ecosystem 3-Way Differential Conformance & 10,000-Seed Alias Fuzzing
-- **Problem**: Scale `scripts/run_conformance_suite.py` beyond the current scalar/tuple `C1` subset and 32–64 seed `C4` runs to:
-  1. **250+ upstream `leanprover/lean4/tests/lean/run` programs** (`Tier C1`),
-  2. **Deterministic Lake ecosystem packages (`Tier C2`)**: `Batteries`, `LeanSys`, `SciLean`, and `ArkLib` / `Verity` 256-bit / `GF(2^128)` kernels, and
-  3. **Shared-vs-exclusive array alias & `seqFor` mutation fuzzing (`Tier C4`)** with automatic delta-reduction into `ConformanceRegressions.lean`.
-- **Entrypoints** *(removed from this repository in the `lean-native` split cleanup, `#665`)*: `scripts/run_conformance_suite.py`, `scripts/run_gpu_tpu_diff.py`, and `CONFORMANCE_SUITE.md`.
-- **Mechanical Gate**: `mismatch_count == 0` and `rc_leak_count == 0` across `lean -c`, `evalCode`, and ASan-instrumented `LeanNative` binaries (`python3 scripts/run_conformance_suite.py --tier C1,C4 --fuzz-seeds 64 --asan --ubsan`).
+### `TL-06`
+- **ID & Version**: `TL-06` (`v1.0`) — **Cold Elaboration Distillation & Zero-TCB Tactic Accelerators**
+- **Observable Contract**: Out-of-process JSONL-stdio accelerators (`plugins/*.py`) emit `rewritten_proof` proposals behind `SpeculativeGate`; every accepted rewrite replays in the Lean 4 kernel with `0 sorryAx` and identical kernel statement hash (`--disallow-statement-changes`), and warm hits replay distilled kernel `Expr`s via `HeaderPin`.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/mcp.rs`, `lean/TurboLean/ElabAudit.lean`, `lean/TurboLean/StatementHash.lean`.
+- **Reference Baseline**: Stock Lean 4 elaboration (`simp`/`omega`/`bv_decide`/`aesop`) without external distillation.
+- **Candidate Scope**: `plugins/*.py` (e.g. `plugins/bitvec_distill_plugin.py`, legacy `T-A1`/`A1`), `lean/TurboLean/ElabAudit.lean` kernel-backed `ConstantInfo` `HeaderPin` (legacy `B2`).
+- **Verification Gate**: `cargo test --release --locked --bin turbo-lean accelerators::`, `turbo-lean pr-verify --mode untrusted --disallow-statement-changes`, `audit-spec --policy strict-proofs`.
+- **Workloads & Metrics**: `cold` & `warm` check geomean wall-clock (ms) on `BitVec`/algebra benchmark corpus; `0` statement-spoofing escapes.
+- **Promotion Criteria**: Reproducible `>= 1.0%` end-to-end check geomean speedup (`CV <= 3.0%`) for Track A plugins, or kernel-backed `ConstantInfo` `HeaderPin` discharging `>= 3` macro-spoofing mutants.
+- **Current Champion & Prior Negative Results**: Champion `#716` (`T-B2`, two-sided mutant regression theorems on model `ElabAudit`); `plugins/bitvec_distill_plugin.py` (`T-A1`) remains open. Prior negative result: `ElabAudit.lean` proofs on model types did not yet bind live `Lean.ConstantInfo`.
+
+### `TL-07`
+- **ID & Version**: `TL-07` (`v1.0`) — **Verified CAS Materialization, TLCP v1 Pack Shards & Atomic Publish** *(Certified Vertical Slice 2)*
+- **Observable Contract**: Publishing and materializing `.olean`/`.ilean` artifacts via 32 MiB zstd TLCP v1 shards is atomic (no partial files visible on crash), digest-verified on read, and strictly non-interfering between `"local_unaudited"` and `"trusted"` CAS namespaces.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/pack/manifest.rs`, `crates/turbo-lean/src/db.rs` namespace rules, `lean/TurboLean/Spec.lean`.
+- **Reference Baseline**: Unbundled per-file CAS publication and current `module_builder/publish.rs` + `#760` TLCP v1 pack writer.
+- **Candidate Scope**: Pure `MaterializationPolicy` trait extracted from `crates/turbo-lean/src/module_builder/publish.rs`, `crates/turbo-lean/src/pack/`, and Lean refinement proof in `lean/TurboLean/Proofs/`.
+- **Verification Gate**: `cargo test --locked --test p5_delta_tlpack_hydrate`, crash/truncation fault-injection suite, `0 sorryAx`, `audit-spec --policy strict-proofs`.
+- **Workloads & Metrics**: `warm` & `incremental` materialization throughput (MiB/s), shard compression ratio, `0` partial-write or cross-namespace contamination events.
+- **Promotion Criteria**: Machine-checked non-interference + atomicity proof (Gate `G7`) with `<= 0%` wall-clock regression vs `#760` TLCP v1 baseline.
+- **Current Champion & Prior Negative Results**: Champion `#760` (32 MiB TLCP v1 zstd pack shards) + `#751` (isolated `"local_unaudited"` CAS). Prior negative result: writing unaudited local builds into shared CAS broke `pr-verify` trust invariants (closed in `#751`).
 
 ---
 
-## 4. Pre-PR Mechanical Verification Checklist
+## Program B — Multi-Agent Development (`TL-08`..`TL-11`)
 
-Before opening a pull request:
+### `TL-08`
+- **ID & Version**: `TL-08` (`v1.0`) — **Shared-RAM CoW Zygote Pool Scaling (`N=8 → N=16..32`)**
+- **Observable Contract**: Multiple concurrent agent worktrees share a single warm Lean base image via POSIX `fork()` CoW without cross-worktree file, environment, or cache leakage (`isolation_verified == true`).
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/tests/p5_cow_zygote_pool.rs`, `crates/turbo-lean/tests/daemon_lifecycle.rs`, `lean/TurboLean/ZygoteFork.lean`.
+- **Reference Baseline**: `N=8` CoW Zygote pool (`353 MiB` total PSS, `91.0%` RAM savings, `14.86 ms` `warm_fresh_edit` p95; [`p5_cow_zygote_pool.json`](../benchmarks/p5_cow_zygote_pool.json)).
+- **Candidate Scope**: `crates/turbo-lean/src/zygote/daemon.rs`, `crates/turbo-lean/src/zygote/dispatch.rs`, `crates/turbo-lean/src/zygote/worker.rs`, `crates/turbo-lean/src/zygote/budget.rs`.
+- **Verification Gate**: `cargo test --locked --test p5_cow_zygote_pool --test daemon_lifecycle`, `smaps_rollup` PSS/CoW-bound assertions, worktree isolation checks.
+- **Workloads & Metrics**: `warm` `warm_all` p50/p95 (ms), `warm_fresh_edit` p50/p95 (ms), `concurrent_pool_stats` (ms), total PSS (MiB), RAM savings (%) at `N=8, 16, 32`.
+- **Promotion Criteria**: `N=16` sustains `>= 90%` RAM savings, `warm_fresh_edit` p95 `<= 20 ms`, `isolation_verified == true` (Gate `G4`).
+- **Current Champion & Prior Negative Results**: Champion [`p5_cow_zygote_pool.json`](../benchmarks/p5_cow_zygote_pool.json) (`N=4`: `73.4%` saved, `15.09 ms` p95; `N=8`: `91.0%` saved, `14.86 ms` p95). Prior negative result: `concurrent_pool_stats_ms` grew 3.05× from `N=4` (`26.0 ms`) to `N=8` (`79.3 ms`), indicating lock/dispatch contention to fix before `N=16`.
 
-- **Track A (External Accelerators — No Lean Build Needed)**:
-  ```bash
-  cargo test --release --locked --bin turbo-lean accelerators::
-  ```
-- **Track B (Core `TurboLean` Verification Changes)**:
-  ```bash
-  python3 scripts/sync_docs_inventory.py --check
-  python3 scripts/ci_impact_plan.py --self-test
-  ./scripts/ci_verify.sh
-  ```
+### `TL-09`
+- **ID & Version**: `TL-09` (`v1.0`) — **Sandboxed Untrusted Subgoal-Cut Fission (`bwrap`, `#728`)**
+- **Observable Contract**: Untrusted external `subgoal_cuts` shards execute inside a `bwrap` filesystem/network/process sandbox (replacing the keyword token gate `reject_cut_shard_effects`), and only shards whose promoted hypotheses discharge the exact outer theorem signature with `0 sorryAx` are accepted.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/splitter.rs` implication-chain checker (`#725`), `lean/TurboLean/PolicyGates.lean` (`canSafelyFissionHavePrologue`).
+- **Reference Baseline**: Keyword token filter `reject_cut_shard_effects` + kernel implication replay (`#725`, legacy `T-A3`/`A3`).
+- **Candidate Scope**: `crates/turbo-lean/src/check.rs`, `crates/turbo-lean/src/zygote/**` (keep `reject_cut_shard_effects` until full `bwrap` sandbox is verified).
+- **Verification Gate**: Escape/side-effect negative tests (file write, env read, network, metaprogramming `IO` in cut shard must fail closed), `cargo test --locked --bin turbo-lean`.
+- **Workloads & Metrics**: `warm` & `cold` multi-hundred-line tactic theorem check wall-clock (ms) under parallel shard replay; `0` sandbox escapes.
+- **Promotion Criteria**: `bwrap` sandbox passes 100% of effect-escape negative tests and delivers `>= 1.5×` wall-clock speedup on multi-`have` tactic proofs with `0` soundness regressions (Gate `G4`).
+- **Current Champion & Prior Negative Results**: Champion `#725` (sound implication-chain verification, keyword gate active; [`ROADMAP.md`](../ROADMAP.md)). Prior negative result: lexical keyword blocking alone cannot guarantee isolation against arbitrary metaprograms ([#728](https://github.com/Th0rgal/turbo-lean/issues/728)).
+
+### `TL-10`
+- **ID & Version**: `TL-10` (`v1.0`) — **Fast Counterexample & Missing-Hypothesis Synthesis**
+- **Observable Contract**: Refutes false `BitVec`/`UInt`/modular-arithmetic/bounded-quantifier conjectures within `budget_ms` using concrete verified witnesses (`0` false refutations on true theorems) and proposes non-vacuous `suggested_hypothesis` repairs (`vacuous_specs == 0`).
+- **Frozen Semantic Dependencies**: `lean/TurboLean/FastCheckCore.lean`, `CounterexampleTriageInput` in `lean/TurboLean/Spec.lean`, `turbo-lean audit-spec`.
+- **Reference Baseline**: Native diagonal/boundary probe schedule in `crates/turbo-lean/src/fast_check.rs` (`#712`, legacy `T-A2`/`A2`).
+- **Candidate Scope**: `crates/turbo-lean/src/fast_check.rs`, `crates/turbo-lean/src/fast_check_synth.rs`, and zero-TCB JSONL plugins in `plugins/`.
+- **Verification Gate**: `cargo test --locked --bin turbo-lean fast_check::`, `0` false refutations on true-theorem conformance corpus, `audit-spec` reports `vacuous_specs == 0`.
+- **Workloads & Metrics**: `warm` refutation latency p50/p95 (ms), false-conjecture kill rate (%) on `BitVec`/arithmetic suite, false-positive rate (must be `0%`).
+- **Promotion Criteria**: `>= 15%` higher false-conjecture kill rate on nonlinear/BitVec suite with p95 `< 5 ms` and `0` false refutations.
+- **Current Champion & Prior Negative Results**: Champion `#712` (diagonal/boundary probe seeding `x = y`, `0`, `1`, `2^k - 1`). Prior negative result: pure uniform random sampling missed measure-zero boundary/diagonal counterexamples.
+
+### `TL-11`
+- **ID & Version**: `TL-11` (`v1.0`) — **Structural Proof-State Diff & Token-Minimal MCP Context Compaction**
+- **Observable Contract**: `agent-step` and MCP diagnostic responses preserve exact goal/hypothesis semantics and error locations while eliminating redundant unchanged context across iterative tactic steps.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/tests/pillar3_mcp_fastcheck_diffs.rs`, `scripts/bench_mcp_eval.py`.
+- **Reference Baseline**: Full-context tactic state serialization in `crates/turbo-lean/src/proof_state_diff.rs` and `crates/turbo-lean/src/mcp.rs`.
+- **Candidate Scope**: `crates/turbo-lean/src/proof_state_diff.rs`, `crates/turbo-lean/src/mcp.rs`, `crates/turbo-lean/src/check/diagnostics.rs`.
+- **Verification Gate**: `cargo test --locked --test pillar3_mcp_fastcheck_diffs`, `python3 scripts/bench_mcp_eval.py` schema & round-trip checks.
+- **Workloads & Metrics**: `warm` MCP response latency (ms), median output tokens per `agent-step` turn, agent solve-rate parity on `benchmarks/mcp_eval/`.
+- **Promotion Criteria**: `>= 30%` median token reduction on multi-step tactic traces with `0` loss in diagnostic fidelity or eval solve rate.
+- **Current Champion & Prior Negative Results**: Champion `main` (`pillar3_mcp_fastcheck_diffs` passing). Prior negative result: none recorded yet (`NEXT_MEASURABLE_OPPORTUNITY`).
+
+---
+
+## Program C — Verification & `lean.ci` (`TL-12`..`TL-15`)
+
+### `TL-12`
+- **ID & Version**: `TL-12` (`v1.0`) — **PR #761 Blocking Obligations Closure (`B1`, `B2`, `B3`)**
+- **Observable Contract**:
+  - `B1`: Cached NDJSON warm hits are cryptographically bound to `BLAKE3(exporter_bin_sha256 || export_format || resolved_olean_closure_digests || partition_roots || semantics_flags)` and verified before replay.
+  - `B2`: Multi-root `.olean` search mirrors exact Lean package-root resolution and fails closed on any missing or non-UTF-8 entry.
+  - `B3`: `VerificationReceipt` binds `exporter_digest`, `export_format`, `resolved_olean_closure_digest`, `ndjson_digest`, and `partition_manifest` inside `compute_receipt_blake3` and `ed25519-v1` signatures, with fail-closed `verify-receipt` checks.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/receipt.rs` (`schema_version = 2` backwards compatibility for `v1`/`v2` standard receipts), `docs/TRUSTED_BASE.md`.
+- **Reference Baseline**: PR #761 (`559cef1`) in `crates/turbo-lean/src/kernel.rs` and `crates/turbo-lean/src/receipt.rs`.
+- **Candidate Scope**: `crates/turbo-lean/src/kernel.rs`, `crates/turbo-lean/src/receipt.rs`, `crates/turbo-lean/tests/pluggable_kernel_cli.rs`, `crates/turbo-lean/tests/receipt_publish_diagnostics.rs`.
+- **Verification Gate**: Negative tests for stale/swapped cached NDJSON (`B1`), shadowed/missing/non-UTF-8 roots (`B2`), and tampered receipt fields (`B3`); `cargo test --locked --test pluggable_kernel_cli --test receipt_publish_diagnostics`.
+- **Workloads & Metrics**: `warm` 28-mod `ci-verify --kernel both-alien` wall-clock (s), `0` bypasses on all 3 negative-test suites.
+- **Promotion Criteria**: All 3 obligations (`B1`, `B2`, `B3`) closed with passing tamper tests and `< 2%` warm overhead vs `50.44 s` (clears **Gate `G1`**).
+- **Current Champion & Prior Negative Results**: Current state `559cef1` has 3 `OPEN_CORRECTNESS_OBLIGATION` defects (`B1`–`B3`); warm speedups (`1.68×` / `2.53×`) cannot be promoted until `G1` clears.
+
+### `TL-13`
+- **ID & Version**: `TL-13` (`v1.0`) — **Pure Policy Trait Extraction & Structural `PolicyGates`**
+- **Observable Contract**: Policy decisions in `dag`, `freshness`, `publish`, and `pr_verify` are isolated behind pure, deterministic, side-effect-free Rust traits, and critical `PolicyGates.lean` checks operate over structural inputs rather than Rust-computed boolean proxies.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/build.rs` (`TURBO_EXPORTS`), `scripts/sync_docs_inventory.py`, `lean/TurboLean/Spec.lean`.
+- **Reference Baseline**: Current monolithic `dag.rs` (592 KB), `freshness.rs` (409 KB), `publish.rs` (389 KB), `pr_verify.rs`, and boolean-proxy `PolicyGates.lean`.
+- **Candidate Scope**: `crates/turbo-lean/src/module_builder/`, `crates/turbo-lean/src/pr_verify.rs`, `lean/TurboLean/PolicyGates.lean`, `lean/TurboLean/Spec.lean`.
+- **Verification Gate**: `python3 scripts/sync_docs_inventory.py --check`, `./scripts/ci_verify.sh`, `cargo test --locked`, `0` behavioral diff on existing CLI/integration suites.
+- **Workloads & Metrics**: Zero regression on `cold`/`warm`/`audited` Batteries receipts; count of pure trait boundaries extracted (`>= 4`); count of proxy-boolean gates replaced by structural gates (`>= 2`).
+- **Promotion Criteria**: All 4 monolithic subsystems expose pure policy traits with unit-level property tests and `>= 2` structural Lean gates discharged with `0 sorryAx` (clears **Gate `G2`**).
+- **Current Champion & Prior Negative Results**: Current `main` (`559cef1`) has monolithic coupling and boolean-proxy gates (`OPEN_CORRECTNESS_OBLIGATION`).
+
+### `TL-14`
+- **ID & Version**: `TL-14` (`v1.0`) — **Audited Cold Build & `ci-verify` Parallel Replay Overhead**
+- **Observable Contract**: `turbo-lean build --audit`, `ci-verify`, and `pr-verify` perform full `Kernel.Environment.replay` + `KernelGate` axiom/hygiene checks and emit valid HMAC stamps and `VerificationReceipt`s with zero relaxation of the trusted base.
+- **Frozen Semantic Dependencies**: `lean/TurboLean/ZygoteWorker/KernelAudit.lean`, `lean/TurboLean/Inspector.lean`, `docs/TRUSTED_BASE.md`.
+- **Reference Baseline**: `p5_cold_build_vs_lake_audited.json` (`36.84 s` cold Batteries `--audit`, `1,578 MiB` RSS — `+11.71 s` over `25.13 s` fast-local).
+- **Candidate Scope**: `crates/turbo-lean/src/module_builder/dag.rs`, `crates/turbo-lean/src/zygote/audit.rs`, `lean/TurboLean/ZygoteWorker/KernelAudit.lean`.
+- **Verification Gate**: `scripts/test_kernel_gate_audit.py`, `scripts/bench_cold_build_vs_lake.py --check`, negative-control axiom/sorry fixtures (`#759`) must still fail closed.
+- **Workloads & Metrics**: `audited` / `cold` Batteries 189-mod wall-clock (s), peak RSS (MiB); `audited` / `incremental` foundational-touch wall-clock (s).
+- **Promotion Criteria**: Reduce `--audit` cold build overhead by `>= 30%` (`<= 33.3 s` on Batteries `-j4`) and peak RSS `<= 1,200 MiB` with `0` audit escapes (Gate `G5`).
+- **Current Champion & Prior Negative Results**: Champion `456d55e` (`36.84 s` cold `--audit`, `5.73 s` incremental `--audit` / `1.77×` faster than `lake_default`; [`p5_cold_build_vs_lake_audited.json`](../benchmarks/p5_cold_build_vs_lake_audited.json)).
+
+### `TL-15`
+- **ID & Version**: `TL-15` (`v1.0`) — **Delta `tlpack` CI Sync & Transitive `@[csimp]` Attestation**
+- **Observable Contract**: Remote CI cache sync transfers only affected-cone delta `tlpack` shards bound to a verified base attestation, rejects unaudited local blobs on push, and binds transitive compiled-import `@[csimp]` attestations into CAS keys and `VerificationReceipt`s.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/tests/cas_lean_ci_sync.rs`, `crates/turbo-lean/tests/p5_g1_csimp_posture.rs`, `crates/turbo-lean/tests/p5_delta_tlpack_hydrate.rs`.
+- **Reference Baseline**: `p5_delta_tlpack.json` (`96.97%` byte reduction, `122.34 ms` trace hydration) and Stage A `@[csimp]` posture (`p5_g1_csimp_posture`).
+- **Candidate Scope**: `crates/turbo-lean/src/cache_sync.rs`, `crates/turbo-lean/src/pack/http_sync.rs`, `crates/turbo-lean/src/receipt.rs`, `lean/TurboLean/ZygoteWorker/KernelAudit.lean`.
+- **Verification Gate**: `cargo test --locked --test cas_lean_ci_sync --test p5_g1_csimp_posture --test p5_delta_tlpack_hydrate`, transitive `@[csimp]` tamper negative test.
+- **Workloads & Metrics**: `incremental` delta `tlpack` export/import latency (ms), transfer byte reduction (%), `lake --no-build` hydration latency (ms).
+- **Promotion Criteria**: Transitive `@[csimp]` bound into CAS keys & `VerificationReceipt` with `100%` tamper rejection and `>= 95%` delta byte reduction on real multi-module repos (Gate `G5`).
+- **Current Champion & Prior Negative Results**: Champion [`p5_delta_tlpack.json`](../benchmarks/p5_delta_tlpack.json) (`21.6 KB` vs `713.8 KB` / `-96.97%`, `122.34 ms` hydrate).
+
+---
+
+## Program D — Alternative Kernel (`TL-16`..`TL-20`)
+
+### `TL-16`
+- **ID & Version**: `TL-16` (`v1.0`) — **Proved Kernel Primitive — WHNF / Definitional Equality & Universe Reduction** *(Certified Vertical Slice 3a)*
+- **Observable Contract**: Pure, executable WHNF/defeq/universe-level reduction primitives agree with upstream `leanprover/con-leche` semantics and preserve ZFC model soundness without shadow namespaces.
+- **Frozen Semantic Dependencies**: `verification/con-leche-bridge/` pinned upstream `leanprover/con-leche`, `scripts/check_con_leche_bridge_sync.py`, `lean/TurboLean/Proofs/AxiomAudit.lean`.
+- **Reference Baseline**: `lean/TurboLean/ConLeche.lean` self-contained model + `31` audited bridge theorems in `verification/con-leche-bridge/`.
+- **Candidate Scope**: `verification/con-leche-bridge/ConLecheBridge/`, `lean/TurboLean/Proofs/KernelElabProofs.lean` (also covers legacy `T-B1` proof-body compression).
+- **Verification Gate**: `python3 scripts/check_con_leche_bridge_sync.py`, `./scripts/ci_verify.sh`, `0 sorryAx`, `0` nonstandard axioms, `0` shadow namespaces.
+- **Workloads & Metrics**: Audited theorem count (`bridgedTheorems.Nodup`), `kernel_only` reduction throughput on `Init` & `TurboLean` expressions, net proof LOC delta.
+- **Promotion Criteria**: Discharges WHNF/defeq/universe soundness lemmas against pinned upstream `con-leche` with `0 sorryAx` and `>= 1` mutant-kill regression (Gate `G7`).
+- **Current Champion & Prior Negative Results**: Champion `#714` (`T-B3`, `31` audited bridge theorems). Prior negative result: `T-B1` proof-body algebraic compression in `KernelElabProofs.lean` remains open.
+
+### `TL-17`
+- **ID & Version**: `TL-17` (`v1.0`) — **Proved Kernel Primitive — Sparse `.olean` Binary Decoder & Constant-Closure Validator** *(Certified Vertical Slice 3b)*
+- **Observable Contract**: Zero-copy sparse `.olean` binary decoding (`frontierExpr`/`sparseEntry`) and deferred constant-closure filling (`readOleans_filled`) reject truncated/corrupted/dangling `.olean` shards fail-closed and preserve exact declaration graphs.
+- **Frozen Semantic Dependencies**: `verification/con-leche-bridge/`, `scripts/check_con_leche_bridge_sync.py`, `benchmarks/h3_con_leche_native_receipt.json` mutant suite.
+- **Reference Baseline**: Existing `con-leche` sparse `.olean` decoder and `31` bridge theorems (`#714`).
+- **Candidate Scope**: `verification/con-leche-bridge/ConLecheBridge/`, `lean/TurboLean/ConLeche.lean`, `.olean` shard validation harness.
+- **Verification Gate**: `python3 scripts/check_con_leche_bridge_sync.py`, `truncated_olean` + `false_theorem_skip_kernel` + 24-seed byte-flip mutant parity (`100%` agreement).
+- **Workloads & Metrics**: `kernel_only` `.olean` decode throughput (MiB/s), mutant kill rate (`100%`), `0 sorryAx`.
+- **Promotion Criteria**: Discharges `olean_mmap_bridge_sound` over real `.olean` binary layout constraints with `100%` mutant kill rate (Gate `G7`).
+- **Current Champion & Prior Negative Results**: Champion `h3_con_leche_native_receipt.json` (`6/6` mutants killed, `24/24` byte-flip verdict parity).
+
+### `TL-18`
+- **ID & Version**: `TL-18` (`v1.0`) — **Direct `.olean` Ingestion for `tani/alien` (Eliminate Cold Export Tax)**
+- **Observable Contract**: `tani/alien` verifies Lean 4 `.olean` closures directly (or via an incremental per-module binary bridge) with `100%` declaration agreement against `standard` kernel replay and `0` reliance on whole-closure `lean4export` NDJSON serialization.
+- **Frozen Semantic Dependencies**: `scripts/check_alien_pin_sync.py`, `crates/turbo-lean/src/kernel.rs` SHA-256 allowlist & fail-closed standalone ban on CI paths.
+- **Reference Baseline**: `alien_corpus_receipt.json` (`10.22 s` kernel-only vs `32.72 s` `leanexport`+check on 28-mod `TurboLean`) and `phase1_cached_leanexport.json` (`90.30 s` cold streaming vs `84.83 s` before = `+6.44%` slower; `39.22 s` cold `Spec.lean` vs `30.42 s` = `+28.94%` slower).
+- **Candidate Scope**: `crates/turbo-lean/src/kernel.rs`, upstream/pinned `tani/alien` `.olean` reader integration, `benchmarks/alien_corpus_receipt.json`.
+- **Verification Gate**: `4/4` security checks (`standalone` rejected, SHA-256 mismatch rejected, `both-alien` verified, `mutate.py` rejected), `0` disagreements on `TurboLean` 29-mod and `Init` 668-mod, Gate `G1` (`B1`–`B3`) satisfied.
+- **Workloads & Metrics**: `cold` end-to-end wall-clock (s), `warm` wall-clock (s), `kernel_only` wall-clock (s), peak RSS (MiB) on 28/29-mod `TurboLean` and 668-mod `Init`.
+- **Promotion Criteria**: Eliminates the cold `+6.44%` / `+28.94%` regression: `cold` `alien` end-to-end `<= 1.00×` `ci-verify --kernel standard` (`<= 18.0 s` on 28-mod `TurboLean`) with `100%` agreement (Gate `G6`).
+- **Current Champion & Prior Negative Results**: Champion `559cef1` (`1.68×` warm CI / `2.53×` warm `Spec.lean`, `1.76×`–`5.77×` kernel-only). **Prior negative result**: PR #761 cold streaming was `+6.44%` slower on `ci-verify` and `+28.94%` slower on `Spec.lean` because `lean4export` full-closure NDJSON export dominates cold wall time.
+
+### `TL-19`
+- **ID & Version**: `TL-19` (`v1.0`) — **Live `con-leche` Runtime Integration & Toolchain Matrix**
+- **Observable Contract**: `--kernel con-leche`, `--kernel both`, and `--kernel auto` execute pinned upstream `con-leche --olean --verified --jobs=<n>` directly over real `.olean` shards for compatible toolchains, fail closed on incompatible toolchains or digest mismatches, and bind `con_leche_rev` + `con_leche_bin_digest` into `VerificationReceipt`.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/kernel.rs` (`probe_con_leche_support_for_selection`), `scripts/test_kernel_gate_audit.py`, `verification/con-leche-bridge/`.
+- **Reference Baseline**: `h3_con_leche_native_receipt.json` (stock `con-leche` `60.37 s` on 160 `Proofs/**` modules / `253,774` decls; `leanchecker` timed out at `1800 s` on 117 modules).
+- **Candidate Scope**: `crates/turbo-lean/src/kernel.rs`, `crates/turbo-lean/tests/pluggable_kernel_cli.rs`, toolchain compatibility registry.
+- **Verification Gate**: `scripts/test_kernel_gate_audit.py`, `scripts/check_con_leche_bridge_sync.py`, TOCTOU binary-swap negative test, exit-code `1`/`2`/`3` handling tests.
+- **Workloads & Metrics**: `kernel_only` & `cold` `ci-verify --kernel con-leche` / `--kernel both` wall-clock (s), peak RSS (GiB), agreement rate (`100%`).
+- **Promotion Criteria**: End-to-end `ci-verify --kernel both` green on `TurboLean` and `Batteries` (`v4.35.0`/`v4.36.0`) with `0` disagreements and `< 2.5 GiB` peak RSS (Gate `G6`).
+- **Current Champion & Prior Negative Results**: Champion `h3_con_leche_native_receipt.json` (stock `con-leche` `100%` parity, `0` mismatches). **Prior negative result**: partial `LeanNative` compilation (`con-leche-native`, 2.76% native symbols) regressed to `0.93×` (`64.78 s` vs `60.37 s`) because hot kernel loops remained stock-linked.
+
+### `TL-20`
+- **ID & Version**: `TL-20` (`v1.0`) — **Differential Kernel Fuzzing & Dual-Auditor Lockstep Overhead**
+- **Observable Contract**: Automated differential fuzzing (byte-flip, truncated `.olean`, `debug.skipKernelTC`, NDJSON mutation) verifies verdict equivalence across `standard`, `con-leche`, and `alien`, while dual-auditor lockstep (`--kernel both` / `--kernel both-alien`) overlaps standard replay and second-kernel checking to cut wall-clock latency.
+- **Frozen Semantic Dependencies**: `crates/turbo-lean/src/kernel.rs`, `benchmarks/alien_corpus_receipt.json`, `benchmarks/h3_con_leche_native_receipt.json`.
+- **Reference Baseline**: Sequential lockstep `ci-verify --kernel both-alien` (`53.40 s` cold on 28-mod `TurboLean`, `50.44 s` warm cached; `3,159 MiB` RSS).
+- **Candidate Scope**: `crates/turbo-lean/src/kernel.rs`, `scripts/test_kernel_gate_audit.py`, differential fuzzing harness in `scripts/`.
+- **Verification Gate**: `100%` kill rate on all known unsound/corrupted proof mutants (`mutate.py`, `false_theorem_skip_kernel`, `truncated_olean`), `0` silent downgrades, `verify-receipt` passes.
+- **Workloads & Metrics**: `cold` & `warm` `audited` lockstep `both-alien`/`both` wall-clock (s), peak RSS (MiB), differential fuzz seeds tested (`>= 100`).
+- **Promotion Criteria**: Lockstep `both-alien` / `both` wall-clock `<= 1.15× max(standard, second_kernel)` via concurrent execution, plus `>= 100`-seed differential fuzz receipt with `0` uninvestigated disagreements.
+- **Current Champion & Prior Negative Results**: Champion `alien_corpus_receipt.json` (`100%` agreement, `4/4` security checks) + `h3_con_leche_native_receipt.json` (`24/24` byte-flip parity, `6/6` mutants killed).
+
+---
+
+## Contributor & Autoresearch Workflow
+
+1. **Pick one challenge (`TL-01`..`TL-20`)**: Verify it does not conflict with active globs in root [`ROADMAP.md`](../ROADMAP.md) and check whether Gate `G1` (`TL-12`) or `G2` (`TL-13`) is a prerequisite for your target subsystem.
+2. **Respect frozen semantic dependencies**: Never weaken a theorem, bypass a fail-closed check, or mix `cold` / `warm` / `incremental` / `audited` / `kernel_only` metrics in a receipt.
+3. **Run the challenge's Verification Gate locally**:
+   - **Docs / JSON / Inventory**:
+     ```bash
+     python3 scripts/sync_docs_inventory.py --check
+     python3 -m json.tool benchmarks/scoreboard.json > /dev/null
+     ```
+   - **Zero-TCB Accelerators (`TL-06`, `TL-10`)**:
+     ```bash
+     cargo test --release --locked --bin turbo-lean accelerators::
+     ```
+   - **Core Verification & Formal Proofs (`TL-01`..`TL-20`)**:
+     ```bash
+     python3 scripts/ci_impact_plan.py --self-test
+     ./scripts/ci_verify.sh
+     ```
+4. **Commit honest receipts (including negative results)**: If a candidate regresses or fails to beat the current champion, record the measurement honestly under `NEGATIVE_RESULT` in [`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json) and in the challenge's *Prior Negative Results* line so subsequent runs do not repeat it.
+
+### Legacy Track Reconciliation
+- **Legacy Track A (`A1`–`A3`)**: Mapped to `TL-06` (`A1`/`T-A1`), `TL-10` (`A2`/`T-A2`), and `TL-09` (`A3`/`T-A3`/`#728`).
+- **Legacy Track B (`B1`–`B2`)**: Mapped to `TL-16`/`TL-17`/`TL-19` (`B1`/`T-B3`), `TL-06` (`B2`/`T-B2`), and `TL-16` (`T-B1`).
+- **Legacy Native Compiler Tracks (`A4`, `A5`, `B3`–`B5`)**: Moved permanently to [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
