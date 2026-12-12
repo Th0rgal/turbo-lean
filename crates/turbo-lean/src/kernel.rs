@@ -1449,13 +1449,27 @@ fn resolve_leanexport_cache_dir(scratch_tmpdir: Option<&Path>) -> Option<PathBuf
         resolve_scratch_tmpdir(None).unwrap_or_else(std::env::temp_dir)
             .join(format!("turbo-lean-{LEAN_EXPORT_CACHE_SUBDIR}-{tag}"))
     };
-    std::fs::create_dir_all(&base).ok()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).ok()?;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).ok()?;
+        let meta = std::fs::symlink_metadata(&base).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || (meta.mode() & 0o077) != 0 {
+            return None;
+        }
     }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&base).ok()?;
     Some(base)
+}
+
+fn open_cached_file_nofollow(path: &Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW); }
+    let file = opts.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 fn hash_file_blake3(path: &Path) -> Result<blake3::Hash> {
@@ -1465,21 +1479,50 @@ fn hash_file_blake3(path: &Path) -> Result<blake3::Hash> {
     Ok(hasher.finalize())
 }
 
+fn is_olean_artifact(name: &str) -> bool {
+    name.ends_with(".olean") || name.ends_with(".olean.server") || name.ends_with(".olean.private")
+}
+
 fn collect_olean_digests(search_paths: &[PathBuf]) -> Result<Vec<(String, blake3::Hash)>> {
     let mut winning: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for root in search_paths.iter().filter(|p| p.is_dir()) {
+    for root in search_paths {
+        let root_meta = match std::fs::metadata(root) {
+            Ok(m) if m.is_dir() => m,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Failed to stat search path `{}`", root.display())),
+        };
+        #[cfg(unix)]
+        let mut visited: BTreeSet<(u64, u64)> = { use std::os::unix::fs::MetadataExt; BTreeSet::from([(root_meta.dev(), root_meta.ino())]) };
+        #[cfg(not(unix))]
+        let mut visited: BTreeSet<PathBuf> = { let _ = root_meta; BTreeSet::from([root.canonicalize().unwrap_or_else(|_| root.clone())]) };
         let mut stack = vec![(root.clone(), String::new())];
         while let Some((dir, prefix)) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for entry in rd.flatten() {
-                let (Some(name), Ok(ft)) = (entry.file_name().to_str().map(str::to_string), entry.file_type()) else { continue };
+            for entry_res in std::fs::read_dir(&dir).with_context(|| format!("Failed to read `.olean` dir `{}`", dir.display()))? {
+                let entry = entry_res.with_context(|| format!("Failed to read entry in `{}`", dir.display()))?;
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+                let path = entry.path();
                 let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-                if ft.is_dir() {
-                    stack.push((entry.path(), rel));
-                } else if (ft.is_file() || ft.is_symlink())
-                    && (name.ends_with(".olean") || name.ends_with(".olean.server") || name.ends_with(".olean.private"))
-                {
-                    winning.entry(rel).or_insert_with(|| entry.path());
+                let ft = entry.file_type().with_context(|| format!("Failed to inspect `{}`", path.display()))?;
+                let meta_opt = if ft.is_symlink() {
+                    match std::fs::metadata(&path) {
+                        Ok(m) => Some(m),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_olean_artifact(&name) => None,
+                        Err(e) => return Err(e).with_context(|| format!("Failed to stat symlink `{}`", path.display())),
+                    }
+                } else { None };
+                if ft.is_dir() || meta_opt.as_ref().is_some_and(|m| m.is_dir()) {
+                    let meta = match meta_opt {
+                        Some(m) => m,
+                        None => std::fs::metadata(&path).with_context(|| format!("Failed to stat dir `{}`", path.display()))?,
+                    };
+                    #[cfg(unix)]
+                    let fresh = { use std::os::unix::fs::MetadataExt; visited.insert((meta.dev(), meta.ino())) };
+                    #[cfg(not(unix))]
+                    let fresh = { let _ = meta; visited.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) };
+                    if fresh { stack.push((path, rel)); }
+                } else if (ft.is_file() || meta_opt.as_ref().is_some_and(|m| m.is_file())) && is_olean_artifact(&name) {
+                    winning.entry(rel).or_insert(path);
                 }
             }
         }
@@ -1601,18 +1644,31 @@ fn stream_leanexport_to_file(ctx: &AlienExportCtx<'_>, roots: &[String], cache_p
         });
     }
     if let Some(dest) = cache_path {
-        if std::fs::rename(&tmp_path, dest).is_ok() { return Ok(ExportedNdjson { path: dest.to_path_buf(), remove_on_drop: false }); }
-        if dest.is_file() { let _ = std::fs::remove_file(&tmp_path); return Ok(ExportedNdjson { path: dest.to_path_buf(), remove_on_drop: false }); }
+        if std::fs::rename(&tmp_path, dest).is_ok() {
+            return Ok(ExportedNdjson { path: dest.to_path_buf(), remove_on_drop: false });
+        }
     }
     Ok(ExportedNdjson { path: tmp_path, remove_on_drop: true })
 }
 
 fn load_cached_partitions(path: &Path, expected_roots: &[String]) -> Option<Vec<Vec<String>>> {
-    let parts: Vec<Vec<String>> = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    if parts.len() <= 1 || parts.iter().any(|g| g.is_empty()) { return None; }
-    let mut flat: Vec<String> = parts.iter().flatten().cloned().collect();
+    let mut f = open_cached_file_nofollow(path)?;
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).ok()?;
+    let parts: Vec<Vec<String>> = serde_json::from_slice(&raw).ok()?;
+    if parts.len() <= 1 || parts.iter().any(|g| g.is_empty() || g.len() >= expected_roots.len()) {
+        return None;
+    }
+    let mut flat: Vec<String> = Vec::with_capacity(expected_roots.len());
+    for g in &parts {
+        let mut uniq = g.clone();
+        uniq.sort();
+        uniq.dedup();
+        if uniq.len() != g.len() { return None; }
+        flat.extend(g.iter().cloned());
+    }
+    if flat.len() != expected_roots.len() { return None; }
     flat.sort();
-    flat.dedup();
     (flat == expected_roots).then_some(parts)
 }
 
@@ -1635,7 +1691,7 @@ fn export_and_verify_roots_with_alien(ctx: &AlienExportCtx<'_>, roots: &[String]
     // Cached NDJSON is strictly an untrusted IR: `alien` always re-checks it on every hit,
     // and any `alien` rejection fails closed. Only missing/unreadable/empty cache files miss.
     if let Some(ref cached) = cache_ndjson {
-        if std::fs::File::open(cached).and_then(|f| f.metadata()).map(|m| m.is_file() && m.len() > 0).unwrap_or(false) {
+        if open_cached_file_nofollow(cached).and_then(|f| f.metadata().ok()).is_some_and(|m| m.len() > 0) {
             return Ok((verify_and_run_alien_ndjson(ctx.prov, cached, ctx.scratch_tmpdir, ctx.context)?, vec![roots.to_vec()]));
         }
     }
