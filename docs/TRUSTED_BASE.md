@@ -37,6 +37,22 @@
     evidence across the `Proofs/**` corpus is archived in
     [`benchmarks/h3_con_leche_native_receipt.json`](../benchmarks/h3_con_leche_native_receipt.json).
 
+### Alien export cache
+
+`alien` and `both-alien` assume a trusted exporter, stable compiled inputs during export,
+and a private node replay key outside the workspace. The first `LEAN_PATH` directory
+containing `Pkg/` or `Pkg.olean` owns the whole package. Missing roots and invalid
+search entries fail verification. The closure digest covers sorted relative paths and
+BLAKE3 hashes of visible compiled artifacts, conservatively including unused modules.
+
+HMAC-SHA256 binds the NDJSON BLAKE3 digest to a key covering the format, exporter
+SHA-256, ordered search path digest, roots and closure digest. A missing export is a
+miss; without a safe node key, caching is disabled. An existing export with a missing
+or invalid manifest or mismatched bytes is a hard error: remove that cached NDJSON
+to regenerate it. Invalid partition hints are ignored. `alien` checks every authenticated
+snapshot again. Receipts record the raw NDJSON digest for one partition; for multiple
+partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex_digests]`.
+
 ## 2. In-Kernel Axiom Gate, Statement Pinning & Elaboration Audit
 
 - **In-kernel `.olean` & shard gate**: [`lean/TurboLean/ZygoteWorker.lean`](../lean/TurboLean/ZygoteWorker.lean),
