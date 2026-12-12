@@ -2757,8 +2757,8 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
 
 /// Fast-local (`!kernel_audit`, `"local_unaudited"` CAS) cache-exclusion predicate.
 ///
-/// Matches `lake build`'s local trust model while still excluding `[hygiene] test_modules` waived
-/// `run_cmd` fixtures, negative-control modules, and untraced `include_str`/`include_bin` embeds.
+/// Matches `lake build`'s local trust model while excluding all `[hygiene] test_modules`,
+/// negative-control modules, and untraced `include_str`/`include_bin` embeds.
 /// Audited / trusted / untrusted builds never consult this; they keep
 /// [`compute_tainted_elab_host_effect_modules`] and never read `"local_unaudited"` CAS.
 fn fast_local_pkg_covers_includes(
@@ -2791,9 +2791,7 @@ pub(super) fn source_ineligible_for_fast_local_cache(
     src_raw: &str,
 ) -> bool {
     crate::splitter::hygiene_negative_control_module(module_name)
-        || (crate::splitter::hygiene_test_module(module_name)
-            && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
-                .waived_as_test_module(module_name))
+        || crate::splitter::hygiene_test_module(module_name)
         || !fast_local_pkg_covers_includes(cfg, pkg_root, module_name, src_path, Some(src_raw))
 }
 
@@ -2803,12 +2801,12 @@ pub(super) fn path_ineligible_for_fast_local_cache_cached(
     module_name: &str,
     src_path: &Path,
 ) -> bool {
+    if crate::splitter::hygiene_test_module(module_name)
+        || crate::splitter::hygiene_negative_control_module(module_name)
+    {
+        return true;
+    }
     if let Ok(an) = load_source_analysis_cached(src_path) {
-        if an.hygiene.waived_as_test_module(module_name)
-            || crate::splitter::hygiene_negative_control_module(module_name)
-        {
-            return true;
-        }
         if !an.uses_include_str {
             return !fast_local_pkg_covers_includes(cfg, pkg_root, module_name, src_path, None);
         }

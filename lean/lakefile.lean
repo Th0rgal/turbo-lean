@@ -31,6 +31,7 @@ lean_lib «TurboLean» where
     .one `TurboLean.FastCheckCore,
     .one `TurboLean.FastCheck,
     .one `TurboLean.PolicyGates,
+    .one `TurboLean.Contracts.DagSchedule,
     .one `TurboLean.Kernel,
     .one `TurboLean.Spec,
     .one `TurboLean.Blake3,

@@ -5104,7 +5104,7 @@ pub fn run_ci_verify_command(
                 prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
-                    | crate::kernel::ResolvedKernelEngine::BothAlien
+                    | crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
             ) {
                 return Ok(false);
             }
@@ -5121,10 +5121,9 @@ pub fn run_ci_verify_command(
             }
             let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
             let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
-                .filter(|p| !p.as_os_str().is_empty())
                 .collect();
             let ctx_label = format!("`.olean` module closure {:?}", root_mods);
-            if prov.kernel_engine == crate::kernel::ResolvedKernelEngine::BothAlien {
+            if matches!(prov.kernel_engine, crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien) {
                 crate::kernel::verify_and_run_alien_olean(prov, Some(&canon_dir), &search_paths, &root_mods, None, &ctx_label)?;
                 return Ok(false);
             }
@@ -5346,7 +5345,7 @@ pub fn run_ci_verify_command(
         0,
         per_file_interfaces,
     );
-    ver_receipt.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref());
+    ver_receipt.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref(), kernel_prov.export.as_ref());
     let resolved_ci_csimp_posture = match ci_build_csimp_posture {
         Some(p) => Some(p),
         None => crate::zygote::compute_project_transitive_csimp_posture_digest(
@@ -5501,7 +5500,7 @@ fn build_pr_verification_receipt(
         0,
         classification.per_file_interfaces.clone(),
     );
-    rec.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref());
+    rec.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref(), kernel_prov.export.as_ref());
     rec
 }
 
@@ -9988,7 +9987,7 @@ fn certify_head_statement_modules_and_replay(
                 kernel_prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
-                    | crate::kernel::ResolvedKernelEngine::BothAlien
+                    | crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
             ) || all_mods.is_empty()
             {
                 return Ok(());
@@ -10001,10 +10000,9 @@ fn certify_head_statement_modules_and_replay(
                 replay_lp.clone()
             };
             let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
-                .filter(|p| !p.as_os_str().is_empty())
                 .collect();
             let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
-            if kernel_prov.kernel_engine == crate::kernel::ResolvedKernelEngine::BothAlien {
+            if matches!(kernel_prov.kernel_engine, crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien) {
                 crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
                 return Ok(());
             }

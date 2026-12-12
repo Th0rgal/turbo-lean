@@ -17449,6 +17449,56 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_fast_local_manifest_and_non_waived_test_module_exclusion() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_manifest");
+        let project = dir.join("proj");
+        fs::create_dir_all(project.join("Chain"))?;
+        fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            project.join("lakefile.toml"),
+            "name = \"chain\"\n[[lean_lib]]\nname = \"Chain\"\n",
+        )?;
+        let fixture = project.join("Chain/Fixture.lean");
+        let source = "theorem fixture : True := trivial\n";
+        fs::write(&fixture, source)?;
+        fs::write(project.join("Chain/Mid.lean"), "import Chain.Fixture\n")?;
+        fs::write(project.join("Chain/Top.lean"), "import Chain.Mid\n")?;
+        let targets = ["Chain.Top".to_string()];
+        let build = |store: &mut TurboStore| {
+            build_project_modules_native_with_audit(
+                store, &project, &targets, "local_unaudited", 1, false, true, None, false,
+            )
+        };
+        let manifest = project.join(".lake/build/.turbo_verified_sources.json");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        assert!(!manifest.exists());
+        fs::remove_dir_all(project.join(".lake/build"))?;
+        assert_eq!(build(&mut store)?.modules_cached, 3);
+        assert!(!manifest.exists());
+        let mut empty = TurboStore::open(Some(&dir.join("empty")))?;
+        assert_eq!(build(&mut empty)?.modules_up_to_date_reused, 3);
+        assert!(!manifest.exists());
+
+        let _policy = ScopedEnvVar::set(crate::splitter::HYGIENE_TEST_MODULES_ENV, "Chain.Fixture");
+        let config = resolve_project_config(&project)?;
+        assert!(!crate::splitter::audit_hygiene(source).waived_as_test_module("Chain.Fixture"));
+        assert!(source_ineligible_for_fast_local_cache(
+            &config, &project, "Chain.Fixture", &fixture, source,
+        ));
+        let dag = build_module_dag(&config, &targets)?;
+        assert_eq!(
+            compute_fast_local_uncacheable_modules(&config, &dag),
+            HashSet::from(["Chain.Fixture".into(), "Chain.Mid".into(), "Chain.Top".into()])
+        );
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_fast_local_incremental_cache_eligibility_preserves_audited_fail_closed() -> Result<()> {
         let _guard = native_build_env_guard();
         let dir = make_temp_test_dir("fast_local_cache_elig");
