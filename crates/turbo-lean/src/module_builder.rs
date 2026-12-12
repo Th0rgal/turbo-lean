@@ -933,6 +933,219 @@ mod tests {
         Ok(())
     }
 
+    /// The refusal names the module whose own source reads host state, only counts the importers
+    /// that inherit it, and prints a `[host_effects] trust` snippet that, applied verbatim, clears
+    /// the whole refused closure.
+    #[test]
+    fn test_host_effects_error_names_root_cause_counts_importers_and_snippet_clears_it(
+    ) -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "");
+        let dir = make_temp_test_dir("host_effects_root_cause_error");
+        let bad = "initialize shadow : String ← IO.FS.readFile \"/etc/shadow\"\n";
+        let (proj, _dep) = make_git_pinned_lint_dep_project(
+            &dir,
+            &[
+                ("Header", HEADER_LIKE_LINTER),
+                ("Bad", bad),
+                ("Mid", "import DepLint.Bad\ndef mid : Nat := 1\n"),
+                ("Top", "import DepLint.Mid\ndef top : Nat := 1\n"),
+            ],
+        )?;
+        fs::write(proj.join("App/Use.lean"), "import DepLint.Top\ndef x : Nat := 1\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        let msg = format!(
+            "{:#}",
+            purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")])
+                .expect_err("a host-reading pinned dep module must be refused without trust")
+        );
+        assert!(
+            msg.contains("3 dependency module(s) are refused: 1 on their own account")
+                && msg.contains("2 only because they import one of those"),
+            "root cause and importers must be counted separately: {msg}"
+        );
+        assert!(
+            msg.contains("- `DepLint.Bad` (package `dep_lint`): reads host state"),
+            "the root cause must be named with its reason: {msg}"
+        );
+        assert!(
+            !msg.contains("DepLint.Mid") && !msg.contains("DepLint.Top"),
+            "collateral importers must not be listed: {msg}"
+        );
+        assert!(
+            msg.contains("existing `[host_effects]` table")
+                && msg.contains("docs/AGENT_ONBOARDING.md#trust-model"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("Rebuild that dependency package explicitly") && msg.len() < 4096,
+            "no misleading rebuild advice, bounded size: {msg}"
+        );
+        // Applying exactly the printed snippet clears the refusal: no further trust edits.
+        let trusted = printed_trust_list(&msg);
+        assert_eq!(trusted, ["DepLint.Bad"]);
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, trusted.join(","));
+        let purged = purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")])?;
+        assert!(!purged, "the printed trust list must clear the importers too");
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The `trust` array of the `[host_effects]` snippet in `msg`, parsed as TOML.
+    fn printed_trust_list(msg: &str) -> Vec<String> {
+        let start = msg.find("[host_effects]\ntrust = [").expect("snippet");
+        let end = start + msg[start..].find("\n]\n").expect("snippet end") + 3;
+        let table: toml::Table = toml::from_str(&msg[start..end]).expect("snippet is valid TOML");
+        table["host_effects"]["trust"]
+            .as_array()
+            .expect("trust array")
+            .iter()
+            .map(|v| v.as_str().expect("string").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_host_effects_error_render_cases() {
+        let root = |n: &'static str| (n, "mathlib", READS_HOST_WHY);
+        // Trusted git unavailable: say it first, offer no trust snippet and no root-cause list.
+        let roots = HostEffectRoots {
+            git_blocked: vec![root("Mathlib.A")],
+            collateral: 5,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, Some("git 2.43.0 < 2.46"));
+        assert!(msg.contains("\nFIRST: trusted git is unavailable (git 2.43.0 < 2.46)"), "{msg}");
+        assert!(
+            msg.contains("TURBO_LEAN_GIT") && msg.contains("AGENT_ONBOARDING.md#git-requirement"),
+            "{msg}"
+        );
+        assert!(!msg.contains("trust = [") && !msg.contains("Root causes"), "{msg}");
+        // Root-project / path / dirty roots: trust cannot apply, real fix given.
+        let roots = HostEffectRoots { other: vec![root("Dep.A")], ..Default::default() };
+        let msg = render_host_effect_error(&roots, None);
+        assert!(
+            msg.contains("cannot be trusted") && msg.contains("remove the host read"),
+            "{msg}"
+        );
+        assert!(!msg.contains("trust = [") && !msg.contains("FIRST"), "{msg}");
+        // Mixed: untrustable roots are listed before trustable ones, the snippet tells to merge,
+        // and the importers are not promised to be cleared by the snippet alone.
+        let trustable: Vec<_> = (0..12).map(|i| format!("Mathlib.T{i}")).collect();
+        let roots = HostEffectRoots {
+            trustable: trustable.iter().map(|n| (n.as_str(), "mathlib", READS_HOST_WHY)).collect(),
+            other: vec![("Path.Dep.Bad", "pathdep", EXEC_WHY)],
+            untraced: vec![("Pinned.Emb", "pinned", INCLUDE_WHY)],
+            collateral: 40,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, None);
+        let (bad, emb, t0) =
+            (msg.find("`Path.Dep.Bad`"), msg.find("`Pinned.Emb`"), msg.find("`Mathlib.T0`"));
+        assert!(bad < emb && emb < t0 && t0.is_some(), "untrustable roots first: {msg}");
+        assert!(msg.contains("Root causes (10 of 14 shown)"), "{msg}");
+        assert!(
+            msg.contains("existing `[host_effects]` table")
+                && msg.contains("keeping its current entries"),
+            "must tell to merge: {msg}"
+        );
+        assert!(
+            msg.contains("The 40 importers are cleared only once every root cause is.")
+                && !msg.contains("clears the 40"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("cannot be trusted") && msg.contains("never reads `[host_effects] trust`"),
+            "{msg}"
+        );
+        assert_eq!(printed_trust_list(&msg).len(), 12);
+    }
+
+    #[test]
+    fn test_host_effects_error_snippet_is_valid_toml_and_bounded() {
+        // TOML escaping of unusual names, and the promise to clear importers when nothing blocks.
+        let roots = HostEffectRoots {
+            trustable: vec![("Dep.«a\"b»", "dep", READS_HOST_WHY)],
+            collateral: 3,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, None);
+        assert_eq!(printed_trust_list(&msg), ["Dep.«a\"b»"]);
+        assert!(msg.contains("It clears the 3 importers too."), "{msg}");
+        // Thousands of roots and importers: a few KB, explicit truncation, still valid TOML.
+        let names: Vec<String> =
+            (0..3000).map(|i| format!("Mathlib.Some.Deep.Module{i}")).collect();
+        let roots = HostEffectRoots {
+            trustable: names.iter().map(|n| (n.as_str(), "mathlib", READS_HOST_WHY)).collect(),
+            collateral: 20_000,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, None);
+        assert!(msg.len() < 6144, "unbounded message: {} bytes", msg.len());
+        let printed = printed_trust_list(&msg);
+        assert!(printed.len() < 100 && names.starts_with(&printed), "{} names", printed.len());
+        assert!(
+            msg.contains(&format!("Only the first {} of 3000 names fit", printed.len())),
+            "truncation must be stated: {msg}"
+        );
+        assert!(msg.contains("The 20000 importers are cleared only once every root cause is."));
+        assert!(msg.contains("Root causes (10 of 3000 shown)"), "{msg}");
+    }
+
+    /// The untraced-`include_str` purge never reads `[host_effects] trust`, so a clean git-pinned
+    /// dependency refused there must not be offered a trust snippet that cannot clear it.
+    #[test]
+    fn test_host_effects_error_include_str_in_clean_pinned_dep_offers_no_trust_snippet(
+    ) -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "DepLint.Emb");
+        let dir = make_temp_test_dir("host_effects_pinned_include_str");
+        let (proj, _dep) = make_git_pinned_lint_dep_project(
+            &dir,
+            &[("Emb", "def embedded : String := include_str \"data.txt\"\n")],
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        assert!(is_git_pinned_manifest_package(&cfg, &dep_spec(&cfg, "DepLint.Emb")));
+        let mods = [String::from("DepLint.Emb")];
+        let msg = format!(
+            "{:#}",
+            purge_untraced_include_str_artifacts(&cfg, &mods)
+                .expect_err("an untraced external `include_str` stays refused even when trusted")
+        );
+        assert!(
+            msg.contains("- `DepLint.Emb` (package `dep_lint`): embeds files")
+                && msg.contains("no Lake input target covers")
+                && msg.contains("never reads `[host_effects] trust`"),
+            "{msg}"
+        );
+        assert!(!msg.contains("trust = ["), "no snippet that cannot clear the refusal: {msg}");
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn test_host_effects_include_str_purge_is_two_phase_and_keeps_project_oleans_on_external_bail(
     ) -> Result<()> {
@@ -993,6 +1206,12 @@ mod tests {
                 && msg.contains("`Dep.Embed`")
                 && !msg.contains("`App.Embed`"),
             "error must name only the external module: {msg}"
+        );
+        assert!(
+            msg.contains("1 on their own account")
+                && msg.contains("no Lake input target covers")
+                && !msg.contains("trust = ["),
+            "a path-dependency root cause gets no trust snippet: {msg}"
         );
         assert!(
             app_olean.exists(),

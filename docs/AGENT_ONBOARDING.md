@@ -63,25 +63,27 @@ In `pr-verify` the policy tables in `turbo-lean.toml` are read from the trusted 
 
 It is **not** "skip re-verification", and it does not skip kernel checking. Two halves:
 
-- **What it skips.** Some dependency modules read host state (environment variables, files) while elaborating or importing, or embed files through `include_str` that Lake does not track. TurboLean cannot prove such a module's `.olean` is the faithful build of its source, and refuses it and everything importing it. For a module listed under `[host_effects] trust` that belongs to a **clean, git-pinned dependency** (clean checkout of the revision in `lake-manifest.json`), TurboLean accepts that the `.olean` is the faithful build of its pinned source, without proving it: it skips the host-state freshness refusal and the include/Lake-input coverage check (`crates/turbo-lean/src/module_builder/host_effects.rs`, `source_ineligible_for_stamp_reuse*`). It never applies to the root project, path dependencies or dirty checkouts.
+- **What it skips.** Some dependency modules read host state (environment variables, files) while elaborating or importing, or embed files through `include_str` that Lake does not track. TurboLean cannot prove such a module's `.olean` is the faithful build of its source, and refuses it and everything importing it. For a module listed under `[host_effects] trust` that belongs to a **clean, git-pinned dependency** (clean checkout of the revision in `lake-manifest.json`), TurboLean accepts that the `.olean` is the faithful build of its pinned source, without proving it: in the module-eligibility check (`crates/turbo-lean/src/module_builder/host_effects.rs`, `source_ineligible_for_stamp_reuse*`) it skips both the host-state refusal and the `include_str` / Lake-input coverage test. It does **not** reach the separate purge of untraced `include_str` modules (`purge_untraced_include_str_artifacts`, run by `check`'s freshness pass), which never reads the trust list: a dependency module refused there stays refused, and the error says so. Trust never applies to the root project, path dependencies or dirty checkouts.
 - **What it does not skip.** Every imported non-toolchain `.olean`, trusted or not, must still carry kernel-replay authority in the store or be replayed by the Lean kernel now (`ensure_imported_oleans_replayed_with_roots_and_axioms` in `host_effects.rs`, which never consults the trust list). Declarations of your project are kernel-checked as always.
 
 The residual assumption is therefore that a listed module's `.olean` corresponds to its pinned source (for example, its statements were not shaped by host state), not that its proofs are valid. The list is bound into the kernel policy digest, so no verdict reached under one trust list is reused under another (`docs/TRUSTED_BASE.md`, assumptions register, item 2).
 
 ### Procedure when `check` refuses host-effect modules
 
-The refusal reads `Refusing to trust stale external host-effect dependency module(s) ...`. The "rebuild the dependency" advice in it does not apply to a pinned dependency such as Mathlib; trust the modules instead.
+The refusal starts with `Refusing to trust stale external host-effect dependency module(s)`. It is short and tells you what to do:
 
-1. Run `turbo-lean check` (or `turbo_check_decl`) and collect the module names in the refusal.
-2. From that list take the **root** modules: those that themselves read host state, not modules that are listed only because they import one. If unsure, trust the modules the error names first, then re-run: any remaining ones are reported again.
-3. For each, confirm it belongs to a git dependency listed in `lake-manifest.json` (its package has `"type": "git"` and the module path starts with that package's library, for example `Mathlib.Tactic.Says` in package `mathlib`). Do not trust modules of the root package or of `path` packages.
-4. Add the **exact module names** under `[host_effects] trust` in the project's `turbo-lean.toml`. Avoid whole-package wildcards such as `Mathlib.*`; a narrow trailing glob such as `LeanSearchClient.*` is acceptable for a small package.
+- If it says first that trusted git is unavailable, fix that before anything else (see [Git requirement](#git-requirement)). Without trusted git no dependency can be shown to be clean git-pinned, so no trust list helps.
+- Otherwise it lists the **root causes** (modules refused on their own account, with package and reason) and only counts the importers that inherit the refusal. Untrustable roots are listed first. For roots in clean git-pinned dependencies it prints a `[host_effects] trust = [...]` snippet with their exact names.
+- Roots in the root package, `path` dependencies, dirty checkouts, unreadable or test modules are reported as untrustable, with the fix that applies. Modules embedding files through `include_str` that no Lake input target covers are reported separately: the check that refuses them never reads the trust list, so a trust entry would not help (the library must declare the file as a Lake `needs` input, or the module must not be imported).
+
+1. Check each module in the snippet against `lake-manifest.json`: its package must have `"type": "git"` and the module must belong to that package's library (for example `Mathlib.Tactic.Says` in package `mathlib`).
+2. **Merge** the names into `trust` in the existing `[host_effects]` table of the project's `turbo-lean.toml`, keeping its current entries. A second `[host_effects]` table is a TOML error and replacing the list brings back earlier refusals. Use exact names; avoid whole-package wildcards such as `Mathlib.*`.
 
    ```toml
    [host_effects]
-   trust = ["Mathlib.Tactic.Says", "Mathlib.Tactic.Linter.Header"]
+   trust = ["Mathlib.Tactic.Says", "Plausible.Testable"]
    ```
-5. Re-run the check, then tell the user which modules you trusted and why (the user can review the diff of `turbo-lean.toml`).
+3. Re-run the check. If the snippet said that only the first N names fit, merge them, re-run, and merge the next ones the same way. Then tell the user which modules you trusted and why (the user can review the diff of `turbo-lean.toml`).
 
 If the same modules are refused again after the edit, the dependency is probably not clean git-pinned (dirty checkout, path dependency, or unpinned revision); fix that first rather than widening the list.
 
