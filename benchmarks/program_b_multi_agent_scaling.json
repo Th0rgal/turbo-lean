@@ -1,0 +1,371 @@
+{
+  "schema": "program_b_multi_agent_scaling_v1",
+  "turbo_lean_rev": "559cef1",
+  "batteries_rev": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+  "machine": {
+    "cpu": "AMD Ryzen 9 9950X3D 16-Core Processor",
+    "vcpus": 8,
+    "ram_gib": 31.34,
+    "swap_gib": 0,
+    "kernel": "7.0.0-38-generic",
+    "arch": "x86_64"
+  },
+  "trace_spec": {
+    "edits": 16,
+    "independent": 10,
+    "overlap_groups": [
+      "overlap-A",
+      "overlap-B"
+    ],
+    "failure_probe_slot": 16,
+    "pollution_probe_slot": 99,
+    "modules": [
+      "Batteries.Data.Nat.Lemmas",
+      "Batteries.Data.Fin.Lemmas",
+      "Batteries.Data.Array.Lemmas",
+      "Batteries.Data.DList.Lemmas",
+      "Batteries.Data.AssocList.Lemmas",
+      "Batteries.Data.Range.Lemmas",
+      "Batteries.Data.String.Lemmas",
+      "Batteries.Data.BitVec.Lemmas",
+      "Batteries.Data.Float.Lemmas",
+      "Batteries.Data.List.Lemmas",
+      "Batteries.Data.Vector.Lemmas",
+      "Batteries.Data.Vector.Lemmas",
+      "Batteries.Data.Vector.Lemmas",
+      "Batteries.Data.UnionFind.Lemmas",
+      "Batteries.Data.UnionFind.Lemmas",
+      "Batteries.Data.BinomialHeap.Lemmas"
+    ],
+    "dispatch_order": [
+      11,
+      12,
+      13,
+      14,
+      15,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      16
+    ],
+    "identical_across_arms_and_N": true,
+    "cold_reset_each_round": true
+  },
+  "arms": {
+    "1": {
+      "lake_cache": {
+        "rounds": 3,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 34.28,
+        "wall_s_per_round": 11.43,
+        "cpu_s": 63.83,
+        "peak_rss_mib": 3359.9,
+        "latency_median_s": 0.55,
+        "latency_p95_s": 1.981,
+        "latency_p99_s": 2.529,
+        "latency_max_s": 3.053,
+        "cache_hit_rate": null,
+        "verified_per_machine_hour": 4726.5,
+        "verified_per_cpu_hour": 2538.0,
+        "checks_per_min": 78.77,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": null,
+        "disk_free_min_gib": null
+      },
+      "turbo_isolated": {
+        "rounds": 3,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 121.89,
+        "wall_s_per_round": 40.63,
+        "cpu_s": 86.51,
+        "peak_rss_mib": 4655.2,
+        "latency_median_s": 1.971,
+        "latency_p95_s": 6.518,
+        "latency_p99_s": 6.936,
+        "latency_max_s": 6.947,
+        "cache_hit_rate": 0.1697,
+        "verified_per_machine_hour": 1329.1,
+        "verified_per_cpu_hour": 1872.6,
+        "checks_per_min": 22.15,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": null,
+        "disk_free_min_gib": null
+      },
+      "turbo_shared": {
+        "rounds": 3,
+        "checks_per_round": 16,
+        "successful_per_round": 14.0,
+        "failed_slots_stable": [
+          10,
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 133.73,
+        "wall_s_per_round": 44.58,
+        "cpu_s": 89.87,
+        "peak_rss_mib": 4910.1,
+        "latency_median_s": 1.619,
+        "latency_p95_s": 7.035,
+        "latency_p99_s": 12.833,
+        "latency_max_s": 13.432,
+        "cache_hit_rate": 0.2365,
+        "verified_per_machine_hour": 1130.6,
+        "verified_per_cpu_hour": 1682.4,
+        "checks_per_min": 18.84,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": 29624.3,
+        "disk_free_min_gib": 4.36
+      }
+    },
+    "4": {
+      "lake_cache": {
+        "rounds": 3,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 15.12,
+        "wall_s_per_round": 5.04,
+        "cpu_s": 66.97,
+        "peak_rss_mib": 4672.7,
+        "latency_median_s": 0.633,
+        "latency_p95_s": 2.447,
+        "latency_p99_s": 3.304,
+        "latency_max_s": 3.57,
+        "cache_hit_rate": null,
+        "verified_per_machine_hour": 10712.9,
+        "verified_per_cpu_hour": 2419.0,
+        "checks_per_min": 178.55,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": null,
+        "disk_free_min_gib": null
+      },
+      "turbo_isolated": {
+        "rounds": 3,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 52.16,
+        "wall_s_per_round": 17.39,
+        "cpu_s": 87.94,
+        "peak_rss_mib": 5014.8,
+        "latency_median_s": 2.313,
+        "latency_p95_s": 7.804,
+        "latency_p99_s": 7.931,
+        "latency_max_s": 9.099,
+        "cache_hit_rate": 0.0283,
+        "verified_per_machine_hour": 3105.6,
+        "verified_per_cpu_hour": 1842.2,
+        "checks_per_min": 51.76,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": null,
+        "disk_free_min_gib": null
+      },
+      "turbo_shared": {
+        "rounds": 3,
+        "checks_per_round": 16,
+        "successful_per_round": 12.67,
+        "failed_slots_stable": [
+          10,
+          16
+        ],
+        "sqlite_lock_failures": 4,
+        "wall_s": 58.82,
+        "wall_s_per_round": 19.61,
+        "cpu_s": 87.89,
+        "peak_rss_mib": 7180.6,
+        "latency_median_s": 2.091,
+        "latency_p95_s": 6.682,
+        "latency_p99_s": 11.967,
+        "latency_max_s": 13.219,
+        "cache_hit_rate": 0.0148,
+        "verified_per_machine_hour": 2325.8,
+        "verified_per_cpu_hour": 1556.5,
+        "checks_per_min": 38.76,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": 29129.3,
+        "disk_free_min_gib": 4.35
+      }
+    },
+    "8": {
+      "lake_cache": {
+        "rounds": 2,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 8.42,
+        "wall_s_per_round": 4.21,
+        "cpu_s": 42.04,
+        "peak_rss_mib": 6076.2,
+        "latency_median_s": 0.877,
+        "latency_p95_s": 2.91,
+        "latency_p99_s": 3.055,
+        "latency_max_s": 3.236,
+        "cache_hit_rate": null,
+        "verified_per_machine_hour": 12825.1,
+        "verified_per_cpu_hour": 2569.0,
+        "checks_per_min": 213.75,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": null,
+        "disk_free_min_gib": null
+      },
+      "turbo_isolated": {
+        "rounds": 2,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 27.65,
+        "wall_s_per_round": 13.83,
+        "cpu_s": 57.64,
+        "peak_rss_mib": 5704.2,
+        "latency_median_s": 3.797,
+        "latency_p95_s": 8.04,
+        "latency_p99_s": 8.424,
+        "latency_max_s": 8.487,
+        "cache_hit_rate": 0.0,
+        "verified_per_machine_hour": 3905.8,
+        "verified_per_cpu_hour": 1873.7,
+        "checks_per_min": 65.1,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": null,
+        "disk_free_min_gib": null
+      },
+      "turbo_shared": {
+        "rounds": 2,
+        "checks_per_round": 16,
+        "successful_per_round": 12.5,
+        "failed_slots_stable": [
+          10,
+          16
+        ],
+        "sqlite_lock_failures": 3,
+        "wall_s": 32.53,
+        "wall_s_per_round": 16.27,
+        "cpu_s": 61.12,
+        "peak_rss_mib": 7920.4,
+        "latency_median_s": 2.469,
+        "latency_p95_s": 7.472,
+        "latency_p99_s": 12.687,
+        "latency_max_s": 13.745,
+        "cache_hit_rate": 0.0,
+        "verified_per_machine_hour": 2766.4,
+        "verified_per_cpu_hour": 1472.5,
+        "checks_per_min": 46.11,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": 29011.7,
+        "disk_free_min_gib": 4.34
+      }
+    },
+    "16": {
+      "lake_cache": {
+        "rounds": 2,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 9.18,
+        "wall_s_per_round": 4.59,
+        "cpu_s": 45.32,
+        "peak_rss_mib": 9639.4,
+        "latency_median_s": 1.624,
+        "latency_p95_s": 3.634,
+        "latency_p99_s": 4.228,
+        "latency_max_s": 4.882,
+        "cache_hit_rate": null,
+        "verified_per_machine_hour": 11759.6,
+        "verified_per_cpu_hour": 2383.1,
+        "checks_per_min": 195.99,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": null,
+        "disk_free_min_gib": null
+      },
+      "turbo_isolated": {
+        "rounds": 2,
+        "checks_per_round": 16,
+        "successful_per_round": 15.0,
+        "failed_slots_stable": [
+          16
+        ],
+        "sqlite_lock_failures": 0,
+        "wall_s": 22.43,
+        "wall_s_per_round": 11.22,
+        "cpu_s": 54.29,
+        "peak_rss_mib": 3352.6,
+        "latency_median_s": 5.586,
+        "latency_p95_s": 10.086,
+        "latency_p99_s": 10.671,
+        "latency_max_s": 11.732,
+        "cache_hit_rate": 0.0,
+        "verified_per_machine_hour": 4814.8,
+        "verified_per_cpu_hour": 1989.3,
+        "checks_per_min": 80.25,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": 29382.3,
+        "disk_free_min_gib": 4.32
+      },
+      "turbo_shared": {
+        "rounds": 2,
+        "checks_per_round": 16,
+        "successful_per_round": 10.0,
+        "failed_slots_stable": [
+          10,
+          16
+        ],
+        "sqlite_lock_failures": 9,
+        "wall_s": 21.01,
+        "wall_s_per_round": 10.5,
+        "cpu_s": 37.58,
+        "peak_rss_mib": 7123.1,
+        "latency_median_s": 2.396,
+        "latency_p95_s": 7.932,
+        "latency_p99_s": 9.074,
+        "latency_max_s": 15.198,
+        "cache_hit_rate": 0.0,
+        "verified_per_machine_hour": 3427.1,
+        "verified_per_cpu_hour": 1915.9,
+        "checks_per_min": 57.12,
+        "pollution_probe_ok": true,
+        "mem_available_min_mib": 29111.7,
+        "disk_free_min_gib": 4.34
+      }
+    }
+  },
+  "diagnostics": {
+    "turbo_shared_n16_stagger_150ms": {
+      "successful": 14,
+      "checks": 16,
+      "wall_s": 14.724,
+      "sqlite_lock_failures": 0
+    }
+  }
+}

@@ -3,7 +3,7 @@
   "schema_version": 1,
   "baseline_rev": "559cef1",
   "baseline_pr": 761,
-  "generated_utc": "2026-12-12T13:00:00Z",
+  "generated_utc": "2026-12-12T15:12:00Z",
   "canonical_docs": {
     "roadmap": "roadmap/ROADMAP.md",
     "architecture_decisions": "roadmap/ARCHITECTURE_DECISIONS.md",
@@ -27,6 +27,7 @@
     ]
   },
   "committed_receipts": {
+    "program_b_multi_agent_scaling": "benchmarks/program_b_multi_agent_scaling.json",
     "p5_cold_build_vs_lake": "benchmarks/p5_cold_build_vs_lake.json",
     "p5_cold_build_vs_lake_audited": "benchmarks/p5_cold_build_vs_lake_audited.json",
     "p4_h3_import_cone_cache": "benchmarks/p4_h3_import_cone_cache.json",
@@ -251,6 +252,22 @@
             "tracking_issue": 728
           },
           "note": "Kernel implication-chain verification landed in #725; keyword token gate (`reject_cut_shard_effects`) awaits replacement by `bwrap` shard replay (#728)."
+        },
+        {
+          "id": "B-04",
+          "workload": "batteries_16_committed_edits_cold_home_prepared_lake_cache",
+          "regime": "incremental",
+          "status": "NEGATIVE_RESULT",
+          "challenge_id": "TL-08",
+          "receipt": "benchmarks/program_b_multi_agent_scaling.json",
+          "metrics": {
+            "agents": [1, 4, 8, 16],
+            "rounds_per_arm": [3, 3, 2, 2],
+            "shared_sqlite_lock_failures": [0, 4, 3, 9],
+            "shared_successful_per_round": [14, 12.67, 12.5, 10],
+            "expected_successful_per_round": 15
+          },
+          "note": "Exploratory CLI baseline, not a CoW pool promotion test. Shared Turbo trails isolated Turbo and cached Lake at every concurrency. Slot 16 is intentionally invalid; valid slot 10 also fails in shared mode even at N=1 without lock errors. The staggered N=16 diagnostic still verified only 14 valid edits. Aggregate receipt only; repeat with paired runs and retain per-edit logs."
         }
       ]
     },
