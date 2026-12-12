@@ -17257,6 +17257,85 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_hygiene_negative_control_modules_build_uncached_without_stamps_or_leakage() -> Result<()>
+    {
+        let _guard = native_build_env_guard();
+        let _neg = ScopedEnvVar::set(
+            crate::splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+            "NegCtrl.*,NegRunner",
+        );
+        let dir = make_temp_test_dir("hygiene_neg_controls");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("NegCtrl"))?;
+        fs::create_dir_all(proj.join("App"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"negproj\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n[[lean_lib]]\nname = \"NegCtrl\"\nglobs = [\"NegCtrl.+\", \"NegRunner\"]\n",
+        )?;
+        fs::write(proj.join("App/Clean.lean"), "theorem ok : True := trivial\n")?;
+        fs::write(
+            proj.join("NegCtrl/Bad.lean"),
+            "axiom badAx : False\nset_option warn.sorry false in\ntheorem s : False := by sorry\n",
+        )?;
+        fs::write(
+            proj.join("NegRunner.lean"),
+            "import NegCtrl.Bad\nimport App.Clean\ntheorem r : True := ok\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let rep = build_project_modules_native(
+            &mut store,
+            &proj,
+            &["NegCtrl".to_string()],
+            "trusted",
+            1,
+            false,
+            true,
+            None,
+        )?;
+        assert_eq!(rep.modules_compiled, 3, "{rep:?}");
+        assert!(
+            rep.modules_outside_publication_gate
+                .contains(&"NegCtrl.Bad".to_string()),
+            "{rep:?}"
+        );
+        assert!(
+            !proj.join(".lake/build/lib/lean/NegCtrl/Bad.trace").exists()
+                && !proj.join(".lake/build/lib/lean/NegRunner.trace").exists(),
+            "negative-control modules must emit no Lake sidecars"
+        );
+        let cached_actions: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM actions WHERE kind = 'module_unit'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(cached_actions, 1, "only App.Clean may enter CAS");
+        let neg_audits: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM kernel_audited_oleans_auth WHERE module_name LIKE 'Neg%'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(neg_audits, 0, "negative-control modules must mint 0 audit stamps");
+
+        // Any non-listed module importing a negative-control module fails closed at DAG time.
+        fs::write(
+            proj.join("App/Clean.lean"),
+            "import NegCtrl.Bad\ntheorem ok : True := trivial\n",
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        let err = build_module_dag_with_trust(&cfg, &["App".to_string()], false)
+            .expect_err("normal module importing negative control must be rejected");
+        assert!(
+            format!("{err:#}").contains("negative_control_modules"),
+            "{err:#}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_git_pinned_extern_lib_dep_mixed_manifest_stays_fresh_for_check() -> Result<()> {
         let _env_guard = native_build_env_guard();
         let dir = make_temp_test_dir("git_extern_lib_mixed_manifest");

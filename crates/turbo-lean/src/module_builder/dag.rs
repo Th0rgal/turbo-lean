@@ -11038,25 +11038,38 @@ pub(super) fn build_module_dag_inner(
     Ok(dag)
 }
 
-/// `[hygiene] test_modules`: a module whose `run_cmd` was waived may weaken the environment it
-/// exports, so only other listed test modules may import it.
+/// `[hygiene] test_modules` / `negative_control_modules`: a waived test module may only be
+/// imported by listed test or negative-control modules, and a `negative_control_module` may only
+/// be imported by other `negative_control_modules`.
 fn reject_non_test_importers_of_waived_modules(dag: &ModuleDag) -> Result<()> {
-    if !splitter::has_nonempty_policy_env(splitter::HYGIENE_TEST_MODULES_ENV) {
+    let has_test = splitter::has_nonempty_policy_env(splitter::HYGIENE_TEST_MODULES_ENV);
+    let has_neg =
+        splitter::has_nonempty_policy_env(splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
+    if !has_test && !has_neg {
         return Ok(());
     }
-    let waived = |name: &str| {
-        splitter::hygiene_test_module(name)
+    let waived_test = |name: &str| {
+        has_test
+            && splitter::hygiene_test_module(name)
             && dag.nodes.get(name).is_some_and(|n| {
-            load_source_analysis_cached(&n.src_path)
-                .map(|an| an.hygiene.waived_as_test_module(name))
-                .unwrap_or(true)
-        })
+                load_source_analysis_cached(&n.src_path)
+                    .map(|an| an.hygiene.waived_as_test_module(name))
+                    .unwrap_or(true)
+            })
     };
+    let is_neg = |name: &str| has_neg && splitter::hygiene_negative_control_module(name);
     for (name, node) in &dag.nodes {
-        if splitter::hygiene_test_module(name) {
+        if !is_neg(name) {
+            if let Some(dep) = node.direct_dag_deps.iter().find(|d| is_neg(d)) {
+                anyhow::bail!(
+                    "Module `{name}` imports `{dep}`, which is listed in `[hygiene] negative_control_modules`; only other listed negative_control_modules may import it"
+                );
+            }
+        }
+        if splitter::hygiene_test_module(name) || is_neg(name) {
             continue;
         }
-        if let Some(dep) = node.direct_dag_deps.iter().find(|d| waived(d)) {
+        if let Some(dep) = node.direct_dag_deps.iter().find(|d| waived_test(d)) {
             anyhow::bail!(
                 "Module `{name}` imports `{dep}`, whose `run_cmd` is waived by `[hygiene] test_modules`; only listed test modules may import it"
             );

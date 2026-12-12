@@ -1664,6 +1664,9 @@ pub fn write_lake_module_hashes_and_trace(
 /// A `[hygiene] test_modules` module that is, or imports, a module whose `run_cmd` was waived:
 /// tainted, never cached, and given no Lake sidecars.
 pub(super) fn waived_test_closure(dag: &ModuleDag, node: &ModuleNode) -> bool {
+    if crate::splitter::hygiene_negative_control_module(&node.module_name) {
+        return true;
+    }
     if !crate::splitter::hygiene_test_module(&node.module_name) {
         return false;
     }
@@ -1672,6 +1675,9 @@ pub(super) fn waived_test_closure(dag: &ModuleDag, node: &ModuleNode) -> bool {
     while let Some(m) = stack.pop() {
         if !seen.insert(m.clone()) {
             continue;
+        }
+        if crate::splitter::hygiene_negative_control_module(&m) {
+            return true;
         }
         let Some(n) = dag.nodes.get(&m) else {
             continue;
@@ -7912,11 +7918,13 @@ fn build_project_modules_native_inner(
                                 // Decided from the frozen classification: tainted when the DAG was
                                 // built, and still the analysed bytes the DAG keyed.
                                 let waived_test_module = tainted_elab_host_effect_mods.contains(&mod_name)
-                                    && crate::splitter::hygiene_test_module(&mod_name)
+                                    && (crate::splitter::hygiene_test_module(&mod_name)
+                                        || crate::splitter::hygiene_negative_control_module(&mod_name))
                                     && load_source_analysis_cached(&node.src_path).is_ok_and(|an| {
                                         blake3::Hash::from(an.blake3).to_hex().as_str()
                                             == node.src_blake3.as_str()
-                                            && an.hygiene.waived_as_test_module(&mod_name)
+                                            && (an.hygiene.waived_as_test_module(&mod_name)
+                                                || an.hygiene.waived_as_negative_control_module(&mod_name))
                                     });
                                 // Only publication-gate verdicts are waived; timeouts, replay and
                                 // infrastructure failures still fail the build.
@@ -8000,7 +8008,10 @@ fn build_project_modules_native_inner(
 
                         match step_res {
                             Ok(Some((accepted_dig, cas_req_opt))) => {
-                                if kernel_audit && !is_untrusted {
+                                if kernel_audit
+                                    && !is_untrusted
+                                    && !crate::splitter::hygiene_negative_control_module(&mod_name)
+                                {
                                     if let Some(ModuleAuditAuthority::Snapshot((
                                         ref snap,
                                         record_rep,
@@ -8705,6 +8716,11 @@ pub fn build_cone_export_filter_with(
             ("ffi", "allow", "TURBO_LEAN_ALLOWED_FFI"),
             ("ffi", "cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
             ("hygiene", "test_modules", crate::splitter::HYGIENE_TEST_MODULES_ENV),
+            (
+                "hygiene",
+                "negative_control_modules",
+                crate::splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+            ),
             ("host_effects", "trust", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
             (
                 "host_effects",

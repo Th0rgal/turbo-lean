@@ -172,7 +172,9 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
 ) -> bool {
     // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module is
     // never reused from a stamp or cache.
-    if analysis.hygiene.waived_as_test_module(module_name) {
+    if analysis.hygiene.waived_as_test_module(module_name)
+        || crate::splitter::hygiene_negative_control_module(module_name)
+    {
         return true;
     }
     let Some(pkg_root_canon) = canonicalize_dir_cached(pkg_root) else {
@@ -216,9 +218,10 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    if crate::splitter::hygiene_test_module(module_name)
-        && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
-            .waived_as_test_module(module_name)
+    if crate::splitter::hygiene_negative_control_module(module_name)
+        || (crate::splitter::hygiene_test_module(module_name)
+            && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
+                .waived_as_test_module(module_name))
     {
         return true;
     }
@@ -385,7 +388,9 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
 ) -> bool {
     // `[hygiene] test_modules`: a waived `run_cmd` may change the environment, so the module and
     // its importers are built but never cached.
-    if analysis.hygiene.waived_as_test_module(module_name) {
+    if analysis.hygiene.waived_as_test_module(module_name)
+        || crate::splitter::hygiene_negative_control_module(module_name)
+    {
         return true;
     }
     // Source text read back to refine the analysis: exactly the bytes `analysis` describes, so a
@@ -472,9 +477,10 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    if crate::splitter::hygiene_test_module(module_name)
-        && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
-            .waived_as_test_module(module_name)
+    if crate::splitter::hygiene_negative_control_module(module_name)
+        || (crate::splitter::hygiene_test_module(module_name)
+            && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
+                .waived_as_test_module(module_name))
     {
         true
     } else if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) {
