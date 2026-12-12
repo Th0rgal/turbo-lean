@@ -68,6 +68,27 @@ This file is the single source of truth for onboarding measurements. Every bench
 6. No install or MCP docs.
 7. Closure copies taking 3.1 GB.
 
+### Supplementary scripted reference (`scripts/bench_onboarding.py`, before P0)
+
+These numbers are not a re-measurement of the baseline above. They come from validating the benchmark script itself.
+
+**Conditions:**
+- Main @ `c37b8c79` template binary.
+- `--fixture generated` (a tiny Lake project, v4.36.0), 3 trials, medians.
+- Idle Boat VM: 8 vCPU / 16 GB, Ubuntu 24.04, git 2.43.
+- `setup` was the manual `.mcp.json` write, because `turbo-lean setup` did not exist yet.
+
+| Step (ms) | cold worker, daemon on (real-user path) | cold worker, daemon off | warm worker, daemon on | warm worker, daemon off |
+|---|---|---|---|---|
+| install (copy binary) | 12 | 9 | 16 | 8 |
+| first_check_cli | **31,963** | 15,864 | 563 | 522 |
+| first_mcp_call | 41 | 313 | 44 | 313 |
+| warm_recheck | 35 | 2 | 39 | 3 |
+| edit_recheck | 223 | 141 | 230 | 137 |
+| total (install + setup + first check) | 31,976 | 15,873 | 580 | 531 |
+
+On an idle machine, the cold first check is dominated by compiling the worker on first use. With the daemon on, that cost roughly doubles (about 32 s against about 16 s). Once the worker exists, onboarding a small project already takes under 1 s.
+
 ## Targets
 
 | Metric | After P0 | After P1 |
