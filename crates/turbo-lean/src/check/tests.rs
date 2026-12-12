@@ -1571,7 +1571,7 @@ fn test_shard_key_binds_kernel_audit_digest() {
         alien_bin_digest: None,
         fallback_reason: None,
         con_leche_bin_path: None,
-        alien_bin_path: None,
+        alien_bin_path: None, export: None,
     };
     let key = |p: &crate::kernel::KernelProvenance| {
         crate::lake_build::compute_shard_key_with_args(

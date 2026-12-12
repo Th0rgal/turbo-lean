@@ -40,6 +40,16 @@ pub struct VerificationReceipt {
     pub alien_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alien_bin_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exporter_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_closure_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ndjson_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_count: Option<usize>,
     pub interface_hash: String,
     pub action_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -551,6 +561,18 @@ fn bind_alien_provenance_hash(base_hash: &str, rev: Option<&str>, bin_digest: Op
 }
 
 impl VerificationReceipt {
+    fn has_export(&self) -> bool {
+        self.export_format.is_some() || self.exporter_digest.is_some() || self.resolved_closure_digest.is_some()
+            || self.ndjson_digest.is_some() || self.partition_count.is_some()
+    }
+
+    fn bind_export_hash(&self, base: String) -> String {
+        if !self.has_export() { return base; }
+        let payload = ("alien-export-v1", base, &self.export_format, &self.exporter_digest,
+            &self.resolved_closure_digest, &self.ndjson_digest, self.partition_count);
+        blake3::hash(&serde_json::to_vec(&payload).unwrap()).to_hex().to_string()
+    }
+
     fn base_receipt_hash_with_csimp(
         &self,
         active_csimp_digest: Option<&str>,
@@ -586,16 +608,21 @@ impl VerificationReceipt {
                     &self.per_file_interfaces,
                 );
                 let with_cl = bind_con_leche_bin_digest(&base, self.con_leche_bin_digest.as_deref());
-                bind_alien_provenance_hash(&with_cl, self.alien_rev.as_deref(), self.alien_bin_digest.as_deref())
+                self.bind_export_hash(bind_alien_provenance_hash(&with_cl, self.alien_rev.as_deref(), self.alien_bin_digest.as_deref()))
             }
         };
         bind_transitive_csimp_posture_digest(&with_active, transitive_csimp_posture_digest)
     }
 
-    pub fn bind_alien_provenance(&mut self, alien_rev: Option<&str>, alien_bin_digest: Option<&str>) {
+    pub fn bind_alien_provenance(&mut self, alien_rev: Option<&str>, alien_bin_digest: Option<&str>, export: Option<&crate::kernel::ExportProvenance>) {
         if alien_rev.is_none() && alien_bin_digest.is_none() { return; }
         self.alien_rev = alien_rev.map(String::from);
         self.alien_bin_digest = alien_bin_digest.map(String::from);
+        self.export_format = export.map(|_| crate::kernel::ALIEN_EXPORT_FORMAT.to_owned());
+        self.exporter_digest = export.map(|info| info.exporter_digest.clone());
+        self.resolved_closure_digest = export.map(|info| info.resolved_closure_digest.clone());
+        self.ndjson_digest = export.map(|info| info.ndjson_digest.clone());
+        self.partition_count = export.map(|info| info.partition_count);
         self.receipt_blake3 = self.base_receipt_hash_with_csimp(
             self.active_csimp_digest.as_deref(),
             self.transitive_csimp_posture_digest.as_deref(),
@@ -999,6 +1026,11 @@ pub fn build_verification_receipt_with_full_provenance(
         con_leche_bin_digest: con_leche_bin_digest.map(String::from),
         alien_rev: None,
         alien_bin_digest: None,
+        export_format: None,
+        exporter_digest: None,
+        resolved_closure_digest: None,
+        ndjson_digest: None,
+        partition_count: None,
         interface_hash: interface_hash.to_string(),
         action_key: action_key.to_string(),
         active_csimp_digest,
@@ -1180,6 +1212,14 @@ fn verify_single_receipt_integrity_and_provenance(
     }
     let (ar, ad) = (classify_receipt_str_field(receipt.alien_rev.as_deref()), classify_receipt_str_field(receipt.alien_bin_digest.as_deref()));
     anyhow::ensure!(receipt.schema_version != 1 || (ar == 0 && ad == 0), "{label} receipt v1 cannot carry alien provenance");
+    if receipt.has_export() {
+        anyhow::ensure!(matches!(engine_kind, 4 | 5) && receipt.schema_version == 2
+            && receipt.export_format.as_deref() == Some(crate::kernel::ALIEN_EXPORT_FORMAT)
+            && receipt.partition_count.is_some_and(|count| count > 0)
+            && [&receipt.exporter_digest, &receipt.resolved_closure_digest, &receipt.ndjson_digest].iter()
+                .all(|digest| digest.as_deref().is_some_and(|hex| blake3::Hash::from_hex(hex).is_ok())),
+            "{label} receipt invalid alien export provenance");
+    }
     anyhow::ensure!(ar != 1 && ad != 1, "{label} receipt `alien_rev`/`alien_bin_digest` cannot be blank");
     anyhow::ensure!(
         if matches!(engine_kind, 4 | 5) { ar == 2 && ad == 2 } else { ar == 0 && ad == 0 },
@@ -1224,7 +1264,7 @@ fn verify_single_receipt_integrity_and_provenance(
                     &receipt.per_file_interfaces,
                 );
                 let with_cl = bind_con_leche_bin_digest(&base, receipt.con_leche_bin_digest.as_deref());
-                bind_alien_provenance_hash(&with_cl, receipt.alien_rev.as_deref(), receipt.alien_bin_digest.as_deref())
+                receipt.bind_export_hash(bind_alien_provenance_hash(&with_cl, receipt.alien_rev.as_deref(), receipt.alien_bin_digest.as_deref()))
             }),
         _ => None,
     }
@@ -1902,6 +1942,27 @@ open Lean TurboLean.ZygoteWorker
             manual_entries.active_csimp_digest
         );
         assert!(verify_receipt_data(&bound, None, None).is_ok());
+    }
+
+    #[test]
+    fn receipt_roundtrips_and_authenticates_alien_export() {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|err| err.into_inner());
+        let mut receipt = build_verification_receipt_with_provenance("trusted", "both-alien", "v4.36.0",
+            None, "interface", "action", 1, 0, 0, BTreeMap::new());
+        let info = crate::kernel::ExportProvenance {
+            exporter_digest: "ab".repeat(32), resolved_closure_digest: "cd".repeat(32),
+            ndjson_digest: "ef".repeat(32), partition_count: 2,
+        };
+        receipt.bind_alien_provenance(Some("rev"), Some(&"12".repeat(32)), Some(&info));
+        let mut parsed: VerificationReceipt = serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
+        assert_eq!(parsed.export_format.as_deref(), Some(crate::kernel::ALIEN_EXPORT_FORMAT));
+        assert_eq!(parsed.exporter_digest, Some(info.exporter_digest));
+        assert_eq!(parsed.resolved_closure_digest, Some(info.resolved_closure_digest));
+        assert_eq!(parsed.ndjson_digest, Some(info.ndjson_digest));
+        assert_eq!(parsed.partition_count, Some(2));
+        verify_receipt_data(&parsed, None, None).unwrap();
+        parsed.partition_count = Some(1);
+        assert!(verify_receipt_data(&parsed, None, None).is_err());
     }
 
     #[test]

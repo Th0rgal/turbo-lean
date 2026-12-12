@@ -580,6 +580,16 @@ fn read_verified_replay_hmac_key_file(
     }
 }
 
+pub(crate) fn export_auth_key(workspace: Option<&Path>) -> Option<[u8; 32]> {
+    let root = crate::shm_cache::persistent_cache_root()?;
+    let excluded: Vec<_> = workspace.into_iter().map(Path::to_owned).collect();
+    if path_is_inside_any_disallowed_root(&root, &excluded) { return None; }
+    ensure_store_locks_dir_durable(&root).ok()?;
+    #[cfg(unix)]
+    if !crate::shm_cache::resolved_ancestors_trusted(&root.canonicalize().ok()?) { return None; }
+    get_or_create_verified_replay_hmac_key(&root, &excluded)
+}
+
 fn get_or_create_verified_replay_hmac_key(
     store_root: &Path,
     disallowed_roots: &[PathBuf],
