@@ -5517,6 +5517,7 @@ fn build_project_modules_native_inner(
     kernel_audit: bool,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
+    validate_audit_domain(trust_domain, kernel_audit)?;
     if !kernel_audit {
         anyhow::ensure!(
             trust_domain == "local_unaudited",
@@ -6491,22 +6492,7 @@ fn build_project_modules_native_inner(
                             )?;
                         let node_has_elab_host_effects = cache_excluded_mods.contains(&mod_name)
                             || if kernel_audit {
-                                load_source_analysis_cached(&node.src_path)
-                                    .ok()
-                                    .map(|an| {
-                                        node_source_has_disallowed_elab_host_effects_from_analysis(
-                                            &cfg, node, &an,
-                                        )
-                                    })
-                                    .unwrap_or_else(|| {
-                                        fs::read_to_string(&node.src_path)
-                                            .map(|s| {
-                                                node_source_has_disallowed_elab_host_effects(
-                                                    &cfg, node, &s,
-                                                )
-                                            })
-                                            .unwrap_or(true)
-                                    })
+                                node_source_has_disallowed_elab_host_effects_cached(&cfg, node)
                             } else {
                                 path_ineligible_for_fast_local_cache_cached(
                                     &cfg,

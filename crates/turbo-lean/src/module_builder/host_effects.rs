@@ -2700,7 +2700,7 @@ pub(crate) fn node_source_has_disallowed_elab_host_effects(
     )
 }
 
-fn node_source_has_disallowed_elab_host_effects_cached(
+pub(super) fn node_source_has_disallowed_elab_host_effects_cached(
     cfg: &ProjectConfig,
     node: &ModuleNode,
 ) -> bool {
@@ -2714,7 +2714,7 @@ fn node_source_has_disallowed_elab_host_effects_cached(
         })
 }
 
-pub(super) fn compute_tainted_elab_host_effect_modules(
+pub(crate) fn compute_tainted_elab_host_effect_modules(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
 ) -> HashSet<String> {
@@ -2758,7 +2758,7 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
 /// Fast-local (`!kernel_audit`, `"local_unaudited"` CAS) cache-exclusion predicate.
 ///
 /// Matches `lake build`'s local trust model while excluding all `[hygiene] test_modules`,
-/// negative-control modules, and untraced `include_str`/`include_bin` embeds.
+/// negative-control modules, host reads, and untraced `include_str`/`include_bin` embeds.
 /// Audited / trusted / untrusted builds never consult this; they keep
 /// [`compute_tainted_elab_host_effect_modules`] and never read `"local_unaudited"` CAS.
 fn fast_local_pkg_covers_includes(
@@ -2792,6 +2792,7 @@ pub(super) fn source_ineligible_for_fast_local_cache(
 ) -> bool {
     crate::splitter::hygiene_negative_control_module(module_name)
         || crate::splitter::hygiene_test_module(module_name)
+        || crate::splitter::source_may_read_host_state(src_raw)
         || !fast_local_pkg_covers_includes(cfg, pkg_root, module_name, src_path, Some(src_raw))
 }
 
@@ -2807,6 +2808,9 @@ pub(super) fn path_ineligible_for_fast_local_cache_cached(
         return true;
     }
     if let Ok(an) = load_source_analysis_cached(src_path) {
+        if an.reads_host_state {
+            return true;
+        }
         if !an.uses_include_str {
             return !fast_local_pkg_covers_includes(cfg, pkg_root, module_name, src_path, None);
         }
@@ -2816,7 +2820,7 @@ pub(super) fn path_ineligible_for_fast_local_cache_cached(
         .unwrap_or(true)
 }
 
-pub(super) fn compute_fast_local_uncacheable_modules(
+pub(crate) fn compute_fast_local_uncacheable_modules(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
 ) -> HashSet<String> {

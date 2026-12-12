@@ -8608,6 +8608,7 @@ pub(super) fn flush_all_verified_dep_manifests(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn probe_warm_on_disk_module_candidate(
     cfg: &ProjectConfig,

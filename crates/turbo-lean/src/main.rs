@@ -603,6 +603,9 @@ enum DaemonCommands {
 fn main() -> Result<()> {
     let process_t0 = std::time::Instant::now();
     let cli = Cli::parse();
+    if let Commands::Build { trust_domain, audit, .. } = &cli.command {
+        module_builder::validate_audit_domain(trust_domain, *audit)?;
+    }
     // Global flags (`--max-memory-mb`, `--no-auto-worktree-link`, `--no-rebuild-upstream` /
     // `--frozen-cone`) must reach the process env before ANY early return (the `daemon`
     // short-circuit below) or lifecycle/one-shot setup, not only inside `run`. Idempotent.

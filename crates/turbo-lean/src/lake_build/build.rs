@@ -1234,6 +1234,7 @@ fn run_build(
     };
     let is_untrusted = trust_domain.starts_with("untrusted");
     let effective_audit = audit || is_untrusted;
+    crate::module_builder::validate_audit_domain(&trust_domain, effective_audit)?;
     let audit_mode = if effective_audit {
         "kernel_replay"
     } else {
@@ -1252,6 +1253,7 @@ fn run_build(
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let mut resolved_exe_targets: Vec<crate::module_builder::ResolvedExeLinkTarget> = Vec::new();
     let mut module_prep_targets: Vec<String> = targets.clone();
+    let mut full_cache_eligible = false;
     if has_lake_config(&canon_dir) {
         let cfg =
             crate::module_builder::resolve_project_config_with_trust(&canon_dir, is_untrusted)
@@ -1358,6 +1360,14 @@ fn run_build(
         }
         resolved_exe_targets = exe_t;
         module_prep_targets = prep_t;
+        let dag = crate::module_builder::build_module_dag_with_trust(
+            &cfg, &module_prep_targets, is_untrusted,
+        )?;
+        full_cache_eligible = if effective_audit {
+            crate::module_builder::compute_tainted_elab_host_effect_modules(&cfg, &dag).is_empty()
+        } else {
+            crate::module_builder::compute_fast_local_uncacheable_modules(&cfg, &dag).is_empty()
+        };
     }
     let (action_key, interface_hash, file_hashes) = compute_project_interface_key_fast_summary(
         store,
@@ -1368,7 +1378,7 @@ fn run_build(
     )?;
 
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
-    let outcome = if has_external_dep_build {
+    let outcome = if !full_cache_eligible || has_external_dep_build {
         None
     } else {
         Some(store.acquire_singleflight(
@@ -1515,7 +1525,8 @@ fn run_build(
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
             let mut build_report = crate::module_builder::NativeBuildReport::default();
-            let oleans_up_to_date = targets.is_empty()
+            let oleans_up_to_date = full_cache_eligible
+                && targets.is_empty()
                 && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
                 && (!effective_audit
                     || are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes));
@@ -1581,7 +1592,9 @@ fn run_build(
 
             let t_stage = std::time::Instant::now();
             let dur_ms = t0.elapsed().as_millis() as i64;
-            let (outputs, manifest_hash, linked) = if has_out_of_tree_dep_build_dir(&canon_dir) {
+            let (outputs, manifest_hash, linked) = if !full_cache_eligible
+                || has_out_of_tree_dep_build_dir(&canon_dir)
+            {
                 (Vec::new(), String::new(), 0usize)
             } else {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;

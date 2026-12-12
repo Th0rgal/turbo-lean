@@ -1962,6 +1962,8 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         ("ffi_cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
         ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
+        ("test_modules", splitter::HYGIENE_TEST_MODULES_ENV),
+        ("negative_control_modules", splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();

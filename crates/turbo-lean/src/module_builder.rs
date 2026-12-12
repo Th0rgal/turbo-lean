@@ -34,6 +34,15 @@ mod publish;
 pub use self::publish::*;
 mod dep_cone;
 pub use self::dep_cone::*;
+
+pub(crate) fn validate_audit_domain(domain: &str, audit: bool) -> Result<()> {
+    anyhow::ensure!(
+        !audit || domain != "local_unaudited",
+        "kernel audit cannot use the `local_unaudited` trust domain"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../tests/support/lean_options.rs"]
 pub(crate) mod option_cases;
@@ -17477,6 +17486,13 @@ globs = ["Down.+"]
         fs::remove_dir_all(project.join(".lake/build"))?;
         assert_eq!(build(&mut store)?.modules_cached, 3);
         assert!(!manifest.exists());
+        for (untrusted, audit) in [(false, true), (true, false)] {
+            let err = build_project_modules_native_with_audit(
+                &mut store, &project, &targets, "local_unaudited", 1, untrusted, true, None, audit,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("local_unaudited"));
+        }
         let mut empty = TurboStore::open(Some(&dir.join("empty")))?;
         assert_eq!(build(&mut empty)?.modules_up_to_date_reused, 3);
         assert!(!manifest.exists());
@@ -17509,7 +17525,6 @@ globs = ["Down.+"]
             proj_dir.join("lakefile.toml"),
             "name = \"elig\"\ndefaultTargets = [\"Elig\"]\n[[lean_lib]]\nname = \"Elig\"\nglobs = [\"Elig.+\"]\n",
         )?;
-        // Module A uses `#eval` + `initialize`/`IO.FS` (tainted under audited policy); B imports A.
         fs::write(
             proj_dir.join("Elig/A.lean"),
             "def f (s : IO.FS.Stream) : IO Unit := s.flush\ninitialize ref : IO.Ref Nat ← IO.mkRef 0\n#eval (1 + 1)\ndef valA : Nat := 42\n",
@@ -17536,29 +17551,22 @@ globs = ["Down.+"]
                 .expect("count query")
         };
 
-        // 1. Cold fast-local build compiles both, caches in `local_unaudited`, mints ZERO `trusted`
-        //    module CAS entries, and does not stamp tainted modules into verified manifest.
         let rep1 = build(&mut store, &[], false)?;
         assert_eq!(rep1.modules_compiled, 2, "{rep1:?}");
         assert_eq!(count_trusted_units(&store), 0);
         assert!(!proj_dir.join(".lake/build/.turbo_verified_sources.json").is_file());
 
-        // 2. Unchanged fast-local rebuild hits `local_unaudited` CAS (0 compiled).
         let rep2 = build(&mut store, &[], false)?;
-        assert_eq!((rep2.modules_compiled, rep2.modules_cached), (0, 2), "{rep2:?}");
+        assert_eq!((rep2.modules_compiled, rep2.modules_cached), (2, 0), "{rep2:?}");
 
-        // 3. Clean `.lake/build` + warm `local_unaudited` CAS restores both (0 compiled).
         fs::remove_dir_all(proj_dir.join(".lake/build"))?;
         let rep3 = build(&mut store, &[], false)?;
-        assert_eq!((rep3.modules_compiled, rep3.modules_cached), (0, 2), "{rep3:?}");
+        assert_eq!((rep3.modules_compiled, rep3.modules_cached), (2, 0), "{rep3:?}");
 
-        // 4. Empty CAS + warm `.lake/build` reuses both via Lake sidecar/trace (0 compiled).
         let mut empty_store = TurboStore::open(Some(&dir.join("empty_store")))?;
         let rep4 = build(&mut empty_store, &[], false)?;
-        assert_eq!((rep4.modules_compiled, rep4.modules_up_to_date_reused), (0, 2), "{rep4:?}");
+        assert_eq!((rep4.modules_compiled, rep4.modules_up_to_date_reused), (2, 0), "{rep4:?}");
 
-        // 5. Audited build (`--audit` / `trusted`) on the SAME workspace & store stays fail-closed:
-        //    refuses `local_unaudited` CAS & warm reuse, recompiles both, mints ZERO `trusted` units.
         let rep5 = build(&mut store, &[], true)?;
         assert_eq!(
             (rep5.modules_compiled, rep5.modules_cached, rep5.modules_up_to_date_reused),
@@ -17567,12 +17575,24 @@ globs = ["Down.+"]
         );
         assert_eq!(count_trusted_units(&store), 0);
 
-        // 6. Untraced `include_str` remains uncached even in fast-local mode.
         fs::write(proj_dir.join("data.txt"), "hello")?;
         fs::write(proj_dir.join("Elig/Inc.lean"), "def s : String := include_str \"../data.txt\"\n")?;
         let inc_t = vec!["Elig.Inc".to_string()];
         assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
         assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
+
+        fs::write(
+            proj_dir.join("Elig/Env.lean"),
+            "import Lean\nelab \"envValue\" : term => do return Lean.mkStrLit ((← IO.getEnv \"ELIG_TEST_INPUT\").getD \"missing\")\ndef payload : String := envValue\n",
+        )?;
+        let env_target = ["Elig.Env".to_string()];
+        let artifact = proj_dir.join(".lake/build/lib/lean/Elig/Env.olean");
+        let _first = ScopedEnvVar::set("ELIG_TEST_INPUT", "first");
+        assert_eq!(build(&mut store, &env_target, false)?.modules_compiled, 1);
+        let before = fs::read(&artifact)?;
+        let _second = ScopedEnvVar::set("ELIG_TEST_INPUT", "other");
+        assert_eq!(build(&mut store, &env_target, false)?.modules_compiled, 1);
+        assert!(before != fs::read(artifact)?);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
