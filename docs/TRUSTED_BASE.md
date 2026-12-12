@@ -131,9 +131,13 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
    `turbo-lean` binds the list into the kernel policy digest so verdicts are never reused across
    different trust lists, but does not formally prove absence of host-state dependence inside those
    listed dependency modules.
-3. **Cryptographic primitives**: BLAKE3 collision resistance and Ed25519 signature unforgeability
+3. **Prebuilt binary distribution**: users who install the prebuilt `turbo-lean` (`install.sh`, release
+   `turbo-lean-bin`) trust the GitHub release and the CI build that produced it; the SHA-256 beside
+   each asset only detects corruption, and the verification path is the build-provenance attestation
+   (`gh attestation verify turbo-lean-<arch>-<os>.tar.gz --repo Th0rgal/turbo-lean`).
+4. **Cryptographic primitives**: BLAKE3 collision resistance and Ed25519 signature unforgeability
    (for signed receipts and CAS keys) are standard cryptographic assumptions.
-4. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model —
+5. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model —
    [`lean/TurboLean/ConLeche.lean`](../lean/TurboLean/ConLeche.lean) says so in-file (module
    docstring: "binary `"OLEN"` v1 … shard model format, NOT raw Lean 4 `.olean`"). Leaf `G1b` adds a
    real-`.olean` layer in the same file (section "Real Lean 4 v4.36.0 `.olean` Header & Root-Bounds
