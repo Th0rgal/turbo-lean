@@ -308,7 +308,7 @@ fn hydrate_traces_discovers_root_omitted_globs_submodules_and_survives_root_inpu
     .unwrap();
     let path_hyd = run_turbo(
         &cache_dir,
-        &["build", "--project-dir", local_dep.to_str().unwrap()],
+        &["build", "--audit", "--project-dir", local_dep.to_str().unwrap()],
         &[],
     );
     assert!(

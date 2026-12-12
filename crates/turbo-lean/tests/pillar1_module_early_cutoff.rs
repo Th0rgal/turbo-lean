@@ -258,6 +258,157 @@ fn parse_json_stdout(out: &Output, ctx: &str) -> Value {
     })
 }
 
+fn fast_local_project(source: &str) -> Pillar1Fixture {
+    let fixture = Pillar1Fixture::new("fast_local");
+    let root = &fixture.proj_dir;
+    fs::write(root.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        root.join("lakefile.toml"),
+        "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("Demo")).unwrap();
+    fs::write(root.join("Demo/Input.lean"), source).unwrap();
+    fs::write(root.join("Demo.lean"), "import Demo.Input\ndef copy := payload\n").unwrap();
+    fixture
+}
+
+fn fast_build(fixture: &Pillar1Fixture, targets: &[&str]) -> Value {
+    let out = fixture.run_turbo(&[&["--json", "build"][..], targets].concat());
+    assert!(out.status.success(), "{out:?}");
+    parse_json_stdout(&out, "fast-local build")
+}
+
+#[test]
+fn fast_local_external_read_rebuilds_target_and_importer() {
+    let fixture = fast_local_project(
+        "import Lean\nelab \"externalValue\" : term => do return Lean.mkStrLit (← IO.FS.readFile \"input.txt\")\ndef payload : String := externalValue\n",
+    );
+    check_external_change(&fixture, &["Demo"]);
+}
+
+#[test]
+fn fast_local_imported_read_helpers_invalidate_path_dependency() {
+    for case in ["file", "env", "isDir", "metadata", "unclassified"] {
+        let fixture = fast_local_project("import Dep\ndef payload := externalPayload\n");
+        let root = &fixture.proj_dir;
+        let dep = root.join("dep");
+        fs::create_dir_all(dep.join("Dep")).unwrap();
+        let config = root.join("lakefile.toml");
+        let lake = fs::read_to_string(&config).unwrap();
+        fs::write(config, lake + "[[require]]\nname = \"dep\"\npath = \"dep\"\n").unwrap();
+        fs::write(root.join("lake-manifest.json"), json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "lakeDir":".lake",
+            "packages":[{"type":"path", "scope":"", "name":"dep", "dir":"dep",
+                "manifestFile":"lake-manifest.json", "configFile":"lakefile.toml", "inherited":false}]
+        }).to_string()).unwrap();
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n").unwrap();
+        let input = root.join("input.txt");
+        let read = match case {
+            "env" => "do return (← IO.getEnv \"TEST_READ\").getD \"missing\"".to_owned(),
+            "isDir" => format!("do return toString (← (System.FilePath.mk {input:?}).isDir)"),
+            "metadata" => format!("do return toString (← (System.FilePath.mk {input:?}).metadata).byteSize"),
+            "unclassified" => "pure \"stable\"".to_owned(),
+            _ => format!("IO.FS.readFile {input:?}"),
+        };
+        fs::write(dep.join("Dep/Read.lean"), format!("def readPayload : IO String := {read}\n")).unwrap();
+        fs::write(dep.join("Dep.lean"), "import Lean\nimport Dep.Read\nelab \"externalValue\" : term => do return Lean.mkStrLit (← readPayload)\ndef externalPayload : String := externalValue\n").unwrap();
+        let build = |value: &str| {
+            let mut cmd = Command::new(turbo_bin());
+            fixture.apply_env(&mut cmd);
+            match case {
+                "env" => { cmd.env("TEST_READ", value); }
+                "isDir" if value == "other" => fs::create_dir(&input).unwrap(),
+                "isDir" | "unclassified" => (),
+                "metadata" if value == "other" => fs::write(&input, "longer").unwrap(),
+                _ => fs::write(&input, value).unwrap(),
+            }
+            let out = cmd.current_dir(root).args(["--no-daemon", "--json", "build", "Demo"]).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let report = parse_json_stdout(&out, "split host read");
+            let expected = if case == "unclassified" && value == "other" { 3 } else { 4 };
+            assert_eq!(report["modules_compiled"], expected, "{case}: {report}");
+            file_blake3(&dep.join(".lake/build/lib/lean/Dep.olean"))
+        };
+        let before = build("first");
+        let after = build("other");
+        if case != "unclassified" {
+            assert_ne!(before, after, "{case}");
+        }
+    }
+}
+
+#[test]
+fn fast_local_never_transports_audited_manifests() {
+    let fixture = fast_local_project("def payload := 42\n");
+    let build = fixture.proj_dir.join(".lake/build");
+    let manifest = build.join(".turbo_verified_sources.json");
+    let audited = fast_build(&fixture, &["--audit"]);
+    assert!(manifest.is_file());
+    let local = fast_build(&fixture, &[]);
+    let restore = || {
+        fs::remove_dir_all(&build).unwrap();
+        assert_eq!(fast_build(&fixture, &[])["status"], "cache_hit");
+        assert!(build.join("lib/lean/Demo.olean").is_file());
+        assert!(!manifest.exists());
+    };
+    restore();
+    let db = rusqlite::Connection::open(fixture.cache_dir.join("state.db")).unwrap();
+    let injected = db.execute(
+        "INSERT INTO action_outputs SELECT ?1, rel_path, blob_hash FROM action_outputs
+         WHERE action_key = ?2 AND rel_path = '.lake/build/.turbo_verified_sources.json'",
+        [local["action_key"].as_str().unwrap(), audited["action_key"].as_str().unwrap()],
+    ).unwrap();
+    assert_eq!(injected, 1);
+    restore();
+}
+
+#[test]
+fn fast_local_default_build_rechecks_embedded_inputs() {
+    let fixture = fast_local_project("def payload : String := include_str \"../input.txt\"\n");
+    check_external_change(&fixture, &[]);
+}
+
+fn check_external_change(fixture: &Pillar1Fixture, targets: &[&str]) {
+    let input = fixture.proj_dir.join("input.txt");
+    let artifact = fixture.proj_dir.join(".lake/build/lib/lean/Demo/Input.olean");
+    fs::write(&input, "first").unwrap();
+    let first = fast_build(fixture, targets);
+    if targets.is_empty() {
+        assert_eq!(first["artifacts_stored"], 0);
+    }
+    let before = file_blake3(&artifact);
+    fs::write(input, "other").unwrap();
+    let report = fast_build(fixture, targets);
+    assert_eq!(report["modules_compiled"], 2, "{report}");
+    assert_ne!(before, file_blake3(&artifact));
+}
+
+#[test]
+fn fast_local_default_build_rechecks_hygiene() {
+    let fixture = fast_local_project("def payload := 42\n");
+    fast_build(&fixture, &[]);
+    fs::write(
+        fixture.proj_dir.join("turbo-lean.toml"),
+        "[hygiene]\ntest_modules = [\"Demo.Input\"]\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let report = fast_build(&fixture, &[]);
+        assert_eq!(report["artifacts_stored"], 0);
+        assert_eq!(report["modules_compiled"], 2, "{report}");
+    }
+}
+
+#[test]
+fn fast_local_warm_domain_rejects_audit() {
+    let fixture = fast_local_project("def payload := 42\n");
+    fast_build(&fixture, &[]);
+    let out = fixture.run_turbo(&["build", "--audit", "--trust-domain", "local_unaudited"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("local_unaudited"));
+}
+
 fn write_module_chain_project(proj: &Path) {
     fs::write(proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
     fs::write(

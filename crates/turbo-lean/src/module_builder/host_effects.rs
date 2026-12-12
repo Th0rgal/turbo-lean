@@ -2700,7 +2700,7 @@ pub(crate) fn node_source_has_disallowed_elab_host_effects(
     )
 }
 
-fn node_source_has_disallowed_elab_host_effects_cached(
+pub(super) fn node_source_has_disallowed_elab_host_effects_cached(
     cfg: &ProjectConfig,
     node: &ModuleNode,
 ) -> bool {
@@ -2718,19 +2718,38 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
 ) -> HashSet<String> {
+    compute_cache_exclusions(cfg, dag, true)
+}
+
+pub(crate) fn compute_cache_exclusions(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    kernel_audit: bool,
+) -> HashSet<String> {
     let mut ext_tainted_memo: HashMap<PathBuf, bool> = HashMap::new();
     let mut tainted: HashSet<String> = HashSet::new();
     for mod_name in &dag.topological_order {
         let Some(node) = dag.nodes.get(mod_name) else {
             continue;
         };
-        let self_tainted = node_source_has_disallowed_elab_host_effects_cached(cfg, node);
+        let self_tainted = if kernel_audit {
+            node_source_has_disallowed_elab_host_effects_cached(cfg, node)
+        } else {
+            node_cache_excluded_for_mode(cfg, node, false)
+        };
         let dag_dep_tainted = node.direct_dag_deps.iter().any(|d| tainted.contains(d));
         let ext_dep_tainted = node.external_olean_deps.iter().any(|(_, olean_path)| {
             *ext_tainted_memo
                 .entry(olean_path.clone())
                 .or_insert_with(|| {
                     resolve_source_spec_for_prebuilt_olean(cfg, olean_path).is_some_and(|spec| {
+                        if !kernel_audit {
+                            return fs::read_to_string(&spec.src_path).map_or(true, |src| {
+                                source_ineligible_for_fast_local_cache(
+                                    cfg, &spec.pkg_root, &spec.module_name, &spec.src_path, &src,
+                                )
+                            });
+                        }
                         load_source_analysis_cached(&spec.src_path)
                             .ok()
                             .map(|an| {
@@ -2753,6 +2772,46 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
         }
     }
     tainted
+}
+
+pub(super) fn source_ineligible_for_fast_local_cache(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    module_name: &str,
+    src_path: &Path,
+    src_raw: &str,
+) -> bool {
+    let Some(root) = canonicalize_dir_cached(pkg_root) else {
+        return true;
+    };
+    splitter::hygiene_negative_control_module(module_name)
+        || splitter::hygiene_test_module(module_name)
+        || splitter::source_has_potential_host_read(src_raw, true)
+        || (canonicalize_dir_cached(&cfg.root_pkg.pkg_root).as_ref() != Some(&root)
+            && splitter::source_may_execute_elab_host_effects(src_raw, true)
+            && !pkg_root_is_clean_git_pinned_dep(cfg, &root))
+        || !std::iter::once(&cfg.root_pkg)
+            .chain(cfg.dep_pkgs.iter())
+            .find(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|path| path == root))
+            .is_some_and(|pkg| {
+                module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, src_raw)
+            })
+}
+
+pub(super) fn node_cache_excluded_for_mode(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    kernel_audit: bool,
+) -> bool {
+    fs::read_to_string(&node.src_path).map_or(true, |src| {
+        if kernel_audit {
+            node_source_has_disallowed_elab_host_effects(cfg, node, &src)
+        } else {
+            source_ineligible_for_fast_local_cache(
+                cfg, &node.pkg_root, &node.module_name, &node.src_path, &src,
+            )
+        }
+    })
 }
 
 #[derive(Deserialize)]

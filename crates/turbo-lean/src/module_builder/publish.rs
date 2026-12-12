@@ -5517,6 +5517,7 @@ fn build_project_modules_native_inner(
     kernel_audit: bool,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
+    validate_audit_domain(trust_domain, kernel_audit)?;
     if !kernel_audit {
         anyhow::ensure!(
             trust_domain == "local_unaudited",
@@ -5927,12 +5928,12 @@ fn build_project_modules_native_inner(
             shared_lib_local_mods.insert(lm.clone());
         }
     }
-    let tainted_elab_host_effect_mods = compute_tainted_elab_host_effect_modules(&cfg, &dag);
+    let cache_excluded_mods = compute_cache_exclusions(&cfg, &dag, kernel_audit);
     let priorities = compute_module_priorities(
         store,
         &cfg,
         &dag,
-        &tainted_elab_host_effect_mods,
+        &cache_excluded_mods,
         &dependents,
         trust_domain,
         preserve_project,
@@ -6159,7 +6160,7 @@ fn build_project_modules_native_inner(
             compiled: std::sync::Arc::clone(&hb_compiled),
             cached: std::sync::Arc::clone(&hb_cached),
             total: dag.nodes.len(),
-            tainted: tainted_elab_host_effect_mods.len(),
+            tainted: cache_excluded_mods.len(),
         },
     );
     let scheduler_res: Result<()> = std::thread::scope(|s| {
@@ -6479,24 +6480,12 @@ fn build_project_modules_native_inner(
                                 &dynlib_digests,
                                 dep_csimp_posture_digest.as_deref(),
                             )?;
-                        let node_has_elab_host_effects = tainted_elab_host_effect_mods
-                            .contains(&mod_name)
-                            || load_source_analysis_cached(&node.src_path)
-                                .ok()
-                                .map(|an| {
-                                    node_source_has_disallowed_elab_host_effects_from_analysis(
-                                        &cfg, node, &an,
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .map(|s| {
-                                            node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, &s,
-                                            )
-                                        })
-                                        .unwrap_or(true)
-                                });
+                        let node_has_elab_host_effects = cache_excluded_mods.contains(&mod_name)
+                            || if kernel_audit {
+                                node_source_has_disallowed_elab_host_effects_cached(&cfg, node)
+                            } else {
+                                node_cache_excluded_for_mode(&cfg, node, false)
+                            };
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
@@ -6838,6 +6827,14 @@ fn build_project_modules_native_inner(
                             }
                         } else {
                             if !is_untrusted && !node_has_elab_host_effects {
+                                let wait_for_import_sidecars = !kernel_audit
+                                    && !verified_ready
+                                    && node.olean_path.with_extension("trace").is_file();
+                                if wait_for_import_sidecars {
+                                    evaluated_mods.remove(&mod_name);
+                                    parked_for_compile.insert(mod_name);
+                                    return Ok(());
+                                }
                                 let warm_opt = {
                                     let (active_digests, active_tiers) = if verified_ready {
                                         (&olean_digests, &tier_digests)
@@ -6855,6 +6852,7 @@ fn build_project_modules_native_inner(
                                         &mut shared_exp_memo,
                                         &mut probe_manifest_cache,
                                         cached_ws_inputs_digest.as_deref(),
+                                        !kernel_audit,
                                     )
                                 };
                                 if let Some(warm_dig) = warm_opt {
@@ -7691,12 +7689,12 @@ fn build_project_modules_native_inner(
                                         &trace_log,
                                         &mut shared_exp_memo,
                                     )?;
-                                    if !is_untrusted {
+                                    if kernel_audit && !is_untrusted {
                                         record_verified_dep_source_cached(
                                             &cfg,
                                             &dag,
                                             node,
-                                            tainted_elab_host_effect_mods.contains(&mod_name),
+                                            cache_excluded_mods.contains(&mod_name),
                                             &dig,
                                             node.is_root_pkg,
                                             &olean_digests,
@@ -7878,19 +7876,21 @@ fn build_project_modules_native_inner(
                                         &existing_log,
                                         &mut shared_exp_memo,
                                     )?;
-                                    record_verified_dep_source_cached(
-                                        &cfg,
-                                        &dag,
-                                        node,
-                                        tainted_elab_host_effect_mods.contains(&mod_name),
-                                        &dig,
-                                        node.is_root_pkg,
-                                        &olean_digests,
-                                        &tier_digests,
-                                        &mut verified_manifest_cache,
-                                        true,
-                                        cached_ws_inputs_digest.as_deref(),
-                                    );
+                                    if kernel_audit && !is_untrusted {
+                                        record_verified_dep_source_cached(
+                                            &cfg,
+                                            &dag,
+                                            node,
+                                            cache_excluded_mods.contains(&mod_name),
+                                            &dig,
+                                            node.is_root_pkg,
+                                            &olean_digests,
+                                            &tier_digests,
+                                            &mut verified_manifest_cache,
+                                            true,
+                                            cached_ws_inputs_digest.as_deref(),
+                                        );
+                                    }
                                     write_ephemeral_sidecar_atomic(
                                         &module_setup_json_path(node),
                                         &serde_json::to_vec(&build_setup_json(
@@ -7900,19 +7900,9 @@ fn build_project_modules_native_inner(
                                 }
                                 report.modules_up_to_date_reused += 1;
                                 hb_cached.fetch_add(1, Ordering::Relaxed);
-                                let warm_cas_store_opt = (!tainted_elab_host_effect_mods
-                                    .contains(&mod_name))
-                                .then(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .ok()
-                                        .filter(|s| {
-                                            !node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, s,
-                                            )
-                                        })
-                                        .map(|_| (mod_key, 0, existing_log))
-                                })
-                                .flatten();
+                                let warm_cas_store_opt = (!cache_excluded_mods.contains(&mod_name)
+                                    && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
+                                    .then_some((mod_key, 0, existing_log));
                                 Ok(Some((dig, warm_cas_store_opt)))
                             })(
                             ),
@@ -7928,7 +7918,7 @@ fn build_project_modules_native_inner(
                                 // gate; Lean's kernel still checked every declaration it added.
                                 // Decided from the frozen classification: tainted when the DAG was
                                 // built, and still the analysed bytes the DAG keyed.
-                                let waived_test_module = tainted_elab_host_effect_mods.contains(&mod_name)
+                                let waived_test_module = cache_excluded_mods.contains(&mod_name)
                                     && (crate::splitter::hygiene_test_module(&mod_name)
                                         || crate::splitter::hygiene_negative_control_module(&mod_name))
                                     && load_source_analysis_cached(&node.src_path).is_ok_and(|an| {
@@ -7981,12 +7971,12 @@ fn build_project_modules_native_inner(
                                         &trace_log,
                                         &mut shared_exp_memo,
                                     )?;
-                                    if !is_untrusted {
+                                    if kernel_audit && !is_untrusted {
                                         record_verified_dep_source_cached(
                                             &cfg,
                                             &dag,
                                             node,
-                                            tainted_elab_host_effect_mods.contains(&mod_name),
+                                            cache_excluded_mods.contains(&mod_name),
                                             &dig,
                                             node.is_root_pkg,
                                             &olean_digests,
@@ -8001,18 +7991,9 @@ fn build_project_modules_native_inner(
                                 hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
                                 let cas_store_opt = (!audit_exempt
-                                    && !tainted_elab_host_effect_mods.contains(&mod_name))
-                                .then(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .ok()
-                                        .filter(|s| {
-                                            !node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, s,
-                                            )
-                                        })
-                                        .map(|_| (mod_key, dur_ms, trace_log))
-                                })
-                                .flatten();
+                                    && !cache_excluded_mods.contains(&mod_name)
+                                    && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
+                                    .then_some((mod_key, dur_ms, trace_log));
                                 Ok(Some((dig, cas_store_opt)))
                             })(),
                         };

@@ -5156,7 +5156,8 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(outputs) = cached_outputs {
+    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(mut outputs) = cached_outputs {
+        crate::lake_build::filter_verified_sources(&mut outputs, !is_untrusted);
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
@@ -5192,7 +5193,8 @@ pub fn run_ci_verify_command(
                 "module_full",
                 &trust_domain,
             )? {
-                SingleflightOutcome::CacheHit { outputs, coalesced } => {
+                SingleflightOutcome::CacheHit { mut outputs, coalesced } => {
+                    crate::lake_build::filter_verified_sources(&mut outputs, !is_untrusted);
                     store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
                     if is_untrusted {
                         audit_untrusted_materialized(store)?;
@@ -5277,7 +5279,7 @@ pub fn run_ci_verify_command(
             let dur_ms = t0.elapsed().as_millis() as i64;
             if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir)?;
+                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, !is_untrusted)?;
                 store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
@@ -15802,7 +15804,13 @@ mod pr_verify_tests {
         hasher.update(blake3::hash(source.as_bytes()).as_bytes());
         hasher.update(b"\n");
         let key = hasher.finalize().to_hex().to_string();
-        let (outputs, blobs) = crate::lake_build::stage_lake_build_outputs(&store, &tree.project)?;
+        let manifest = tree.project.join(".lake/build/.turbo_verified_sources.json");
+        fs::write(&manifest, b"{}")?;
+        let (untrusted, _) = crate::lake_build::stage_lake_build_outputs(&store, &tree.project, false)?;
+        assert!(untrusted.iter().all(|entry| entry.kind != "manifest"));
+        let (outputs, blobs) = crate::lake_build::stage_lake_build_outputs(&store, &tree.project, true)?;
+        assert!(outputs.iter().any(|entry| entry.kind == "manifest"));
+        fs::remove_file(manifest)?;
         store.batch_register_linked_blobs(&blobs, "untrusted:ci", 1)?;
         let lease =
             match store.acquire_singleflight(&key, &toolchain, "lake_build", "untrusted:ci")? {

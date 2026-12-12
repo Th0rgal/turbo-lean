@@ -34,6 +34,15 @@ mod publish;
 pub use self::publish::*;
 mod dep_cone;
 pub use self::dep_cone::*;
+
+pub(crate) fn validate_audit_domain(domain: &str, audit: bool) -> Result<()> {
+    anyhow::ensure!(
+        !audit || domain != "local_unaudited",
+        "kernel audit cannot use the `local_unaudited` trust domain"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../tests/support/lean_options.rs"]
 pub(crate) mod option_cases;
@@ -17449,6 +17458,147 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_fast_local_manifest_and_non_waived_test_module_exclusion() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_manifest");
+        let project = dir.join("proj");
+        fs::create_dir_all(project.join("Chain"))?;
+        fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            project.join("lakefile.toml"),
+            "name = \"chain\"\n[[lean_lib]]\nname = \"Chain\"\n",
+        )?;
+        let fixture = project.join("Chain/Fixture.lean");
+        let source = "theorem fixture : True := trivial\n";
+        fs::write(&fixture, source)?;
+        fs::write(project.join("Chain/Mid.lean"), "import Chain.Fixture\n")?;
+        fs::write(project.join("Chain/Top.lean"), "import Chain.Mid\n")?;
+        let targets = ["Chain.Top".to_string()];
+        let build = |store: &mut TurboStore| {
+            build_project_modules_native_with_audit(
+                store, &project, &targets, "local_unaudited", 1, false, true, None, false,
+            )
+        };
+        let manifest = project.join(".lake/build/.turbo_verified_sources.json");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        assert!(!manifest.exists());
+        fs::remove_dir_all(project.join(".lake/build"))?;
+        assert_eq!(build(&mut store)?.modules_cached, 3);
+        assert!(!manifest.exists());
+        for (untrusted, audit) in [(false, true), (true, false)] {
+            let err = build_project_modules_native_with_audit(
+                &mut store, &project, &targets, "local_unaudited", 1, untrusted, true, None, audit,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("local_unaudited"));
+        }
+        let mut empty = TurboStore::open(Some(&dir.join("empty")))?;
+        assert_eq!(build(&mut empty)?.modules_up_to_date_reused, 3);
+        assert!(!manifest.exists());
+
+        let _policy = ScopedEnvVar::set(crate::splitter::HYGIENE_TEST_MODULES_ENV, "Chain.Fixture");
+        let config = resolve_project_config(&project)?;
+        assert!(!crate::splitter::audit_hygiene(source).waived_as_test_module("Chain.Fixture"));
+        assert!(source_ineligible_for_fast_local_cache(
+            &config, &project, "Chain.Fixture", &fixture, source,
+        ));
+        let dag = build_module_dag(&config, &targets)?;
+        assert_eq!(
+            compute_cache_exclusions(&config, &dag, false),
+            HashSet::from(["Chain.Fixture".into(), "Chain.Mid".into(), "Chain.Top".into()])
+        );
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_fast_local_incremental_cache_eligibility_preserves_audited_fail_closed() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_cache_elig");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(proj_dir.join("Elig"))?;
+        fs::write(proj_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj_dir.join("lakefile.toml"),
+            "name = \"elig\"\ndefaultTargets = [\"Elig\"]\n[[lean_lib]]\nname = \"Elig\"\nglobs = [\"Elig.+\"]\n",
+        )?;
+        fs::write(
+            proj_dir.join("Elig/A.lean"),
+            "def f (s : IO.FS.Stream) : IO Unit := s.flush\ninitialize ref : IO.Ref Nat ← IO.mkRef 0\n#eval (1 + 1)\ndef valA : Nat := 42\n",
+        )?;
+        fs::write(
+            proj_dir.join("Elig/B.lean"),
+            "import Elig.A\ntheorem thmB : valA = 42 := rfl\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let build = |s: &mut TurboStore, targets: &[String], audit: bool| {
+            let td = if audit { "trusted" } else { "local_unaudited" };
+            build_project_modules_native_with_audit(
+                s, &proj_dir, targets, td, 1, false, true, None, audit,
+            )
+        };
+        let count_trusted_units = |s: &TurboStore| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted' AND kind = 'module_unit'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count query")
+        };
+
+        let rep1 = build(&mut store, &[], false)?;
+        assert_eq!(rep1.modules_compiled, 2, "{rep1:?}");
+        assert_eq!(count_trusted_units(&store), 0);
+        assert!(!proj_dir.join(".lake/build/.turbo_verified_sources.json").is_file());
+
+        let rep2 = build(&mut store, &[], false)?;
+        assert_eq!((rep2.modules_compiled, rep2.modules_cached), (2, 0), "{rep2:?}");
+
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep3 = build(&mut store, &[], false)?;
+        assert_eq!((rep3.modules_compiled, rep3.modules_cached), (2, 0), "{rep3:?}");
+
+        let mut empty_store = TurboStore::open(Some(&dir.join("empty_store")))?;
+        let rep4 = build(&mut empty_store, &[], false)?;
+        assert_eq!((rep4.modules_compiled, rep4.modules_up_to_date_reused), (2, 0), "{rep4:?}");
+
+        let rep5 = build(&mut store, &[], true)?;
+        assert_eq!(
+            (rep5.modules_compiled, rep5.modules_cached, rep5.modules_up_to_date_reused),
+            (2, 0, 0),
+            "{rep5:?}"
+        );
+        assert_eq!(count_trusted_units(&store), 0);
+
+        fs::write(proj_dir.join("data.txt"), "hello")?;
+        fs::write(proj_dir.join("Elig/Inc.lean"), "def s : String := include_str \"../data.txt\"\n")?;
+        let inc_t = vec!["Elig.Inc".to_string()];
+        assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
+        assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
+
+        fs::write(
+            proj_dir.join("Elig/Env.lean"),
+            "import Lean\nelab \"envValue\" : term => do return Lean.mkStrLit ((← IO.getEnv \"ELIG_TEST_INPUT\").getD \"missing\")\ndef payload : String := envValue\n",
+        )?;
+        let env_target = ["Elig.Env".to_string()];
+        let artifact = proj_dir.join(".lake/build/lib/lean/Elig/Env.olean");
+        let _first = ScopedEnvVar::set("ELIG_TEST_INPUT", "first");
+        assert_eq!(build(&mut store, &env_target, false)?.modules_compiled, 1);
+        let before = fs::read(&artifact)?;
+        let _second = ScopedEnvVar::set("ELIG_TEST_INPUT", "other");
+        assert_eq!(build(&mut store, &env_target, false)?.modules_compiled, 1);
+        assert!(before != fs::read(artifact)?);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_hygiene_negative_control_modules_build_uncached_without_stamps_or_leakage() -> Result<()>
     {
         let _guard = native_build_env_guard();
@@ -17653,7 +17803,7 @@ globs = ["Down.+"]
         // then emit `:c` so `.lake/build/ir/App/SpecMod.c` (+ `.c.hash`) exist on disk, then
         // materialize the cached no-`:c` outputs back into the worktree and verify directory `check`.
         let (staged_no_c, staged_reg_blobs) =
-            crate::lake_build::stage_lake_build_outputs(&store, &proj)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &proj, true)?;
         store.publish_ingested_worktree_action(
             None,
             "test_no_c_action_key",

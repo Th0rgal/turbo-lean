@@ -8620,6 +8620,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
     probe_manifest_cache: &mut HashMap<PathBuf, Option<Result<VerifiedDepManifest, ()>>>,
     precomputed_ws_inputs: Option<&str>,
+    fast_local_unaudited: bool,
 ) -> Option<String> {
     if cfg.lean_githash.is_empty()
         || cfg.lean_githash == "lean-not-installed"
@@ -8631,30 +8632,39 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     if blake3::hash(src_raw.as_bytes()).to_hex().as_str() != node.src_blake3 {
         return None;
     }
-    if node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw) {
+    let ineligible = if fast_local_unaudited {
+        source_ineligible_for_fast_local_cache(
+            cfg, &node.pkg_root, &node.module_name, &node.src_path, &src_raw,
+        )
+    } else {
+        node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw)
+    };
+    if ineligible {
         return None;
     }
     let header = parse_header_info(&src_raw);
     if header.header_error.is_some() || header.is_module != node.is_module {
         return None;
     }
-    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src_raw));
-    let sorry_ok = !node.is_root_pkg || !hygiene.has_sorry;
-    let axiom_ok = !hygiene.has_axiom
-        || !node.is_root_pkg
-        || splitter::HygieneReport::has_custom_axiom_policy();
-    let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
-        !hygiene.has_checking_weakening_option
-    } else {
-        !hygiene.checking_weakening_for_module(&node.module_name)
-    };
-    if !sorry_ok
-        || !axiom_ok
-        || (node.is_root_pkg && hygiene.native_violation())
-        || (node.is_root_pkg && hygiene.has_trust_compiler)
-        || !checking_weakening_ok
-    {
-        return None;
+    if !fast_local_unaudited {
+        let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src_raw));
+        let sorry_ok = !node.is_root_pkg || !hygiene.has_sorry;
+        let axiom_ok = !hygiene.has_axiom
+            || !node.is_root_pkg
+            || splitter::HygieneReport::has_custom_axiom_policy();
+        let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
+            !hygiene.has_checking_weakening_option
+        } else {
+            !hygiene.checking_weakening_for_module(&node.module_name)
+        };
+        if !sorry_ok
+            || !axiom_ok
+            || (node.is_root_pkg && hygiene.native_violation())
+            || (node.is_root_pkg && hygiene.has_trust_compiler)
+            || !checking_weakening_ok
+        {
+            return None;
+        }
     }
     if node.is_module {
         let ir_path = node.olean_path.with_extension("ir");
@@ -9795,6 +9805,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_some(),
                     "full_trace={full_trace} ({label}): warm probe must accept SolidityImportSmoke trace"
@@ -9843,6 +9854,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): warm probe must REJECT input-blind Compiler trace"
@@ -10119,6 +10131,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs_opts),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): must fail closed in warm probe"
@@ -10444,6 +10457,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo,
                 &mut probe_manifest_cache,
                 Some(&ws_inputs),
+                false,
             )
             .is_some(),
             "freshly written native trace for Smoke.Both must pass probe_warm_on_disk_module_candidate"
@@ -10483,6 +10497,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo2,
                 &mut probe_manifest_cache2,
                 Some(&ws_inputs2),
+                false,
             )
             .is_none(),
             "edited input_dir must invalidate Smoke.Both in probe_warm_on_disk_module_candidate"
