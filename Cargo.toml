@@ -7,3 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Th0rgal/turbo-lean"
+
+# Shipped as a prebuilt release asset: strip the symbol table (dynamic symbols stay).
+[profile.release]
+strip = true

@@ -912,4 +912,18 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=turbo_spec_cabi");
+
+    // std (>= 1.89) references `pidfd_spawnp`/`pidfd_getpid@GLIBC_2.39` weakly, but LLD records the
+    // version as required, so the prebuilt CLI would not even load on glibc < 2.39 (Ubuntu 22.04,
+    // Debian 12, RHEL 9). Both are only used by the unstable `CommandExt::create_pidfd`; defining
+    // them as null is what the weak lookup yields on an old glibc anyway. `release_binary.sh gate`
+    // checks the binary's remaining version requirements, not these definitions; residual risk: a
+    // future dependency calling `libc::pidfd_spawnp` directly would crash instead of failing softly.
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux")
+        && env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|e| e == "gnu")
+    {
+        for sym in ["pidfd_spawnp", "pidfd_getpid"] {
+            println!("cargo:rustc-link-arg-bins=-Wl,--defsym={sym}=0");
+        }
+    }
 }
