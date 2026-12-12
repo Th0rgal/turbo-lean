@@ -6833,7 +6833,7 @@ fn build_project_modules_native_inner(
                                     } else {
                                         (&probe_olean_digests, &probe_tier_digests)
                                     };
-                                    probe_warm_on_disk_module_candidate_with_policy(
+                                    probe_warm_on_disk_module_candidate(
                                         &cfg,
                                         &dag,
                                         node,

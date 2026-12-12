@@ -289,7 +289,7 @@ fn fast_local_external_read_rebuilds_target_and_importer() {
 
 #[test]
 fn fast_local_imported_read_helpers_invalidate_path_dependency() {
-    for from_env in [false, true] {
+    for case in ["file", "env", "isDir", "metadata", "unclassified"] {
         let fixture = fast_local_project("import Dep\ndef payload := externalPayload\n");
         let root = &fixture.proj_dir;
         let dep = root.join("dep");
@@ -304,28 +304,37 @@ fn fast_local_imported_read_helpers_invalidate_path_dependency() {
         }).to_string()).unwrap();
         fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n").unwrap();
         let input = root.join("input.txt");
-        let read = if from_env {
-            "do return (← IO.getEnv \"TEST_READ\").getD \"missing\"".to_owned()
-        } else {
-            format!("IO.FS.readFile {input:?}")
+        let read = match case {
+            "env" => "do return (← IO.getEnv \"TEST_READ\").getD \"missing\"".to_owned(),
+            "isDir" => format!("do return toString (← (System.FilePath.mk {input:?}).isDir)"),
+            "metadata" => format!("do return toString (← (System.FilePath.mk {input:?}).metadata).byteSize"),
+            "unclassified" => "pure \"stable\"".to_owned(),
+            _ => format!("IO.FS.readFile {input:?}"),
         };
         fs::write(dep.join("Dep/Read.lean"), format!("def readPayload : IO String := {read}\n")).unwrap();
         fs::write(dep.join("Dep.lean"), "import Lean\nimport Dep.Read\nelab \"externalValue\" : term => do return Lean.mkStrLit (← readPayload)\ndef externalPayload : String := externalValue\n").unwrap();
         let build = |value: &str| {
             let mut cmd = Command::new(turbo_bin());
             fixture.apply_env(&mut cmd);
-            if from_env {
-                cmd.env("TEST_READ", value);
-            } else {
-                fs::write(&input, value).unwrap();
+            match case {
+                "env" => { cmd.env("TEST_READ", value); }
+                "isDir" if value == "other" => fs::create_dir(&input).unwrap(),
+                "isDir" | "unclassified" => (),
+                "metadata" if value == "other" => fs::write(&input, "longer").unwrap(),
+                _ => fs::write(&input, value).unwrap(),
             }
             let out = cmd.current_dir(root).args(["--no-daemon", "--json", "build", "Demo"]).output().unwrap();
             assert!(out.status.success(), "{out:?}");
             let report = parse_json_stdout(&out, "split host read");
-            assert_eq!(report["modules_compiled"], 4, "{report}");
+            let expected = if case == "unclassified" && value == "other" { 3 } else { 4 };
+            assert_eq!(report["modules_compiled"], expected, "{case}: {report}");
             file_blake3(&dep.join(".lake/build/lib/lean/Dep.olean"))
         };
-        assert_ne!(build("first"), build("other"));
+        let before = build("first");
+        let after = build("other");
+        if case != "unclassified" {
+            assert_ne!(before, after, "{case}");
+        }
     }
 }
 

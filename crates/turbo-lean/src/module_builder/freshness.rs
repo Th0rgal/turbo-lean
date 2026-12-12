@@ -8608,28 +8608,8 @@ pub(super) fn flush_all_verified_dep_manifests(
     }
 }
 
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn probe_warm_on_disk_module_candidate(
-    cfg: &ProjectConfig,
-    dag: &ModuleDag,
-    node: &ModuleNode,
-    preserve_lake: bool,
-    olean_digests: &HashMap<String, String>,
-    tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
-    raw_imp_dynlibs: &[PathBuf],
-    exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
-    probe_manifest_cache: &mut HashMap<PathBuf, Option<Result<VerifiedDepManifest, ()>>>,
-    precomputed_ws_inputs: Option<&str>,
-) -> Option<String> {
-    probe_warm_on_disk_module_candidate_with_policy(
-        cfg, dag, node, preserve_lake, olean_digests, tier_digests, raw_imp_dynlibs,
-        exp_memo, probe_manifest_cache, precomputed_ws_inputs, false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn probe_warm_on_disk_module_candidate_with_policy(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
     node: &ModuleNode,
@@ -9825,6 +9805,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_some(),
                     "full_trace={full_trace} ({label}): warm probe must accept SolidityImportSmoke trace"
@@ -9873,6 +9854,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): warm probe must REJECT input-blind Compiler trace"
@@ -10149,6 +10131,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs_opts),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): must fail closed in warm probe"
@@ -10474,6 +10457,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo,
                 &mut probe_manifest_cache,
                 Some(&ws_inputs),
+                false,
             )
             .is_some(),
             "freshly written native trace for Smoke.Both must pass probe_warm_on_disk_module_candidate"
@@ -10513,6 +10497,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo2,
                 &mut probe_manifest_cache2,
                 Some(&ws_inputs2),
+                false,
             )
             .is_none(),
             "edited input_dir must invalidate Smoke.Both in probe_warm_on_disk_module_candidate"
