@@ -17505,7 +17505,7 @@ globs = ["Down.+"]
         ));
         let dag = build_module_dag(&config, &targets)?;
         assert_eq!(
-            compute_fast_local_uncacheable_modules(&config, &dag),
+            compute_cache_exclusions(&config, &dag, false),
             HashSet::from(["Chain.Fixture".into(), "Chain.Mid".into(), "Chain.Top".into()])
         );
         assert_eq!(build(&mut store)?.modules_compiled, 3);
@@ -17803,7 +17803,7 @@ globs = ["Down.+"]
         // then emit `:c` so `.lake/build/ir/App/SpecMod.c` (+ `.c.hash`) exist on disk, then
         // materialize the cached no-`:c` outputs back into the worktree and verify directory `check`.
         let (staged_no_c, staged_reg_blobs) =
-            crate::lake_build::stage_lake_build_outputs(&store, &proj)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &proj, true)?;
         store.publish_ingested_worktree_action(
             None,
             "test_no_c_action_key",

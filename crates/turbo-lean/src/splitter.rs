@@ -4621,6 +4621,10 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
 /// trigger (`elab`, `#eval`, `#guard_msgs`, `initialize`, `simproc`, `@[command_elab]`, etc.)
 /// remain allowed so library/CLI modules do not taint elaboration caches.
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
+    source_has_potential_host_read(src, false)
+}
+
+pub(crate) fn source_has_potential_host_read(src: &str, include_importable_helpers: bool) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
@@ -4633,7 +4637,7 @@ pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     {
         return true;
     }
-    if unquoted_has_elab_exec_trigger(&unquoted)
+    if (include_importable_helpers || unquoted_has_elab_exec_trigger(&unquoted))
         && unquoted_has_host_read_tokens(&comment_free, &unquoted)
     {
         return true;

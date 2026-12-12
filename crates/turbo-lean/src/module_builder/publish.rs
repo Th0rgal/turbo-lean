@@ -5928,22 +5928,12 @@ fn build_project_modules_native_inner(
             shared_lib_local_mods.insert(lm.clone());
         }
     }
-    let tainted_elab_host_effect_mods = compute_tainted_elab_host_effect_modules(&cfg, &dag);
-    let fast_local_uncacheable_mods = if kernel_audit {
-        HashSet::new()
-    } else {
-        compute_fast_local_uncacheable_modules(&cfg, &dag)
-    };
-    let cache_excluded_mods = if kernel_audit {
-        &tainted_elab_host_effect_mods
-    } else {
-        &fast_local_uncacheable_mods
-    };
+    let cache_excluded_mods = compute_cache_exclusions(&cfg, &dag, kernel_audit);
     let priorities = compute_module_priorities(
         store,
         &cfg,
         &dag,
-        cache_excluded_mods,
+        &cache_excluded_mods,
         &dependents,
         trust_domain,
         preserve_project,
@@ -6494,12 +6484,7 @@ fn build_project_modules_native_inner(
                             || if kernel_audit {
                                 node_source_has_disallowed_elab_host_effects_cached(&cfg, node)
                             } else {
-                                path_ineligible_for_fast_local_cache_cached(
-                                    &cfg,
-                                    &node.pkg_root,
-                                    &node.module_name,
-                                    &node.src_path,
-                                )
+                                node_cache_excluded_for_mode(&cfg, node, false)
                             };
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
@@ -7701,7 +7686,7 @@ fn build_project_modules_native_inner(
                                             &cfg,
                                             &dag,
                                             node,
-                                            tainted_elab_host_effect_mods.contains(&mod_name),
+                                            cache_excluded_mods.contains(&mod_name),
                                             &dig,
                                             node.is_root_pkg,
                                             &olean_digests,
@@ -7888,7 +7873,7 @@ fn build_project_modules_native_inner(
                                             &cfg,
                                             &dag,
                                             node,
-                                            tainted_elab_host_effect_mods.contains(&mod_name),
+                                            cache_excluded_mods.contains(&mod_name),
                                             &dig,
                                             node.is_root_pkg,
                                             &olean_digests,
@@ -7925,7 +7910,7 @@ fn build_project_modules_native_inner(
                                 // gate; Lean's kernel still checked every declaration it added.
                                 // Decided from the frozen classification: tainted when the DAG was
                                 // built, and still the analysed bytes the DAG keyed.
-                                let waived_test_module = tainted_elab_host_effect_mods.contains(&mod_name)
+                                let waived_test_module = cache_excluded_mods.contains(&mod_name)
                                     && (crate::splitter::hygiene_test_module(&mod_name)
                                         || crate::splitter::hygiene_negative_control_module(&mod_name))
                                     && load_source_analysis_cached(&node.src_path).is_ok_and(|an| {
@@ -7983,7 +7968,7 @@ fn build_project_modules_native_inner(
                                             &cfg,
                                             &dag,
                                             node,
-                                            tainted_elab_host_effect_mods.contains(&mod_name),
+                                            cache_excluded_mods.contains(&mod_name),
                                             &dig,
                                             node.is_root_pkg,
                                             &olean_digests,

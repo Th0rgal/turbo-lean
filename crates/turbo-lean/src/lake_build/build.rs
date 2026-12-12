@@ -124,10 +124,17 @@ pub(crate) fn has_out_of_tree_dep_build_dir(project_dir: &Path) -> bool {
     })
 }
 
+pub(crate) fn filter_verified_sources(outputs: &mut Vec<BlobEntry>, trusted_audit: bool) {
+    if !trusted_audit {
+        outputs.retain(|entry| !Path::new(&entry.rel_path).ends_with(".turbo_verified_sources.json"));
+    }
+}
+
 pub(super) fn classify_lake_build_artifact(
     path: &Path,
     build_dir: &Path,
     extra_bin_dirs: &[PathBuf],
+    trusted_audit: bool,
 ) -> Option<&'static str> {
     let file_name = path.file_name().and_then(|s| s.to_str())?;
     if file_name.starts_with(".turbo_tmp_")
@@ -138,7 +145,7 @@ pub(super) fn classify_lake_build_artifact(
         return None;
     }
     if file_name == ".turbo_verified_sources.json" {
-        return Some("manifest");
+        return trusted_audit.then_some("manifest");
     }
     if file_name.ends_with(".olean.server") {
         return Some("olean_server");
@@ -217,6 +224,7 @@ pub(super) fn collect_workspace_bin_dirs(canon_proj: &Path) -> Vec<PathBuf> {
 pub(crate) fn stage_lake_build_outputs(
     store: &TurboStore,
     project_dir: &Path,
+    trusted_audit: bool,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
     let canon_proj = project_dir
         .canonicalize()
@@ -263,7 +271,7 @@ pub(crate) fn stage_lake_build_outputs(
                 continue;
             }
             let path = entry.path();
-            let Some(kind) = classify_lake_build_artifact(path, build_dir, &extra_bin_dirs) else {
+            let Some(kind) = classify_lake_build_artifact(path, build_dir, &extra_bin_dirs, trusted_audit) else {
                 continue;
             };
 
@@ -603,6 +611,7 @@ pub(crate) fn stage_lake_build_outputs_for_paths(
     store: &TurboStore,
     project_dir: &Path,
     paths: &[PathBuf],
+    trusted_audit: bool,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -652,7 +661,7 @@ pub(crate) fn stage_lake_build_outputs_for_paths(
             .iter()
             .find(|bd| p.starts_with(bd))
             .unwrap_or(&default_bdir);
-        let Some(kind) = classify_lake_build_artifact(p, bdir, &extra_bin_dirs) else {
+        let Some(kind) = classify_lake_build_artifact(p, bdir, &extra_bin_dirs, trusted_audit) else {
             continue;
         };
         let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&meta);
@@ -1363,11 +1372,8 @@ fn run_build(
         let dag = crate::module_builder::build_module_dag_with_trust(
             &cfg, &module_prep_targets, is_untrusted,
         )?;
-        full_cache_eligible = if effective_audit {
-            crate::module_builder::compute_tainted_elab_host_effect_modules(&cfg, &dag).is_empty()
-        } else {
-            crate::module_builder::compute_fast_local_uncacheable_modules(&cfg, &dag).is_empty()
-        };
+        full_cache_eligible =
+            crate::module_builder::compute_cache_exclusions(&cfg, &dag, effective_audit).is_empty();
     }
     let (action_key, interface_hash, file_hashes) = compute_project_interface_key_fast_summary(
         store,
@@ -1413,8 +1419,10 @@ fn run_build(
             }
             Ok(())
         };
+    let trusted_audit = effective_audit && effective_trust_domain == "trusted";
     match outcome {
-        Some(SingleflightOutcome::CacheHit { outputs, coalesced }) => {
+        Some(SingleflightOutcome::CacheHit { mut outputs, coalesced }) => {
+            filter_verified_sources(&mut outputs, trusted_audit);
             let linked = store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
             if effective_audit {
                 ensure_materialized_outputs_replayed_in_store(
@@ -1599,12 +1607,13 @@ fn run_build(
             } else {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
                 let (outputs, reg_blobs) = if targets.is_empty() {
-                    stage_lake_build_outputs(store, &canon_dir)?
+                    stage_lake_build_outputs(store, &canon_dir, trusted_audit)?
                 } else {
                     stage_lake_build_outputs_for_paths(
                         store,
                         &canon_dir,
                         &build_report.staged_target_paths,
+                        trusted_audit,
                     )?
                 };
                 let lake_env_to_put = resolved_env
