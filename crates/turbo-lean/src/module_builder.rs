@@ -17737,6 +17737,11 @@ globs = ["Down.+"]
         )
         .unwrap();
         let mut store = TurboStore::open(Some(&dir.join(".turbo_store")))?;
+        let canon = proj_dir.canonicalize()?;
+        let cfg = resolve_project_config(&canon)?;
+        // Compile the auditor before writing A.olean so a cold start cannot age it past the window.
+        let env = crate::zygote::build_auditor_bootstrap_env(&cfg);
+        crate::zygote::ensure_zygote_binary(&store, &cfg.lean_bin, &env)?;
         crate::zygote::digest_test_hooks::set_forced_ts_granularity_shared_ns(Some(100_000_000));
         let run = (|| -> Result<()> {
             build_project_modules_native(
@@ -17763,14 +17768,13 @@ globs = ["Down.+"]
             let mut tampered = clean_bytes.clone();
             let last = tampered.len() - 1;
             tampered[last] ^= 0x5a;
-            {
-                let mut f = fs::OpenOptions::new().write(true).open(&dep_olean)?;
+            let rewrite_in_place = |bytes: &[u8]| -> std::io::Result<()> {
                 use std::io::Write;
-                f.write_all(&tampered)?;
-                f.flush()?;
-            }
-            let canon = proj_dir.canonicalize()?;
-            let cfg = resolve_project_config(&canon)?;
+                let mut f = fs::OpenOptions::new().write(true).open(&dep_olean)?;
+                f.write_all(bytes)?;
+                f.flush()
+            };
+            rewrite_in_place(&tampered)?;
             let memo = DepImportMemo::default();
             assert!(
                 !import_pin_current(
@@ -17784,12 +17788,7 @@ globs = ["Down.+"]
                 ),
                 "in-place sub-window dep `.olean` mutation must invalidate `import_pin_current`"
             );
-            {
-                let mut f = fs::OpenOptions::new().write(true).open(&dep_olean)?;
-                use std::io::Write;
-                f.write_all(&clean_bytes)?;
-                f.flush()?;
-            }
+            rewrite_in_place(&clean_bytes)?;
             hydrate_project_traces(&canon)?;
             let m_young: VerifiedDepManifest =
                 serde_json::from_slice(&fs::read(&dep_manifest_path)?)?;
