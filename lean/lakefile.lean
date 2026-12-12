@@ -23,6 +23,7 @@ lean_lib «TurboLean» where
     `TurboLean.Tests.ZygoteWorkerSplitPin,
     `TurboLean.Tests.KernelAuditCtorIdxTests,
     `TurboLean.Tests.NestedContainerTests,
+    `TurboLean.Tests.AuditChildPanicTests,
     `TurboLean.Checker.ClosedSubst,
     `TurboLean.Checker.ClosedSubstTests
   ]
