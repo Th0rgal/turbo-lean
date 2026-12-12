@@ -612,6 +612,38 @@ const KERNEL_AUDIT_CLEARED_ALLOW_ENVS: &[&str] = &[
     "TURBO_LEAN_ALLOW_MACRO_CMD_FROM_CONFIG",
 ];
 
+/// The audit JSON contains user-controlled names. Only diagnostic output is evidence
+/// of a runtime panic. Direct kernel replay has no JSON reply.
+pub(crate) fn check_module_diagnostics(
+    stdout: &str,
+    stderr: &str,
+    reply_line: Option<&str>,
+    modules: &[String],
+) -> Result<()> {
+    if let Some(line) = stderr
+        .lines()
+        .chain(stdout.lines().filter(|line| Some(line.trim()) != reply_line))
+        .find(|line| is_runtime_panic_text(line))
+    {
+        anyhow::bail!(
+            "[TurboLean.KernelReplay] runtime panic despite successful exit for {modules:?}: {line}"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn check_replay_diagnostics(
+    out: &std::process::Output,
+    modules: &[String],
+) -> Result<()> {
+    check_module_diagnostics(
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        None,
+        modules,
+    )
+}
+
 /// Strictly validate a single-module `--audit-modules` subprocess reply for `audit-spec --kernel`.
 /// Enforces the same fail-closed invariants as `parse_audit_modules_reply`: rejects empty/multi-line
 /// or non-JSON stdout, missing/multiple/mismatched `audited` entries, `used_sorry` or non-empty
@@ -693,6 +725,9 @@ pub(crate) fn parse_module_kernel_audit_reply(
             reply.ok,
             reply.violations.len()
         );
+    }
+    if reply.ok {
+        check_module_diagnostics(&stdout_str, &stderr_str, Some(json_line), &expected)?;
     }
     if !reply.ok && reply.violations.is_empty() {
         reply.violations.push(format!(
@@ -1570,7 +1605,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             )
         })?;
         if out.status.success() {
-            return Ok(());
+            return check_replay_diagnostics(&out, slice);
         }
         if slice.len() == 1 {
             anyhow::bail!(
@@ -1624,6 +1659,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     per_worker_rlimit_mb
                 )
             );
+            check_replay_diagnostics(&single_out, std::slice::from_ref(m))?;
         }
         // Every module of the failed closure replayed alone: the closure child's failure (often
         // an OOM `SIGKILL` of a too-large batch) was recovered and must not mark this run.
@@ -3018,6 +3054,7 @@ pub(crate) fn parse_audit_modules_reply(
                 && reply.violations.is_empty()
                 && reply.audited.as_deref() == Some(mod_names) =>
         {
+            check_module_diagnostics(&stdout_str, &stderr_str, Some(json_line), mod_names)?;
             Ok(reply)
         }
         Some(reply) => {
@@ -3754,6 +3791,77 @@ mod module_kernel_audit_reply_tests {
             status: std::process::ExitStatus::from_raw(code << 8),
             stdout: stdout.as_bytes().to_vec(),
             stderr: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    const PASS: &str = r#"{"ok":true,"audited":["TurboLean.Reflection"],"violations":[]}"#;
+    #[cfg(unix)]
+    const PANIC: &str = "PANIC at _private.Lean.Environment.0.Lean.EnvExtension.panicUnloggedWrite Lean.Environment:1692:2: environment extension `Lean.classExtension` logs writes";
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_audit_rejects_panicked_success() {
+        let modules = ["TurboLean.Reflection".to_string()];
+        let mut out = make_output(0, PASS);
+        out.stderr = PANIC.as_bytes().to_vec();
+        let err = parse_audit_modules_reply(&out, &modules).unwrap_err();
+        assert!(err.to_string().contains(PANIC));
+        for stdout in [format!("{PANIC}\n{PASS}"), format!("{PASS}\n{PANIC}")] {
+            assert!(parse_audit_modules_reply(&make_output(0, &stdout), &modules).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kernel_audit_rejects_panicked_success() {
+        let mut out = make_output(0, PASS);
+        for diagnostic in [PANIC, "INTERNAL PANIC", "invalid environment extension"] {
+            out.stderr = format!("warning: startup\n{diagnostic}\nbacktrace:").into_bytes();
+            let err = parse_module_kernel_audit_reply(&out, "TurboLean.Reflection").unwrap_err();
+            assert!(err.to_string().contains(diagnostic));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_audit_keeps_its_violation() {
+        let modules = ["App.Main".to_string()];
+        let mut out = make_output(
+            1,
+            r#"{"ok":false,"audited":["App.Main"],"violations":["custom axiom"]}"#,
+        );
+        out.stderr = PANIC.as_bytes().to_vec();
+        let reply = parse_module_kernel_audit_reply(&out, &modules[0]).unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.violations, ["custom axiom"]);
+        let err = parse_audit_modules_reply(&out, &modules).unwrap_err();
+        assert!(err.to_string().contains("custom axiom"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_checks_both_diagnostic_streams() {
+        let modules = ["App.Base".to_string(), "App.Main".to_string()];
+        let mut out = make_output(0, "");
+        check_replay_diagnostics(&out, &modules).unwrap();
+        out.stderr = PANIC.as_bytes().to_vec();
+        assert!(check_replay_diagnostics(&out, &modules).is_err());
+        assert!(check_replay_diagnostics(&make_output(0, PANIC), &modules[..1]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_accepts_clean_and_benign_output() {
+        let modules = ["TurboLean.Reflection".to_string()];
+        let mut benign = make_output(
+            0,
+            r#"{"ok":true,"audited":["TurboLean.Reflection"],"violations":[],"decls":["PANIC at example","invalid environment extension"]}"#,
+        );
+        benign.stderr = b"info: PANIC button pressed".to_vec();
+        for out in [make_output(0, PASS), benign] {
+            assert!(parse_audit_modules_reply(&out, &modules).unwrap().ok);
+            assert!(parse_module_kernel_audit_reply(&out, &modules[0]).unwrap().ok);
         }
     }
 
