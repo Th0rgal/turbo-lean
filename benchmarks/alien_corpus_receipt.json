@@ -1,0 +1,141 @@
+{
+  "schema": "step3_alien_corpus_receipt_v1",
+  "turbo_lean_rev": "1b44aa649d63908972eb06db283f48118bb37d03",
+  "alien_repo": "https://github.com/tani/alien",
+  "alien_rev": "13cd627417c91985ff593a705c3945602a09f19d",
+  "alien_bin_sha256": "ad3d59d32a05c145eec128b37749ee5ea93005abcf7630e96042a363b98e0caf",
+  "sbcl_version": "SBCL 2.6.4",
+  "lean_toolchain": "leanprover/lean4:v4.36.0 (commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9)",
+  "lean4export": "lean4export 3.1.0 / NDJSON format 3.1.0 (toolchain v4.36.0 build, wrapped at /tmp/alien-bin/lean4export)",
+  "machine": "AMD Ryzen 9 9950X3D (4 vCPU, KVM), 15 GiB RAM, Ubuntu 26.04 LTS, no swap",
+  "security_checks": {
+    "standalone_ci_verify_rejected": true,
+    "sha256_mismatch_rejected": true,
+    "both_alien_ci_verify_accepted": true,
+    "corrupted_ndjson_rejected": true
+  },
+  "security_evidence": {
+    "standalone_ci_verify_rejected": "ci-verify --kernel alien -> exit 1: 'standalone `alien` kernel is forbidden on trusted CI / `ci-verify` / `pr-verify` paths; use `--kernel both-alien`'",
+    "sha256_mismatch_rejected": "TURBO_ALIEN_SHA256=000..0 + --kernel both-alien -> exit 1: 'alien binary SHA-256 ad3d59d3... is not in TURBO_ALIEN_SHA256 allowlist'",
+    "both_alien_ci_verify_accepted": "ci-verify --kernel both-alien -> exit 0, receipt kernel_engine=both-alien, alien_rev=13cd6274..., alien_bin_digest=ad3d59d3...; `turbo-lean verify-receipt` -> status receipt_verified",
+    "corrupted_ndjson_rejected": "alien tests/mutate.py 1/1 mutation rejected: exit 1 'error: Std.Packages.LinearOrderOfLEArgs.min_eq._autoParam: declaration type mismatch'"
+  },
+  "corpora": [
+    {
+      "name": "turbo_lean_corpus",
+      "root": "Th0rgal/turbo-lean lean/ (TurboLean.Spec + all TurboLean modules)",
+      "modules": 28,
+      "module_note": "29 built modules minus the `turbo-lean-native` exe root TurboLean.Orchestrator, which cannot share one Lean environment with TurboLean.ZygoteWorker (both define `main`); leanexport therefore cannot export the 29-module closure in a single stream",
+      "ndjson_lines": 13631630,
+      "ndjson_bytes": 773681961,
+      "trials": 5,
+      "official_kernel_replay_wall_s": 18.035,
+      "alien_kernel_only_wall_s": 10.218,
+      "alien_export_plus_check_wall_s": 32.721,
+      "both_alien_ci_verify_wall_s": 53.397,
+      "speedup_alien_vs_official": 1.765,
+      "agreement_pct": 100.0,
+      "disagreements": 0,
+      "alien_declarations_checked": 176096,
+      "alien_constants_checked": 184589,
+      "alien_failed": 0,
+      "official_kernel_rejections": 0,
+      "official_kernel_replay_cmd": "turbo-lean ci-verify --project-dir /tmp/turbo-lean/lean --kernel standard --exclude TurboLean/Orchestrator.lean",
+      "alien_cmd": "/tmp/alien-bin/alien /tmp/corpus28.ndjson",
+      "lockstep_cmd": "turbo-lean ci-verify --project-dir /tmp/turbo-lean/lean --kernel both-alien --exclude TurboLean/Orchestrator.lean",
+      "peak_rss_mib": {
+        "official_kernel_replay": 1665.3,
+        "alien_kernel_only": 3158.8,
+        "alien_export_plus_check": 3158.5,
+        "both_alien_ci_verify": 3158.8
+      },
+      "trial_walls_s": {
+        "official_kernel_replay": [
+          18.755,
+          18.447,
+          17.404,
+          17.707,
+          17.861
+        ],
+        "alien_kernel_only": [
+          10.394,
+          10.305,
+          9.974,
+          10.142,
+          10.275
+        ],
+        "alien_export_plus_check": [
+          34.683,
+          34.449,
+          31.077,
+          31.72,
+          31.677
+        ],
+        "both_alien_ci_verify": [
+          58.165,
+          59.258,
+          49.413,
+          50.09,
+          50.061
+        ]
+      },
+      "all_trials_exit_zero": true
+    },
+    {
+      "name": "lean_init_v4_36_0",
+      "root": "Lean 4.36.0 toolchain Init closure",
+      "modules": 668,
+      "ndjson_lines": 6495296,
+      "ndjson_bytes": 347772063,
+      "trials": 5,
+      "official_kernel_replay_wall_s": 28.728,
+      "alien_kernel_only_wall_s": 4.975,
+      "alien_export_plus_check_wall_s": 14.181,
+      "both_alien_ci_verify_wall_s": null,
+      "both_alien_note": "not applicable: `Init` is not a turbo-lean project directory, so ci-verify --kernel both-alien has no project DAG to lockstep",
+      "speedup_alien_vs_official": 5.774,
+      "agreement_pct": 100.0,
+      "disagreements": 0,
+      "alien_declarations_checked": 58547,
+      "alien_constants_checked": 59979,
+      "alien_failed": 0,
+      "official_kernel_rejections": 0,
+      "official_kernel_replay_cmd": "leanchecker --fresh Init (lean4checker full official-kernel replay)",
+      "alien_cmd": "/tmp/alien-bin/alien /tmp/init.ndjson",
+      "peak_rss_mib": {
+        "official_kernel_replay": 564.3,
+        "alien_kernel_only": 2558.8,
+        "alien_export_plus_check": 2558.7
+      },
+      "trial_walls_s": {
+        "official_kernel_replay": [
+          28.79,
+          28.624,
+          28.742,
+          28.618,
+          28.868
+        ],
+        "alien_kernel_only": [
+          4.96,
+          4.983,
+          4.999,
+          4.98,
+          4.951
+        ],
+        "alien_export_plus_check": [
+          14.164,
+          14.196,
+          14.239,
+          14.182,
+          14.123
+        ]
+      },
+      "all_trials_exit_zero": true
+    }
+  ],
+  "notes": [
+    "Full 29-module both-alien on the untouched project fails closed (exit 1): `leanexport` cannot import TurboLean.Orchestrator alongside TurboLean.ZygoteWorker ('environment already contains main'); excluding the turbo-lean-native exe root yields exit 0.",
+    "turbo-lean was built with CARGO_TARGET_DIR=/tmp/tl-target and the binary copied to /tmp/turbo-lean/target/release/turbo-lean; alien binary lives at /tmp/alien-bin/alien (outside every .git checkout, as the workspace-boundary gate requires).",
+    "Each ci-verify trial used a fresh cache dir (cold, clean-machine re-check) and --no-daemon; trials were interleaved A/B/C/D within each of the 5 rounds."
+  ]
+}
