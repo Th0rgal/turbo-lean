@@ -1432,6 +1432,303 @@ pub fn verify_and_run_alien_ndjson(prov: &KernelProvenance, ndjson_file: &Path, 
     verify_ndjson_with_alien(bin, ndjson_file, scratch_tmpdir).with_context(|| format!("`alien` kernel verification failed for {context}"))
 }
 
+const LEAN_EXPORT_CACHE_SUBDIR: &str = "leanexport-ndjson-cache-v1";
+
+fn resolve_leanexport_cache_dir(scratch_tmpdir: Option<&Path>) -> Option<PathBuf> {
+    let base = if let Some(d) = scratch_tmpdir {
+        d.join(LEAN_EXPORT_CACHE_SUBDIR)
+    } else if let Some(home) = std::env::var_os("TURBO_LEAN_HOME")
+        .and_then(|v| v.into_string().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    {
+        PathBuf::from(home).join(LEAN_EXPORT_CACHE_SUBDIR)
+    } else {
+        #[cfg(unix)]
+        let tag = unsafe { libc::geteuid() };
+        #[cfg(not(unix))]
+        let tag = 0u32;
+        resolve_scratch_tmpdir(None).unwrap_or_else(std::env::temp_dir)
+            .join(format!("turbo-lean-{LEAN_EXPORT_CACHE_SUBDIR}-{tag}"))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base).ok()?;
+        let meta = std::fs::symlink_metadata(&base).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || (meta.mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&base).ok()?;
+    Some(base)
+}
+
+fn open_cached_file_nofollow(path: &Path) -> Option<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; opts.custom_flags(libc::O_NOFOLLOW); }
+    let file = opts.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn hash_file_blake3(path: &Path) -> Result<blake3::Hash> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("Failed to open `{}`", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(&mut file).with_context(|| format!("Failed to hash `{}`", path.display()))?;
+    Ok(hasher.finalize())
+}
+
+fn is_olean_artifact(name: &str) -> bool {
+    name.ends_with(".olean") || name.ends_with(".olean.server") || name.ends_with(".olean.private")
+}
+
+fn collect_olean_digests(search_paths: &[PathBuf]) -> Result<Vec<(String, blake3::Hash)>> {
+    let mut winning: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for root in search_paths {
+        let root_meta = match std::fs::metadata(root) {
+            Ok(m) if m.is_dir() => m,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("Failed to stat search path `{}`", root.display())),
+        };
+        #[cfg(unix)]
+        let mut visited: BTreeSet<(u64, u64)> = { use std::os::unix::fs::MetadataExt; BTreeSet::from([(root_meta.dev(), root_meta.ino())]) };
+        #[cfg(not(unix))]
+        let mut visited: BTreeSet<PathBuf> = { let _ = root_meta; BTreeSet::from([root.canonicalize().unwrap_or_else(|_| root.clone())]) };
+        let mut stack = vec![(root.clone(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            for entry_res in std::fs::read_dir(&dir).with_context(|| format!("Failed to read `.olean` dir `{}`", dir.display()))? {
+                let entry = entry_res.with_context(|| format!("Failed to read entry in `{}`", dir.display()))?;
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+                let path = entry.path();
+                let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+                let ft = entry.file_type().with_context(|| format!("Failed to inspect `{}`", path.display()))?;
+                let meta_opt = if ft.is_symlink() {
+                    match std::fs::metadata(&path) {
+                        Ok(m) => Some(m),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !is_olean_artifact(&name) => None,
+                        Err(e) => return Err(e).with_context(|| format!("Failed to stat symlink `{}`", path.display())),
+                    }
+                } else { None };
+                if ft.is_dir() || meta_opt.as_ref().is_some_and(|m| m.is_dir()) {
+                    let meta = match meta_opt {
+                        Some(m) => m,
+                        None => std::fs::metadata(&path).with_context(|| format!("Failed to stat dir `{}`", path.display()))?,
+                    };
+                    #[cfg(unix)]
+                    let fresh = { use std::os::unix::fs::MetadataExt; visited.insert((meta.dev(), meta.ino())) };
+                    #[cfg(not(unix))]
+                    let fresh = { let _ = meta; visited.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) };
+                    if fresh { stack.push((path, rel)); }
+                } else if (ft.is_file() || meta_opt.as_ref().is_some_and(|m| m.is_file())) && is_olean_artifact(&name) {
+                    winning.entry(rel).or_insert(path);
+                }
+            }
+        }
+    }
+    let items: Vec<(String, PathBuf)> = winning.into_iter().collect();
+    if items.len() < 32 {
+        return items.into_iter().map(|(rel, p)| Ok((rel, hash_file_blake3(&p)?))).collect();
+    }
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+    let mut out = Vec::with_capacity(items.len());
+    std::thread::scope(|s| -> Result<()> {
+        let handles: Vec<_> = items.chunks(items.len().div_ceil(threads)).map(|chunk| {
+            s.spawn(move || chunk.iter().map(|(rel, p)| Ok((rel.clone(), hash_file_blake3(p)?))).collect::<Result<Vec<_>>>())
+        }).collect();
+        for h in handles {
+            out.extend(h.join().map_err(|_| anyhow::anyhow!("`.olean` BLAKE3 hashing thread panicked"))??);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn compute_leanexport_cache_key(exporter_sha256: &str, roots: &[String], olean_digests: &[(String, blake3::Hash)]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-leanexport-ndjson-v1\n");
+    h.update(&(exporter_sha256.len() as u64).to_le_bytes());
+    h.update(exporter_sha256.as_bytes());
+    h.update(&(roots.len() as u64).to_le_bytes());
+    for r in roots { h.update(&(r.len() as u64).to_le_bytes()); h.update(r.as_bytes()); }
+    h.update(&(olean_digests.len() as u64).to_le_bytes());
+    for (rel, dig) in olean_digests {
+        h.update(&(rel.len() as u64).to_le_bytes());
+        h.update(rel.as_bytes());
+        h.update(dig.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn parse_leanexport_collision(stderr: &str) -> Option<(Option<String>, Option<String>)> {
+    if !stderr.contains("environment already contains") { return None; }
+    let importing = stderr.find("import ").and_then(|s| {
+        let rest = &stderr[s + "import ".len()..];
+        let name = rest[..rest.find(" failed")?].trim();
+        (!name.is_empty()).then(|| name.to_string())
+    });
+    let existing = stderr.find(" from ").and_then(|s| {
+        let tok = stderr[s + " from ".len()..].split_whitespace().next()?
+            .trim_matches(|c: char| matches!(c, '\'' | '"' | '.' | ',' | ':' | ';'));
+        (!tok.is_empty()).then(|| tok.to_string())
+    });
+    Some((importing, existing))
+}
+
+fn split_colliding_roots(roots: &[String], importing: Option<&str>, existing: Option<&str>) -> Option<(Vec<String>, Vec<String>)> {
+    if roots.len() <= 1 { return None; }
+    for cand in [importing, existing].into_iter().flatten() {
+        if roots.iter().any(|r| r == cand) {
+            let rest: Vec<String> = roots.iter().filter(|r| r.as_str() != cand).cloned().collect();
+            if !rest.is_empty() { return Some((rest, vec![cand.to_string()])); }
+        }
+    }
+    let mid = roots.len() / 2;
+    Some((roots[..mid].to_vec(), roots[mid..].to_vec()))
+}
+
+struct ExportedNdjson { path: PathBuf, remove_on_drop: bool }
+impl Drop for ExportedNdjson {
+    fn drop(&mut self) { if self.remove_on_drop { let _ = std::fs::remove_file(&self.path); } }
+}
+
+enum LeanExportFailure {
+    Collision { importing: Option<String>, existing: Option<String>, stderr: String },
+    Fatal(anyhow::Error),
+}
+
+struct AlienExportCtx<'a> {
+    prov: &'a KernelProvenance,
+    exporter: &'a Path,
+    exporter_sha256: &'a str,
+    joined_sp: &'a OsStr,
+    olean_digests: &'a [(String, blake3::Hash)],
+    cache_dir: Option<&'a Path>,
+    tmp_dir: &'a Path,
+    scratch_tmpdir: Option<&'a Path>,
+    context: &'a str,
+}
+
+fn next_export_tmp_path(dir: &Path, suffix: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    dir.join(format!(".turbo_alien_{}_{}_{}.{suffix}", std::process::id(), nanos, SEQ.fetch_add(1, Ordering::Relaxed)))
+}
+
+fn open_private_tmp_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    opts.open(path)
+}
+
+fn stream_leanexport_to_file(ctx: &AlienExportCtx<'_>, roots: &[String], cache_path: Option<&Path>) -> std::result::Result<ExportedNdjson, LeanExportFailure> {
+    let tmp_path = next_export_tmp_path(cache_path.and_then(Path::parent).unwrap_or(ctx.tmp_dir), "ndjson.tmp");
+    let tmp_file = open_private_tmp_file(&tmp_path)
+        .map_err(|e| LeanExportFailure::Fatal(anyhow::anyhow!("Failed to create temp NDJSON `{}`: {e}", tmp_path.display())))?;
+    let mut cmd = Command::new(ctx.exporter);
+    cmd.env("LEAN_PATH", ctx.joined_sp).args(roots.iter().map(|m| m.trim()))
+        .stdin(Stdio::null()).stdout(Stdio::from(tmp_file)).stderr(Stdio::piped());
+    let out = spawn_with_etxtbsy_retry(&mut cmd)
+        .and_then(|c| c.wait_with_output())
+        .map_err(|e| { let _ = std::fs::remove_file(&tmp_path); LeanExportFailure::Fatal(anyhow::anyhow!("Failed running `{}`: {e}", ctx.exporter.display())) })?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(match parse_leanexport_collision(&stderr) {
+            Some((importing, existing)) => LeanExportFailure::Collision { importing, existing, stderr },
+            None => LeanExportFailure::Fatal(anyhow::anyhow!("`leanexport` failed for {}: {stderr}", ctx.context)),
+        });
+    }
+    if let Some(dest) = cache_path {
+        if std::fs::rename(&tmp_path, dest).is_ok() {
+            return Ok(ExportedNdjson { path: dest.to_path_buf(), remove_on_drop: false });
+        }
+    }
+    Ok(ExportedNdjson { path: tmp_path, remove_on_drop: true })
+}
+
+fn load_cached_partitions(path: &Path, expected_roots: &[String]) -> Option<Vec<Vec<String>>> {
+    let mut f = open_cached_file_nofollow(path)?;
+    let mut raw = Vec::new();
+    f.read_to_end(&mut raw).ok()?;
+    let parts: Vec<Vec<String>> = serde_json::from_slice(&raw).ok()?;
+    if parts.len() <= 1 || parts.iter().any(|g| g.is_empty() || g.len() >= expected_roots.len()) {
+        return None;
+    }
+    let mut flat: Vec<String> = Vec::with_capacity(expected_roots.len());
+    for g in &parts {
+        let mut uniq = g.clone();
+        uniq.sort();
+        uniq.dedup();
+        if uniq.len() != g.len() { return None; }
+        flat.extend(g.iter().cloned());
+    }
+    if flat.len() != expected_roots.len() { return None; }
+    flat.sort();
+    (flat == expected_roots).then_some(parts)
+}
+
+fn persist_cached_partitions(cache_dir: &Path, key: &str, parts: &[Vec<String>]) {
+    let Ok(bytes) = serde_json::to_vec(parts) else { return };
+    let tmp = next_export_tmp_path(cache_dir, "partitions.tmp");
+    if let Ok(mut f) = open_private_tmp_file(&tmp) {
+        use std::io::Write;
+        if f.write_all(&bytes).is_ok() {
+            drop(f);
+            if std::fs::rename(&tmp, cache_dir.join(format!("{key}.partitions.json"))).is_ok() { return; }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+fn export_and_verify_roots_with_alien(ctx: &AlienExportCtx<'_>, roots: &[String]) -> Result<(String, Vec<Vec<String>>)> {
+    let key = compute_leanexport_cache_key(ctx.exporter_sha256, roots, ctx.olean_digests);
+    let cache_ndjson = ctx.cache_dir.map(|d| d.join(format!("{key}.ndjson")));
+    // Cached NDJSON is strictly an untrusted IR: `alien` always re-checks it on every hit,
+    // and any `alien` rejection fails closed. Only missing/unreadable/empty cache files miss.
+    if let Some(ref cached) = cache_ndjson {
+        if open_cached_file_nofollow(cached).and_then(|f| f.metadata().ok()).is_some_and(|m| m.len() > 0) {
+            return Ok((verify_and_run_alien_ndjson(ctx.prov, cached, ctx.scratch_tmpdir, ctx.context)?, vec![roots.to_vec()]));
+        }
+    }
+    if roots.len() > 1 {
+        if let Some(parts) = ctx.cache_dir.map(|d| d.join(format!("{key}.partitions.json"))).and_then(|p| load_cached_partitions(&p, roots)) {
+            return run_partitioned_alien_groups(ctx, &parts);
+        }
+    }
+    match stream_leanexport_to_file(ctx, roots, cache_ndjson.as_deref()) {
+        Ok(ndjson) => Ok((verify_and_run_alien_ndjson(ctx.prov, &ndjson.path, ctx.scratch_tmpdir, ctx.context)?, vec![roots.to_vec()])),
+        Err(LeanExportFailure::Collision { importing, existing, stderr }) => {
+            let Some((left, right)) = split_colliding_roots(roots, importing.as_deref(), existing.as_deref()) else {
+                anyhow::bail!("`leanexport` failed for {}: {stderr}", ctx.context);
+            };
+            let (out, leaf_parts) = run_partitioned_alien_groups(ctx, &[left, right])?;
+            if let Some(dir) = ctx.cache_dir { persist_cached_partitions(dir, &key, &leaf_parts); }
+            Ok((out, leaf_parts))
+        }
+        Err(LeanExportFailure::Fatal(e)) => Err(e),
+    }
+}
+
+fn run_partitioned_alien_groups(ctx: &AlienExportCtx<'_>, groups: &[Vec<String>]) -> Result<(String, Vec<Vec<String>>)> {
+    let mut outputs = Vec::with_capacity(groups.len());
+    let mut leaf_parts = Vec::new();
+    std::thread::scope(|s| -> Result<()> {
+        let handles: Vec<_> = groups.iter().map(|g| s.spawn(move || export_and_verify_roots_with_alien(ctx, g))).collect();
+        for h in handles {
+            let (out, parts) = h.join().map_err(|_| anyhow::anyhow!("`alien` partition verification thread panicked"))??;
+            if !out.is_empty() { outputs.push(out); }
+            leaf_parts.extend(parts);
+        }
+        Ok(())
+    })?;
+    Ok((outputs.join("\n"), leaf_parts))
+}
+
 pub fn verify_and_run_alien_olean(
     prov: &KernelProvenance,
     workspace_root: Option<&Path>,
@@ -1440,31 +1737,29 @@ pub fn verify_and_run_alien_olean(
     scratch_tmpdir: Option<&Path>,
     context: &str,
 ) -> Result<String> {
-    anyhow::ensure!(!root_modules.is_empty(), "`alien` verification requires at least one root module");
+    let mut roots: Vec<String> = root_modules.iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+    roots.sort();
+    roots.dedup();
+    anyhow::ensure!(!roots.is_empty(), "`alien` verification requires at least one root module");
     let exporter = std::env::var_os(LEAN_EXPORT_BIN_ENV)
-        .and_then(|v| v.into_string().ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .and_then(|v| v.into_string().ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .map(|p| { anyhow::ensure!(is_executable_file(&p), "`{LEAN_EXPORT_BIN_ENV}` not executable: `{}`", p.display()); Ok(p.canonicalize().unwrap_or(p)) })
         .transpose()?
         .or_else(|| find_on_path(&["lean4export", "leanexport"]))
         .ok_or_else(|| anyhow::anyhow!("`leanexport` (`lean4export`) binary not found (set `{LEAN_EXPORT_BIN_ENV}` or install on PATH)"))?;
     check_alien_workspace_boundary(&exporter, workspace_root).map_err(|e| anyhow::anyhow!("`leanexport` refused: {e}"))?;
+    let exporter_sha256 = compute_file_sha256_hex(&exporter)?;
     let joined_sp = std::env::join_paths(search_paths).context("Failed to join `LEAN_PATH` for `leanexport`")?;
-    let ndjson_path = resolve_scratch_tmpdir(scratch_tmpdir).unwrap_or_else(std::env::temp_dir).join(format!(
-        "turbo_alien_{}_{}.ndjson",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-    ));
-    let mut cmd = Command::new(&exporter);
-    cmd.env("LEAN_PATH", &joined_sp).args(root_modules.iter().map(|m| m.trim()));
-    let exp_out = output_with_etxtbsy_retry(&mut cmd).with_context(|| format!("Failed to spawn `{}`", exporter.display()))?;
-    anyhow::ensure!(exp_out.status.success(), "`leanexport` failed for {context}: {}", String::from_utf8_lossy(&exp_out.stderr).trim());
-    std::fs::write(&ndjson_path, &exp_out.stdout)?;
-    let res = verify_and_run_alien_ndjson(prov, &ndjson_path, scratch_tmpdir, context);
-    let _ = std::fs::remove_file(&ndjson_path);
-    res
+    let olean_digests = collect_olean_digests(search_paths)?;
+    let cache_dir = resolve_leanexport_cache_dir(scratch_tmpdir);
+    let tmp_dir = resolve_scratch_tmpdir(scratch_tmpdir).unwrap_or_else(std::env::temp_dir);
+    let ctx = AlienExportCtx {
+        prov, exporter: &exporter, exporter_sha256: &exporter_sha256, joined_sp: &joined_sp,
+        olean_digests: &olean_digests, cache_dir: cache_dir.as_deref(), tmp_dir: &tmp_dir,
+        scratch_tmpdir, context,
+    };
+    Ok(export_and_verify_roots_with_alien(&ctx, &roots)?.0)
 }
 
 
