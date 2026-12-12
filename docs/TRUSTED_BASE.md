@@ -104,6 +104,11 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
   [`crates/turbo-lean/src/receipt.rs`](../crates/turbo-lean/src/receipt.rs)), and `.tlpack` archive
   imports enforce trust-domain separation (`trusted` vs `untrusted`) and host-architecture matching
   for native objects.
+- **Verified import-cone rows**: a `verified_import_cones` row in `state.db` stands in for the
+  kernel-replay or audit authority row of every module of one imported `.olean` cone, so a hit skips
+  those per-module lookups. Its MAC is keyed by the store's replay HMAC key and bound to the build
+  epoch, the replay version and the Lean toolchain; it is cleared with the authority rows, and it is exactly as strong as the stat-cached
+  `verified_dep_digest` of each module that its cone digest commits to.
 
 ## 5. External Accelerators & Optional `lean-native-core` Worker (Zero TCB Expansion)
 

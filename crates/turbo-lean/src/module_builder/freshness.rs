@@ -7884,6 +7884,67 @@ impl ReplayLookupBatchCache {
         &self.disallowed_roots
     }
 
+    /// Replay HMAC key and cone digest for the verified-cone shortcut of
+    /// `ensure_imported_oleans_replayed` (`TurboStore::has_verified_import_cone`), or `None` when
+    /// this store grants no replay authority.
+    ///
+    /// Soundness: each per-module lookup this marker stands for is a pure function of the
+    /// module's replay digest, its environment digest (Lean githash, the kernel policy digest when
+    /// it binds policy, and the names and replay digests of its transitive imports, whose
+    /// closure follows from the `.olean` headers inside those digests and from module resolution
+    /// along `dirs`), the replay version, and for audited modules their audit policy digest. The
+    /// cone digest commits to all of these for every module of the cone, toolchain modules
+    /// included by path, so an equal digest asks exactly the lookups that once all succeeded.
+    /// Authority rows are cleared by a schema migration or by deleting `state.db`, both of which
+    /// clear the cone rows stored beside them; a build-epoch change invalidates both MACs.
+    pub(crate) fn import_cone_digest(
+        &self,
+        cfg: &ProjectConfig,
+        allowed_axioms: &[String],
+        cone: &[(String, PathBuf, bool)],
+        toolchain_mods: &[(String, PathBuf)],
+    ) -> Option<([u8; 32], String)> {
+        if cfg.lean_githash.is_empty() || !self.store_outside_disallowed {
+            return None;
+        }
+        let key = self.replay_hmac_key?;
+        let mut h = blake3::Hasher::new();
+        h.update(b"turbo-lean-import-cone-v1\n");
+        update_lp(&mut h, b"githash", cfg.lean_githash.as_bytes());
+        update_lp(&mut h, b"kernel_policy", self.policy_dig.as_bytes());
+        let mut axioms = allowed_axioms.to_vec();
+        axioms.sort();
+        h.update(&(axioms.len() as u64).to_le_bytes());
+        for a in &axioms {
+            update_lp(&mut h, b"axiom", a.as_bytes());
+        }
+        h.update(&(self.dirs.len() as u64).to_le_bytes());
+        for d in &self.dirs {
+            update_lp(&mut h, b"dir", d.as_os_str().as_encoded_bytes());
+        }
+        let mut tc: Vec<_> = toolchain_mods.iter().collect();
+        tc.sort();
+        h.update(&(tc.len() as u64).to_le_bytes());
+        for (m, p) in tc {
+            update_lp(&mut h, b"tc", m.as_bytes());
+            update_lp(&mut h, b"tc_path", p.as_os_str().as_encoded_bytes());
+        }
+        let mut mods: Vec<_> = cone.iter().collect();
+        mods.sort();
+        h.update(&(mods.len() as u64).to_le_bytes());
+        for (m, p, needs_audit) in mods {
+            update_lp(&mut h, b"mod", m.as_bytes());
+            update_lp(&mut h, b"olean", p.as_os_str().as_encoded_bytes());
+            h.update(&[u8::from(*needs_audit), u8::from(self.is_root_olean(p))]);
+            update_lp(&mut h, b"dig", self.verified_dep_digest(p)?.as_bytes());
+            if *needs_audit {
+                let policy = crate::zygote::compute_module_audit_policy_digest(cfg, m);
+                update_lp(&mut h, b"audit_policy", policy.as_bytes());
+            }
+        }
+        Some((key, h.finalize().to_hex().to_string()))
+    }
+
     pub(crate) fn resolve_module_olean(&mut self, m: &str) -> Option<PathBuf> {
         let found = self.resolve_module_along_dirs(m)?;
         self.path_memo.insert(m.to_string(), found.clone());

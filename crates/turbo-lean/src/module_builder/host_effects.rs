@@ -2817,6 +2817,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     }
     let mut seen = HashSet::new();
     let mut imported: Vec<(String, PathBuf)> = Vec::new();
+    let mut toolchain_imported: Vec<(String, PathBuf)> = Vec::new();
     while let Some(m) = worklist.pop() {
         if !seen.insert(m.clone()) {
             continue;
@@ -2826,6 +2827,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         };
         if let Some(ref t) = tc_lib {
             if is_verified_toolchain_olean_file(t, tc_gh.as_deref(), &path) {
+                toolchain_imported.push((m, path));
                 continue;
             }
         }
@@ -2849,15 +2851,34 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     let (replay_lp, _) = build_lean_search_path(&cfg, false);
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &replay_lp);
     replay_batch.set_batch_read_only(true);
-    for (m, path) in &imported {
+    let mut cone = Vec::with_capacity(imported.len());
+    for (m, path) in imported {
         let needs_audit =
-            verify_imported_package_module_source_hygiene(&cfg, m, path, allowed_axioms)?;
-        if needs_audit {
+            verify_imported_package_module_source_hygiene(&cfg, &m, &path, allowed_axioms)?;
+        cone.push((m, path, needs_audit));
+    }
+    // One row for the whole cone replaces thousands of per-module authority lookups (each
+    // re-deriving its closure's environment digest) once they have all succeeded.
+    let verified_cone =
+        replay_batch.import_cone_digest(&cfg, allowed_axioms, &cone, &toolchain_imported);
+    if let Some((key, digest)) = &verified_cone {
+        if store.has_verified_import_cone(key, digest, &cfg.lean_githash) {
+            return Ok(0);
+        }
+    }
+    for (m, path, needs_audit) in &cone {
+        if *needs_audit {
             if !replay_batch.is_audited_in_store(store, &cfg, &replay_lp, m, path) {
                 pending_audit.push(m.clone());
             }
         } else if !replay_batch.is_replayed_in_store(store, &cfg, &replay_lp, path) {
             pending_replay.push(m.clone());
+        }
+    }
+    if pending_audit.is_empty() && pending_replay.is_empty() {
+        if let Some((key, digest)) = &verified_cone {
+            // Best effort: without the row the next check only repeats these lookups.
+            let _ = store.record_verified_import_cone(key, digest, &cfg.lean_githash);
         }
     }
     if !pending_audit.is_empty() {

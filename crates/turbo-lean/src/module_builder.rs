@@ -18360,6 +18360,244 @@ globs = ["Down.+"]
         Ok(())
     }
 
+    struct RestoreEnv(&'static str, Option<String>);
+    impl RestoreEnv {
+        fn new(name: &'static str) -> Self {
+            Self(name, std::env::var(name).ok())
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// A one-module `Cm` project with `Cm.Leaf` built and `Cm/Top.lean` importing it.
+    fn make_import_cone_project(dir: &Path) -> Result<PathBuf> {
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Cm"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"cm\"\ndefaultTargets = [\"Cm\"]\n[[lean_lib]]\nname = \"Cm\"\nroots = [\"Cm.Leaf\"]\n",
+        )?;
+        fs::write(proj.join("Cm/Leaf.lean"), "def leafVal : Nat := 1\n")?;
+        fs::write(proj.join("Cm/Top.lean"), "import Cm.Leaf\ndef topVal : Nat := leafVal\n")?;
+        let out = Command::new("lake")
+            .args(["build", "Cm"])
+            .env("LEAN_NUM_THREADS", "2")
+            .current_dir(&proj)
+            .output()?;
+        anyhow::ensure!(out.status.success(), "lake build Cm failed");
+        Ok(proj)
+    }
+
+    /// The verified-import-cone digest that lets `ensure_imported_oleans_replayed` skip its
+    /// per-module authority lookups is a pure function of the cone, and any input of those
+    /// lookups changes it: a dependency `.olean` byte, the kernel policy (`[host_effects] trust`
+    /// list, csimp allowlist), the toolchain, the axiom allowlist, the audit classification, the
+    /// search dirs, the resolved `.olean` path, and the toolchain modules of the cone. Its row is
+    /// only accepted under the replay HMAC key that recorded it.
+    #[test]
+    fn import_cone_marker_invalidates_on_olean_trust_and_toolchain_change() -> Result<()> {
+        if Command::new("lean").arg("--version").output().is_err()
+            || Command::new("lake").arg("--version").output().is_err()
+        {
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let _restore_trust = RestoreEnv::new(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+        let _restore_csimp = RestoreEnv::new("TURBO_LEAN_ALLOWED_CSIMP");
+        let set_trust = |v: &str| std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v);
+        set_trust("");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP");
+        let dir = make_temp_test_dir("import_cone_marker");
+        let proj = make_import_cone_project(&dir)?;
+
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let cfg = resolve_project_config(&proj)?;
+        let (lp, _) = build_lean_search_path(&cfg, false);
+        // Any authority row creates the store's verified replay HMAC key.
+        store.record_kernel_replayed_olean(
+            "seed",
+            "seed",
+            crate::zygote::ZYGOTE_REPLAY_VERSION,
+            &cfg.lean_githash,
+            "seed",
+            &project_disallowed_replay_store_roots(&cfg),
+        )?;
+        let leaf = proj.join(".lake/build/lib/lean/Cm/Leaf.olean");
+        let cone = vec![("Cm.Leaf".to_string(), leaf.clone(), false)];
+        let tc = vec![(
+            "Init".to_string(),
+            cfg.toolchain_lib_lean.join("Init.olean"),
+        )];
+        let axioms = crate::splitter::allowed_axioms();
+        let digest_on = |cfg: &ProjectConfig,
+                         lp: &str,
+                         axioms: &[String],
+                         cone: &[(String, PathBuf, bool)],
+                         tc: &[(String, PathBuf)]| {
+            ReplayLookupBatchCache::new(&store, cfg, lp)
+                .import_cone_digest(cfg, axioms, cone, tc)
+                .map(|(_, d)| d)
+        };
+        let digest = |cfg: &ProjectConfig,
+                      axioms: &[String],
+                      cone: &[(String, PathBuf, bool)],
+                      tc: &[(String, PathBuf)]| digest_on(cfg, &lp, axioms, cone, tc);
+        let (key, base) = ReplayLookupBatchCache::new(&store, &cfg, &lp)
+            .import_cone_digest(&cfg, &axioms, &cone, &tc)
+            .expect("store grants replay authority");
+        assert_eq!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+
+        store.record_verified_import_cone(&key, &base, &cfg.lean_githash)?;
+        assert!(store.has_verified_import_cone(&key, &base, &cfg.lean_githash));
+        let mut rotated = key;
+        rotated[0] ^= 1;
+        assert!(!store.has_verified_import_cone(&rotated, &base, &cfg.lean_githash));
+        assert!(!store.has_verified_import_cone(&key, &base, &"0".repeat(40)));
+
+        let audited = vec![("Cm.Leaf".to_string(), leaf.clone(), true)];
+        let audited_base = digest(&cfg, &axioms, &audited, &tc);
+        assert!(audited_base.is_some());
+        assert_ne!(audited_base.as_ref(), Some(&base));
+        let mut more_axioms = axioms.clone();
+        more_axioms.push("sorryAx".to_string());
+        assert_ne!(digest(&cfg, &more_axioms, &cone, &tc).as_ref(), Some(&base));
+        assert_ne!(digest(&cfg, &axioms, &cone, &[]).as_ref(), Some(&base));
+
+        let mut other_toolchain = cfg.clone();
+        other_toolchain.lean_githash = "0".repeat(40);
+        assert_ne!(
+            digest(&other_toolchain, &axioms, &cone, &tc).as_ref(),
+            Some(&base)
+        );
+
+        // Search dirs: a shadowing directory ahead of the project's changes module resolution.
+        let shadow = dir.join("shadow");
+        fs::create_dir_all(shadow.join("Cm"))?;
+        fs::copy(&leaf, shadow.join("Cm/Leaf.olean"))?;
+        let _ = fs::copy(leaf.with_extension("ilean"), shadow.join("Cm/Leaf.ilean"));
+        let shadow_lp = std::env::join_paths(
+            std::iter::once(shadow.clone()).chain(std::env::split_paths(&lp)),
+        )?
+        .to_string_lossy()
+        .into_owned();
+        let shadowed = digest_on(&cfg, &shadow_lp, &axioms, &cone, &tc);
+        assert!(shadowed.is_some());
+        assert_ne!(shadowed.as_ref(), Some(&base));
+        // Same module name resolved to a different (byte-identical, non-root) `.olean` path.
+        let moved = vec![("Cm.Leaf".to_string(), shadow.join("Cm/Leaf.olean"), false)];
+        assert_ne!(digest(&cfg, &axioms, &moved, &tc).as_ref(), Some(&base));
+
+        set_trust("Cm.*");
+        assert_ne!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+        set_trust("");
+        assert_eq!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+
+        // Audit policy digest: a csimp allowlist entry changes the policy both digests bind.
+        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", "Cm.Leaf.leafVal");
+        assert_ne!(digest(&cfg, &axioms, &audited, &tc), audited_base);
+        assert_ne!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP");
+        assert_eq!(digest(&cfg, &axioms, &audited, &tc), audited_base);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut bytes = fs::read(&leaf)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&leaf, &bytes)?;
+        assert_ne!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// End to end through `ensure_imported_oleans_replayed`: the cone row is written only once
+    /// every lookup hits (never after a replay), a hit returns without the per-module lookups,
+    /// clearing the authority rows by schema migration or database reset clears the cone row
+    /// with them, and a flipped dependency `.olean` byte never reuses it.
+    #[test]
+    fn verified_import_cone_row_follows_authority_rows_end_to_end() -> Result<()> {
+        if Command::new("lean").arg("--version").output().is_err()
+            || Command::new("lake").arg("--version").output().is_err()
+        {
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("import_cone_e2e");
+        let proj = make_import_cone_project(&dir)?;
+        let top = proj.join("Cm/Top.lean");
+        let store_dir = dir.join("store");
+        let cone_rows = |store: &TurboStore| -> i64 {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM verified_import_cones", [], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        let clear_auth_rows = |store: &TurboStore| -> Result<()> {
+            store.conn.execute_batch(
+                "DELETE FROM kernel_replayed_oleans_auth; DELETE FROM kernel_audited_oleans_auth;",
+            )?;
+            Ok(())
+        };
+
+        let store = TurboStore::open(Some(&store_dir))?;
+        let replayed = ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?;
+        assert!(replayed >= 1, "fresh store must replay `Cm.Leaf`, got {replayed}");
+        assert_eq!(cone_rows(&store), 0, "no cone row after a replay");
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+        assert_eq!(cone_rows(&store), 1, "all lookups hit: cone row recorded");
+        // A hit answers from the cone row alone: with the authority rows gone it still skips. No
+        // code path deletes authority rows on its own (only migration and `state.db` deletion,
+        // both covered below), so raw SQL stands in to show that the lookups are skipped.
+        clear_auth_rows(&store)?;
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+
+        // Schema migration clears the cone row with the authority rows.
+        store.conn.execute_batch("PRAGMA user_version = 7;")?;
+        drop(store);
+        let store = TurboStore::open(Some(&store_dir))?;
+        assert_eq!(cone_rows(&store), 0, "migration must clear cone rows");
+        assert!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])? >= 1);
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+        assert_eq!(cone_rows(&store), 1);
+
+        // Deleting `state.db` (the replay key file survives) loses the cone row too.
+        drop(store);
+        for f in ["state.db", "state.db-wal", "state.db-shm"] {
+            let _ = fs::remove_file(store_dir.join(f));
+        }
+        let store = TurboStore::open(Some(&store_dir))?;
+        assert_eq!(cone_rows(&store), 0, "database reset must clear cone rows");
+        assert!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])? >= 1);
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+        assert_eq!(cone_rows(&store), 1);
+
+        // A flipped dependency `.olean` byte must replay (or fail closed), never hit.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let leaf = proj.join(".lake/build/lib/lean/Cm/Leaf.olean");
+        let mut bytes = fs::read(&leaf)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&leaf, &bytes)?;
+        let flipped = ensure_imported_oleans_replayed(&store, &proj, &[top.clone()]);
+        assert!(
+            !matches!(flipped, Ok(0)),
+            "flipped `.olean` must not reuse the cone row: {flipped:?}"
+        );
+        assert_eq!(cone_rows(&store), 1, "no cone row for the flipped cone");
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn replay_lookup_batch_cache_revalidates_mutated_transitive_dependency_and_shadowing(
     ) -> Result<()> {

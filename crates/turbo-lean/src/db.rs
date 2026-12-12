@@ -405,6 +405,28 @@ const KERNEL_AUDITED_OLEANS_AUTH_DDL: &str = "
     );
 ";
 
+/// One row per imported `.olean` cone whose every module had a valid replay or audit authority
+/// row (see `ReplayLookupBatchCache::import_cone_digest`). It lives in `state.db` so it is cleared
+/// with those rows (schema migration, database reset); created lazily on stores predating it.
+const VERIFIED_IMPORT_CONES_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS verified_import_cones (
+        cone_digest TEXT NOT NULL,
+        toolchain_hash TEXT NOT NULL,
+        cone_mac TEXT NOT NULL,
+        verified_at INTEGER NOT NULL,
+        PRIMARY KEY (cone_digest, toolchain_hash)
+    );
+";
+const VERIFIED_IMPORT_CONES_CAP: i64 = 256;
+
+/// Tables granting kernel-replay / audit authority; a schema migration clears them together.
+const REPLAY_AUTHORITY_TABLES: [&str; 4] = [
+    "kernel_replayed_oleans",
+    "kernel_replayed_oleans_auth",
+    "kernel_audited_oleans_auth",
+    "verified_import_cones",
+];
+
 const VERIFIER_REPLAY_HMAC_KEY_FILENAME: &str = ".verifier_replay_hmac_key";
 
 fn canonical_or_lexical_path(p: &Path) -> PathBuf {
@@ -488,6 +510,17 @@ fn compute_kernel_replay_mac(
     msg.extend_from_slice(&(toolchain_hash.len() as u64).to_le_bytes());
     msg.extend_from_slice(toolchain_hash.as_bytes());
     blake3::keyed_hash(key, &msg).to_hex().to_string()
+}
+
+fn compute_import_cone_mac(key: &[u8; 32], cone_digest: &str, toolchain_hash: &str) -> String {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"turbo-lean-verified-import-cone-mac-v1\n");
+    for part in [crate::TURBO_LEAN_BUILD_EPOCH, cone_digest, toolchain_hash] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(&crate::zygote::ZYGOTE_REPLAY_VERSION.to_le_bytes());
+    h.finalize().to_hex().to_string()
 }
 
 fn compute_kernel_audit_mac(
@@ -1007,6 +1040,7 @@ impl TurboStore {
                  {}
                  {}
                  {}
+                 {}
                  CREATE TABLE IF NOT EXISTS inflight_leases (
                      action_key TEXT PRIMARY KEY, fencing_token INTEGER NOT NULL, worker_pid INTEGER NOT NULL,
                      boot_id TEXT NOT NULL, started_at INTEGER NOT NULL, waiter_count INTEGER NOT NULL DEFAULT 1
@@ -1029,7 +1063,8 @@ impl TurboStore {
                 WORKTREE_LEASES_DDL,
                 KERNEL_REPLAYED_OLEANS_DDL,
                 KERNEL_REPLAYED_OLEANS_AUTH_DDL,
-                KERNEL_AUDITED_OLEANS_AUTH_DDL
+                KERNEL_AUDITED_OLEANS_AUTH_DDL,
+                VERIFIED_IMPORT_CONES_DDL
             );
             conn.execute_batch(&schema)?;
             if !template_path.exists() {
@@ -1067,10 +1102,10 @@ impl TurboStore {
                 "attestations",
                 "action_outputs",
                 "actions",
-                "kernel_replayed_oleans",
-                "kernel_replayed_oleans_auth",
-                "kernel_audited_oleans_auth",
-            ] {
+            ]
+            .into_iter()
+            .chain(REPLAY_AUTHORITY_TABLES)
+            {
                 if has_table(table)? {
                     tx.execute(&format!("DELETE FROM {table}"), [])?;
                 }
@@ -3069,6 +3104,78 @@ impl TurboStore {
         }
         let key_path = self.root.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME);
         read_verified_replay_hmac_key_file(&key_path, disallowed_roots)
+    }
+
+    /// Whether this store attests that every module of the imported `.olean` cone `cone_digest`
+    /// (see `ReplayLookupBatchCache::import_cone_digest`) had a valid replay or audit authority row.
+    /// The row's MAC is keyed by the replay HMAC key and bound to the build epoch like the row MACs.
+    pub(crate) fn has_verified_import_cone(
+        &self,
+        key: &[u8; 32],
+        cone_digest: &str,
+        toolchain_hash: &str,
+    ) -> bool {
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT cone_mac, verified_at FROM verified_import_cones
+             WHERE cone_digest = ?1 AND toolchain_hash = ?2",
+        ) else {
+            return false;
+        };
+        let Ok((stored_mac, verified_at)) = stmt
+            .query_row(params![cone_digest, toolchain_hash], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+        else {
+            return false;
+        };
+        let expected_mac = compute_import_cone_mac(key, cone_digest, toolchain_hash);
+        let valid = stored_mac.len() == expected_mac.len()
+            && stored_mac
+                .as_bytes()
+                .iter()
+                .zip(expected_mac.as_bytes().iter())
+                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
+                == 0;
+        let now = now_unix();
+        if valid && verified_at < now - 3600 {
+            // Keep hot cones out of the cap's eviction order; best effort (read-only stores).
+            let _ = self.upsert(
+                "UPDATE verified_import_cones SET verified_at = ?3
+                 WHERE cone_digest = ?1 AND toolchain_hash = ?2",
+                params![cone_digest, toolchain_hash, now],
+            );
+        }
+        valid
+    }
+
+    /// Record a verified import cone, keeping only the most recent `VERIFIED_IMPORT_CONES_CAP`.
+    pub(crate) fn record_verified_import_cone(
+        &self,
+        key: &[u8; 32],
+        cone_digest: &str,
+        toolchain_hash: &str,
+    ) -> Result<()> {
+        sqlite_busy_retry(|| Ok(self.conn.execute_batch(VERIFIED_IMPORT_CONES_DDL)?))?;
+        self.upsert(
+            "INSERT INTO verified_import_cones (cone_digest, toolchain_hash, cone_mac, verified_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cone_digest, toolchain_hash) DO UPDATE SET
+                cone_mac = excluded.cone_mac,
+                verified_at = excluded.verified_at",
+            params![
+                cone_digest,
+                toolchain_hash,
+                compute_import_cone_mac(key, cone_digest, toolchain_hash),
+                now_unix()
+            ],
+        )?;
+        self.upsert(
+            "DELETE FROM verified_import_cones WHERE rowid NOT IN (
+                SELECT rowid FROM verified_import_cones ORDER BY verified_at DESC, rowid DESC LIMIT ?1
+             )",
+            params![VERIFIED_IMPORT_CONES_CAP],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn has_kernel_replayed_olean_with_key(
