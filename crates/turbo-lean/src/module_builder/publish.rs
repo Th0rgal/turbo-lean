@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NativeBuildReport {
+    #[serde(skip)]
+    pub whole_build_closure: Option<blake3::Hash>,
     pub modules_total: usize,
     pub modules_compiled: usize,
     pub modules_cached: usize,
@@ -5511,7 +5513,7 @@ fn build_project_modules_native_inner(
     pin_level: i64,
     is_untrusted: bool,
     json_output: bool,
-    _file_hashes_opt: Option<&BTreeMap<String, String>>,
+    file_hashes_opt: Option<&BTreeMap<String, String>>,
     emit_lake_sidecars: bool,
     allow_prebuilt_dep_pkgs: bool,
     kernel_audit: bool,
@@ -5562,6 +5564,7 @@ fn build_project_modules_native_inner(
     }
     validate_build_write_dirs(&cfg, &dag, &canon_dir, is_untrusted)?;
     let mut report = NativeBuildReport {
+        whole_build_closure: None,
         modules_total: dag.nodes.len(),
         modules_compiled: 0,
         modules_cached: 0,
@@ -5928,6 +5931,9 @@ fn build_project_modules_native_inner(
         }
     }
     let tainted_elab_host_effect_mods = compute_tainted_elab_host_effect_modules(&cfg, &dag);
+    if file_hashes_opt.is_some() {
+        report.whole_build_closure = whole_build_closure(&cfg, &dag, &tainted_elab_host_effect_mods);
+    }
     let priorities = compute_module_priorities(
         store,
         &cfg,

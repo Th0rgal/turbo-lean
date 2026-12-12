@@ -1250,6 +1250,7 @@ fn run_build(
         trust_domain.clone()
     };
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    let mut prepared_config = None;
     let mut resolved_exe_targets: Vec<crate::module_builder::ResolvedExeLinkTarget> = Vec::new();
     let mut module_prep_targets: Vec<String> = targets.clone();
     if has_lake_config(&canon_dir) {
@@ -1358,8 +1359,9 @@ fn run_build(
         }
         resolved_exe_targets = exe_t;
         module_prep_targets = prep_t;
+        prepared_config = Some(cfg);
     }
-    let (action_key, interface_hash, file_hashes) = compute_project_interface_key_fast_summary(
+    let (mut action_key, interface_hash, mut file_hashes) = compute_project_interface_key_fast_summary(
         store,
         &canon_dir,
         &toolchain,
@@ -1368,7 +1370,35 @@ fn run_build(
     )?;
 
     let has_external_dep_build = has_out_of_tree_dep_build_dir(&canon_dir);
-    let outcome = if has_external_dep_build {
+    // The project summary omits imported exclusions and package sources, and
+    // includes unrelated files. Use the same target resolution and trust gates
+    // as the native build before either whole-action or on-disk adoption.
+    let cfg = match prepared_config {
+        Some(cfg) => cfg,
+        None => crate::module_builder::resolve_project_config_with_trust(&canon_dir, is_untrusted)?,
+    };
+    let dag = crate::module_builder::build_module_dag_with_trust(
+        &cfg, &module_prep_targets, is_untrusted,
+    )?;
+    let tainted = crate::module_builder::compute_tainted_elab_host_effect_modules(&cfg, &dag);
+    let closure = crate::module_builder::whole_build_closure(&cfg, &dag, &tainted);
+    let mut disk_eligible = closure.is_some();
+    for node in dag.nodes.values() {
+        if !node.is_root_pkg {
+            // A dependency requiring compilation cannot be adopted via root stamps.
+            disk_eligible = false;
+            continue;
+        }
+        let rel = node.src_path.strip_prefix(&canon_dir)?.to_string_lossy().replace('\\', "/");
+        if let Some(hash) = file_hashes.insert(rel, node.src_blake3.clone()) {
+            anyhow::ensure!(hash == node.src_blake3, "Source changed while resolving {}", node.module_name);
+        }
+    }
+    if let Some(hash) = closure {
+        action_key = blake3::hash(format!("{action_key}:{hash}").as_bytes()).to_hex().to_string();
+    }
+    drop(dag);
+    let outcome = if has_external_dep_build || closure.is_none() {
         None
     } else {
         Some(store.acquire_singleflight(
@@ -1515,7 +1545,8 @@ fn run_build(
                 .ok()
                 .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
             let mut build_report = crate::module_builder::NativeBuildReport::default();
-            let oleans_up_to_date = targets.is_empty()
+            let oleans_up_to_date = disk_eligible
+                && targets.is_empty()
                 && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
                 && (!effective_audit
                     || are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes));
@@ -1581,7 +1612,10 @@ fn run_build(
 
             let t_stage = std::time::Instant::now();
             let dur_ms = t0.elapsed().as_millis() as i64;
-            let (outputs, manifest_hash, linked) = if has_out_of_tree_dep_build_dir(&canon_dir) {
+            let skip_publish = closure.is_none()
+                || (!oleans_up_to_date && build_report.whole_build_closure != closure)
+                || has_out_of_tree_dep_build_dir(&canon_dir);
+            let (outputs, manifest_hash, linked) = if skip_publish {
                 (Vec::new(), String::new(), 0usize)
             } else {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
@@ -1704,7 +1738,8 @@ fn run_build(
                 );
             } else {
                 println!(
-                    "[turbo-lean] BUILT & CACHED {} ({} artifacts, interface_hash={}.., {} ms)",
+                    "[turbo-lean] {} {} ({} artifacts, interface_hash={}.., {} ms)",
+                    if skip_publish { "BUILT" } else { "BUILT & CACHED" },
                     project_name,
                     linked,
                     &interface_hash[..12],

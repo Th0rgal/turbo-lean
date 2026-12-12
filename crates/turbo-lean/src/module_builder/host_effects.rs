@@ -2706,15 +2706,46 @@ fn node_source_has_disallowed_elab_host_effects_cached(
 ) -> bool {
     load_source_analysis_cached(&node.src_path)
         .ok()
-        .map(|an| node_source_has_disallowed_elab_host_effects_from_analysis(cfg, node, &an))
+        .map(|an| {
+            blake3::Hash::from(an.blake3).to_hex().as_str() != node.src_blake3
+                || node_source_has_disallowed_elab_host_effects_from_analysis(cfg, node, &an)
+        })
         .unwrap_or_else(|| {
             fs::read_to_string(&node.src_path)
-                .map(|s| node_source_has_disallowed_elab_host_effects(cfg, node, &s))
+                .map(|s| {
+                    blake3::hash(s.as_bytes()).to_hex().as_str() != node.src_blake3
+                        || node_source_has_disallowed_elab_host_effects(cfg, node, &s)
+                })
                 .unwrap_or(true)
         })
 }
 
-pub(super) fn compute_tainted_elab_host_effect_modules(
+/// Bind whole actions to the selected sources, including imported exclusions and
+/// dependency modules whether compiled here or admitted as an external closure.
+pub(crate) fn whole_build_closure(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    tainted: &HashSet<String>,
+) -> Option<blake3::Hash> {
+    if !tainted.is_empty() {
+        return None;
+    }
+    let mut sources = BTreeMap::new();
+    for node in dag.nodes.values() {
+        sources.insert(&node.module_name, node.src_blake3.clone());
+        for (name, path) in &node.external_olean_deps {
+            if let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(name) {
+                let spec = resolve_source_spec_for_prebuilt_olean(cfg, path)?;
+                let analysis = load_source_analysis_cached(&spec.src_path).ok()?;
+                slot.insert(blake3::Hash::from(analysis.blake3).to_hex().to_string());
+            }
+        }
+    }
+    let inputs = (&cfg.canonical_config_digest, sources);
+    Some(blake3::hash(&serde_json::to_vec(&inputs).ok()?))
+}
+
+pub(crate) fn compute_tainted_elab_host_effect_modules(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
 ) -> HashSet<String> {
