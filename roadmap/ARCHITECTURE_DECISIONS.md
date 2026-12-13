@@ -1,6 +1,6 @@
 # `turbo-lean` Architecture Decisions (`roadmap/ARCHITECTURE_DECISIONS.md`)
 
-> **Canonical decisions through `5e011cb9` (#771).** The original baseline is `559cef1` (#761).
+> **Canonical decisions through `c1fe38dc` (#776).** The original baseline is `559cef1` (#761).
 > **Companion Documents**: [`ROADMAP.md`](./ROADMAP.md) (4-Program Strategic Roadmap & Promotion Gates `G0`–`G7`), [`OPEN_CHALLENGES.md`](./OPEN_CHALLENGES.md) (`TL-01`..`TL-20` executable autoresearch challenges), [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md) (`V1`–`V5`), [`docs/TRUSTED_BASE.md`](../docs/TRUSTED_BASE.md), and [`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json).
 
 ---
@@ -133,3 +133,18 @@ Stale assumptions in older roadmap documents (`roadmap/GOALS.md`, `roadmap/HORIZ
 | **`Maxwell`** | Generic autonomous formal-verification and research execution methodology (certified search, wave execution, fail-closed `audit-spec` oracles). | Consumes `turbo-lean` CLI/MCP oracles and `roadmap/OPEN_CHALLENGES.md`; **Goals & Contracts never depend on Maxwell orchestration heuristics**. |
 | **`lean.ci`** | Managed ephemeral verification & benchmark compute infrastructure running clean N=5 Latin-square receipts and remote CAS hydration. | Invokes `turbo-lean ci-verify`, `build --audit`, and `cache push/pull`; produces committed hardware receipts in `benchmarks/`. |
 | **`Orb`** | Fleet control plane, governed compute provisioning, and mission coordination across projects. | Orchestrates `lean.ci` VMs and agent missions; strictly outside `turbo-lean`'s TCB and runtime dependencies. |
+
+---
+
+## ADR-008 Evidence boundaries
+
+**Decision.** Preserve the scope of each observation when passing results between Maxwell, Orb and lean.ci. Keep candidate code outside the trusted evaluator. An independent evaluator checks the pinned inputs, implementation revision, command, policy and actual outputs before reporting a result. Missing evidence leaves the corresponding gate open.
+
+| Observation | Supported conclusion | Further evidence required |
+| --- | --- | --- |
+| [Challenge runner](../scripts/challenge_gate.py) reports `focused_pass` or `pin_sync_pass` | One selected test passed or a particular pin check succeeded. | Bind the proposed implementation to the frozen contract, exercise negative controls and evaluate the full verification gate. A dry run supplies no result. |
+| [Trace verifier](../scripts/bench_agent_trace.py) accepts a corpus-bound trace | The workload matches the pinned corpus and dispatch specification. | Retain per-slot source and dependency identities, outcome, output ownership and semantic observations. Check invalid edits, repairs and pollution probes. Include rejected work and retries in the batch clock. |
+| A clean artifact is copied back and successfully imported | The restored bytes can be imported in that environment. | Exercise the actual build driver on the edit and revert path before claiming invalidation or regeneration. Compare with clean outputs and source behavior. |
+| A CI retry succeeds | The observed attempt succeeded within its recorded scope. | Bind reused and rerun checks to the same revision and policy. Report first submission to usable green separately from summed job time. Require independent replay and reject contradictory diagnostics before trusting an audit result. |
+
+These rules describe promotion evidence. They do not change production receipt compatibility or grant authority to a research runner.

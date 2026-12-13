@@ -1,12 +1,12 @@
 # `turbo-lean` Strategic Roadmap (`roadmap/ROADMAP.md`)
 
-> **Canonical four-program roadmap through `5e011cb9` (#771).** Historical baseline `559cef1` (#761).
-> **Companion Artifacts**: [`ARCHITECTURE_DECISIONS.md`](./ARCHITECTURE_DECISIONS.md) (5-layer architecture, subsystem stability, PR #761 `B1`–`B3`), [`OPEN_CHALLENGES.md`](./OPEN_CHALLENGES.md) (`TL-01`..`TL-20`), [`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json) (machine-readable scoreboard), and [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md) (`V1`–`V5`).
+> **Canonical four-program roadmap through `c1fe38dc` (#776).** Historical baseline `559cef1` (#761).
+> **Companion Artifacts**: [`ARCHITECTURE_DECISIONS.md`](./ARCHITECTURE_DECISIONS.md) (5-layer architecture, subsystem stability, PR #761 `B1`–`B3`), [`OPEN_CHALLENGES.md`](./OPEN_CHALLENGES.md) (`TL-01`..`TL-20`), [`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json) (measurement snapshot through #771), and [`VALIDATION_CONTRACTS.md`](./VALIDATION_CONTRACTS.md) (`V1`–`V5`).
 > **Scope Note**: Native compiler/backend work (`LeanNative`, `LCNF → LNIR`, `lean-mlir`/`LNSym`/`sail-riscv-lean` bridges) lives in standalone [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native).
 
 ---
 
-## Current status through `5e011cb9`
+## Current status through `c1fe38dc`
 
 #763 (`2558bb9`) published the #761 inventory below. The scoreboard retains that baseline and adds later evidence by revision. The following update supersedes its present-tense assessments. **No performance or trust promotion follows from this update.**
 
@@ -17,8 +17,15 @@
 | C | #762 (`a12eab7`) retries transient 429/5xx on idempotent CAS requests. #764 (`3c729f5`) implements B1–B3 for Alien exports. | Retries provide no new trust. See [ADR-006](./ARCHITECTURE_DECISIONS.md#adr-006-pr-761-559cef1-blocking-correctness-obligations-b1b3) for residual G1 evidence and receipt compatibility. |
 | D | #765 (`f0fddb5`) proves closed-argument substitution equivalent to the ConLeche reference with fallback for open arguments. | [11 interleaved trials](../benchmarks/closed_subst_receipt.json) show structural equality, gains on repeated closed arguments and regressions on open or absent arguments. Integration, decoder and full checker results remain open. |
 
+### What can run at this revision
+
+- **Reference checks.** #773 (`cfedea1`) added [20 focused checks](./OPEN_CHALLENGES.md#run-a-focused-check). TL-16 and TL-18 compare pins. The other 18 select individual Rust tests. #776 (`c1fe38dc`) prepares the auditor before the TL-03 freshness window starts. It changes the test fixture only.
+- **Matched edits.** #774 (`431fc10`) freezes and verifies the [69-slot Batteries trace](../benchmarks/agent_trace_contract.md) for 1, 4, 8, 16, 32 and 64 workers. The ladder specifies intended loads. A valid trace supplies no observations of concurrent execution.
+- **Next decisions.** Apply [ADR-008](./ARCHITECTURE_DECISIONS.md#adr-008-evidence-boundaries) before comparing candidates. For A, require the changed environment value and the clean-build value to agree. For B, bind each response to independently inspected outputs. For C, retain failed attempts and identify reused jobs. For D, measure export and independent checking together on the same inputs.
+
 ### Evidence by revision
 
+- [Independent #769 reproduction](https://github.com/Th0rgal/turbo-lean/pull/769#issuecomment-7658212579) found stale imported environment values on `d3052846`, `c37b8c79` and `e7e086dd`. Separately, after an audited build, local edit and switch to an empty CAS, only `e7e086dd` compiled one module instead of zero. All three returned the correct edited value in that case. The first observation blocks correctness claims. The second isolates a reuse regression.
 - [Open #767 release ablation](https://github.com/Th0rgal/turbo-lean/pull/767#issuecomment-7655483923) compared `232cb82` with `c37b8c79`. Six pairs on 187 modules gave **−4.97% full restore, +4.95% partial, +16.01% unchanged** wall time. Both compiled 40 modules. The selected 144-module subset reversed those signs. Only the six-module pilot had A/A controls. Timing checksums verified. Raw manifests were unavailable. No general restore win.
 - [Open #769 matched run](https://github.com/Th0rgal/turbo-lean/pull/769#issuecomment-7657234555) compared merge `d4b521b2` (head `e7e086dd`) with `c37b8c79`, both including #768. Six balanced rounds on Batteries `b4b25a38`, Lean 4.36, four workers, fast-local. Median paired wall changes were **−85.96% unchanged, −81.24% warm restore, −84.38% leaf edit** (40→4, 40→4, 41→5 compiled). Cold was inconclusive (−0.40%, three losses). All 84 manifests and 36 declaration probes agreed by state. No independent replay. Only main ran two extra unchanged controls before restore (median absolute A/A 1.76%). Repeat with symmetric history. Lake won cold, unchanged and edit and rebuilt all 187 after deletion. That rebuild cannot establish artifact-cache superiority.
 - [Merged #770](../benchmarks/program_b_multi_agent_scaling.json) records the historical #761 failure. Shared Turbo failed valid slot 10 even serially and logged 16 SQLite locks. CoW pool latency does not measure successful concurrent verification.
