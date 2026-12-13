@@ -206,10 +206,13 @@ use super::*;
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // Review r2 F6: the fan-out width falls back to the CPU count with no jobs
-        // variable set, so the pooled == 2 assertion below needs the pin on a 1-CPU
-        // host.
-        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        // Both requests must exercise two workers. A live memory estimate can
+        // shrink between calls and legitimately leave one stale worker unused.
+        let _jobs = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        let _memory = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "16384");
+        let _replay_jobs = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
+        let _worker_rss = EnvVarGuard::unset("TURBO_LEAN_REPLAY_WORKER_RSS_MB");
+        let _total_rss = EnvVarGuard::unset("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("parallel_cross_file").unwrap();
         let policy_tag = format!("R7Parallel{}", next_tmp_id());
         env.insert(
@@ -218,6 +221,7 @@ use super::*;
         );
         let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem r7_first : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem r7_second : True := True.intro\n";
         let eval = |source: &str| {
+            assert_eq!(parallel_replay_plan(2, 0).unwrap().0, 2);
             eval_with_zygote_pool(
                 &store,
                 "leanprover/lean4:v4.36.0",
