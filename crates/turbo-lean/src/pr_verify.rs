@@ -6714,36 +6714,127 @@ fn seed_statement_dependencies(
     Ok(())
 }
 
+/// Trusted-only source of clean, pinned dependencies for projects whose
+/// native Lake recipes need pre-fetched inputs. The statement sources still
+/// come from the Git snapshot. Never consult this worktree in untrusted mode.
+fn trusted_base_checkout(repo: &Path, base: &str, path: &Path) -> Result<PathBuf> {
+    let dir = path.canonicalize()?;
+    anyhow::ensure!(resolve_git_toplevel(&dir)? == dir, "Expected base worktree root");
+    let expected = resolve_git_commit_sha(repo, base)?;
+    anyhow::ensure!(
+        resolve_git_commit_sha(&dir, "HEAD")? == expected,
+        "Trusted dependency checkout is not at base revision {expected}"
+    );
+    let status = crate::trusted_tools::git(&dir)?
+        .arg("-C").arg(&dir)
+        .args(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+        .output()?;
+    anyhow::ensure!(
+        status.status.success() && status.stdout.is_empty(),
+        "Trusted dependency checkout must be clean"
+    );
+    Ok(dir)
+}
+
+fn ignored_local_package(root: &Path, path: &Path) -> Result<bool> {
+    ensure_statement_snapshot_path(root, path)?;
+    Ok(path.is_dir() && crate::trusted_tools::git(root)?
+        .arg("-C").arg(root)
+        .args(["check-ignore", "-q", "--"]).arg(path)
+        .status()?.success())
+}
+
+// Recheck eligibility before taking either shortcut. Git ignore rules can
+// change independently of the manifest, dependency bytes and base tree.
+fn local_packages_reusable(cfg: &crate::module_builder::ProjectConfig) -> bool {
+    let root = &cfg.root_pkg.pkg_root;
+    if !cfg.manifest_packages.iter().any(|mp| mp.pkg_type == "path") {
+        return true;
+    }
+    let Ok((dir, entries, _)) = crate::module_builder::parse_lake_manifest(root, cfg.is_untrusted)
+    else {
+        return false;
+    };
+    let packages = root.join(dir);
+    entries == cfg.manifest_packages && entries.iter().all(|mp| {
+        mp.pkg_type != "path" || !mp.dir.starts_with(&packages)
+            || (ignored_local_package(root, &mp.dir).unwrap_or(false)
+                && cfg.dep_pkgs.iter().any(|dep| {
+                    dep.pkg_root == mp.dir && dep.base_name == mp.name
+                }))
+    })
+}
+
 fn seed_base_statement_dependencies(
     base_project: &Path,
     head_project: &Path,
     head_cfg: &crate::module_builder::ProjectConfig,
-    seed_matching_head_deps: bool,
     is_untrusted: bool,
 ) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    if seed_matching_head_deps {
-        seed_statement_dependencies(base_project, head_cfg)?;
-    }
-    let (_, manifest_packages, _) =
+    let (packages_dir, manifest_packages, _) =
         crate::module_builder::parse_lake_manifest(base_project, is_untrusted)?;
+    let mut shared = head_cfg.clone();
+    shared.dep_pkgs.clear();
+    let mut seen = std::collections::HashSet::new();
     let canon_head = head_project
         .canonicalize()
         .unwrap_or_else(|_| head_project.to_path_buf());
     for mp in manifest_packages {
-        let target = mp.dir;
-        if !is_untrusted && !target.starts_with(base_project) {
-            if mp.pkg_type == "path" {
+        let target = &mp.dir;
+        ensure_statement_snapshot_path(base_project, target)?;
+        anyhow::ensure!(seen.insert(target.clone()), "Duplicate base dependency {}", mp.name);
+        if mp.pkg_type == "path" {
+            if target.is_dir() {
                 continue;
             }
-            ensure_statement_snapshot_path(base_project, &target)?;
-        }
-        ensure_statement_snapshot_path(base_project, &target)?;
-        if target.exists() {
+            // An ignored Lake package has no Git snapshot. Only trusted builds
+            // can reuse this local input, whose contents enter the cache key.
+            anyhow::ensure!(
+                !is_untrusted && target.starts_with(base_project.join(&packages_dir)),
+                "Missing base path dependency {}", mp.name
+            );
+            let mut expected = mp.clone();
+            expected.dir = canon_head.join(target.strip_prefix(base_project)?);
+            anyhow::ensure!(
+                head_cfg.manifest_packages.contains(&expected)
+                    && ignored_local_package(&canon_head, &expected.dir)?,
+                "Unmatched base path dependency {}", mp.name
+            );
+            let dep = head_cfg.dep_pkgs.iter().find(|dep| {
+                dep.pkg_root == expected.dir && dep.base_name == mp.name
+            }).context("Missing local Lake package")?;
+            shared.dep_pkgs.push(dep.clone());
             continue;
         }
+        let rev = mp.rev.as_deref().unwrap_or("");
+        anyhow::ensure!(
+            mp.pkg_type == "git" && matches!(rev.len(), 40 | 64)
+                && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Base dependency {} requires a pinned Git commit", mp.name
+        );
+        anyhow::ensure!(
+            *target == base_project.join(&packages_dir).join(&mp.name),
+            "Unsupported base Git dependency subDir for {}", mp.name
+        );
+        anyhow::ensure!(!target.exists(), "Pre-existing base Git dependency {}", mp.name);
         let rel = target.strip_prefix(base_project)?;
+        // Defer only identical, clean pins. All other Git inputs must be
+        // materialized from the base revision, including in untrusted mode.
+        if !is_untrusted {
+            let mut expected = mp.clone();
+            expected.dir = head_project.join(rel);
+            if head_cfg.manifest_packages.contains(&expected) {
+                if let Some(dep) = head_cfg.dep_pkgs.iter().find(|dep| {
+                    dep.pkg_root == expected.dir && dep.base_name == mp.name
+                        && pinned_git_manifest_dep_rev(head_cfg, dep) == Some(rev)
+                }) {
+                    shared.dep_pkgs.push(dep.clone());
+                    continue;
+                }
+            }
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -6758,26 +6849,14 @@ fn seed_base_statement_dependencies(
                 "Statement dependency {} resolves outside head project",
                 mp.name
             );
-            let clone_rev = match mp.rev.as_deref().filter(|r| !r.is_empty()) {
-                Some(rev) => {
-                    anyhow::ensure!(
-                        !rev.starts_with('-'),
-                        "Invalid base manifest dependency revision for {}",
-                        mp.name
-                    );
-                    rev
-                }
-                None => "HEAD",
-            };
-            let has_rev_locally = clone_rev == "HEAD"
-                || crate::trusted_tools::git(base_project)?
-                    .arg("-C")
-                    .arg(&source)
-                    .args(["cat-file", "-e", &format!("{clone_rev}^{{commit}}")])
-                    .current_dir("/")
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+            let clone_rev = rev;
+            let has_rev_locally = crate::trusted_tools::git(base_project)?
+                .arg("-C")
+                .arg(&source)
+                .args(["cat-file", "-e", &format!("{clone_rev}^{{commit}}")])
+                .current_dir("/")
+                .output()
+                .is_ok_and(|o| o.status.success());
             if has_rev_locally {
                 let out = crate::trusted_tools::git(base_project)?
                     .env("GIT_ALLOW_PROTOCOL", "file")
@@ -6785,7 +6864,7 @@ fn seed_base_statement_dependencies(
                     .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
                     .arg("--")
                     .arg(&source)
-                    .arg(&target)
+                    .arg(target)
                     .current_dir("/")
                     .output()?;
                 anyhow::ensure!(
@@ -6795,9 +6874,9 @@ fn seed_base_statement_dependencies(
                     String::from_utf8_lossy(&out.stderr)
                 );
                 materialize_statement_tree(
-                    &target,
+                    target,
                     clone_rev,
-                    &target,
+                    target,
                     Some(StatementDependencySpec {
                         dep: None,
                         config_file: mp.config_file.as_deref(),
@@ -6805,27 +6884,12 @@ fn seed_base_statement_dependencies(
                     Path::new(""),
                     None,
                 )?;
-                pin_and_index_materialized_git_tree(base_project, &target, clone_rev)?;
-                if mp.pkg_type == "git"
-                    && matches!(clone_rev.len(), 40 | 64)
-                    && clone_rev.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    crate::module_builder::mark_trusted_snapshot_git_pinned_dir(&target, clone_rev);
-                }
+                pin_and_index_materialized_git_tree(base_project, target, clone_rev)?;
+                crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, clone_rev);
                 continue;
             }
         }
-        if mp.pkg_type == "git" {
-            let rev = mp.rev.as_deref().unwrap_or("");
-            anyhow::ensure!(
-                !rev.is_empty()
-                    && !rev.starts_with('-')
-                    && matches!(rev.len(), 40 | 64)
-                    && rev.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Base manifest git dependency {} lacks a pinned hex commit SHA: {:?}",
-                mp.name,
-                mp.rev
-            );
+        {
             let url = mp.url.as_deref().unwrap_or("");
             let protocol = if url.starts_with("https://") {
                 "https"
@@ -6921,7 +6985,7 @@ fn seed_base_statement_dependencies(
                 .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
                 .arg("--")
                 .arg(&scratch.0)
-                .arg(&target)
+                .arg(target)
                 .current_dir("/")
                 .output()?;
             anyhow::ensure!(
@@ -6931,9 +6995,9 @@ fn seed_base_statement_dependencies(
                 String::from_utf8_lossy(&clone_out.stderr)
             );
             materialize_statement_tree(
-                &target,
+                target,
                 fetched_rev,
-                &target,
+                target,
                 Some(StatementDependencySpec {
                     dep: None,
                     config_file: mp.config_file.as_deref(),
@@ -6941,9 +7005,33 @@ fn seed_base_statement_dependencies(
                 Path::new(""),
                 None,
             )?;
-            pin_and_index_materialized_git_tree(base_project, &target, fetched_rev)?;
-            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(&target, fetched_rev);
+            pin_and_index_materialized_git_tree(base_project, target, fetched_rev)?;
+            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, fetched_rev);
         }
+    }
+    if !is_untrusted {
+        // Resolve aliases, explicit configFile entries and source roots from
+        // the base tree. Only shared packages are still absent at this point.
+        let mut scan = crate::module_builder::snapshot_import_config(base_project)?;
+        anyhow::ensure!(
+            scan.dep_pkgs.len() + shared.dep_pkgs.len() == seen.len(),
+            "Incomplete dependency graph in base statement snapshot"
+        );
+        for dep in &shared.dep_pkgs {
+            let rel = dep.pkg_root.strip_prefix(&canon_head)?;
+            let target = base_project.join(rel);
+            ensure_statement_snapshot_path(base_project, &target)?;
+            anyhow::ensure!(!target.exists(), "Unexpected shared dependency {}", dep.name);
+            let absolute = base_project.canonicalize()?.join(rel);
+            let mp = scan.manifest_packages.iter_mut().find(|mp| mp.dir == absolute)
+                .context("Missing shared dependency in base manifest")?;
+            mp.dir = dep.pkg_root.clone();
+        }
+        // The cone indexes follow dep_pkgs order. Only the leading shared
+        // entries can be linked; the remaining entries are base sources.
+        scan.dep_pkgs.splice(0..0, shared.dep_pkgs.iter().cloned());
+        let cone = compute_dep_import_cone(&scan, RootImportSeedSource::WorktreeAt(base_project), None);
+        seed_trusted_statement_from_cone(base_project, &shared, cone)?;
     }
     Ok(())
 }
@@ -8201,9 +8289,17 @@ fn seed_trusted_statement_dependencies(
     project: &Path,
     cfg: &crate::module_builder::ProjectConfig,
 ) -> Result<()> {
+    let cone = compute_dep_import_cone(cfg, RootImportSeedSource::WorktreeAt(project), None);
+    seed_trusted_statement_from_cone(project, cfg, cone)
+}
+
+fn seed_trusted_statement_from_cone(
+    project: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    dep_cone: DepImportCone,
+) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    let dep_cone = compute_dep_import_cone(cfg, RootImportSeedSource::WorktreeAt(project), None);
     for (dep_idx, dep) in cfg.dep_pkgs.iter().enumerate() {
         let Some(rel) = trusted_dep_snapshot_rel_path(cfg, dep) else {
             continue;
@@ -8218,20 +8314,22 @@ fn seed_trusted_statement_dependencies(
         }
         let source = dep.pkg_root.canonicalize()?;
         if source.is_absolute() && source.is_dir() {
-            if let Err(violation) =
-                scan_dep_package_elab_host_effects(cfg, dep, None, dep_cone.get(dep_idx))
-            {
-                // Not symlinking the prebuilt `.olean`s: say why, so a fallback that rebuilds a
-                // whole dependency (e.g. Mathlib) from source is never silent.
-                eprintln!(
-                    "[turbo-lean] seed_trusted_dep_fallback: dep={} reason={} first_offending_file={}",
-                    dep.name,
-                    violation
-                        .cone_fallback_reason
-                        .as_deref()
-                        .unwrap_or("in_cone_host_effects"),
-                    violation.first_offending_file
-                );
+            let violation = scan_dep_package_elab_host_effects(cfg, dep, None, dep_cone.get(dep_idx));
+            let recipes = crate::module_builder::required_lake_recipe_names(
+                &cfg.root_pkg.pkg_root, dep, cfg.is_untrusted,
+            );
+            // Private copies carry the validated recipe bytes into the snapshot.
+            // A symlink would cause Lake to rerun recipes inside an offline tree.
+            if violation.is_err() || !recipes.is_empty() {
+                if let Err(v) = violation {
+                    eprintln!(
+                        "[turbo-lean] seed_trusted_dep_fallback: dep={} reason={} first_offending_file={}",
+                        dep.name, v.cone_fallback_reason.as_deref().unwrap_or("in_cone_host_effects"),
+                        v.first_offending_file
+                    );
+                } else {
+                    eprintln!("[turbo-lean] seed private recipe inputs: dep={}", dep.name);
+                }
                 if let Some(pinned_rev) =
                     pinned_git_manifest_dep_rev(cfg, dep).filter(|_| source.join(".git").exists())
                 {
@@ -10730,6 +10828,9 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     {
         return Err("base_config_files_differ_from_live".to_string());
     }
+    if !local_packages_reusable(cfg) {
+        return Err("unavailable_local_package".to_string());
+    }
     let ws_inputs_digest = crate::module_builder::workspace_lake_inputs_digest(cfg)
         .map_err(|e| format!("workspace_lake_inputs_digest_err({e})"))?;
     let spec = if proj_rel_in_repo.as_os_str().is_empty() {
@@ -11937,6 +12038,9 @@ fn statement_inputs_identical_with_policy_and_diag(
     {
         return (Some(false), Some("unsupported_pkg_config".to_string()));
     }
+    if !local_packages_reusable(cur_cfg) {
+        return (Some(false), Some("unavailable_local_package".to_string()));
+    }
     let Ok(canon_repo) = fs::canonicalize(repo) else {
         return (None, Some("canonicalize_repo_failed".to_string()));
     };
@@ -12862,7 +12966,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
         }
         Ok(())
     };
-    let identical_statement_inputs = !is_untrusted
+    let prepared_base = if is_untrusted {
+        None
+    } else {
+        std::env::var_os("TURBO_LEAN_TRUSTED_BASE_WORKTREE")
+    };
+    let identical_statement_inputs = !is_untrusted && prepared_base.is_none()
         && trusted_cfg.as_ref().is_some_and(|cfg| {
             let (res, diag) = statement_inputs_identical_with_policy_and_diag(
                 store, &repo, project, base, cfg, &policy,
@@ -12875,7 +12984,8 @@ fn kernel_statement_changes_and_csimp_with_trust(
             }
             ok
         });
-    let base_cache_key = if identical_statement_inputs {
+    // The normal base statement cache does not bind alternate recipe inputs.
+    let base_cache_key = if identical_statement_inputs || prepared_base.is_some() {
         None
     } else {
         trusted_cfg.as_ref().and_then(|cfg| {
@@ -12915,43 +13025,17 @@ fn kernel_statement_changes_and_csimp_with_trust(
         ensure_statement_lake_project(&base_project)?;
         if let Some(cfg) = untrusted_cfg {
             clear_untrusted_statement_build_products(&base_project)?;
-            seed_base_statement_dependencies(&base_project, project, cfg, true, true)?;
+            seed_base_statement_dependencies(&base_project, project, cfg, true)?;
             stock_statement_build_with_trust(&base_project, statement_scope, true)?;
         } else {
             if let Some(ref cfg) = trusted_cfg {
-                let (_, base_mps, _) =
-                    crate::module_builder::parse_lake_manifest(&base_project, false)?;
-                let mut filtered_cfg = cfg.clone();
-                let mut had_unseeded_git_dep = false;
-                filtered_cfg.dep_pkgs.retain(|dep| {
-                    let Some(rel) = trusted_dep_snapshot_rel_path(cfg, dep) else {
-                        return false;
-                    };
-                    let Some(head_rev) = pinned_git_manifest_dep_rev(cfg, dep) else {
-                        return true;
-                    };
-                    let base_target = base_project.join(rel);
-                    let matches_base = base_mps.iter().any(|bmp| {
-                        bmp.pkg_type == "git"
-                            && bmp.dir == base_target
-                            && bmp
-                                .rev
-                                .as_deref()
-                                .map(str::trim)
-                                .is_some_and(|r| r.eq_ignore_ascii_case(head_rev))
-                    });
-                    if !matches_base {
-                        had_unseeded_git_dep = true;
-                    }
-                    matches_base
-                });
-                seed_trusted_statement_dependencies(&base_project, &filtered_cfg)?;
-                if had_unseeded_git_dep
-                    || base_mps
-                        .iter()
-                        .any(|bmp| bmp.pkg_type == "git" && !bmp.dir.exists())
-                {
-                    seed_base_statement_dependencies(&base_project, project, cfg, false, false)?;
+                if let Some(dir) = prepared_base {
+                    let root = trusted_base_checkout(&repo, base, Path::new(&dir))?;
+                    let source = root.join(&proj_rel_in_repo);
+                    let base_cfg = crate::module_builder::resolve_project_config(&source)?;
+                    seed_base_statement_dependencies(&base_project, &source, &base_cfg, false)?;
+                } else {
+                    seed_base_statement_dependencies(&base_project, project, cfg, false)?;
                 }
             }
             trusted_statement_build(&base_project, true, true, None)?;
@@ -23533,6 +23617,40 @@ end ParityNs
     }
 
     #[test]
+    fn local_package_reuse_follows_manifest_packages_dir() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "turbo_custom_packages_{}_{}", std::process::id(), crate::pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            fs::create_dir_all(&root)?;
+            fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+            fs::write(root.join("lakefile.toml"), "name = \"demo\"\n")?;
+            fs::write(root.join("lake-manifest.json"), r#"{
+                "version":"1.1.0", "packagesDir":"local",
+                "packages":[{"type":"path","name":"dep","dir":"local/dep","configFile":"lakefile.toml"}]
+            }"#)?;
+            git_init_and_commit(&root, "base")?;
+            let dep = root.join("local/dep");
+            fs::create_dir_all(&dep)?;
+            fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n")?;
+            let exclude = root.join(".git/info/exclude");
+            fs::create_dir_all(exclude.parent().unwrap())?;
+            fs::write(&exclude, "local/\n")?;
+            let cfg = crate::module_builder::resolve_project_config(&root)?;
+            assert_ne!(cfg.root_pkg.packages_dir, Path::new("local"));
+            assert!(local_packages_reusable(&cfg));
+            fs::write(exclude, "")?;
+            assert!(!local_packages_reusable(&cfg));
+            Ok(())
+        };
+        let result = run();
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
     fn base_statement_cache_key_binds_local_dep_sources_artifacts_and_lake_inputs() -> Result<()> {
         if Command::new("lean").arg("--version").output().is_err()
             || Command::new("lake").arg("--version").output().is_err()
@@ -23608,8 +23726,20 @@ end ParityNs
             "initial clean run should have 0 changes"
         );
         let cfg1 = crate::module_builder::resolve_project_config(&proj)?;
+        // A trusted local dependency must never fill a missing untrusted input.
+        let snap = StatementSnapshot::at_scoped(&proj, "HEAD", Path::new(""), None)?;
+        assert!(seed_base_statement_dependencies(&snap.path, &proj, &cfg1, true).is_err());
+        assert!(!snap.path.join(".lake/packages/dep").exists());
+
         let key1 = base_statement_cache_action_key(&proj, "HEAD", Path::new(""), None, &cfg1)
             .expect("base statement cache key v1");
+
+        // A warm cache must not mask loss of local-package eligibility.
+        fs::write(proj.join(".gitignore"), "")?;
+        assert!(base_statement_cache_action_key(&proj, "HEAD", Path::new(""), None, &cfg1).is_none());
+        assert_eq!(statement_inputs_identical(&warm_store, &proj, &proj, "HEAD", &cfg1), Some(false));
+        assert!(seed_base_statement_dependencies(&snap.path, &proj, &cfg1, false).is_err());
+        fs::write(proj.join(".gitignore"), ".lake/\n")?;
 
         // 1. Mutate `spec.txt` (Lake `input_file` tracked at `v1` in `HEAD`, modified in working tree)
         // without touching `lakefile.lean`: `base_statement_cache_action_key` MUST rotate via `workspace_lake_inputs_digest`.
@@ -28052,10 +28182,12 @@ end ParityNs
         let run = || -> Result<()> {
             let evmyul_origin = dir.join("evmyul_origin");
             let plain_origin = dir.join("plainlib_origin");
+            let shared_origin = dir.join("shared_origin");
             let proj = dir.join("proj");
             let pkgs_dir = proj.join(".lake/packages");
             let evmyul_in_pkgs = pkgs_dir.join("evmyul");
             let plain_in_pkgs = pkgs_dir.join("plainlib");
+            let shared_in_pkgs = pkgs_dir.join("shared");
             let tc = include_str!("../../../lean/lean-toolchain");
 
             fs::create_dir_all(&evmyul_origin)?;
@@ -28069,18 +28201,32 @@ end ParityNs
             git_init_and_commit(&evmyul_origin, "evmyul_base")?;
             let evmyul_rev = git_head_sha_for_test(&evmyul_origin)?;
 
+            fs::create_dir_all(&shared_origin)?;
+            fs::write(shared_origin.join("lean-toolchain"), tc)?;
+            fs::write(
+                shared_origin.join("lakefile.toml"),
+                "name = \"shared\"\n[[lean_lib]]\nname = \"Shared\"\n",
+            )?;
+            fs::write(shared_origin.join("Shared.lean"), "def sharedVal : Nat := 7\n")?;
+            git_init_and_commit(&shared_origin, "shared")?;
+            let shared_rev = git_head_sha_for_test(&shared_origin)?;
+
             fs::create_dir_all(&plain_origin)?;
             fs::write(plain_origin.join("lean-toolchain"), tc)?;
             fs::write(
                 plain_origin.join("lakefile.toml"),
                 "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
             )?;
-            fs::write(plain_origin.join("PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+            fs::write(plain_origin.join("PlainLib.lean"), "import EvmYul\nimport Shared\ndef plainConst : Nat := evmConst + sharedVal\n")?;
             git_init_and_commit(&plain_origin, "plain_base")?;
             let plain_rev1 = git_head_sha_for_test(&plain_origin)?;
 
             fs::create_dir_all(&pkgs_dir)?;
-            for (origin, dst) in [(&evmyul_origin, &evmyul_in_pkgs), (&plain_origin, &plain_in_pkgs)] {
+            for (origin, dst) in [
+                (&evmyul_origin, &evmyul_in_pkgs),
+                (&plain_origin, &plain_in_pkgs),
+                (&shared_origin, &shared_in_pkgs),
+            ] {
                 let st = crate::trusted_tools::git(&proj)?
                     .env("GIT_ALLOW_PROTOCOL", "file")
                     .args(["clone", "--quiet", "--"])
@@ -28098,11 +28244,13 @@ end ParityNs
             fs::write(
                 proj.join("lakefile.lean"),
                 format!(
-                    "import Lake\nopen Lake DSL\npackage demo where\nrequire evmyul from git {:?}@{:?}\nrequire plainlib from git {:?}@{:?}\n@[default_target]\nlean_lib Demo\n",
+                    "import Lake\nopen Lake DSL\npackage demo where\nrequire evmyul from git {:?}@{:?}\nrequire plainlib from git {:?}@{:?}\nrequire shared from git {:?}@{:?}\n@[default_target]\nlean_lib Demo\n",
                     evmyul_origin.to_string_lossy(),
                     evmyul_rev,
                     plain_origin.to_string_lossy(),
                     plain_rev1,
+                    shared_origin.to_string_lossy(),
+                    shared_rev,
                 ),
             )?;
             let write_manifest = |p_rev: &str, pretty: bool| -> Result<()> {
@@ -28131,6 +28279,17 @@ end ParityNs
                             "configFile": "lakefile.toml",
                             "inputRev": "main",
                             "url": plain_origin.to_string_lossy()
+                        },
+                        {
+                            "type": "git",
+                            "scope": "",
+                            "name": "shared",
+                            "manifestFile": "lake-manifest.json",
+                            "rev": shared_rev,
+                            "inherited": false,
+                            "configFile": "lakefile.toml",
+                            "inputRev": shared_rev,
+                            "url": shared_origin.to_string_lossy()
                         }
                     ]
                 });
@@ -28143,12 +28302,14 @@ end ParityNs
                 Ok(())
             };
             write_manifest(&plain_rev1, false)?;
-            fs::write(proj.join("Demo.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(proj.join("Demo.lean"), "import PlainLib\ntheorem ok : True := trivial\n")?;
             git_init_and_commit(&proj, "base")?;
             let base_sha = git_head_sha_for_test(&proj)?;
 
             let store = TurboStore::open(Some(&dir.join("store")))?;
             let canon_proj = proj.canonicalize()?;
+            assert_eq!(trusted_base_checkout(&proj, &base_sha, &proj)?, canon_proj);
+            assert!(trusted_base_checkout(&proj, &base_sha, &plain_origin).is_err());
 
             // Baseline: identical manifest matches cleanly with no diagnostic.
             crate::module_builder::reset_lake_inputs_tag_memo();
@@ -28192,6 +28353,57 @@ end ParityNs
 
             crate::module_builder::reset_lake_inputs_tag_memo();
             let drifted_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            assert!(trusted_base_checkout(&proj, &base_sha, &proj).is_err());
+            // A clean shared dependency used to be linked, then rejected during
+            // the second manifest traversal. Native inputs need a private copy.
+            let snapshot = || StatementSnapshot::at_scoped(
+                &canon_proj, &base_sha, Path::new(""), base_pkg.as_ref(),
+            );
+            for (untrusted, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
+                let snap = snapshot()?;
+                if reverse {
+                    let file = snap.path.join("lake-manifest.json");
+                    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+                    data["packages"].as_array_mut().unwrap().reverse();
+                    fs::write(file, serde_json::to_vec(&data)?)?;
+                }
+                seed_base_statement_dependencies(&snap.path, &canon_proj, &drifted_cfg, untrusted)?;
+                let pkgs = snap.path.join(".lake/packages");
+                assert_eq!(
+                    fs::read_to_string(pkgs.join("plainlib/PlainLib.lean"))?,
+                    "import EvmYul\nimport Shared\ndef plainConst : Nat := evmConst + sharedVal\n"
+                );
+                assert_eq!(git_head_sha_for_test(&pkgs.join("plainlib"))?, plain_rev1);
+                assert!(!pkgs.join("plainlib").is_symlink());
+                assert!(!pkgs.join("evmyul").is_symlink());
+                assert!(pkgs.join("evmyul/EvmYul.lean").is_file());
+                let shared = pkgs.join("shared");
+                assert_eq!(shared.is_symlink(), !untrusted);
+                if untrusted {
+                    assert_eq!(git_head_sha_for_test(&shared)?, shared_rev);
+                } else {
+                    assert_eq!(shared.canonicalize()?, shared_in_pkgs.canonicalize()?);
+                    // The private native archive must remain usable offline.
+                    let resolved = crate::module_builder::resolve_project_config(&snap.path)?;
+                    assert_eq!(resolved.dep_pkgs.len(), 3);
+                }
+
+                let bad = snapshot()?;
+                fs::create_dir_all(bad.path.join(".lake/packages/plainlib"))?;
+                assert!(seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, untrusted).is_err());
+                let link = snapshot()?;
+                fs::create_dir_all(link.path.join(".lake"))?;
+                std::os::unix::fs::symlink(&pkgs_dir, link.path.join(".lake/packages"))?;
+                assert!(seed_base_statement_dependencies(&link.path, &canon_proj, &drifted_cfg, untrusted).is_err());
+            }
+            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub")] {
+                let bad = snapshot()?;
+                let file = bad.path.join("lake-manifest.json");
+                let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+                data["packages"][1][key] = value.into();
+                fs::write(file, serde_json::to_vec(&data)?)?;
+                assert!(seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, false).is_err());
+            }
             let drifted_cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
                 &crate::module_builder::workspace_lake_inputs_digest(&drifted_cfg)?,
             );
