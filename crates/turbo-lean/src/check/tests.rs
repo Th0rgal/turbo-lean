@@ -638,6 +638,7 @@ fn test_untrusted_subgoal_cuts_gates_bounds_and_probe_names() {
     let theorem = |name: &str, rest: &str| format!("theorem {name} (a b : Nat) : {EQ_A} := {rest}");
     #[rustfmt::skip]
     let cases = [
+        ("exit command", "cut_0", theorem("cut_0", "rfl\n#exit")),
         ("dotted label", "cut_0.evil", theorem("cut_0.evil", "rfl")),
         ("dotted name", "cut_0", theorem("cut_0.evil", "rfl")),
         ("where", "cut_0", theorem("cut_0", "aux where aux : doubleNat a = a + a := rfl")),
@@ -753,8 +754,6 @@ fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
         // These replay shard by shard; only the original statement is out of reach of the chain.
         mutant("outer signature swap", "discharge", 2, cut("concl", &both, "a = a", "rfl")),
         mutant("forward hypothesis", "discharge", 0, cut("cut_0", &hyp(EQ_B, 1), EQ_A, "rfl")),
-        // `#exit` cuts the chain short, so the probe cannot name the shards after it.
-        mutant("exit command", "discharge", 0, tail("#exit")),
         // A shard named `Nat` changes what the original statement means beside the shards.
         mutant("shadowing shard", "identity pin", 0, cut("Nat", "", EQ_A, "rfl")),
         // The text gates run before anything is replayed.
@@ -762,6 +761,7 @@ fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
         mutant("other name", "parse", 0, ("cut_0".into(), cut("other", "", EQ_A, "rfl").1)),
         mutant("second theorem", "parse", 0, tail("theorem evil : True := trivial")),
         mutant("scope command", "parse", 0, tail("open Nat")),
+        mutant("exit command", "parse", 0, tail("#exit")),
         mutant("original name", "parse", 0, cut("pair_double", "", EQ_A, "rfl")),
         mutant("label is a binder", "probe", 0, cut("a", "", EQ_A, "rfl")),
     ];
