@@ -124,6 +124,12 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
   those per-module lookups. Its MAC is keyed by the store's replay HMAC key and bound to the build
   epoch, the replay version and the Lean toolchain; it is cleared with the authority rows, and it is exactly as strong as the stat-cached
   `verified_dep_digest` of each module that its cone digest commits to.
+- **Kernel-replay authority rows**: a `kernel_replayed_oleans_auth` row attests that one module's
+  `.olean`+`.ilean` (by digest) passed independent kernel replay against the import environment its
+  environment digest names; it never vouches for those imports, which need rows of their own. Import
+  replay records a batch's rows as soon as that batch's replay child succeeds (a failed or
+  interrupted batch records nothing), after re-checking that the sealed closure snapshot whose
+  digests it read is unchanged, so an interrupted first replay resumes where it stopped.
 
 ## 5. External Accelerators & Optional `lean-native-core` Worker (Zero TCB Expansion)
 

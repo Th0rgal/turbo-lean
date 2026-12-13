@@ -3644,6 +3644,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             &snap_binds,
             true,
             None,
+            None,
         )?;
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
         pre_replayed = true;
@@ -3661,6 +3662,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             &[],
             false,
             pinned_fd,
+            None,
         ) {
             Ok(()) => {
                 let _ =

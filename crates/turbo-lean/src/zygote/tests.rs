@@ -9644,6 +9644,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 &[],
                 false,
                 None,
+                None,
             )
         };
         let take_argv = || -> Vec<String> {
@@ -9707,6 +9708,40 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             Some(libc::SIGKILL),
             "the recovered slice child's SIGKILL must not stay in the failed-child ledger"
         );
+
+        // 3) `kernel_replay_modules_with_zygote` records authority per replayed slice, sequential
+        //    or parallel: when one slice fails, the slices that replayed keep their rows (so an
+        //    interrupted first replay resumes from them) and the failed module gets none.
+        fs::remove_file(&kill_marker).unwrap();
+        let keys = ["TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE", "TURBO_LEAN_REPLAY_JOBS"];
+        let saved: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        std::env::set_var(keys[0], "1");
+        let store = TurboStore::open(Some(&store_root)).unwrap();
+        let replayed = |m: &str| {
+            crate::module_builder::ReplayLookupBatchCache::new(&store, &cfg, &lean_path_env)
+                .is_replayed_in_store(&store, &cfg, &lean_path_env, &olean_dir.join(m))
+        };
+        for (jobs, modules, kept) in [
+            ("1", &["Rc.Base", "Rc.Bad"][..], &["Base.olean"][..]),
+            ("3", &["Rc.Base", "Rc.Good", "Rc.Bad"], &["Base.olean", "Good.olean"]),
+        ] {
+            std::env::set_var(keys[1], jobs);
+            store.conn.execute("DELETE FROM kernel_replayed_oleans_auth", []).unwrap();
+            let modules: Vec<String> = modules.iter().map(|m| m.to_string()).collect();
+            let err = kernel_replay_modules_with_zygote(&store, &cfg, &modules, &lean_path_env)
+                .expect_err("an ill-typed member must fail the replay closed");
+            assert!(format!("{err:#}").contains("`Rc.Bad`"), "{err:#}");
+            for olean in kept {
+                assert!(replayed(olean), "jobs={jobs}: replayed slice {olean} lost its row");
+            }
+            assert!(!replayed("Bad.olean"), "jobs={jobs}: a failed replay was recorded");
+        }
+        for (k, v) in keys.iter().zip(saved) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
 
         crate::shm_cache::reset_recorded_child_exit_status();
         let _ = fs::remove_dir_all(&tmp_dir);
