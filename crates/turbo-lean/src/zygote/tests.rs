@@ -1401,8 +1401,7 @@ use super::*;
         let dst = dir.join("snapshot.olean");
         fs::write(&src, b"immutable only by mode")?;
         fs::set_permissions(&src, fs::Permissions::from_mode(0o444))?;
-        let hash = blake3::hash(b"immutable only by mode").to_hex().to_string();
-        assert!(!link_immutable_snapshot_file(&src, &dst, &hash).unwrap());
+        assert!(!link_unwritable(&src, &dst, &dir.join(CLOSURE_BLOB_DIR)));
         assert!(!dst.exists());
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -3010,10 +3009,79 @@ use super::*;
         assert_eq!(audit_timeout_ms(true), 120_000);
         assert_eq!(audit_timeout_ms(false), 300_000);
         let expired_audit = std::time::Instant::now() - std::time::Duration::from_secs(301);
-        assert_eq!(decl_identity_reader_budget_ms(true, Some(expired_audit)), 0);
-        assert_eq!(
-            decl_identity_reader_budget_ms(false, Some(expired_audit)),
-            0
+        {
+            // An explicit request timeout is charged for the time already spent.
+            let _req = McpTimeoutGuard::new(Some(300_000));
+            assert_eq!(decl_identity_reader_budget_ms(true, Some(expired_audit)), 0);
+            assert_eq!(
+                decl_identity_reader_budget_ms(false, Some(expired_audit)),
+                0
+            );
+        }
+        {
+            // ... counted from the start of the check, even once the Lean phase is marked.
+            let _req = McpTimeoutGuard::new(Some(600_000));
+            let _phase = LeanPhaseGuard::start();
+            assert_eq!(
+                decl_identity_reader_budget_ms(true, Some(expired_audit)),
+                120_000
+            );
+            let left = decl_identity_reader_budget_ms(false, Some(expired_audit));
+            assert!((290_000..=299_000).contains(&left), "{left}");
+            let left = remaining_timeout_ms(None, expired_audit);
+            assert!((290_000..=299_000).contains(&left), "{left}");
+        }
+    }
+
+    /// Without an explicit timeout, each Lean request gets 90 s and each identity reader its audit
+    /// budget, all capped by 15 min counted from the Lean-phase mark (after `import_refresh`), so a
+    /// long import replay is not charged and a loop of timing-out requests stays bounded.
+    #[test]
+    fn test_default_lean_phase_budget_bounds_requests_but_not_import_refresh() {
+        let _req = McpTimeoutGuard::new(None);
+        if invocation_timeout_ms().is_some() {
+            return;
+        }
+        let ago = |ms: u64| {
+            std::time::Instant::now().checked_sub(std::time::Duration::from_millis(ms))
+        };
+        let Some(check_started) = ago(20 * 60 * 1000) else {
+            return;
+        };
+
+        // A 20 min import refresh before the mark leaves the full per-request budgets.
+        {
+            let _phase = LeanPhaseGuard::start();
+            assert_eq!(remaining_timeout_ms(None, check_started), 90_000);
+            assert_eq!(
+                decl_identity_reader_budget_ms(false, Some(check_started)),
+                300_000
+            );
+        }
+        // Without a mark the cap counts from the start of the check: still bounded.
+        assert_eq!(remaining_timeout_ms(None, check_started), 0);
+        assert_eq!(decl_identity_reader_budget_ms(false, Some(check_started)), 0);
+
+        // Requests that each time out after their whole budget stop once 15 min are spent.
+        let mut spent = 0;
+        let mut requests = 0;
+        loop {
+            let _phase = LeanPhaseGuard::resume(ago(spent));
+            let budget = remaining_timeout_ms(None, check_started);
+            if budget == 0 {
+                let err = run_lean_command(&mut Command::new("must-not-be-spawned"), Some(budget))
+                    .unwrap_err();
+                assert!(err.to_string().contains("15 min in total"), "{err}");
+                break;
+            }
+            assert!(budget <= 90_000);
+            spent += budget;
+            requests += 1;
+            assert!(requests <= 15, "default cap must stop the loop");
+        }
+        assert!(
+            (DEFAULT_LEAN_PHASE_BUDGET_MS - 1_000..=DEFAULT_LEAN_PHASE_BUDGET_MS).contains(&spent),
+            "{spent}"
         );
     }
 
@@ -3594,6 +3662,95 @@ use super::*;
         );
         assert_eq!(ctx2.closure.label(), ctx.closure.label());
         assert_eq!(fs::read(snap.dir.join("Priv.olean")).unwrap(), a);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Snapshots of different import sets keep one copy of each `.olean`, the sealed blob,
+    /// which their files hardlink (or reflink) instead of copying. A snapshot built while a live
+    /// closure shares a blob inode copies instead of linking, so that closure's verified
+    /// `ctime`s never move and it stays `Bound`. A tampered blob is caught, rebuilt from the
+    /// source and never imported.
+    #[test]
+    fn test_closure_snapshots_share_sealed_blobs_without_unbinding_live_closures() {
+        let Some((tmp_dir, _store, env_vars, lean_bin)) = open_test_zygote_env("snap_links") else {
+            return;
+        };
+        struct ResetCacheBase;
+        impl Drop for ResetCacheBase {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetCacheBase;
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE
+            .with(|c| *c.borrow_mut() = Some(tmp_dir.join("cache/closure-realm")));
+        let lib = tmp_dir.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        let mut srcs = Vec::new();
+        for (name, body) in [
+            ("LkA", "def lkA : Nat := 1\n"),
+            ("LkB", "def lkB : Nat := 2\n"),
+            ("LkC", "def lkC : Nat := 3\n"),
+        ] {
+            let bytes = compile_test_olean(&lean_bin, &lib, name, body);
+            fs::write(lib.join(format!("{name}.olean")), &bytes).unwrap();
+            srcs.push(bytes);
+        }
+        let lp = lib.to_string_lossy().to_string();
+        let resolve = |imports: &str| {
+            resolve_zygote_context("leanprover/lean4:v4.36.0", &lp, &env_vars, &lean_bin, imports)
+        };
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let id = |p: &Path| fs::metadata(p).map(|m| (m.dev(), m.ino())).unwrap();
+        let blob_a = || {
+            let hash = blake3::hash(&srcs[0]).to_hex().to_string();
+            closure_snapshot_root().join(CLOSURE_BLOB_DIR).join(hash)
+        };
+
+        let probe = tmp_dir.join("reflink-probe");
+        fs::write(&probe, b"x").unwrap();
+        let reflinks = reflink_file(&probe, &tmp_dir.join("reflink-probe.clone")).unwrap();
+        let a = resolve("LkA");
+        let a_file = a.closure.materialized.as_ref().expect("A").dir.join("LkA.olean");
+        let blob = fs::metadata(blob_a()).unwrap();
+        assert!(blob.permissions().readonly() && blob.uid() == unsafe { libc::geteuid() });
+        assert_eq!(id(&a_file) == id(&blob_a()), !reflinks, "linked unless reflinked");
+        // B is built while A is live: a private copy, and A keeps its proof.
+        let b = resolve("LkA,LkB");
+        let b_file = b.closure.materialized.as_ref().expect("B").dir.join("LkA.olean");
+        assert_ne!(id(&b_file), id(&blob_a()), "no link while a live closure shares the blob");
+        assert_eq!(fs::read(&b_file).unwrap(), srcs[0]);
+        assert_eq!(a.closure.binding(), ClosureBinding::Bound);
+        assert_eq!(b.closure.binding(), ClosureBinding::Bound);
+        drop((a, b));
+        // With no live closure, a new import set links the same blob: no new byte copy.
+        let c = resolve("LkA,LkC");
+        let c_dir = c.closure.materialized.as_ref().expect("C").dir.clone();
+        assert_eq!(id(&c_dir.join("LkA.olean")) == id(&blob_a()), !reflinks);
+        assert_eq!(c.closure.binding(), ClosureBinding::Bound);
+        // A byte flipped in the shared blob: C is unbound, and the next use rebuilds the blob
+        // from the source instead of importing the corrupt bytes.
+        let blob_path = blob_a();
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut bytes = fs::read(&blob_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&blob_path, &bytes).unwrap();
+        fs::set_permissions(&blob_path, fs::Permissions::from_mode(0o400)).unwrap();
+        if !reflinks {
+            assert_eq!(c.closure.binding(), ClosureBinding::Changed);
+        }
+        drop(c);
+        let c2 = resolve("LkA,LkC");
+        let c2_dir = c2.closure.materialized.as_ref().expect("C rebuilt").dir.clone();
+        assert_eq!(c2_dir, c_dir, "same label: same bytes");
+        assert_eq!(fs::read(c2_dir.join("LkA.olean")).unwrap(), srcs[0]);
+        if !reflinks {
+            // A clone kept C's bytes, so only a linked C needed the blob again.
+            assert_eq!(fs::read(blob_a()).unwrap(), srcs[0]);
+        }
+        assert_eq!(c2.closure.binding(), ClosureBinding::Bound);
+        drop(c2);
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -6484,13 +6641,18 @@ for raw in sys.stdin:
         // scenario) single-module runs answer a clean audit reply. Counts the
         // subprocess runs the ladder makes.
         use std::os::unix::fs::PermissionsExt;
+        // The stub's failed exits land in the process-wide child-exit ledger, which other
+        // tests assert on: hold the shared lock like the other ledger tests.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_cap_bisect_{}_{}",
             std::process::id(),
             crate::pack::next_tmp_id()
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
-        let bin_dir = tmp_dir.join("bin");
+        let bin_dir = tmp_dir.join("tc/bin");
         let store_root = tmp_dir.join("store");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
@@ -6566,8 +6728,7 @@ for raw in sys.stdin:
                 calls = calls.display(),
                 single_arm = single_arm,
             );
-            fs::write(&stub_path, script).unwrap();
-            fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+            install_test_worker(&stub_path, &script);
         };
         let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
@@ -6643,13 +6804,18 @@ for raw in sys.stdin:
     #[cfg(unix)]
     fn test_whole_batch_attribution_skips_unrelated_leaf_failures() {
         use std::os::unix::fs::PermissionsExt;
+        // The stub's failed exits land in the process-wide child-exit ledger, which other
+        // tests assert on: hold the shared lock like the other ledger tests.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_cap_leaf_{}_{}",
             std::process::id(),
             crate::pack::next_tmp_id()
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
-        let bin_dir = tmp_dir.join("bin");
+        let bin_dir = tmp_dir.join("tc/bin");
         let store_root = tmp_dir.join("store");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
@@ -6712,8 +6878,7 @@ for raw in sys.stdin:
         // a single-module run fails with a plain kernel rejection (no allocation
         // wording, no JSON reply).
         let script = "#!/bin/sh\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo \"kernel rejected declaration Stub.bad\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
-        fs::write(&stub_path, script).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        install_test_worker(&stub_path, &script);
         let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
             .map(|s| s.to_string())
@@ -6769,7 +6934,7 @@ for raw in sys.stdin:
             crate::pack::next_tmp_id()
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
-        let bin_dir = tmp_dir.join("bin");
+        let bin_dir = tmp_dir.join("tc/bin");
         let store_root = tmp_dir.join("store");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
@@ -6832,8 +6997,7 @@ for raw in sys.stdin:
         // cap-shaped); the 2-module halves and the singles die under the applied cap
         // with the allocation signature.
         let script = "#!/bin/sh\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" -ge 3 ]; then\n  echo \"stub reader: outer batch died for a non-allocation reason\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
-        fs::write(&stub_path, script).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        install_test_worker(&stub_path, &script);
         let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
             .map(|s| s.to_string())
@@ -9203,7 +9367,6 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         log: &Path,
         kill_closure_marker: &Path,
     ) {
-        use std::os::unix::fs::PermissionsExt;
         let worker =
             ensure_zygote_binary_at(store_root, &cfg.lean_bin, &build_auditor_bootstrap_env(cfg))
                 .expect("prepare zygote worker");
@@ -9224,8 +9387,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             marker = kill_closure_marker.display(),
             real = real.display()
         );
-        fs::write(&worker, script).unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        install_test_worker(&worker, &script);
         // A fork that raced the write can hold the shim open for writing until it execs. Run one
         // unlogged probe until it starts, so the first real invocation cannot fail with ETXTBSY.
         for attempt in 0u32.. {
@@ -9729,6 +9891,114 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         if let Err(p) = run {
             std::panic::resume_unwind(p);
         }
+    }
+
+    /// The CoW pool audits a delta overlay through its base entry's snapshot, whose files may
+    /// be links of blobs: materializing that closure must not link those inodes between `take`
+    /// and `rebind` (moving the live `ctime`), or the audit fails closed on unchanged bytes.
+    #[cfg(unix)]
+    #[test]
+    fn test_closure_through_linked_snapshot_rebinds_after_its_own_materialization() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetCacheBase;
+        impl Drop for ResetCacheBase {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetCacheBase;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_snap_through_snap_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cache_base = tmp_dir.join("cache_base");
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = Some(cache_base.clone()));
+
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(proj.join("Sw")).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"sw_snap\"\ndefaultTargets = [\"Sw\"]\n[[lean_lib]]\nname = \"Sw\"\nroots = [\"Sw.Base\"]\n",
+        )
+        .unwrap();
+        fs::write(proj.join("Sw/Base.lean"), "theorem t_base : True := trivial\n").unwrap();
+        // Its own package: Lean resolves a module in the first search dir holding its package.
+        fs::write(
+            proj.join("Top.lean"),
+            "import Sw.Base\ntheorem t_top : True := t_base\n",
+        )
+        .unwrap();
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        };
+        let ld = build_auditor_bootstrap_env(&cfg)
+            .get("LD_LIBRARY_PATH")
+            .cloned()
+            .unwrap_or_default();
+        let compile_mod = |src: &str, out_path: &Path, lp: &str| {
+            fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+            let out = Command::new(&cfg.lean_bin)
+                .current_dir(&proj)
+                .arg("-R")
+                .arg(&proj)
+                .arg("-o")
+                .arg(out_path)
+                .arg(proj.join(src))
+                .env("LEAN_PATH", lp)
+                .env("LD_LIBRARY_PATH", &ld)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "lean compile {src} failed: {out:?}");
+        };
+        let tc = cfg.toolchain_lib_lean.clone();
+        compile_mod(
+            "Sw/Base.lean",
+            &proj.join(".lake/build/lib/lean/Sw/Base.olean"),
+            &tc.to_string_lossy(),
+        );
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        let overlay = tmp_dir.join("overlay");
+        compile_mod("Top.lean", &overlay.join("Top.olean"), &lean_path_env);
+
+        // The CoW base entry: a snapshot of the base closure that releases its lease.
+        let mut base = ClosureSnapshot::take("Sw.Base", &lean_path_env, Some(&tc));
+        base.materialize(Some(&tc));
+        let base_dir = &base.materialized.as_ref().expect("base snapshot").dir;
+        let base_file = base_dir.join("Sw/Base.olean");
+        base.release_links_lease();
+        let links_before = fs::metadata(&base_file).unwrap().nlink();
+        if links_before < 2 {
+            // A reflinking filesystem gave the snapshot a private inode: nothing to pin here.
+            eprintln!("skipped: the base snapshot file is not a blob link on this filesystem");
+            drop(base);
+            purge_snapshot_dir(&closure_snapshot_root());
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        }
+        let overlay_lp = format!("{}:{}", overlay.display(), base.worker_lean_path());
+
+        let mut delta = ClosureSnapshot::take("Top", &overlay_lp, Some(&tc));
+        assert!(delta.complete);
+        delta.materialize(Some(&tc));
+        assert!(delta.materialized.is_some(), "delta closure snapshot");
+        let links_after = fs::metadata(&base_file).unwrap().nlink();
+        let rebound = delta.rebind();
+        drop((delta, base));
+        purge_snapshot_dir(&closure_snapshot_root());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert_eq!(
+            links_after, links_before,
+            "materializing a closure linked an inode its live search path resolves to"
+        );
+        assert_eq!(rebound, ClosureBinding::Bound);
     }
 
     #[cfg(unix)]

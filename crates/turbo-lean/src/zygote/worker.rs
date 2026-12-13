@@ -110,24 +110,408 @@ pub(crate) const ZYGOTE_EMBEDDED_MODULES: &[EmbeddedZygoteModule] = &[
     },
 ];
 
+fn worker_recipe_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| blake3::hash(include_bytes!("worker.rs")).to_hex().to_string())
+}
+
+/// Cache key of the worker binary: a digest of exactly what the binary is built from. That is
+/// the embedded modules (name, path, `.olean` emission, C optimization level, source, in link
+/// order), the manifest and compile/link recipe (`worker_recipe_digest`, a digest
+/// of this file), the target os/arch and [`zygote_toolchain_identity`]. The worker's import
+/// search path and compiler environment are pinned in [`compile_embedded_zygote_modules`].
+/// The CLI build epoch is deliberately absent: a binary is a pure function of these inputs,
+/// so a CLI that embeds the same sources gets a byte-for-byte equivalent worker.
 pub(crate) fn compute_zygote_bin_name(
     lean_bin: &Path,
     toolchain: Option<&str>,
     modules: &[EmbeddedZygoteModule],
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"turbo-zygote:v7:cow-fork-pool:");
-    hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
-    hasher.update(b":");
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(lean_bin.to_string_lossy().as_bytes());
-    if let Some(tc) = toolchain {
-        hasher.update(tc.as_bytes());
+    zygote_bin_name_from(
+        [
+            worker_recipe_digest(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ],
+        &zygote_toolchain_identity(lean_bin, toolchain),
+        modules,
+    )
+}
+
+/// [`compute_zygote_bin_name`] over explicit inputs: recipe digest, os and arch.
+pub(super) fn zygote_bin_name_from(
+    recipe_os_arch: [&str; 3],
+    toolchain_identity: &str,
+    modules: &[EmbeddedZygoteModule],
+) -> String {
+    fn field(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
     }
+    let mut hasher = blake3::Hasher::new();
+    field(&mut hasher, b"turbo-zygote:v8:stable-key");
+    for part in recipe_os_arch {
+        field(&mut hasher, part.as_bytes());
+    }
+    field(&mut hasher, toolchain_identity.as_bytes());
     for m in modules {
-        hasher.update(m.src.as_bytes());
+        field(&mut hasher, m.module.as_bytes());
+        field(&mut hasher, m.rel_path.as_bytes());
+        field(&mut hasher, &[u8::from(m.emit_olean)]);
+        field(&mut hasher, m.c_opt.as_bytes());
+        field(&mut hasher, m.src.as_bytes());
     }
     format!("turbo_zygote_{}", &hasher.finalize().to_hex()[..16])
+}
+
+/// Resolve an elan proxy on every lookup. Its inode and channel name survive both
+/// default changes and upgrades. Pin compilation to the very same prefix we stamp.
+fn selected_lean(
+    lean: &Path,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<PathBuf> {
+    if lean.parent().and_then(Path::parent).is_some_and(|p| p.join("lib/lean").is_dir()) {
+        return Ok(lean.to_owned());
+    }
+    let out = Command::new(lean)
+        .env_clear()
+        .envs(zygote_compile_env(lean, env, None))
+        .arg("--print-prefix")
+        .output()?;
+    let prefix = PathBuf::from(std::str::from_utf8(&out.stdout)?.trim());
+    anyhow::ensure!(
+        out.status.success() && prefix.is_absolute() && prefix.join("lib/lean").is_dir(),
+        "cannot resolve Lean toolchain for {}: {}",
+        lean.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(prefix.join("bin/lean"))
+}
+
+fn worker_toolchain(
+    lean: &Path,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<crate::module_builder::ToolchainExecutables> {
+    use crate::module_builder::ToolchainExecutables;
+    let tools = ToolchainExecutables::from_lean(lean)?;
+    let selected = selected_lean(&tools.lean, env)?;
+    if selected == tools.lean {
+        Ok(tools)
+    } else {
+        ToolchainExecutables::from_lean(&selected)
+    }
+}
+
+/// Stamp the selected compiler, linker and runtime libraries. An unresolved proxy
+/// can have a provisional name for status queries, but cannot load or build a worker.
+pub(super) fn zygote_toolchain_identity(lean_bin: &Path, toolchain: Option<&str>) -> String {
+    let mut env = std::collections::HashMap::new();
+    if let Some(tc) = toolchain {
+        env.insert("ELAN_TOOLCHAIN".to_owned(), tc.to_owned());
+    }
+    let resolved = selected_lean(lean_bin, &env).ok();
+    let lean_bin = resolved.as_deref().unwrap_or(lean_bin);
+    let stamp = |path: &Path| {
+        fs::metadata(path)
+            .map(|m| {
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                format!("{}:{mtime}", m.len())
+            })
+            .unwrap_or_else(|_| "missing".to_string())
+    };
+    let mut id = format!(
+        "{}\0{}\0leanc\0{}",
+        lean_bin.to_string_lossy(),
+        stamp(lean_bin),
+        stamp(&lean_bin.with_file_name("leanc"))
+    );
+    let lib_lean = lean_bin
+        .parent()
+        .and_then(Path::parent)
+        .map(|tc| tc.join("lib").join("lean"))
+        .filter(|dir| dir.is_dir());
+    let Some(lib_lean) = lib_lean else {
+        id.push('\0');
+        id.push_str(toolchain.unwrap_or(""));
+        return id;
+    };
+    let mut libs: Vec<String> = fs::read_dir(&lib_lean)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            ["libleanshared", "libLake_shared", "libInit_shared"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
+        .collect();
+    libs.sort();
+    for name in libs {
+        id.push_str(&format!("\0{name}\0{}", stamp(&lib_lean.join(&name))));
+    }
+    id
+}
+
+/// Human name of the toolchain a worker is built for (its elan directory, else the path).
+fn zygote_toolchain_label(lean_bin: &Path) -> String {
+    lean_bin
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().replace("---", ":").replace("--", "/"))
+        .unwrap_or_else(|| lean_bin.display().to_string())
+}
+
+/// Where every store of this user finds and publishes worker binaries: the private
+/// `$TMPDIR` dir, else the user's persistent store, so a daemon's private store reuses the
+/// worker its CLI built instead of compiling it again.
+fn zygote_shared_dir(bin_dir: &Path) -> Option<PathBuf> {
+    private_shared_zygote_dir().or_else(|| {
+        let user_bins = crate::shm_cache::cache_root().join("fastcheck_bins");
+        (user_bins != bin_dir && owned_private_entry(&user_bins, true)).then_some(user_bins)
+    })
+}
+
+/// The directory holding the per-key build locks and failure records: the private `$TMPDIR`
+/// dir, else the user's persistent store (which a daemon also reaches through
+/// `TURBO_LEAN_HOME`), so the CLI, its daemon and an MCP server all wait for the same build.
+fn zygote_lock_dir(bin_dir: &Path) -> PathBuf {
+    private_shared_zygote_dir()
+        .or_else(|| {
+            let user_bins = crate::shm_cache::cache_root().join("fastcheck_bins");
+            ensure_private_dir(&user_bins).ok()?;
+            Some(user_bins)
+        })
+        .unwrap_or_else(|| bin_dir.to_path_buf())
+}
+
+fn zygote_build_lock_path(bin_dir: &Path, bin_name: &str) -> PathBuf {
+    zygote_lock_dir(bin_dir).join(format!(".{bin_name}.lock"))
+}
+
+/// Create `dir` (mode 0700) and require it to be ours and private.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = fs::symlink_metadata(dir)?;
+        if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    anyhow::ensure!(
+        owned_private_entry(dir, true),
+        "`{}` is not a private directory owned by this user",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// `<bin>.blake3`: the digest a worker binary had when it was published.
+fn worker_seal_path(bin: &Path) -> PathBuf {
+    let mut name = bin.file_name().unwrap_or_default().to_os_string();
+    name.push(".blake3");
+    bin.with_file_name(name)
+}
+
+fn file_blake3(path: &Path) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Write `bin`'s seal (its digest) to `seal`, mode 0600 whatever the umask, and sync it.
+fn write_seal(bin: &Path, seal: &Path) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut out = opts.open(seal)?;
+    #[cfg(unix)]
+    out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    out.write_all(file_blake3(bin)?.as_bytes())?;
+    out.sync_all()
+}
+
+/// Write `tmp`'s digest next to `dest`, then move `tmp` to `dest`, syncing the file before and
+/// the directory after the rename: a crash leaves the old state or the complete new one.
+fn publish_sealed(tmp: &Path, dest: &Path) -> Result<()> {
+    fs::File::open(tmp)?.sync_all()?;
+    let seal = worker_seal_path(dest);
+    let seal_name = seal.file_name().unwrap_or_default().to_string_lossy();
+    let seal_tmp = seal.with_file_name(format!(".{seal_name}.{}.tmp", next_tmp_id()));
+    write_seal(tmp, &seal_tmp)?;
+    fs::rename(&seal_tmp, &seal)?;
+    fs::rename(tmp, dest)?;
+    if let Some(dir) = dest.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// True iff `bin` is an owned, not group/other-writable file whose content still has the
+/// digest sealed next to it when it was published. Hashed once per process per file version
+/// (path, inode, size, mtime, ctime).
+fn sealed_worker_ok(bin: &Path) -> bool {
+    type Version = (PathBuf, u64, u64, std::time::SystemTime, i64, i64);
+    static VERIFIED: std::sync::Mutex<Vec<Version>> = std::sync::Mutex::new(Vec::new());
+    let seal = worker_seal_path(bin);
+    if !owned_private_file(bin) || !owned_private_file(&seal) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(bin) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let (ino, ctime) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), (meta.ctime(), meta.ctime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime) = (0u64, (0i64, 0i64));
+    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+    let id = (bin.to_path_buf(), ino, meta.len(), mtime, ctime.0, ctime.1);
+    if VERIFIED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&id)
+    {
+        return true;
+    }
+    let ok = fs::read_to_string(&seal)
+        .is_ok_and(|want| file_blake3(bin).is_ok_and(|have| have == want.trim()));
+    if ok {
+        VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+    }
+    ok
+}
+
+/// Remove a worker binary and its seal (under the build lock).
+fn remove_sealed(bin: &Path) {
+    let _ = fs::remove_file(bin);
+    let _ = fs::remove_file(worker_seal_path(bin));
+}
+
+/// Install `script` as a stub worker at `path`, sealed as a real build would leave it.
+#[cfg(all(test, unix))]
+pub(crate) fn install_test_worker(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    write_seal(path, &worker_seal_path(path)).unwrap();
+}
+
+/// How long this process reports a failed worker build instead of compiling it again.
+const FAILED_BUILD_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+type FailedBuild = (String, String, std::time::Instant);
+
+/// Worker builds that failed in this process, by key: a broken toolchain costs one compile
+/// per [`FAILED_BUILD_RETRY_AFTER`], not one per request. Only consulted when no sealed
+/// binary exists, so a worker built meanwhile (e.g. by another process) is used at once.
+static FAILED_WORKER_BUILDS: std::sync::Mutex<Vec<FailedBuild>> = std::sync::Mutex::new(Vec::new());
+
+fn failed_worker_build(bin_name: &str) -> Option<String> {
+    let mut failed = FAILED_WORKER_BUILDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    failed.retain(|(_, _, at)| at.elapsed() < FAILED_BUILD_RETRY_AFTER);
+    failed
+        .iter()
+        .find(|(k, _, _)| k == bin_name)
+        .map(|(_, e, _)| e.clone())
+}
+
+fn remember_failed_worker_build(bin_name: &str, error: &str) {
+    let mut failed = FAILED_WORKER_BUILDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    failed.retain(|(k, _, _)| k != bin_name);
+    failed.push((
+        bin_name.to_string(),
+        error.to_string(),
+        std::time::Instant::now(),
+    ));
+}
+
+/// The whole environment of a worker or plugin compile step. The cache key covers only the
+/// embedded sources, the recipe and the toolchain, so nothing else may reach `lean`, `leanc` or
+/// its C toolchain: commands start from an empty environment and get only `PATH` (the
+/// toolchain's `bin`, then fixed system directories), `HOME`, `TMPDIR`, `LEAN_PATH` (the given
+/// scratch dir, then the toolchain's `lib/lean`) and `LEAN_SYSROOT` (the toolchain root `leanc`
+/// infers anyway). A `lean` outside a toolchain layout (an elan proxy, keyed with the toolchain
+/// it selects) also gets `ELAN_HOME` and the caller's `ELAN_TOOLCHAIN`.
+pub(super) fn zygote_compile_env(
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+    scratch_dir: Option<&Path>,
+) -> std::collections::HashMap<String, String> {
+    let tc_root = lean_bin
+        .parent()
+        .and_then(Path::parent)
+        .filter(|tc| tc.join("lib").join("lean").is_dir());
+    let tc_lib_lean = tc_root.map(|tc| tc.join("lib").join("lean"));
+    let mut env = std::collections::HashMap::from([(
+        "PATH".to_string(),
+        crate::module_builder::verifier_path(lean_bin),
+    )]);
+    for name in ["HOME", "TMPDIR"] {
+        if let Ok(value) = std::env::var(name) {
+            env.insert(name.to_string(), value);
+        }
+    }
+    let lean_path = scratch_dir
+        .into_iter()
+        .chain(tc_lib_lean.as_deref())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    env.insert("LEAN_PATH".to_string(), lean_path);
+    if let Some(tc) = tc_root {
+        env.insert(
+            "LEAN_SYSROOT".to_string(),
+            tc.to_string_lossy().into_owned(),
+        );
+    } else {
+        let elan_home = env_vars.get("ELAN_HOME").cloned();
+        let selection = [
+            (
+                "ELAN_HOME",
+                elan_home.or_else(|| std::env::var("ELAN_HOME").ok()),
+            ),
+            ("ELAN_TOOLCHAIN", env_vars.get("ELAN_TOOLCHAIN").cloned()),
+        ];
+        for (name, value) in selection {
+            if let Some(value) = value {
+                env.insert(name.to_string(), value);
+            }
+        }
+    }
+    env
+}
+
+/// Appended to worker and plugin compile failures: a toolchain whose `leanc` is a wrapper
+/// needing other variables (e.g. Nix's `NIX_*`) fails here and nowhere else.
+const ZYGOTE_COMPILE_ENV_NOTE: &str = "note: the proof worker is compiled with a cleared \
+    environment: only PATH (toolchain bin, then system dirs), HOME, TMPDIR, LEAN_PATH and \
+    LEAN_SYSROOT are set (plus ELAN_HOME/ELAN_TOOLCHAIN for an elan proxy `lean`), so a `leanc` \
+    wrapper that needs other variables cannot work";
+
+/// A compile command that sees exactly `env` (see [`zygote_compile_env`]).
+pub(super) fn zygote_compile_command(
+    program: &Path,
+    dir: &Path,
+    env: &std::collections::HashMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear().envs(env).current_dir(dir);
+    cmd
 }
 
 pub(super) fn zygote_scratch_lean_path(
@@ -3262,6 +3646,291 @@ pub(crate) fn ensure_zygote_binary(
     ensure_zygote_binary_at(&store.root, lean_bin, env_vars)
 }
 
+/// State of the proof worker binary for a project's toolchain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum WorkerStatus {
+    Built,
+    Building,
+    Missing,
+}
+
+/// What the one-time worker build usually takes, for progress messages.
+const WORKER_BUILD_ESTIMATE_SECS: u64 = 45;
+
+type WorkerInputs = (PathBuf, PathBuf, std::collections::HashMap<String, String>);
+
+/// The store, compiler and environment a check of `project_dir` builds its worker with, or
+/// `None` outside a Lean project. The toolchain is resolved exactly as checks resolve it
+/// (`lean-toolchain`, then elan).
+fn project_worker_inputs(
+    project_dir: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<Option<WorkerInputs>> {
+    if !crate::lake_build::find_project_root(project_dir)
+        .join("lean-toolchain")
+        .is_file()
+    {
+        return Ok(None);
+    }
+    let toolchain = crate::lake_build::detect_toolchain(project_dir);
+    let tools = crate::module_builder::ToolchainExecutables::resolve(project_dir, &toolchain)?;
+    let mut env_vars = std::collections::HashMap::new();
+    tools.apply_env(&mut env_vars);
+    let store_root = cache_dir.map_or_else(crate::shm_cache::cache_root, Path::to_path_buf);
+    Ok(Some((store_root, selected_lean(&tools.lean, &env_vars)?, env_vars)))
+}
+
+fn worker_bin_name(
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> String {
+    compute_zygote_bin_name(
+        lean_bin,
+        env_vars.get("ELAN_TOOLCHAIN").map(String::as_str),
+        ZYGOTE_EMBEDDED_MODULES,
+    )
+}
+
+fn worker_status_at(
+    store_root: &Path,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> WorkerStatus {
+    let bin_name = worker_bin_name(lean_bin, env_vars);
+    let bin_dir = store_root.join("fastcheck_bins");
+    if sealed_worker_ok(&bin_dir.join(&bin_name))
+        || zygote_shared_dir(&bin_dir).is_some_and(|d| sealed_worker_ok(&d.join(&bin_name)))
+    {
+        return WorkerStatus::Built;
+    }
+    let lock_path = zygote_build_lock_path(&bin_dir, &bin_name);
+    if lock_path.is_file()
+        && matches!(
+            crate::shm_cache::acquire_flock(&lock_path, true, true),
+            Ok(None)
+        )
+    {
+        return WorkerStatus::Building;
+    }
+    WorkerStatus::Missing
+}
+
+/// Build the proof worker for `project_dir`'s toolchain, or wait for a build already running,
+/// before a request starts its clock: the one-time compile never consumes a request budget.
+/// Returns a note for the caller's reply when this call had to build or wait; does nothing
+/// outside a Lean project.
+pub(crate) fn ensure_worker_for_project(
+    project_dir: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<Option<String>> {
+    let Some((store_root, lean_bin, env_vars)) = project_worker_inputs(project_dir, cache_dir)?
+    else {
+        return Ok(None);
+    };
+    if worker_status_at(&store_root, &lean_bin, &env_vars) == WorkerStatus::Built {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    ensure_zygote_binary_at(&store_root, &lean_bin, &env_vars)?;
+    Ok(Some(format!(
+        "waited {:.0} s for the one-time proof worker build for {}",
+        started.elapsed().as_secs_f64(),
+        zygote_toolchain_label(&lean_bin)
+    )))
+}
+
+/// One worker build running on a thread of this process, shared by all its waiters.
+struct WorkerBuild {
+    label: String,
+    started: std::time::Instant,
+    outcome: std::sync::Mutex<Option<std::result::Result<(), String>>>,
+    done: std::sync::Condvar,
+}
+
+/// Start building `inputs`' worker on a background thread, or join the build of the same key
+/// this process is already running.
+fn start_worker_build(inputs: WorkerInputs) -> Result<std::sync::Arc<WorkerBuild>> {
+    type Builds = Vec<(PathBuf, String, std::sync::Arc<WorkerBuild>)>;
+    static BUILDS: std::sync::Mutex<Builds> = std::sync::Mutex::new(Vec::new());
+    let (store_root, lean_bin, env_vars) = inputs;
+    let bin_name = worker_bin_name(&lean_bin, &env_vars);
+    let mut builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+    builds.retain(|(_, _, b)| {
+        b.outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    });
+    if let Some((_, _, build)) = builds
+        .iter()
+        .find(|(r, n, _)| *r == store_root && *n == bin_name)
+    {
+        return Ok(build.clone());
+    }
+    let build = std::sync::Arc::new(WorkerBuild {
+        label: zygote_toolchain_label(&lean_bin),
+        started: std::time::Instant::now(),
+        outcome: std::sync::Mutex::new(None),
+        done: std::sync::Condvar::new(),
+    });
+    let (shared, key_root) = (build.clone(), store_root.clone());
+    std::thread::Builder::new()
+        .name("turbo-worker-build".to_string())
+        .spawn(move || {
+            let result = ensure_zygote_binary_at(&store_root, &lean_bin, &env_vars)
+                .map(drop)
+                .map_err(|e| format!("{e:#}"));
+            if let Err(error) = &result {
+                eprintln!("turbo-lean: {error}");
+            }
+            *shared.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            shared.done.notify_all();
+        })?;
+    builds.push((key_root, bin_name, build.clone()));
+    Ok(build)
+}
+
+/// What waiting for a project's proof worker came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerWait {
+    /// Built, or not a Lean project; `Some(note)` when the caller had to wait for the build.
+    Ready(Option<String>),
+    /// Still compiling when the wait ended; the build goes on in the background.
+    Pending {
+        toolchain: String,
+        secs_left: u64,
+    },
+    Failed(String),
+}
+
+/// Wait at most `max_wait` for the proof worker of `project_dir`'s toolchain, starting its
+/// build in the background if needed and calling `tick` every 5 s while it runs.
+pub(crate) fn wait_for_project_worker(
+    project_dir: &Path,
+    cache_dir: Option<&Path>,
+    max_wait: std::time::Duration,
+    tick: &mut dyn FnMut(std::time::Duration),
+) -> WorkerWait {
+    // A project whose toolchain cannot be resolved gets that error from the call itself.
+    let Ok(Some(inputs)) = project_worker_inputs(project_dir, cache_dir) else {
+        return WorkerWait::Ready(None);
+    };
+    if worker_status_at(&inputs.0, &inputs.1, &inputs.2) == WorkerStatus::Built {
+        return WorkerWait::Ready(None);
+    }
+    let build = match start_worker_build(inputs) {
+        Ok(build) => build,
+        Err(error) => return WorkerWait::Failed(format!("{error:#}")),
+    };
+    let started = std::time::Instant::now();
+    loop {
+        let outcome = build.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let waited = started.elapsed();
+        let slice = max_wait
+            .saturating_sub(waited)
+            .min(std::time::Duration::from_secs(5));
+        let (outcome, _) = build
+            .done
+            .wait_timeout_while(outcome, slice, |o| o.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        match outcome.clone() {
+            Some(Ok(())) => {
+                return WorkerWait::Ready(Some(format!(
+                    "waited {:.0} s for the one-time proof worker build for {}",
+                    started.elapsed().as_secs_f64(),
+                    build.label
+                )))
+            }
+            Some(Err(error)) => return WorkerWait::Failed(error),
+            None if started.elapsed() >= max_wait => {
+                return WorkerWait::Pending {
+                    toolchain: build.label.clone(),
+                    secs_left: WORKER_BUILD_ESTIMATE_SECS
+                        .saturating_sub(build.started.elapsed().as_secs())
+                        .max(5),
+                }
+            }
+            None => {
+                drop(outcome);
+                tick(started.elapsed());
+            }
+        }
+    }
+}
+
+/// Outcome of launching a detached proof worker build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Prewarm {
+    NotLeanProject,
+    AlreadyBuilt,
+    AlreadyBuilding,
+    /// A detached `turbo-lean prewarm-worker` is building it, logging to this file.
+    Started(PathBuf),
+}
+
+/// Start the proof worker build for `project_dir`'s toolchain in a detached
+/// `turbo-lean prewarm-worker` process and return at once. The process outlives the caller
+/// (own session, stdin closed, output appended to `<store>/fastcheck_bins/prewarm.log`).
+pub(crate) fn spawn_detached_prewarm(
+    project_dir: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<Prewarm> {
+    let Some((store_root, lean_bin, env_vars)) = project_worker_inputs(project_dir, cache_dir)?
+    else {
+        return Ok(Prewarm::NotLeanProject);
+    };
+    match worker_status_at(&store_root, &lean_bin, &env_vars) {
+        WorkerStatus::Built => return Ok(Prewarm::AlreadyBuilt),
+        WorkerStatus::Building => return Ok(Prewarm::AlreadyBuilding),
+        WorkerStatus::Missing => {}
+    }
+    let bin_dir = store_root.join("fastcheck_bins");
+    ensure_private_dir(&bin_dir)?;
+    let log_path = bin_dir.join("prewarm.log");
+    // Appended to across launches; started afresh once it passes 1 MiB.
+    let too_big = fs::metadata(&log_path).is_ok_and(|m| m.len() > 1 << 20);
+    let mut log = fs::OpenOptions::new();
+    log.create(true)
+        .write(true)
+        .append(!too_big)
+        .truncate(too_big);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut log, 0o600);
+    let log = log.open(&log_path)?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("prewarm-worker")
+        .arg("--project-dir")
+        .arg(project_dir);
+    if let Some(dir) = cache_dir {
+        cmd.arg("--cache-dir").arg(dir);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    spawn_and_reap_prewarm(cmd)?;
+    Ok(Prewarm::Started(log_path))
+}
+
+fn spawn_and_reap_prewarm(mut cmd: Command) -> std::io::Result<u32> {
+    #[cfg(unix)]
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    // setsid leaves MCP as the parent until it exits.
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
 pub(crate) fn compiler_failure(source: &Path, out: &std::process::Output) -> anyhow::Error {
     anyhow::anyhow!(
         "`lean -c` failed on {}:\n{}\n{}",
@@ -3277,64 +3946,79 @@ pub(crate) fn ensure_zygote_binary_at(
     env_vars: &std::collections::HashMap<String, String>,
 ) -> Result<std::path::PathBuf> {
     let _lifecycle = lifecycle_lock(false)?;
-    let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
+    let tools = worker_toolchain(lean_bin, env_vars)?;
     let lean_bin = tools.lean.as_path();
-    let leanc_bin = tools.leanc.as_path();
-    let mut env_vars = env_vars.clone();
-    tools.apply_env(&mut env_vars);
-    let env_vars = &env_vars;
-
-    let bin_name = compute_zygote_bin_name(
-        lean_bin,
-        env_vars.get("ELAN_TOOLCHAIN").map(String::as_str),
-        ZYGOTE_EMBEDDED_MODULES,
-    );
+    let label = zygote_toolchain_label(lean_bin);
+    let bin_name = worker_bin_name(lean_bin, env_vars);
     let bin_dir = store_root.join("fastcheck_bins");
-    fs::create_dir_all(&bin_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Ok(m) = fs::symlink_metadata(&bin_dir) {
-            if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
-                let mut p = m.permissions();
-                p.set_mode(0o700);
-                let _ = fs::set_permissions(&bin_dir, p);
-            }
-        }
-    }
+    ensure_private_dir(&bin_dir)?;
     let cached_bin = bin_dir.join(&bin_name);
-    if owned_private_file(&cached_bin) {
+    if sealed_worker_ok(&cached_bin) {
         return Ok(cached_bin);
     }
 
     // The shared dir lives in world-writable $TMPDIR: only use it when it is a private,
-    // euid-owned 0700 directory, and only execute regular files we own.
-    let shared_dir = private_shared_zygote_dir();
+    // euid-owned 0700 directory, and only execute sealed regular files we own.
+    let shared_dir = zygote_shared_dir(&bin_dir);
     let shared_bin = shared_dir.as_ref().map(|d| d.join(&bin_name));
-    let _lock_guard = shared_dir
-        .as_ref()
-        .and_then(|d| {
-            crate::shm_cache::acquire_flock(&d.join(format!("{}.lock", bin_name)), true, false).ok()
-        })
-        .flatten();
+    // One build per key: concurrent callers (a prewarm, a check, an audit) wait for it.
+    let lock_path = zygote_build_lock_path(&bin_dir, &bin_name);
+    let failure_path = lock_path.with_file_name(format!(".{bin_name}.failed"));
+    let wait_started = std::time::SystemTime::now();
+    let mut waited = false;
+    let _lock_guard = match crate::shm_cache::acquire_flock(&lock_path, true, true)
+        .ok()
+        .flatten()
+    {
+        Some(guard) => Some(guard),
+        None => {
+            waited = true;
+            if !shared_bin.as_ref().is_some_and(|b| sealed_worker_ok(b)) {
+                eprintln!("turbo-lean: waiting for the proof worker build for {label} to finish…");
+            }
+            crate::shm_cache::acquire_flock(&lock_path, true, false)
+                .ok()
+                .flatten()
+        }
+    };
 
-    if owned_private_file(&cached_bin) {
+    if sealed_worker_ok(&cached_bin) {
         return Ok(cached_bin);
     }
-    if cached_bin.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(&cached_bin);
-    }
-    if let Some(shared_bin) = shared_bin.as_ref().filter(|b| owned_private_file(b)) {
+    // Missing, unsealed, or no longer matching its seal (e.g. truncated by a crash).
+    remove_sealed(&cached_bin);
+    if let Some(shared_bin) = shared_bin.as_ref().filter(|b| sealed_worker_ok(b)) {
         let tmp_copy = bin_dir.join(format!(".{}.{}.tmp", bin_name, next_tmp_id()));
-        if fs::hard_link(shared_bin, &tmp_copy).is_ok() || fs::copy(shared_bin, &tmp_copy).is_ok() {
-            let _ = fs::rename(&tmp_copy, &cached_bin);
-            if owned_private_file(&cached_bin) {
-                return Ok(cached_bin);
-            }
+        let copied =
+            fs::hard_link(shared_bin, &tmp_copy).is_ok() || fs::copy(shared_bin, &tmp_copy).is_ok();
+        if copied && publish_sealed(&tmp_copy, &cached_bin).is_ok() && sealed_worker_ok(&cached_bin)
+        {
+            return Ok(cached_bin);
         }
+        let _ = fs::remove_file(&tmp_copy);
         return Ok(shared_bin.clone());
     }
+    if let Some(error) = failed_worker_build(&bin_name) {
+        let mins = FAILED_BUILD_RETRY_AFTER.as_secs() / 60;
+        anyhow::bail!("{error} (this process retries the build at most every {mins} min)");
+    }
+    // The build we waited for failed: report its error instead of compiling again.
+    if waited {
+        let failed_meanwhile = fs::metadata(&failure_path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t >= wait_started);
+        if let Some(error) = failed_meanwhile
+            .then(|| fs::read_to_string(&failure_path).ok())
+            .flatten()
+        {
+            remember_failed_worker_build(&bin_name, &error);
+            anyhow::bail!("{error}");
+        }
+    }
 
+    eprintln!(
+        "turbo-lean: building the proof worker for {label} (one-time, ~{WORKER_BUILD_ESTIMATE_SECS} s)…"
+    );
     let tmp_id = next_tmp_id();
     // Compile every `ZYGOTE_EMBEDDED_MODULES` entry (in manifest order) via `lean -c` +
     // `leanc <c_opt> -c`, then link with `-lleanshared -Wl,-rpath,<sysroot>/lib/lean`.
@@ -3347,32 +4031,48 @@ pub(crate) fn ensure_zygote_binary_at(
     }
     let _scratch_guard = ScratchGuard(scratch_dir.clone());
     let tmp_bin = bin_dir.join(format!(".{}.{}.tmp", bin_name, tmp_id));
-    compile_embedded_zygote_modules(
+    let built = compile_embedded_zygote_modules(
         &scratch_dir,
         &tmp_bin,
         lean_bin,
-        leanc_bin,
+        &tools.leanc,
         env_vars,
         ZYGOTE_EMBEDDED_MODULES,
         &tmp_id,
-    )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(m) = fs::metadata(&tmp_bin) {
-            let mut p = m.permissions();
-            p.set_mode(0o755);
-            let _ = fs::set_permissions(&tmp_bin, p);
+    )
+    .and_then(|_| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))?;
+        }
+        if let (Some(shared_dir), Some(shared_bin)) = (&shared_dir, &shared_bin) {
+            let shared_tmp = shared_dir.join(format!(".{}.{}.tmp", bin_name, tmp_id));
+            if fs::hard_link(&tmp_bin, &shared_tmp).is_ok()
+                || fs::copy(&tmp_bin, &shared_tmp).is_ok()
+            {
+                if publish_sealed(&shared_tmp, shared_bin).is_err() {
+                    let _ = fs::remove_file(&shared_tmp);
+                }
+            }
+        }
+        publish_sealed(&tmp_bin, &cached_bin)
+    });
+    match built {
+        Ok(()) => {
+            let _ = fs::remove_file(&failure_path);
+            Ok(cached_bin)
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&tmp_bin);
+            let error = format!(
+                "the proof worker build for {label} failed: {error:#}\n{ZYGOTE_COMPILE_ENV_NOTE}"
+            );
+            remember_failed_worker_build(&bin_name, &error);
+            let _ = fs::write(&failure_path, &error);
+            Err(anyhow::anyhow!(error))
         }
     }
-    if let (Some(shared_dir), Some(shared_bin)) = (&shared_dir, &shared_bin) {
-        let shared_tmp = shared_dir.join(format!(".{}.{}.tmp", bin_name, tmp_id));
-        if fs::hard_link(&tmp_bin, &shared_tmp).is_ok() || fs::copy(&tmp_bin, &shared_tmp).is_ok() {
-            let _ = fs::rename(&shared_tmp, shared_bin);
-        }
-    }
-    fs::rename(&tmp_bin, &cached_bin)?;
-    Ok(cached_bin)
 }
 
 pub(crate) fn poison_gate_plugin_filename(poison_eval: bool) -> &'static str {
@@ -3395,35 +4095,37 @@ pub(crate) fn poison_gate_plugin_filename(poison_eval: bool) -> &'static str {
     }
 }
 
+/// Cache key of a poison-gate plugin: the worker's key ([`compute_zygote_bin_name`]: recipe,
+/// target, toolchain identity) over the plugin source as its one module.
 pub(crate) fn compute_poison_gate_plugin_key(
     lean_bin: &Path,
     toolchain: Option<&str>,
     poison_eval: bool,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"turbo-poison-gate-plugin:v3:inductive-wrap-all-elabs:");
-    hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
-    hasher.update(b":");
-    hasher.update(std::env::consts::OS.as_bytes());
-    hasher.update(b":");
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(b":");
-    hasher.update(if poison_eval { b"strict" } else { b"base" });
-    hasher.update(lean_bin.to_string_lossy().as_bytes());
-    if let Some(tc) = toolchain {
-        hasher.update(tc.as_bytes());
+    let variant = if poison_eval { "strict" } else { "base" };
+    let plugin = EmbeddedZygoteModule {
+        module: poison_gate_module(poison_eval),
+        rel_path: poison_gate_plugin_filename(poison_eval),
+        src: POISON_GATE_PLUGIN_LEAN_SRC,
+        emit_olean: false,
+        c_opt: "-O2",
+    };
+    let key = compute_zygote_bin_name(lean_bin, toolchain, &[plugin]);
+    format!("poison_gate_{variant}_{}", &key["turbo_zygote_".len()..])
+}
+
+fn poison_gate_module(poison_eval: bool) -> &'static str {
+    if poison_eval {
+        "TurboPoisonGateStrict"
+    } else {
+        "TurboPoisonGate"
     }
-    hasher.update(POISON_GATE_PLUGIN_LEAN_SRC.as_bytes());
-    format!(
-        "poison_gate_{}_{}",
-        if poison_eval { "strict" } else { "base" },
-        &hasher.finalize().to_hex()[..16]
-    )
 }
 
 /// Compile and cache the in-process stock-`lean` `--plugin` shared library (`poison_gate_plugin.lean`)
 /// for the target toolchain. When `poison_eval` is `true`, `#eval`, `#eval!`, and `#exit` are
-/// poisoned in addition to `run_cmd`, `run_elab`, and `run_meta`.
+/// poisoned in addition to `run_cmd`, `run_elab`, and `run_meta`. Built, sealed and locked like
+/// the worker binary, with the same pinned compile environment.
 pub(crate) fn ensure_poison_gate_plugin_at(
     store_root: &Path,
     lean_bin: &Path,
@@ -3431,95 +4133,48 @@ pub(crate) fn ensure_poison_gate_plugin_at(
     poison_eval: bool,
 ) -> Result<PathBuf> {
     let _lifecycle = lifecycle_lock(false)?;
-    let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
+    let tools = worker_toolchain(lean_bin, env_vars)?;
     let lean_bin = tools.lean.as_path();
-    let leanc_bin = tools.leanc.as_path();
-    let mut env_vars = env_vars.clone();
-    tools.apply_env(&mut env_vars);
-    let env_vars = &env_vars;
-
     let key = compute_poison_gate_plugin_key(
         lean_bin,
         env_vars.get("ELAN_TOOLCHAIN").map(String::as_str),
         poison_eval,
     );
     let lib_filename = poison_gate_plugin_filename(poison_eval);
-    let mod_stem = if poison_eval {
-        "TurboPoisonGateStrict"
-    } else {
-        "TurboPoisonGate"
-    };
+    let mod_stem = poison_gate_module(poison_eval);
 
     let bin_dir = store_root.join("fastcheck_bins");
-    fs::create_dir_all(&bin_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Ok(m) = fs::symlink_metadata(&bin_dir) {
-            if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
-                let mut p = m.permissions();
-                p.set_mode(0o700);
-                let _ = fs::set_permissions(&bin_dir, p);
-            }
-        }
-    }
+    ensure_private_dir(&bin_dir)?;
     let plugin_dir = bin_dir.join(&key);
-    fs::create_dir_all(&plugin_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if let Ok(m) = fs::symlink_metadata(&plugin_dir) {
-            if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
-                let mut p = m.permissions();
-                p.set_mode(0o700);
-                let _ = fs::set_permissions(&plugin_dir, p);
-            }
-        }
-    }
+    ensure_private_dir(&plugin_dir)?;
     let cached_plugin = plugin_dir.join(lib_filename);
-    if owned_private_entry(&plugin_dir, true) && owned_private_file(&cached_plugin) {
+    if sealed_worker_ok(&cached_plugin) {
         return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
     }
 
-    let shared_root = private_shared_zygote_dir();
-    let shared_plugin_dir = shared_root.as_ref().and_then(|d| {
-        let sub = d.join(&key);
-        let _ = fs::create_dir_all(&sub);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if let Ok(m) = fs::symlink_metadata(&sub) {
-                if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
-                    let mut p = m.permissions();
-                    p.set_mode(0o700);
-                    let _ = fs::set_permissions(&sub, p);
-                }
-            }
-        }
-        owned_private_entry(&sub, true).then_some(sub)
-    });
+    let shared_plugin_dir = private_shared_zygote_dir()
+        .map(|d| d.join(&key))
+        .filter(|sub| ensure_private_dir(sub).is_ok());
     let shared_plugin = shared_plugin_dir.as_ref().map(|d| d.join(lib_filename));
-    let _lock_guard = shared_root
-        .as_ref()
-        .and_then(|d| {
-            crate::shm_cache::acquire_flock(&d.join(format!("{}.lock", key)), true, false).ok()
-        })
+    let lock_path = zygote_build_lock_path(&bin_dir, &key);
+    let _lock_guard = crate::shm_cache::acquire_flock(&lock_path, true, false)
+        .ok()
         .flatten();
 
-    if owned_private_entry(&plugin_dir, true) && owned_private_file(&cached_plugin) {
+    if sealed_worker_ok(&cached_plugin) {
         return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
     }
-    if cached_plugin.symlink_metadata().is_ok() {
-        let _ = fs::remove_file(&cached_plugin);
-    }
-    if let Some(sp) = shared_plugin.as_ref().filter(|b| owned_private_file(b)) {
+    remove_sealed(&cached_plugin);
+    if let Some(sp) = shared_plugin.as_ref().filter(|b| sealed_worker_ok(b)) {
         let tmp_copy = plugin_dir.join(format!(".{}.{}.tmp", lib_filename, next_tmp_id()));
-        if fs::hard_link(sp, &tmp_copy).is_ok() || fs::copy(sp, &tmp_copy).is_ok() {
-            let _ = fs::rename(&tmp_copy, &cached_plugin);
-            if owned_private_file(&cached_plugin) {
-                return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
-            }
+        let copied = fs::hard_link(sp, &tmp_copy).is_ok() || fs::copy(sp, &tmp_copy).is_ok();
+        if copied
+            && publish_sealed(&tmp_copy, &cached_plugin).is_ok()
+            && sealed_worker_ok(&cached_plugin)
+        {
+            return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
         }
+        let _ = fs::remove_file(&tmp_copy);
         return Ok(sp.canonicalize().unwrap_or_else(|_| sp.clone()));
     }
 
@@ -3559,33 +4214,25 @@ pub(crate) fn ensure_poison_gate_plugin_at(
         .and_then(|b| b.parent())
         .map(|tc| tc.join("lib").join("lean"))
         .filter(|p| p.exists());
-    let mut compile_env = env_vars.clone();
-    if let Some(ref tc_ll) = tc_lib_lean {
-        compile_env.insert("LEAN_PATH".to_string(), tc_ll.to_string_lossy().to_string());
-    }
-
-    let c_gen_out = Command::new(lean_bin)
+    let compile_env = zygote_compile_env(lean_bin, env_vars, None);
+    let c_gen_out = zygote_compile_command(lean_bin, &scratch_dir, &compile_env)
         .arg(format!("--root={}", scratch_dir.display()))
         .arg("-c")
         .arg(&c_file)
         .arg(&lean_file)
-        .current_dir(&scratch_dir)
-        .envs(&compile_env)
         .output()
         .context("Failed to compile PoisonGatePlugin.lean to C")?;
     if !c_gen_out.status.success() {
-        return Err(compiler_failure(&lean_file, &c_gen_out));
+        return Err(compiler_failure(&lean_file, &c_gen_out).context(ZYGOTE_COMPILE_ENV_NOTE));
     }
 
-    let mut link_cmd = Command::new(leanc_bin);
+    let mut link_cmd = zygote_compile_command(&tools.leanc, &scratch_dir, &compile_env);
     link_cmd
         .args(["-O2", "-DLEAN_EXPORTING", "-shared", "-fPIC"])
         .arg(&c_file)
         .arg("-lleanshared")
         .arg("-o")
-        .arg(&tmp_out)
-        .current_dir(&scratch_dir)
-        .envs(&compile_env);
+        .arg(&tmp_out);
     if let Some(ref tc_ll) = tc_lib_lean {
         link_cmd.arg(format!("-Wl,-rpath,{}", tc_ll.display()));
     }
@@ -3595,7 +4242,7 @@ pub(crate) fn ensure_poison_gate_plugin_at(
     if !link_out.status.success() {
         let _ = fs::remove_file(&tmp_out);
         anyhow::bail!(
-            "`leanc -shared` failed on PoisonGatePlugin:\n{}\n{}",
+            "`leanc -shared` failed on PoisonGatePlugin:\n{}\n{}\n{ZYGOTE_COMPILE_ENV_NOTE}",
             String::from_utf8_lossy(&link_out.stdout),
             String::from_utf8_lossy(&link_out.stderr)
         );
@@ -3604,20 +4251,40 @@ pub(crate) fn ensure_poison_gate_plugin_at(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(m) = fs::metadata(&tmp_out) {
-            let mut p = m.permissions();
-            p.set_mode(0o755);
-            let _ = fs::set_permissions(&tmp_out, p);
-        }
+        fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755))?;
     }
     if let (Some(shared_dir), Some(sp)) = (&shared_plugin_dir, &shared_plugin) {
         let shared_tmp = shared_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
         if fs::hard_link(&tmp_out, &shared_tmp).is_ok() || fs::copy(&tmp_out, &shared_tmp).is_ok() {
-            let _ = fs::rename(&shared_tmp, sp);
+            if publish_sealed(&shared_tmp, sp).is_err() {
+                let _ = fs::remove_file(&shared_tmp);
+            }
         }
     }
-    fs::rename(&tmp_out, &cached_plugin)?;
+    publish_sealed(&tmp_out, &cached_plugin)?;
     Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin))
+}
+
+/// Build both `--allow-macro-cmd` poison-gate plugins for `project_dir`'s toolchain (which one
+/// a request loads depends on its source) before a request clock starts, in `store_root` (audits)
+/// and the user cache root (declaration identity probes).
+pub(crate) fn ensure_poison_plugins_for_project(
+    project_dir: &Path,
+    store_root: &Path,
+) -> Result<()> {
+    if let Some((_, lean_bin, env_vars)) = project_worker_inputs(project_dir, None)? {
+        let user_root = crate::shm_cache::cache_root();
+        let mut roots = vec![store_root.to_path_buf()];
+        if user_root != store_root {
+            roots.push(user_root);
+        }
+        for root in &roots {
+            for poison_eval in [false, true] {
+                ensure_poison_gate_plugin_at(root, &lean_bin, &env_vars, poison_eval)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolve the stock-`lean` `--plugin` path when `require_plugin` is `true` (`--allow-macro-cmd`).
@@ -3657,22 +4324,10 @@ pub(super) fn compile_embedded_zygote_modules(
         .and_then(|b| b.parent())
         .map(|tc| tc.join("lib").join("lean"))
         .filter(|p| p.exists());
-    let mut compile_env = env_vars.clone();
-    let base_lp = compile_env
-        .get("LEAN_PATH")
-        .cloned()
-        .or_else(|| {
-            tc_lib_lean
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string())
-        })
-        .unwrap_or_default();
-    let scratch_lp = if base_lp.is_empty() {
-        scratch_dir.to_string_lossy().to_string()
-    } else {
-        format!("{}:{}", scratch_dir.display(), base_lp)
-    };
-    compile_env.insert("LEAN_PATH".to_string(), scratch_lp);
+    // Worker imports resolve from the scratch dir and the toolchain only (never a project's
+    // `LEAN_PATH`), and no other inherited variable reaches the compilers.
+    let compile_env = zygote_compile_env(lean_bin, env_vars, Some(scratch_dir));
+    let command = |program: &Path| zygote_compile_command(program, scratch_dir, &compile_env);
 
     let lean_files = write_zygote_scratch_sources(scratch_dir, modules, tmp_id)?;
     let n = modules.len();
@@ -3725,7 +4380,7 @@ pub(super) fn compile_embedded_zygote_modules(
         stems.push(stem);
     }
 
-    let compile_env_ref = &compile_env;
+    let command_ref = &command;
     std::thread::scope(|s| -> Result<()> {
         let mut c_handles: Vec<std::thread::ScopedJoinHandle<'_, Result<()>>> =
             Vec::with_capacity(n);
@@ -3737,7 +4392,7 @@ pub(super) fn compile_embedded_zygote_modules(
                 let lean_file = &lean_files[i];
                 let c_file = &c_files[i];
                 lean_handles.push(s.spawn(move || {
-                    let mut cmd = Command::new(lean_bin);
+                    let mut cmd = command_ref(lean_bin);
                     cmd.arg(format!("--root={}", scratch_dir.display()));
                     if m.emit_olean {
                         let olean_file = zygote_scratch_olean_path(scratch_dir, m);
@@ -3750,8 +4405,6 @@ pub(super) fn compile_embedded_zygote_modules(
                         .arg("-c")
                         .arg(c_file)
                         .arg(lean_file)
-                        .current_dir(scratch_dir)
-                        .envs(compile_env_ref)
                         .output()
                         .with_context(|| {
                             format!("Failed to compile {} ({}) to C", m.module, m.rel_path)
@@ -3771,14 +4424,12 @@ pub(super) fn compile_embedded_zygote_modules(
                 let obj_file = &obj_files[i];
                 let stem = &stems[i];
                 c_handles.push(s.spawn(move || {
-                    let c_out = Command::new(leanc_bin)
+                    let c_out = command_ref(leanc_bin)
                         .arg(m.c_opt)
                         .arg("-c")
                         .arg(c_file)
                         .arg("-o")
                         .arg(obj_file)
-                        .current_dir(scratch_dir)
-                        .envs(compile_env_ref)
                         .output()
                         .with_context(|| {
                             format!("Failed to compile {stem}.c via `leanc {} -c`", m.c_opt)
@@ -3801,7 +4452,7 @@ pub(super) fn compile_embedded_zygote_modules(
         Ok(())
     })?;
 
-    let mut link_cmd = Command::new(leanc_bin);
+    let mut link_cmd = command(leanc_bin);
     for obj_file in &obj_files {
         link_cmd.arg(obj_file);
     }
@@ -3809,9 +4460,7 @@ pub(super) fn compile_embedded_zygote_modules(
         .arg("-lleanshared")
         .arg("-lLake_shared")
         .arg("-o")
-        .arg(tmp_bin)
-        .current_dir(scratch_dir)
-        .envs(&compile_env);
+        .arg(tmp_bin);
     if let Some(tc_lib_lean) = tc_lib_lean {
         link_cmd.arg(format!("-Wl,-rpath,{}", tc_lib_lean.display()));
     }
@@ -4421,6 +5070,394 @@ mod worker_embed_tests {
                 "1-byte edit in {rel} must change the zygote binary cache key"
             );
         }
+    }
+
+    /// The worker cache key is complete: changing any input of the worker binary (recipe
+    /// digest, os, arch, toolchain identity, and each module's name, path, `.olean`
+    /// emission, C optimization level, source and link position) changes it, while the CLI
+    /// build epoch is not an input.
+    #[test]
+    fn zygote_bin_key_changes_with_every_input() {
+        let recipe = worker_recipe_digest();
+        assert_eq!(recipe.len(), 64);
+        assert_ne!(recipe, crate::TURBO_LEAN_BUILD_EPOCH);
+        let target = [recipe, std::env::consts::OS, std::env::consts::ARCH];
+        let base = zygote_bin_name_from(target, "tc", ZYGOTE_EMBEDDED_MODULES);
+        let mut keys = std::collections::HashSet::from([base.clone()]);
+        let mut distinct = |key: String, what: &str| {
+            assert!(
+                keys.insert(key),
+                "{what} must change the zygote binary cache key"
+            );
+        };
+        for (i, what) in ["recipe digest", "os", "arch"].into_iter().enumerate() {
+            let mut t = target;
+            t[i] = "other";
+            distinct(zygote_bin_name_from(t, "tc", ZYGOTE_EMBEDDED_MODULES), what);
+        }
+        distinct(
+            zygote_bin_name_from(target, "tc2", ZYGOTE_EMBEDDED_MODULES),
+            "toolchain identity",
+        );
+        let m = ZYGOTE_EMBEDDED_MODULES.len() - 1;
+        let edits: [(&str, fn(&mut EmbeddedZygoteModule)); 5] = [
+            ("module name", |m| m.module = "TurboLean.Other"),
+            ("module path", |m| m.rel_path = "TurboLean/Other.lean"),
+            ("olean emission", |m| m.emit_olean = !m.emit_olean),
+            ("C optimization level", |m| m.c_opt = "-O1"),
+            ("module source", |m| m.src = "-- edited"),
+        ];
+        for (what, edit) in edits {
+            let mut mutated = ZYGOTE_EMBEDDED_MODULES.to_vec();
+            edit(&mut mutated[m]);
+            distinct(zygote_bin_name_from(target, "tc", &mutated), what);
+        }
+        let mut reordered = ZYGOTE_EMBEDDED_MODULES.to_vec();
+        reordered.swap(0, 1);
+        distinct(
+            zygote_bin_name_from(target, "tc", &reordered),
+            "module order",
+        );
+        assert_eq!(
+            base,
+            zygote_bin_name_from(target, "tc", ZYGOTE_EMBEDDED_MODULES)
+        );
+
+        // Toolchain identity: absolute path and file stamp; the elan selection only for a
+        // `lean` outside a toolchain layout (a proxy), where it picks what gets compiled.
+        let root = std::env::temp_dir().join(format!(
+            "zygote_key_tc_{}_{}",
+            std::process::id(),
+            next_tmp_id()
+        ));
+        let (tc_lean, proxy_lean) = (root.join("tc/bin/lean"), root.join("proxy/bin/lean"));
+        fs::create_dir_all(root.join("tc/lib/lean")).unwrap();
+        fs::create_dir_all(root.join("tc/bin")).unwrap();
+        fs::create_dir_all(root.join("proxy/bin")).unwrap();
+        fs::write(&tc_lean, "lean").unwrap();
+        fs::write(&proxy_lean, "lean").unwrap();
+        let id = |lean: &Path, tc: Option<&str>| zygote_toolchain_identity(lean, tc);
+        let tc_id = id(&tc_lean, Some("leanprover/lean4:v4.36.0"));
+        assert_eq!(
+            tc_id,
+            id(&tc_lean, None),
+            "ELAN_TOOLCHAIN cannot change a toolchain `lean`"
+        );
+        assert_ne!(
+            tc_id,
+            id(&proxy_lean, Some("leanprover/lean4:v4.36.0")),
+            "lean path"
+        );
+        assert_ne!(
+            id(&proxy_lean, Some("leanprover/lean4:v4.36.0")),
+            id(&proxy_lean, Some("leanprover/lean4:v4.37.0")),
+            "a proxy `lean` must key the toolchain it selects"
+        );
+        let mut seen = std::collections::HashSet::from([tc_id]);
+        let lib = root.join("tc/lib/lean");
+        for (file, content) in [
+            (tc_lean.clone(), "lean rebuilt in place"),
+            (root.join("tc/bin/leanc"), "leanc"),
+            (root.join("tc/bin/leanc"), "leanc rebuilt"),
+            (lib.join("libleanshared.so"), "shared"),
+            (lib.join("libleanshared_1.so"), "shared part"),
+            (lib.join("libLake_shared.so"), "lake"),
+            (lib.join("libLake_shared.so"), "lake rebuilt"),
+        ] {
+            fs::write(&file, content).unwrap();
+            assert!(
+                seen.insert(id(&tc_lean, None)),
+                "{} must change the toolchain identity",
+                file.display()
+            );
+        }
+        fs::write(lib.join("Unrelated.olean"), "olean").unwrap();
+        assert!(
+            !seen.insert(id(&tc_lean, None)),
+            "other toolchain files are not stamped"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A toolchain whose `lean`/`leanc` are shell scripts: `lean` writes the files it is asked
+    /// for, `leanc` writes objects, and on link appends a line (and its environment) to
+    /// `links.log`, fails while `fail` exists, and writes a script worker.
+    fn fake_toolchain(root: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = root.join("tc/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(root.join("tc/lib/lean")).unwrap();
+        let args = "out=; c=; prev=\nfor a in \"$@\"; do\n  case \"$prev\" in -o) out=$a;; -c) c=$a;; esac\n  prev=$a\ndone\n";
+        let lean = format!("#!/bin/sh\n{args}[ -n \"$out\" ] && : > \"$out\"\n: > \"$c\"\n");
+        let r = root.display();
+        let leanc = format!(
+            "#!/bin/sh\n{args}if [ -n \"$c\" ]; then : > \"$out\"; exit 0; fi\n\
+             sleep 1\necho link >> '{r}/links.log'\n/usr/bin/env > '{r}/link.env'\n\
+             [ -e '{r}/fail' ] && {{ echo 'fake link failure' >&2; exit 1; }}\n\
+             printf '#!/bin/sh\\necho worker\\n' > \"$out\"\n"
+        );
+        for (name, script) in [
+            ("lean", lean.as_str()),
+            ("leanc", leanc.as_str()),
+            ("lake", "#!/bin/sh\n"),
+        ] {
+            fs::write(bin.join(name), script).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin.join("lean").canonicalize().unwrap()
+    }
+
+    fn link_count(root: &Path) -> usize {
+        fs::read_to_string(root.join("links.log")).map_or(0, |s| s.lines().count())
+    }
+
+    fn fake_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "zygote_fake_tc_{tag}_{}_{}",
+            std::process::id(),
+            next_tmp_id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_identity_tracks_elan_default_and_floating_channel() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fake_root("proxy");
+        let proxy = root.join(".elan/bin/lean");
+        fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+        fs::write(&proxy, r#"#!/bin/sh
+[ "$1" = --print-prefix ] || exit 1
+cat "${0%/*}/${ELAN_TOOLCHAIN:-default}"
+"#).unwrap();
+        fs::set_permissions(&proxy, fs::Permissions::from_mode(0o700)).unwrap();
+        let a = fake_toolchain(&root.join("a"));
+        let b = fake_toolchain(&root.join("b"));
+        for selection in [None, Some("stable"), Some("nightly")] {
+            let file = proxy.with_file_name(selection.unwrap_or("default"));
+            for lean in [&a, &b] {
+                fs::write(&file, lean.parent().unwrap().parent().unwrap().as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(zygote_toolchain_identity(&proxy, selection), zygote_toolchain_identity(lean, None));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_prewarm_reaps_detached_child() {
+        let pid = spawn_and_reap_prewarm(Command::new("/bin/true")).unwrap() as libc::pid_t;
+        let start = std::time::Instant::now();
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(start.elapsed().as_secs() < 5, "prewarm child still present");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    fn cleanup_fake(root: &Path, lean: &Path) {
+        let bin_name = worker_bin_name(lean, &std::collections::HashMap::new());
+        if let Some(shared) = private_shared_zygote_dir() {
+            remove_sealed(&shared.join(&bin_name));
+        }
+        let lock = zygote_build_lock_path(&root.join("store/fastcheck_bins"), &bin_name);
+        let _ = fs::remove_file(lock.with_file_name(format!(".{bin_name}.failed")));
+        let _ = fs::remove_file(lock);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Only the allowlisted environment reaches the compilers, whatever the caller's map or
+    /// this process's environment holds.
+    #[test]
+    #[cfg(unix)]
+    fn zygote_compile_env_is_an_allowlist() {
+        let root = fake_root("env");
+        let lean = fake_toolchain(&root);
+        let hostile = std::collections::HashMap::from([
+            ("CCC_OVERRIDE_OPTIONS".to_string(), "#^-O0".to_string()),
+            ("LEAN_CC".to_string(), "/evil/cc".to_string()),
+            ("LEAN_PATH".to_string(), "/evil/oleans".to_string()),
+            ("CPATH".to_string(), "/evil/include".to_string()),
+        ]);
+        let env = zygote_compile_env(&lean, &hostile, Some(&root));
+        let out = zygote_compile_command(Path::new("/usr/bin/env"), &root, &env)
+            .output()
+            .unwrap();
+        let seen: std::collections::HashMap<String, String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let allowed = ["PATH", "HOME", "TMPDIR", "LEAN_PATH", "LEAN_SYSROOT"];
+        for name in seen.keys() {
+            assert!(
+                allowed.contains(&name.as_str()),
+                "{name} reached the compiler"
+            );
+        }
+        let tc = root.join("tc").canonicalize().unwrap();
+        assert_eq!(seen["LEAN_SYSROOT"], tc.display().to_string());
+        assert_eq!(
+            seen["LEAN_PATH"],
+            format!("{}:{}/lib/lean", root.display(), tc.display())
+        );
+        assert!(seen["PATH"].starts_with(&format!("{}/bin:", tc.display())));
+        let inherited = std::env::vars().find(|(k, _)| !allowed.contains(&k.as_str()));
+        if let Some((name, _)) = inherited {
+            assert!(
+                !seen.contains_key(&name),
+                "inherited {name} reached the compiler"
+            );
+        }
+        // The real build path: the link step of an actual (fake-toolchain) build.
+        let store = root.join("store");
+        ensure_zygote_binary_at(&store, &lean, &hostile).unwrap();
+        let link_env = fs::read_to_string(root.join("link.env")).unwrap();
+        for line in link_env.lines() {
+            let name = line.split_once('=').map_or(line, |(k, _)| k);
+            assert!(
+                allowed.contains(&name) || ["PWD", "SHLVL", "_", "OLDPWD"].contains(&name),
+                "{name} reached the link step"
+            );
+        }
+        cleanup_fake(&root, &lean);
+    }
+
+    /// Concurrent callers wait for one build; the result is sealed, shows as built, and a
+    /// binary that no longer matches its seal is rebuilt (once) instead of executed.
+    #[test]
+    #[cfg(unix)]
+    fn zygote_ensure_builds_once_seals_and_rebuilds_corrupt_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fake_root("once");
+        let lean = fake_toolchain(&root);
+        let store = root.join("store");
+        let env = std::collections::HashMap::new();
+        assert_eq!(worker_status_at(&store, &lean, &env), WorkerStatus::Missing);
+        let lock_path =
+            zygote_build_lock_path(&store.join("fastcheck_bins"), &worker_bin_name(&lean, &env));
+        {
+            let _held = crate::shm_cache::acquire_flock(&lock_path, true, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                worker_status_at(&store, &lean, &env),
+                WorkerStatus::Building
+            );
+        }
+        let bins: Vec<PathBuf> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| s.spawn(|| ensure_zygote_binary_at(&store, &lean, &env).unwrap()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            link_count(&root),
+            1,
+            "two concurrent callers must share one compile"
+        );
+        assert_eq!(bins[0], bins[1]);
+        assert!(sealed_worker_ok(&bins[0]));
+        // The seal's mode is fixed, not left to the umask (002 would make it group-writable).
+        let seal_mode = fs::metadata(worker_seal_path(&bins[0]))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(seal_mode & 0o777, 0o600);
+        assert_eq!(worker_status_at(&store, &lean, &env), WorkerStatus::Built);
+        assert_eq!(
+            ensure_zygote_binary_at(&store, &lean, &env).unwrap(),
+            bins[0]
+        );
+        assert_eq!(link_count(&root), 1, "a sealed binary is reused");
+
+        // Truncated in place (e.g. by a crash): no longer sealed, so rebuilt rather than run.
+        // The shared copy is dropped too, else it would be (correctly) reused.
+        if let Some(shared) = private_shared_zygote_dir() {
+            remove_sealed(&shared.join(worker_bin_name(&lean, &env)));
+        }
+        fs::write(&bins[0], "#!/bin/sh\n").unwrap();
+        assert!(!sealed_worker_ok(&bins[0]));
+        assert_eq!(
+            ensure_zygote_binary_at(&store, &lean, &env).unwrap(),
+            bins[0]
+        );
+        assert_eq!(link_count(&root), 2);
+        assert!(sealed_worker_ok(&bins[0]));
+        cleanup_fake(&root, &lean);
+    }
+
+    /// A failed build is reported to every caller and not compiled again by this process.
+    #[test]
+    #[cfg(unix)]
+    fn zygote_failed_build_is_remembered_for_the_process() {
+        let root = fake_root("fail");
+        let lean = fake_toolchain(&root);
+        let store = root.join("store");
+        let env = std::collections::HashMap::new();
+        fs::write(root.join("fail"), "").unwrap();
+        let first = ensure_zygote_binary_at(&store, &lean, &env).unwrap_err();
+        assert!(
+            format!("{first:#}").contains("fake link failure"),
+            "{first:#}"
+        );
+        fs::remove_file(root.join("fail")).unwrap();
+        let again = ensure_zygote_binary_at(&store, &lean, &env).unwrap_err();
+        assert!(
+            format!("{again:#}").contains("fake link failure"),
+            "{again:#}"
+        );
+        assert_eq!(
+            link_count(&root),
+            1,
+            "a failed build is not retried in-process"
+        );
+        let build = start_worker_build((store.clone(), lean.clone(), env.clone())).unwrap();
+        let outcome = build.outcome.lock().unwrap();
+        let outcome = build.done.wait_while(outcome, |o| o.is_none()).unwrap();
+        assert!(
+            matches!(&*outcome, Some(Err(e)) if e.contains("fake link failure")),
+            "waiters get the stored failure: {outcome:?}"
+        );
+        assert_eq!(link_count(&root), 1);
+        // The note names the cleared environment, for `leanc` wrappers that need more.
+        assert!(
+            format!("{first:#}").contains("cleared environment"),
+            "{first:#}"
+        );
+
+        // A sealed worker that appears meanwhile (built by another process) is used at once,
+        // despite the remembered failure.
+        let bin_name = worker_bin_name(&lean, &env);
+        let cached = store.join("fastcheck_bins").join(&bin_name);
+        install_test_worker(&cached, "#!/bin/sh\necho worker\n");
+        assert_eq!(
+            ensure_zygote_binary_at(&store, &lean, &env).unwrap(),
+            cached
+        );
+        assert_eq!(link_count(&root), 1);
+
+        // A remembered failure expires: the next request builds again.
+        remove_sealed(&cached);
+        let expired = std::time::Instant::now()
+            .checked_sub(FAILED_BUILD_RETRY_AFTER + std::time::Duration::from_secs(1));
+        if let Some(at) = expired {
+            FAILED_WORKER_BUILDS
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .for_each(|f| {
+                    if f.0 == bin_name {
+                        f.2 = at;
+                    }
+                });
+            assert!(failed_worker_build(&bin_name).is_none());
+            ensure_zygote_binary_at(&store, &lean, &env).unwrap();
+            assert_eq!(link_count(&root), 2, "the expired failure is retried once");
+        }
+        cleanup_fake(&root, &lean);
     }
 
     /// S3b-E: the embedded manifest is the exact `lean -c` compile list. Compiling it from a

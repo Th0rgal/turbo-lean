@@ -1966,6 +1966,14 @@ fn test_active_check_staging_writer_protected_against_store_local_gc_and_shm_spi
             std::os::unix::fs::symlink(&src_sub, tc_root.join(sub))?;
         }
     }
+    // leanc resolves its bundled compiler and linker under LEAN_SYSROOT, which
+    // the worker build pins to this fixture even when leanc itself is a wrapper.
+    for tool in ["clang", "ld.lld"] {
+        let src = real_prefix.join("bin").join(tool);
+        if src.is_file() {
+            std::os::unix::fs::symlink(src, bin_dir.join(tool))?;
+        }
+    }
     for sib in ["lake", "leanc"] {
         let real_sib = real_prefix.join("bin").join(sib);
         let sp = bin_dir.join(sib);
