@@ -608,6 +608,12 @@ pub(crate) struct ClosureSnapshot {
     pub(super) materialize_changed: bool,
     /// Materialization was refused before writing (low disk space): the actionable reason.
     pub(crate) materialize_error: Option<String>,
+    /// Shared `lock_blob_links` lease, held from before the first read for as long as this
+    /// snapshot lives when its live closure resolves to files that share an inode with blobs
+    /// (a search path through another snapshot, e.g. the CoW pool's base): a link or unlink
+    /// of such an inode would move the `ctime` that `rebind` checks. Never read.
+    #[allow(dead_code)]
+    pub(super) live_links_lease: Option<LinksLock>,
 }
 
 /// A verified, immutable copy of a closure's non-toolchain `.olean`s and companions.
@@ -911,10 +917,12 @@ impl ClosureSnapshot {
         toolchain_lib: Option<&Path>,
         mut epoch: Option<&mut EpochAuditClosure>,
     ) -> Self {
+        let search_dirs = split_lean_path(lean_path);
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut live_links_lease = live_closure_links_lease(&search_dirs);
         let taken_at_ns = wall_clock_ns();
         let canon_tc = toolchain_lib.and_then(|p| fs::canonicalize(p).ok());
         let tc_ref = canon_tc.as_deref().or(toolchain_lib);
-        let search_dirs = split_lean_path(lean_path);
         let use_epoch = epoch.is_some() && !has_active_digest_test_hook();
         let root_is_module = imports_csv.split(',').any(|m| m.trim() == "__MODULE__");
         let mut entries = std::collections::BTreeMap::new();
@@ -1053,6 +1061,19 @@ impl ClosureSnapshot {
             }
         }
 
+        // Only a live file that shares its inode can have its `ctime` moved by a blob link.
+        #[cfg(unix)]
+        if live_links_lease.is_some() {
+            use std::os::unix::fs::MetadataExt;
+            let shared = entries
+                .values()
+                .flatten()
+                .any(|(p, _)| fs::metadata(p).map_or(true, |m| m.nlink() > 1));
+            if !shared {
+                live_links_lease = None;
+            }
+        }
+
         // Per device, a fence strictly newer than every recorded `ctime`: `ctime` comes from a
         // coarse clock, so a file written just before the snapshot may share the probe's tick
         // (then a same-tick rewrite would keep its tuple); re-probe briefly until it does not.
@@ -1164,6 +1185,7 @@ impl ClosureSnapshot {
             materialized: None,
             materialize_changed: false,
             materialize_error: None,
+            live_links_lease,
         }
     }
 
@@ -1200,10 +1222,11 @@ impl ClosureSnapshot {
         }
     }
 
-    /// Drop the shared `lock_blob_links` lease of a snapshot whose `binding` is never read
-    /// again (a long-lived CoW base entry), so it does not keep later snapshots from linking
-    /// blobs. Its bytes stay immutable: a link only moves an inode's `ctime`.
+    /// Drop the shared `lock_blob_links` leases of a snapshot whose `binding` and `rebind` are
+    /// never read again (a long-lived CoW base entry), so it does not keep later snapshots from
+    /// linking blobs. Its bytes stay immutable: a link only moves an inode's `ctime`.
     pub(super) fn release_links_lease(&mut self) {
+        self.live_links_lease = None;
         if let Some(m) = self.materialized.as_mut() {
             m.links_lease = None;
         }
@@ -2197,6 +2220,21 @@ pub(super) fn lock_blob_links(blobs: &Path, exclusive: bool) -> Option<LinksLock
         let _ = (blobs, exclusive);
         None
     }
+}
+
+/// The shared `lock_blob_links` lease for a closure about to be read through `search_dirs`, if
+/// one of them lies in the snapshot realm (whose files may be links of blobs). Taken before
+/// the first read, it keeps any run from linking a blob, so moving a `ctime` the closure
+/// records, until it is dropped: such a run, the closure's own materialization included,
+/// clones or copies instead.
+fn live_closure_links_lease(search_dirs: &[&Path]) -> Option<LinksLock> {
+    let root = closure_snapshot_root();
+    let realm = fs::canonicalize(&root).ok()?;
+    search_dirs
+        .iter()
+        .any(|d| fs::canonicalize(d).is_ok_and(|c| c.starts_with(&realm)))
+        .then(|| lock_blob_links(&root.join(CLOSURE_BLOB_DIR), false))
+        .flatten()
 }
 
 /// Move a snapshot that failed verification out of the way without unlinking anything (its

@@ -9892,6 +9892,106 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
     }
 
+    /// The CoW pool audits a delta overlay through its base entry's snapshot, whose files may
+    /// be links of blobs: materializing that closure must not link those inodes between `take`
+    /// and `rebind` (moving the live `ctime`), or the audit fails closed on unchanged bytes.
+    #[cfg(unix)]
+    #[test]
+    fn test_closure_through_linked_snapshot_rebinds_after_its_own_materialization() {
+        use std::os::unix::fs::MetadataExt;
+
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ResetCacheBase;
+        impl Drop for ResetCacheBase {
+            fn drop(&mut self) {
+                TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetCacheBase;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_snap_through_snap_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cache_base = tmp_dir.join("cache_base");
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| *c.borrow_mut() = Some(cache_base.clone()));
+
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(proj.join("Sw")).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"sw_snap\"\ndefaultTargets = [\"Sw\"]\n[[lean_lib]]\nname = \"Sw\"\nroots = [\"Sw.Base\"]\n",
+        )
+        .unwrap();
+        fs::write(proj.join("Sw/Base.lean"), "theorem t_base : True := trivial\n").unwrap();
+        // Its own package: Lean resolves a module in the first search dir holding its package.
+        fs::write(
+            proj.join("Top.lean"),
+            "import Sw.Base\ntheorem t_top : True := t_base\n",
+        )
+        .unwrap();
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        };
+        let ld = build_auditor_bootstrap_env(&cfg)
+            .get("LD_LIBRARY_PATH")
+            .cloned()
+            .unwrap_or_default();
+        let compile_mod = |src: &str, out_path: &Path, lp: &str| {
+            fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+            let out = Command::new(&cfg.lean_bin)
+                .current_dir(&proj)
+                .arg("-R")
+                .arg(&proj)
+                .arg("-o")
+                .arg(out_path)
+                .arg(proj.join(src))
+                .env("LEAN_PATH", lp)
+                .env("LD_LIBRARY_PATH", &ld)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "lean compile {src} failed: {out:?}");
+        };
+        let tc = cfg.toolchain_lib_lean.clone();
+        compile_mod(
+            "Sw/Base.lean",
+            &proj.join(".lake/build/lib/lean/Sw/Base.olean"),
+            &tc.to_string_lossy(),
+        );
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        let overlay = tmp_dir.join("overlay");
+        compile_mod("Top.lean", &overlay.join("Top.olean"), &lean_path_env);
+
+        // The CoW base entry: a snapshot of the base closure that releases its lease.
+        let mut base = ClosureSnapshot::take("Sw.Base", &lean_path_env, Some(&tc));
+        base.materialize(Some(&tc));
+        let base_dir = &base.materialized.as_ref().expect("base snapshot").dir;
+        let base_file = base_dir.join("Sw/Base.olean");
+        base.release_links_lease();
+        let links_before = fs::metadata(&base_file).unwrap().nlink();
+        let overlay_lp = format!("{}:{}", overlay.display(), base.worker_lean_path());
+
+        let mut delta = ClosureSnapshot::take("Top", &overlay_lp, Some(&tc));
+        assert!(delta.complete);
+        delta.materialize(Some(&tc));
+        assert!(delta.materialized.is_some(), "delta closure snapshot");
+        let links_after = fs::metadata(&base_file).unwrap().nlink();
+        let rebound = delta.rebind();
+        drop((delta, base));
+        purge_snapshot_dir(&closure_snapshot_root());
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert_eq!(
+            links_after, links_before,
+            "materializing a closure linked an inode its live search path resolves to"
+        );
+        assert_eq!(rebound, ClosureBinding::Bound);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_cold_turbo_lean_home_audit_does_not_self_invalidate_snapshot_binding() {
