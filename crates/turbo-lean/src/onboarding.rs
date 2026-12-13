@@ -704,7 +704,8 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
             Some(
                 "Ubuntu: sudo add-apt-repository ppa:git-core/ppa && sudo apt install git; macOS: brew install git, then mkdir -p ~/.local/libexec && cp -L \"$(brew --prefix)/bin/git\" ~/.local/libexec/git and export \
                  TURBO_LEAN_GIT=~/.local/libexec/git, then run `turbo-lean setup` (Homebrew's own tree is a git checkout and is refused; copy again after `brew upgrade git`); \
-                 or export TURBO_LEAN_GIT=/abs/path/to/git (outside any checkout)",
+                 without sudo, build git into $HOME (docs/AGENT_ONBOARDING.md#git-requirement) and export TURBO_LEAN_GIT; \
+                 or export TURBO_LEAN_GIT=/abs/path/to/git (outside any checkout), then rerun `turbo-lean setup`",
             ),
         ),
     });
@@ -774,7 +775,11 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
                 "registered with a different binary or arguments".to_string(),
                 Some(setup.as_str()),
             ),
-            (Ok(None), ..) => (Status::Warn, "not registered".to_string(), Some(setup.as_str())),
+            (Ok(None), ..) => (
+                Status::Warn,
+                format!("not registered (only needed if you use {} here)", agent.name()),
+                Some(setup.as_str()),
+            ),
             (Err(e), ..) => (Status::Warn, format!("cannot read config: {e:#}"), Some(setup.as_str())),
         };
         checks.push(Check::new(

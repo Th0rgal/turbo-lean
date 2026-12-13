@@ -100,9 +100,52 @@ On an idle machine, the cold first check is dominated by compiling the worker on
 | B: extra disk | – | < 100 MB |
 | Human interventions | 0 | 0 |
 
-## Phase 1: after P0
+## Phase 1: after P0 (binary `a7861916`, measured 2026-12-13)
 
-_Not run yet._
+**Binary:** commit `a7861916`, which contains every P0 item:
+- T0: benchmark script
+- T1: prebuilt binaries + `install.sh`
+- T2: `setup` / `doctor` / agent docs
+- T3: proof worker keyed on its own inputs, built in the background by `setup`
+- T4: actionable host-effect trust error
+- T7: macOS binary
+- T8: CI gate
+
+It does not contain the P1 items: T5 (warm Mathlib checks) and T6 (closure links). It was installed by `install.sh` from a fork test release.
+
+**Simulated users:** coding agents (Sonnet), given the Phase 0 prompts with three harness-only substitutions:
+- the docs and installer come from the unmerged fork at that commit;
+- user-level actions only, no sudo;
+- every command runs over SSH, about 1 s per call, which is not subtracted.
+
+**Machines:** idle Boat VMs, 8 vCPU / 16 GB, Ubuntu 24.04, system git 2.43, load below 1.3. A ran on one VM, B on another. Phase 0 ran on a host with load 20–50, so part of the gain on compute-bound steps is the quieter machine. The large items (building from source, failing timeouts, guessed steps) are removed outright, not made faster.
+
+| Metric | A, Phase 0 | A, Phase 1 | B, Phase 0 | B, Phase 1 |
+|---|---|---|---|---|
+| **Time to first verified proof** | **1,366.6 s** | **44 s** | **2,576 s** | **357 s** |
+| Install | 1,105.4 s (`cargo install`) | 2.3 s (prebuilt) | 1,117 s (`cargo install`) | 2 s (prebuilt) |
+| Configure (`doctor`, `setup`, trust) | guessed | 2.7 s | guessed | about 8 s, including pasting the printed trust snippet |
+| Git >= 2.46 | ran degraded | optional; 15.6 s user-level source build | 99 s source build | about 20 s user-level source build |
+| Proof worker | 96.6 s, inside the first check | about 18 s wait (build started by `setup`) | inside a 435 s timeout | not limiting |
+| First check | 96.6 s | 14.0 s, including the worker wait | 599 s (two failures, a timeout, then 122 s) | 14 s refusal printing the trust snippet, then 246 s cold check (one-time kernel replay of the Mathlib closure) |
+| `hydrate-traces` | – | – | 593 s | not needed |
+| Warm re-check | 0.31 s | 0.05 s (git 2.47) / 0.20 s (git 2.43) | 44.9–56.7 s | 22.1–24.0 s (CLI), 38.7 s (MCP) |
+| Re-check after editing one tactic | 1.3–1.9 s | 0.07–0.12 s (git 2.47) / 0.63–0.95 s (git 2.43) | 53.7 s (CLI), 139–152 s (MCP) | 21.9–22.9 s (CLI), 57.9 s (MCP) |
+| Cold MCP `turbo_check_decl` | – | – | timed out | 181.8 s, one call, no client timeout |
+| Peak memory during a check | – | – | about 2.1 GB | 1.93 GB |
+| Extra disk | 8.4 MB | – | 3.1 GB | 3.1 GB |
+| Human interventions or guesses | 2 | 0 | 5 | 0 |
+
+**Against the targets:**
+- **A:** the after-P0 target of about 50 s on the first setup is met at 44 s, and the re-check after an edit dropped from about 1.5 s to 0.1 s. No human intervention.
+- **B:** the after-P0 target of about 2 min is missed at 357 s. 246 s of it is the one-time kernel replay of the Mathlib closure, which is paid once per machine and Mathlib version; plan v2's estimate left the replay out. No human intervention: the trust snippet was pasted as printed, and git was built at user level.
+- **Still open for P1:** B's warm re-check and re-check after an edit (about 20 s per call: a fixed `import_refresh` of about 19.6 s, then about 18 s more per MCP call), and the 3.1 GB closure copy.
+
+**Doc gaps both users hit (fixed after this run):**
+- The docs offered only `sudo` remedies for git >= 2.46, and no user-level recipe.
+- They didn't say that Codex has no project scope.
+- The README didn't say to rerun `setup` after exporting `TURBO_LEAN_GIT`.
+- `doctor` warned about an unregistered Codex after a correct Claude-only setup.
 
 ## Phase 2: after P1
 
