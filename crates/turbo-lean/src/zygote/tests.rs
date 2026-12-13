@@ -10165,6 +10165,57 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn test_zygote_lru_preserves_warm_clone_master() {
+        if run_in_isolated_child(
+            "test_zygote_lru_preserves_warm_clone_master",
+            "TURBO_LEAN_TEST_WARM_MASTER_CHILD",
+        ) {
+            return;
+        }
+        let (dir, store, env, lean) = open_test_zygote_env("warm_master").expect("Lean toolchain");
+        let eval = |src: &str| {
+            let reply = eval_with_zygote_pool(&store, "leanprover/lean4:v4.36.0",
+                &env["LEAN_PATH"], &env, &lean, src, false).unwrap();
+            assert!(reply.ok, "{:?}", reply.errors);
+            reply
+        };
+        let prefix = "def seven := 7\n";
+        eval(&format!("{prefix}theorem first : seven = 7 := rfl\n"));
+        let (master, clone) = {
+            let pool = ZYGOTE_POOL.get().unwrap().lock().unwrap();
+            let worker = pool.values().flatten().next().unwrap();
+            (worker._master.as_ref().expect("fork master").pid, worker.pid())
+        };
+        eval("import Lean\ntheorem unrelated : True := trivial\n");
+        let path = crate::shm_cache::staging_shm_dir().join("zygote_lru_registry.json");
+        let read = || serde_json::from_slice::<Vec<ZygoteLruEntry>>(&fs::read(&path).unwrap()).unwrap();
+        let mut entries = read();
+        assert!(entries.len() > 2);
+        let unrelated = entries.iter().find(|e| e.pid != master && e.pid != clone).unwrap().pid;
+        for entry in &mut entries {
+            let age = if entry.pid == master { 30_000 } else { 20_000 };
+            entry.last_used_ms = entry.last_used_ms.saturating_sub(age);
+        }
+        fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+        let _limit = EnvVarGuard::set("TURBO_LEAN_MAX_ZYGOTE_PROCESSES", "2");
+        govern_machine_wide_zygote_rss(clone, measure_process_rss_mb(clone));
+        let kept = read();
+        assert!(kept.iter().any(|e| e.pid == master), "warm clone lost its master");
+        assert!(kept.iter().any(|e| e.pid == clone));
+        assert_eq!(kept.len(), 2, "unrelated idle workers must still be evicted");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while owned_process_alive(unrelated) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!owned_process_alive(unrelated));
+        assert!(owned_process_alive(master) && owned_process_alive(clone));
+        let warm = eval(&format!("{prefix}theorem second : seven = 7 := rfl\n"));
+        assert!(warm.env_cache_hit && warm.prefix_cache_hit && warm.prefix_us == 0);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn test_zygote_master_eviction_preserves_checked_out_clone() {
         // The hook below walks the whole process-wide `ZYGOTE_MASTERS` (locking, and unwrapping
         // the poison of, every other test's master) and reads the machine-wide LRU registry in the
