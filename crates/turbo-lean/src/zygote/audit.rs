@@ -495,6 +495,21 @@ pub(crate) fn record_snapshot_modules_in_store(
     live_lean_path_env: &str,
     extra_root_lib: Option<&Path>,
 ) -> Result<()> {
+    snapshot_authority_recorder(store, cfg, snap, live_lean_path_env, extra_root_lib)?(
+        replayed_mods,
+        audited_mods,
+    )
+}
+
+/// Records replay / audit authority for modules verified against `snap`, one batch per call.
+/// Built once per snapshot, so its digest memos serve every batch recorded through it.
+pub(crate) fn snapshot_authority_recorder<'a>(
+    store: &'a TurboStore,
+    cfg: &'a crate::module_builder::ProjectConfig,
+    snap: &'a ClosureSnapshot,
+    live_lean_path_env: &str,
+    extra_root_lib: Option<&Path>,
+) -> Result<impl FnMut(&[String], &[String]) -> Result<()> + 'a> {
     let (snap_lp, _) = ensure_bound_audit_closure(snap, "audit_record_authority")?;
     let parent_snap_lp = snapshot_parent_search_path(snap).unwrap_or(snap_lp);
     let live_batch = crate::module_builder::ReplayLookupBatchCache::new_with_extra_root_lib(
@@ -529,65 +544,57 @@ pub(crate) fn record_snapshot_modules_in_store(
         };
         Ok((snap_olean, live_batch.is_root_module_olean(orig_olean)))
     }
-    for m in replayed_mods {
-        let (snap_olean, binds_policy) =
-            resolve_binds_policy(snap, &mut snap_batch, &live_batch, m)?;
-        let dig = crate::module_builder::compute_replayed_olean_ilean_digest(&snap_olean)
-            .with_context(|| {
-                format!(
-                    "Failed to compute snapshot `.olean`+`.ilean` digest for `{}`",
-                    m
-                )
-            })?;
-        let env_dig = snap_batch
-            .compute_env_digest_with_binds_policy(cfg, &snap_olean, binds_policy)
-            .with_context(|| {
-                format!(
-                    "Failed to compute snapshot transitive import environment digest for `{}`",
-                    m
-                )
-            })?;
-        ensure_bound_audit_closure(snap, "audit_record_replayed_post")?;
-        store.record_kernel_replayed_olean(
-            &dig,
-            &env_dig,
+    let record = move |replayed: &[String], audited: &[String]| -> Result<()> {
+        let mods = replayed.iter().map(|m| (m, false));
+        let mut rows = Vec::with_capacity(replayed.len() + audited.len());
+        for (m, is_audit) in mods.chain(audited.iter().map(|m| (m, true))) {
+            let (snap_olean, binds_policy) =
+                resolve_binds_policy(snap, &mut snap_batch, &live_batch, m)?;
+            let dig = crate::module_builder::compute_replayed_olean_ilean_digest(&snap_olean)
+                .with_context(|| {
+                    format!(
+                        "Failed to compute snapshot `.olean`+`.ilean` digest for `{}`",
+                        m
+                    )
+                })?;
+            let env_dig = snap_batch
+                .compute_env_digest_with_binds_policy(cfg, &snap_olean, binds_policy)
+                .with_context(|| {
+                    format!(
+                        "Failed to compute snapshot transitive import environment digest for `{}`",
+                        m
+                    )
+                })?;
+            rows.push((m, is_audit, dig, env_dig));
+        }
+        // The snapshot is re-checked once per batch, after every digest above was read and
+        // before any row is written: each check re-stats the whole closure, so a check per
+        // module made recording a large cone (Mathlib) quadratic.
+        ensure_bound_audit_closure(snap, "audit_record_post")?;
+        let (version, tc, roots) = (
             ZYGOTE_REPLAY_VERSION,
             &cfg.lean_githash,
-            m,
             live_batch.disallowed_roots(),
-        )?;
-    }
-    for m in audited_mods {
-        let (snap_olean, binds_policy) =
-            resolve_binds_policy(snap, &mut snap_batch, &live_batch, m)?;
-        let dig = crate::module_builder::compute_replayed_olean_ilean_digest(&snap_olean)
-            .with_context(|| {
-                format!(
-                    "Failed to compute snapshot `.olean`+`.ilean` digest for `{}`",
-                    m
-                )
-            })?;
-        let env_dig = snap_batch
-            .compute_env_digest_with_binds_policy(cfg, &snap_olean, binds_policy)
-            .with_context(|| {
-                format!(
-                    "Failed to compute snapshot transitive import environment digest for `{}`",
-                    m
-                )
-            })?;
-        let policy_dig = compute_module_audit_policy_digest(cfg, m);
-        ensure_bound_audit_closure(snap, "audit_record_audited_post")?;
-        store.record_kernel_audited_olean(
-            &dig,
-            &env_dig,
-            ZYGOTE_REPLAY_VERSION,
-            &cfg.lean_githash,
-            &policy_dig,
-            m,
-            live_batch.disallowed_roots(),
-        )?;
-    }
-    Ok(())
+        );
+        for (m, is_audit, dig, env_dig) in rows {
+            if is_audit {
+                let policy_dig = compute_module_audit_policy_digest(cfg, m);
+                store.record_kernel_audited_olean(
+                    &dig,
+                    &env_dig,
+                    version,
+                    tc,
+                    &policy_dig,
+                    m,
+                    roots,
+                )?;
+            } else {
+                store.record_kernel_replayed_olean(&dig, &env_dig, version, tc, m, roots)?;
+            }
+        }
+        Ok(())
+    };
+    Ok(record)
 }
 
 /// Allowlist override env vars honored by `ZygoteWorker.lean` / host audit helpers.
@@ -927,6 +934,7 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
             &snap_binds,
             is_untrusted,
             pinned_fd,
+            None,
         )?;
         true
     } else {
@@ -1168,6 +1176,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
         &[],
         false,
         pinned_fd,
+        None,
     )?;
     let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_replay")?;
     if !sorted_audit.is_empty() {
@@ -1472,6 +1481,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     extra_ro_binds: &[PathBuf],
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
+    mut on_slice_replayed: Option<&mut dyn FnMut(&[String]) -> Result<()>>,
 ) -> Result<()> {
     for m in mod_names {
         anyhow::ensure!(
@@ -1633,6 +1643,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     if parallelism <= 1 {
         for batch in &batches {
             run_replay_slice(batch)?;
+            if let Some(f) = on_slice_replayed.as_mut() {
+                f(batch)?;
+            }
         }
         return Ok(());
     }
@@ -1640,9 +1653,18 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     let _ = ensure_zygote_binary_at(store_root, &cfg.lean_bin, &bootstrap_env)?;
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    let set_err = |e: anyhow::Error| {
+        if let Ok(mut g) = first_err.lock() {
+            g.get_or_insert(e);
+        }
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
     std::thread::scope(|s| {
         for _ in 0..parallelism {
-            s.spawn(|| loop {
+            let (done_tx, run_replay_slice, batches) =
+                (done_tx.clone(), &run_replay_slice, &batches);
+            let (next_idx, first_err, set_err) = (&next_idx, &first_err, &set_err);
+            s.spawn(move || loop {
                 if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
                     break;
                 }
@@ -1651,14 +1673,38 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     break;
                 }
                 if let Err(e) = run_replay_slice(&batches[idx]) {
-                    if let Ok(mut g) = first_err.lock() {
-                        if g.is_none() {
-                            *g = Some(e);
-                        }
-                    }
+                    set_err(e);
                     break;
                 }
+                let _ = done_tx.send(idx);
             });
+        }
+        drop(done_tx);
+        // A panic in the callback below must stop the workers now, not after they drain the
+        // remaining slices (minutes on a cold Mathlib closure) and `scope` re-raises it.
+        struct StopWorkersOnPanic<F: Fn()>(F);
+        impl<F: Fn()> Drop for StopWorkersOnPanic<F> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    (self.0)();
+                }
+            }
+        }
+        let _stop = StopWorkersOnPanic(|| {
+            set_err(anyhow::anyhow!("kernel replay slice recorder panicked"));
+        });
+        // Each slice that replayed successfully is handed to the caller here, on the calling
+        // thread, as soon as it completes (also after another slice failed). After the first
+        // recording error no later slice is recorded: the run already fails.
+        let mut recording_failed = false;
+        for idx in done_rx {
+            if recording_failed {
+                continue;
+            }
+            if let Some(Err(e)) = on_slice_replayed.as_mut().map(|f| f(&batches[idx])) {
+                recording_failed = true;
+                set_err(e);
+            }
         }
     });
     if let Some(e) = first_err.into_inner().unwrap_or(None) {
@@ -1687,6 +1733,9 @@ pub(crate) fn kernel_replay_modules_with_zygote(
     let (snap_lp, _) = ensure_bound_audit_closure(&snap, "kernel_replay_before_replay")?;
     let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
     let parent_snap_lp = snapshot_parent_search_path(&snap).unwrap_or(snap_lp);
+    // Authority is recorded per slice as soon as that slice replayed (each row covers one module
+    // against its own import environment), so an interrupted first replay resumes where it stopped.
+    let mut record = snapshot_authority_recorder(store, cfg, &snap, lean_path_env, None)?;
     kernel_replay_modules_exec_pinned(
         &store.root,
         cfg,
@@ -1695,9 +1744,8 @@ pub(crate) fn kernel_replay_modules_with_zygote(
         &[],
         false,
         pinned_fd,
+        Some(&mut |slice: &[String]| record(slice, &[])),
     )?;
-    let _ = ensure_bound_audit_closure(&snap, "kernel_replay_after_replay")?;
-    record_snapshot_modules_in_store(store, cfg, &snap, &sorted, &[], lean_path_env, None)?;
     ensure_live_closure_matches_snapshot(&snap, "kernel_replay_complete")
 }
 
