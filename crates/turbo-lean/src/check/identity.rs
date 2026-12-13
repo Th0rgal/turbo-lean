@@ -867,6 +867,70 @@ pub(crate) fn confirm_file_decl_identities_with_extra_dirs(
     Ok(out)
 }
 
+/// Locate each lexical header in the original module. A suffix only selects
+/// candidates within a source range. Require one unique, exact Lean identity
+/// per header and retain its kernel type for the independent proof check.
+fn resolve_scope_entries(
+    shards: &[splitter::TheoremShard],
+    entries: &[OleanDeclEntry],
+) -> Result<Vec<ConfirmedDeclIdentity>> {
+    let mut seen = HashSet::new();
+    shards.iter().map(|sh| {
+        let span = (sh.start_line, sh.end_line);
+        let suffix = splitter::host_name_components(&sh.name);
+        let mut candidates = entries.iter().filter(|e| {
+            e.line.is_some_and(|n| (span.0..=span.1).contains(&n))
+                && if sh.name.starts_with("_root_.") {
+                    splitter::canonicalize_lean_name(&e.decl_name) == splitter::canonicalize_lean_name(&sh.name)
+                } else {
+                    splitter::host_name_components(&e.decl_name).ends_with(&suffix)
+                }
+        });
+        let name = &candidates.next().with_context(|| format!(
+            "Missing Lean declaration for {} at lines {}–{}", sh.name, span.0, span.1
+        ))?.decl_name;
+        let id = match_expected_decl_identity(name, entries, Some(span))?;
+        anyhow::ensure!(candidates.next().is_none() && seen.insert(id.decl_name.clone())
+            && !id.kernel_type_hash.is_empty(), "Ambiguous Lean identity for {}", sh.name);
+        Ok(id)
+    }).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_scope_identities(
+    src: &str,
+    shards: &mut [splitter::TheoremShard],
+    project_dir: &Path,
+    file: &Path,
+    is_untrusted: bool,
+    allow_sorry: bool,
+    extra_dirs: &[PathBuf],
+    started: Option<Instant>,
+) -> Result<Vec<ConfirmedDeclIdentity>> {
+    if shards.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start = started.unwrap_or_else(Instant::now);
+    let (mut args, env) = resolve_identity_probe_context(project_dir, file, is_untrusted, extra_dirs)?;
+    if allow_sorry {
+        anyhow::ensure!(!is_untrusted, "Sketch mode is trusted-only");
+        args.push("-DwarningAsError=false".into());
+    }
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        project_dir, &[file.to_path_buf()], Some(src),
+        env.as_ref().and_then(|e| e.get("LEAN_PATH").map(String::as_str)),
+    )?;
+    let entries = compile_and_read_probe_identities(
+        src, project_dir, is_untrusted, &args, env.as_ref(), extra_dirs,
+        1, src.lines().count().max(1), start,
+    )?;
+    let ids = resolve_scope_entries(shards, &entries)?;
+    for (sh, id) in shards.iter_mut().zip(&ids) {
+        sh.qualified_name.clone_from(&id.decl_name);
+    }
+    Ok(ids)
+}
+
 /// Read the theorem names and canonical `statement-v1` kernel type hashes a compiled probe
 /// declares within `[min_line, max_line]` from its isolated `.olean`, in a separate trusted
 /// process (the audited zygote reader, initializers disabled).
@@ -1376,6 +1440,76 @@ pub(crate) fn read_single_isolated_olean(out_dir: &Path, module: &str) -> Result
 #[cfg(test)]
 mod memo_tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_scope_requires_unique_ranged_evidence() -> Result<()> {
+        let split = splitter::split_lean_source("namespace A\ntheorem t : True := trivial\n", &[]);
+        let entry = OleanDeclEntry {
+            decl_name: "B.t".into(),
+            kernel_type_hash: "hash".into(),
+            line: Some(2),
+        };
+        let resolve = |es: &[OleanDeclEntry]| resolve_scope_entries(&split.shards, es);
+        assert_eq!(resolve(std::slice::from_ref(&entry))?[0].decl_name, "B.t");
+        for other in [
+            OleanDeclEntry { decl_name: "C.t".into(), ..entry.clone() },
+            OleanDeclEntry { kernel_type_hash: "other".into(), ..entry.clone() },
+            entry.clone(),
+        ] {
+            assert!(resolve(&[entry.clone(), other]).is_err());
+        }
+        for line in [None, Some(1), Some(4)] {
+            assert!(resolve(&[OleanDeclEntry { line, ..entry.clone() }]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_scope_follows_original_lean_grammar() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = PrivateScratchDir::create(
+            &verified_private_temp_scratch_base()?, "scope_identity",
+        )?;
+        let dir = &scratch.path;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let file = dir.join("Scope.lean");
+        for (command, grammar, expected) in [
+            ("define_pair", "", "outside"),
+            ("define_pair", "\"end\" ident", "A.outside"),
+            ("#pair", "", "outside"),
+            ("#pair", "\"end\" ident", "A.outside"),
+        ] {
+            let src = format!(r#"import Lean
+macro "{command}" n:ident "where" v:num {grammar} : command => `(command| def $n := ($v, $v))
+namespace A
+def x := 0
+{command} Pair where
+  1
+  end A
+theorem outside : True := trivial
+"#);
+            for src in [src.clone(), src.replace("end A\ntheorem", "end A theorem"),
+                src.replace("end A\ntheorem", "end\n    A theorem")] {
+                let mut split = splitter::split_lean_source(&src, &[]);
+                assert!(split.has_ambiguous_scope && !split.eligible_for_sharding);
+                assert_eq!(split.shards.len(), 1);
+                let changed = splitter::split_lean_source(&(src.clone() + "-- changed"), &[]);
+                assert_ne!(split.shards[0].proof_hash, changed.shards[0].proof_hash);
+                assert_eq!(split.interface_hash, changed.interface_hash);
+                fs::write(&file, &src)?;
+                let ids = resolve_scope_identities(&src, &mut split.shards, dir, &file, false, false, &[], None)?;
+                assert_eq!(ids[0].decl_name, expected);
+                assert_eq!(split.shards[0].decl_name(), expected);
+                assert_eq!(splitter::find_decl_shard_index(&split.shards, &format!("_root_.{expected}"))?, Some(0));
+            }
+            let mut split = splitter::split_lean_source(&src, &[]);
+            let bad = src.replace("True := trivial", "False := trivial");
+            fs::write(&file, &bad)?;
+            assert!(resolve_scope_identities(&bad, &mut split.shards, dir, &file, false, false, &[], None).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn extension_command_changes_the_kernel_statement_across_warm_probes() -> Result<()> {

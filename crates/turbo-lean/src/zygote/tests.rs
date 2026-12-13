@@ -2334,6 +2334,15 @@ use super::*;
 
     #[test]
     fn test_zygote_prefix_checkpoint_instant_rollback() {
+        // The pool can reuse a worker for the same import closure across tests.
+        // Start fresh so its 256-request retirement cannot split this sequence.
+        #[cfg(unix)]
+        if run_in_isolated_child(
+            "test_zygote_prefix_checkpoint_instant_rollback",
+            "TURBO_LEAN_TEST_PREFIX_ROLLBACK_CHILD",
+        ) {
+            return;
+        }
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("test") else {
             return;
         };

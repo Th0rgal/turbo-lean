@@ -32,7 +32,7 @@ pub(crate) fn seed_project_theorem_shards_from_splits(
         {
             continue;
         }
-        if split.shards.is_empty() || !split.hygiene.is_clean_for_certification() {
+        if split.has_ambiguous_scope || split.shards.is_empty() || !split.hygiene.is_clean_for_certification() {
             continue;
         }
         let file_lean_args = pkg_cfg_opt

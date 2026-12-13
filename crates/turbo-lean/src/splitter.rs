@@ -1092,6 +1092,9 @@ impl HygieneReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitResult {
+    /// An extension may consume an apparent scope command. Only Lean can
+    /// establish declaration identities and command boundaries in this case.
+    pub has_ambiguous_scope: bool,
     pub eligible_for_sharding: bool,
     pub fallback_reason: Option<String>,
     pub imports_header: String,
@@ -5211,6 +5214,10 @@ fn contains_admit_tactic(line: &str) -> bool {
 }
 
 fn is_top_level_command_start(trimmed: &str) -> bool {
+    is_command_start(trimmed, false)
+}
+
+fn is_command_start(trimmed: &str, require_boundary: bool) -> bool {
     const STARTERS: &[&str] = &[
         "module",
         "import ",
@@ -5303,7 +5310,20 @@ fn is_top_level_command_start(trimmed: &str) -> bool {
         "prefix",
         "postfix",
     ];
-    STARTERS.iter().any(|s| trimmed.starts_with(s))
+    // A directive can extend a built-in spelling (#check_failure, #eval!).
+    // An ordinary keyword can also be the last token on a physical line.
+    if require_boundary && trimmed.strip_prefix('#').is_some_and(|r| r.starts_with(is_lean_id_start)) {
+        return true;
+    }
+    STARTERS.iter().any(|s| {
+        if require_boundary && s.ends_with(' ') {
+            return trimmed.strip_prefix(s.trim_end())
+                .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace));
+        }
+        trimmed.strip_prefix(s).is_some_and(|rest| {
+            !require_boundary || !s.ends_with(is_lean_id_rest) || !rest.starts_with(is_lean_id_rest)
+        })
+    })
         || matches!(
             trimmed.trim_end(),
             "private"
@@ -5466,12 +5486,6 @@ fn is_end_line_start(trimmed_clean: &str) -> bool {
         || base
             .strip_prefix("end")
             .is_some_and(|r| r.starts_with(char::is_whitespace))
-}
-
-fn is_namespace_header_span(trimmed_clean: &str) -> bool {
-    let base = unwrap_scope_line_wrappers(trimmed_clean);
-    base.strip_prefix("namespace")
-        .is_some_and(|r| r.starts_with(char::is_whitespace))
 }
 
 fn strip_section_header_prefix(s: &str) -> Option<&str> {
@@ -5658,7 +5672,7 @@ fn ends_with_unfinished_continuation(clean_chunk: &str) -> bool {
                 || before
                     .chars()
                     .next_back()
-                    .is_some_and(|c| !is_lean_id_rest(c) && c != '»' && c != '.')
+                    .is_some_and(|c| !is_lean_id_rest(c) && c != '»' && c != '.' && c != '#')
             {
                 return true;
             }
@@ -5855,6 +5869,14 @@ fn for_each_lexed_line<'a>(
 /// commands indented inside `section ... end` blocks, and `mutual ... end` blocks without
 /// per-span heap allocations.
 fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
+    parse_command_spans_tracking_scope(src, clean, &mut false)
+}
+
+fn parse_command_spans_tracking_scope<'a>(
+    src: &'a str,
+    clean: &'a str,
+    ambiguous: &mut bool,
+) -> Vec<CmdSpan<'a>> {
     if src.is_empty() || clean.len() != src.len() {
         return Vec::new();
     }
@@ -5864,8 +5886,9 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
     let mut cur_byte_start = 0usize;
     let mut cur_byte_end = 0usize;
     let mut cur_cmd_indent: Option<usize> = None;
+    let mut continued_extension_scope = false;
     let mut mutual_depth = 0usize;
-    let mut scope_depth = 0usize;
+    let mut scopes = Vec::new();
 
     let total_lines = for_each_lexed_line(src, clean, |ll| {
         let line_num = ll.idx + 1;
@@ -5888,7 +5911,7 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
                 &clean[cur_byte_start..ll.effective_start],
             );
         let starts_doc_comment = ll.first_doc_start.is_some()
-            && (indent == 0 || (scope_depth > 0 && at_command_indent) || ll.after_prior_comment);
+            && (indent == 0 || (!scopes.is_empty() && at_command_indent) || ll.after_prior_comment);
 
         if mutual_depth > 0 {
             if at_command_indent || ll.after_prior_comment {
@@ -5921,32 +5944,58 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
         let prev_clean = &clean[cur_byte_start..prev_end];
         let prev_trimmed = prev_clean.trim();
         let prev_unwrapped = unwrap_scope_line_wrappers(prev_trimmed);
-        let prev_is_section_or_ns_header = is_section_header_line(prev_unwrapped)
-            || is_namespace_header_span(prev_trimmed)
-            || is_end_line_start(prev_trimmed);
+        // Preview the same transitions used when committing the span. Only a
+        // pending scope command needs a private copy of the active stack.
+        let mut preview;
+        let (active, effective) = if peel_scope(prev_trimmed, &scopes).is_some() {
+            preview = scopes.clone();
+            (apply_scopes(&mut preview, prev_trimmed, spans.len(), |_| {}), &preview)
+        } else {
+            (prev_trimmed, &scopes)
+        };
+        let prev_is_section_or_ns_header = !prev_trimmed.is_empty() && active.is_empty();
 
         let prev_incomplete_ns = prev_unwrapped == "namespace";
-        let prev_incomplete_section_name = (is_section_header_line(prev_unwrapped)
-            && extract_section_header_name(prev_unwrapped).is_empty()
-            || unwrap_end_line_wrappers(prev_trimmed) == "end")
-            && !trimmed.is_empty()
+        let prev_incomplete_section_name = !at_command_indent
+            && ((is_section_header_line(prev_unwrapped)
+                && extract_section_header_name(prev_unwrapped).is_empty())
+                || unwrap_end_line_wrappers(prev_trimmed) == "end")
             && !starts_doc_comment
-            && !is_top_level_command_start(trimmed)
-            && take_leading_lean_ident(trimmed).is_some();
+            && scope_name_line(trimmed);
 
+        // A scope header is complete even if the next command uses custom
+        // syntax. Keep that command's indented body out of the header span.
+        // A genuine scope command can be indented after a declaration.
+        // Leave quoted and unfinished expressions and custom bodies intact.
+        let scope_candidate = is_indented_scope(
+            effective, trimmed, indent, &clean[ll.line_end_no_cr..],
+        );
+        let extension_scope = scope_candidate && has_extension_head(active);
+        if extension_scope {
+            *ambiguous = true;
+        }
+        // Preserve the header of a command sharing a line with an
+        // extension's apparent scope marker, even at field indentation.
+        let shared = extension_scope && (peel_scope(trimmed, effective)
+            .is_some_and(|(_, tail)| !tail.is_empty())
+            || (matches!(trimmed, "namespace" | "end") || strip_section_header_prefix(trimmed) == Some(""))
+                && continued_scope_name(&clean[ll.line_end_no_cr..], indent)
+                    .and_then(take_leading_lean_ident).is_some_and(|(_, tail)| !tail.trim().is_empty()));
+        let indented_scope = !at_command_indent && scope_candidate
+            && (shared || can_precede_indented_scope(active, indent));
         let can_start_at_indent = (at_command_indent
-            || post_comment_split
-            || (scope_depth > 0 && prev_is_section_or_ns_header))
+            || post_comment_split || indented_scope || prev_is_section_or_ns_header)
             && !prev_incomplete_ns
             && !prev_incomplete_section_name;
 
         if line_num > 1
             && can_start_at_indent
             && (starts_doc_comment || (!trimmed.is_empty()
-                && (is_top_level_command_start(trimmed)
+                && (prev_is_section_or_ns_header || is_top_level_command_start(trimmed)
                     || (at_command_indent && starts_extension_command(trimmed, prev_clean)))))
             && !is_incomplete_prefix_only_span(prev_orig, prev_clean)
         {
+            update_scope_stack_with_idx(&mut scopes, prev_orig, spans.len());
             spans.push(CmdSpan {
                 start_line: cur_start_line,
                 end_line: prev_end_line,
@@ -5958,29 +6007,26 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
             cur_cmd_indent = None;
         }
 
-        if !trimmed.is_empty() && cur_cmd_indent.is_none() {
-            cur_cmd_indent = Some(if ll.after_prior_comment && scope_depth == 0 {
+        let scope_name_pending = continued_extension_scope;
+        let embedded_scope = extension_scope && cur_start_line != line_num;
+        let scope_head = unwrap_scope_line_wrappers(trimmed);
+        continued_extension_scope = embedded_scope
+            && (matches!(scope_head, "namespace" | "end") || strip_section_header_prefix(scope_head) == Some(""))
+            && continued_scope_name(&clean[ll.line_end_no_cr..], indent).is_some();
+        if embedded_scope || scope_name_pending {
+            // The next Lean command may be further indented, including
+            // after a qualified name on the following line.
+            cur_cmd_indent = None;
+        } else if !trimmed.is_empty() && cur_cmd_indent.is_none() {
+            cur_cmd_indent = Some(if ll.after_prior_comment && scopes.is_empty() {
                 0
             } else {
                 indent
             });
         }
 
-        let cur_span_clean = &clean[cur_byte_start..ll.line_end_no_cr];
-        let cur_span_unwrapped = unwrap_scope_line_wrappers(cur_span_clean.trim());
-        if prev_incomplete_ns && is_namespace_header_span(cur_span_unwrapped) {
-            scope_depth += 1;
-        } else if can_start_at_indent {
-            if is_section_header_line(unwrap_scope_line_wrappers(trimmed))
-                || is_section_header_line(cur_span_unwrapped)
-                || is_namespace_header_span(trimmed)
-            {
-                scope_depth += 1;
-            } else if is_end_line_start(trimmed) && scope_depth > 0 {
-                scope_depth -= 1;
-            } else if is_mutual_line_start(trimmed) {
-                mutual_depth = 1;
-            }
+        if can_start_at_indent && is_mutual_line_start(trimmed) {
+            mutual_depth = 1;
         }
 
         cur_byte_end = ll.line_end_no_cr;
@@ -7434,83 +7480,174 @@ fn compute_cone_env_hash_for_theorem(
     hasher.finalize().to_hex().to_string()
 }
 
+// A command name from an optional library can be a plain identifier
+// when that library is absent. Never consume a core modifier as a name.
+fn scope_followed_by_command(text: &str) -> bool {
+    is_command_start(text, true) && take_leading_lean_ident(text).is_none_or(|(name, tail)| {
+        is_lean_keyword_or_builtin(name)
+            || matches!(name, "public" | "meta" | "nonrec" | "deriving" | "module" | "import"
+                | "export" | "include" | "omit" | "example" | "initialize" | "builtin_initialize"
+                | "syntax" | "macro" | "macro_rules" | "elab" | "elab_rules" | "run_cmd"
+                | "notation" | "infix" | "prefix" | "postfix")
+            || (!tail.trim().is_empty() && !is_command_start(tail.trim_start(), true))
+    })
+}
+
 fn extract_section_header_name(trimmed: &str) -> String {
     strip_section_header_prefix(trimmed)
+        .filter(|rest| !scope_followed_by_command(rest))
         .and_then(take_leading_lean_ident)
         .map(|(n, _)| n.to_string())
         .unwrap_or_default()
+}
+
+fn can_precede_indented_scope(prev: &str, indent: usize) -> bool {
+    let head = strip_decl_and_in_prefixes(unwrap_scope_line_wrappers(prev));
+    if has_unbalanced_delimiters(prev) {
+        return false;
+    }
+    if !is_command_start(head, true) {
+        // A scope at the indentation of an extension's fields can belong
+        // to the DSL. Require a dedent from every nonempty body line.
+        let mut lines = head.lines();
+        if !lines.next().is_some_and(extension_command_head) {
+            return false;
+        }
+        let body_indent = lines.filter(|line| !line.trim().is_empty())
+            .map(|line| line.len() - line.trim_start().len()).min();
+        return body_indent.is_some_and(|base| indent < base)
+            && !ends_with_unfinished_continuation(head);
+    }
+    // Empty constructor and field lists are complete declarations.
+    !ends_with_unfinished_continuation(head)
+        || ((head.ends_with("where") || head.ends_with(":=")) && ["inductive", "coinductive", "structure", "class"]
+            .iter().any(|kw| head.strip_prefix(kw).is_some_and(|r| r.starts_with(char::is_whitespace))))
+}
+
+fn scope_name_line(line: &str) -> bool {
+    !scope_followed_by_command(line)
+        && take_leading_lean_ident(line).is_some_and(|(_, rest)| {
+            let tail = rest.trim();
+            tail.is_empty() || is_command_start(tail, true)
+        })
+}
+
+fn continued_scope_name(tail: &str, indent: usize) -> Option<&str> {
+    let next = tail.lines().find(|line| !line.trim().is_empty())?;
+    let name = next.trim_start();
+    (next.len() - name.len() > indent && scope_name_line(name)).then_some(name)
+}
+
+enum ScopeCommand<'a> {
+    Open(ScopeKind, &'a str),
+    Close(&'a str),
+}
+
+/// Consume just one scope command. A span may also hold another command,
+/// whose body (including quotations or DSL markers) belongs to that command.
+fn peel_scope<'a>(line: &'a str, stack: &[ScopeFrame]) -> Option<(ScopeCommand<'a>, &'a str)> {
+    let head = unwrap_scope_line_wrappers(line);
+    if let Some(rest) = head.strip_prefix("namespace").filter(|r| r.starts_with(char::is_whitespace)) {
+        let rest = rest.trim_start();
+        let (name, tail) = take_leading_lean_ident(rest)?;
+        return Some((ScopeCommand::Open(ScopeKind::Namespace, name), tail.trim()));
+    }
+    let section = strip_section_header_prefix(head);
+    let rest = match section {
+        Some(rest) => rest,
+        None => {
+            let suffix = unwrap_end_line_wrappers(head).strip_prefix("end")?;
+            if suffix.is_empty() { suffix } else { suffix.strip_prefix(char::is_whitespace)?.trim_start() }
+        }
+    };
+    let ident = take_leading_lean_ident(rest);
+    let matches_open = section.is_none() && ident.is_some_and(|(name, _)|
+        matching_scope_close(stack, name).is_some());
+    let (name, tail) = if !matches_open && (rest.is_empty() || scope_followed_by_command(rest)) {
+        ("", rest)
+    } else {
+        ident?
+    };
+    let action = if section.is_some() {
+        ScopeCommand::Open(ScopeKind::Section, name)
+    } else {
+        ScopeCommand::Close(name)
+    };
+    Some((action, tail.trim()))
+}
+
+fn is_indented_scope(stack: &[ScopeFrame], line: &str, indent: usize, tail: &str) -> bool {
+    let head = unwrap_scope_line_wrappers(line);
+    if head == "namespace" {
+        return continued_scope_name(tail, indent).is_some();
+    }
+    if head == "end" {
+        if let Some(next) = continued_scope_name(tail, indent) {
+            return take_leading_lean_ident(next)
+                .is_some_and(|(name, _)| matching_scope_close(stack, name).is_some());
+        }
+    }
+    let Some((action, rest)) = peel_scope(head, stack) else { return false };
+    if !rest.is_empty() && !is_command_start(rest, true) {
+        return false;
+    }
+    match action {
+        ScopeCommand::Open(_, _) => true,
+        ScopeCommand::Close(name) => matching_scope_close(stack, name).is_some(),
+    }
+}
+
+fn scope_parts(name: &str) -> Vec<&str> {
+    if name.is_empty() { vec![""] } else { split_lean_name_components(name) }
+}
+
+fn matching_scope_close(stack: &[ScopeFrame], name: &str) -> Option<usize> {
+    let parts = scope_parts(name);
+    let start = stack.len().checked_sub(parts.len())?;
+    stack[start..].iter().zip(parts).all(|(frame, part)| {
+        canonical_lean_name_component(&frame.name) == canonical_lean_name_component(part)
+    }).then_some(start)
 }
 
 fn update_scope_stack_with_hook(
     stack: &mut Vec<ScopeFrame>,
     orig_chunk: &str,
     span_idx: usize,
-    mut on_pop: impl FnMut(ScopeFrame),
+    on_pop: impl FnMut(ScopeFrame),
 ) {
-    let masked = mask_lean_lexemes(orig_chunk, true);
-    for (line, orig_line) in masked.lines().zip(orig_chunk.lines()) {
-        let lead_ws = line.len() - line.trim_start().len();
-        let trimmed = line[lead_ws..].trim_end();
-        let orig_trimmed = orig_line
-            .get(lead_ws..)
-            .unwrap_or_else(|| orig_line.trim_start())
-            .trim_end();
-        if let Some(rest) = trimmed.strip_prefix("namespace ") {
-            let orig_rest = orig_trimmed.strip_prefix("namespace ").unwrap_or(rest);
-            let name = take_leading_lean_ident(orig_rest.trim_start()).map_or("", |(n, _)| n);
-            for seg in split_lean_name_components(name) {
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Namespace,
-                    name: seg.to_string(),
+    let clean = strip_lean_comments(orig_chunk);
+    apply_scopes(stack, clean.trim(), span_idx, on_pop);
+}
+
+fn apply_scopes<'a>(
+    stack: &mut Vec<ScopeFrame>,
+    mut remaining: &'a str,
+    span_idx: usize,
+    mut on_pop: impl FnMut(ScopeFrame),
+) -> &'a str {
+    let mut first = true;
+    while let Some((action, tail)) = peel_scope(remaining, stack) {
+        match action {
+            ScopeCommand::Open(kind, name) => {
+                stack.extend(scope_parts(name).into_iter().map(|part| ScopeFrame {
+                    kind: kind.clone(),
+                    name: part.to_string(),
                     open_span_idx: span_idx,
-                });
+                }));
             }
-        } else if is_section_header_line(trimmed) {
-            let name = extract_section_header_name(orig_trimmed);
-            let segs = if name.is_empty() {
-                vec![""]
-            } else {
-                split_lean_name_components(&name)
-            };
-            for seg in segs {
-                stack.push(ScopeFrame {
-                    kind: ScopeKind::Section,
-                    name: seg.to_string(),
-                    open_span_idx: span_idx,
-                });
-            }
-        } else if trimmed == "mutual" || trimmed.starts_with("mutual ") {
-            stack.push(ScopeFrame {
-                kind: ScopeKind::Mutual,
-                name: String::new(),
-                open_span_idx: span_idx,
-            });
-        } else if trimmed == "end" || trimmed.starts_with("end ") {
-            let orig_rest = orig_trimmed
-                .strip_prefix("end")
-                .unwrap_or_else(|| trimmed.strip_prefix("end").unwrap_or(""));
-            let name = take_leading_lean_ident(orig_rest.trim_start()).map_or("", |(n, _)| n);
-            if name.is_empty() {
-                if let Some(popped) = stack.pop() {
-                    on_pop(popped);
-                }
-            } else {
-                for seg in split_lean_name_components(name).into_iter().rev() {
-                    let canon = canonical_lean_name_component(seg);
-                    if let Some(pos) = stack
-                        .iter()
-                        .rposition(|f| canonical_lean_name_component(&f.name) == canon)
-                    {
-                        for popped in stack.drain(pos..).rev() {
-                            on_pop(popped);
-                        }
-                    } else if let Some(popped) = stack.pop() {
+            ScopeCommand::Close(name) => {
+                let Some(start) = matching_scope_close(stack, name) else { return remaining };
+                for popped in stack.drain(start..).rev() {
+                    if first && tail.is_empty() {
                         on_pop(popped);
                     }
                 }
             }
         }
+        remaining = tail;
+        first = false;
     }
+    remaining
 }
 
 /// Update `stack` for scope commands (`namespace A.B.C`, `section`, `noncomputable section`,
@@ -7583,11 +7720,21 @@ fn compute_closed_section_ranges(spans: &[CmdSpan<'_>]) -> Vec<(usize, usize)> {
     let mut stack: Vec<ScopeFrame> = Vec::new();
     let mut closed_sections = Vec::new();
     for (idx, span) in spans.iter().enumerate() {
+        let mut section = None;
         update_scope_stack_with_hook(&mut stack, span.orig_text, idx, |popped| {
-            if popped.kind == ScopeKind::Section {
-                closed_sections.push((popped.open_span_idx, idx));
-            }
+            // The outermost popped frame owns the entire closing command.
+            // Omitting an inner section alone would lose the namespace close.
+            section = (popped.kind == ScopeKind::Section).then_some(popped.open_span_idx);
         });
+        // A dotted section header cannot be omitted while one of its
+        // components is still active.
+        if let Some(open) = section {
+            if stack.last().is_none_or(|frame| frame.open_span_idx != open)
+                && peel_scope(spans[open].clean_text.trim(), &[]).is_some_and(|(_, tail)| tail.is_empty())
+            {
+                closed_sections.push((open, idx));
+            }
+        }
     }
     closed_sections
 }
@@ -8195,8 +8342,9 @@ fn split_lean_source_inner(
         (sig_cln.to_string(), prf_cln.to_string())
     };
     let hygiene = audit_hygiene(&clean);
-    let spans = parse_command_spans(src, &clean);
-    let closed_sections = compute_closed_section_ranges(&spans);
+    let mut has_ambiguous_scope = false;
+    let spans = parse_command_spans_tracking_scope(src, &clean, &mut has_ambiguous_scope);
+    let closed_sections = if has_ambiguous_scope { Vec::new() } else { compute_closed_section_ranges(&spans) };
     let closed_section_min_needed =
         precompute_closed_section_min_needed_idx(&spans, &closed_sections);
 
@@ -8618,8 +8766,16 @@ fn split_lean_source_inner(
             }
         }
 
-        // Case 2: Standard top-level `theorem` / `lemma` declaration
-        if let Some((kind, name)) = classify_decl_header(span.clean_text) {
+        // A scope transition can share its line with a theorem. On the
+        // whole-module path, retain that theorem in the lexical inventory.
+        let mut preview;
+        let (header, declaration_scopes) = if has_ambiguous_scope && peel_scope(trimmed, &scope_stack).is_some() {
+            preview = scope_stack.clone();
+            (apply_scopes(&mut preview, trimmed, span_idx, |_| {}), &preview)
+        } else {
+            (span.clean_text, &scope_stack)
+        };
+        if let Some((kind, name)) = classify_decl_header(header) {
             if let Some((sig_clean, proof_clean)) = split_at_top_level_assign(span.clean_text) {
                 let (sig_orig, proof_orig) =
                     split_at_top_level_assign(span.orig_text).unwrap_or((sig_clean, proof_clean));
@@ -8676,7 +8832,7 @@ fn split_lean_source_inner(
                 }
 
                 shards.push(TheoremShard {
-                    qualified_name: qualified_decl_name(&name, &scope_stack),
+                    qualified_name: qualified_decl_name(&name, declaration_scopes),
                     name,
                     kind,
                     start_line: span.start_line,
@@ -8771,15 +8927,31 @@ fn split_lean_source_inner(
     } else {
         span_skel_orig.join("\n")
     };
+    if has_ambiguous_scope {
+        // Keep dependency provenance and bind each lexical slot to the exact
+        // original source. No reconstructed prefix is authoritative here.
+        let digest = blake3::hash(src.as_bytes());
+        for (i, shard) in shards.iter_mut().enumerate() {
+            let mut h = blake3::Hasher::new();
+            h.update(b"whole-scope-v1");
+            h.update(shard.proof_hash.as_bytes());
+            h.update(digest.as_bytes());
+            h.update(&(i as u64).to_le_bytes());
+            shard.proof_hash = h.finalize().to_hex().to_string();
+        }
+    }
     let interface_hash = interface_hasher.finalize().to_hex().to_string();
-    let eligible_for_sharding = !hygiene.has_impure_metaprograms;
-    let fallback_reason = if hygiene.has_impure_metaprograms {
+    let eligible_for_sharding = !hygiene.has_impure_metaprograms && !has_ambiguous_scope;
+    let fallback_reason = if has_ambiguous_scope {
+        Some("Extension command with ambiguous scope requires whole-module verification".into())
+    } else if hygiene.has_impure_metaprograms {
         Some("Module contains impure/reflective metaprograms (#eval/run_cmd/#guard_msgs/initialize); using WholeModule mode".to_string())
     } else {
         None
     };
 
     SplitResult {
+        has_ambiguous_scope,
         eligible_for_sharding,
         fallback_reason,
         imports_header: import_lines.join("\n"),
@@ -9327,6 +9499,7 @@ pub fn build_prefix_outline_plan_with_split(
     split: &SplitResult,
     target_decl: &str,
 ) -> Option<PrefixOutlinePlan> {
+    if split.has_ambiguous_scope { return None; }
     let min_prior = std::env::var("TURBO_LEAN_PREFIX_OUTLINE_MIN_SHARDS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -19605,6 +19778,271 @@ opaque rawWrite (fd : UInt32) : IO UInt64
             assert_eq!(ty.trim(), "let n := 1; Fin n");
             assert_eq!(default.is_some(), rhs.matches(":=").count() == 2);
         }
+    }
+
+    #[test]
+    fn ambiguous_scope_preserves_indented_theorem_inventory() {
+        let deeper = "namespace A\ndefine_pair Pair where\n  1\n  namespace B\n    theorem hidden : True := trivial\n  end B\nend A\n";
+        let split = split_lean_source(deeper, &[]);
+        assert!(split.has_ambiguous_scope);
+        assert_eq!(split.shards.len(), 1);
+        assert_eq!(split.shards[0].name, "hidden");
+        let shared = "namespace A\n#check Nat\nend A theorem t : True := by\n  set_option maxHeartbeats 200000 in\n  trivial\n";
+        let shared_split = split_lean_source(shared, &[]);
+        assert!(shared_split.shards[0].proof_text.contains("trivial"));
+        for header in ["namespace\n    B", "end\n    A", "section\n    S",
+            "noncomputable section\n    S", "public section\n    S", "meta section\n    S"] {
+            let src = format!("namespace A\ndefine_pair Pair where\n  1\n  {header}\n      theorem hidden : True := trivial\n");
+            let split = split_lean_source(&src, &[]);
+            assert!(split.has_ambiguous_scope && split.shards.len() == 1, "{src}");
+        }
+        for marker in ["namespace B", "end A"] {
+            for indent in ["", "  "] {
+                let src = format!("namespace A\n{indent}define_pair Pair where\n  1\n  {marker}\n  theorem hidden : True := trivial\n");
+                let split = split_lean_source(&src, &[]);
+                assert!(split.has_ambiguous_scope, "{src}");
+                assert_eq!(split.shards.len(), 1, "{src}");
+                assert_eq!(split.shards[0].name, "hidden");
+            }
+        }
+    }
+
+    #[test]
+    fn dedented_scopes_after_extension_bodies() {
+        let src = "namespace A\ndef x := 0\ndefine_pair Pair where\n    1\n  end A\ntheorem outside : True := trivial\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "outside");
+        let replay = reconstruct_single_shard_source(src, "outside").unwrap().unwrap();
+        assert_eq!(replay.matches("end A").count(), 1);
+        assert!(replay.contains("define_pair Pair where\n    1"));
+        let src = "def x := 0\ndefine_pair Pair where\n    1\n  namespace A\ntheorem inside : True := trivial\nend A\n";
+        assert_eq!(split_lean_source(src, &[]).shards[0].decl_name(), "A.inside");
+        let src = "namespace A\ndef x := 0\ndefine_pair Pair where\n  interface I where\n    field\n  end A\ntheorem inside : True := trivial\nend A\n";
+        assert_eq!(split_lean_source(src, &[]).shards[0].decl_name(), "A.inside");
+    }
+
+    #[test]
+    fn embedded_end_does_not_close_a_named_scope() {
+        for inner in ["end", "end Other", "end A", "end Other.B", "end B", "namespace Nested"] {
+            let src = format!(
+                "namespace A.B\ncustom_block Demo where\n  interface I where\n    field\n  {inner}\n\
+                 theorem target : True := trivial\nend A.B\ntheorem afterBlock : True := trivial\n"
+            );
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards.len(), 2);
+            assert_eq!(split.shards[0].decl_name(), "A.B.target", "{inner}");
+            assert_eq!(split.shards[1].decl_name(), "afterBlock");
+            let replay = reconstruct_single_shard_source(&src, "A.B.target").unwrap().unwrap();
+            assert!(replay.trim_end().ends_with("end A.B"), "{replay}");
+        }
+    }
+
+    #[test]
+    fn indented_closing_command_after_a_definition() {
+        let src = "namespace A\ndef x : Nat := 0\n  end A\ntheorem target : True := trivial\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "target");
+        let replay = reconstruct_single_shard_source(src, "target").unwrap().unwrap();
+        assert_eq!(replay.matches("end A").count(), 1);
+        assert!(replay.trim_end().ends_with(":= trivial"));
+    }
+
+    #[test]
+    fn embedded_closers_in_quotations_and_wrapped_blocks_do_not_split_commands() {
+        for body in [
+            "def mkStx := `(\n  section\n  end\n)",
+            "set_option maxHeartbeats 400000 in\ncustom_block Demo where\n  end",
+            "def x := foo\n  namespace Foo where",
+            "def x := foo\n  section Foo where",
+            "def x := foo\n  section := bar",
+            "def x := foo\n  namespace",
+            "  custom_block Demo where\n    end",
+        ] {
+            let src = format!("section\n{body}\nend\ntheorem outside : True := trivial\n");
+            let clean = strip_lean_comments(&src);
+            let spans = parse_command_spans(&src, &clean);
+            assert_eq!(spans.len(), 4, "{src}");
+            assert_eq!(spans[1].orig_text.trim(), body.trim(), "{src}");
+            assert_eq!(compute_closed_section_ranges(&spans), vec![(0, 2)]);
+        }
+    }
+
+    #[test]
+    fn indented_scope_openings_after_a_definition() {
+        for (opening, name) in [
+            ("namespace -- gap\n    A", "A.target"), ("#time namespace\n    A", "A.target"),
+            ("namespace A", "A.target"), ("namespace\n    A", "A.target"),
+            ("namespace A #check Nat", "A.target"),
+            ("namespace\n    A #check Nat", "A.target"),
+            ("section A #check Nat", "target"),
+            ("section A", "target"), ("section\n    A", "target"),
+        ] {
+            let src = format!(
+                "def\n  x : Nat := 0\n  {opening}\ntheorem target : True := trivial\nend A\n"
+            );
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards[0].decl_name(), name, "{src}");
+            let replay = reconstruct_single_shard_source(&src, name).unwrap().unwrap();
+            assert_eq!(replay.matches("#check Nat").count(), opening.matches("#check Nat").count());
+            assert!(replay.trim_end().ends_with("end A"), "{replay}");
+        }
+    }
+
+    #[test]
+    fn indented_closing_command_can_continue_on_the_next_line() {
+        let src = "namespace A.B\ndef\n  x : Nat := 0\n  end\n    B\ntheorem target : True := trivial\nend A\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "A.target");
+        let replay = reconstruct_single_shard_source(src, "A.target").unwrap().unwrap();
+        assert!(replay.trim_end().ends_with("end A"), "{replay}");
+    }
+
+    #[test]
+    fn continued_scope_name_can_start_with_a_keyword() {
+        for name in ["endpoint", "sectionName", "namespaceAlias"] {
+            let src = format!(
+                "namespace A.{name}\nend\n  {name}\ntheorem target : True := trivial\nend A\n"
+            );
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards[0].decl_name(), "A.target", "{src}");
+        }
+    }
+
+    #[test]
+    fn pending_scope_commands_and_extension_spellings() {
+        for header in ["namespace A", "namespace A.B", "section S", "namespace declare_aesop_rule_sets"] {
+            let name = header.split_whitespace().last().unwrap();
+            let src = format!("{header} def x := 0\n  end {name}\ntheorem outside : True := trivial\n");
+            assert_eq!(split_lean_source(&src, &[]).shards[0].decl_name(), "outside", "{src}");
+        }
+        let src = "namespace declare_aesop_rule_sets\ntheorem t : True := trivial\nend declare_aesop_rule_sets\ntheorem u : True := trivial\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "declare_aesop_rule_sets.t");
+        assert_eq!(split.shards[1].decl_name(), "u");
+        for kind in ["namespace", "section"] {
+            let src = format!("namespace Outer\n{kind} declare_aesop_rule_sets #check Nat\nend declare_aesop_rule_sets #check Nat\nend Outer\ntheorem outside : True := trivial\n");
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards[0].decl_name(), "outside");
+            assert_eq!(split.shards[0].shard_source.matches("#check Nat").count(), 2);
+        }
+    }
+
+    #[test]
+    fn shared_scope_commands_keep_their_neighbors() {
+        for (prefix, name) in [
+            ("namespace A end A", "target"),
+            ("namespace A\nsection\nend public def f : Nat := 1\nend A", "target"),
+            ("namespace A\nsection meta def f := 1\nend\nend A", "target"),
+            ("namespace B\nnamespace declare_aesop_rule_sets\nend declare_aesop_rule_sets custom_block Demo\n  field\n  end B", "B.target"),
+            ("namespace A\nend A namespace B", "B.target"),
+            ("namespace A.B\nend B end A", "target"),
+            ("namespace A\nsection def x : Nat := 0\nend\nend A", "target"),
+            ("namespace A def mkStx := \u{60}(\n  end A\n)", "A.target"),
+            ("namespace B\nnamespace A\nend A custom_block Demo\n  field\n  end B", "B.target"),
+        ] {
+            let src = format!("{prefix}\ntheorem target : True := trivial\n");
+            assert_eq!(split_lean_source(&src, &[]).shards[0].decl_name(), name, "{src}");
+        }
+        for header in ["section S", "section\n  S"] {
+            let src = format!("{header} def keep : Nat := 1\nend S\ntheorem target : keep = 1 := rfl\n");
+            let replay = reconstruct_single_shard_source(&src, "target").unwrap().unwrap();
+            assert!(replay.contains("def keep"), "{replay}");
+        }
+    }
+
+    #[test]
+    fn complete_commands_before_indented_scopes() {
+        for command in ["#where", "#time #where", "#check_failure (0 : Bool)", "#eval! 0",
+            "inductive EmptyExample where", "inductive EmptyExample :="] {
+            let src = format!("namespace A\n{command}\n  end A\ntheorem outside : True := trivial\n");
+            assert_eq!(split_lean_source(&src, &[]).shards[0].decl_name(), "outside", "{src}");
+        }
+        let src = "def x := 0\n  namespace A def\n                y := 1\ntheorem target : True := trivial\nend A\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "A.target");
+        let replay = reconstruct_single_shard_source(src, "A.target").unwrap().unwrap();
+        assert!(replay.contains("y := 1") && replay.trim_end().ends_with("end A"), "{replay}");
+    }
+
+    #[test]
+    fn scope_close_can_share_a_line_with_another_command() {
+        for (opening, close, next) in [
+            ("namespace A", "end A", "#check Nat"),
+            ("namespace A", "end A", "@[inline] def f (x : Nat) := x"),
+            ("namespace A", "end A", "custom_cmd foo"),
+            ("section S", "end S", "#check Nat"),
+            ("section", "end", "#check Nat"),
+        ] {
+            let src = format!("{opening}\n{close} {next}\ntheorem outside : True := trivial\n");
+            let clean = strip_lean_comments(&src);
+            let spans = parse_command_spans(&src, &clean);
+            assert!(compute_closed_section_ranges(&spans).is_empty());
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards[0].decl_name(), "outside");
+            let replay = reconstruct_single_shard_source(&src, "outside").unwrap().unwrap();
+            assert!(replay.contains(next), "{replay}");
+            assert!(replay.trim_end().ends_with(":= trivial"), "{replay}");
+        }
+    }
+
+    #[test]
+    fn mixed_closer_cannot_be_pruned_with_just_the_inner_section() {
+        let src = "namespace A\nsection S\nend A.S\ntheorem outside : True := trivial\n";
+        let clean = strip_lean_comments(src);
+        let spans = parse_command_spans(src, &clean);
+        assert!(compute_closed_section_ranges(&spans).is_empty());
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "outside");
+        let replay = reconstruct_single_shard_source(src, "outside").unwrap().unwrap();
+        assert!(replay.contains("end A.S"));
+    }
+
+    #[test]
+    fn closing_one_component_keeps_the_outer_scope() {
+        let src = "namespace A.B\nend B\n  theorem target : True := trivial\nend A\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "A.target");
+
+        let src = "section S.T\nend T\ntheorem target : True := trivial\nend S\n";
+        let clean = strip_lean_comments(src);
+        let spans = parse_command_spans(src, &clean);
+        assert_eq!(compute_closed_section_ranges(&spans), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn custom_command_at_scope_indent_is_not_a_continued_name() {
+        let src = "namespace A\nsection\ncustom_block X where\n  end\nend\n\
+                   custom_block Y where\n  end\nend A\ntheorem outside : True := trivial\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "outside");
+        let clean = strip_lean_comments(src);
+        let spans = parse_command_spans(src, &clean);
+        assert_eq!(compute_closed_section_ranges(&spans), vec![(1, 3)]);
+    }
+
+    #[test]
+    fn named_scopes_accept_comments_and_continuation_lines() {
+        for sep in ["\n  ", " /- gap -/ ", " -- gap\n  "] {
+            let src = format!(
+                "namespace{sep}A.B\nsection{sep}S\nend{sep}S\nend{sep}B\n\
+                 theorem target : True := trivial\nend{sep}A\n\
+                 theorem outside : True := trivial\n"
+            );
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards[0].decl_name(), "A.target", "{src}");
+            assert_eq!(split.shards[1].decl_name(), "outside", "{src}");
+            let replay = reconstruct_single_shard_source(&src, "A.target").unwrap().unwrap();
+            assert!(replay.trim_end().ends_with("end A"), "{replay}");
+        }
+    }
+
+    #[test]
+    fn named_and_anonymous_scope_closures_remain_distinct() {
+        let src = "namespace A.B\nsection\ntheorem nested : True := trivial\nend\n\
+                   end B\ntheorem outer : True := trivial\nend A\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "A.B.nested");
+        assert_eq!(split.shards[1].decl_name(), "A.outer");
     }
 
     #[test]
