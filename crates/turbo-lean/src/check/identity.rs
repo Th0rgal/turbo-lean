@@ -687,16 +687,11 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
 ) -> Result<ConfirmedDeclIdentity> {
     let probe_started = request_started.unwrap_or_else(Instant::now);
     let expected = shard.decl_name();
-    let prefix = splitter::declaration_identity_prefix(src, shard);
-    let header_info = crate::module_builder::parse_header_info(&prefix);
-    let (header, prefix) = prefix.split_at(header_info.body_byte_offset);
+    let before = splitter::identity_probe_prefix(src, shard);
     let (signature, _) = splitter::extract_shard_stmt_and_proof(src, shard);
     anyhow::ensure!(
         !signature.is_empty(),
         "Declaration identity unavailable for `{expected}`: missing signature"
-    );
-    let before = format!(
-        "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix}\nset_option warningAsError false\nset_option warn.sorry false\n"
     );
     let probe_start_line = before.matches('\n').count() + 1;
     let stub_end_line = probe_start_line + signature.matches('\n').count();
@@ -1382,6 +1377,33 @@ pub(crate) fn read_single_isolated_olean(out_dir: &Path, module: &str) -> Result
 mod memo_tests {
     use super::*;
 
+    #[test]
+    fn scoped_open_identity_keeps_the_target_in_scope() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = PrivateScratchDir::create(
+            &verified_private_temp_scratch_base()?,
+            "scoped_identity",
+        )?;
+        let dir = &scratch.path;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let file = dir.join("Scoped.lean");
+        let src = "set_option autoImplicit false\nnamespace Local\ndef witness := 1\nend Local\n\
+                   open Local in\n/-- scoped -/\ntheorem scopedName : witness = 1 := rfl\n";
+        fs::write(&file, src)?;
+        let split = splitter::split_lean_source(src, &[]);
+        let id = confirm_decl_identity(src, &split.shards[0], dir, &file)?;
+        assert_eq!(id.decl_name, "scopedName");
+        // The cached identity must not survive removal of the local scope.
+        let unscoped = src.replace("open Local in\n", "");
+        fs::write(&file, &unscoped)?;
+        let split = splitter::split_lean_source(&unscoped, &[]);
+        let err = confirm_decl_identity(&unscoped, &split.shards[0], dir, &file).unwrap_err();
+        assert!(format!("{err:#}").contains("unknownIdentifier"), "{err:#}");
+        Ok(())
+    }
+
     /// The coarse cache must let a repeated confirmation of the same declaration resolve from
     /// the memo without compiling a probe: this is the `check --decl` loop that edits inside a
     /// proof body and re-runs the seconds-long stock-`lean` probe today. A sentinel identity is
@@ -1403,13 +1425,8 @@ mod memo_tests {
         let split = splitter::split_lean_source(src, &[]);
         let shard = &split.shards[1];
         assert_eq!(shard.name, "target");
-        let prefix = splitter::declaration_identity_prefix(src, shard);
-        let header_info = crate::module_builder::parse_header_info(&prefix);
-        let (header, prefix_body) = prefix.split_at(header_info.body_byte_offset);
+        let before = splitter::identity_probe_prefix(src, shard);
         let (signature, _) = splitter::extract_shard_stmt_and_proof(src, shard);
-        let before = format!(
-            "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix_body}\nset_option warningAsError false\nset_option warn.sorry false\n"
-        );
         let (lean_args, env) =
             resolve_identity_probe_context(&dir, &file, false, &[]).expect("probe context");
         let lookup = decl_identity_coarse_lookup(
