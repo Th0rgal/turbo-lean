@@ -582,10 +582,12 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("turbo_zygote_")
+            path.extension().is_none()
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("turbo_zygote_")
         })
         .unwrap();
     let real = dir.join("real-auditor");
@@ -597,6 +599,13 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    // Give the replacement its own seal, or the server will restore the shared
+    // worker on startup. Replace both inodes without modifying shared files.
+    let seal = dir.join("unavailable-worker.blake3");
+    let digest = blake3::hash(&fs::read(&wrapper).unwrap());
+    fs::write(&seal, digest.to_hex().as_bytes()).unwrap();
+    fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(seal, worker.with_extension("blake3")).unwrap();
     fs::rename(wrapper, worker).unwrap();
     let (server, addr) = start_option_server(&dir, Some(&real));
     let good = post(
