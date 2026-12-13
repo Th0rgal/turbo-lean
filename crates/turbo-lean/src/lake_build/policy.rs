@@ -611,14 +611,19 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
                 Ok(cfg) => cfg,
                 Err(_) => return Ok(()),
             };
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
             let mut entries = Vec::new();
             for dp in &cfg.dep_pkgs {
-                for src in dep_package_sources(dp) {
-                    if let Ok(src_text) = fs::read_to_string(&src) {
-                        let module = module_label_for_dep_source(dp, &src);
-                        entries.extend(scrape_module_csimp_theorems(&module, &src_text));
-                    }
-                }
+                // A Mathlib-sized dependency has thousands of sources: scrape them in parallel
+                // (input order preserved) rather than adding seconds to every `check`.
+                let srcs = dep_package_sources(dp);
+                let scraped = super::env::par_map_indexed(srcs.len(), 64, workers, |i| {
+                    fs::read_to_string(&srcs[i]).ok().map(|src_text| {
+                        let module = module_label_for_dep_source(dp, &srcs[i]);
+                        scrape_module_csimp_theorems(&module, &src_text)
+                    })
+                });
+                entries.extend(scraped.into_iter().flatten().flatten());
             }
             (BTreeSet::new(), entries)
         }
