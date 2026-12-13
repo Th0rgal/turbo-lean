@@ -4703,6 +4703,7 @@ pub(super) fn check_single_decl(
                             &prefix_src,
                             &stub_sig,
                             &file_lean_args,
+                            None,
                         )
                         .is_ok_and(|rep| {
                             rep.import_ok
