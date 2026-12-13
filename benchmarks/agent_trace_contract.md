@@ -36,7 +36,7 @@ python3 -B scripts/score_agent_trace.py --trace /tmp/trace.json --run /tmp/run.j
 python3 -B scripts/score_agent_trace.py --trace /tmp/synth.json --run /tmp/synth-run.json \
   --allow-synthetic > /tmp/synth-score.json
 
-python3 -B -m unittest -v scripts.test_score_agent_trace scripts.test_bench_agent_trace
+python3 -B -m unittest -v scripts.test_score_agent_trace scripts.test_bench_agent_trace scripts.test_score_agent_trace_extended
 ```
 
 **Independently verify the trace before scoring.** The CLI loads strict JSON, calls the producer's `verify_trace` to reconstruct the workload, and checks the run's trace digest. Duplicate keys, non-finite numbers and non-object roots fail. Direct Python callers must perform the same verification on the unchanged trace. A matching digest alone cannot establish the workload. For synthetic fixtures only, omit `corpus_dir` and pass `allow_synthetic=True` to both functions.
