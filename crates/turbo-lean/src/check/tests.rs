@@ -1936,6 +1936,15 @@ fn test_active_check_staging_writer_protected_against_store_local_gc_and_shm_spi
         }
         fs::set_permissions(&sp, fs::Permissions::from_mode(0o755))?;
     }
+    // Mirror the rest of the real `bin` (the bundled `clang`, linker, ...), as a real toolchain
+    // has it: the proof worker is compiled with `LEAN_SYSROOT` pinned to this toolchain root.
+    for entry in fs::read_dir(real_prefix.join("bin"))? {
+        let entry = entry?;
+        let dst = bin_dir.join(entry.file_name());
+        if entry.file_name() != "lean" && !dst.exists() {
+            std::os::unix::fs::symlink(entry.path(), dst)?;
+        }
+    }
     std::env::set_var("ELAN_HOME", &fake_elan_root);
 
     // Wrapper `lean` binary: forwards identity/build calls directly, then when invoked on the
