@@ -2122,11 +2122,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             // Build the proof worker (and the `--allow-macro-cmd` plugins) before `--timeout`
             // or any request budget starts: the check's clock runs from process start, so it
-            // restarts after this process built or waited for the worker.
+            // restarts after this process built or waited for the worker. The worker is the one
+            // of the project the check runs in, which `.` may only contain (`check proj/A.lean`).
             let _budget_restart = if remote_http.is_none() {
-                let built = zygote::ensure_worker_for_project(&project_dir, Some(&store.root))?;
+                let worker_project = check::check_project_dir(&file, &project_dir);
+                let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
                 if splitter::allow_macro_cmd_enabled() {
-                    zygote::ensure_poison_plugins_for_project(&project_dir, &store.root)?;
+                    zygote::ensure_poison_plugins_for_project(&worker_project, &store.root)?;
                 }
                 built.map(|_| phase_timing::activate_phase_timer(&phase_timing::PhaseTimer::new()))
             } else {
