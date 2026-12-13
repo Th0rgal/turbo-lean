@@ -5558,7 +5558,51 @@ fn scan_line_leading_code_offset(
     )
 }
 
+/// Imported syntax can introduce commands which generate declarations or
+/// change elaboration. Keep a hash directive or a named block at command
+/// indentation out of the preceding theorem's replaceable proof.
+fn extension_command_head(line: &str) -> bool {
+    // A built-in prefix (#check, #print) does not determine the semantics
+    // of a longer token. Preserve directives conservatively in the cone.
+    if let Some(rest) = line.strip_prefix('#') {
+        return take_leading_lean_ident(rest).is_some_and(|(_, tail)| {
+            tail.is_empty() || tail.starts_with(char::is_whitespace)
+                || tail.starts_with(['(', '[', '{', '"'])
+        });
+    }
+    if classify_any_decl_header(line).is_some() {
+        return false;
+    }
+    let Some((keyword, rest)) = take_leading_lean_ident(line) else { return false };
+    if !rest.starts_with(char::is_whitespace) || is_lean_keyword_or_builtin(keyword)
+        || matches!(keyword, "termination_by" | "decreasing_by" | "partial_fixpoint"
+            | "inductive_fixpoint" | "coinductive_fixpoint" | "deriving" | "extends" | "calc")
+    {
+        return false;
+    }
+    let Some((_, params)) = take_leading_lean_ident(rest.trim_start()) else { return false };
+    params.trim_end().strip_suffix("where").is_some_and(|before| {
+        before.ends_with(char::is_whitespace) && !has_unbalanced_delimiters(before)
+    })
+}
+
+fn has_extension_head(span: &str) -> bool {
+    strip_decl_and_in_prefixes(span).lines().next().is_some_and(extension_command_head)
+}
+
+fn starts_extension_command(line: &str, prev: &str) -> bool {
+    if !extension_command_head(line) || prev.trim().is_empty()
+        || ends_with_unfinished_continuation(prev) || has_unbalanced_delimiters(prev)
+    {
+        return false;
+    }
+    let core = strip_decl_and_in_prefixes(prev);
+    !matches!(classify_any_decl_header(core), Some(("theorem" | "lemma" | "def" | "abbrev", _)))
+        || split_at_top_level_assign(core).is_some_and(|(_, rhs)| !rhs.trim().is_empty())
+}
+
 fn has_unbalanced_delimiters(clean_chunk: &str) -> bool {
+    let mut angles = 0usize;
     let bytes = clean_chunk.as_bytes();
     let (mut paren, mut bracket, mut brace, mut strict_brace) = (0i32, 0i32, 0i32, 0i32);
     let mut i = 0usize;
@@ -5577,6 +5621,11 @@ fn has_unbalanced_delimiters(clean_chunk: &str) -> bool {
             i += "⦄".len();
             continue;
         }
+        if bytes[i..].starts_with("⟨".as_bytes()) {
+            angles += 1;
+        } else if bytes[i..].starts_with("⟩".as_bytes()) {
+            angles = angles.saturating_sub(1);
+        }
         match bytes[i] {
             b'(' => paren += 1,
             b')' => paren = (paren - 1).max(0),
@@ -5588,7 +5637,7 @@ fn has_unbalanced_delimiters(clean_chunk: &str) -> bool {
         }
         i += 1;
     }
-    paren > 0 || bracket > 0 || brace > 0 || strict_brace > 0
+    angles > 0 || paren > 0 || bracket > 0 || brace > 0 || strict_brace > 0
 }
 
 fn ends_with_unfinished_continuation(clean_chunk: &str) -> bool {
@@ -5893,7 +5942,9 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
 
         if line_num > 1
             && can_start_at_indent
-            && (starts_doc_comment || (!trimmed.is_empty() && is_top_level_command_start(trimmed)))
+            && (starts_doc_comment || (!trimmed.is_empty()
+                && (is_top_level_command_start(trimmed)
+                    || (at_command_indent && starts_extension_command(trimmed, prev_clean)))))
             && !is_incomplete_prefix_only_span(prev_orig, prev_clean)
         {
             spans.push(CmdSpan {
@@ -6272,7 +6323,8 @@ fn split_mutual_block_subspans<'a>(
 
         if line_num > body_line_start
             && (is_top_inner || post_comment_split)
-            && (starts_doc || (!trimmed.is_empty() && is_top_level_command_start(trimmed)))
+            && (starts_doc || (!trimmed.is_empty() && (is_top_level_command_start(trimmed)
+                || (is_top_inner && starts_extension_command(trimmed, &body_clean[cur_byte_start..cur_byte_end])))))
         {
             let prev_end = if ll.after_prior_comment {
                 ll.effective_start
@@ -8660,6 +8712,7 @@ fn split_lean_source_inner(
         let span_doc = doc_slice(span.orig_text, span.clean_text);
         if compute_cone {
             if is_cone_scope_or_header_directive(span.clean_text)
+                || has_extension_head(span.clean_text)
                 || (span.clean_text.trim().is_empty() && span_doc.trim_start().starts_with("/-!"))
             {
                 let norm_dir = normalize_whitespace(&span_doc);
@@ -9348,7 +9401,7 @@ pub fn build_prefix_outline_plan_with_split(
             continue;
         }
         let tc = span.clean_text.trim();
-        if tc.starts_with("include ") || tc.starts_with("omit ") {
+        if tc.starts_with("include ") || tc.starts_with("omit ") || has_extension_head(tc) {
             has_unextractable_scope_leak = true;
             break;
         }
@@ -10467,7 +10520,7 @@ pub fn build_fast_olean_shard_source_with_split(
             continue;
         }
         let tc = span.clean_text.trim();
-        if tc.starts_with("include ") || tc.starts_with("omit ") {
+        if tc.starts_with("include ") || tc.starts_with("omit ") || has_extension_head(tc) {
             has_unextractable_scope_leak = true;
             break;
         }
@@ -15618,6 +15671,86 @@ mod tests {
             split_a.shards[0].cone_env_hash,
             split_c.shards[0].cone_env_hash
         );
+    }
+
+    #[test]
+    fn extension_commands_after_a_proof_survive_replay_and_change_environment_keys() {
+        for cmd in ["#generate_pair left right\n  with 1", "define_pair Pair where\n  value 1",
+            "#check_contract 1", "#print_custom 1", "module_pair Pair where\n  value 1"] {
+            let src = format!(
+                "namespace Example\ntheorem earlier : True := by\n  trivial\n\n{cmd}\n\
+                 theorem later : True := trivial\nend Example\n"
+            );
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards.len(), 2);
+            let earlier = &split.shards[0];
+            let later = &split.shards[1];
+            assert_eq!(later.decl_name(), "Example.later");
+            assert!(!earlier.proof_text.contains(cmd), "{src}");
+            for replay in [
+                later.shard_source.clone(),
+                declaration_identity_prefix(&src, later),
+                reconstruct_single_shard_source(&src, "Example.later").unwrap().unwrap(),
+            ] {
+                assert_eq!(replay.matches(cmd).count(), 1, "{replay}");
+            }
+            let edited = split_lean_source(&src.replace('1', "2"), &[]);
+            assert_eq!(earlier.proof_hash, edited.shards[0].proof_hash);
+            assert_ne!(split.interface_hash, edited.interface_hash);
+            assert!(build_fast_olean_shard_source(&src, "Demo", &HashSet::from(["later".into()])).is_none());
+            assert_ne!(later.prefix_env_hash, edited.shards[1].prefix_env_hash);
+            assert_ne!(later.cone_env_hash, edited.shards[1].cone_env_hash);
+        }
+    }
+
+    #[test]
+    fn extension_dependencies_survive_other_preceding_commands() {
+        for before in [
+            "def unused : Nat := 0", "mutual\n  theorem earlier : True := trivial\nend",
+            "theorem earlier : True := trivial\n/- gap\n-/", "def unused := 0\n@[example_attr]",
+        ] {
+            let src = format!("{before}\n#generate_pair(1)\ntheorem later : True := trivial\n");
+            let a = split_lean_source(&src, &[]);
+            let b = split_lean_source(&src.replace("(1)", "(2)"), &[]);
+            if before.starts_with("mutual") {
+                assert_eq!(a.shards.len(), 2);
+            }
+            assert_ne!(a.shards.last().unwrap().cone_env_hash, b.shards.last().unwrap().cone_env_hash, "{src}");
+        }
+    }
+
+    #[test]
+    fn extension_detection_keeps_ordinary_declaration_dependencies() {
+        let src = "def bound : Nat := 2\nstructure S where\n  value : Fin bound\ntheorem target (s : S) : True := trivial\ntheorem independent : True := trivial\n";
+        let a = split_lean_source(src, &[]);
+        let b = split_lean_source(&src.replace('2', "3"), &[]);
+        assert_ne!(a.shards[0].cone_env_hash, b.shards[0].cone_env_hash);
+        assert_eq!(a.shards[1].cone_env_hash, b.shards[1].cone_env_hash);
+    }
+
+    #[test]
+    fn extension_commands_in_closed_sections_survive_reconstruction() {
+        let src = "section S\ntheorem earlier : True := trivial\n#generate_pair left right\ndefine_pair Pair where\n  value 1\nend S\ntheorem later : True := trivial\n";
+        let replay = reconstruct_single_shard_source(src, "later").unwrap().unwrap();
+        assert!(replay.contains("#generate_pair left right") && replay.contains("value 1"), "{replay}");
+    }
+
+    #[test]
+    fn extension_candidates_inside_proof_terms_keep_their_declaration() {
+        for proof in [
+            "by\n  exact h\nwhere\n  h : True := trivial",
+            "by\n     skip\n  /- gap\n  -/ finish_block X where",
+            "by\n  have xs : Array Nat := (\n#[1, 2])\n  trivial",
+            "by\n  have p : Nat × Nat := ⟨1,\n2⟩\n  trivial",
+            "by\n  have p := ⟨f\n#custom_term 1, 2⟩\n  trivial",
+            "by\n  have syntaxNode := \u{60}(command|\n#generate_pair left right)\n  trivial",
+        ] {
+            let src = format!("theorem t : True := {proof}\ntheorem u : True := trivial\n");
+            let clean = strip_lean_comments(&src);
+            let spans = parse_command_spans(&src, &clean);
+            assert_eq!(spans.len(), 2, "{src}");
+            assert!(spans[0].orig_text.contains(proof));
+        }
     }
 
     #[test]

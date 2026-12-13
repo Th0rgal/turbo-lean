@@ -1378,6 +1378,47 @@ mod memo_tests {
     use super::*;
 
     #[test]
+    fn extension_command_changes_the_kernel_statement_across_warm_probes() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = PrivateScratchDir::create(
+            &verified_private_temp_scratch_base()?,
+            "extension_identity",
+        )?;
+        let dir = &scratch.path;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let file = dir.join("Extension.lean");
+        let probe = |src: &str| -> Result<String> {
+            fs::write(&file, src)?;
+            let split = splitter::split_lean_source(src, &[]);
+            let id = confirm_decl_identity(src, split.shards.last().unwrap(), dir, &file)?;
+            assert_eq!(id.decl_name, "Consumer.later");
+            Ok(id.kernel_type_hash)
+        };
+        // Removing the notation still elaborates via the earlier definition.
+        // Compare with explicit Lean numerals to distinguish silent changes.
+        let src = r##"import Lean
+macro "#install_pair" n:term : command =>
+  `(command| local notation "selectedValue" => ($n : Nat))
+namespace Consumer
+def selectedValue : Nat := 0
+theorem earlier : True := by
+  trivial
+#install_pair 1
+theorem later : selectedValue = selectedValue := rfl
+end Consumer
+"##;
+        let one = probe(src)?;
+        let two = probe(&src.replace("#install_pair 1", "#install_pair 2"))?;
+        assert_ne!(one, two);
+        assert_eq!(one, probe(&src.replace("selectedValue = selectedValue", "(1 : Nat) = 1"))?);
+        assert_eq!(two, probe(&src.replace("selectedValue = selectedValue", "(2 : Nat) = 2"))?);
+        assert_eq!(one, probe(src)?);
+        Ok(())
+    }
+
+    #[test]
     fn scoped_open_identity_keeps_the_target_in_scope() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
