@@ -9033,8 +9033,19 @@ pub(crate) fn declaration_identity_cache_key(
 /// for batched per-file declaration identity confirmation, prepending warning-suppression options
 /// immediately after the module/import header and returning the line offset added before the body.
 pub(crate) fn build_file_identity_probe(src: &str) -> (String, usize) {
-    let stubbed = stub_identity_probe_src(src);
-    let header_info = crate::module_builder::parse_header_info(&stubbed);
+    with_probe_options(&stub_identity_probe_src(src))
+}
+
+/// Insert options only after imports. Appending another command to the prefix
+/// would consume a scoped command such as open ... in before its target.
+pub(crate) fn identity_probe_prefix(src: &str, shard: &TheoremShard) -> String {
+    let (mut prefix, _) = with_probe_options(&declaration_identity_prefix(src, shard));
+    prefix.push('\n');
+    prefix
+}
+
+fn with_probe_options(stubbed: &str) -> (String, usize) {
+    let header_info = crate::module_builder::parse_header_info(stubbed);
     let (header, body) = stubbed.split_at(header_info.body_byte_offset);
     let preamble =
         format!("{header}\nset_option warningAsError false\nset_option warn.sorry false\n");
@@ -14691,13 +14702,8 @@ mod tests {
             let split = split_lean_source(src, &[]);
             let shard = &split.shards[1];
             assert_eq!(shard.name, "t2", "{src}");
-            let prefix = declaration_identity_prefix(src, shard);
-            let header_info = crate::module_builder::parse_header_info(&prefix);
-            let (header, prefix_body) = prefix.split_at(header_info.body_byte_offset);
+            let before = identity_probe_prefix(src, shard);
             let (signature, _) = extract_shard_stmt_and_proof(src, shard);
-            let before = format!(
-                "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix_body}\nset_option warningAsError false\nset_option warn.sorry false\n"
-            );
             declaration_identity_cache_key(&format!("{before}{signature}"), "t2", "tc", "gh", ctx)
         };
         let v1 = "theorem t1 : 1 + 1 = 2 := by\n  rfl\ntheorem t2 : True := True.intro\n";
