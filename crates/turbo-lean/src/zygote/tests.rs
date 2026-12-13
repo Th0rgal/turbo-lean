@@ -9974,6 +9974,14 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let base_file = base_dir.join("Sw/Base.olean");
         base.release_links_lease();
         let links_before = fs::metadata(&base_file).unwrap().nlink();
+        if links_before < 2 {
+            // A reflinking filesystem gave the snapshot a private inode: nothing to pin here.
+            eprintln!("skipped: the base snapshot file is not a blob link on this filesystem");
+            drop(base);
+            purge_snapshot_dir(&closure_snapshot_root());
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        }
         let overlay_lp = format!("{}:{}", overlay.display(), base.worker_lean_path());
 
         let mut delta = ClosureSnapshot::take("Top", &overlay_lp, Some(&tc));
