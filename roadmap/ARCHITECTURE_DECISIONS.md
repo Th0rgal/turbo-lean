@@ -148,3 +148,35 @@ Stale assumptions in older roadmap documents (`roadmap/GOALS.md`, `roadmap/HORIZ
 | A CI retry succeeds | The observed attempt succeeded within its recorded scope. | Bind reused and rerun checks to the same revision and policy. Report first submission to usable green separately from summed job time. Require independent replay and reject contradictory diagnostics before trusting an audit result. |
 
 These rules describe promotion evidence. They do not change production receipt compatibility or grant authority to a research runner.
+
+---
+
+## ADR-009 Incremental rebuild coverage
+
+**Proposed decision for TL-02.** A producer may propose a rebuild set. An independent validator must require every dirty root and propagate from every required module to each importer unless the evaluator establishes that the importer's complete observable input remained unchanged. A missing witness requires propagation. Missing graph coverage, unresolved identities or unknown global inputs require conservative reconstruction or refusal. Keep every independently dirty root even when all of its incoming edges admit a cutoff.
+
+Compare the dependency as seen by each consumer. For direct imports between Lean `module` files, the [visibility and artifact selectors](../crates/turbo-lean/src/module_builder/freshness.rs) distinguish public, meta and full views. Repeated imports require the strongest view. If either endpoint uses the legacy non-`module` system, require the full view. Target settings can also require the full view. A public digest alone cannot justify skipping an `import all` consumer. The [private edit regression](../crates/turbo-lean/tests/pillar1_module_early_cutoff.rs) changes `secretHelper` from 42 to 99. A public consumer must still lack access, while the old full-view proof must fail on the changed definition.
+
+Account for transitive observations. Suppose B imports A and C imports B. If C can observe more of A than B can, equality for B alone cannot justify cutting off C. Represent the additional observation as a dependency from A to C or independently establish that the comparison already covers it. Otherwise retain C for rebuild.
+
+The trusted evaluator owns old and new graph extraction, import resolution, edit classification, view selection, host inputs, configuration and toolchain identity. It must cover removed edges and changed resolution as well as additions. The producer cannot certify its own omissions. A proof of closure on supplied edges leaves these extraction obligations open. Confirm that the actual builder, shard cache and persistent environment use the validated decision before claiming product coverage.
+
+A safe superset can waste work. Compare against the least required set for the same witnesses and against clean builds for actual semantics. Keep the existing TL-02 differential, proof and timing gates. This proposal grants no scope extension or cache authority.
+
+---
+
+## ADR-010 Independent inventory authority for TL-07
+
+**Proposed decision.** Before staging, publication and reuse, require an independent evaluator to derive the complete output inventory from current keyed inputs and versioned policy. Bind source and dependency resolution, declared inputs, effective targets and facets, toolchain, environment, platform and trust domain. Bind varying optional selections to action identity. Neither a directory walk nor a producer manifest may decide what belongs.
+
+For every required or selected destination, establish one canonical in-tree path, owner, role, companion requirements and current production or validated reuse evidence. Include dependency and project records where justified. Require exact one-to-one agreement with offered rows and verify sizes, BLAKE3 digests, permissions and provenance. Distinct authorized paths may share bytes. Reject competing owners even for identical bytes. Exclude demonstrably unrelated files before any staging effects and preserve their bytes, permissions and links. Refuse ambiguous overlap.
+
+**Why independent inputs matter.** The #785 Lean theorem concerns supplied requests and facts. Rust calls scalar gates and checks the plan against supplied data. The forward argument depends on faithful projection, ABI and gate behavior. Removing a destination from both requests and plan can leave coverage satisfied. Retain the authoritative requests and unambiguous observations outside the proposer. Bind them to the same snapshot, validate the exact returned operations and recheck physical identity, bytes and mode eligibility through installation. Prevent unaudited writes from gaining trusted authority. Local unaudited lookup can read eligible trusted entries. Require the applicable replay before accepting reuse.
+
+**Distinguishing controls at `ec56eab4`.** Compare independent empty-target leader misses at the same in-tree project path with identical keyed inputs, trusted invocation without audit, fresh audited A artifacts and all live checks passing. Assume stable ordinary files and successful ingestion and fresh publication. No source, import, facet or declared input covers M. Adding only `.lake/build/ir/M.c.hash` can add a published destination under the same key. Require unchanged authorized rows and an untouched leftover. A declared directory input selecting it invalidates the comparison.
+
+Separately inherit that hash and `lib/lean/M.trace` under the build root with explicit null outputs and no M.c. Both can enter the action. On a writing restore installing both, trace cleanup can delete the listed hash. The lone hash lacks that trigger. Conversely, for checked M with optional C, the orphan hash blocks the freshness shortcut even with null outputs. Fallback does not guarantee repair. This conditional analysis establishes neither origin nor observed semantic impact.
+
+**Success and failure.** Authorize obsolete companion deletions independently before writing. Reject any conflict with admitted outputs. Omission alone grants no deletion rights. Verify every survivor after cleanup through return. Require exclusive ownership, private staging and recoverable atomic publication or refuse writes. Inject interruption after the first rename and require no visible partial success or false installation records. A final database transaction alone cannot guarantee filesystem isolation.
+
+Keep all TL-07 proof, differential, failure and performance gates and prior negative results. Require independent review of the exact revision before adoption. This proposal grants no certification, trust or promotion change.
