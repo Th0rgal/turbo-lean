@@ -1686,10 +1686,29 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             });
         }
         drop(done_tx);
+        // A panic in the callback below must stop the workers now, not after they drain the
+        // remaining slices (minutes on a cold Mathlib closure) and `scope` re-raises it.
+        struct StopWorkersOnPanic<F: Fn()>(F);
+        impl<F: Fn()> Drop for StopWorkersOnPanic<F> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    (self.0)();
+                }
+            }
+        }
+        let _stop = StopWorkersOnPanic(|| {
+            set_err(anyhow::anyhow!("kernel replay slice recorder panicked"));
+        });
         // Each slice that replayed successfully is handed to the caller here, on the calling
-        // thread, as soon as it completes (also after another slice failed).
+        // thread, as soon as it completes (also after another slice failed). After the first
+        // recording error no later slice is recorded: the run already fails.
+        let mut recording_failed = false;
         for idx in done_rx {
+            if recording_failed {
+                continue;
+            }
             if let Some(Err(e)) = on_slice_replayed.as_mut().map(|f| f(&batches[idx])) {
+                recording_failed = true;
                 set_err(e);
             }
         }

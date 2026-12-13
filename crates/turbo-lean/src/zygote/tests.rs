@@ -9714,7 +9714,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         //    interrupted first replay resumes from them) and the failed module gets none.
         fs::remove_file(&kill_marker).unwrap();
         let keys = ["TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE", "TURBO_LEAN_REPLAY_JOBS"];
-        let saved: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let _restore_env: Vec<_> = keys.iter().map(|k| EnvVarGuard::capture(k)).collect();
         std::env::set_var(keys[0], "1");
         let store = TurboStore::open(Some(&store_root)).unwrap();
         let replayed = |m: &str| {
@@ -9736,13 +9736,6 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             }
             assert!(!replayed("Bad.olean"), "jobs={jobs}: a failed replay was recorded");
         }
-        for (k, v) in keys.iter().zip(saved) {
-            match v {
-                Some(v) => std::env::set_var(k, v),
-                None => std::env::remove_var(k),
-            }
-        }
-
         crate::shm_cache::reset_recorded_child_exit_status();
         let _ = fs::remove_dir_all(&tmp_dir);
     }

@@ -126,10 +126,12 @@ partitions they record BLAKE3 of compact JSON `[ordered_root_groups, ordered_hex
   `verified_dep_digest` of each module that its cone digest commits to.
 - **Kernel-replay authority rows**: a `kernel_replayed_oleans_auth` row attests that one module's
   `.olean`+`.ilean` (by digest) passed independent kernel replay against the import environment its
-  environment digest names; it never vouches for those imports, which need rows of their own. Import
-  replay records a batch's rows as soon as that batch's replay child succeeds (a failed or
-  interrupted batch records nothing), after re-checking that the sealed closure snapshot whose
-  digests it read is unchanged, so an interrupted first replay resumes where it stopped.
+  environment digest names; it never vouches for those imports, which need rows of their own.
+  Kernel replay of imported modules that need no audit (`kernel_replay_modules_with_zygote`)
+  records a batch's rows as soon as that batch's replay child succeeds (a failed or interrupted
+  batch records nothing), after re-checking that the sealed closure snapshot whose digests it read
+  is unchanged, so an interrupted first replay resumes where it stopped. Audit runs, and replays
+  combined with an audit, still record only after every batch has passed.
 
 ## 5. External Accelerators & Optional `lean-native-core` Worker (Zero TCB Expansion)
 
