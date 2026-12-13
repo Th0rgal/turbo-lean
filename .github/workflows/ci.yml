@@ -67,7 +67,18 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
         run: |
           if [ "$BASE" = "0000000000000000000000000000000000000000" ]; then BASE=HEAD; fi
-          python3 scripts/ci_impact_plan.py --base "$BASE"
+          python3 scripts/ci_impact_plan.py --check --base "$BASE"
+      - name: Require an explicit build decision before any shard can skip
+        env:
+          BUILD: ${{ steps.plan.outputs.run_lean_build }}
+          DOCS: ${{ steps.plan.outputs.docs_only }}
+          SAME: ${{ steps.plan.outputs.inputs_unchanged }}
+          FORCED: ${{ steps.plan.outputs.force_full }}
+        run: |
+          case "$BUILD:$DOCS:$SAME:$FORCED" in
+            true:*|false:true:true:false) ;;
+            *) echo "Invalid impact decision" >&2; exit 1 ;;
+          esac
 
   build-core:
     needs: impact
@@ -251,7 +262,7 @@ jobs:
             lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
 
-  # One matrix leg per deterministic, exactly-disjoint slice of the Rust suite.
+  # One job per deterministic, exactly-disjoint slice of the Rust suite.
   # `scripts/ci_rust_tests.py --shard k/6` re-derives the *global* partition from
   # ground-truth listings in every leg and fails closed on a dropped or duplicated
   # test, so widening the fan-out cannot silently lose coverage.
@@ -260,19 +271,16 @@ jobs:
   # self-hosted guests were measured to lose runner communication: 38 of 606
   # completed lean.ci jobs over the last 100 runs died with "The self-hosted runner
   # lost communication with the server", 31 of them at 600-601 s after job start.
-  # The fan-out width is a one-line knob (`matrix.shard`); `--shard k/N` accepts any
-  # `1 <= k <= N <= 16`, and the partition stays an exact disjoint cover for every N.
-  rust-tests:
+  # GitHub evaluates job conditions before expanding a matrix. Keep required
+  # check names literal even on docs-only skips. Share the actual steps and
+  # derive the partition from the fixed job ID, never from checkout data.
+  rust-tests-1:
+    name: Rust Tests (Shard 1/6)
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
-    name: Rust Tests (Shard ${{ matrix.shard }}/6)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max12g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: &rust-runner ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max12g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6]
-    steps:
+    steps: &rust-steps
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -369,8 +377,51 @@ jobs:
           # build-core, built from this exact commit (it checks `--version`).
           find . -path ./target -prune -o -print0 | xargs -0 -r touch -h -d '@1700000000'
 
-      - name: Run partitioned Rust test suite (Shard ${{ matrix.shard }}/6, exact count check)
-        run: python3 scripts/ci_rust_tests.py --shard ${{ matrix.shard }}/6
+      - name: Run partitioned Rust test suite (exact count check)
+        shell: bash
+        run: |
+          [[ "$GITHUB_JOB" =~ ^rust-tests-([1-6])$ ]] || exit 1
+          python3 scripts/ci_rust_tests.py --shard "${BASH_REMATCH[1]}/6"
+
+  rust-tests-2:
+    name: Rust Tests (Shard 2/6)
+    needs: [impact, build-core]
+    if: needs.impact.outputs.run_lean_build == 'true'
+    runs-on: *rust-runner
+    timeout-minutes: 45
+    steps: *rust-steps
+
+  rust-tests-3:
+    name: Rust Tests (Shard 3/6)
+    needs: [impact, build-core]
+    if: needs.impact.outputs.run_lean_build == 'true'
+    runs-on: *rust-runner
+    timeout-minutes: 45
+    steps: *rust-steps
+
+  rust-tests-4:
+    name: Rust Tests (Shard 4/6)
+    needs: [impact, build-core]
+    if: needs.impact.outputs.run_lean_build == 'true'
+    runs-on: *rust-runner
+    timeout-minutes: 45
+    steps: *rust-steps
+
+  rust-tests-5:
+    name: Rust Tests (Shard 5/6)
+    needs: [impact, build-core]
+    if: needs.impact.outputs.run_lean_build == 'true'
+    runs-on: *rust-runner
+    timeout-minutes: 45
+    steps: *rust-steps
+
+  rust-tests-6:
+    name: Rust Tests (Shard 6/6)
+    needs: [impact, build-core]
+    if: needs.impact.outputs.run_lean_build == 'true'
+    runs-on: *rust-runner
+    timeout-minutes: 45
+    steps: *rust-steps
 
   lean-gates:
     needs: [impact, build-core]
@@ -1018,7 +1069,7 @@ jobs:
 
   # Fail-closed required-check roll-up preserving the exact check name.
   verify:
-    needs: [impact, build-core, rust-tests, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, publish-tlpack]
+    needs: [impact, build-core, rust-tests-1, rust-tests-2, rust-tests-3, rust-tests-4, rust-tests-5, rust-tests-6, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, publish-tlpack]
     if: always() && needs.impact.outputs.run_lean_build == 'true'
     name: Build turbo-lean & Self-Verify Lean 4 Proofs
     runs-on: ubuntu-latest
@@ -1029,7 +1080,12 @@ jobs:
           GITHUB_REF_FULL: ${{ github.ref }}
           GITHUB_REPO: ${{ github.repository }}
           RES_BUILD_CORE: ${{ needs.build-core.result }}
-          RES_RUST_TESTS: ${{ needs.rust-tests.result }}
+          RES_RUST_1: ${{ needs.rust-tests-1.result }}
+          RES_RUST_2: ${{ needs.rust-tests-2.result }}
+          RES_RUST_3: ${{ needs.rust-tests-3.result }}
+          RES_RUST_4: ${{ needs.rust-tests-4.result }}
+          RES_RUST_5: ${{ needs.rust-tests-5.result }}
+          RES_RUST_6: ${{ needs.rust-tests-6.result }}
           RES_LEAN_GATES: ${{ needs.lean-gates.result }}
           RES_SELF_VERIFY_CI: ${{ needs.self-verify-ci.result }}
           RES_SELF_VERIFY_PR: ${{ needs.self-verify-pr.result }}
@@ -1040,7 +1096,12 @@ jobs:
           FAILED=0
           for pair in \
             "build-core:${RES_BUILD_CORE}" \
-            "rust-tests:${RES_RUST_TESTS}" \
+            "rust-tests-1:${RES_RUST_1}" \
+            "rust-tests-2:${RES_RUST_2}" \
+            "rust-tests-3:${RES_RUST_3}" \
+            "rust-tests-4:${RES_RUST_4}" \
+            "rust-tests-5:${RES_RUST_5}" \
+            "rust-tests-6:${RES_RUST_6}" \
             "lean-gates:${RES_LEAN_GATES}" \
             "self-verify-ci:${RES_SELF_VERIFY_CI}" \
             "self-verify-pr:${RES_SELF_VERIFY_PR}" \
