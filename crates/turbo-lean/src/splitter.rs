@@ -1092,6 +1092,9 @@ impl HygieneReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SplitResult {
+    /// An extension may consume an apparent scope command. Only Lean can
+    /// establish declaration identities and command boundaries in this case.
+    pub has_ambiguous_scope: bool,
     pub eligible_for_sharding: bool,
     pub fallback_reason: Option<String>,
     pub imports_header: String,
@@ -5569,7 +5572,51 @@ fn scan_line_leading_code_offset(
     )
 }
 
+/// Imported syntax can introduce commands which generate declarations or
+/// change elaboration. Keep a hash directive or a named block at command
+/// indentation out of the preceding theorem's replaceable proof.
+fn extension_command_head(line: &str) -> bool {
+    // A built-in prefix (#check, #print) does not determine the semantics
+    // of a longer token. Preserve directives conservatively in the cone.
+    if let Some(rest) = line.strip_prefix('#') {
+        return take_leading_lean_ident(rest).is_some_and(|(_, tail)| {
+            tail.is_empty() || tail.starts_with(char::is_whitespace)
+                || tail.starts_with(['(', '[', '{', '"'])
+        });
+    }
+    if classify_any_decl_header(line).is_some() {
+        return false;
+    }
+    let Some((keyword, rest)) = take_leading_lean_ident(line) else { return false };
+    if !rest.starts_with(char::is_whitespace) || is_lean_keyword_or_builtin(keyword)
+        || matches!(keyword, "termination_by" | "decreasing_by" | "partial_fixpoint"
+            | "inductive_fixpoint" | "coinductive_fixpoint" | "deriving" | "extends" | "calc")
+    {
+        return false;
+    }
+    let Some((_, params)) = take_leading_lean_ident(rest.trim_start()) else { return false };
+    params.trim_end().strip_suffix("where").is_some_and(|before| {
+        before.ends_with(char::is_whitespace) && !has_unbalanced_delimiters(before)
+    })
+}
+
+fn has_extension_head(span: &str) -> bool {
+    strip_decl_and_in_prefixes(span).lines().next().is_some_and(extension_command_head)
+}
+
+fn starts_extension_command(line: &str, prev: &str) -> bool {
+    if !extension_command_head(line) || prev.trim().is_empty()
+        || ends_with_unfinished_continuation(prev) || has_unbalanced_delimiters(prev)
+    {
+        return false;
+    }
+    let core = strip_decl_and_in_prefixes(prev);
+    !matches!(classify_any_decl_header(core), Some(("theorem" | "lemma" | "def" | "abbrev", _)))
+        || split_at_top_level_assign(core).is_some_and(|(_, rhs)| !rhs.trim().is_empty())
+}
+
 fn has_unbalanced_delimiters(clean_chunk: &str) -> bool {
+    let mut angles = 0usize;
     let bytes = clean_chunk.as_bytes();
     let (mut paren, mut bracket, mut brace, mut strict_brace) = (0i32, 0i32, 0i32, 0i32);
     let mut i = 0usize;
@@ -5588,6 +5635,11 @@ fn has_unbalanced_delimiters(clean_chunk: &str) -> bool {
             i += "⦄".len();
             continue;
         }
+        if bytes[i..].starts_with("⟨".as_bytes()) {
+            angles += 1;
+        } else if bytes[i..].starts_with("⟩".as_bytes()) {
+            angles = angles.saturating_sub(1);
+        }
         match bytes[i] {
             b'(' => paren += 1,
             b')' => paren = (paren - 1).max(0),
@@ -5599,7 +5651,7 @@ fn has_unbalanced_delimiters(clean_chunk: &str) -> bool {
         }
         i += 1;
     }
-    paren > 0 || bracket > 0 || brace > 0 || strict_brace > 0
+    angles > 0 || paren > 0 || bracket > 0 || brace > 0 || strict_brace > 0
 }
 
 fn ends_with_unfinished_continuation(clean_chunk: &str) -> bool {
@@ -5817,6 +5869,14 @@ fn for_each_lexed_line<'a>(
 /// commands indented inside `section ... end` blocks, and `mutual ... end` blocks without
 /// per-span heap allocations.
 fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
+    parse_command_spans_tracking_scope(src, clean, &mut false)
+}
+
+fn parse_command_spans_tracking_scope<'a>(
+    src: &'a str,
+    clean: &'a str,
+    ambiguous: &mut bool,
+) -> Vec<CmdSpan<'a>> {
     if src.is_empty() || clean.len() != src.len() {
         return Vec::new();
     }
@@ -5826,6 +5886,7 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
     let mut cur_byte_start = 0usize;
     let mut cur_byte_end = 0usize;
     let mut cur_cmd_indent: Option<usize> = None;
+    let mut continued_extension_scope = false;
     let mut mutual_depth = 0usize;
     let mut scopes = Vec::new();
 
@@ -5906,10 +5967,22 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
         // syntax. Keep that command's indented body out of the header span.
         // A genuine scope command can be indented after a declaration.
         // Leave quoted and unfinished expressions and custom bodies intact.
-        let indented_scope = !at_command_indent
-            && is_indented_scope(effective,
-                trimmed, indent, &clean[ll.line_end_no_cr..])
-            && can_precede_indented_scope(active);
+        let scope_candidate = is_indented_scope(
+            effective, trimmed, indent, &clean[ll.line_end_no_cr..],
+        );
+        let extension_scope = scope_candidate && has_extension_head(active);
+        if extension_scope {
+            *ambiguous = true;
+        }
+        // Preserve the header of a command sharing a line with an
+        // extension's apparent scope marker, even at field indentation.
+        let shared = extension_scope && (peel_scope(trimmed, effective)
+            .is_some_and(|(_, tail)| !tail.is_empty())
+            || (matches!(trimmed, "namespace" | "end") || strip_section_header_prefix(trimmed) == Some(""))
+                && continued_scope_name(&clean[ll.line_end_no_cr..], indent)
+                    .and_then(take_leading_lean_ident).is_some_and(|(_, tail)| !tail.trim().is_empty()));
+        let indented_scope = !at_command_indent && scope_candidate
+            && (shared || can_precede_indented_scope(active, indent));
         let can_start_at_indent = (at_command_indent
             || post_comment_split || indented_scope || prev_is_section_or_ns_header)
             && !prev_incomplete_ns
@@ -5918,7 +5991,8 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
         if line_num > 1
             && can_start_at_indent
             && (starts_doc_comment || (!trimmed.is_empty()
-                && (prev_is_section_or_ns_header || is_top_level_command_start(trimmed))))
+                && (prev_is_section_or_ns_header || is_top_level_command_start(trimmed)
+                    || (at_command_indent && starts_extension_command(trimmed, prev_clean)))))
             && !is_incomplete_prefix_only_span(prev_orig, prev_clean)
         {
             update_scope_stack_with_idx(&mut scopes, prev_orig, spans.len());
@@ -5933,7 +6007,17 @@ fn parse_command_spans<'a>(src: &'a str, clean: &'a str) -> Vec<CmdSpan<'a>> {
             cur_cmd_indent = None;
         }
 
-        if !trimmed.is_empty() && cur_cmd_indent.is_none() {
+        let scope_name_pending = continued_extension_scope;
+        let embedded_scope = extension_scope && cur_start_line != line_num;
+        let scope_head = unwrap_scope_line_wrappers(trimmed);
+        continued_extension_scope = embedded_scope
+            && (matches!(scope_head, "namespace" | "end") || strip_section_header_prefix(scope_head) == Some(""))
+            && continued_scope_name(&clean[ll.line_end_no_cr..], indent).is_some();
+        if embedded_scope || scope_name_pending {
+            // The next Lean command may be further indented, including
+            // after a qualified name on the following line.
+            cur_cmd_indent = None;
+        } else if !trimmed.is_empty() && cur_cmd_indent.is_none() {
             cur_cmd_indent = Some(if ll.after_prior_comment && scopes.is_empty() {
                 0
             } else {
@@ -6285,7 +6369,8 @@ fn split_mutual_block_subspans<'a>(
 
         if line_num > body_line_start
             && (is_top_inner || post_comment_split)
-            && (starts_doc || (!trimmed.is_empty() && is_top_level_command_start(trimmed)))
+            && (starts_doc || (!trimmed.is_empty() && (is_top_level_command_start(trimmed)
+                || (is_top_inner && starts_extension_command(trimmed, &body_clean[cur_byte_start..cur_byte_end])))))
         {
             let prev_end = if ll.after_prior_comment {
                 ll.effective_start
@@ -7416,10 +7501,22 @@ fn extract_section_header_name(trimmed: &str) -> String {
         .unwrap_or_default()
 }
 
-fn can_precede_indented_scope(prev: &str) -> bool {
+fn can_precede_indented_scope(prev: &str, indent: usize) -> bool {
     let head = strip_decl_and_in_prefixes(unwrap_scope_line_wrappers(prev));
-    if !is_command_start(head, true) || has_unbalanced_delimiters(prev) {
+    if has_unbalanced_delimiters(prev) {
         return false;
+    }
+    if !is_command_start(head, true) {
+        // A scope at the indentation of an extension's fields can belong
+        // to the DSL. Require a dedent from every nonempty body line.
+        let mut lines = head.lines();
+        if !lines.next().is_some_and(extension_command_head) {
+            return false;
+        }
+        let body_indent = lines.filter(|line| !line.trim().is_empty())
+            .map(|line| line.len() - line.trim_start().len()).min();
+        return body_indent.is_some_and(|base| indent < base)
+            && !ends_with_unfinished_continuation(head);
     }
     // Empty constructor and field lists are complete declarations.
     !ends_with_unfinished_continuation(head)
@@ -8245,8 +8342,9 @@ fn split_lean_source_inner(
         (sig_cln.to_string(), prf_cln.to_string())
     };
     let hygiene = audit_hygiene(&clean);
-    let spans = parse_command_spans(src, &clean);
-    let closed_sections = compute_closed_section_ranges(&spans);
+    let mut has_ambiguous_scope = false;
+    let spans = parse_command_spans_tracking_scope(src, &clean, &mut has_ambiguous_scope);
+    let closed_sections = if has_ambiguous_scope { Vec::new() } else { compute_closed_section_ranges(&spans) };
     let closed_section_min_needed =
         precompute_closed_section_min_needed_idx(&spans, &closed_sections);
 
@@ -8668,8 +8766,16 @@ fn split_lean_source_inner(
             }
         }
 
-        // Case 2: Standard top-level `theorem` / `lemma` declaration
-        if let Some((kind, name)) = classify_decl_header(span.clean_text) {
+        // A scope transition can share its line with a theorem. On the
+        // whole-module path, retain that theorem in the lexical inventory.
+        let mut preview;
+        let (header, declaration_scopes) = if has_ambiguous_scope && peel_scope(trimmed, &scope_stack).is_some() {
+            preview = scope_stack.clone();
+            (apply_scopes(&mut preview, trimmed, span_idx, |_| {}), &preview)
+        } else {
+            (span.clean_text, &scope_stack)
+        };
+        if let Some((kind, name)) = classify_decl_header(header) {
             if let Some((sig_clean, proof_clean)) = split_at_top_level_assign(span.clean_text) {
                 let (sig_orig, proof_orig) =
                     split_at_top_level_assign(span.orig_text).unwrap_or((sig_clean, proof_clean));
@@ -8726,7 +8832,7 @@ fn split_lean_source_inner(
                 }
 
                 shards.push(TheoremShard {
-                    qualified_name: qualified_decl_name(&name, &scope_stack),
+                    qualified_name: qualified_decl_name(&name, declaration_scopes),
                     name,
                     kind,
                     start_line: span.start_line,
@@ -8762,6 +8868,7 @@ fn split_lean_source_inner(
         let span_doc = doc_slice(span.orig_text, span.clean_text);
         if compute_cone {
             if is_cone_scope_or_header_directive(span.clean_text)
+                || has_extension_head(span.clean_text)
                 || (span.clean_text.trim().is_empty() && span_doc.trim_start().starts_with("/-!"))
             {
                 let norm_dir = normalize_whitespace(&span_doc);
@@ -8820,15 +8927,31 @@ fn split_lean_source_inner(
     } else {
         span_skel_orig.join("\n")
     };
+    if has_ambiguous_scope {
+        // Keep dependency provenance and bind each lexical slot to the exact
+        // original source. No reconstructed prefix is authoritative here.
+        let digest = blake3::hash(src.as_bytes());
+        for (i, shard) in shards.iter_mut().enumerate() {
+            let mut h = blake3::Hasher::new();
+            h.update(b"whole-scope-v1");
+            h.update(shard.proof_hash.as_bytes());
+            h.update(digest.as_bytes());
+            h.update(&(i as u64).to_le_bytes());
+            shard.proof_hash = h.finalize().to_hex().to_string();
+        }
+    }
     let interface_hash = interface_hasher.finalize().to_hex().to_string();
-    let eligible_for_sharding = !hygiene.has_impure_metaprograms;
-    let fallback_reason = if hygiene.has_impure_metaprograms {
+    let eligible_for_sharding = !hygiene.has_impure_metaprograms && !has_ambiguous_scope;
+    let fallback_reason = if has_ambiguous_scope {
+        Some("Extension command with ambiguous scope requires whole-module verification".into())
+    } else if hygiene.has_impure_metaprograms {
         Some("Module contains impure/reflective metaprograms (#eval/run_cmd/#guard_msgs/initialize); using WholeModule mode".to_string())
     } else {
         None
     };
 
     SplitResult {
+        has_ambiguous_scope,
         eligible_for_sharding,
         fallback_reason,
         imports_header: import_lines.join("\n"),
@@ -9376,6 +9499,7 @@ pub fn build_prefix_outline_plan_with_split(
     split: &SplitResult,
     target_decl: &str,
 ) -> Option<PrefixOutlinePlan> {
+    if split.has_ambiguous_scope { return None; }
     let min_prior = std::env::var("TURBO_LEAN_PREFIX_OUTLINE_MIN_SHARDS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -9450,7 +9574,7 @@ pub fn build_prefix_outline_plan_with_split(
             continue;
         }
         let tc = span.clean_text.trim();
-        if tc.starts_with("include ") || tc.starts_with("omit ") {
+        if tc.starts_with("include ") || tc.starts_with("omit ") || has_extension_head(tc) {
             has_unextractable_scope_leak = true;
             break;
         }
@@ -10569,7 +10693,7 @@ pub fn build_fast_olean_shard_source_with_split(
             continue;
         }
         let tc = span.clean_text.trim();
-        if tc.starts_with("include ") || tc.starts_with("omit ") {
+        if tc.starts_with("include ") || tc.starts_with("omit ") || has_extension_head(tc) {
             has_unextractable_scope_leak = true;
             break;
         }
@@ -15723,6 +15847,86 @@ mod tests {
     }
 
     #[test]
+    fn extension_commands_after_a_proof_survive_replay_and_change_environment_keys() {
+        for cmd in ["#generate_pair left right\n  with 1", "define_pair Pair where\n  value 1",
+            "#check_contract 1", "#print_custom 1", "module_pair Pair where\n  value 1"] {
+            let src = format!(
+                "namespace Example\ntheorem earlier : True := by\n  trivial\n\n{cmd}\n\
+                 theorem later : True := trivial\nend Example\n"
+            );
+            let split = split_lean_source(&src, &[]);
+            assert_eq!(split.shards.len(), 2);
+            let earlier = &split.shards[0];
+            let later = &split.shards[1];
+            assert_eq!(later.decl_name(), "Example.later");
+            assert!(!earlier.proof_text.contains(cmd), "{src}");
+            for replay in [
+                later.shard_source.clone(),
+                declaration_identity_prefix(&src, later),
+                reconstruct_single_shard_source(&src, "Example.later").unwrap().unwrap(),
+            ] {
+                assert_eq!(replay.matches(cmd).count(), 1, "{replay}");
+            }
+            let edited = split_lean_source(&src.replace('1', "2"), &[]);
+            assert_eq!(earlier.proof_hash, edited.shards[0].proof_hash);
+            assert_ne!(split.interface_hash, edited.interface_hash);
+            assert!(build_fast_olean_shard_source(&src, "Demo", &HashSet::from(["later".into()])).is_none());
+            assert_ne!(later.prefix_env_hash, edited.shards[1].prefix_env_hash);
+            assert_ne!(later.cone_env_hash, edited.shards[1].cone_env_hash);
+        }
+    }
+
+    #[test]
+    fn extension_dependencies_survive_other_preceding_commands() {
+        for before in [
+            "def unused : Nat := 0", "mutual\n  theorem earlier : True := trivial\nend",
+            "theorem earlier : True := trivial\n/- gap\n-/", "def unused := 0\n@[example_attr]",
+        ] {
+            let src = format!("{before}\n#generate_pair(1)\ntheorem later : True := trivial\n");
+            let a = split_lean_source(&src, &[]);
+            let b = split_lean_source(&src.replace("(1)", "(2)"), &[]);
+            if before.starts_with("mutual") {
+                assert_eq!(a.shards.len(), 2);
+            }
+            assert_ne!(a.shards.last().unwrap().cone_env_hash, b.shards.last().unwrap().cone_env_hash, "{src}");
+        }
+    }
+
+    #[test]
+    fn extension_detection_keeps_ordinary_declaration_dependencies() {
+        let src = "def bound : Nat := 2\nstructure S where\n  value : Fin bound\ntheorem target (s : S) : True := trivial\ntheorem independent : True := trivial\n";
+        let a = split_lean_source(src, &[]);
+        let b = split_lean_source(&src.replace('2', "3"), &[]);
+        assert_ne!(a.shards[0].cone_env_hash, b.shards[0].cone_env_hash);
+        assert_eq!(a.shards[1].cone_env_hash, b.shards[1].cone_env_hash);
+    }
+
+    #[test]
+    fn extension_commands_in_closed_sections_survive_reconstruction() {
+        let src = "section S\ntheorem earlier : True := trivial\n#generate_pair left right\ndefine_pair Pair where\n  value 1\nend S\ntheorem later : True := trivial\n";
+        let replay = reconstruct_single_shard_source(src, "later").unwrap().unwrap();
+        assert!(replay.contains("#generate_pair left right") && replay.contains("value 1"), "{replay}");
+    }
+
+    #[test]
+    fn extension_candidates_inside_proof_terms_keep_their_declaration() {
+        for proof in [
+            "by\n  exact h\nwhere\n  h : True := trivial",
+            "by\n     skip\n  /- gap\n  -/ finish_block X where",
+            "by\n  have xs : Array Nat := (\n#[1, 2])\n  trivial",
+            "by\n  have p : Nat × Nat := ⟨1,\n2⟩\n  trivial",
+            "by\n  have p := ⟨f\n#custom_term 1, 2⟩\n  trivial",
+            "by\n  have syntaxNode := \u{60}(command|\n#generate_pair left right)\n  trivial",
+        ] {
+            let src = format!("theorem t : True := {proof}\ntheorem u : True := trivial\n");
+            let clean = strip_lean_comments(&src);
+            let spans = parse_command_spans(&src, &clean);
+            assert_eq!(spans.len(), 2, "{src}");
+            assert!(spans[0].orig_text.contains(proof));
+        }
+    }
+
+    #[test]
     fn test_theorem_with_where_clause_stubs_cleanly() {
         let src = "namespace WhereDemo\ntheorem thm_with_where (n : Nat) : n + 1 = 1 + n := by\n  exact helper n\nwhere\n  helper (k : Nat) : k + 1 = 1 + k := by\n    omega\n\ntheorem pat_thm_with_where : Nat → True\n  | 0 => match true with\n    | true => aux\n    | false => aux\n  | n + 1 => pat_thm_with_where n\nwhere\n  aux : True := trivial\n\ntheorem downstream_thm (m : Nat) : m + 1 = 1 + m :=\n  thm_with_where m\nend WhereDemo\n";
         let split = split_lean_source(src, &[]);
@@ -19574,6 +19778,47 @@ opaque rawWrite (fd : UInt32) : IO UInt64
             assert_eq!(ty.trim(), "let n := 1; Fin n");
             assert_eq!(default.is_some(), rhs.matches(":=").count() == 2);
         }
+    }
+
+    #[test]
+    fn ambiguous_scope_preserves_indented_theorem_inventory() {
+        let deeper = "namespace A\ndefine_pair Pair where\n  1\n  namespace B\n    theorem hidden : True := trivial\n  end B\nend A\n";
+        let split = split_lean_source(deeper, &[]);
+        assert!(split.has_ambiguous_scope);
+        assert_eq!(split.shards.len(), 1);
+        assert_eq!(split.shards[0].name, "hidden");
+        let shared = "namespace A\n#check Nat\nend A theorem t : True := by\n  set_option maxHeartbeats 200000 in\n  trivial\n";
+        let shared_split = split_lean_source(shared, &[]);
+        assert!(shared_split.shards[0].proof_text.contains("trivial"));
+        for header in ["namespace\n    B", "end\n    A", "section\n    S",
+            "noncomputable section\n    S", "public section\n    S", "meta section\n    S"] {
+            let src = format!("namespace A\ndefine_pair Pair where\n  1\n  {header}\n      theorem hidden : True := trivial\n");
+            let split = split_lean_source(&src, &[]);
+            assert!(split.has_ambiguous_scope && split.shards.len() == 1, "{src}");
+        }
+        for marker in ["namespace B", "end A"] {
+            for indent in ["", "  "] {
+                let src = format!("namespace A\n{indent}define_pair Pair where\n  1\n  {marker}\n  theorem hidden : True := trivial\n");
+                let split = split_lean_source(&src, &[]);
+                assert!(split.has_ambiguous_scope, "{src}");
+                assert_eq!(split.shards.len(), 1, "{src}");
+                assert_eq!(split.shards[0].name, "hidden");
+            }
+        }
+    }
+
+    #[test]
+    fn dedented_scopes_after_extension_bodies() {
+        let src = "namespace A\ndef x := 0\ndefine_pair Pair where\n    1\n  end A\ntheorem outside : True := trivial\n";
+        let split = split_lean_source(src, &[]);
+        assert_eq!(split.shards[0].decl_name(), "outside");
+        let replay = reconstruct_single_shard_source(src, "outside").unwrap().unwrap();
+        assert_eq!(replay.matches("end A").count(), 1);
+        assert!(replay.contains("define_pair Pair where\n    1"));
+        let src = "def x := 0\ndefine_pair Pair where\n    1\n  namespace A\ntheorem inside : True := trivial\nend A\n";
+        assert_eq!(split_lean_source(src, &[]).shards[0].decl_name(), "A.inside");
+        let src = "namespace A\ndef x := 0\ndefine_pair Pair where\n  interface I where\n    field\n  end A\ntheorem inside : True := trivial\nend A\n";
+        assert_eq!(split_lean_source(src, &[]).shards[0].decl_name(), "A.inside");
     }
 
     #[test]

@@ -532,7 +532,7 @@ impl PrClassificationAccum {
             let qualified = format!("{}::{}", rel_path, s.name);
             if let Some(bs) = base_by_name.get(s.name.as_str()) {
                 let k = compute_shard_key_with_args(&self.toolchain, &s, file_lean_args, None);
-                if k == bs.shard_key(&self.toolchain, base_lean_args).as_ref() {
+                if !cur_split.has_ambiguous_scope && k == bs.shard_key(&self.toolchain, base_lean_args).as_ref() {
                     self.unchanged_theorems.push(qualified);
                 } else if s.stmt_hash == bs.stmt_hash()
                     && s.prefix_env_hash == bs.prefix_env_hash()
@@ -737,7 +737,7 @@ pub(crate) fn build_cached_head_file_entry(
                     }
                 }
             }
-            if p_len > 0 && p_len + 1024 < src_len {
+            if !sp.has_ambiguous_scope && p_len > 0 && p_len + 1024 < src_len {
                 let prefix_slice = &base_src[..p_len];
                 let suffix_slice = &base_src[p_len..];
                 let prefix_sp = split_lean_source_fast_no_cone(prefix_slice, &dep_hashes);
@@ -854,7 +854,7 @@ fn try_split_prefix_against_base(
     base_entry: &CachedHeadFileEntry,
 ) -> Option<splitter::SplitResult> {
     let mut prefix_sp = split_lean_source_fast_no_cone(prefix_src, &base_entry.dep_hashes);
-    if prefix_sp.interface_hash == base_entry.prefix_interface_hash
+    if !prefix_sp.has_ambiguous_scope && prefix_sp.interface_hash == base_entry.prefix_interface_hash
         && prefix_sp.shards.len() == base_entry.shards.len()
         && prefix_sp.hygiene.is_clean_for_certification()
     {
@@ -4726,7 +4726,8 @@ fn run_lean_temp_file(
         }
         let reader_lean_path_env = reader_lp_parts.join(":");
         let mut stub_ok = Vec::new();
-        for sh in crate::splitter::split_lean_source(src, &[]).shards {
+        let split = crate::splitter::split_lean_source(src, &[]);
+        for sh in split.shards.into_iter().filter(|_| !split.has_ambiguous_scope) {
             if crate::splitter::strip_lean_comments(&sh.proof_text).trim() == "sorry"
                 && !crate::splitter::matches_uncached_or_fast_verify_name(sh.decl_name(), audit)
             {
@@ -14119,23 +14120,44 @@ pub fn run_pr_verify_command(
     } else {
         None
     };
+    let requires_original = |path: &str| current_splits.get(path).is_some_and(|sp| sp.has_ambiguous_scope);
+    let mut original_types = std::collections::HashMap::new();
     let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
-    for (rel_path, file_shards) in shards_by_file {
+    for (rel_path, mut file_shards) in shards_by_file {
         let src = current_files
             .get(&rel_path)
             .context("Missing source for declaration identity confirmation")?;
         let abs_file = canon_dir.join(&rel_path);
-        let shard_refs: Vec<&splitter::TheoremShard> =
-            file_shards.iter().map(|(_, sh, _)| sh).collect();
-        let attested = crate::check::confirm_file_decl_identities_with_extra_dirs(
-            src,
-            &shard_refs,
-            &canon_dir,
-            &abs_file,
-            is_untrusted,
-            &verification_trust.extra_ro_olean_dirs,
-            None,
-        )?;
+        let attested = if requires_original(&rel_path) {
+            let mut inventory = current_splits[&rel_path].shards.clone();
+            anyhow::ensure!(inventory.len() == file_shards.len() &&
+                inventory.iter().zip(&file_shards).all(|(a, (_, b, _))|
+                    a.start_line == b.start_line && a.prefix_env_hash == b.prefix_env_hash),
+                "Incomplete ambiguous scope inventory in {rel_path}");
+            let ids = crate::check::resolve_scope_identities(
+                src, &mut inventory, &canon_dir, &abs_file, is_untrusted, false,
+                &verification_trust.extra_ro_olean_dirs, None,
+            )?;
+            original_types.insert(rel_path.clone(), ids.iter().map(|id|
+                (id.decl_name.clone(), id.kernel_type_hash.clone())).collect::<Vec<_>>());
+            for ((_, sh, fast), resolved) in file_shards.iter_mut().zip(inventory) {
+                *sh = resolved;
+                *fast = false;
+            }
+            ids
+        } else {
+            let shard_refs: Vec<&splitter::TheoremShard> =
+                file_shards.iter().map(|(_, sh, _)| sh).collect();
+            crate::check::confirm_file_decl_identities_with_extra_dirs(
+                src,
+                &shard_refs,
+                &canon_dir,
+                &abs_file,
+                is_untrusted,
+                &verification_trust.extra_ro_olean_dirs,
+                None,
+            )?
+        };
         let file_lean_args_for_kernel = if kernel_audit_digest.is_some() {
             if let Some(ref cfg) = untrusted_pr_cfg {
                 crate::module_builder::resolve_file_lean_args_in_package(&cfg.root_pkg, &abs_file)
@@ -14192,7 +14214,7 @@ pub fn run_pr_verify_command(
             for (rel_path, file_shards) in &attested_shards_by_file {
                 let strictly_clean = file_hygiene_strictly_clean(rel_path);
                 let mut uncached = Vec::new();
-                let mut can_fast_olean = !is_untrusted && strictly_clean;
+                let mut can_fast_olean = !is_untrusted && strictly_clean && !requires_original(rel_path);
                 for (std_k, eff_k, sh, fast_ok, kth) in file_shards {
                     let k = if use_standard_keys {
                         std_k.clone()
@@ -14264,7 +14286,7 @@ pub fn run_pr_verify_command(
     let proof_only_rel_files: Vec<String> = classification
         .modified_files
         .iter()
-        .filter(|f| !classification.altered_interface_files.contains(f))
+        .filter(|f| !requires_original(f) && !classification.altered_interface_files.contains(f))
         .cloned()
         .collect();
     let KernelStatementDiffOutcome {
@@ -14705,7 +14727,7 @@ pub fn run_pr_verify_command(
             if let Some(ref remote_url) = remote_http {
                 for (rel_path, file_uncached, can_fast_olean) in uncached_by_file {
                     if !classification.axiom_flags.is_empty()
-                        || !file_hygiene_strictly_clean(&rel_path)
+                        || requires_original(&rel_path) || !file_hygiene_strictly_clean(&rel_path)
                     {
                         remaining_local.push((rel_path, file_uncached, false));
                         continue;
@@ -14847,13 +14869,13 @@ pub fn run_pr_verify_command(
                     } else {
                         std::borrow::Cow::Owned(fs::read_to_string(&abs_file).unwrap_or_default())
                     };
-                    let uncached_names: std::collections::HashSet<String> = file_uncached
-                        .iter()
-                        .map(|(_, sh, _)| sh.rooted_name())
-                        .collect();
-                    let file_expected_types: Vec<(String, String)> = file_uncached
-                        .iter()
-                        .map(|(_, sh, kth)| (sh.decl_name().to_string(), kth.clone()))
+                    // Replaying the original module checks every recovered type.
+                    // Publication remains restricted to the missing receipts.
+                    let file_expected_types = original_types.get(rel_path).cloned().unwrap_or_else(||
+                        file_uncached.iter().map(|(_, sh, kth)|
+                            (sh.decl_name().to_string(), kth.clone())).collect());
+                    let uncached_names: std::collections::HashSet<String> = file_expected_types.iter()
+                        .map(|(name, _)| format!("_root_.{}", splitter::canonicalize_lean_name(name)))
                         .collect();
                     let f_t0 = Instant::now();
 
@@ -15020,7 +15042,7 @@ pub fn run_pr_verify_command(
                     };
 
                     let strictly_clean_file = file_hygiene_strictly_clean(rel_path);
-                    if !verified_ok && (is_untrusted || !strictly_clean_file) {
+                    if !verified_ok && (is_untrusted || !strictly_clean_file || requires_original(rel_path)) {
                         let out = if is_untrusted {
                             run_lean_temp_file(
                                 worker_store,
@@ -19737,6 +19759,72 @@ lean_lib «Assurance» where
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_scope_original_module_checks() -> Result<()> {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::module_builder::BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = crate::check::PrivateScratchDir::create(
+            &crate::check::verified_private_temp_scratch_base()?, "scope_replay",
+        )?;
+        let root = scratch.path.join("repo");
+        let dir = root.join("Demo");
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("Basic.lean");
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(root.join("lakefile.toml"), r#"name = "fixture"
+defaultTargets = ["Demo"]
+[[lean_lib]]
+name = "Demo"
+roots = ["Demo.Basic", "Demo.Support"]
+"#)?;
+        fs::write(dir.join("Support.lean"), "import Lean\n")?;
+        let source = r#"import Demo.Support
+macro "define_pair" n:ident "where" v:num "end" ident : command => `(command| def $n := ($v, $v))
+namespace A
+define_pair Pair where
+  1
+  end A
+  theorem outside : True := trivial
+end A
+"#;
+        fs::write(&file, source)?;
+        git_init_and_commit(&root, "base")?;
+        let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
+        let sandbox = crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(&scratch.path)?;
+        let check = |store: &mut TurboStore, path: &Path, decl: Option<&str>| {
+            crate::check::evaluate_check_command_value(
+                store, path.to_path_buf(), decl.map(String::from), root.clone(),
+            )
+        };
+        let verify = |store: &mut TurboStore, mode: &str| {
+            let _fixture = crate::module_builder::ScopedTestBwrapOverride::set(
+                sandbox.to_string_lossy().into_owned(),
+            );
+            run_pr_verify_command(store, true, root.clone(), "HEAD".into(), mode.into(),
+                true, None, None, None, None, false, 0, None)
+        };
+        fs::write(&file, source.replace("trivial", "True.intro"))?;
+        assert!(!root.join(".lake/build/lib/lean/Demo/Support.olean").exists());
+        assert_eq!(check(&mut store, &file, Some("A.outside"))?["decl"], "A.outside");
+        check(&mut store, &file, None)?;
+        assert_eq!(check(&mut store, &dir, None)?["shard_hits"], 1);
+        let hit = check(&mut store, &file, Some("_root_.A.outside"))?;
+        assert_eq!(hit["decl"], "A.outside");
+        assert_eq!(hit["status"], "theorem_cache_hit");
+        assert!(check(&mut store, &file, Some("_root_.outside")).is_err());
+        for mode in ["trusted", "untrusted"] {
+            verify(&mut store, mode)?;
+        }
+        fs::write(&file, source.replace("trivial", "False.elim True.intro"))?;
+        assert!(check(&mut store, &file, None).is_err());
+        assert!(check(&mut store, &dir, None).is_err());
+        assert!(check(&mut store, &file, Some("A.outside")).is_err());
+        for mode in ["trusted", "untrusted"] {
+            assert!(verify(&mut store, mode).is_err());
+        }
         Ok(())
     }
 

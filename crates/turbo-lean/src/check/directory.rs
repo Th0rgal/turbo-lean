@@ -71,7 +71,7 @@ pub(super) fn check_directory(
     let mut parsed_files = Vec::with_capacity(split_entries.len());
     let kernel_audit_digest = kernel_prov.shard_cache_digest();
     let mut all_shard_keys = Vec::new();
-    let mut sorry_files: Vec<PathBuf> = Vec::new();
+    let mut whole_files: Vec<PathBuf> = Vec::new();
     let tainted_sorry_paths = if allow_sorry {
         crate::lake_build::workspace_tainted_sorry_paths(canon_dir, &dir_files)
     } else {
@@ -86,12 +86,12 @@ pub(super) fn check_directory(
         dir_hasher.update(b"\n");
 
         let lf_canon = lf.canonicalize().unwrap_or_else(|_| lf.clone());
-        if allow_sorry
+        if split.has_ambiguous_scope || allow_sorry
             && split.hygiene.is_clean_modulo_sorry()
             && (!split.hygiene.is_clean_for_certification()
                 || tainted_sorry_paths.contains(&lf_canon))
         {
-            sorry_files.push(lf);
+            whole_files.push(lf);
             continue;
         }
 
@@ -145,9 +145,9 @@ pub(super) fn check_directory(
 
     let mut dir_used_sorry = false;
     let mut dir_sorry_decls: Vec<String> = Vec::new();
-    let mut dir_sorry_hits = 0usize;
-    let mut dir_sorry_misses = 0usize;
-    for sf in &sorry_files {
+    let mut whole_hits = 0usize;
+    let mut whole_misses = 0usize;
+    for sf in &whole_files {
         let sorry_prep_started = Instant::now();
         let mut sf_src =
             fs::read_to_string(sf).with_context(|| format!("Failed to read {}", sf.display()))?;
@@ -175,7 +175,8 @@ pub(super) fn check_directory(
             jobs,
             true,
             remote_http,
-            true,
+            allow_sorry,
+            None,
             None,
         );
         if sf_res.is_err() && allow_sorry {
@@ -184,11 +185,11 @@ pub(super) fn check_directory(
             );
         }
         let sf_json = sf_res?;
-        dir_sorry_hits += sf_json
+        whole_hits += sf_json
             .get("shard_hits")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
-        dir_sorry_misses += sf_json
+        whole_misses += sf_json
             .get("shard_misses")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
@@ -282,12 +283,12 @@ pub(super) fn check_directory(
     let total_misses: usize = uncached_files.iter().map(|(_, _, _, u, _)| u.len()).sum();
     if total_misses == 0 {
         let elapsed_ms = t0.elapsed().as_millis();
-        let combined_hits = total_hits + dir_sorry_hits;
-        let combined_misses = dir_sorry_misses;
+        let combined_hits = total_hits + whole_hits;
+        let combined_misses = whole_misses;
         let mut out_json = serde_json::json!({
             "status": if dir_used_sorry {
                 "verified_modulo_sorry"
-            } else if dir_sorry_misses > 0 || deferred_verified_files > 0 {
+            } else if whole_misses > 0 || deferred_verified_files > 0 {
                 "file_verified"
             } else {
                 "all_shards_cached"
@@ -776,8 +777,8 @@ pub(super) fn check_directory(
     store.batch_publish_theorem_shards(toolchain, "trusted", &all_batch_items)?;
 
     let elapsed_ms = t0.elapsed().as_millis();
-    let combined_hits = total_hits + dir_sorry_hits;
-    let combined_misses = total_misses + dir_sorry_misses;
+    let combined_hits = total_hits + whole_hits;
+    let combined_misses = total_misses + whole_misses;
     let mut out_json = serde_json::json!({
         "status": if dir_used_sorry { "verified_modulo_sorry" } else { "file_verified" },
         "mode": dir_verify_mode,
