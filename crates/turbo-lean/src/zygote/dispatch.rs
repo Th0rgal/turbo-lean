@@ -6067,6 +6067,10 @@ fn cow_pool_check_impl(
         }));
     }
 
+    // A COW overlay cannot establish the target through a lexical prefix.
+    // Refuse the scoped request before lookup or publication.
+    anyhow::ensure!(!split.has_ambiguous_scope || decl_clean.is_none(),
+        "Ambiguous extension scope in COW overlay. Check the original file with turbo-lean check --decl instead");
     let (target_shard_opt, eval_source, stub_targets) = if let Some(target_decl) = decl_clean {
         let idx = crate::splitter::find_decl_shard_index(&split.shards, target_decl)?;
         let Some(shard) = idx.map(|i| split.shards[i].clone()) else {

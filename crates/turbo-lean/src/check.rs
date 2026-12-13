@@ -35,7 +35,7 @@ pub use diagnostics::{
 pub(crate) use identity::{
     confirm_decl_identity, confirm_decl_identity_with_budget,
     confirm_file_decl_identities_with_budget, confirm_file_decl_identities_with_extra_dirs,
-    create_readonly_private_file, freeze_private_dir, stage_isolated_module_artifacts,
+    create_readonly_private_file, freeze_private_dir, resolve_scope_identities, stage_isolated_module_artifacts,
     thaw_private_dir_tree, verified_private_temp_scratch_base, PrivateScratchDir,
 };
 #[cfg(test)]
@@ -317,16 +317,52 @@ pub fn run_check_command_with_options(
     .map(|_| ())
 }
 
+fn prepare_check_imports(
+    store: &mut TurboStore,
+    root: &Path,
+    file: &PathBuf,
+    allow_sorry: bool,
+) -> Result<()> {
+    let files = std::slice::from_ref(file);
+    let build_missing = !crate::lake_build::worktree_auto_link_disabled(root)
+        && crate::lake_build::has_lake_config(root);
+    let result = crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
+        root, files, build_missing,
+    ).and_then(|_| crate::module_builder::ensure_imported_oleans_replayed_with_options(
+        store, root, files, allow_sorry,
+    ));
+    if result.is_err() && allow_sorry {
+        crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(root, files);
+    }
+    result.map(|_| ())
+}
+
 fn resolve_workspace_imported_decl_submodule(
     canon_dir: &Path,
     initial_file: &Path,
     target_decl: &str,
+    mut resolve: impl FnMut(&Path, &str, &mut splitter::SplitResult) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     let Ok(initial_src) = fs::read_to_string(initial_file) else {
         return Ok(None);
     };
-    let initial_split = split_lean_source(&initial_src, &[]);
-    if splitter::find_decl_shard_index(&initial_split.shards, target_decl)?.is_some() {
+    // A matching short name is only a reason to ask Lean. Resolve all
+    // plausible candidates before selecting a module or declaring a tie.
+    let mut candidate = |file: &Path, src: &str, split: &mut splitter::SplitResult| -> Result<bool> {
+        if split.has_ambiguous_scope {
+            let target = splitter::host_name_components(target_decl.trim_start_matches("_root_."));
+            if !split.shards.iter().any(|sh| {
+                let name = splitter::host_name_components(sh.name.trim_start_matches("_root_."));
+                name.ends_with(&target) || target.ends_with(&name)
+            }) {
+                return Ok(false);
+            }
+            resolve(file, src, split)?;
+        }
+        Ok(splitter::find_decl_shard_index(&split.shards, target_decl)?.is_some())
+    };
+    let mut initial_split = split_lean_source(&initial_src, &[]);
+    if candidate(initial_file, &initial_src, &mut initial_split)? {
         return Ok(None);
     }
     let root_pkg_opt = crate::module_builder::optional_package_config(canon_dir)
@@ -372,8 +408,8 @@ fn resolve_workspace_imported_decl_submodule(
         let Ok(cand_src) = fs::read_to_string(&cand_path) else {
             continue;
         };
-        let cand_split = split_lean_source(&cand_src, &[]);
-        if splitter::find_decl_shard_index(&cand_split.shards, target_decl)?.is_some() {
+        let mut cand_split = split_lean_source(&cand_src, &[]);
+        if candidate(&cand_path, &cand_src, &mut cand_split)? {
             anyhow::ensure!(
                 found.is_none(),
                 "Ambiguous declaration `{target_decl}` in imported modules: {} and {}",
@@ -484,7 +520,16 @@ pub(crate) fn run_check_command_inner(
     if let Some(target_decl) = decl.as_deref() {
         if resolved_file.is_file() {
             if let Some(sub_path) =
-                resolve_workspace_imported_decl_submodule(&canon_dir, &resolved_file, target_decl)?
+                resolve_workspace_imported_decl_submodule(
+                    &canon_dir, &resolved_file, target_decl, |path, src, sp| {
+                        anyhow::ensure!(sp.hygiene.is_clean_or_deferred_to_kernel_gate()
+                            || (allow_sorry && sp.hygiene.is_clean_modulo_sorry()),
+                            "Uncertifiable extension module {}", path.display());
+                        prepare_check_imports(store, &canon_dir, &path.canonicalize()?, allow_sorry)?;
+                        resolve_scope_identities(src, &mut sp.shards, &canon_dir, path, false, allow_sorry, &[], Some(t0))?;
+                        Ok(())
+                    },
+                )?
             {
                 file = sub_path
                     .strip_prefix(&canon_dir)
@@ -513,7 +558,9 @@ pub(crate) fn run_check_command_inner(
                 let source = fs::read_to_string(&canon_resolved_initial)?;
                 let violations = if let Some(target) = decl.as_deref() {
                     let split = split_lean_source(&source, &[]);
-                    if let Some(idx) = splitter::find_decl_shard_index(&split.shards, target)? {
+                    if split.has_ambiguous_scope {
+                        hygiene.disallowed_items()
+                    } else if let Some(idx) = splitter::find_decl_shard_index(&split.shards, target)? {
                         let cone = single_decl::audited_cone_source(&source, &split.shards[idx])?;
                         splitter::audit_hygiene(&splitter::strip_lean_comments(&cone))
                             .disallowed_items()
@@ -543,33 +590,7 @@ pub(crate) fn run_check_command_inner(
         }
         phase_timer.record_span_since("split_and_hygiene", hygiene_started);
         let import_started = Instant::now();
-        let build_missing = !crate::lake_build::worktree_auto_link_disabled(&canon_dir)
-            && crate::lake_build::has_lake_config(&canon_dir);
-        let fresh_res = crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
-            &canon_dir,
-            std::slice::from_ref(&canon_resolved_initial),
-            build_missing,
-        );
-        if fresh_res.is_err() && allow_sorry {
-            crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(
-                &canon_dir,
-                std::slice::from_ref(&canon_resolved_initial),
-            );
-        }
-        fresh_res?;
-        let import_res = crate::module_builder::ensure_imported_oleans_replayed_with_options(
-            store,
-            &canon_dir,
-            std::slice::from_ref(&canon_resolved_initial),
-            allow_sorry,
-        );
-        if import_res.is_err() && allow_sorry {
-            crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(
-                &canon_dir,
-                std::slice::from_ref(&canon_resolved_initial),
-            );
-        }
-        import_res?;
+        prepare_check_imports(store, &canon_dir, &canon_resolved_initial, allow_sorry)?;
         phase_timer.record_span_since("import_refresh", import_started);
     }
     let _lean_phase = crate::zygote::LeanPhaseGuard::start();
@@ -766,7 +787,7 @@ pub(crate) fn run_check_command_inner(
 
     let decl_mode = decl.is_some();
     let res_or_err: Result<serde_json::Value> = (|| {
-        if let Some(target_decl) = decl {
+        if let Some(target_decl) = decl.as_deref().filter(|_| !split.has_ambiguous_scope) {
             check_single_decl(
                 store,
                 db_warm_on_open,
@@ -779,7 +800,7 @@ pub(crate) fn run_check_command_inner(
                 &canon_resolved_initial,
                 &canon_dir,
                 &toolchain,
-                &target_decl,
+                target_decl,
                 src,
                 &mut cached_file_blake3,
                 &mut split,
@@ -818,6 +839,7 @@ pub(crate) fn run_check_command_inner(
                 remote_http.as_deref(),
                 allow_sorry,
                 defer_con_leche_shards.then_some(&mut deferred_shards),
+                decl.as_deref(),
             )?;
             if emit_olean {
                 let emit_olean_started = Instant::now();
