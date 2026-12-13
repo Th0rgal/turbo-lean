@@ -4189,6 +4189,8 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                 is_untrusted,
             )
         }
+        // Too little disk for the batch: each module alone would copy again, draining it.
+        Err(e) if e.is::<crate::zygote::ClosureLowDisk>() => Err(e),
         Err(batch_err) if mod_names.len() == 1 => {
             let mut per_mod = HashMap::with_capacity(1);
             per_mod.insert(mod_names[0].clone(), (Err(batch_err), None));

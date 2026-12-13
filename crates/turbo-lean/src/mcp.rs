@@ -5114,27 +5114,145 @@ pub fn read_next_mcp_message<R: BufRead>(
     }
 }
 
+/// Tools whose calls run on the proof worker.
+const WORKER_TOOLS: &[&str] = &[
+    "pool.attach",
+    "pool.check",
+    "turbo_check_decl",
+    "turbo_agent_step",
+    "turbo_try_candidates",
+    "turbo_auto_close",
+    "turbo_diagnose_file",
+    "turbo_audit_spec",
+    "turbo_fast_check",
+    "turbo_pr_verify",
+];
+
+/// Longest a tool call waits for a proof worker build before answering "retry shortly".
+const WORKER_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+
+type WorkerWaiter<'a> =
+    dyn FnMut(&Path, &mut dyn FnMut(std::time::Duration)) -> crate::zygote::WorkerWait + 'a;
+
+/// [`handle_mcp_jsonrpc_request`] for the stdio server. A call that runs on the proof worker
+/// first waits for a one-time worker build (`wait_for_worker`, capped at [`WORKER_WAIT_CAP`],
+/// before the call's own timeout starts), sending `notifications/progress` meanwhile when the
+/// client gave a `progressToken`. A build still running then gets a "retry shortly" error reply
+/// that is plainly not a verification result; a failed build gets its error.
+fn handle_mcp_stdio_request(
+    req: &serde_json::Value,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+    wait_for_worker: &mut WorkerWaiter<'_>,
+    notify: &mut dyn FnMut(serde_json::Value),
+) -> Option<serde_json::Value> {
+    let worker_tool = req.get("method").and_then(|v| v.as_str()) == Some("tools/call")
+        && req
+            .pointer("/params/name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|name| WORKER_TOOLS.contains(&name));
+    if !worker_tool {
+        return handle_mcp_jsonrpc_request(req, project_dir, cache_dir);
+    }
+    let args = req.pointer("/params/arguments");
+    let path = |key: &str| args?.get(key)?.as_str().map(Path::new);
+    let dot = Path::new(".");
+    let project = path("project_dir").or(project_dir).unwrap_or(dot);
+    let worktree = match req.pointer("/params/name").and_then(|v| v.as_str()) {
+        Some("pool.attach" | "pool.check") => path("worktree"),
+        _ => None,
+    };
+    let dir = worktree.map(Path::to_path_buf).unwrap_or_else(|| {
+        crate::check::check_project_dir(path("file").unwrap_or(dot), project)
+    });
+    let token = req.pointer("/params/_meta/progressToken").cloned();
+    let mut tick = |elapsed: std::time::Duration| {
+        if let Some(token) = &token {
+            notify(serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": token,
+                    "progress": elapsed.as_secs_f64(),
+                    "message": "TurboLean is compiling its proof worker (one-time)",
+                },
+            }));
+        }
+    };
+    let reply = |text: String, is_error: bool| {
+        Some(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            "result": {"content": [{"type": "text", "text": text}], "isError": is_error},
+        }))
+    };
+    match wait_for_worker(&dir, &mut tick) {
+        crate::zygote::WorkerWait::Ready(note) => {
+            let mut resp = handle_mcp_jsonrpc_request(req, project_dir, cache_dir)?;
+            if let (Some(note), Some(content)) = (
+                note,
+                resp.pointer_mut("/result/content").and_then(|c| c.as_array_mut()),
+            ) {
+                content.push(serde_json::json!({ "type": "text", "text": format!("note: {note}") }));
+            }
+            Some(resp)
+        }
+        crate::zygote::WorkerWait::Pending { toolchain, secs_left } => reply(
+            format!(
+                "TurboLean is compiling its proof worker for {toolchain} (one-time, about \
+                 {secs_left} s left); retry this call shortly. Nothing was checked: this is not \
+                 a verification result."
+            ),
+            // An error, so a client that only reads `isError` never takes it for a pass.
+            true,
+        ),
+        crate::zygote::WorkerWait::Failed(error) => {
+            reply(format!("TurboLean could not build its proof worker: {error}"), true)
+        }
+    }
+}
+
+fn write_mcp_message(
+    writer: &mut impl Write,
+    msg: &serde_json::Value,
+    framed: bool,
+) -> Result<()> {
+    let payload = serde_json::to_string(msg)?;
+    if framed {
+        write!(writer, "Content-Length: {}\r\n\r\n{}", payload.len(), payload)?;
+    } else {
+        writeln!(writer, "{}", payload)?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
 /// Run the full JSON-RPC 2.0 Model Context Protocol (MCP) Server over `stdio`.
 pub fn run_mcp_stdio_server(project_dir: Option<&Path>, cache_dir: Option<&Path>) -> Result<()> {
+    // Start the one-time proof worker build now, so the first tool call finds it done or
+    // in progress; detached, so it finishes even when the client restarts this server.
+    let worker_project = project_dir.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+    if let Some(dir) = worker_project {
+        if let Err(error) = crate::zygote::spawn_detached_prewarm(&dir, cache_dir) {
+            eprintln!("turbo-lean: proof worker prewarm skipped: {error:#}");
+        }
+    }
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut writer = stdout.lock();
+    let mut wait_for_worker = |dir: &Path, tick: &mut dyn FnMut(std::time::Duration)| {
+        crate::zygote::wait_for_project_worker(dir, cache_dir, WORKER_WAIT_CAP, tick)
+    };
 
     while let Some((req, framed)) = read_next_mcp_message(&mut reader)? {
-        if let Some(resp) = handle_mcp_jsonrpc_request(&req, project_dir, cache_dir) {
-            let payload = serde_json::to_string(&resp)?;
-            if framed {
-                write!(
-                    writer,
-                    "Content-Length: {}\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                )?;
-            } else {
-                writeln!(writer, "{}", payload)?;
-            }
-            writer.flush()?;
+        let mut notify = |msg: serde_json::Value| {
+            let _ = write_mcp_message(&mut writer, &msg, framed);
+        };
+        let resp =
+            handle_mcp_stdio_request(&req, project_dir, cache_dir, &mut wait_for_worker, &mut notify);
+        if let Some(resp) = resp {
+            write_mcp_message(&mut writer, &resp, framed)?;
         }
     }
     Ok(())
@@ -8182,5 +8300,134 @@ end Demo.Nested
         assert!(after_ns.contains("end Demo.Nested"), "closing namespace preserved: {after_ns}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The stdio worker gate: only worker tool calls wait (for the working directory when they
+    /// name none); a build still running answers an error "retry shortly" that is not a
+    /// verification result, with progress notifications carrying the client's token; a failed
+    /// build is an error; a finished one runs the call.
+    #[test]
+    fn stdio_worker_gate_resolves_pool_and_file_projects() {
+        let root = std::env::temp_dir().join(format!("gate_projects_{}", std::process::id()));
+        let project = root.join("project");
+        fs::create_dir_all(project.join("Src")).unwrap();
+        fs::write(project.join("lean-toolchain"), "stable").unwrap();
+        let file = project.join("Src/A.lean");
+        for (name, args, expected) in [
+            ("pool.attach", serde_json::json!({"worktree": project}), &project),
+            ("pool.check", serde_json::json!({"file": file, "project_dir": "."}), &project),
+            ("turbo_check_decl", serde_json::json!({"file": file}), &project),
+            ("turbo_check_decl", serde_json::json!({"file": file, "project_dir": root}), &root),
+        ] {
+            let req = serde_json::json!({"method":"tools/call","id":1,
+                "params":{"name":name,"arguments":args}});
+            let mut seen = None;
+            handle_mcp_stdio_request(&req, Some(Path::new(".")), None, &mut |dir, _| {
+                seen = Some(dir.to_path_buf());
+                crate::zygote::WorkerWait::Failed("test".into())
+            }, &mut |_| {});
+            assert_eq!(seen, Some(expected.canonicalize().unwrap()), "{name}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stdio_worker_gate_waits_only_for_worker_tools() {
+        use crate::zygote::WorkerWait;
+        use std::time::Duration;
+        // The ready call runs the real tool, which records failed children process-wide.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let call = |name: &str, token: bool| {
+            let mut req = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": name, "arguments": {"project_dir": "/nonexistent/p", "file": "/nonexistent/p/A.lean"}}});
+            if token {
+                req["params"]["_meta"] = serde_json::json!({"progressToken": "tok"});
+            }
+            req
+        };
+        let mut sent = Vec::new();
+        let pending = |dir: &Path, tick: &mut dyn FnMut(Duration)| {
+            assert_eq!(dir, Path::new("/nonexistent/p"));
+            tick(Duration::from_secs(5));
+            tick(Duration::from_secs(10));
+            WorkerWait::Pending { toolchain: "leanprover/lean4:v4.36.0".into(), secs_left: 12 }
+        };
+        let resp = handle_mcp_stdio_request(
+            &call("turbo_check_decl", true),
+            None,
+            None,
+            &mut pending.clone(),
+            &mut |m| sent.push(m),
+        )
+        .unwrap();
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["result"]["isError"], true, "an unchecked call is never a pass");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("compiling its proof worker for leanprover/lean4:v4.36.0")
+                && text.contains("about 12 s left")
+                && text.contains("not a verification result"),
+            "{text}"
+        );
+        assert_eq!(sent.len(), 2);
+        for m in &sent {
+            assert_eq!(m["method"], "notifications/progress");
+            assert_eq!(m["params"]["progressToken"], "tok");
+        }
+        assert!(sent[0]["params"]["progress"].as_f64() < sent[1]["params"]["progress"].as_f64());
+
+        sent.clear();
+        let no_token = call("turbo_agent_step", false);
+        handle_mcp_stdio_request(&no_token, None, None, &mut pending.clone(), &mut |m| sent.push(m));
+        assert!(sent.is_empty(), "no progress without a progressToken");
+
+        let failed = handle_mcp_stdio_request(
+            &call("turbo_audit_spec", false),
+            None,
+            None,
+            &mut |_: &Path, _: &mut dyn FnMut(Duration)| WorkerWait::Failed("boom".into()),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(failed["result"]["isError"], true);
+        assert!(failed["result"]["content"][0]["text"].as_str().unwrap().contains("boom"));
+        let bare = serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {"name": "turbo_audit_spec", "arguments": {"file": "A.lean"}}});
+        let cwd = std::env::current_dir().unwrap();
+        let mut at_cwd = |dir: &Path, _: &mut dyn FnMut(Duration)| {
+            assert_eq!(dir, cwd);
+            WorkerWait::Failed("cwd".into())
+        };
+        let failed = handle_mcp_stdio_request(&bare, None, None, &mut at_cwd, &mut |_| {});
+        assert_eq!(failed.unwrap()["result"]["isError"], true);
+
+        // The ready call runs the real tool: on a missing directory its trusted-Git lookup would
+        // fail, and that failure is memoized for the whole test process.
+        let real = std::env::temp_dir().join(format!("mcp_gate_ready_{}", std::process::id()));
+        fs::create_dir_all(&real).unwrap();
+        let mut ready_req = call("turbo_check_decl", false);
+        ready_req["params"]["arguments"] =
+            serde_json::json!({"project_dir": real, "file": real.join("A.lean")});
+        let ready = handle_mcp_stdio_request(
+            &ready_req,
+            None,
+            None,
+            &mut |_: &Path, _: &mut dyn FnMut(Duration)| WorkerWait::Ready(Some("waited 3 s".into())),
+            &mut |_| {},
+        )
+        .unwrap();
+        let content = ready["result"]["content"].as_array().unwrap();
+        assert_eq!(content.last().unwrap()["text"], "note: waited 3 s");
+        let _ = fs::remove_dir_all(&real);
+
+        let mut no_wait = |_: &Path, _: &mut dyn FnMut(Duration)| -> WorkerWait {
+            panic!("only worker tool calls wait for the worker")
+        };
+        let list = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        assert!(handle_mcp_stdio_request(&list, None, None, &mut no_wait, &mut |_| {}).is_some());
+        let init = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"});
+        assert!(handle_mcp_stdio_request(&init, None, None, &mut no_wait, &mut |_| {}).is_some());
     }
 }

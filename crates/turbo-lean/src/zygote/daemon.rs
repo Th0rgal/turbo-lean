@@ -164,15 +164,55 @@ pub(super) fn lifecycle_pids(_: Option<&Path>, _: Option<u32>) -> Vec<u32> {
     Vec::new()
 }
 
-/// One user-wide lock coordinates every staging namespace, including user-wide stop.
-/// Keep the inode outside staging: deleting staging must never replace the lock itself.
-pub(crate) fn lifecycle_lock(exclusive: bool) -> Result<crate::shm_cache::FlockGuard> {
+fn lifecycle_lock_path() -> PathBuf {
     #[cfg(unix)]
     let uid = unsafe { libc::geteuid() };
     #[cfg(not(unix))]
     let uid = 0u32;
-    let path = PathBuf::from(format!("/tmp/turbo-lean-lifecycle-{uid}.lock"));
-    let guard = crate::shm_cache::acquire_flock(&path, exclusive, false)?
+    PathBuf::from(format!("/tmp/turbo-lean-lifecycle-{uid}.lock"))
+}
+
+/// `daemon stop` waits for every running turbo-lean command of this user: each holds the
+/// lifecycle lock shared for its whole run (a `check` of any project, a daemon request, a
+/// worker build). Name them instead of blocking silently.
+fn stop_lifecycle_lock() -> Result<ExclusiveLifecycleLock> {
+    let path = lifecycle_lock_path();
+    if let Some(guard) = crate::shm_cache::acquire_flock(&path, true, true)? {
+        return Ok(ExclusiveLifecycleLock { _guard: guard });
+    }
+    #[cfg(target_os = "linux")]
+    let holders = {
+        use std::os::unix::fs::MetadataExt;
+        let inode = fs::metadata(&path).map_or(0, |m| m.ino());
+        let pids: std::collections::BTreeSet<String> = fs::read_to_string("/proc/locks")
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.contains("->") && l.contains(&format!(":{inode} ")))
+            .filter_map(|l| l.split_whitespace().nth(4).map(str::to_string))
+            .collect();
+        pids.iter()
+            .map(|pid| {
+                let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+                format!(
+                    "\n  pid {pid}: {}",
+                    cmd.trim().chars().take(120).collect::<String>()
+                )
+            })
+            .collect::<String>()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let holders = String::new();
+    eprintln!(
+        "turbo-lean: daemon stop is waiting for running turbo-lean commands to finish{holders}"
+    );
+    lifecycle_exclusive_lock()
+}
+
+/// One user-wide lock coordinates every staging namespace, including user-wide stop.
+/// Keep the inode outside staging: deleting staging must never replace the lock itself.
+pub(crate) fn lifecycle_lock(exclusive: bool) -> Result<crate::shm_cache::FlockGuard> {
+    let guard = crate::shm_cache::acquire_flock(&lifecycle_lock_path(), exclusive, false)?
         .context("Could not acquire daemon lifecycle lock")?;
     if !exclusive {
         prepare_caller_staging_dir()?;
@@ -743,7 +783,7 @@ pub(super) fn private_staging_child(name: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn stop_daemons(store_root: Option<&Path>) -> Result<usize> {
-    let lifecycle = lifecycle_exclusive_lock()?;
+    let lifecycle = stop_lifecycle_lock()?;
     let default_root = crate::shm_cache::cache_root();
     let store_root = Some(store_root.unwrap_or(&default_root));
     clear_zygote_pool();
