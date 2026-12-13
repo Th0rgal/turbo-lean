@@ -10,6 +10,15 @@
 
 namespace TurboLean.PolicyGates
 
+/-- Wire tags match Rust MaterializeMode. Unknown tags fail closed. -/
+@[inline, export turbo_spec_materialize_mode_allowed]
+def materializeModeAllowed (mode : UInt8) (detached linkOk verified : Bool) : Bool :=
+  (mode == 0 && !detached && linkOk) || mode == 1 || (mode == 2 && verified)
+
+@[inline, export turbo_spec_validate_materialize_plan]
+def validateMaterializePlanC (safe unique covered declared : Bool) : Bool :=
+  safe && unique && covered && declared
+
 @[inline]
 def canSafelyFissionHavePrologue (prologueContainsIntro : Bool) : Bool := !prologueContainsIntro
 

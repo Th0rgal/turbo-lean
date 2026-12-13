@@ -21,6 +21,7 @@ mod db;
 pub mod fast_check;
 pub mod kernel;
 mod lake_build;
+pub mod materialize_plan;
 pub mod matryoshka;
 pub mod mcp;
 pub mod module_builder;

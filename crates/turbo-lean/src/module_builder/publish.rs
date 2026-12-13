@@ -743,19 +743,25 @@ pub(crate) fn module_co_noexport_path(node: &ModuleNode) -> PathBuf {
     PathBuf::from(format!("{}.o.noexport", node.c_path.display()))
 }
 
-pub(super) fn wipe_module_c_object_artifacts(node: &ModuleNode) {
+pub(super) fn wipe_module_c_object_artifacts(node: &ModuleNode) -> Result<()> {
     for p in [module_co_export_path(node), module_co_noexport_path(node)] {
-        let _ = fs::remove_file(&p);
-        let _ = fs::remove_file(format!("{}.hash", p.display()));
-        let _ = fs::remove_file(format!("{}.trace", p.display()));
+        crate::db::remove_artifact(&node.pkg_root, &p)?;
+        crate::db::remove_artifact(&node.pkg_root, format!("{}.hash", p.display()))?;
+        crate::db::remove_artifact(&node.pkg_root, format!("{}.trace", p.display()))?;
     }
+    Ok(())
 }
 
-pub(super) fn wipe_existing_module_artifacts(node: &ModuleNode) {
-    wipe_existing_module_artifacts_opts(node, false);
+pub(super) fn wipe_existing_module_artifacts(node: &ModuleNode) -> Result<()> {
+    wipe_existing_module_artifacts_opts(node, false)
 }
 
-pub(super) fn wipe_existing_module_artifacts_opts(node: &ModuleNode, preserve_c_obj: bool) {
+pub(super) fn wipe_existing_module_artifacts_opts(node: &ModuleNode, preserve_c_obj: bool) -> Result<()> {
+    wipe_existing_module_artifacts_except(node, preserve_c_obj, &HashSet::new())
+}
+pub(super) fn wipe_existing_module_artifacts_except(
+    node: &ModuleNode, preserve_c_obj: bool, keep: &HashSet<PathBuf>,
+) -> Result<()> {
     clear_search_dir_canonical_memo();
     let srv_path = PathBuf::from(format!("{}.server", node.olean_path.display()));
     let priv_path = PathBuf::from(format!("{}.private", node.olean_path.display()));
@@ -764,32 +770,23 @@ pub(super) fn wipe_existing_module_artifacts_opts(node: &ModuleNode, preserve_c_
     let ltar_path = node.c_path.with_extension("ltar");
     let bc_path = node.c_path.with_extension("bc");
     let setup_path = module_setup_json_path(node);
-    for p in [
-        &node.olean_path,
-        &node.ilean_path,
-        &srv_path,
-        &priv_path,
-        &ir_path,
-        &ir_sig_path,
-        &node.c_path,
-        &ltar_path,
-        &bc_path,
-    ] {
-        let _ = fs::remove_file(p);
-        let _ = fs::remove_file(format!("{}.hash", p.display()));
-        let _ = fs::remove_file(format!("{}.trace", p.display()));
+    for p in [&node.olean_path, &node.ilean_path, &srv_path, &priv_path, &ir_path, &ir_sig_path, &node.c_path, &ltar_path, &bc_path] {
+        for cand in [p.clone(), PathBuf::from(format!("{}.hash", p.display())), PathBuf::from(format!("{}.trace", p.display()))] {
+            if !keep.contains(&cand) { crate::db::remove_artifact(&node.pkg_root, &cand)?; }
+        }
     }
     if !preserve_c_obj {
-        wipe_module_c_object_artifacts(node);
+        wipe_module_c_object_artifacts(node)?;
     }
     if let Some(so_path) = module_dynlib_so_path(node) {
-        let _ = fs::remove_file(&so_path);
-        let _ = fs::remove_file(format!("{}.hash", so_path.display()));
-        let _ = fs::remove_file(format!("{}.trace", so_path.display()));
-        let _ = fs::remove_file(format!("{}.rsp", so_path.display()));
+        crate::db::remove_artifact(&node.pkg_root, &so_path)?;
+        crate::db::remove_artifact(&node.pkg_root, format!("{}.hash", so_path.display()))?;
+        crate::db::remove_artifact(&node.pkg_root, format!("{}.trace", so_path.display()))?;
+        crate::db::remove_artifact(&node.pkg_root, format!("{}.rsp", so_path.display()))?;
     }
-    let _ = fs::remove_file(&setup_path);
-    let _ = fs::remove_file(node.olean_path.with_extension("trace"));
+    crate::db::remove_artifact(&node.pkg_root, &setup_path)?;
+    crate::db::remove_artifact(&node.pkg_root, node.olean_path.with_extension("trace"))?;
+    Ok(())
 }
 
 pub fn lake_murmur64a(data: &[u8], seed: u64) -> u64 {
@@ -3777,7 +3774,7 @@ pub(super) fn rollback_publish_state(
         ));
     }
     if !errs.is_empty() {
-        wipe_existing_module_artifacts(node);
+        wipe_existing_module_artifacts(node)?;
         anyhow::bail!(
             "publication state potentially inconsistent for module `{}` (unverified rollback errors: {})",
             node.module_name,
@@ -6068,15 +6065,16 @@ fn build_project_modules_native_inner(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
             let _flock_guard = acquire_publish_flock(&node.pkg_root, false)?;
-            wipe_existing_module_artifacts(node);
+            wipe_existing_module_artifacts(node)?;
         }
         Ok(())
     };
 
     let wipe_unverified_candidates = |meta: &HashMap<String, PendingAuditOrigin>,
-                                      unverified_mods: &HashSet<String>| {
+                                      unverified_mods: &HashSet<String>| -> Result<()> {
         let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
-        if let Ok(_guard) = lock.lock() {
+        let _guard = lock.lock().map_err(|_| anyhow::anyhow!("publication mutex poisoned"))?;
+        {
             let mut wiped: HashSet<&str> = HashSet::new();
             for (cand_mod, origin) in meta {
                 wiped.insert(cand_mod.as_str());
@@ -6093,9 +6091,8 @@ fn build_project_modules_native_inner(
                 };
                 if !preserve_cand {
                     if let Some(node) = dag.nodes.get(cand_mod) {
-                        if let Ok(_flock) = acquire_publish_flock(&node.pkg_root, false) {
-                            wipe_existing_module_artifacts(node);
-                        }
+                        let _flock = acquire_publish_flock(&node.pkg_root, false)?;
+                        wipe_existing_module_artifacts(node)?;
                     }
                 }
             }
@@ -6110,13 +6107,13 @@ fn build_project_modules_native_inner(
                         .is_some_and(|n| package_is_read_only(&canon_dir, &n.pkg_root));
                 if !preserve_cand {
                     if let Some(node) = dag.nodes.get(cand_mod) {
-                        if let Ok(_flock) = acquire_publish_flock(&node.pkg_root, false) {
-                            wipe_existing_module_artifacts(node);
-                        }
+                        let _flock = acquire_publish_flock(&node.pkg_root, false)?;
+                        wipe_existing_module_artifacts(node)?;
                     }
                 }
             }
         }
+        Ok(())
     };
 
     let compile_pool_size = max_jobs.min(dag.nodes.len()).max(1);
@@ -6611,6 +6608,10 @@ fn build_project_modules_native_inner(
                                     .collect();
                                 let allow_shm_hash =
                                     !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
+                                let expected_set: HashSet<PathBuf> = checked_outputs
+                                    .iter()
+                                    .map(|e| target_root.join(&e.rel_path))
+                                    .collect();
                                 let verify_on_disk_matches = || -> bool {
                                     if !validate_materialized_module_artifacts(node, preserve_lake) {
                                         return false;
@@ -6629,10 +6630,6 @@ fn build_project_modules_native_inner(
                                     {
                                         return false;
                                     }
-                                    let expected_set: HashSet<PathBuf> = checked_outputs
-                                        .iter()
-                                        .map(|e| target_root.join(&e.rel_path))
-                                        .collect();
                                     // Ensure no stale unexpected companion file exists on disk.
                                     for (_, art_p) in olean_artifact_paths(&node.olean_path) {
                                         if !expected_set.contains(&art_p)
@@ -6685,20 +6682,12 @@ fn build_project_modules_native_inner(
                                                                     == c_entry.blob_hash
                                                         })
                                                     });
-                                            wipe_existing_module_artifacts_opts(
-                                                node,
-                                                preserve_c_obj,
-                                            );
+                                            wipe_existing_module_artifacts_except(node, preserve_c_obj, &expected_set)?;
                                             shared_exp_memo.remove(&(mod_name.clone(), false));
                                             shared_exp_memo.remove(&(mod_name.clone(), true));
-                                            store.materialize_into_worktree(
-                                                target_root,
-                                                &project_name,
-                                                &outputs,
-                                            )?;
-                                            if !node.needs_c {
-                                                let _ = fs::remove_file(&node.c_path);
-                                            }
+                                            store.materialize_into_worktree(target_root, &project_name, &checked_outputs)?;
+                                            if let Some(limit) = max_lakefile_mtime { crate::db::refresh_artifact(&node.pkg_root, &node.olean_path, limit)?; }
+                                            if !node.needs_c { crate::db::remove_artifact(&node.pkg_root, &node.c_path)?; }
                                         }
                                     }
                                 }
@@ -6721,30 +6710,33 @@ fn build_project_modules_native_inner(
                                                 &checked_outputs,
                                             )?;
                                         }
-                                        let hashes_ok = validate_materialized_module_artifacts(
-                                            node,
-                                            preserve_lake,
-                                        ) && checked_outputs.iter().all(|entry| {
-                                            let p = target_root.join(&entry.rel_path);
-                                            hash_single_artifact_file_cached(
-                                                &p,
-                                                false,
-                                                allow_shm_hash,
-                                            )
-                                            .is_ok_and(|h| {
-                                                h.stat.size == entry.size_bytes
-                                                    && blake3::Hash::from(h.blake3)
-                                                        .to_hex()
-                                                        .as_str()
-                                                        == entry.blob_hash
-                                            })
-                                        });
+                                        let mut verified_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::with_capacity(checked_outputs.len());
+                                        let hashes_ok = validate_materialized_module_artifacts(node, preserve_lake)
+                                            && checked_outputs.iter().all(|entry| {
+                                                let p = target_root.join(&entry.rel_path);
+                                                hash_single_artifact_file_cached(&p, false, allow_shm_hash).is_ok_and(|h| {
+                                                    let ok = h.stat.size == entry.size_bytes
+                                                        && blake3::Hash::from(h.blake3).to_hex().as_str() == entry.blob_hash;
+                                                    if ok { verified_hashes.insert(p, h.blake3); }
+                                                    ok
+                                                })
+                                            });
                                         if hashes_ok {
-                                            compute_module_artifact_tier_digests_locked(
-                                                &node.olean_path,
-                                                Some(&_flock_guard),
-                                            )
-                                            .map(|td| Some((td, trace_log, csimp_obs)))
+                                            let art_paths = olean_artifact_paths(&node.olean_path);
+                                            let direct: Option<Vec<Option<[u8; 32]>>> = art_paths.iter().map(|(_, ap)| {
+                                                verified_hashes.get(ap).copied().map(Some)
+                                                    .or_else(|| fs::symlink_metadata(ap).is_err().then_some(None))
+                                            }).collect();
+                                            if let Some(dh) = direct.filter(|h| h[0].is_some()) {
+                                                Ok(Some((ModuleArtifactTierDigests {
+                                                    full: compose_tagged_artifact_digest(b"olean-art-v2\n", &art_paths, &dh, &[0, 1, 2, 3, 4, 5]),
+                                                    dep_export: compose_tagged_artifact_digest(b"olean-export-v2\n", &art_paths, &dh, &[0, 4, 5]),
+                                                    dep_meta: compose_tagged_artifact_digest(b"olean-meta-v1\n", &art_paths, &dh, &[0, 4, 5]),
+                                                }, trace_log, csimp_obs)))
+                                            } else {
+                                                compute_module_artifact_tier_digests_locked(&node.olean_path, Some(&_flock_guard))
+                                                    .map(|td| Some((td, trace_log, csimp_obs)))
+                                            }
                                         } else {
                                             Ok(None)
                                         }
@@ -6753,7 +6745,7 @@ fn build_project_modules_native_inner(
                                     None
                                 };
                                 if restored.is_none() && !preserve_lake {
-                                    wipe_existing_module_artifacts(node);
+                                    wipe_existing_module_artifacts(node)?;
                                     shared_exp_memo.remove(&(mod_name.clone(), false));
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
@@ -7588,7 +7580,7 @@ fn build_project_modules_native_inner(
                                                 }
                                             };
                                             if let Some(dn) = dag.nodes.get(d) {
-                                                let _ = wipe_node_locked(dn, d_pres);
+                                                wipe_node_locked(dn, d_pres)?;
                                             }
                                             shared_exp_memo.remove(&(d.clone(), false));
                                             shared_exp_memo.remove(&(d.clone(), true));
@@ -7601,7 +7593,7 @@ fn build_project_modules_native_inner(
                                                     )
                                                 });
                                             if let Some(dn) = dag.nodes.get(d) {
-                                                let _ = wipe_node_locked(dn, d_pres);
+                                                wipe_node_locked(dn, d_pres)?;
                                             }
                                             shared_exp_memo.remove(&(d.clone(), false));
                                             shared_exp_memo.remove(&(d.clone(), true));
@@ -7785,7 +7777,7 @@ fn build_project_modules_native_inner(
                                                     }
                                                 };
                                                 if let Some(dn) = dag.nodes.get(d) {
-                                                    let _ = wipe_node_locked(dn, d_pres);
+                                                    wipe_node_locked(dn, d_pres)?;
                                                 }
                                                 shared_exp_memo.remove(&(d.clone(), false));
                                                 shared_exp_memo.remove(&(d.clone(), true));
@@ -7798,7 +7790,7 @@ fn build_project_modules_native_inner(
                                                         )
                                                     });
                                                 if let Some(dn) = dag.nodes.get(d) {
-                                                    let _ = wipe_node_locked(dn, d_pres);
+                                                    wipe_node_locked(dn, d_pres)?;
                                                 }
                                             }
                                         }
@@ -7859,8 +7851,8 @@ fn build_project_modules_native_inner(
                                         })?;
                                         let _flock_guard =
                                             acquire_publish_flock(&node.pkg_root, false)?;
-                                        let _ = fs::remove_file(&node.c_path);
-                                        let _ = fs::remove_file(&c_hash_path);
+                                        crate::db::remove_artifact(&node.pkg_root, &node.c_path)?;
+                                        crate::db::remove_artifact(&node.pkg_root, &c_hash_path)?;
                                     }
                                 }
                                 let existing_log = read_existing_trace_log(node);
@@ -8429,7 +8421,7 @@ fn build_project_modules_native_inner(
 
     let sched_ms = t_sched.elapsed().as_millis();
     if let Err(err) = scheduler_res {
-        wipe_unverified_candidates(&pending_audit_meta, &unverified_published_mods);
+        wipe_unverified_candidates(&pending_audit_meta, &unverified_published_mods)?;
         return Err(err);
     }
     let t_staged_paths = std::time::Instant::now();
