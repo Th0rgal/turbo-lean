@@ -303,6 +303,51 @@ fn verify_cached_pack_stream_integrity(
     )
 }
 
+/// Recover bytes only. Pack metadata never grants trust or overrides the requested digest.
+pub(crate) fn recover_packed_blob(store: &TurboStore, hash: &str) -> Option<Vec<u8>> {
+    // TLPK v3 stores its bodies in the shared CAS.
+    for base in [shared_cas_blobs_dir_for_store(&store.root), shared_cas_blobs_dir()] {
+        let path = base.join(hash.get(..2)?).join(hash);
+        if let Some(raw) = crate::db::read_cas_blob_verified(&path, hash, None) {
+            return Some(raw);
+        }
+    }
+
+    // Cached TLPK v2 exports have a 24-byte statistics prefix and inline raw bodies.
+    let extract = |stream: &[u8]| -> Option<Vec<u8>> {
+        if stream.get(..8)? != b"TLPK\x00\x00\x00\x02" { return None; }
+        let mut offset = 16usize.checked_add(usize::try_from(u64::from_le_bytes(
+            stream.get(8..16)?.try_into().ok()?)).ok()?)?;
+        let manifest: PackManifest = serde_json::from_slice(stream.get(16..offset)?).ok()?;
+        for blob in manifest.blobs {
+            let end = offset.checked_add(usize::try_from(blob.size_bytes).ok()?)?;
+            let body = stream.get(offset..end)?;
+            if blob.blob_hash == hash && blake3::hash(body).to_hex().as_str() == hash {
+                return Some(body.to_vec());
+            }
+            offset = end;
+        }
+        None
+    };
+    if let Some((_, _, _, stream)) =
+        read_last_full_export_with_epoch(&store.root, false, crate::TURBO_LEAN_BUILD_EPOCH)
+    {
+        if let Some(body) = extract(&stream) { return Some(body); }
+    }
+    let tag = blake3::hash(store.root.to_string_lossy().as_bytes()).to_hex();
+    let prefix = format!("pack_exp_v2_{}_", &tag[..16]);
+    fs::read_dir(store.fast_staging_dir()).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if !name.starts_with(&prefix) || !name.ends_with("_0.bin") { return None; }
+        let (file, _) = crate::db::open_regular_nofollow(&entry.path()).ok()?;
+        let mut buf = Vec::new();
+        file.take(24 + 64 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+        let stream = buf.get(24..)?;
+        extract(stream)
+    })
+}
+
 pub fn export_pack_filtered_bytes(
     store: &TurboStore,
     only_portable: bool,
