@@ -7900,10 +7900,24 @@ pub fn resolve_project_config_with_trust(
     project_dir: &Path,
     is_untrusted: bool,
 ) -> Result<ProjectConfig> {
+    resolve_project_config_impl(project_dir, is_untrusted, false)
+}
+
+/// Static dependency discovery for an incomplete statement snapshot. Do not
+/// execute recipes until all dependencies are present or cache a partial graph.
+pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig> {
+    resolve_project_config_impl(project_dir, false, true)
+}
+
+fn resolve_project_config_impl(
+    project_dir: &Path,
+    is_untrusted: bool,
+    imports_only: bool,
+) -> Result<ProjectConfig> {
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let canon_dir = canonicalize_dir_cached(project_dir)
         .unwrap_or_else(|| project_dir.to_path_buf());
-    let allow_memo = !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
+    let allow_memo = !imports_only && !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
     let window = current_memo_window();
     let env_fp = project_config_env_fingerprint();
     let read_started_ns = crate::zygote::wall_clock_ns();
@@ -8077,6 +8091,9 @@ pub fn resolve_project_config_with_trust(
         canonical_config_digest,
         is_untrusted,
     };
+    if imports_only {
+        return Ok(cfg);
+    }
     let final_cfg = materialize_lake_recipes(&cfg, is_untrusted)?;
     if allow_memo && current_memo_window() == window {
         if let Some(watched_files) =

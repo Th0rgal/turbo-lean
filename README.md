@@ -76,6 +76,25 @@ turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
 
 ### Verification & Policy Notes
 
+When a PR changes a Git dependency, `pr-verify` compares the two revisions using each
+manifest's exact commit. The baseline requires full Git pins and project-local path
+dependencies present in the base tree. Trusted builds may also use ignored local
+packages under the Lake packages directory with matching manifest entries.
+Git dependencies with a `subDir` are unsupported
+for this comparison.
+
+If native Lake recipes need offline inputs, trusted callers can set
+`TURBO_LEAN_TRUSTED_BASE_WORKTREE` to a clean checkout of the exact base commit with
+its dependencies prepared. Verify the provenance of ignored inputs such as C sources
+before using that checkout. Turbo checks the checkout and package pins, copies validated
+recipe artifacts privately and disables reuse of the baseline statement cache.
+For private Git packages with stripped Git metadata, Turbo gives stock Lake a
+snapshot-local path to the same pinned files. The original manifest stays unchanged.
+Existing package overrides conflict with this mode. This prevents a second checkout
+during fallback. Projects must still prepare any external inputs required by their
+own native build recipes.
+Untrusted verification ignores the variable and materializes the pinned base dependencies.
+
 - **Build Diagnostics (`build --diagnostics-out`)**: Every module's Lean messages are outputs of its cached action (its Lake `.trace` log and the `thm:trace_log` CAS entry), printed in Lake's format whether the module was compiled, restored from the CAS or reused, so a cached build prints what a fresh one would. After a successful build, `--diagnostics-out <file>` writes the messages of every root-package module in the targets' cone as JSON lines (`module`, `origin` = `compiled`/`cached`/`reused`, `severity`, `file`, `line`, `column`, `message`) for a CI warning gate.
 - **Rolling Release Cache (`[cache]`)**: Configure `[cache] auto_pull = true`, `repo = "OWNER/REPO"`, and `tag = "turbo-lean-cache"` in `turbo-lean.toml` so cold checkouts automatically hydrate from the nearest ancestor entry on the rolling `turbo-lean-cache` Pre-Release (anonymous public HTTPS with strict SHA-256 verification; set `TURBO_LEAN_NO_AUTO_PULL=1` to skip auto-pull when CI invokes `cache pull` explicitly).
 - **Dependency cones (`[cache] dep_cones`)**: trusted default-branch pushes publish the kernel-replayed `.olean`s of pinned dependency packages (Mathlib, ProofWidgets, ...) on `cas.lean.ci`; later trusted and untrusted builds install them by BLAKE3 instead of replaying or rebuilding the dependency. See [docs/dependency-cones.md](docs/dependency-cones.md).

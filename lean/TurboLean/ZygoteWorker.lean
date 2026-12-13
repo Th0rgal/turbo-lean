@@ -2314,6 +2314,31 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
       let msg ← ex.toMessageData {} |>.toString
       throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{modName}` failed kernel check: {msg}"
 
+/-- Evaluate the captured output of a `--kernel-replay-module` child process.
+    Exit 0 with runtime panic output on stderr or stdout (direct replay emits no JSON)
+    fails closed rather than producing accepted kernel-replay evidence; non-panic
+    diagnostics do not invalidate a clean exit 0. -/
+def evalKernelReplayChildOutput (child : IO.Process.Output) : Except String Unit :=
+  if child.exitCode != 0 then
+    .error s!"kernel replay child exited {child.exitCode}: {child.stderr}"
+  else
+    let stderrPanic := isRuntimePanicText child.stderr
+    let stdoutPanic := isRuntimePanicText child.stdout
+    if stderrPanic || stdoutPanic then
+      let errTail := child.stderr.trimAscii.toString
+      let outTail := child.stdout.trimAscii.toString
+      let detail :=
+        if errTail.isEmpty then outTail
+        else if outTail.isEmpty then errTail
+        else s!"{errTail}\n{outTail}"
+      let channel :=
+        if stderrPanic && stdoutPanic then "stderr/stdout"
+        else if stderrPanic then "stderr"
+        else "stdout"
+      .error s!"kernel replay child exited 0 with runtime panic on {channel}: {detail}"
+    else
+      .ok ()
+
 def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Name))
     (ffiAllow : Array (Name × Name × String) := #[])
     (patterns : List String := []) (csimpPatterns : List String := [])
@@ -2374,10 +2399,14 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     let child ← IO.Process.output {
       cmd := app, args := #["--kernel-replay-module", moduleName.toString]
     }
-    let ok := child.exitCode == 0
-    replayCache.modify (·.insert moduleName ok)
-    if !ok then replayErrors.modify (·.insert moduleName s!"kernel replay child exited {child.exitCode}: {child.stderr}")
-    return ok
+    match evalKernelReplayChildOutput child with
+    | .ok () =>
+      replayCache.modify (·.insert moduleName true)
+      return true
+    | .error err =>
+      replayCache.modify (·.insert moduleName false)
+      replayErrors.modify (·.insert moduleName err)
+      return false
   let closureCache ← IO.mkRef ({} : Std.HashMap Name Bool)
   let replayNonSysrootClosure (rootMod : Name) : IO Bool := do
     if let some ok := (← closureCache.get)[rootMod]? then return ok
@@ -2987,6 +3016,80 @@ def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name �
   catch e =>
     return ([s!"[TurboLean.KernelGate] failed to import `{target.1}` for audit: {e}"], #[], [], [], [], [])
 
+/-- Evaluate the captured output of a bisected `--audit-modules` child process.
+    Exit 0 with runtime panic output on stderr fails closed with empty csimp evidence
+    rather than accepting the child's reply; non-panic stderr diagnostics do not
+    invalidate a strictly validated exit-0 JSON reply. -/
+def evalAuditSubSliceChildOutput (modFlags : Array String) (allowSorry : Bool)
+    (child : IO.Process.Output) :
+    List String × List (String × String × String) × List (String × List String) := Id.run do
+  let nonEmptyLines := (child.stdout.splitOn "\n").filterMap fun l =>
+    let t := l.trimAscii.toString
+    if t.isEmpty then none else some t
+  if child.exitCode == 0 then
+    if isRuntimePanicText child.stderr then
+      let errTail := child.stderr.trimAscii.toString
+      return ([s!"[TurboLean.KernelGate] sub-batch audit exited 0 with runtime panic on stderr on {modFlags.toList}: {errTail}"], [], [])
+    let parsedOk : Except String (List (String × String × String) × List (String × List String)) := Id.run do
+      let [jl] := nonEmptyLines | return .error s!"expected single JSON line on stdout, got {nonEmptyLines.length} lines"
+      if !(jl.startsWith "{" && jl.endsWith "}") then
+        return .error "stdout line is not a JSON object"
+      let .ok j := Lean.Json.parse jl | return .error "invalid JSON reply"
+      let .ok true := j.getObjValAs? Bool "ok" | return .error "reply did not report ok=true"
+      let .ok audited := j.getObjValAs? (Array String) "audited" | return .error "reply missing audited list"
+      if audited != modFlags then
+        return .error s!"reply audited list {audited.toList} did not match requested {modFlags.toList}"
+      let .ok vs := j.getObjValAs? (Array String) "violations" | return .error "reply missing violations list"
+      if !vs.isEmpty then
+        return .error s!"reply reported ok=true with non-empty violations: {vs.toList}"
+      if !allowSorry then
+        if let .ok true := j.getObjValAs? Bool "used_sorry" then
+          return .error "reply reported used_sorry=true"
+        if let .ok sds := j.getObjValAs? (Array String) "sorry_decls" then
+          if !sds.isEmpty then
+            return .error s!"reply reported non-empty sorry_decls: {sds.toList}"
+      let .obj rootKvs := j | return .error "reply is not a JSON object"
+      let subCSimp : List (String × String × String) ←
+        match rootKvs.toList.lookup "csimp_entries" with
+        | none => pure []
+        | some (.arr items) =>
+          let mut acc : List (String × String × String) := []
+          for item in items do
+            match Lean.FromJson.fromJson? (α := Array String) item with
+            | .ok arr =>
+              if h : arr.size = 3 then
+                acc := (arr[0], arr[1], arr[2]) :: acc
+              else
+                return .error s!"malformed `csimp_entries` item (expected 3-string array, got length {arr.size})"
+            | .error err =>
+              return .error s!"malformed `csimp_entries` item in sub-batch reply: {err}"
+          pure acc.reverse
+        | some _ =>
+          return .error "malformed `csimp_entries` field in sub-batch reply (expected JSON array)"
+      let subModCSimp : List (String × List String) ←
+        match rootKvs.toList.lookup "module_csimp" with
+        | none => pure []
+        | some (.obj kvs) =>
+          let mut acc : List (String × List String) := []
+          for (k, v) in kvs.toList do
+            match Lean.FromJson.fromJson? (α := Array String) v with
+            | .ok arr => acc := (k, arr.toList) :: acc
+            | .error err =>
+              return .error s!"malformed `module_csimp` entry for `{k}`: {err}"
+          pure acc.reverse
+        | some _ =>
+          return .error "malformed `module_csimp` field in sub-batch reply (expected JSON object)"
+      return .ok (subCSimp, subModCSimp)
+    match parsedOk with
+    | .ok (subCSimp, subModCSimp) => return ([], subCSimp, subModCSimp)
+    | .error reason =>
+      return ([s!"[TurboLean.KernelGate] sub-batch audit gave invalid exit-0 reply on {modFlags.toList}: {reason}"], [], [])
+  let lastJson? := nonEmptyLines.reverse.find? fun t => t.startsWith "{" && t.endsWith "}"
+  let detail := (lastJson?.getD child.stdout).trimAscii.toString
+  let errTail := child.stderr.trimAscii.toString
+  let summary := if detail.isEmpty then errTail else if errTail.isEmpty then detail else s!"{detail} ({errTail})"
+  return ([s!"[TurboLean.KernelGate] sub-batch audit failed (exit {child.exitCode}) on {modFlags.toList}: {summary}"], [], [])
+
 def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name × Name × String) := #[])
     (skipChildReplay : Bool := false) (allowSorry : Bool := false)
     (isImportAudit : Bool := false) : IO (List String × List (String × String × String) × List (String × List String)) := do
@@ -3037,69 +3140,7 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
         cmd := app
         args := #["--audit-modules"] ++ importFlags ++ replayFlags ++ sorryFlags ++ ffiFlags ++ modFlags
       }
-      let nonEmptyLines := (child.stdout.splitOn "\n").filterMap fun l =>
-        let t := l.trimAscii.toString
-        if t.isEmpty then none else some t
-      if child.exitCode == 0 then
-        let parsedOk : Except String (List (String × String × String) × List (String × List String)) := Id.run do
-          let [jl] := nonEmptyLines | return .error s!"expected single JSON line on stdout, got {nonEmptyLines.length} lines"
-          if !(jl.startsWith "{" && jl.endsWith "}") then
-            return .error "stdout line is not a JSON object"
-          let .ok j := Lean.Json.parse jl | return .error "invalid JSON reply"
-          let .ok true := j.getObjValAs? Bool "ok" | return .error "reply did not report ok=true"
-          let .ok audited := j.getObjValAs? (Array String) "audited" | return .error "reply missing audited list"
-          if audited != modFlags then
-            return .error s!"reply audited list {audited.toList} did not match requested {modFlags.toList}"
-          let .ok vs := j.getObjValAs? (Array String) "violations" | return .error "reply missing violations list"
-          if !vs.isEmpty then
-            return .error s!"reply reported ok=true with non-empty violations: {vs.toList}"
-          if !allowSorry then
-            if let .ok true := j.getObjValAs? Bool "used_sorry" then
-              return .error "reply reported used_sorry=true"
-            if let .ok sds := j.getObjValAs? (Array String) "sorry_decls" then
-              if !sds.isEmpty then
-                return .error s!"reply reported non-empty sorry_decls: {sds.toList}"
-          let .obj rootKvs := j | return .error "reply is not a JSON object"
-          let subCSimp : List (String × String × String) ←
-            match rootKvs.toList.lookup "csimp_entries" with
-            | none => pure []
-            | some (.arr items) =>
-              let mut acc : List (String × String × String) := []
-              for item in items do
-                match Lean.FromJson.fromJson? (α := Array String) item with
-                | .ok arr =>
-                  if h : arr.size = 3 then
-                    acc := (arr[0], arr[1], arr[2]) :: acc
-                  else
-                    return .error s!"malformed `csimp_entries` item (expected 3-string array, got length {arr.size})"
-                | .error err =>
-                  return .error s!"malformed `csimp_entries` item in sub-batch reply: {err}"
-              pure acc.reverse
-            | some _ =>
-              return .error "malformed `csimp_entries` field in sub-batch reply (expected JSON array)"
-          let subModCSimp : List (String × List String) ←
-            match rootKvs.toList.lookup "module_csimp" with
-            | none => pure []
-            | some (.obj kvs) =>
-              let mut acc : List (String × List String) := []
-              for (k, v) in kvs.toList do
-                match Lean.FromJson.fromJson? (α := Array String) v with
-                | .ok arr => acc := (k, arr.toList) :: acc
-                | .error err =>
-                  return .error s!"malformed `module_csimp` entry for `{k}`: {err}"
-              pure acc.reverse
-            | some _ =>
-              return .error "malformed `module_csimp` field in sub-batch reply (expected JSON object)"
-          return .ok (subCSimp, subModCSimp)
-        match parsedOk with
-        | .ok (subCSimp, subModCSimp) => return ([], subCSimp, subModCSimp)
-        | .error reason =>
-          return ([s!"[TurboLean.KernelGate] sub-batch audit gave invalid exit-0 reply on {modFlags.toList}: {reason}"], [], [])
-      let lastJson? := nonEmptyLines.reverse.find? fun t => t.startsWith "{" && t.endsWith "}"
-      let detail := (lastJson?.getD child.stdout).trimAscii.toString
-      let errTail := child.stderr.trimAscii.toString
-      let summary := if detail.isEmpty then errTail else if errTail.isEmpty then detail else s!"{detail} ({errTail})"
-      return ([s!"[TurboLean.KernelGate] sub-batch audit failed (exit {child.exitCode}) on {modFlags.toList}: {summary}"], [], [])
+      return evalAuditSubSliceChildOutput modFlags allowSorry child
     let mid := slice.size / 2
     let (v1, c1, m1) ← runSubSlice (slice.extract 0 mid)
     let (v2, c2, m2) ← runSubSlice (slice.extract mid slice.size)

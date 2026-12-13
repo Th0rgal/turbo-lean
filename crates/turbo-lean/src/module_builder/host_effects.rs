@@ -76,11 +76,7 @@ pub(crate) fn purge_elab_host_effect_artifacts_in_closure(
             to_purge.push(spec);
         }
     }
-    purge_in_project_or_fail_closed(
-        cfg,
-        &to_purge,
-        "may read host state (environment variables, files) at elaboration or import time",
-    )
+    purge_in_project_or_fail_closed(cfg, &to_purge, true)
 }
 
 /// Two-phase purge shared by every host-effect purge: if *any* spec in `to_purge` lies outside the
@@ -91,15 +87,16 @@ pub(crate) fn purge_elab_host_effect_artifacts_in_closure(
 /// stale one is never trusted either: Lake's trace cannot observe the host state (environment,
 /// files) its elaborators read or the files it embeds, so bypassing the artifact cache would not make
 /// Lake re-elaborate it. Returns whether anything was purged (i.e. the Lake cache must be bypassed).
+/// `inherits` is set when `to_purge` also holds modules tainted only by importing a tainted one.
 fn purge_in_project_or_fail_closed(
     cfg: &ProjectConfig,
     to_purge: &[DiscoveredModuleSpec],
-    why: &str,
+    inherits: bool,
 ) -> Result<bool> {
     let external: Vec<&DiscoveredModuleSpec> =
         to_purge.iter().filter(|s| !spec_in_project(cfg, s)).collect();
     if !external.is_empty() {
-        return Err(external_host_effect_dependency_error(&external, why));
+        return Err(external_host_effect_dependency_error(cfg, &external, inherits));
     }
     for spec in to_purge {
         crate::lake_build::remove_spec_build_artifacts_checked(spec)?;
@@ -134,33 +131,250 @@ pub(crate) fn purge_untraced_include_str_artifacts(
                 .unwrap_or(true)
         })
         .collect();
-    purge_in_project_or_fail_closed(
-        cfg,
-        &to_purge,
-        "embeds files via `include_str`/`include_bin` that Lake does not trace",
-    )
+    purge_in_project_or_fail_closed(cfg, &to_purge, false)
+}
+
+pub(crate) const READS_HOST_WHY: &str =
+    "reads host state (environment variables, files) at elaboration or import time";
+pub(crate) const INCLUDE_WHY: &str = "embeds files via `include_str`/`include_bin` that Lake does not trace";
+pub(crate) const EXEC_WHY: &str = "executes host effects at elaboration time (elaborators, macros, `run_cmd`)";
+/// Root causes spelled out in the error; the rest are only counted.
+const MAX_LISTED_ROOT_CAUSES: usize = 10;
+/// Bytes of module names printed in the `[host_effects] trust` snippet, so the error stays a few KB.
+const MAX_TRUST_SNIPPET_BYTES: usize = 2048;
+
+/// Why a refused external module is refused on its own account.
+enum HostEffectCause {
+    /// Its source (`why`) cannot be proven host-independent; `[host_effects] trust` can cover it.
+    Source(&'static str),
+    /// No trust list can admit it (unreadable source or header, `[hygiene] test_modules`).
+    Untrustable(&'static str),
+    /// Refused by the untraced-`include_str` purge, which never consults `[host_effects] trust`.
+    UntracedInclude,
+}
+
+/// `[hygiene] test_modules` waiver or negative control: the module is built but never cached.
+fn waived_or_negative_control_module(module_name: &str, src_raw: &str) -> bool {
+    crate::splitter::hygiene_negative_control_module(module_name)
+        || (crate::splitter::hygiene_test_module(module_name)
+            && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
+                .waived_as_test_module(module_name))
+}
+
+/// `None` when `spec` is refused only because it imports a refused module (`inherits` mode).
+fn host_effect_cause(
+    cfg: &ProjectConfig,
+    spec: &DiscoveredModuleSpec,
+    inherits: bool,
+) -> Option<HostEffectCause> {
+    let Ok(src) = fs::read_to_string(&spec.src_path) else {
+        return Some(HostEffectCause::Untrustable("source is unreadable"));
+    };
+    if !inherits {
+        return Some(HostEffectCause::UntracedInclude);
+    }
+    if parse_header_info(&src).header_error.is_some() {
+        return Some(HostEffectCause::Untrustable("header cannot be parsed"));
+    }
+    if !spec_source_has_disallowed_elab_host_effects(cfg, spec, &src) {
+        return None;
+    }
+    if waived_or_negative_control_module(&spec.module_name, &src) {
+        return Some(HostEffectCause::Untrustable(
+            "is a `[hygiene] test_modules` module, which is never cached",
+        ));
+    }
+    let reads = if is_clean_pinned_external(cfg, spec) {
+        crate::splitter::pinned_dep_source_may_read_host_state(&src)
+    } else {
+        crate::splitter::source_may_read_host_state(&src)
+    };
+    Some(HostEffectCause::Source(if reads {
+        READS_HOST_WHY
+    } else if source_uses_include_str(&src) {
+        INCLUDE_WHY
+    } else {
+        EXEC_WHY
+    }))
+}
+
+fn is_clean_pinned_external(cfg: &ProjectConfig, spec: &DiscoveredModuleSpec) -> bool {
+    canonicalize_dir_cached(&spec.pkg_root)
+        .is_some_and(|root| pkg_root_is_clean_git_pinned_dep(cfg, &root))
+}
+
+/// `(module, package, reason)` of a module refused on its own account.
+pub(crate) type RootCause<'a> = (&'a str, &'a str, &'static str);
+
+/// The refused external modules of one refusal, by what can be done about them.
+#[derive(Default)]
+pub(crate) struct HostEffectRoots<'a> {
+    /// In clean git-pinned dependencies: `[host_effects] trust` can admit them.
+    pub(crate) trustable: Vec<RootCause<'a>>,
+    /// Would be `trustable` if trusted git were available.
+    pub(crate) git_blocked: Vec<RootCause<'a>>,
+    /// Root project, path or dirty checkouts, unreadable or test modules: trust cannot apply.
+    pub(crate) other: Vec<RootCause<'a>>,
+    /// Untraced `include_str`: the purge path ignores the trust list.
+    pub(crate) untraced: Vec<RootCause<'a>>,
+    /// Importers refused only because they import a root cause.
+    pub(crate) collateral: usize,
 }
 
 /// Fail-closed error for stale or host-state-dependent `.olean`s that live in a dependency checkout
-/// (outside the root project). turbo-lean never deletes such artifacts and never trusts them.
+/// (outside the root project). turbo-lean never deletes such artifacts and never trusts them. It
+/// separates the modules refused on their own account (root causes) from importers that only
+/// inherit the refusal, and says what can actually be done about each case. Diagnostics only: what
+/// is accepted or refused is decided by the caller.
 pub(crate) fn external_host_effect_dependency_error(
+    cfg: &ProjectConfig,
     specs: &[&DiscoveredModuleSpec],
-    why: &str,
+    inherits: bool,
 ) -> anyhow::Error {
-    let mut mods: Vec<String> = specs
-        .iter()
-        .map(|s| format!("`{}` (package `{}`)", s.module_name, s.pkg_root.display()))
-        .collect();
-    mods.sort();
-    mods.dedup();
-    anyhow::anyhow!(
-        "Refusing to trust stale external host-effect dependency module(s) {}: the module {}, so its \
-         `.olean` cannot be proven fresh, and turbo-lean never deletes dependency-checkout artifacts. \
-         Rebuild that dependency package explicitly under the current host state (or remove the host \
-         read from it), then retry.",
-        mods.join(", "),
-        why
-    )
+    let mut roots = HostEffectRoots::default();
+    let mut collateral = std::collections::BTreeSet::new();
+    let git_err = crate::trusted_tools::git(&cfg.root_pkg.pkg_root).err();
+    for spec in specs {
+        let (name, pkg) = (spec.module_name.as_str(), spec.pkg_name.as_str());
+        match host_effect_cause(cfg, spec, inherits) {
+            None => {
+                collateral.insert(name);
+            }
+            Some(HostEffectCause::Untrustable(why)) => roots.other.push((name, pkg, why)),
+            Some(HostEffectCause::UntracedInclude) => roots.untraced.push((name, pkg, INCLUDE_WHY)),
+            Some(HostEffectCause::Source(why)) => {
+                let root = (name, pkg, why);
+                if is_clean_pinned_external(cfg, spec) {
+                    roots.trustable.push(root);
+                } else if git_err.is_some()
+                    && manifest_pinned_git_rev_for_pkg(
+                        cfg,
+                        &spec.pkg_name,
+                        &spec.pkg_base_name,
+                        &spec.pkg_root,
+                    )
+                    .is_some()
+                {
+                    roots.git_blocked.push(root);
+                } else {
+                    roots.other.push(root);
+                }
+            }
+        }
+    }
+    for list in [&mut roots.trustable, &mut roots.git_blocked, &mut roots.other, &mut roots.untraced]
+    {
+        list.sort_unstable();
+        list.dedup();
+    }
+    roots.collateral = collateral.len();
+    let git_err = git_err.map(|e| format!("{e:#}"));
+    anyhow::anyhow!("{}", render_host_effect_error(&roots, git_err.as_deref()))
+}
+
+/// Message of [`external_host_effect_dependency_error`]. Bounded whatever the project size: at
+/// most [`MAX_LISTED_ROOT_CAUSES`] roots are spelled out and at most [`MAX_TRUST_SNIPPET_BYTES`]
+/// of module names appear in the snippet (the truncation is stated).
+pub(crate) fn render_host_effect_error(roots: &HostEffectRoots, git_err: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let HostEffectRoots { trustable, git_blocked, other, untraced, collateral } = roots;
+    let n_roots = trustable.len() + git_blocked.len() + other.len() + untraced.len();
+    // Without trusted git, dependencies are judged by the strict non-pinned rules, so the
+    // root-cause split is not meaningful until git works.
+    let git_first = git_err.filter(|_| !git_blocked.is_empty());
+    let split = if git_first.is_some() {
+        String::new()
+    } else {
+        format!(
+            ": {n_roots} on their own account (host-state dependence, or modules no trust list can \
+             admit) and {collateral} only because they import one of those"
+        )
+    };
+    let mut msg = format!(
+        "Refusing to trust stale external host-effect dependency module(s): {} dependency \
+         module(s) are refused{split}. Lake's trace cannot observe host state (environment, \
+         files), so their `.olean`s cannot be proven fresh, and turbo-lean never deletes \
+         dependency-checkout artifacts.\n",
+        n_roots + collateral,
+    );
+    if let Some(err) = git_first {
+        let err = err.trim_start_matches("Trusted Git unavailable: ");
+        let _ = write!(
+            msg,
+            "\nFIRST: trusted git is unavailable ({err}), so dependencies cannot be proven clean \
+             git-pinned and `[host_effects] trust` cannot apply yet. Point `TURBO_LEAN_GIT` at a \
+             git >= 2.46 outside any checkout, or upgrade git, then retry: the error then lists \
+             the exact modules to trust. See docs/AGENT_ONBOARDING.md#git-requirement\n"
+        );
+    }
+    // Roots no trust list can clear come first, so they are never hidden behind trustable ones.
+    let listed: Vec<_> = other.iter().chain(untraced).chain(trustable).collect();
+    let shown = listed.len().min(MAX_LISTED_ROOT_CAUSES);
+    if shown > 0 {
+        let _ = writeln!(msg, "\nRoot causes ({shown} of {} shown):", listed.len());
+    }
+    for (name, pkg, why) in &listed[..shown] {
+        let _ = writeln!(msg, "  - `{name}` (package `{pkg}`): {why}");
+    }
+    let blocked = !(git_blocked.is_empty() && other.is_empty() && untraced.is_empty());
+    if !trustable.is_empty() {
+        let mut names = String::new();
+        let mut named = 0;
+        for (name, ..) in trustable {
+            let line = format!("  {},\n", toml::Value::String((*name).to_string()));
+            if names.len() + line.len() > MAX_TRUST_SNIPPET_BYTES {
+                break;
+            }
+            names.push_str(&line);
+            named += 1;
+        }
+        let cleared = if named == trustable.len() && !blocked {
+            format!("It clears the {collateral} importers too.")
+        } else {
+            format!("The {collateral} importers are cleared only once every root cause is.")
+        };
+        let _ = write!(
+            msg,
+            "\n{} root cause(s) are in clean git-pinned dependencies. If you accept that they only \
+             read host state inside elaborators that do not change the `.olean`, merge these names \
+             into `trust` in the existing `[host_effects]` table of turbo-lean.toml, keeping its \
+             current entries (a second `[host_effects]` table is a TOML error), or add this table \
+             if there is none:\n\n[host_effects]\ntrust = [\n{names}]\n\nThis declares that \
+             exactly these modules build host-independent `.olean`s (your audited claim, bound \
+             into the kernel policy digest). {cleared} See docs/AGENT_ONBOARDING.md#trust-model\n",
+            trustable.len(),
+        );
+        if named < trustable.len() {
+            let _ = writeln!(
+                msg,
+                "Only the first {named} of {} names fit: merge them, re-run, and merge the next \
+                 ones the same way.",
+                trustable.len()
+            );
+        }
+    }
+    if !other.is_empty() {
+        let _ = writeln!(
+            msg,
+            "\n{} root cause(s) cannot be trusted: `[host_effects] trust` covers only clean \
+             git-pinned dependencies, not path or dirty checkouts, and no test or unreadable \
+             module. Rebuild that package under the current host state, restore a clean checkout \
+             of the pinned revision, or remove the host read.",
+            other.len(),
+        );
+    }
+    if !untraced.is_empty() {
+        let _ = writeln!(
+            msg,
+            "\n{} root cause(s) embed files via `include_str` that no Lake input target covers. \
+             This check never reads `[host_effects] trust`, so a trust entry would not clear them. \
+             The library must declare the included file as a Lake input (`needs`), or the module \
+             must not be imported (for a pinned dependency: use a revision that does).",
+            untraced.len(),
+        );
+    }
+    msg.truncate(msg.trim_end().len());
+    msg
 }
 
 pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
@@ -218,11 +432,7 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    if crate::splitter::hygiene_negative_control_module(module_name)
-        || (crate::splitter::hygiene_test_module(module_name)
-            && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
-                .waived_as_test_module(module_name))
-    {
+    if waived_or_negative_control_module(module_name, src_raw) {
         return true;
     }
     let Some(pkg_root) = canonicalize_dir_cached(pkg_root) else {
@@ -477,11 +687,7 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    if crate::splitter::hygiene_negative_control_module(module_name)
-        || (crate::splitter::hygiene_test_module(module_name)
-            && crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(src_raw))
-                .waived_as_test_module(module_name))
-    {
+    if waived_or_negative_control_module(module_name, src_raw) {
         true
     } else if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) {
         true
@@ -2611,6 +2817,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     }
     let mut seen = HashSet::new();
     let mut imported: Vec<(String, PathBuf)> = Vec::new();
+    let mut toolchain_imported: Vec<(String, PathBuf)> = Vec::new();
     while let Some(m) = worklist.pop() {
         if !seen.insert(m.clone()) {
             continue;
@@ -2620,6 +2827,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         };
         if let Some(ref t) = tc_lib {
             if is_verified_toolchain_olean_file(t, tc_gh.as_deref(), &path) {
+                toolchain_imported.push((m, path));
                 continue;
             }
         }
@@ -2643,15 +2851,34 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     let (replay_lp, _) = build_lean_search_path(&cfg, false);
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &replay_lp);
     replay_batch.set_batch_read_only(true);
-    for (m, path) in &imported {
+    let mut cone = Vec::with_capacity(imported.len());
+    for (m, path) in imported {
         let needs_audit =
-            verify_imported_package_module_source_hygiene(&cfg, m, path, allowed_axioms)?;
-        if needs_audit {
+            verify_imported_package_module_source_hygiene(&cfg, &m, &path, allowed_axioms)?;
+        cone.push((m, path, needs_audit));
+    }
+    // One row for the whole cone replaces thousands of per-module authority lookups (each
+    // re-deriving its closure's environment digest) once they have all succeeded.
+    let verified_cone =
+        replay_batch.import_cone_digest(&cfg, allowed_axioms, &cone, &toolchain_imported);
+    if let Some((key, digest)) = &verified_cone {
+        if store.has_verified_import_cone(key, digest, &cfg.lean_githash) {
+            return Ok(0);
+        }
+    }
+    for (m, path, needs_audit) in &cone {
+        if *needs_audit {
             if !replay_batch.is_audited_in_store(store, &cfg, &replay_lp, m, path) {
                 pending_audit.push(m.clone());
             }
         } else if !replay_batch.is_replayed_in_store(store, &cfg, &replay_lp, path) {
             pending_replay.push(m.clone());
+        }
+    }
+    if pending_audit.is_empty() && pending_replay.is_empty() {
+        if let Some((key, digest)) = &verified_cone {
+            // Best effort: without the row the next check only repeats these lookups.
+            let _ = store.record_verified_import_cone(key, digest, &cfg.lean_githash);
         }
     }
     if !pending_audit.is_empty() {
@@ -3439,6 +3666,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             &snap_binds,
             true,
             None,
+            None,
         )?;
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
         pre_replayed = true;
@@ -3456,6 +3684,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             &[],
             false,
             pinned_fd,
+            None,
         ) {
             Ok(()) => {
                 let _ =
@@ -3983,6 +4212,8 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                 is_untrusted,
             )
         }
+        // Too little disk for the batch: each module alone would copy again, draining it.
+        Err(e) if e.is::<crate::zygote::ClosureLowDisk>() => Err(e),
         Err(batch_err) if mod_names.len() == 1 => {
             let mut per_mod = HashMap::with_capacity(1);
             per_mod.insert(mod_names[0].clone(), (Err(batch_err), None));
