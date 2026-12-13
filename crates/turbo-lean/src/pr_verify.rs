@@ -19825,6 +19825,35 @@ end A
         for mode in ["trusted", "untrusted"] {
             assert!(verify(&mut store, mode).is_err());
         }
+        // The apparent scope close follows #eval. With no theorem to shard,
+        // check every declaration under the compiled-module kernel policy.
+        let nested = r#"import Lean
+namespace Probe
+inductive Alt (C : Type) where
+  | mk (body : C)
+inductive Code where
+  | ret
+  | cases (alts : List (Alt Code))
+#eval IO.println "nested-probe"
+end Probe
+"#;
+        fs::write(&file, nested)?;
+        let report = check(&mut store, &file, None)?;
+        assert!(report["stdout"].as_str().unwrap_or_default().contains("nested-probe"));
+        for result in [report, check(&mut store, &dir, None)?] {
+            assert_eq!(result["shard_hits"], 0);
+            assert_eq!(result["shard_misses"], 0);
+        }
+        for bad in [
+            nested.replace("body : C", "body : Nat → C"),
+            nested.replace("#eval", "axiom untrusted : False\n#eval"),
+            nested.replace("#eval", "def bogus : False := sorry\n#eval"),
+            nested.replace("IO.println", "IO.doesNotExist"),
+        ] {
+            fs::write(&file, bad)?;
+            assert!(check(&mut store, &file, None).is_err());
+            assert!(check(&mut store, &dir, None).is_err());
+        }
         Ok(())
     }
 

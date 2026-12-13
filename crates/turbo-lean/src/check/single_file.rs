@@ -1583,7 +1583,11 @@ pub(super) fn check_single_file(
         // scratch `.olean` audit only when per-declaration runtime allowlists (`[unsafe]` /
         // `[csimp]` / `[implemented_by]`) require `run_cli_audit` or the file cannot run inside
         // the zygote (`module` header or `IO.Process.exit`).
+        // A directive followed by an apparent scope close can route a module
+        // with no theorem shards here. Audit its compiled module directly:
+        // the shard gate rejects even plain nested containers allowed in modules.
         let can_audit_in_zygote = actual_hygiene_strictly_clean
+            && !(split.has_ambiguous_scope && split.shards.is_empty())
             && !src.contains("IO.Process.exit")
             && !src.lines().take(20).any(|l| {
                 let t = l.split("--").next().unwrap_or(l).trim();
