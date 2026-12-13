@@ -299,6 +299,12 @@ impl CutsFixture {
         Some(fx)
     }
 
+    fn sandbox(&self) -> crate::zygote::UntrustedSandboxSpec {
+        crate::zygote::UntrustedSandboxSpec {
+            project_dir: self.dir.join("proj"),
+        }
+    }
+
     fn verify(&mut self, shards: &[(String, String)]) -> Result<UntrustedCutsVerdict> {
         let proj = self.dir.join("proj");
         verify_untrusted_subgoal_cuts(
@@ -364,8 +370,39 @@ fn test_untrusted_subgoal_cuts_verifies_honest_chain() {
     assert_eq!(again.original_kernel_type_hash, hash);
 }
 
-/// P1-2 stop-gap: a shard that could run code while it elaborates in the unsandboxed worker is
-/// rejected before any replay; the honest shards pass the gate.
+/// Without a working `bwrap` the replay fails closed: no worker starts outside a sandbox in its
+/// place, and no receipt is minted.
+#[test]
+fn test_untrusted_cut_replay_fails_closed_without_bwrap() {
+    let Some(mut fx) = CutsFixture::open_with("no_bwrap", false) else {
+        return;
+    };
+    let _env = env_lock();
+    let shards = honest_cuts();
+    let key = fx.receipt_keys(&shards).swap_remove(0);
+    let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _none = crate::module_builder::ScopedTestBwrapOverride::set("__NONE__");
+    let error = format!("{:#}", fx.replay(CUTS_PREFIX, &shards[..1]).unwrap_err());
+    assert!(error.contains("requires a working bubblewrap"), "{error}");
+    assert!(!fx.store.has_theorem_shard(&key));
+}
+
+#[test]
+fn cut_gate_rejects_hash_commands_and_effects_before_replay() {
+    for command in ["#eval 1", "#check True", "#compile c", "#print c", "run_cmd pure ()"] {
+        let source = format!("theorem c : True := trivial\n{command}");
+        gate_cut_shard("c", &source, "target").unwrap_err();
+    }
+    for proof in ["by run_tac pure ()", "by exact IO.println 1", "by liftIO (pure ())"] {
+        gate_cut_shard("c", &format!("theorem c : True := {proof}"), "target").unwrap_err();
+    }
+    gate_cut_shard("c", "theorem c : True := trivial", "target").unwrap();
+    assert!(untrusted_cut_store_key("tc", &[], "", "c", "").starts_with("untrusted-cuts-v5:"));
+}
+
+/// Reject effects before replay because the worker reports its verdict on stdout.
 #[test]
 fn test_untrusted_cut_gate_rejects_elaboration_time_effects() {
     for (_, source) in honest_cuts() {
@@ -481,12 +518,14 @@ impl CutsFixture {
                 (label.clone(), key, source.clone())
             })
             .collect();
+        let sandbox = self.sandbox();
         replay_untrusted_cuts_audited(
             &mut self.store,
             CUTS_TOOLCHAIN,
             "",
             &self.env_vars,
             &self.lean_bin,
+            &sandbox,
             env,
             &items,
             None,
@@ -503,7 +542,7 @@ fn premise_cut() -> Vec<(String, String)> {
 /// stubbed replay would admit the prefix `sorry` as a checkpoint.
 #[test]
 fn test_untrusted_cut_replay_rejects_sorry_reached_through_prefix() {
-    let Some(mut fx) = CutsFixture::open_with("sorry_prefix_replay", false) else {
+    let Some(mut fx) = CutsFixture::open("sorry_prefix_replay") else {
         return;
     };
     let _env = env_lock();
@@ -561,12 +600,14 @@ fn test_untrusted_subgoal_cuts_discharge_pins_the_attested_kernel_type() {
     let (chain, item) =
         cut_discharge_item(CUTS_TOOLCHAIN, &[], &fx.prefix, &fx.name, &shards, probe);
     let other = (format!("UntrustedCuts.{}", fx.name), "0".repeat(64));
+    let sandbox = fx.sandbox();
     let replayed = replay_untrusted_cuts_audited(
         &mut fx.store,
         CUTS_TOOLCHAIN,
         "",
         &fx.env_vars,
         &fx.lean_bin,
+        &sandbox,
         &chain,
         &[item],
         Some(&other),
@@ -597,6 +638,7 @@ fn test_untrusted_subgoal_cuts_gates_bounds_and_probe_names() {
     let theorem = |name: &str, rest: &str| format!("theorem {name} (a b : Nat) : {EQ_A} := {rest}");
     #[rustfmt::skip]
     let cases = [
+        ("exit command", "cut_0", theorem("cut_0", "rfl\n#exit")),
         ("dotted label", "cut_0.evil", theorem("cut_0.evil", "rfl")),
         ("dotted name", "cut_0", theorem("cut_0.evil", "rfl")),
         ("where", "cut_0", theorem("cut_0", "aux where aux : doubleNat a = a + a := rfl")),
@@ -712,8 +754,6 @@ fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
         // These replay shard by shard; only the original statement is out of reach of the chain.
         mutant("outer signature swap", "discharge", 2, cut("concl", &both, "a = a", "rfl")),
         mutant("forward hypothesis", "discharge", 0, cut("cut_0", &hyp(EQ_B, 1), EQ_A, "rfl")),
-        // `#exit` cuts the chain short, so the probe cannot name the shards after it.
-        mutant("exit command", "discharge", 0, tail("#exit")),
         // A shard named `Nat` changes what the original statement means beside the shards.
         mutant("shadowing shard", "identity pin", 0, cut("Nat", "", EQ_A, "rfl")),
         // The text gates run before anything is replayed.
@@ -721,6 +761,7 @@ fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
         mutant("other name", "parse", 0, ("cut_0".into(), cut("other", "", EQ_A, "rfl").1)),
         mutant("second theorem", "parse", 0, tail("theorem evil : True := trivial")),
         mutant("scope command", "parse", 0, tail("open Nat")),
+        mutant("exit command", "parse", 0, tail("#exit")),
         mutant("original name", "parse", 0, cut("pair_double", "", EQ_A, "rfl")),
         mutant("label is a binder", "probe", 0, cut("a", "", EQ_A, "rfl")),
     ];
@@ -764,12 +805,14 @@ fn test_untrusted_subgoal_cuts_rejects_adversarial_sets_at_the_pinned_stage() {
     let probe = cut_discharge_probe(&fx.signature, &fx.name, &["n", "concl"]).unwrap();
     let (chain, item) =
         cut_discharge_item(CUTS_TOOLCHAIN, &[], &fx.prefix, &fx.name, &rebound, probe);
+    let sandbox = fx.sandbox();
     let replayed = replay_untrusted_cuts_audited(
         &mut fx.store,
         CUTS_TOOLCHAIN,
         "",
         &fx.env_vars,
         &fx.lean_bin,
+        &sandbox,
         &chain,
         &[item],
         None,

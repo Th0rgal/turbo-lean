@@ -6222,6 +6222,7 @@ for raw in sys.stdin:
                 warm_imports: std::collections::HashMap::new(),
                 request_count: 1,
                 cold_import_us: None,
+                sandboxed: false,
                 is_master: false,
                 _master: None,
                 rlimit_mb: None,
@@ -10723,6 +10724,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 &[],
                 &[],
                 false,
+                None,
             )
             .expect("live ZygoteWorker race_candidates wire round-trip");
             assert!(rep.ok, "race_candidates cap={cap} must succeed: {rep:?}");

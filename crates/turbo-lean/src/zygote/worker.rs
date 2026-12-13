@@ -2104,6 +2104,7 @@ pub struct ZygoteWorkerProcess {
     pub request_count: usize,
     pub(super) cold_import_us: Option<u64>,
     pub(super) is_master: bool,
+    pub(super) sandboxed: bool,
     pub(super) _master: Option<std::sync::Arc<ZygoteMasterEntry>>,
     /// H2.3: the effective RLIMIT_DATA cap this worker runs under, if any — the smaller
     /// of the process-uniform budgeted cap and a replay fan-out's width-derived share.
@@ -2228,7 +2229,7 @@ impl ZygoteWorkerProcess {
             stdout: BufReader::new(std::fs::File::from(OwnedFd::from(stream))),
             stderr_tail, stderr_scan, pinned_snapshot_dir: self.pinned_snapshot_dir,
             spawn_lean_path: self.spawn_lean_path.clone(), warm_prefixes: self.warm_prefixes.clone(),
-            warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, is_master: false, _master: None,
+            warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, sandboxed: false, is_master: false, _master: None,
             // A clone inherits the master's process limits across fork, so it carries
             // the master's recorded cap.
             rlimit_mb: self.rlimit_mb,
@@ -2249,6 +2250,12 @@ extern "C" {
 impl Drop for ZygoteWorkerProcess {
     fn drop(&mut self) {
         if let Some(child) = &mut self.child {
+            #[cfg(target_os = "linux")]
+            if self.sandboxed {
+                // Keep the leader unreaped until killpg so its process ID cannot be reused.
+                // Killing namespace init also tears down descendants that changed groups.
+                unsafe { libc::killpg(child.id() as i32, libc::SIGKILL); }
+            }
             // Let a master kill and reap its clones before reaping the master itself.
             if self.is_master {
                 let _ = self.stdin.write_all(b"shutdown\n");
@@ -3018,7 +3025,11 @@ pub(super) fn build_worker_crash_diagnostics(
     peak_rss_mb: u64,
     last_request: &str,
 ) -> WorkerCrashDiagnostics {
-    let status = worker.child.as_mut().and_then(collect_worker_exit_status);
+    let status = if worker.sandboxed {
+        None // Drop owns the group leader until the entire sandbox has been killed.
+    } else {
+        worker.child.as_mut().and_then(collect_worker_exit_status)
+    };
     let exit_code = status.and_then(|st| st.code());
     #[cfg(unix)]
     let exit_signal = {
@@ -4003,6 +4014,7 @@ pub fn eval_with_zygote_pool_with_args(
         lean_args,
         &[],
         false,
+        None,
     )
 }
 
@@ -4063,6 +4075,7 @@ pub fn eval_with_zygote_pool_opts_with_args(
         lean_args,
         &[],
         false,
+        None,
     )
 }
 

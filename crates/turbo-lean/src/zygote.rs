@@ -3,6 +3,7 @@ mod budget;
 mod closure;
 mod daemon;
 mod dispatch;
+mod sandbox;
 mod worker;
 
 pub use self::audit::*;
