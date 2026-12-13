@@ -10849,8 +10849,12 @@ globs = ["Demo.+"]
         let _ = fs::remove_file(&fake_backup);
         assert!(
             rb_err.contains("publication state potentially inconsistent")
-                && !main_untrusted.olean_path.exists()
+                && rb_err.contains("failed to restore")
+                && rb_err.contains("artifact cleanup failed"),
+            "{rb_err}"
         );
+        assert!(!main_untrusted.olean_path.exists());
+        assert!(main_untrusted.ilean_path.join("blocker_subfile").is_dir());
         let _ = fs::remove_dir_all(&main_untrusted.ilean_path);
         fs::write(&main_untrusted.olean_path, &orig_olean_bytes).unwrap();
         fs::write(&main_untrusted.ilean_path, &orig_ilean_bytes).unwrap();

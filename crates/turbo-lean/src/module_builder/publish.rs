@@ -3774,7 +3774,10 @@ pub(super) fn rollback_publish_state(
         ));
     }
     if !errs.is_empty() {
-        wipe_existing_module_artifacts(node)?;
+        // A blocked destination can also prevent cleanup. Report both failures.
+        if let Err(e) = wipe_existing_module_artifacts(node) {
+            errs.push(format!("artifact cleanup failed: {e:#}"));
+        }
         anyhow::bail!(
             "publication state potentially inconsistent for module `{}` (unverified rollback errors: {})",
             node.module_name,

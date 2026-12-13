@@ -912,7 +912,9 @@ jobs:
           ./target/release/turbo-lean check lean/TurboLean/Reflection.lean --decl lookup_chain_sound --project-dir lean --json
           ./target/release/turbo-lean check lean/TurboLean/Reflection.lean --decl lookup_chain_sound --project-dir lean --json
           ./target/release/turbo-lean seed-shards --project-dir lean --json
-          ./target/release/turbo-lean check lean/TurboLean --project-dir lean --json
+          # Import refresh can launch Lake while the PrefixEnv worker is resident.
+          # Bound both Lake's Lean threads and the directory check's worker pool.
+          LEAN_NUM_THREADS=1 TURBO_LEAN_JOBS=1 ./target/release/turbo-lean check lean/TurboLean --jobs 1 --project-dir lean --json
           ./target/release/turbo-lean agent-step lean/TurboLean/Reflection.lean --decl lookup_chain_sound --project-dir lean --json
           ./target/release/turbo-lean audit-spec lean/TurboLean/FastCheck.lean --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'], d"
           t2=$(date +%s)
