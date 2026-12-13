@@ -53,6 +53,7 @@ jobs:
       - run: |
           python3 scripts/ci_impact_plan.py --self-test
           python3 .github/actions/install-cache-client/test_install.py
+          python3 scripts/test_install.py
           python3 scripts/ci_rust_tests.py --self-test
           python3 .github/actions/stage-cache-cones/test_stage.py
           python3 scripts/pr_triage.py --self-test
@@ -62,6 +63,7 @@ jobs:
           python3 scripts/check_con_leche_bridge_sync.py
           python3 scripts/ffi_allowlist.py --self-test
           python3 scripts/bench_mcp_eval.py --self-test
+          python3 scripts/bench_onboarding.py --self-test
       - id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
@@ -85,7 +87,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
 
       # I1: pull_request runs are strictly read-only (`actions/cache/restore`); saves happen only on push to main.
       - name: Restore Lean toolchain, Cargo registry, and build artifacts
@@ -111,7 +115,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -202,7 +206,7 @@ jobs:
           )
 
       - name: Upload SHA-256-verified build-core artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-core-x86_64
           path: ci-build-artifact/
@@ -231,12 +235,33 @@ jobs:
           )
 
       - name: Upload SHA-256-verified prebuilt Rust test target tree
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-test-target-x86_64
           path: ci-rust-test-target/
           if-no-files-found: error
           retention-days: 1
+
+      # The gate runs on PRs too, so a change that raises the glibc floor fails before it reaches main;
+      # packaging happens on main pushes only.
+      - name: Gate prebuilt turbo-lean on glibc requirements
+        run: scripts/release_binary.sh gate target/release/turbo-lean linux
+
+      - name: Package prebuilt turbo-lean release asset (main push only)
+        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          COMMIT: ${{ github.sha }}
+        run: scripts/release_binary.sh package target/release/turbo-lean x86_64 linux release-binary
+
+      - name: Upload prebuilt turbo-lean release asset (main push only)
+        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-binary-x86_64
+          path: release-binary/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
       - name: Save Lean toolchain, Cargo registry, and build artifacts (main push only)
         if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-cache.outputs.cache-hit != 'true'
@@ -287,7 +312,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
 
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
@@ -323,7 +350,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -346,7 +373,7 @@ jobs:
           (cd lean && "$HOME/.elan/bin/lean" --version)
 
       - name: Download prebuilt Rust test target tree
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: rust-test-target-x86_64
           path: ci-rust-test-target
@@ -389,7 +416,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
 
       - name: Restore Lean toolchain, Cargo registry, and build artifacts (read-only)
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -413,7 +442,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -512,7 +541,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -659,7 +688,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -801,7 +830,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
 
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
@@ -834,7 +865,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -920,6 +951,22 @@ jobs:
           t2=$(date +%s)
           echo "[timing] sharding/agent-step/audit-spec: $((t2 - t1))s"
 
+      - name: Onboarding benchmark (fresh user, warm worker, 10 s budget)
+        run: |
+          set -euo pipefail
+          python3 -I scripts/bench_onboarding.py --turbo-lean-bin target/release/turbo-lean \
+            --fixture generated --worker warm --daemon on --trials 3 --budget-ms 10000 \
+            --machine-label "ci-${{ runner.arch }}" --out onboarding-receipt.json
+
+      - name: Upload onboarding benchmark receipt
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: onboarding-receipt-${{ runner.arch }}
+          path: onboarding-receipt.json
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Dogfood Composite GitHub Action (action.yml) on TurboLean/Spec.lean
         uses: ./
         with:
@@ -954,7 +1001,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -1017,6 +1064,220 @@ jobs:
           set -euo pipefail
           ./target/release/turbo-lean --json cache push --project-dir lean --tag turbo-lean-cache --keep 5 | tee "$RUNNER_TEMP/publication.json"
           jq -e '.cas.modules > 0 and .cas.blobs > 0' "$RUNNER_TEMP/publication.json" >/dev/null
+
+  # Apple Silicon prebuilt CLI. Main push only, parallel to the Linux legs and not in the `verify`
+  # roll-up. Its artifact is published by `publish-darwin`, not `publish-binaries`, so a macOS
+  # runner outage, queue or timeout never delays the Linux assets (and a failure here is visible).
+  # Only `check`, the MCP server and the daemon run on macOS; `pr-verify`/`ci-verify` fail closed
+  # without bubblewrap (asserted below). `macos-14` is no longer offered, hence `macos-15`.
+  build-macos:
+    needs: impact
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Build macOS arm64 binary (main push only)
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      # Keep the binary loadable on macOS 13+ even though the runner is newer.
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
+
+      - name: Restore Lean toolchain, Cargo registry, and build artifacts
+        id: restore-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            lean/.lake/build
+            lean/.lake/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+
+      - name: Setup Lean 4 toolchain
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
+          [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan
+          "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      # Only the library: a bare `lake build` also links the `turbo-zygote`/`turbo-lean-native`
+      # executables, which compile lean-sys's C shim (it uses SOCK_CLOEXEC, absent on macOS). The CLI
+      # needs only the TurboLean/LeanSys oleans and LeanSys/Spec.c that `build.rs` consumes.
+      - name: Build TurboLean Lean library and turbo-lean CLI
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          (cd lean && lake build TurboLean)
+          t1=$(date +%s)
+          echo "[timing] lake build TurboLean: $((t1 - t0))s"
+          cargo build --release --locked -p turbo-lean
+          echo "[timing] cargo build --release --locked: $(($(date +%s) - t1))s"
+          ls -l target/release/turbo-lean
+
+      - name: Smoke test the built turbo-lean
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/target/release:$PATH"
+          VERSION="$(turbo-lean --version)"
+          echo "$VERSION"
+          case "$VERSION" in
+            *"(${EXPECTED_SHA:0:8})") ;;
+            *) echo "::error::turbo-lean --version is '$VERSION', expected commit ${EXPECTED_SHA:0:8}" >&2; exit 1 ;;
+          esac
+          # A scratch project, like a user's: `lean/` itself needs the lean-sys shim, which the macOS job does not build.
+          # The first request pays the cold zygote start (50-90 s on a runner); the default budget is 90 s.
+          mkdir -p "$RUNNER_TEMP/proj"
+          cp lean/lean-toolchain "$RUNNER_TEMP/proj/"
+          printf 'theorem one_add_one : 1 + 1 = 2 := rfl\n' > "$RUNNER_TEMP/proj/T.lean"
+          (cd "$RUNNER_TEMP/proj" && TURBO_LEAN_TIMEOUT_MS=300000 turbo-lean check T.lean --decl one_add_one --project-dir . | tee "$GITHUB_WORKSPACE/check.log")
+          grep -Eq 'SHARD (VERIFIED|CACHE HIT)' check.log
+          # Fail-closed on macOS: the untrusted gates need bubblewrap, which does not exist here.
+          if out="$(turbo-lean ci-verify --mode untrusted --project-dir . 2>&1)"; then
+            echo "::error::ci-verify --mode untrusted passed on macOS" >&2; exit 1
+          fi
+          echo "$out" | grep -q 'bubblewrap'
+          # Onboarding surface: doctor and the MCP handshake, and `setup` without touching the runner's agents.
+          turbo-lean doctor --project-dir lean | tee doctor.log
+          grep -Eq 'mcp_handshake: initialize \+ tools/list OK: .*, [0-9]+ tools' doctor.log
+          home="$(mktemp -d)"
+          HOME="$home" turbo-lean setup --agent all --dry-run | tee setup.log
+          grep -q 'Dry run' setup.log
+          test -z "$(ls -A "$home")"
+
+      - name: Package prebuilt turbo-lean release asset
+        env:
+          COMMIT: ${{ github.sha }}
+        run: scripts/release_binary.sh package target/release/turbo-lean aarch64 darwin release-binary
+
+      - name: Upload prebuilt turbo-lean release asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-darwin-aarch64
+          path: release-binary/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+      - name: Save Lean toolchain, Cargo registry, and build artifacts
+        if: steps.restore-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            lean/.lake/build
+            lean/.lake/packages
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
+
+  # Rolling `turbo-lean-bin` pre-release of the prebuilt CLI (installed by the root `install.sh`).
+  # Runs on push to main in Th0rgal/turbo-lean only after every verification job, x86_64 and arm64,
+  # is green. Deliberately not in the `verify` roll-up: that would put arm64 on its critical path.
+  publish-binaries:
+    needs: [impact, build-core, rust-tests, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, build-test-arm64, rust-tests-arm64]
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Publish prebuilt binaries (main push only)
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: publish-binaries
+      cancel-in-progress: false
+    steps:
+      - name: Checkout release script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts/release_binary.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download prebuilt release assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-binary-*
+          merge-multiple: true
+          path: release-binary
+
+      # Users can check a download with `gh attestation verify <asset>.tar.gz --repo Th0rgal/turbo-lean`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-binary/*.tar.gz
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd release-binary && sha256sum -c ./*.sha256)
+          scripts/release_binary.sh publish turbo-lean-bin release-binary
+
+  # The darwin asset, published on its own so that macOS runner capacity never gates the Linux
+  # assets. Same gates and steps as `publish-binaries`; `release_binary.sh publish` keeps the
+  # per-asset `.commit` guard, so the two jobs may finish in either order. Its own concurrency
+  # group: a pending run in a shared group would cancel the other job's pending run.
+  publish-darwin:
+    needs: [impact, build-core, rust-tests, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, build-test-arm64, rust-tests-arm64, build-macos]
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Publish darwin binary (main push only)
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: publish-darwin
+      cancel-in-progress: false
+    steps:
+      - name: Checkout release script
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: scripts/release_binary.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download prebuilt darwin release asset
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-darwin-aarch64
+          path: release-binary
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-binary/*.tar.gz
+
+      - name: Publish rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          (cd release-binary && sha256sum -c ./*.sha256)
+          scripts/release_binary.sh publish turbo-lean-bin release-binary
 
   # Fail-closed required-check roll-up preserving the exact check name.
   verify:
@@ -1082,7 +1343,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
 
       # Same sandbox provisioning as the x86 verify job; tests that use the
       # untrusted sandbox need bwrap and unrestricted unprivileged userns.
@@ -1124,7 +1387,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -1163,6 +1426,27 @@ jobs:
             cargo test --release --locked --no-run
           fi
 
+      # The gate runs on PRs too, so a change that raises the glibc floor fails before it reaches main;
+      # packaging happens on main pushes only.
+      - name: Gate prebuilt turbo-lean on glibc requirements
+        run: scripts/release_binary.sh gate target/release/turbo-lean linux
+
+      - name: Package prebuilt turbo-lean release asset (main push only)
+        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          COMMIT: ${{ github.sha }}
+        run: scripts/release_binary.sh package target/release/turbo-lean aarch64 linux release-binary
+
+      - name: Upload prebuilt turbo-lean release asset (main push only)
+        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-binary-aarch64
+          path: release-binary/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
       - name: Stage SHA-256-verified prebuilt arm64 test bundle (non-PR)
         if: github.event_name != 'pull_request'
         run: |
@@ -1181,7 +1465,7 @@ jobs:
 
       - name: Upload SHA-256-verified prebuilt arm64 test bundle (non-PR)
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rust-test-bundle-arm64
           path: ci-arm64-test-bundle/
@@ -1219,7 +1503,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: "1.100.1"
 
       - name: Provision bubblewrap sandbox for untrusted PR verification
         run: |
@@ -1250,7 +1536,7 @@ jobs:
           BACKOFFS=(2 4 8 16 20)
           READY=0
           for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
               && [ -x "$HOME/.elan/bin/elan" ] \
               && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
               READY=1
@@ -1273,7 +1559,7 @@ jobs:
           (cd lean && "$HOME/.elan/bin/lean" --version)
 
       - name: Download prebuilt arm64 test bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: rust-test-bundle-arm64
           path: ci-arm64-test-bundle
