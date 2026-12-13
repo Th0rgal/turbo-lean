@@ -1116,8 +1116,10 @@ pub(super) fn check_single_file(
                     let iface_ref = &split.interface_hash;
                     let args_ref = &file_lean_args;
                     let kth_ref = &attested_kths;
+                    let lean_phase = crate::zygote::lean_phase_mark();
 
                     handles.push(s.spawn(move || -> Result<Vec<(String, &splitter::TheoremShard, i64)>> {
+                            let _lean_phase = crate::zygote::LeanPhaseGuard::resume(lean_phase);
                             let worker_store = TurboStore::open(Some(store_root))?;
                             let mut verified = Vec::new();
                             loop {

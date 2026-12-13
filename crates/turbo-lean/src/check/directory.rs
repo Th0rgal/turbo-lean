@@ -57,6 +57,7 @@ pub(super) fn check_directory(
     }
     import_res?;
     crate::phase_timing::record_active_span_since("import_refresh", import_started);
+    let _lean_phase = crate::zygote::LeanPhaseGuard::start();
     let split_started = Instant::now();
     let mut dir_hasher = blake3::Hasher::new();
     dir_hasher.update(b"dir-check-v2\n");
@@ -566,8 +567,10 @@ pub(super) fn check_directory(
                 let z_url_ref = local_zygote_url.as_deref();
                 let tc_ref = toolchain;
                 let lp_ref = &lean_path_str;
+                let lean_phase = crate::zygote::lean_phase_mark();
 
                 handles.push(s.spawn(move || -> Result<Vec<DirBatchItem>> {
+                    let _lean_phase = crate::zygote::LeanPhaseGuard::resume(lean_phase);
                     let worker_store = TurboStore::open(Some(store_root))?;
                     let mut items = Vec::new();
                     loop {

@@ -52,6 +52,12 @@ use remote::resolve_check_project_and_target;
 use single_decl::check_single_decl;
 use single_file::check_single_file;
 
+/// The project directory `turbo-lean check <file>` runs in: `--project-dir`, or, when that is
+/// the default `.`, the Lean project containing `file`.
+pub(crate) fn check_project_dir(file: &Path, project_dir: &Path) -> PathBuf {
+    resolve_check_project_and_target(file, project_dir).0
+}
+
 pub(crate) fn make_shard_receipt_bytes(
     decl: &str,
     prefix_env_hash: &str,
@@ -566,6 +572,7 @@ pub(crate) fn run_check_command_inner(
         import_res?;
         phase_timer.record_span_since("import_refresh", import_started);
     }
+    let _lean_phase = crate::zygote::LeanPhaseGuard::start();
     let split_started = Instant::now();
     let file_stat_tuple: Option<(i64, i64, i64)> = fs::metadata(&canon_resolved_initial)
         .ok()

@@ -15364,7 +15364,7 @@ root = "Main"
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = make_temp_test_dir("sched_cap_ledger");
-        let bin_dir = tmp_dir.join("bin");
+        let bin_dir = tmp_dir.join("tc/bin");
         let store_root = tmp_dir.join("store");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
@@ -15481,8 +15481,7 @@ root = "Main"
         // chunk's, and each half's — a half's marked error is consumed by the
         // per-module retry, and its recorded exit status must be withdrawn with it.
         let capped = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n".to_string();
-        fs::write(&stub_path, capped).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, &capped);
         crate::shm_cache::reset_recorded_child_exit_status();
         let mut per_mod: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod);
@@ -15511,8 +15510,7 @@ root = "Main"
             "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo s >> '{singles}'\n  n=$(wc -l < '{singles}')\n  if [ \"$n\" -eq 1 ]; then\n    echo \"scheduler stub: transient single crash\" >&2\n    exit 1\n  fi\n  printf '{{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}}\\n' \"$last\"\n  exit 0\nfi\nif [ \"$mods\" = 2 ]; then\n  echo \"scheduler stub: half crash\" >&2\n  kill -KILL $$\n  exit 1\nfi\necho \"scheduler stub: chunk crash\" >&2\nkill -KILL $$\nexit 1\n",
             singles = singles_seen.display(),
         );
-        fs::write(&stub_path, transient).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, &transient);
         crate::shm_cache::reset_recorded_child_exit_status();
         let mut per_mod2: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod2);
@@ -15535,8 +15533,7 @@ root = "Main"
         // own SIGKILL is withdrawn by its own in-ladder recovery — its singles
         // passed — which is a per-level recovery, not the scheduler's.)
         let persistent = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  if [ \"$last\" = \"Stub.D\" ]; then\n    echo \"scheduler stub: persistent single failure\" >&2\n    exit 1\n  fi\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"scheduler stub: multi-module crash\" >&2\nkill -KILL $$\nexit 1\n";
-        fs::write(&stub_path, persistent).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, persistent);
         crate::shm_cache::reset_recorded_child_exit_status();
         let mut per_mod3: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod3);
@@ -15572,7 +15569,7 @@ root = "Main"
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = make_temp_test_dir("sched_clean_exit");
-        let bin_dir = tmp_dir.join("bin");
+        let bin_dir = tmp_dir.join("tc/bin");
         let store_root = tmp_dir.join("store");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
@@ -15635,8 +15632,7 @@ root = "Main"
         // reply; the other singles answer a clean audit reply. The bisection reaches
         // Stub.D's own validation failure, and every level's child exited cleanly.
         let clean_exit = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ] && [ \"$last\" != \"Stub.D\" ]; then\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"not a reply\"\nexit 0\n";
-        fs::write(&stub_path, clean_exit).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, clean_exit);
         let chunk: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
             .map(|s| s.to_string())
