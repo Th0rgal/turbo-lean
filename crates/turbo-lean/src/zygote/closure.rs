@@ -1939,32 +1939,19 @@ fn materialize_closure_inner(
     }
     let use_epoch_fastpath = epoch.is_some() && !has_active_digest_test_hook();
     let tmp = root.join(format!(".tmp-{}-{}", std::process::id(), next_tmp_id()));
-    // (relative name, hash, source, snapshot file, source length, its device, immutable)
-    let copy_jobs: Vec<(&Path, &str, &Path, PathBuf, u64, u64, bool)> = files
+    let copy_jobs: Vec<CopyJob<'_>> = files
         .iter()
         .filter_map(|(rel, hash, src)| {
             let hash = hash.as_deref()?;
-            let file = fs::File::open(src).ok();
-            let meta = file.as_ref().and_then(|f| f.metadata().ok());
-            let (len, dev) =
-                meta.map_or((0, 0), |m| (m.len(), OleanFileStatSig::from_meta(&m).dev));
-            let immutable = file.is_some_and(|f| immutable_source(&f));
-            let dst = tmp.join(rel);
-            Some((rel.as_path(), hash, src.as_path(), dst, len, dev, immutable))
+            let (len, dev) = fs::metadata(src)
+                .map_or((0, 0), |m| (m.len(), OleanFileStatSig::from_meta(&m).dev));
+            Some((rel.as_path(), hash, src.as_path(), tmp.join(rel), len, dev))
         })
         .collect();
-    // Refuse to start filling the disk: the blobs still missing (none for an immutable source
-    // or one whose filesystem clones into the realm), plus the epoch path's snapshot copies.
     let closure_bytes: u64 = copy_jobs.iter().map(|j| j.4).sum();
-    let mut need = if use_epoch_fastpath { closure_bytes } else { 0 };
-    let mut clones = std::collections::HashMap::new();
-    for &(_, hash, src, _, len, dev, immutable) in &copy_jobs {
-        if !immutable && fs::symlink_metadata(blobs.join(hash)).is_err() {
-            let clone = clones.entry(dev);
-            if !*clone.or_insert_with(|| reflinks_into(src, &blobs)) {
-                need += len;
-            }
-        }
+    let mut need = missing_blob_bytes(&blobs, &copy_jobs, reflinks_into);
+    if use_epoch_fastpath {
+        need += closure_bytes;
     }
     check_closure_disk_space(&blobs, need)?;
     let mut preverified_sigs: Option<std::collections::HashMap<PathBuf, OleanFileStatSig>> = None;
@@ -2059,18 +2046,16 @@ fn materialize_closure_inner(
             preverified_sigs = Some(sig_map);
             return Ok(());
         }
-        // Phase 1, unlocked: the one copy of each source's bytes, as a sealed blob (none for
-        // an immutable source).
+        // Phase 1, unlocked: even immutable sources need a sealed realm inode.
+        // Linking a live source would change the ctime checked by rebind().
         let made = par_try_map(copy_jobs.len(), |idx| {
-            let (_, hash, src, .., immutable) = copy_jobs[idx];
-            (!immutable)
-                .then(|| ensure_closure_blob(&blobs, hash, src))
-                .transpose()
+            let (_, hash, src, ..) = copy_jobs[idx];
+            ensure_closure_blob(&blobs, hash, src)
         })?;
         // Phase 2: clone those bytes, or link them under `LOCK_EX`; copy them only while a
         // live closure holds that lock shared.
         links = lock_blob_links(&blobs, true);
-        let first_blob = made.iter().flatten().next();
+        let first_blob = made.first();
         let reflinks = first_blob.is_some_and(|b| reflinks_into(b, &blobs));
         if links.is_none() && !reflinks {
             check_closure_disk_space(&blobs, closure_bytes)?;
@@ -2078,7 +2063,7 @@ fn materialize_closure_inner(
         let linked = links.is_some();
         par_try_map(copy_jobs.len(), |idx| {
             let (_, hash, src, ref dst, ..) = copy_jobs[idx];
-            let blob = made[idx].as_deref();
+            let blob = &made[idx];
             place_snapshot_file(&blobs, hash, src, blob, dst, linked, reflinks)
         })?;
         Ok(())
@@ -2162,6 +2147,26 @@ pub(super) fn closure_disk_refusal(dir: &Path, avail: u64, need: u64) -> Option<
             avail / MIB
         )
     })
+}
+
+// Relative name, hash, source, destination, source length and device.
+type CopyJob<'a> = (&'a Path, &'a str, &'a Path, PathBuf, u64, u64);
+
+fn missing_blob_bytes(
+    blobs: &Path,
+    jobs: &[CopyJob<'_>],
+    can_clone: impl Fn(&Path, &Path) -> bool,
+) -> u64 {
+    let mut clones = std::collections::HashMap::new();
+    let mut need = 0;
+    for &(_, hash, src, _, len, dev) in jobs {
+        if fs::symlink_metadata(blobs.join(hash)).is_err()
+            && !*clones.entry(dev).or_insert_with(|| can_clone(src, blobs))
+        {
+            need += len;
+        }
+    }
+    need
 }
 
 /// `closure_disk_refusal` against the free space of `dir`'s filesystem.
@@ -2300,31 +2305,29 @@ fn par_try_map<T: Send>(
         .collect()
 }
 
-/// Place `hash`'s bytes at `dst`, sealed read-only, without another copy where possible: a
-/// reflink of the blob where `reflinks` (a private inode), else under `LOCK_EX` (`linked`) a
-/// hardlink to the immutable source (`blob` is `None`) or to the sealed blob, else a copy.
+/// Prefer a private reflink of the sealed blob, then a hardlink under LOCK_EX, then a copy.
 pub(super) fn place_snapshot_file(
     blobs: &Path,
     hash: &str,
     src: &Path,
-    blob: Option<&Path>,
+    blob: &Path,
     dst: &Path,
     linked: bool,
     reflinks: bool,
 ) -> Result<(), SnapshotError> {
-    if linked && blob.is_none() && link_unwritable(src, dst, false) {
-        return Ok(());
-    }
-    let blob = match blob {
-        // Collected between the phases (before this run took `LOCK_EX`): make it again.
-        Some(b) if fs::symlink_metadata(b).is_ok() => b.to_path_buf(),
-        _ => ensure_closure_blob(blobs, hash, src)?,
+    // A collector may have removed the blob between phases.
+    let rebuilt;
+    let blob = if fs::symlink_metadata(blob).is_ok() {
+        blob
+    } else {
+        rebuilt = ensure_closure_blob_inner(blobs, hash, src, linked)?;
+        &rebuilt
     };
-    if !(reflinks && reflink_file(&blob, dst).map_err(|_| SnapshotError::Changed)?) {
-        if linked && link_unwritable(&blob, dst, true) {
+    if !(reflinks && reflink_file(blob, dst).map_err(|_| SnapshotError::Changed)?) {
+        if linked && link_unwritable(blob, dst, blobs) {
             return Ok(());
         }
-        fs::copy(&blob, dst).map_err(|_| SnapshotError::Changed)?;
+        fs::copy(blob, dst).map_err(|_| SnapshotError::Changed)?;
     }
     let mut perms = fs::metadata(dst)?.permissions();
     perms.set_readonly(true);
@@ -2332,11 +2335,11 @@ pub(super) fn place_snapshot_file(
     Ok(())
 }
 
-/// Hardlink `dst` to `src` if that inode can never be written again: a `blob` we own with no
-/// write bit (nothing reopens a realm file for writing; a blob that lost its seal or its hash
-/// is replaced, never rewritten), or a read-only fs-verity or read-only-mount source. The link
-/// is kept only if it reached the inode that was checked.
-pub(super) fn link_unwritable(src: &Path, dst: &Path, blob: bool) -> bool {
+/// Only link a sealed realm blob. Keep the link only if it reached the checked inode.
+pub(super) fn link_unwritable(src: &Path, dst: &Path, blobs: &Path) -> bool {
+    if src.parent() != Some(blobs) {
+        return false;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -2347,9 +2350,7 @@ pub(super) fn link_unwritable(src: &Path, dst: &Path, blob: bool) -> bool {
             return false;
         };
         let owned = m.uid() == unsafe { libc::geteuid() };
-        let unwritable = m.is_file()
-            && m.permissions().readonly()
-            && if blob { owned } else { immutable_source(&file) };
+        let unwritable = m.is_file() && m.permissions().readonly() && owned;
         if !unwritable || fs::hard_link(src, dst).is_err() {
             return false;
         }
@@ -2362,39 +2363,37 @@ pub(super) fn link_unwritable(src: &Path, dst: &Path, blob: bool) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = (src, dst, blob);
-        false
-    }
-}
-
-/// Whether `file`'s bytes cannot change in place: an fs-verity file, or one on a read-only
-/// mount.
-fn immutable_source(file: &fs::File) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let mut flags: libc::c_long = 0;
-        let verity =
-            unsafe { libc::ioctl(file.as_raw_fd(), 0x80086601 as libc::c_ulong, &mut flags) } == 0
-                && flags & 0x00100000 != 0;
-        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        verity
-            || unsafe {
-                libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
-                    && stat.assume_init().f_flag & libc::ST_RDONLY != 0
-            }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = file;
+        let _ = (src, dst);
         false
     }
 }
 
 /// The verified blob holding `hash`, copied from `src` if not yet present.
-pub(super) fn ensure_closure_blob(blobs: &Path, hash: &str, src: &Path) -> Result<PathBuf, SnapshotError> {
+pub(super) fn ensure_closure_blob(
+    blobs: &Path,
+    hash: &str,
+    src: &Path,
+) -> Result<PathBuf, SnapshotError> {
+    ensure_closure_blob_inner(blobs, hash, src, false)
+}
+
+fn ensure_closure_blob_inner(
+    blobs: &Path,
+    hash: &str,
+    src: &Path,
+    holds_exclusive: bool,
+) -> Result<PathBuf, SnapshotError> {
     let blob = blobs.join(hash);
-    match read_file_digest_opts(&blob, false) {
+    // A concurrent hardlink advances ctime without changing bytes. Retry once
+    // under LOCK_SH, unless rebuilding under our own LOCK_EX.
+    let read_blob = || match read_file_digest_opts(&blob, false) {
+        Ok(Some(r)) if !r.stable && !holds_exclusive => {
+            let _sh = lock_blob_links(blobs, false);
+            read_file_digest_opts(&blob, false)
+        }
+        result => result,
+    };
+    match read_blob() {
         Ok(Some(r)) if r.hash == hash && r.stable && r.readonly => return Ok(blob),
         Ok(None) => {}
         // Not what its name says, or no longer sealed: replace it. Unlocked, the unlink moves
@@ -2446,7 +2445,7 @@ pub(super) fn ensure_closure_blob(blobs: &Path, hash: &str, src: &Path) -> Resul
                 return Ok(());
             }
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists {
-                match read_file_digest_opts(&blob, false) {
+                match read_blob() {
                     Ok(Some(r)) if r.hash == hash && r.stable && r.readonly => {
                         let _ = fs::remove_file(&tmp);
                         return Ok(());
@@ -2953,6 +2952,121 @@ mod snapshot_tests {
         assert!(msg.contains("TURBO_LEAN_CACHE_DIR"), "{msg}");
     }
 
+    fn blob_test_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_snap_blob_{}_{}",
+            std::process::id(),
+            next_tmp_id()
+        ));
+        ensure_private_dir(&dir).unwrap()
+    }
+
+    #[test]
+    fn readonly_source_is_budgeted_and_sealed_before_linking() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = blob_test_dir();
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| c.replace(Some(dir.clone())));
+        let blobs = ensure_private_dir(&closure_snapshot_root().join(CLOSURE_BLOB_DIR)).unwrap();
+        let src = dir.join("Src.olean");
+        fs::write(&src, b"external").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o444)).unwrap();
+        let before = fs::metadata(&src).unwrap();
+        let entry = digest_olean_path_entry(&src);
+        let hash = entry.hashes[0].clone().unwrap();
+        let blob = blobs.join(&hash);
+        let jobs = [(
+            Path::new("Src.olean"),
+            hash.as_str(),
+            src.as_path(),
+            PathBuf::new(),
+            before.len(),
+            before.dev(),
+        )];
+        // Model a cross-mount source even on a reflink-capable test filesystem.
+        assert_eq!(
+            missing_blob_bytes(&blobs, &jobs, |_, _| false),
+            before.len()
+        );
+        assert_eq!(missing_blob_bytes(&blobs, &jobs, |_, _| true), 0);
+        let probe = blobs.clone();
+        digest_test_hooks::set("closure_blob_copy", move || {
+            assert!(
+                lock_blob_links(&probe, true).is_some(),
+                "copy under LOCK_EX"
+            );
+        });
+        let entries = [("Src".to_owned(), Some((src.clone(), entry)))].into();
+        let snapshot = materialize_closure(&entries, None).unwrap();
+        digest_test_hooks::clear();
+        TEST_CLOSURE_SNAPSHOT_CACHE_BASE.with(|c| c.replace(None));
+        assert_eq!(missing_blob_bytes(&blobs, &jobs, |_, _| false), 0);
+        for path in [blob, snapshot.dir.join("Src.olean")] {
+            let m = fs::metadata(path).unwrap();
+            assert!(m.permissions().readonly());
+            assert_ne!(m.ino(), before.ino());
+        }
+        let after = fs::metadata(&src).unwrap();
+        assert_eq!(before.nlink(), after.nlink());
+        assert_eq!(
+            OleanFileStatSig::from_meta(&before),
+            OleanFileStatSig::from_meta(&after)
+        );
+        drop(snapshot);
+        purge_snapshot_dir(&dir);
+    }
+
+    #[test]
+    fn ensure_closure_blob_retries_concurrent_link_under_shared_lock() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for publish_race in [false, true] {
+            let dir = blob_test_dir();
+            let blobs = ensure_private_dir(&dir.join(CLOSURE_BLOB_DIR)).unwrap();
+            let src = dir.join("Src.olean");
+            fs::write(&src, b"bytes").unwrap();
+            let hash = blake3::hash(b"bytes").to_hex().to_string();
+            let blob = blobs.join(&hash);
+            let winner = blob.clone();
+            let publish = move || {
+                fs::write(&winner, b"bytes").unwrap();
+                fs::set_permissions(&winner, fs::Permissions::from_mode(0o444)).unwrap();
+            };
+            if publish_race {
+                digest_test_hooks::set("closure_blob_copy", publish);
+            } else {
+                publish();
+            }
+            let (root, path, link) = (blobs.clone(), blob.clone(), dir.join("link"));
+            let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = reads.clone();
+            digest_test_hooks::set("file_digest_after_read", move || {
+                let n = count.get();
+                count.set(n + 1);
+                // A losing publisher verifies its private temp file first.
+                if n == usize::from(publish_race) {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            let _ex = lock_blob_links(&root, true).unwrap();
+                            let sig = OleanFileStatSig::from_meta(&fs::metadata(&path).unwrap());
+                            fence_after_in(&root, sig.ctime_ns()).unwrap();
+                            fs::hard_link(&path, &link).unwrap();
+                        });
+                    });
+                } else if n > usize::from(publish_race) {
+                    assert!(
+                        lock_blob_links(&root, true).is_none(),
+                        "retry lacked LOCK_SH"
+                    );
+                }
+            });
+            let result = ensure_closure_blob(&blobs, &hash, &src);
+            digest_test_hooks::clear();
+            assert_eq!(result.unwrap(), blob);
+            assert_eq!(reads.get(), 2 + usize::from(publish_race));
+            assert_eq!(fs::metadata(blob).unwrap().nlink(), 2);
+            purge_snapshot_dir(&dir);
+        }
+    }
+
     /// Every placed snapshot file is sealed, whichever branch placed it, and shares the blob
     /// inode only when linked (`LOCK_EX`) without a clone; a blob that lost its seal is never
     /// linked and is replaced, and one collected since phase 1 is made again.
@@ -2972,7 +3086,7 @@ mod snapshot_tests {
         let blob = ensure_closure_blob(&blobs, &hash, &src).unwrap();
         let ino = |p: &Path| fs::metadata(p).unwrap().ino();
         assert_ne!(ino(&blob), ino(&src), "never the source inode");
-        assert!(!link_unwritable(&src, &dir.join("src-link"), false));
+        assert!(!link_unwritable(&src, &dir.join("src-link"), &blobs));
         let clones = reflinks_into(&blob, &blobs);
         let cases = [(true, true), (false, true), (true, false), (false, false)];
         for (i, (linked, reflink)) in cases.into_iter().enumerate() {
@@ -2980,7 +3094,7 @@ mod snapshot_tests {
                 fs::remove_file(&blob).unwrap();
             }
             let dst = dir.join(format!("placed{i}"));
-            place_snapshot_file(&blobs, &hash, &src, Some(&blob), &dst, linked, reflink).unwrap();
+            place_snapshot_file(&blobs, &hash, &src, &blob, &dst, linked, reflink).unwrap();
             let sealed = fs::metadata(&dst).unwrap().permissions().readonly();
             assert!(sealed, "placed{i}");
             assert_eq!(fs::read(&dst).unwrap(), b"sealed bytes");
@@ -2989,7 +3103,7 @@ mod snapshot_tests {
         }
         let (sealed, _pin) = (ino(&blob), fs::File::open(&blob).unwrap());
         fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!link_unwritable(&blob, &dir.join("unsealed"), true));
+        assert!(!link_unwritable(&blob, &dir.join("unsealed"), &blobs));
         let again = ensure_closure_blob(&blobs, &hash, &src).unwrap();
         assert!(fs::metadata(&again).unwrap().permissions().readonly());
         assert_ne!(ino(&again), sealed, "unsealed: replaced, not reused");

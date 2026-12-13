@@ -1401,7 +1401,7 @@ use super::*;
         let dst = dir.join("snapshot.olean");
         fs::write(&src, b"immutable only by mode")?;
         fs::set_permissions(&src, fs::Permissions::from_mode(0o444))?;
-        assert!(!link_unwritable(&src, &dst, false));
+        assert!(!link_unwritable(&src, &dst, &dir.join(CLOSURE_BLOB_DIR)));
         assert!(!dst.exists());
         fs::remove_dir_all(dir)?;
         Ok(())
