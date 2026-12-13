@@ -78,7 +78,9 @@ turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
 
 When a PR changes a Git dependency, `pr-verify` compares the two revisions using each
 manifest's exact commit. The baseline requires full Git pins and project-local path
-dependencies present in the base tree. Git dependencies with a `subDir` are unsupported
+dependencies present in the base tree. Trusted builds may also use ignored local
+packages under the Lake packages directory with matching manifest entries.
+Git dependencies with a `subDir` are unsupported
 for this comparison.
 
 If native Lake recipes need offline inputs, trusted callers can set

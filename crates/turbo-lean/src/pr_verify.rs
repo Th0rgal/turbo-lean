@@ -6736,6 +6736,35 @@ fn trusted_base_checkout(repo: &Path, base: &str, path: &Path) -> Result<PathBuf
     Ok(dir)
 }
 
+fn ignored_local_package(root: &Path, path: &Path) -> Result<bool> {
+    ensure_statement_snapshot_path(root, path)?;
+    Ok(path.is_dir() && crate::trusted_tools::git(root)?
+        .arg("-C").arg(root)
+        .args(["check-ignore", "-q", "--"]).arg(path)
+        .status()?.success())
+}
+
+// Recheck eligibility before taking either shortcut. Git ignore rules can
+// change independently of the manifest, dependency bytes and base tree.
+fn local_packages_reusable(cfg: &crate::module_builder::ProjectConfig) -> bool {
+    let root = &cfg.root_pkg.pkg_root;
+    if !cfg.manifest_packages.iter().any(|mp| mp.pkg_type == "path") {
+        return true;
+    }
+    let Ok((dir, entries, _)) = crate::module_builder::parse_lake_manifest(root, cfg.is_untrusted)
+    else {
+        return false;
+    };
+    let packages = root.join(dir);
+    entries == cfg.manifest_packages && entries.iter().all(|mp| {
+        mp.pkg_type != "path" || !mp.dir.starts_with(&packages)
+            || (ignored_local_package(root, &mp.dir).unwrap_or(false)
+                && cfg.dep_pkgs.iter().any(|dep| {
+                    dep.pkg_root == mp.dir && dep.base_name == mp.name
+                }))
+    })
+}
+
 fn seed_base_statement_dependencies(
     base_project: &Path,
     head_project: &Path,
@@ -6757,7 +6786,26 @@ fn seed_base_statement_dependencies(
         ensure_statement_snapshot_path(base_project, target)?;
         anyhow::ensure!(seen.insert(target.clone()), "Duplicate base dependency {}", mp.name);
         if mp.pkg_type == "path" {
-            anyhow::ensure!(target.is_dir(), "Missing base path dependency {}", mp.name);
+            if target.is_dir() {
+                continue;
+            }
+            // An ignored Lake package has no Git snapshot. Only trusted builds
+            // can reuse this local input, whose contents enter the cache key.
+            anyhow::ensure!(
+                !is_untrusted && target.starts_with(base_project.join(&packages_dir)),
+                "Missing base path dependency {}", mp.name
+            );
+            let mut expected = mp.clone();
+            expected.dir = canon_head.join(target.strip_prefix(base_project)?);
+            anyhow::ensure!(
+                head_cfg.manifest_packages.contains(&expected)
+                    && ignored_local_package(&canon_head, &expected.dir)?,
+                "Unmatched base path dependency {}", mp.name
+            );
+            let dep = head_cfg.dep_pkgs.iter().find(|dep| {
+                dep.pkg_root == expected.dir && dep.base_name == mp.name
+            }).context("Missing local Lake package")?;
+            shared.dep_pkgs.push(dep.clone());
             continue;
         }
         let rev = mp.rev.as_deref().unwrap_or("");
@@ -10780,6 +10828,9 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     {
         return Err("base_config_files_differ_from_live".to_string());
     }
+    if !local_packages_reusable(cfg) {
+        return Err("unavailable_local_package".to_string());
+    }
     let ws_inputs_digest = crate::module_builder::workspace_lake_inputs_digest(cfg)
         .map_err(|e| format!("workspace_lake_inputs_digest_err({e})"))?;
     let spec = if proj_rel_in_repo.as_os_str().is_empty() {
@@ -11986,6 +12037,9 @@ fn statement_inputs_identical_with_policy_and_diag(
         || cur_cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some())
     {
         return (Some(false), Some("unsupported_pkg_config".to_string()));
+    }
+    if !local_packages_reusable(cur_cfg) {
+        return (Some(false), Some("unavailable_local_package".to_string()));
     }
     let Ok(canon_repo) = fs::canonicalize(repo) else {
         return (None, Some("canonicalize_repo_failed".to_string()));
@@ -23563,6 +23617,40 @@ end ParityNs
     }
 
     #[test]
+    fn local_package_reuse_follows_manifest_packages_dir() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "turbo_custom_packages_{}_{}", std::process::id(), crate::pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            fs::create_dir_all(&root)?;
+            fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+            fs::write(root.join("lakefile.toml"), "name = \"demo\"\n")?;
+            fs::write(root.join("lake-manifest.json"), r#"{
+                "version":"1.1.0", "packagesDir":"local",
+                "packages":[{"type":"path","name":"dep","dir":"local/dep","configFile":"lakefile.toml"}]
+            }"#)?;
+            git_init_and_commit(&root, "base")?;
+            let dep = root.join("local/dep");
+            fs::create_dir_all(&dep)?;
+            fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n")?;
+            let exclude = root.join(".git/info/exclude");
+            fs::create_dir_all(exclude.parent().unwrap())?;
+            fs::write(&exclude, "local/\n")?;
+            let cfg = crate::module_builder::resolve_project_config(&root)?;
+            assert_ne!(cfg.root_pkg.packages_dir, Path::new("local"));
+            assert!(local_packages_reusable(&cfg));
+            fs::write(exclude, "")?;
+            assert!(!local_packages_reusable(&cfg));
+            Ok(())
+        };
+        let result = run();
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
     fn base_statement_cache_key_binds_local_dep_sources_artifacts_and_lake_inputs() -> Result<()> {
         if Command::new("lean").arg("--version").output().is_err()
             || Command::new("lake").arg("--version").output().is_err()
@@ -23638,8 +23726,20 @@ end ParityNs
             "initial clean run should have 0 changes"
         );
         let cfg1 = crate::module_builder::resolve_project_config(&proj)?;
+        // A trusted local dependency must never fill a missing untrusted input.
+        let snap = StatementSnapshot::at_scoped(&proj, "HEAD", Path::new(""), None)?;
+        assert!(seed_base_statement_dependencies(&snap.path, &proj, &cfg1, true).is_err());
+        assert!(!snap.path.join(".lake/packages/dep").exists());
+
         let key1 = base_statement_cache_action_key(&proj, "HEAD", Path::new(""), None, &cfg1)
             .expect("base statement cache key v1");
+
+        // A warm cache must not mask loss of local-package eligibility.
+        fs::write(proj.join(".gitignore"), "")?;
+        assert!(base_statement_cache_action_key(&proj, "HEAD", Path::new(""), None, &cfg1).is_none());
+        assert_eq!(statement_inputs_identical(&warm_store, &proj, &proj, "HEAD", &cfg1), Some(false));
+        assert!(seed_base_statement_dependencies(&snap.path, &proj, &cfg1, false).is_err());
+        fs::write(proj.join(".gitignore"), ".lake/\n")?;
 
         // 1. Mutate `spec.txt` (Lake `input_file` tracked at `v1` in `HEAD`, modified in working tree)
         // without touching `lakefile.lean`: `base_statement_cache_action_key` MUST rotate via `workspace_lake_inputs_digest`.
