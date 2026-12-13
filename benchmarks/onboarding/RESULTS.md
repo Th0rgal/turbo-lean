@@ -147,6 +147,52 @@ It does not contain the P1 items: T5 (warm Mathlib checks) and T6 (closure links
 - The README didn't say to rerun `setup` after exporting `TURBO_LEAN_GIT`.
 - `doctor` warned about an unregistered Codex after a correct Claude-only setup.
 
-## Phase 2: after P1
+## Phase 2: after P1 (binary `75c47c8d`, measured 2026-12-13)
 
-_Not run yet._
+**Binary:** commit `75c47c8d`, the whole branch:
+- every P0 item;
+- T5: warm Mathlib checks;
+- T6: closure snapshot links;
+- T9: resumable first replay of a Mathlib closure, and first-check docs for Mathlib projects.
+
+It was installed by `install.sh` from a fork test release.
+
+**Users and machines:** the same as Phase 1:
+- the same prompts and substitutions;
+- A on the same VM, B on the same VM;
+- load average 0.3–1.0 during both runs.
+
+| Metric | A, Phase 1 | A, Phase 2 | B, Phase 1 | B, Phase 2 |
+|---|---|---|---|---|
+| **Time to first verified proof** | **44 s** | **46 s** | **357 s** | **327 s** |
+| Install | 2.3 s | 2.2 s | 2 s | 4.4 s, including the git source download |
+| Configure (`setup`, `doctor`, trust) | 2.7 s | 2.7 s | about 8 s | about 4 s, pasting the printed trust snippet |
+| Git >= 2.46 | 15.6 s user-level build (optional) | not built (git 2.43, warning) | about 20 s user-level build | 22 s user-level build |
+| Proof worker | about 18 s wait | 17 s wait (build started by `setup`) | not limiting | 27 s, inside the first check, which printed the trust refusal |
+| First check | 14.0 s | 12.7 s, of which the check itself took 0.98 s | 246 s cold | 221 s cold (one-time kernel replay of the Mathlib closure) |
+| Warm re-check, CLI | 0.05 s (git 2.47) / 0.20 s (git 2.43) | 0.19 s (git 2.43) | 22.1–24.0 s | **3.4–4.9 s** |
+| Warm re-check, MCP | – | 0.18 s | 38.7 s | **6.0–6.5 s**; 13.0 s for the first call of a fresh server |
+| Re-check after editing one tactic | 0.07–0.12 s (git 2.47) / 0.63–0.95 s (git 2.43) | 0.55 s (CLI), 0.92 s (MCP) | 21.9–22.9 s (CLI), 57.9 s (MCP) | **4.3 s (CLI), 9.3 s (MCP)** |
+| Peak memory during a check | – | – | 1.93 GB | 1.84 GB |
+| Extra disk | – | – | 3.1 GB | **1.6 GB** (plus 360 MB of staging in `/dev/shm`) |
+| Human interventions or guesses | 0 | 0 | 0 | 0 |
+
+**Against the targets:**
+- **A:** met. The first setup takes 46 s, about 20 s of it the agent reading docs, and 17 s the one-time proof-worker build, which overlaps with `setup` and `doctor`. Every later check takes under 1 s, warm or after an edit, through the CLI or MCP. Phase 1 and 2 are the same, as expected: the P1 items target Mathlib projects.
+- **B, first verified proof:** missed (< 1 min target, 327 s measured).
+  - 221 s of it is the one-time kernel replay of the Mathlib closure, paid once per machine and Mathlib version.
+  - The target was set before that replay was measured.
+  - T9 makes the replay resumable after an interruption. In its own measurement, the import phase of the replay went from 131 s to 65 s.
+- **B, warm re-check:** missed (< 2 s target, 3.4 s CLI measured). It is about 7 times faster than Phase 1. About 2.4 s of the remaining time is the Mathlib identity probe, kept strict on purpose (see the open questions in the PR).
+- **B, re-check after an edit:** met through the CLI (< 5 s target, 4.3 s measured). Through MCP it takes 9.3 s.
+- **B, extra disk:** missed (< 100 MB target, 1.6 GB measured, down from 3.1 GB). The remaining 1.6 GB was not broken down.
+- **Human interventions:** 0 for both users, as in Phase 1.
+
+**Still open:**
+- MCP calls on B take about 3 s more than the server-reported check time. A fresh server's first call took 13.0 s.
+- An MCP call on a cold Mathlib project was not measured in this phase: user B ran the cold check from the shell, as the docs now advise.
+
+**Doc gaps found (fixed after this run):**
+- The trust procedure read as if no `include_str` module could be trusted. Only the separate untraced-`include_str` purge ignores the trust list.
+- The README did not say that `check` still verifies with git < 2.46 on projects without git dependencies.
+- `daemon stop` covering every project of the user was undocumented.
