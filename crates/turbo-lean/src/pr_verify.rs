@@ -8294,6 +8294,72 @@ fn seed_trusted_statement_dependencies(
     seed_trusted_statement_from_cone(project, cfg, cone)
 }
 
+/// Stock Lake would try to fetch a Git package over a private copy
+/// stripped of Git metadata. Point Lake at exactly the tree we materialized.
+/// Keep the original manifest (including its revision) intact for Turbo.
+fn register_private_lake_packages(
+    project: &Path,
+    source: &Path,
+    pins: &[(String, PathBuf, String)],
+) -> Result<()> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let file = ".lake/package-overrides.json";
+    anyhow::ensure!(project.canonicalize()? != source.canonicalize()?,
+        "Lake package overrides require a private snapshot");
+    anyhow::ensure!(!source.join(file).try_exists()? && !source.join(file).is_symlink(),
+        "Unexpected package overrides in trusted dependency source");
+    let manifest = project.join("lake-manifest.json");
+    ensure_statement_snapshot_path(project, &manifest)?;
+    let bytes = fs::read_to_string(&manifest)?;
+    let (packages_dir, entries, _) =
+        crate::module_builder::parse_lake_manifest_str(project, &manifest, &bytes, false)?;
+    let raw: serde_json::Value = serde_json::from_str(&bytes)?;
+    let packages = raw["packages"].as_array().context("Missing Lake packages")?;
+    anyhow::ensure!(packages.len() == entries.len(), "Invalid Lake package entries");
+    let prepared: serde_json::Value =
+        serde_json::from_slice(&fs::read(source.join("lake-manifest.json"))?)?;
+    let inputs = prepared["packages"].as_array().context("Missing prepared packages")?;
+    let mut names = std::collections::HashSet::new();
+    let mut dirs = std::collections::HashSet::new();
+    for entry in &entries {
+        anyhow::ensure!(names.insert(&entry.name) && dirs.insert(&entry.dir),
+            "Duplicate Lake dependency name or directory");
+    }
+    let mut overrides = Vec::new();
+    for (name, target, rev) in pins {
+        let (entry, original) = entries.iter().zip(packages).find(|(e, _)| &e.name == name)
+            .context("Missing private dependency in statement manifest")?;
+        let mut matches = inputs.iter().filter(|e| e["name"] == original["name"]);
+        anyhow::ensure!(matches.next() == Some(original) && matches.next().is_none(),
+            "Private dependency metadata mismatch for {name}");
+        let rel = packages_dir.join(name);
+        ensure_statement_snapshot_path(project, target)?;
+        anyhow::ensure!(entry.pkg_type == "git" && entry.rev.as_ref() == Some(rev)
+            && original["subDir"].is_null() && entry.dir == *target
+            && project.join(&rel) == *target && normal_rel_path(&rel).is_some()
+            && target.is_dir() && !target.join(".git").exists()
+            && crate::module_builder::is_clean_pinned_git_checkout(target, rev, None),
+            "Unverified private Lake package {name}");
+        let mut path_entry = original.clone();
+        let obj = path_entry.as_object_mut().context("Invalid Lake entry")?;
+        for key in ["url", "rev", "inputRev", "subDir"] {
+            obj.remove(key);
+        }
+        path_entry["type"] = "path".into();
+        path_entry["dir"] = rel.to_str().context("Non-UTF8 Lake path")?.into();
+        path_entry["copy"] = false.into();
+        overrides.push(path_entry);
+    }
+    let path = project.join(file);
+    ensure_statement_snapshot_path(project, &path)?;
+    fs::create_dir_all(project.join(".lake"))?;
+    let out = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    serde_json::to_writer(out, &serde_json::json!({"version":"1.1.0", "packages":overrides}))?;
+    Ok(())
+}
+
 fn seed_trusted_statement_from_cone(
     project: &Path,
     cfg: &crate::module_builder::ProjectConfig,
@@ -8301,6 +8367,7 @@ fn seed_trusted_statement_from_cone(
 ) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
+    let mut private_pins = Vec::new();
     for (dep_idx, dep) in cfg.dep_pkgs.iter().enumerate() {
         let Some(rel) = trusted_dep_snapshot_rel_path(cfg, dep) else {
             continue;
@@ -8404,6 +8471,7 @@ fn seed_trusted_statement_from_cone(
                     crate::module_builder::mark_trusted_snapshot_git_pinned_dir(
                         &target, pinned_rev,
                     );
+                    private_pins.push((dep.base_name.clone(), target.clone(), pinned_rev.to_string()));
                 } else {
                     let build_abs = source.join(&dep.build_dir);
                     copy_dep_sources_without_build_products(&source, &target, &build_abs)?;
@@ -8446,7 +8514,7 @@ fn seed_trusted_statement_from_cone(
             }
         }
     }
-    Ok(())
+    register_private_lake_packages(project, &cfg.root_pkg.pkg_root, &private_pins)
 }
 
 // Share source-root resolution between stock compilation and digest reporting.
@@ -24884,6 +24952,91 @@ end ParityNs
     }
 
     #[test]
+    fn stock_lake_private_snapshot() -> Result<()> {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = crate::check::PrivateScratchDir::create(
+            &crate::check::verified_private_temp_scratch_base()?, "private_lake",
+        )?;
+        let root = scratch.path.join("app");
+        let project = scratch.path.join("snapshot");
+        let rel = ".lake/packages/dep";
+        let dep = root.join(rel);
+        fs::create_dir_all(&dep)?;
+        fs::create_dir_all(&project)?;
+        let tc = "leanprover/lean4:v4.36.0\n";
+        fs::write(dep.join("lean-toolchain"), tc)?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        let source = "initialize depEnv : Option String ← IO.getEnv \"TURBO_DUMMY_PIN_ENV\"\n";
+        fs::write(dep.join("Dep.lean"), source)?;
+        git_init_and_commit(&dep, "pinned")?;
+        let rev = git_head_sha_for_test(&dep)?;
+        let missing = scratch.path.join("offline").display().to_string();
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":missing, "rev":rev, "inputRev":rev,
+                "subDir":null, "configFile":"lakefile.toml"
+            }]
+        }).to_string();
+        for dir in [&root, &project] {
+            fs::write(dir.join("lean-toolchain"), tc)?;
+            fs::write(dir.join("lakefile.toml"), format!(
+                "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{missing}\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"
+            ))?;
+            fs::write(dir.join("lake-manifest.json"), &manifest)?;
+            fs::write(dir.join("App.lean"), "import Dep\ntheorem ok : True := trivial\n")?;
+        }
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg = crate::module_builder::resolve_project_config_with_trust(&root, false)?;
+        seed_trusted_statement_dependencies(&project, &cfg)?;
+        let private = project.join(rel);
+        assert!(!private.is_symlink() && !private.join(".git").exists());
+        assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
+        let path = project.join(".lake/package-overrides.json");
+        let pins = [("dep".to_owned(), private.clone(), rev.clone())];
+        let register = || register_private_lake_packages(&project, &root, &pins);
+        let saved = fs::read(&path)?;
+        assert!(register().is_err(), "must not replace overrides");
+        assert_eq!(fs::read(&path)?, saved);
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&dep, &path)?;
+        assert!(register().is_err());
+        fs::remove_file(&path)?;
+        let host = root.join(".lake/package-overrides.json");
+        fs::write(&host, "{}")?;
+        assert!(register().is_err());
+        fs::remove_file(&host)?;
+        for key in ["rev", "configFile", "scope", "manifestFile"] {
+            let mut changed: serde_json::Value = serde_json::from_str(&manifest)?;
+            changed["packages"][0][key] = "changed".into();
+            fs::write(project.join("lake-manifest.json"), changed.to_string())?;
+            assert!(register().is_err(), "accepted changed {key}");
+        }
+        let mut duplicated: serde_json::Value = serde_json::from_str(&manifest)?;
+        let packages = duplicated["packages"].as_array_mut().unwrap();
+        packages.push(packages[0].clone());
+        fs::write(project.join("lake-manifest.json"), duplicated.to_string())?;
+        assert!(register().is_err());
+        fs::write(project.join("lake-manifest.json"), &manifest)?;
+        let original = project.join("saved-lake");
+        fs::rename(project.join(".lake"), &original)?;
+        std::os::unix::fs::symlink(&original, project.join(".lake"))?;
+        assert!(register().is_err());
+        fs::remove_file(project.join(".lake"))?;
+        fs::rename(original, project.join(".lake"))?;
+        register()?;
+        assert_eq!(fs::read(&path)?, saved);
+        stock_statement_build_with_trust(&project, None, false)?;
+        assert!(project.join(".lake/build/lib/lean/App.olean").is_file());
+        assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
+        assert_eq!(fs::read_to_string(project.join("lake-manifest.json"))?, manifest);
+        assert!(!private.join(".git").exists());
+        assert!(!root.join(".lake/package-overrides.json").exists());
+        assert!(!dep.join(".lake/build").exists());
+        Ok(())
+    }
+
+    #[test]
     fn test_pinned_git_dep_cleanliness_and_snapshot_olean_stripping() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "turbo_pinned_git_clean_and_strip_{}_{}",
@@ -24990,6 +25143,7 @@ end ParityNs
 
             let snap_clean = dir.join("snap_clean");
             fs::create_dir_all(&snap_clean)?;
+            fs::copy(app_proj.join("lake-manifest.json"), snap_clean.join("lake-manifest.json"))?;
             seed_trusted_statement_dependencies(&snap_clean, &cfg_clean)?;
             let seeded_dep = snap_clean.join(".lake/packages/dep");
             assert!(seeded_dep.join("Dep.lean").is_file());
