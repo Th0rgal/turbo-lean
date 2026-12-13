@@ -88,6 +88,11 @@ If native Lake recipes need offline inputs, trusted callers can set
 its dependencies prepared. Verify the provenance of ignored inputs such as C sources
 before using that checkout. Turbo checks the checkout and package pins, copies validated
 recipe artifacts privately and disables reuse of the baseline statement cache.
+For private Git packages with stripped Git metadata, Turbo gives stock Lake a
+snapshot-local path to the same pinned files. The original manifest stays unchanged.
+Existing package overrides conflict with this mode. This prevents a second checkout
+during fallback. Projects must still prepare any external inputs required by their
+own native build recipes.
 Untrusted verification ignores the variable and materializes the pinned base dependencies.
 
 - **Build Diagnostics (`build --diagnostics-out`)**: Every module's Lean messages are outputs of its cached action (its Lake `.trace` log and the `thm:trace_log` CAS entry), printed in Lake's format whether the module was compiled, restored from the CAS or reused, so a cached build prints what a fresh one would. After a successful build, `--diagnostics-out <file>` writes the messages of every root-package module in the targets' cone as JSON lines (`module`, `origin` = `compiled`/`cached`/`reused`, `severity`, `file`, `line`, `column`, `message`) for a CI warning gate.
