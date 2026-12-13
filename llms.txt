@@ -14,6 +14,9 @@ Then restart the agent session. Use MCP tools, not `lake build`, for edit/check 
   turbo_agent_step, turbo_try_candidates, turbo_auto_close, turbo_diagnose_file  - proof-search helpers
   turbo_fast_check (counterexamples), turbo_audit_spec (spec quality), turbo_pr_verify (PR gate)
 CLI equivalent: turbo-lean check FILE --decl NAME --project-dir .
+Mathlib projects: set [host_effects] trust first, then run the first check from the shell (CLI above),
+not MCP: it replays Mathlib in the kernel once per machine (about 2.5-5 min on 8 idle cores), resumes
+if interrupted, and later checks take seconds.
 
 - [Agent onboarding runbook](docs/AGENT_ONBOARDING.md): install, MCP setup, first check, trust model ([host_effects] trust procedure), git >= 2.46, troubleshooting
 - [README](README.md): capabilities, CLI reference, GitHub Action

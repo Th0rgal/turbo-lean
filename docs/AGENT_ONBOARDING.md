@@ -46,6 +46,16 @@ The first check on a toolchain needs TurboLean's proof worker, compiled once per
 
 Or, from an agent session with MCP, call `turbo_check_decl` with `{"file": "/abs/path/Proj/Basic.lean", "decl": "my_theorem"}` (omit `decl` to check the whole file). A passing result means the Lean kernel accepted the declaration with no `sorryAx` and only standard axioms. On failure the diagnostics are compacted and include a `+`/`-`/`~` proof-state diff against your previous attempt (pass it back as `prior_goals`).
 
+### Projects that depend on Mathlib
+
+A project that imports Mathlib (or another large library) needs a one-time kernel replay of that library before its first check: TurboLean re-checks every imported library `.olean` (2,069 modules for a small Mathlib project) with the Lean kernel and records the result in its store. This is paid once per machine and library version, not per project or session.
+
+1. Set `[host_effects] trust` first (see [Trust model](#trust-model)). Until then the first check refuses the library before any replay starts.
+2. Run the first check from the shell, not through MCP: `turbo-lean check <file> --project-dir .`, with a command timeout of at least 10 minutes (or in the background). MCP clients time out tool calls (Codex after 60 s by default). On an idle 8-core VM, a cold first check took about 2.5 min (158 s, 65 s of it the replay) once the proof worker was built, and 5 min (300 s) including the worker's one-time build. It takes longer under load.
+3. The replay is resumable. Each batch of modules is recorded as soon as the kernel accepts it, so an interrupted first check (Ctrl-C, a killed command, a timeout) keeps that work, and the next check replays only the rest.
+4. If an MCP call times out anyway, call it again. The shared daemon behind the MCP server keeps running the check after the client gives up. In our run, a call abandoned at 60 s was followed by a retry that passed 35 s later.
+5. Later checks of the project take seconds (about 8 s from the CLI or MCP).
+
 ## Trust model
 
 TurboLean never lowers the kernel check. Some projects (typically those depending on Mathlib) need the user's project to declare policy in `turbo-lean.toml` at the project root. Who may set what:
@@ -119,7 +129,7 @@ Set `TURBO_LEAN_GIT` before running `turbo-lean setup` so the MCP server inherit
 | `doctor` reports the toolchain as not usable | Run the `elan toolchain install <toolchain>` line it prints (the project's `lean-toolchain`). TurboLean refuses toolchains older than Lean 4.31 (`resolve_toolchain_compiler_with_roots` in `crates/turbo-lean/src/module_builder/dag.rs`). |
 | A tool answers `TurboLean is compiling its proof worker` | The one-time worker build for this toolchain is still running (about 45 s); call the tool again. `turbo-lean doctor` shows `proof_worker`; the background build started by `setup` or the MCP server logs to `fastcheck_bins/prewarm.log` in the cache directory (`~/.cache/turbo-lean` by default). |
 | `the proof worker build for ... failed` with a cleared-environment note | The worker is compiled with only `PATH`, `HOME`, `TMPDIR`, `LEAN_PATH` and `LEAN_SYSROOT` set, so a toolchain whose `leanc` is a wrapper needing other variables (e.g. Nix's `NIX_*`) cannot build it; use an elan-installed toolchain. A failed build is retried at most every 10 minutes by a running MCP server or daemon. |
-| First `check` on a large project (Mathlib) is slow or times out | Run `turbo-lean build` once to warm the caches. By default each Lean request gets 90 s and the checking phase 15 min in total; the one-time import replay of a large dependency such as Mathlib is not counted. To raise it, set `TURBO_LEAN_TIMEOUT_MS` or `turbo-lean check --timeout SECONDS`: a total budget from the start of the check, import replay included. |
+| First `check` on a large project (Mathlib) is slow or times out | The first check replays the library once (see [Projects that depend on Mathlib](#projects-that-depend-on-mathlib)): run `turbo-lean check <file>` from the shell, not through MCP. If it was interrupted, run it again; it resumes. Run `turbo-lean build` once to warm the caches. By default each Lean request gets 90 s and the checking phase 15 min in total; the one-time import replay of a large dependency such as Mathlib is not counted. To raise it, set `TURBO_LEAN_TIMEOUT_MS` or `turbo-lean check --timeout SECONDS`: a total budget from the start of the check, import replay included. |
 | `not enough free disk space to snapshot the import closure` | The closure snapshot cache needs room for one copy of the imported `.olean` files: free space on that filesystem, or point `TURBO_LEAN_CACHE_DIR` at a larger one. Until then `check` runs without a snapshot (nothing cached for that closure) and audits refuse. |
 | `pr-verify` / `ci-verify` says bubblewrap is unavailable | `sudo apt install bubblewrap` (Linux only; not needed for `check` or MCP). |
 | `claude`/`codex` CLI not found by `setup` | Install the CLI, or use the manual equivalents in [MCP setup](#mcp-setup). |
