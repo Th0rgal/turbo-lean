@@ -1035,6 +1035,28 @@ theorem good : Witness.value = 7 := rfl
     }
 
     #[test]
+    fn ambiguous_scope_import_routing() -> Result<()> {
+        let scratch = PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "routing")?;
+        let root = scratch.path.join("Root.lean");
+        let body = "namespace A\ndefine_pair Pair where\n  1\n  end A\ntheorem outside : True := trivial\n";
+        for module in ["L", "R"] {
+            fs::write(scratch.path.join(format!("{module}.lean")), body)?;
+        }
+        for local in ["", body] {
+            fs::write(&root, format!("import L\nimport R\n{local}"))?;
+            let found = crate::check::resolve_workspace_imported_decl_submodule(
+                &scratch.path, &root, "_root_.L.outside", |file, _, split| {
+                    let module = file.file_stem().unwrap().to_string_lossy();
+                    split.shards[0].qualified_name = format!("{module}.outside");
+                    Ok(())
+                },
+            )?;
+            assert_eq!(found, Some(scratch.path.join("L.lean")));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_umbrella_decl_ambiguity() -> Result<()> {
         let scratch =
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "umbrella")?;
@@ -1055,6 +1077,7 @@ theorem good : Witness.value = 7 := rfl
                 &scratch.path,
                 &scratch.path.join("Root.lean"),
                 target,
+                |_, _, _| unreachable!(),
             )
         };
         assert!(resolve("good").is_err());
@@ -4703,6 +4726,7 @@ pub(super) fn check_single_decl(
                             &prefix_src,
                             &stub_sig,
                             &file_lean_args,
+                            None,
                         )
                         .is_ok_and(|rep| {
                             rep.import_ok

@@ -36,6 +36,11 @@ pub fn format_near_miss_marker(lemmas: &[NearMissLemma]) -> Option<String> {
         .map(|json| format!("{NEAR_MISS_LEMMAS_MARKER}{json}"))
 }
 
+/// Requests carrying this spec require a fresh bubblewrap worker and bypass all pools.
+pub struct UntrustedSandboxSpec {
+    pub project_dir: PathBuf,
+}
+
 /// Check `shard_source` with its prefix `sorry` stubs admitted, but never the `sorryAx` of `stub_targets`.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_with_zygote_pool_for_targets(
@@ -95,6 +100,7 @@ pub fn eval_with_zygote_pool_for_targets_and_stubs(
         false,
         false,
         None,
+        None,
     )
     .map(|(rep, _, _)| rep)
 }
@@ -104,6 +110,7 @@ pub fn eval_with_zygote_pool_for_targets_and_stubs(
 /// Unrelated earlier `sorry` theorems elaborate without aborting, while `reply.target_axioms`
 /// reports the complete transitive axiom closure of `target_decls` (including any `sorryAx`
 /// reachable through earlier `sorry`-stubbed lemmas). Never writes to `ZYGOTE_VERIFIED_SHARD_CACHE`.
+/// With a `sandbox` the replay runs in a worker under `bwrap` instead of the shared pool's.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_with_zygote_pool_for_target_axiom_audit(
     store: &TurboStore,
@@ -115,6 +122,7 @@ pub fn eval_with_zygote_pool_for_target_axiom_audit(
     target_decls: &[String],
     timeout_ms: Option<u64>,
     lean_args: &[String],
+    sandbox: Option<&UntrustedSandboxSpec>,
 ) -> Result<ZygoteEvalReply> {
     eval_with_zygote_pool_inner_ext(
         store,
@@ -133,6 +141,7 @@ pub fn eval_with_zygote_pool_for_target_axiom_audit(
         false,
         true,
         false,
+        sandbox,
     )
 }
 
@@ -166,6 +175,7 @@ pub fn eval_with_zygote_pool_for_targets_modulo_sorry(
         false,
         allow_sorry,
         false,
+        None,
     )
 }
 
@@ -227,6 +237,7 @@ pub fn eval_with_zygote_pool_audit_all_modulo_sorry(
         true,
         allow_sorry,
         false,
+        None,
     )
 }
 
@@ -322,6 +333,7 @@ pub fn diagnose_hotspots_with_zygote_pool(
         false,
         false,
         true,
+        None,
     )
     .ok()?;
     if rep.timeout_hotspots.is_empty() && rep.simp_hotspots.is_empty() {
@@ -354,6 +366,14 @@ pub(super) fn toolchain_lib_dir(lean_bin: &Path) -> Option<PathBuf> {
         .and_then(|b| b.parent())
         .map(|tc| tc.join("lib").join("lean"))
         .filter(|p| p.exists())
+}
+
+/// Too little disk to snapshot the closure: like any unmaterialized closure it runs unbound
+/// (nothing cached under a snapshot label), but say why rather than fill the disk silently.
+fn warn_unmaterialized(closure: &ClosureSnapshot) {
+    if let Some(msg) = &closure.materialize_error {
+        eprintln!("turbo-lean: warning: {msg}; checking without a closure snapshot");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,6 +464,7 @@ pub(crate) fn resolve_zygote_context(
     // The worker imports a verified private copy of the closure, so later changes to the
     // search path cannot reach it; the copy's manifest digest labels its env and verdicts.
     closure.materialize(tc_lib.as_deref());
+    warn_unmaterialized(&closure);
     run_digest_test_hook("after_closure_snapshot");
     let imported_digest = match closure.label() {
         Some(label) => format!("snap:{label}"),
@@ -564,6 +585,7 @@ pub(crate) fn eval_with_resolved_context_opts_with_args(
         false,
         false,
         initial_context,
+        None,
     )
 }
 
@@ -586,6 +608,7 @@ pub(super) fn eval_with_zygote_pool_inner(
     lean_args: &[String],
     stub_targets: &[String],
     audit_all: bool,
+    sandbox: Option<&UntrustedSandboxSpec>,
 ) -> Result<ZygoteEvalReply> {
     eval_with_zygote_pool_inner_ext(
         store,
@@ -604,6 +627,7 @@ pub(super) fn eval_with_zygote_pool_inner(
         audit_all,
         false,
         false,
+        sandbox,
     )
 }
 
@@ -625,6 +649,7 @@ pub(super) fn eval_with_zygote_pool_inner_ext(
     audit_all: bool,
     allow_sorry: bool,
     diagnose_hotspots: bool,
+    sandbox: Option<&UntrustedSandboxSpec>,
 ) -> Result<ZygoteEvalReply> {
     eval_with_zygote_pool_inner_with_context_ext(
         store,
@@ -645,6 +670,7 @@ pub(super) fn eval_with_zygote_pool_inner_ext(
         allow_sorry,
         diagnose_hotspots,
         None,
+        sandbox,
     )
     .map(|(rep, _, _)| rep)
 }
@@ -699,9 +725,15 @@ pub(super) fn eval_with_zygote_pool_inner_with_context_ext(
     allow_sorry: bool,
     diagnose_hotspots: bool,
     initial_context: Option<&ResolvedZygoteContext>,
+    sandbox: Option<&UntrustedSandboxSpec>,
 ) -> Result<(ZygoteEvalReply, ClosureBinding, String)> {
     if !eval_mode && !diagnose_hotspots {
         crate::splitter::reject_checking_weakening(shard_source)?;
+    }
+    // A one-time worker compile happens before the request clock starts, never inside its
+    // budget; its failure is the request's error (and is not retried by this process).
+    if let Ok(tools) = crate::module_builder::ToolchainExecutables::from_lean(lean_bin) {
+        ensure_zygote_binary(store, &tools.lean, env_vars)?;
     }
     let request_started = std::time::Instant::now();
     crate::module_builder::validate_lean_args(lean_args)?;
@@ -750,8 +782,11 @@ pub(super) fn eval_with_zygote_pool_inner_with_context_ext(
             stub_targets,
             request_started,
             ctx,
+            sandbox,
         )?;
-        if !eval_mode
+        // The hotspot probe re-elaborates `shard_source` in the shared pool: never for a sandboxed one.
+        if sandbox.is_none()
+            && !eval_mode
             && !diagnose_hotspots
             && rep.timeout_hotspots.is_empty()
             && rep.simp_hotspots.is_empty()
@@ -860,6 +895,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
     stub_targets: &[String],
     request_started: std::time::Instant,
     pre_resolved_context: Option<&ResolvedZygoteContext>,
+    sandbox: Option<&UntrustedSandboxSpec>,
 ) -> Result<(ZygoteEvalReply, ClosureBinding, String)> {
     let mut effective_env = env_vars.clone();
     let strict_standard = is_strict_standard_axioms_env(env_vars);
@@ -953,6 +989,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             .as_ref()
             .is_some_and(|(_, _, rl)| rl.contains("\tdiagnose_batch"));
     let verified_cache_key = if !eval_mode
+        && sandbox.is_none()
         && !is_allow_sorry_mode
         && !is_diagnose_mode
         && !lake_inputs_uncacheable
@@ -1036,15 +1073,15 @@ pub(super) fn eval_with_zygote_pool_attempt(
         let mut worker_env = env_vars.clone();
         tools.apply_env(&mut worker_env);
         let zygote_bin = ensure_zygote_binary(store, lean_bin, &worker_env)?;
-        let mut cmd = Command::new(&zygote_bin);
         let default_stack_kb = worker_env
             .get("LEAN_STACK_SIZE_KB")
             .cloned()
             .or_else(|| std::env::var("LEAN_STACK_SIZE_KB").ok())
             .unwrap_or_else(|| "262144".to_string());
+        // A sandboxed worker reads the snapshot through a read-only bind, never an inherited fd.
         #[cfg(target_os = "linux")]
         let spawn_dir_fd: Option<std::os::unix::io::OwnedFd> = match &closure.materialized {
-            Some(m) => {
+            Some(m) if sandbox.is_none() => {
                 use std::os::unix::io::{AsRawFd, FromRawFd};
                 let dup_raw =
                     unsafe { libc::fcntl(m.dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 32) };
@@ -1055,7 +1092,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 );
                 Some(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_raw) })
             }
-            None => None,
+            _ => None,
         };
         #[cfg(target_os = "linux")]
         let child_lean_path = match (&closure.materialized, &spawn_dir_fd) {
@@ -1068,40 +1105,65 @@ pub(super) fn eval_with_zygote_pool_attempt(
         #[cfg(not(target_os = "linux"))]
         let child_lean_path = effective_lean_path.clone();
 
-        if !strict_standard {
-            cmd.env_remove(STRICT_STANDARD_AXIOMS_ENV);
-        }
-        cmd.envs(&worker_env)
-            .env("LEAN_STACK_SIZE_KB", default_stack_kb)
-            .env("LEAN_PATH", &child_lean_path)
-            .env("TURBO_LEAN_WORKER_RSS_LIMIT_MB", effective_rss_limit_mb.to_string())
-            .stdin(std::process::Stdio::piped())
+        let mut cmd = match sandbox {
+            Some(spec) => sandbox::sandboxed_zygote_command(
+                spec,
+                toolchain,
+                &zygote_bin,
+                lean_bin,
+                &child_lean_path,
+                closure.materialized.as_ref(),
+                &worker_env,
+                &default_stack_kb,
+                effective_rss_limit_mb,
+            )?,
+            None => {
+                let mut cmd = Command::new(&zygote_bin);
+                if !strict_standard {
+                    cmd.env_remove(STRICT_STANDARD_AXIOMS_ENV);
+                }
+                cmd.envs(&worker_env)
+                    .env("LEAN_STACK_SIZE_KB", default_stack_kb)
+                    .env("LEAN_PATH", &child_lean_path)
+                    .env(
+                        "TURBO_LEAN_WORKER_RSS_LIMIT_MB",
+                        effective_rss_limit_mb.to_string(),
+                    );
+                for k in [
+                    "GH_TOKEN",
+                    "GITHUB_TOKEN",
+                    "OPENAI_API_KEY",
+                    "AWS_SECRET_ACCESS_KEY",
+                    "AWS_SESSION_TOKEN",
+                    "NPM_TOKEN",
+                    "CARGO_REGISTRY_TOKEN",
+                ] {
+                    cmd.env_remove(k);
+                }
+                scrub_worker_api_keys(&mut cmd);
+                if let Some(sysroot) = lean_bin.parent().and_then(|b| b.parent()) {
+                    cmd.env("LEAN_SYSROOT", sysroot);
+                }
+                if !toolchain.is_empty() && toolchain != "unknown" {
+                    cmd.env("ELAN_TOOLCHAIN", toolchain.trim());
+                }
+                cmd.env(
+                    "TURBO_LEAN_STAGING_DIR",
+                    crate::shm_cache::staging_shm_dir(),
+                );
+                cmd
+            }
+        };
+        cmd.stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        for k in [
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            "OPENAI_API_KEY",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "NPM_TOKEN",
-            "CARGO_REGISTRY_TOKEN",
-        ] {
-            cmd.env_remove(k);
-        }
-        scrub_worker_api_keys(&mut cmd);
-        if let Some(sysroot) = lean_bin.parent().and_then(|b| b.parent()) {
-            cmd.env("LEAN_SYSROOT", sysroot);
-        }
-        if !toolchain.is_empty() && toolchain != "unknown" {
-            cmd.env("ELAN_TOOLCHAIN", toolchain.trim());
-        }
         #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::io::AsRawFd;
             use std::os::unix::process::CommandExt;
             let parent = libc::getpid();
             let inherit_fd = spawn_dir_fd.as_ref().map(|f| f.as_raw_fd());
+            let sandboxed = sandbox.is_some();
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -1115,13 +1177,12 @@ pub(super) fn eval_with_zygote_pool_attempt(
                         return Err(std::io::Error::last_os_error());
                     }
                 }
+                if sandboxed {
+                    sandbox::sanitize_fds()?;
+                }
                 Ok(())
             });
         }
-        cmd.env(
-            "TURBO_LEAN_STAGING_DIR",
-            crate::shm_cache::staging_shm_dir(),
-        );
         // H2.3: a budgeted spawn caps the worker's advertised share as a real `RLIMIT_DATA`;
         // unbudgeted paths spawn uncapped and keep the RSS watchdog as the only ceiling. A
         // parallel replay fan-out narrows the uniform cap with its own width-derived share
@@ -1195,6 +1256,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             warm_imports: std::collections::HashMap::new(),
             request_count: 0,
             cold_import_us: None,
+            sandboxed: sandbox.is_some(),
             is_master: false,
             _master: None,
             rlimit_mb: applied_rlimit_mb,
@@ -1359,8 +1421,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
         };
 
     let acquire_worker = |fanout_rlimit_mb: Option<u64>| -> Result<ZygoteChild> {
+        // A fork master hands its clone host socket paths, which a sandbox does not mount: a
+        // sandboxed request takes the plain spawn below and is dropped after one request.
         #[cfg(target_os = "linux")]
-        if !lake_inputs_uncacheable && closure.label().is_some() && !daemon_disabled() {
+        if sandbox.is_none()
+            && !lake_inputs_uncacheable
+            && closure.label().is_some()
+            && !daemon_disabled()
+        {
             let masters = ZYGOTE_MASTERS.get_or_init(|| {
                 // Explicit CLI exits bypass OneShotGuard::drop and static destructors.
                 unsafe { libc::atexit(cleanup_zygote_processes); }
@@ -1494,7 +1562,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
         std::collections::HashMap<(String, String, String), Vec<ZygoteWorkerProcess>>,
     >,
                                  mut w: ZygoteChild| {
-        if daemon_disabled() {
+        if sandbox.is_some() || daemon_disabled() {
             drop(w);
             return;
         }
@@ -1561,7 +1629,10 @@ pub(super) fn eval_with_zygote_pool_attempt(
     // the serial reply's messages so the shortage never reads as the proof's own
     // behavior with no note.
     let mut fanout_miss: Option<String> = None;
-    if !eval_mode && !is_diagnose_mode && body_code.contains("-- namespace _TurboCrossFileShard_1")
+    if sandbox.is_none()
+        && !eval_mode
+        && !is_diagnose_mode
+        && body_code.contains("-- namespace _TurboCrossFileShard_1")
     {
         let blocks: Vec<String> = body_code
             .split("-- namespace _TurboCrossFileShard_")
@@ -2250,7 +2321,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
         };
     let req_line = attach_host_closure_digest(&req_line, host_closure_digest);
 
-    let mut worker = {
+    let mut worker = if sandbox.is_some() {
+        None
+    } else {
         let mut pool = pool_mutex
             .lock()
             .map_err(|_| anyhow::anyhow!("ZygotePool mutex poisoned"))?;
@@ -2437,7 +2510,8 @@ pub(super) fn eval_with_zygote_pool_attempt(
             // Only a worker proven to have imported the hashed bytes stays warm: its env cache
             // and every verdict are labelled with `imported_digest` (H2.3 review F9: the
             // shared `reply_disqualifies_worker` predicate is the fan-out's too).
-            if binding == ClosureBinding::Bound
+            if sandbox.is_none()
+                && binding == ClosureBinding::Bound
                 && !reply_disqualifies_worker(&rep)
                 && !lake_inputs_uncacheable
             {
@@ -2525,6 +2599,7 @@ pub(crate) fn probe_stub_decl_types_via_zygote(
     prefix_source: &str,
     stub_decl_source: &str,
     lean_args: &[String],
+    sandbox: Option<&UntrustedSandboxSpec>,
 ) -> Result<ZygoteEvalReply> {
     let (imports_csv, prefix_body) = split_shard_for_zygote(prefix_source);
     let mut decl = stub_decl_source.trim_end().to_string();
@@ -2572,6 +2647,7 @@ pub(crate) fn probe_stub_decl_types_via_zygote(
         lean_args,
         &[],
         false,
+        sandbox,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -2787,6 +2863,7 @@ pub fn eval_subshards_batch_via_zygote(
         lean_args,
         &[],
         false,
+        None,
     )
 }
 
@@ -2912,6 +2989,7 @@ pub fn eval_subshards_batch_diagnose_via_zygote(
         lean_args,
         &[],
         false,
+        None,
     )?;
     // Defense-in-depth soundness guard: diagnostic batches are never verified verdicts.
     rep.ok = false;
@@ -2998,6 +3076,7 @@ pub fn eval_candidates_race_via_zygote_with_timeout(
         lean_args,
         &[],
         false,
+        None,
     )
 }
 
@@ -3112,6 +3191,7 @@ pub fn ensure_prefix_outline_olean(
         lean_args,
         &[],
         false,
+        None,
     );
     match res {
         Ok(rep)
@@ -4788,6 +4868,7 @@ fn spawn_cow_zygote_worker(
         warm_imports: std::collections::HashMap::new(),
         request_count: 0,
         cold_import_us: None,
+        sandboxed: false,
         is_master: false,
         _master: None,
         rlimit_mb: None,
@@ -4847,7 +4928,7 @@ fn ensure_cow_base_master(
     base_label: &str,
     base_imports_csv: &str,
     base_module_hashes: &std::collections::BTreeMap<String, String>,
-    base_closure: ClosureSnapshot,
+    mut base_closure: ClosureSnapshot,
     effective_lean_path: &str,
     deadline: std::time::Instant,
 ) -> Result<std::sync::Arc<CowBaseEntry>> {
@@ -4937,6 +5018,9 @@ fn ensure_cow_base_master(
         .as_ref()
         .map(|m| m.dir_dev_ino)
         .unwrap_or((0, 0));
+    // The entry pins the snapshot for the master's lifetime but never reads its binding
+    // again: it must not keep later snapshots from linking blobs.
+    base_closure.release_links_lease();
     let entry = std::sync::Arc::new(CowBaseEntry {
         base_label: base_label.to_string(),
         toolchain_policy: toolchain_policy.to_string(),
@@ -5139,6 +5223,7 @@ fn attach_worktree_internal(
     let mut base_closure =
         ClosureSnapshot::take(&base_imports_csv, &effective_lean_path, tc_lib.as_deref());
     base_closure.materialize(tc_lib.as_deref());
+    warn_unmaterialized(&base_closure);
     let base_label = base_closure
         .label()
         .map(String::from)
@@ -5982,6 +6067,10 @@ fn cow_pool_check_impl(
         }));
     }
 
+    // A COW overlay cannot establish the target through a lexical prefix.
+    // Refuse the scoped request before lookup or publication.
+    anyhow::ensure!(!split.has_ambiguous_scope || decl_clean.is_none(),
+        "Ambiguous extension scope in COW overlay. Check the original file with turbo-lean check --decl instead");
     let (target_shard_opt, eval_source, stub_targets) = if let Some(target_decl) = decl_clean {
         let idx = crate::splitter::find_decl_shard_index(&split.shards, target_decl)?;
         let Some(shard) = idx.map(|i| split.shards[i].clone()) else {
@@ -6219,6 +6308,7 @@ fn cow_pool_check_impl(
                     &stub_targets,
                     Some(effective_timeout_ms),
                     &lean_args,
+                    None,
                 )?
             } else {
                 eval_with_zygote_pool_inner_ext(
@@ -6238,6 +6328,7 @@ fn cow_pool_check_impl(
                     false,
                     false,
                     false,
+                    None,
                 )?
             }
         } else {

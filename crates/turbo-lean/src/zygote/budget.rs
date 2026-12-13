@@ -98,6 +98,38 @@ pub(super) fn max_zygote_processes() -> usize {
         })
 }
 
+// A Linux fork clone dies with its master. Reserve both before signaling
+// any process, even if the master was last used before its warm clone.
+fn retained_zygotes(
+    entries: &mut [ZygoteLruEntry],
+    now_ms: u64,
+    current_pid: u32,
+    max_entries: usize,
+    max_total_mb: u64,
+    parent: impl Fn(u32) -> Option<u32>,
+) -> std::collections::HashSet<u32> {
+    entries.sort_by_key(|e| std::cmp::Reverse(e.last_used_ms));
+    let rss: std::collections::HashMap<_, _> = entries.iter().map(|e| (e.pid, e.rss_mb)).collect();
+    let mut kept = std::collections::HashSet::new();
+    let mut used = 0u64;
+    for e in entries.iter() {
+        if kept.contains(&e.pid) {
+            continue;
+        }
+        let master = parent(e.pid).filter(|p| rss.contains_key(p) && !kept.contains(p));
+        let next = used.saturating_add(e.rss_mb).saturating_add(master.map_or(0, |p| rss[&p]));
+        let fits = next <= max_total_mb && kept.len() + 1 + usize::from(master.is_some()) <= max_entries;
+        if fits || e.pid == current_pid || e.pid == std::process::id()
+            || now_ms.saturating_sub(e.last_used_ms) < 15_000
+        {
+            kept.insert(e.pid);
+            kept.extend(master);
+            used = next;
+        }
+    }
+    kept
+}
+
 pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
     let max_total_mb = max_total_zygote_rss_mb();
     let max_entries = max_zygote_processes();
@@ -136,30 +168,27 @@ pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
                 last_used_ms: now_ms,
                 rss_mb: current_rss_mb,
             });
-            entries.sort_by_key(|b| std::cmp::Reverse(b.last_used_ms));
-            let self_pid = std::process::id();
-            let mut running_rss_mb = 0u64;
-            let mut kept_entries = Vec::with_capacity(entries.len().min(max_entries));
-            for entry in entries.drain(..) {
-                let over_rss = running_rss_mb.saturating_add(entry.rss_mb) > max_total_mb;
-                let over_count = kept_entries.len() >= max_entries;
-                if (over_rss || over_count)
-                    && entry.pid != current_pid
-                    && entry.pid != self_pid
-                    && now_ms.saturating_sub(entry.last_used_ms) >= 15_000
+            let kept = retained_zygotes(entries, now_ms, current_pid, max_entries, max_total_mb, |pid| {
+                #[cfg(target_os = "linux")]
                 {
-                    #[cfg(target_os = "linux")]
-                    if let Some(process) = LifecycleProcess::open(entry.pid, None, None) {
-                        process.signal(libc::SIGTERM);
-                    }
-                    continue;
+                    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                    // Field 2 (comm) can contain spaces and parentheses. PPID is field 4.
+                    stat.rsplit_once(") ")?.1.split_whitespace().nth(1)?.parse().ok()
                 }
-                // Young or active processes still consume memory even over the limit.
-                running_rss_mb = running_rss_mb.saturating_add(entry.rss_mb);
-                kept_entries.push(entry);
-            }
-            kept_entries.sort_by_key(|e| e.last_used_ms);
-            *entries = kept_entries;
+                #[cfg(not(target_os = "linux"))]
+                { let _ = pid; None }
+            });
+            entries.retain(|entry| {
+                if kept.contains(&entry.pid) {
+                    return true;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(process) = LifecycleProcess::open(entry.pid, None, None) {
+                    process.signal(libc::SIGTERM);
+                }
+                false
+            });
+            entries.sort_by_key(|e| e.last_used_ms);
         },
     );
 }
@@ -186,6 +215,52 @@ pub(crate) const MCP_RUNTIME_POLICY_KEYS: [&str; 6] = [
 thread_local! {
     pub(super) static MCP_TIMEOUT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     pub(super) static INBOUND_POLICY: std::cell::RefCell<Option<std::collections::BTreeMap<String, String>>> = const { std::cell::RefCell::new(None) };
+    static LEAN_PHASE_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Default budget of one Lean request when no request timeout is set.
+pub(crate) const DEFAULT_LEAN_REQUEST_BUDGET_MS: u64 = 90_000;
+/// Default total budget of an invocation's Lean-request phase when no request timeout is set.
+pub(crate) const DEFAULT_LEAN_PHASE_BUDGET_MS: u64 = 15 * 60 * 1000;
+
+/// Marks where this thread's Lean-request phase started (after `import_refresh`): without an
+/// explicit request timeout the default total cap counts from here, so the one-time import replay
+/// of a large dependency is not charged to it. Restores the previous mark on drop.
+pub(crate) struct LeanPhaseGuard(Option<std::time::Instant>);
+
+impl LeanPhaseGuard {
+    pub(crate) fn start() -> Self {
+        Self::resume(Some(std::time::Instant::now()))
+    }
+
+    /// Carry a mark (`lean_phase_mark()` of the spawning thread) into a worker thread.
+    pub(crate) fn resume(mark: Option<std::time::Instant>) -> Self {
+        Self(LEAN_PHASE_STARTED.with(|slot| slot.replace(mark)))
+    }
+}
+
+impl Drop for LeanPhaseGuard {
+    fn drop(&mut self) {
+        LEAN_PHASE_STARTED.with(|slot| slot.set(self.0));
+    }
+}
+
+pub(crate) fn lean_phase_mark() -> Option<std::time::Instant> {
+    LEAN_PHASE_STARTED.with(|slot| slot.get())
+}
+
+fn elapsed_ms(t: std::time::Instant) -> u64 {
+    t.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// What is left of the default Lean-phase cap, counted from this thread's `LeanPhaseGuard` mark,
+/// else from `started`.
+fn default_lean_phase_left_ms(started: Option<std::time::Instant>) -> u64 {
+    lean_phase_mark()
+        .or(started)
+        .map_or(DEFAULT_LEAN_PHASE_BUDGET_MS, |t| {
+            DEFAULT_LEAN_PHASE_BUDGET_MS.saturating_sub(elapsed_ms(t))
+        })
 }
 
 pub(crate) struct McpTimeoutGuard(Option<u64>);
@@ -347,30 +422,30 @@ pub(crate) fn audit_timeout_ms(is_untrusted: bool) -> u64 {
         .saturating_mul(1000)
 }
 
-/// Effective `.olean` declaration-identity reader budget in milliseconds: aligns with
-/// `audit_timeout_ms(is_untrusted)`, capped by any explicit request timeout (`TURBO_LEAN_TIMEOUT_MS`)
-/// and any remaining wall-clock budget since `started`.
+/// Effective `.olean` declaration-identity reader budget in milliseconds: the full
+/// `audit_timeout_ms(is_untrusted)`, capped by what is left since `started` of an explicit request
+/// timeout (`TURBO_LEAN_TIMEOUT_MS` / MCP), else by what is left of the default Lean-phase cap.
+/// The audit budget itself is per reader: a cold import replay must not leave it at zero.
 pub(crate) fn decl_identity_reader_budget_ms(
     is_untrusted: bool,
     started: Option<std::time::Instant>,
 ) -> u64 {
     let audit_ms = audit_timeout_ms(is_untrusted);
-    let cap_ms = invocation_timeout_ms()
-        .filter(|ms| *ms > 0)
-        .map_or(audit_ms, |ms| ms.min(audit_ms));
-    match started {
-        Some(t0) => remaining_timeout_ms(Some(cap_ms), t0),
-        None => cap_ms,
+    match (invocation_timeout_ms().filter(|ms| *ms > 0), started) {
+        (Some(req), Some(t0)) => audit_ms.min(remaining_timeout_ms(Some(req), t0)),
+        (Some(req), None) => audit_ms.min(req),
+        (None, started) => audit_ms.min(default_lean_phase_left_ms(started)),
     }
 }
 
-/// Share the request budget across worker attempts and a stock-Lean fallback.
+/// Share an explicit request budget (`timeout_ms`, else `TURBO_LEAN_TIMEOUT_MS` / MCP), counted from
+/// `started`, across worker attempts and a stock-Lean fallback. Without one, each request gets the
+/// 90 s default, capped by the 15 min default total of the Lean-request phase (`LeanPhaseGuard`).
 pub(crate) fn remaining_timeout_ms(timeout_ms: Option<u64>, started: std::time::Instant) -> u64 {
-    timeout_ms
-        .or_else(invocation_timeout_ms)
-        .filter(|ms| *ms > 0)
-        .unwrap_or(90_000)
-        .saturating_sub(started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+    match timeout_ms.or_else(invocation_timeout_ms).filter(|ms| *ms > 0) {
+        Some(ms) => ms.saturating_sub(elapsed_ms(started)),
+        None => DEFAULT_LEAN_REQUEST_BUDGET_MS.min(default_lean_phase_left_ms(Some(started))),
+    }
 }
 
 /// `eval --timeout-ms` semantics: `0` means "no artificial timeout" (`None`), never a zero budget.
@@ -885,7 +960,7 @@ pub(crate) fn run_lean_command(
 ) -> Result<std::process::Output> {
     anyhow::ensure!(
         timeout_ms != Some(0),
-        "Lean request timed out before fallback (request budget exhausted; raise `[zygote] timeout_secs` in turbo-lean.toml or `TURBO_LEAN_TIMEOUT_MS`; 0 means the 90 s default, not unlimited)"
+        "Lean request timed out before fallback (request budget exhausted: by default 90 s per Lean request and 15 min in total for the checking phase; raise it with `[zygote] timeout_secs` in turbo-lean.toml, `TURBO_LEAN_TIMEOUT_MS` or `check --timeout`, a total budget from the start of the check; 0 means the default, not unlimited)"
     );
     crate::module_builder::run_command_with_timeout(
         cmd,
@@ -893,7 +968,7 @@ pub(crate) fn run_lean_command(
             timeout_ms
                 .or_else(invocation_timeout_ms)
                 .filter(|ms| *ms > 0)
-                .unwrap_or(90_000),
+                .unwrap_or(DEFAULT_LEAN_REQUEST_BUDGET_MS),
         ),
         false,
     )
@@ -902,6 +977,26 @@ pub(crate) fn run_lean_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_zygotes_charge_each_master_once_and_release_idle_pairs() {
+        let entry = |pid, last_used_ms| ZygoteLruEntry { pid, last_used_ms, rss_mb: 100 };
+        let parent = |pid| matches!(pid, 2 | 3).then_some(1);
+        for (slots, mb) in [(3, 900), (9, 300)] {
+            for master_time in [0, 40_000] {
+                let mut entries = [entry(1, master_time), entry(2, 39_999), entry(3, 39_998), entry(4, 1)];
+                let kept = retained_zygotes(&mut entries, 40_000, 2, slots, mb, parent);
+                assert_eq!(kept, [1, 2, 3].into());
+                // Both clones are now eligible. Count a second clone only if
+                // there is room for it as well as the shared master.
+                entries.iter_mut().find(|e| e.pid == 4).unwrap().last_used_ms = 55_000;
+                assert_eq!(retained_zygotes(&mut entries, 55_000, 4, slots, mb, parent), [1, 2, 4].into());
+                for (slots, mb) in [(1, 900), (9, 100)] {
+                    assert_eq!(retained_zygotes(&mut entries, 55_000, 4, slots, mb, parent), [4].into());
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_eval_timeout_ms_zero_means_no_timeout() {
