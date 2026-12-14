@@ -83,6 +83,14 @@ packages under the Lake packages directory with matching manifest entries.
 Git dependencies with a `subDir` are unsupported
 for this comparison.
 
+Statement snapshots omit submodules only when the package configuration places
+them outside Lean and Lake inputs. For a HEAD overlay, the index must contain the
+same submodule paths and commits as HEAD, with no conflicts. A submodule can be
+absent, an empty directory, or a clean checkout at the pinned commit. The check
+uses Git status including nonignored untracked files. Initialized checkouts
+with nested submodules or Git metadata outside the repository and its Git
+directory are unsupported. No submodule contents are copied into the overlay.
+
 If native Lake recipes need offline inputs, trusted callers can set
 `TURBO_LEAN_TRUSTED_BASE_WORKTREE` to a clean checkout of the exact base commit with
 its dependencies prepared. Verify the provenance of ignored inputs such as C sources
