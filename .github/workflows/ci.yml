@@ -86,7 +86,7 @@ jobs:
     needs: impact
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Build Core (Lean + turbo-lean CLI)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max14g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max10g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -303,7 +303,7 @@ jobs:
     name: Rust Tests (Shard 1/6)
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
-    runs-on: &rust-runner ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max12g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: &rust-runner ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max10g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps: &rust-steps
       - name: Checkout repository
@@ -454,7 +454,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Lean Gates (ci_verify, AxiomAudit 0 sorryAx, aarch64 Cross-Check)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max14g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -549,7 +549,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Self-Verify CI (ci-verify & verify-receipt)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max16g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max7g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -696,7 +696,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Self-Verify PR (pr-verify)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max14g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max6g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -868,7 +868,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Dogfood & Sharding Verify (build, sharding, agent-step, action.yml)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max14g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max6g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
