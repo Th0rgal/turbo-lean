@@ -384,6 +384,9 @@ enum Commands {
         /// Optional expected project-wide InterfaceHash (BLAKE3 hex)
         #[arg(long)]
         expected_interface_hash: Option<String>,
+        /// Require an exact, independently supplied CI or pr-verify action key (does not authenticate the receipt)
+        #[arg(long)]
+        expected_action_key: Option<String>,
         /// Optional baseline receipt JSON file to diff per-file theorem interfaces against
         #[arg(long)]
         baseline_receipt: Option<PathBuf>,
@@ -1615,6 +1618,7 @@ fn run(cli: Cli) -> Result<()> {
         receipt,
         receipt_flag,
         expected_interface_hash,
+        expected_action_key,
         baseline_receipt,
         verify_pubkey,
         require_signature,
@@ -1625,6 +1629,7 @@ fn run(cli: Cli) -> Result<()> {
             receipt,
             receipt_flag,
             expected_interface_hash,
+            expected_action_key,
             baseline_receipt,
             verify_pubkey,
             require_signature,
@@ -2401,6 +2406,7 @@ fn run(cli: Cli) -> Result<()> {
             receipt,
             receipt_flag,
             expected_interface_hash,
+            expected_action_key,
             baseline_receipt,
             verify_pubkey,
             require_signature,
@@ -2409,6 +2415,7 @@ fn run(cli: Cli) -> Result<()> {
             receipt,
             receipt_flag,
             expected_interface_hash,
+            expected_action_key,
             baseline_receipt,
             verify_pubkey,
             require_signature,
