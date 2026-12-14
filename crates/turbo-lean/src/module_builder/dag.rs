@@ -110,6 +110,10 @@ pub struct LeanLibConfig {
 /// Static `input_file` / `input_dir` target (Lake's declarative file inputs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputTargetConfig {
+    /// Set only when a recipe output is appended to the in-memory input digest.
+    /// A deserialized input always gets declarative source protection.
+    #[serde(skip)]
+    pub(crate) materialized_output: bool,
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
@@ -236,6 +240,10 @@ pub struct PackageConfig {
     pub config_digest: String,
     #[serde(default)]
     pub(crate) pre_recipe_config_digest: String,
+    /// Set only by the static parser. Unlike the first compilation diagnostic,
+    /// this records *all* unknown declarations, even after a compile-only field.
+    #[serde(skip)]
+    pub(crate) output_ownership_known: bool,
     /// Why turbo-lean cannot build this dependency's modules like Lake (a compile-affecting
     /// setting it does not mirror). A root package fails to parse instead; a dependency can
     /// still be used through Lake's own fresh build outputs.
@@ -3368,6 +3376,7 @@ pub(super) fn toml_needs_names_a_target(val: &str) -> bool {
 /// Handle a field the parser does not read: pass it, or fail closed via
 /// `unsupported_lake_field`.
 pub(super) fn check_lake_field(
+    output_ownership_known: &mut bool,
     slot: &mut Option<String>,
     is_root_pkg: bool,
     scope: LakeScope,
@@ -3378,7 +3387,10 @@ pub(super) fn check_lake_field(
     let (what, passive) = match classify_lake_field(scope, key, val) {
         LakeField::Passive => ("", true),
         LakeField::Unsupported => ("Unsupported value for", false),
-        LakeField::Unknown => ("Unsupported", false),
+        LakeField::Unknown => {
+            *output_ownership_known = false;
+            ("Unsupported", false)
+        }
     };
     if c_abi::verify_static_lake_config(true, !passive, false, false) {
         return Ok(());
@@ -3647,6 +3659,7 @@ pub(super) fn parse_lakefile_toml_inner(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: true,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -4095,6 +4108,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             pkg.link_unsupported.get_or_insert(lwhy);
                         }
                         check_lake_field(
+                            &mut pkg.output_ownership_known,
                             &mut pkg.unsupported,
                             is_root_pkg,
                             LakeScope::Package,
@@ -4163,6 +4177,7 @@ pub(super) fn parse_lakefile_toml_inner(
                                     | "modules"
                             ) {
                                 let _ = c_abi::verify_static_lake_config(true, false, false, true);
+                                pkg.output_ownership_known = false;
                                 unsupported_lake_field(
                                     &mut lib.unsupported,
                                     is_root_pkg,
@@ -4200,6 +4215,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             lib.link_unsupported.get_or_insert(lwhy);
                         }
                         check_lake_field(
+                            &mut pkg.output_ownership_known,
                             &mut lib.unsupported,
                             is_root_pkg,
                             LakeScope::Lib,
@@ -4266,6 +4282,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             exe.link_unsupported.get_or_insert(lwhy);
                         }
                         check_lake_field(
+                            &mut pkg.output_ownership_known,
                             &mut exe.unsupported,
                             is_root_pkg,
                             LakeScope::Exe,
@@ -4298,11 +4315,14 @@ pub(super) fn parse_lakefile_toml_inner(
                             }
                         }
                     }
-                    other => unsupported_lake_field(
-                        &mut pkg.unsupported,
-                        is_root_pkg,
-                        format!("Unsupported extern_lib field `{}` in {}", other, location()),
-                    )?,
+                    other => {
+                        pkg.output_ownership_known = false;
+                        unsupported_lake_field(
+                            &mut pkg.unsupported,
+                            is_root_pkg,
+                            format!("Unsupported extern_lib field `{}` in {}", other, location()),
+                        )?;
+                    }
                 }
             }
             // Lake 4.37+ `[[cache_service]]` (`CacheService.decodeTomlCore`): only declares a
@@ -4311,11 +4331,14 @@ pub(super) fn parse_lakefile_toml_inner(
             Section::CacheService => match key {
                 "name" | "kind" | "type" | "apiEndpoint" | "artifactEndpoint"
                 | "revisionEndpoint" | "hasPackageScopes" => {}
-                other => unsupported_lake_field(
-                    &mut pkg.unsupported,
-                    is_root_pkg,
-                    format!("Unsupported cache_service field `{}` in {}", other, location()),
-                )?,
+                other => {
+                    pkg.output_ownership_known = false;
+                    unsupported_lake_field(
+                        &mut pkg.unsupported,
+                        is_root_pkg,
+                        format!("Unsupported cache_service field `{}` in {}", other, location()),
+                    )?;
+                }
             },
         }
     }
@@ -5963,6 +5986,7 @@ pub(super) fn parse_lakefile_lean_inner(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: pkg_unsupported.is_none(),
         unsupported: pkg_unsupported,
         native_unsupported: None,
         link_unsupported: None,
@@ -6149,6 +6173,7 @@ pub(super) fn parse_lakefile_lean_inner(
                         DeclBlock::LeanExe { idx, .. } => &mut pkg.exes[idx].unsupported,
                         _ => &mut pkg.unsupported,
                     };
+                    pkg.output_ownership_known = false;
                     unsupported_lake_field(
                         slot,
                         is_root_pkg,
@@ -6282,6 +6307,7 @@ pub(super) fn parse_lakefile_lean_inner(
                                 pkg.link_unsupported.get_or_insert(lwhy);
                             }
                             check_lake_field(
+                                &mut pkg.output_ownership_known,
                                 &mut pkg.unsupported,
                                 is_root_pkg,
                                 LakeScope::Package,
@@ -6400,6 +6426,7 @@ pub(super) fn parse_lakefile_lean_inner(
                                         let _ = c_abi::verify_static_lake_config(
                                             true, false, false, true,
                                         );
+                                        pkg.output_ownership_known = false;
                                         unsupported_lake_field(
                                             &mut lib.unsupported,
                                             is_root_pkg,
@@ -6428,6 +6455,7 @@ pub(super) fn parse_lakefile_lean_inner(
                                     lib.link_unsupported.get_or_insert(lwhy);
                                 }
                                 check_lake_field(
+                                    &mut pkg.output_ownership_known,
                                     &mut lib.unsupported,
                                     is_root_pkg,
                                     LakeScope::Lib,
@@ -6533,6 +6561,7 @@ pub(super) fn parse_lakefile_lean_inner(
                                     exe.link_unsupported.get_or_insert(lwhy);
                                 }
                                 check_lake_field(
+                                    &mut pkg.output_ownership_known,
                                     &mut exe.unsupported,
                                     is_root_pkg,
                                     LakeScope::Exe,
@@ -6649,6 +6678,7 @@ where
         // Another import could bring syntax or elaborators that change what the declarations
         // read here mean to Lake.
         if mods.split_whitespace().any(|m| m != "Lake") {
+            pkg.output_ownership_known = false;
             unsupported_lake_field(
                 &mut pkg.unsupported,
                 is_root_pkg,
@@ -6777,6 +6807,7 @@ where
         if let Some(rest) = trimmed.strip_prefix(kw) {
             let name = clean_lake_ident(rest.split_whitespace().next().unwrap_or(""));
             pkg.inputs.push(InputTargetConfig {
+                materialized_output: false,
                 // Lake's default `path` is the target name.
                 path: PathBuf::from(&name),
                 name,
@@ -6821,6 +6852,7 @@ where
         .iter()
         .any(|kw| trimmed.starts_with(kw));
     if !inert_dep_decl {
+        pkg.output_ownership_known = false;
         unsupported_lake_field(
             &mut pkg.unsupported,
             is_root_pkg,
@@ -7434,6 +7466,7 @@ pub(super) fn finalize_package_config(
     // closed at parse time; this is the dependency half of the same gate, routed through the slot
     // `build_module_dag` already checks before it publishes a Lake trace for any module.
     if let Some(why) = pkg.inputs.iter().find_map(|i| i.unsupported.clone()) {
+        pkg.output_ownership_known = false;
         pkg.unsupported.get_or_insert(why);
     }
     let pkg_root = pkg.pkg_root.clone();
@@ -10962,6 +10995,7 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
         for (name, canonical, hash) in artifacts {
             let target = format!("@{}/{}", pkg.base_name, name);
             let mut input = InputTargetConfig {
+                materialized_output: true,
                 name: name.clone(),
                 path: canonical.strip_prefix(&root)?.to_path_buf(),
                 is_dir: false,
@@ -13430,6 +13464,7 @@ mod tests {
             inputs: Vec::new(),
             config_digest: String::new(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,

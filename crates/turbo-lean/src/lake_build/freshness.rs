@@ -6507,6 +6507,7 @@ mod tests {
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,

@@ -11,6 +11,230 @@ use crate::splitter::split_lean_source;
 
 use super::*;
 
+mod output_selection {
+    use super::*;
+    use crate::module_builder::{resolve_project_config_with_trust as resolve,
+        snapshot_import_config as snapshot, ProjectConfig};
+    use serde_json::json;
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    fn put(path: &Path, text: &str) -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        Ok(fs::write(path, text)?)
+    }
+    fn fixture(run: impl FnOnce(&Path, &TurboStore) -> Result<()>) -> Result<()> {
+        let _guard = pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("selection-{}-{}", std::process::id(), pack::next_tmp_id()));
+        run(&tmp, &TurboStore::open(Some(&tmp.join("store")))?)?;
+        Ok(fs::remove_dir_all(tmp)?)
+    }
+    // Empty kind means excluded. Some(false) requires refusal before ingestion. None skips that route.
+    fn check(store: &TurboStore, root: &Path, cfg: Option<&ProjectConfig>, files: &[(PathBuf, &str)],
+             walk: Option<bool>, explicit: Option<bool>) -> Result<()> {
+        let paths: Vec<_> = files.iter().map(|(p, _)| p.clone()).collect();
+        let identity = |p: &PathBuf| (p.metadata().unwrap().ino(), p.metadata().unwrap().mode(), fs::read(p).unwrap());
+        let before: Vec<_> = paths.iter().map(identity).collect();
+        let expected: BTreeMap<_,_> = files.iter().filter(|(_, k)| !k.is_empty())
+            .map(|(p,k)| (p.strip_prefix(root).unwrap().components().collect::<PathBuf>(), k.to_string())).collect();
+        for (listed, accept) in [(false, walk), (true, explicit)] {
+            let Some(accept) = accept else { continue };
+            let result = if listed { stage_lake_build_outputs_for_paths(store, root, cfg, &paths) }
+                else { stage_lake_build_outputs(store, root, cfg) };
+            if accept {
+                let rows = result?.0;
+                assert_eq!(rows.len(), expected.len(), "{root:?}");
+                assert_eq!(rows.into_iter().map(|e| (PathBuf::from(e.rel_path),e.kind)).collect::<BTreeMap<_,_>>(), expected);
+            } else {
+                let err = result.err().expect("expected staging refusal");
+                assert!(err.to_string().contains("ownership") || err.is::<std::io::Error>(), "{root:?} listed={listed} {err}");
+            }
+            for ((file, kind), prior) in files.iter().zip(&before) {
+                if !accept || kind.is_empty() {
+                    assert_eq!(&identity(file), prior);
+                    assert!(!store.blob_path(&blake3::hash(&prior.2).to_hex()).exists(), "{file:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn roots() -> Result<()> { fixture(|tmp, store| {
+        for (i,(app,dep,bin,ok)) in [
+            (".",".lake/build",".",false), ("",".lake/build","bin",false), (".lake/build",".",".",false),
+            (".",".","tools",false), (".lake",".lake/build","bin",false), ("src",".lake/build","bin",false),
+            ("src/App",".lake/build",".",false), ("out","src/out","tools",false),
+            (".lake/build",".lake/build","bin",true), ("out","products","tools",true), ("out","products",".",true),
+        ].into_iter().enumerate() {
+            let root = tmp.join(i.to_string());
+            let real = tmp.join(format!("project{i}"));
+            fs::create_dir_all(&real)?;
+            symlink(real.canonicalize()?, &root)?;
+            let mut files = vec![];
+            for (name, pkg, build) in [("app",root.clone(),app),("dep",root.join(".lake/packages/dep"),dep)] {
+                put(&pkg.join("lakefile.toml"), &format!("name = \"{name}\"\nsrcDir = \"src\"\nbuildDir = \"{build}\"\n\
+                    binDir = \"{bin}\"\n[[lean_exe]]\nname = \"run\"\nroot = \"Main\"\nexeName = \"{name}\""))?;
+                let dir = pkg.join(build);
+                for (p,k) in [(dir.join("ir/Main.c"),"c"), (dir.join("lib/lean/Main.olean"),"olean"),
+                    (dir.join(bin).join(name),"exe"), (dir.join("bin/run"),""), (dir.join("tools/nested/README"),""),
+                    (pkg.join("README"),""), (dir.join("ir/NOT-A-BINARY"),"")] {
+                    put(&p, &format!("{i}-{name}-{}", p.display()))?;
+                    fs::set_permissions(&p, fs::Permissions::from_mode(match k { ""=>0o440, "exe"=>0o755, _=>0o644 }))?;
+                    files.push((p,k));
+                }
+                put(&pkg.join("src/helper.c"), "source")?;
+            }
+            check(store, &root, Some(&snapshot(&root)?), &files, Some(ok), Some(true))?;
+        }
+        for (case, build, decl) in [
+            ("module","App/out","lean_lib App"), ("glob","Other/out","lean_lib App where\n  globs := #[.submodules `Other]"),
+            ("target","code/out","lean_lib App where\n  srcDir := \"code\""),
+            ("alias","code/out","lean_lib App where\n  srcDir := \"alias\""),
+            ("input","Data/out","input_dir data where\n  path := \"Data\""),
+            ("file","Data","input_file data where\n  path := \"Data/helper.c\""),
+            ("standalone",".lake/build",""), ("inactive",".lake/packages/old/.lake/build",""), ("dangling",".lake/build",""),
+        ] {
+            let root = tmp.join(case);
+            let path = root.join(build).join("helper.c");
+            put(&path, case)?;
+            if case == "standalone" { check(store, &root, None, &[(path,"c")], Some(true), None)?; continue; }
+            if case == "alias" { symlink("code", root.join("alias"))?; }
+            if case == "inactive" { put(&root.join("lake-manifest.json"), r#"{"packages":[]}"#)?; }
+            if case == "dangling" { symlink("gone", root.join("lakefile.lean"))?; }
+            else { put(&root.join("lakefile.lean"), &format!("import Lake\nopen Lake DSL\npackage demo where\n  buildDir := \"{build}\"\n{decl}\n"))?; }
+            let cfg = if case == "dangling" { None } else { Some(snapshot(&root)?) };
+            check(store, &root, cfg.as_ref(), &[(path,"")], Some(false), None)?;
+        }
+        Ok(())
+    }) }
+
+    #[test]
+    fn package_containers() -> Result<()> { fixture(|tmp, store| {
+        for alias in [".lake/packages", "pkgs"] {
+            for (case, build) in [("adopt","vendor/old/.lake/build"),("empty","vendor"),("broad","."),("safe",".lake/build")] {
+                let root = tmp.join(alias).join(case);
+                let old = root.join("vendor/old/.lake/build/lib/Old.olean");
+                let active = root.join("vendor/dep/.lake/build/lib/Dep.olean");
+                put(&old, "inactive")?;
+                put(&active, &format!("{case}-{alias}"))?;
+                fs::set_permissions(&old, fs::Permissions::from_mode(0o440))?;
+                fs::create_dir_all(root.join(".lake"))?;
+                symlink(root.join("vendor").canonicalize()?, root.join(alias))?;
+                put(&root.join("vendor/dep/lakefile.toml"), "name = \"dep\"")?;
+                put(&root.join("lakefile.toml"), &format!("name = \"app\"\npackagesDir = \"{alias}\"\nbuildDir = \"{build}\""))?;
+                let entries = if case == "empty" { json!([]) } else { json!([{"type":"git","name":"dep"}]) };
+                fs::write(root.join("lake-manifest.json"), json!({"packagesDir":alias,"packages":entries}).to_string())?;
+                check(store, &root, Some(&snapshot(&root)?), &[(old,""),(active,"olean")],
+                    Some(case == "safe"), Some(matches!(case, "safe" | "broad")))?;
+            }
+        }
+        for case in ["git","path","empty","absent","missing","dangling","default","drift","unknown","bad-type","unsupported","nested","no-manifest"] {
+            let root = tmp.join(case);
+            let dir = match case {
+                "path" | "nested" | "missing" => "vendor/dep",
+                "default" | "dangling" => ".lake/packages/dep",
+                "no-manifest" => "pkgs/dep", _ => "pkgs/dep/sub",
+            };
+            let dep = root.join(dir);
+            let local = root.join(".lake/build/lib/App.olean");
+            let active = dep.join(".lake/build/bin/command");
+            let mut paths = vec![local.clone(), active.clone()];
+            let custom = dep.join("custom.toml");
+            let config = "name = \"dep\"\n[[lean_exe]]\nname = \"command\"\n";
+            let mut entry = if dir == "pkgs/dep/sub" { json!({"type":"git","name":"dep","subDir":"sub"}) }
+                else { json!({"name":"dep","type":"path","dir":dir}) };
+            if case != "default" { entry["configFile"] = "custom.toml".into(); }
+            let build = if matches!(case, "nested" | "missing") { "vendor" } else { ".lake/build" };
+            put(&root.join("lakefile.toml"), &format!("name = \"app\"\npackagesDir = \"pkgs\"\nbuildDir = \"{build}\"\n[[lean_lib]]\nname = \"App\""))?;
+            fs::create_dir_all(&dep)?;
+            match case {
+                "missing" | "no-manifest" => put(&dep.join("lakefile.toml"), config)?,
+                "dangling" => symlink("gone", &custom)?,
+                "absent" => entry["subDir"] = "gone".into(),
+                "unsupported" => put(&custom, &format!("{config}unknownField = true"))?,
+                "unknown" => { entry["configFile"] = "other.data".into(); put(&dep.join("other.data"), config)?; }
+                "bad-type" => { entry["configFile"] = false.into(); put(&dep.join("lakefile.toml"), config)?; }
+                _ => put(&custom, config)?,
+            }
+            if case != "no-manifest" {
+                put(&root.join(".lake/packages/old/lakefile.toml"), "buildDir = 1")?;
+                paths.extend(["old/.lake/build/lib/Old.olean","raw/.lake/build/bin/raw"].map(|p| root.join(".lake/packages").join(p)));
+                let entries = if case == "empty" { json!([]) } else { json!([entry]) };
+                fs::write(root.join("lake-manifest.json"), json!({"packagesDir":"pkgs","packages":entries}).to_string())?;
+            }
+            for path in &paths { put(path, &format!("{case}-{}", path.display()))?; }
+            let cfg = snapshot(&root);
+            if case == "unknown" { assert!(cfg.is_err()); continue; }
+            let cfg = cfg?;
+            if case == "drift" { fs::remove_file(custom)?; }
+            let ok = matches!(case, "git" | "path" | "empty" | "no-manifest");
+            let files: Vec<_> = paths.into_iter().map(|p| {
+                let kind = if p == local { "olean" } else if p == active && case != "empty" { "exe" } else { "" };
+                (p,kind)
+            }).collect();
+            check(store, &root, Some(&cfg), &files, Some(ok), (case != "nested").then_some(ok))?;
+        }
+        Ok(())
+    }) }
+
+    #[test]
+    fn compile_settings() -> Result<()> { fixture(|tmp, store| {
+        let app = "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n";
+        for (case, text) in [
+            ("needs", "lean_lib Dep where\n  needs := #[assets]\nlean_lib Test where\n  needs := #[Dep]"),
+            ("unknown", "lean_lib Dep where\n  needs := #[assets]\n  futureField := true"),
+            ("statement", "lean_lib Dep where\n  needs := #[assets]\n  someStatement"),
+            ("import", "import Other\nlean_lib Dep"), ("top", "lean_lib Dep\nsomeCommand here"),
+            ("debug", "name = \"dep\"\nbuildType = \"debug\"\n[[lean_exe]]\nname = \"unused\"\nbuildType = \"debug\""),
+            ("toml", "name = \"dep\"\nbuildType = \"debug\"\nfutureField = true"),
+        ] {
+            let root = tmp.join(case);
+            let dep = root.join(".lake/packages/dep");
+            let path = dep.join(".lake/build/lib/lean/Dep.olean");
+            put(&path, case)?;
+            put(&root.join("lakefile.toml"), app)?;
+            if matches!(case, "toml" | "debug") { put(&dep.join("lakefile.toml"), text)?; }
+            else { put(&dep.join("lakefile.lean"), &format!("import Lake\nopen Lake DSL\npackage dep\ntarget assets pkg : Unit :=\n  pure ()\n{text}\n"))?; }
+            let cfg = snapshot(&root)?;
+            let d = &cfg.dep_pkgs[0];
+            assert!(d.unsupported.is_some() || d.libs[0].unsupported.is_some());
+            let ok = matches!(case, "needs" | "debug");
+            if case == "debug" { assert!(d.exes[0].unsupported.is_some()); }
+            if case == "needs" { assert!(d.libs[1].unsupported.is_some()); }
+            check(store, &root, Some(&cfg), &[(path,"olean")], Some(ok), Some(ok))?;
+        }
+        Ok(())
+    }) }
+
+    #[test]
+    fn recipe_provenance() -> Result<()> { fixture(|tmp, store| {
+        for case in ["declared", "trusted", "untrusted", "target"] {
+            let root = tmp.join(case);
+            let archive = root.join(".lake/build/lib/libnative.a");
+            let marker = root.join("called");
+            let recipe = if case == "target" { "target generated pkg : System.FilePath" } else { "extern_lib libnative pkg" };
+            let input = if case == "declared" { "input_file source where\n  path := \".lake/build/lib/libnative.a\"\n" } else { "" };
+            put(&root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            put(&root.join("lakefile.lean"), &format!("import Lake\nopen Lake DSL\npackage shim\n{input}{recipe} := do\n  \
+                IO.FS.writeFile (pkg.dir / \"called\") \"called\"\n  inputTextFile (pkg.buildDir / \"lib\" / \"libnative.a\")\nlean_lib A\n"))?;
+            assert!(resolve(&root, true).is_err() && !marker.exists());
+            put(&archive, "!<arch>\n")?;
+            let untrusted = case == "untrusted";
+            let cfg = resolve(&root, untrusted)?;
+            assert_eq!(cfg.is_untrusted, untrusted);
+            assert_eq!(marker.exists(), !untrusted);
+            if !untrusted { fs::remove_file(&marker)?; }
+            assert_eq!(cfg.root_pkg.inputs.iter().filter(|i| i.materialized_output).count(), usize::from(!untrusted));
+            let allow = Some(case != "declared");
+            for disabled in [false, true] {
+                if disabled { put(&root.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?; }
+                check(store, &root, Some(&cfg), &[(archive.clone(),"staticlib")], allow, allow)?;
+                assert!(!marker.exists());
+            }
+        }
+        Ok(())
+    }) }
+}
     #[cfg(unix)]
     #[test]
     fn cached_lake_environments_cannot_supply_verifier_executables() -> Result<()> {
@@ -1170,7 +1394,7 @@ use super::*;
             }
             assert_eq!(auto_hardlink_worktree_oleans_from_main_repo(&project), 0);
             // Same staging function used by build and pr-verify. It still ingests CAS bytes.
-            let (outputs, blobs) = stage_lake_build_outputs(&store, &project)?;
+            let (outputs, blobs) = stage_lake_build_outputs(&store, &project, None)?;
             assert_eq!(outputs.len(), 2);
             assert_eq!(blobs.len(), 1);
             // Shared CAS restore used by build, ci-verify and module builds.
@@ -1214,7 +1438,7 @@ use super::*;
             "[worktree]\nauto_link = true\n",
         )?;
         std::env::remove_var("TURBO_LEAN_NO_WORKTREE_LINK");
-        stage_lake_build_outputs(&store, &project)?;
+        stage_lake_build_outputs(&store, &project, None)?;
         for rel in ["Readonly.olean", "Linked.ilean"] {
             let m = fs::metadata(project.join(".lake/build/lib/lean").join(rel))?;
             assert_eq!(m.nlink(), 1);

@@ -15400,6 +15400,7 @@ root = "Main"
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -15605,6 +15606,7 @@ root = "Main"
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -17872,7 +17874,7 @@ globs = ["Down.+"]
         // then emit `:c` so `.lake/build/ir/App/SpecMod.c` (+ `.c.hash`) exist on disk, then
         // materialize the cached no-`:c` outputs back into the worktree and verify directory `check`.
         let (staged_no_c, staged_reg_blobs) =
-            crate::lake_build::stage_lake_build_outputs(&store, &proj)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &proj, Some(&cfg))?;
         store.publish_ingested_worktree_action(
             None,
             "test_no_c_action_key",

@@ -4503,6 +4503,7 @@ fn resolve_untrusted_pr_project_config(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -5151,7 +5152,7 @@ pub fn run_ci_verify_command(
             }
         };
 
-    let has_external_dep_build = crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir);
+    let has_external_dep_build = crate::lake_build::has_out_of_tree_dep_build_dir(Some(&cfg));
     let cached_outputs = if has_external_dep_build {
         None
     } else {
@@ -5276,9 +5277,9 @@ pub fn run_ci_verify_command(
                 .map(|(m, _)| (env_key.as_str(), m));
 
             let dur_ms = t0.elapsed().as_millis() as i64;
-            if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
+            if !crate::lake_build::has_out_of_tree_dep_build_dir(Some(&cfg)) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir)?;
+                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(&cfg))?;
                 store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
@@ -16028,7 +16029,7 @@ mod pr_verify_tests {
         hasher.update(blake3::hash(source.as_bytes()).as_bytes());
         hasher.update(b"\n");
         let key = hasher.finalize().to_hex().to_string();
-        let (outputs, blobs) = crate::lake_build::stage_lake_build_outputs(&store, &tree.project)?;
+        let (outputs, blobs) = crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg))?;
         store.batch_register_linked_blobs(&blobs, "untrusted:ci", 1)?;
         let lease =
             match store.acquire_singleflight(&key, &toolchain, "lake_build", "untrusted:ci")? {
@@ -26288,6 +26289,7 @@ end ParityNs
             custom_targets: Vec::new(),
             config_digest: "folded_post_recipe_digest".to_string(),
             pre_recipe_config_digest: "pre_recipe_digest".to_string(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
