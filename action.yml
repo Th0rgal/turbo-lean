@@ -389,7 +389,7 @@ runs:
             ;;
           build)
             read -r -a TARGET_ARR <<< "$INPUT_TARGETS"
-            turbo-lean --json build "${TARGET_ARR[@]}" --project-dir "$INPUT_PROJECT_DIR" --trust-domain "$MODE" "${SEED_ARGS[@]}" | tee "$OUT_JSON"
+            turbo-lean --json build --audit "${TARGET_ARR[@]}" --project-dir "$INPUT_PROJECT_DIR" --trust-domain "$MODE" "${SEED_ARGS[@]}" | tee "$OUT_JSON"
             ;;
           seed-shards)
             turbo-lean --json seed-shards --project-dir "$INPUT_PROJECT_DIR" --trust-domain "$MODE" | tee "$OUT_JSON"

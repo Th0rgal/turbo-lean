@@ -3,9 +3,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn canonical_digest(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 pub fn now_unix() -> i64 {
     SystemTime::now()
@@ -26,16 +31,18 @@ pub struct BlobEntry {
 /// entire manifest before accepting a cache hit; an opt-out must not hide stale
 /// or missing artifacts behind a successful no-op restoration.
 pub(crate) fn reuse_worktree_outputs(worktree_root: &Path, outputs: &[BlobEntry]) -> Result<usize> {
+    let mut root_fd: Option<File> = None;
     for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
-        let path = worktree_root.join(&out.rel_path);
-        anyhow::ensure!(
-            fs::read(&path).ok().is_some_and(|bytes| {
-                bytes.len() as u64 == out.size_bytes
-                    && blake3::hash(&bytes).to_hex().as_str() == out.blob_hash
-            }),
-            "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first",
-            path.display()
-        );
+        anyhow::ensure!(crate::materialize_plan::is_safe_rel_path(&out.rel_path),
+            "Refusing unsafe relative path `{}` in CAS manifest", out.rel_path);
+        let rfd = match root_fd.as_ref() {
+            Some(fd) => fd,
+            None => root_fd.insert(open_dir_fd(&worktree_root.canonicalize().unwrap_or_else(|_| worktree_root.to_path_buf()), true)?),
+        };
+        let ok = open_rel_parent_dir_nofollow(rfd, &out.rel_path, false)
+            .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
+            .is_ok_and(|(mut f, m)| m.len() == out.size_bytes && verify_fd_digest(&mut f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok());
+        anyhow::ensure!(ok, "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first", worktree_root.join(&out.rel_path).display());
     }
     Ok(0)
 }
@@ -405,6 +412,28 @@ const KERNEL_AUDITED_OLEANS_AUTH_DDL: &str = "
     );
 ";
 
+/// One row per imported `.olean` cone whose every module had a valid replay or audit authority
+/// row (see `ReplayLookupBatchCache::import_cone_digest`). It lives in `state.db` so it is cleared
+/// with those rows (schema migration, database reset); created lazily on stores predating it.
+const VERIFIED_IMPORT_CONES_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS verified_import_cones (
+        cone_digest TEXT NOT NULL,
+        toolchain_hash TEXT NOT NULL,
+        cone_mac TEXT NOT NULL,
+        verified_at INTEGER NOT NULL,
+        PRIMARY KEY (cone_digest, toolchain_hash)
+    );
+";
+const VERIFIED_IMPORT_CONES_CAP: i64 = 256;
+
+/// Tables granting kernel-replay / audit authority; a schema migration clears them together.
+const REPLAY_AUTHORITY_TABLES: [&str; 4] = [
+    "kernel_replayed_oleans",
+    "kernel_replayed_oleans_auth",
+    "kernel_audited_oleans_auth",
+    "verified_import_cones",
+];
+
 const VERIFIER_REPLAY_HMAC_KEY_FILENAME: &str = ".verifier_replay_hmac_key";
 
 fn canonical_or_lexical_path(p: &Path) -> PathBuf {
@@ -488,6 +517,17 @@ fn compute_kernel_replay_mac(
     msg.extend_from_slice(&(toolchain_hash.len() as u64).to_le_bytes());
     msg.extend_from_slice(toolchain_hash.as_bytes());
     blake3::keyed_hash(key, &msg).to_hex().to_string()
+}
+
+fn compute_import_cone_mac(key: &[u8; 32], cone_digest: &str, toolchain_hash: &str) -> String {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"turbo-lean-verified-import-cone-mac-v1\n");
+    for part in [crate::TURBO_LEAN_BUILD_EPOCH, cone_digest, toolchain_hash] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(&crate::zygote::ZYGOTE_REPLAY_VERSION.to_le_bytes());
+    h.finalize().to_hex().to_string()
 }
 
 fn compute_kernel_audit_mac(
@@ -578,6 +618,16 @@ fn read_verified_replay_hmac_key_file(
         key.copy_from_slice(&bytes);
         Some(key)
     }
+}
+
+pub(crate) fn export_auth_key(workspace: Option<&Path>) -> Option<[u8; 32]> {
+    let root = crate::shm_cache::persistent_cache_root()?;
+    let excluded: Vec<_> = workspace.into_iter().map(Path::to_owned).collect();
+    if path_is_inside_any_disallowed_root(&root, &excluded) { return None; }
+    ensure_store_locks_dir_durable(&root).ok()?;
+    #[cfg(unix)]
+    if !crate::shm_cache::resolved_ancestors_trusted(&root.canonicalize().ok()?) { return None; }
+    get_or_create_verified_replay_hmac_key(&root, &excluded)
 }
 
 fn get_or_create_verified_replay_hmac_key(
@@ -831,10 +881,60 @@ pub struct TurboStore {
     inflight_staged_shards: std::cell::RefCell<Option<StagedTheoremShards>>,
 }
 
+fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let start = std::time::Instant::now();
+    for attempt in 0..8 {
+        match op() {
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<rusqlite::Error>()
+                        .and_then(rusqlite::Error::sqlite_error_code),
+                    Some(DatabaseBusy | DatabaseLocked)
+                ) && start.elapsed().as_secs() < 30 =>
+            {
+                let delay = 1 << attempt;
+                let jitter = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos() as u64
+                    % delay;
+                std::thread::sleep(std::time::Duration::from_millis(delay + jitter));
+            }
+            result => return result,
+        }
+    }
+    op()
+}
+
+fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
+    sqlite_busy_retry(|| {
+        Ok(rusqlite::Transaction::new_unchecked(
+            conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?)
+    })
+}
+
+fn begin_bulk_write(conn: &Connection) -> Result<()> {
+    let result = sqlite_busy_retry(|| {
+        Ok(conn.execute_batch(
+            "PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF; BEGIN IMMEDIATE;",
+        )?)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+    }
+    result
+}
+
 impl TurboStore {
+    fn upsert(&self, sql: &str, values: &[&dyn rusqlite::ToSql]) -> Result<usize> {
+        sqlite_busy_retry(|| Ok(self.conn.execute(sql, values)?))
+    }
+
     pub fn init_schema(&self) -> Result<()> {
-        self.conn.execute_batch(WORKTREE_LEASES_DDL)?;
-        Ok(())
+        sqlite_busy_retry(|| Ok(self.conn.execute_batch(WORKTREE_LEASES_DDL)?))
     }
 
     pub fn open(custom_root: Option<&Path>) -> Result<Self> {
@@ -843,130 +943,79 @@ impl TurboStore {
             None => crate::shm_cache::cache_root(),
         };
 
+        let conn = sqlite_busy_retry(|| Self::open_db(&root))?;
+        let mut store = Self {
+            root,
+            conn,
+            inflight_staged_shards: std::cell::RefCell::new(None),
+        };
+        crate::pack::replay_pending_deferred_packs(&mut store)?;
+
+        Ok(store)
+    }
+
+    fn open_db(root: &Path) -> Result<Connection> {
         let db_path = root.join("state.db");
-        let mut db_warm = fs::metadata(&db_path)
-            .map(|m| m.len() >= 4096)
-            .unwrap_or(false);
-        let mut from_template = false;
-        let (template_path, uid) = template_shm_path();
-        if !db_warm {
-            crate::pack::purge_orphan_locks_sidecars_on_cold_db_durable(&root)?;
-            ensure_store_locks_dir_durable(&root)?;
+        let has_header = || fs::metadata(&db_path).is_ok_and(|meta| meta.len() >= 4096);
+        let lock_init = || -> Result<File> {
+            let locks = File::open(ensure_store_locks_dir_durable(root)?)?;
+            locks.lock()?;
+            Ok(locks)
+        };
+        let mut guard = if has_header() { None } else { Some(lock_init()?) };
+        if !has_header() {
+            let (template_path, _) = template_shm_path();
+            crate::pack::purge_orphan_locks_sidecars_on_cold_db_durable(root)?;
             for sub in ["blobs", "staging"] {
-                match fs::create_dir(root.join(sub)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e.into()),
-                }
+                fs::create_dir_all(root.join(sub))?;
             }
-            sync_dir(&root)?;
+            sync_dir(root)?;
             if template_path.exists() {
-                let tmp_db = root.join(format!(
-                    "state.db.init.{}.{}",
-                    std::process::id(),
-                    crate::pack::next_tmp_id()
-                ));
-                if fs::copy(&template_path, &tmp_db).is_ok() {
-                    #[cfg(unix)]
-                    let claimed = unsafe {
-                        use std::ffi::CString;
-                        use std::os::unix::ffi::OsStrExt;
-                        match (
-                            CString::new(tmp_db.as_os_str().as_bytes()),
-                            CString::new(db_path.as_os_str().as_bytes()),
-                        ) {
-                            (Ok(c_src), Ok(c_dst)) => {
-                                #[cfg(target_os = "linux")]
-                                let rc = libc::syscall(
-                                    libc::SYS_renameat2,
-                                    libc::AT_FDCWD,
-                                    c_src.as_ptr(),
-                                    libc::AT_FDCWD,
-                                    c_dst.as_ptr(),
-                                    libc::RENAME_NOREPLACE,
-                                );
-                                #[cfg(not(target_os = "linux"))]
-                                let rc = libc::link(c_src.as_ptr(), c_dst.as_ptr());
-                                rc == 0
-                            }
-                            _ => false,
-                        }
-                    };
-                    #[cfg(not(unix))]
-                    let claimed = !db_path.exists() && fs::rename(&tmp_db, &db_path).is_ok();
-                    let _ = fs::remove_file(&tmp_db);
-                    db_warm = claimed
-                        || fs::metadata(&db_path)
-                            .map(|m| m.len() >= 4096)
-                            .unwrap_or(false);
-                    from_template = claimed;
+                let tmp = root.join(format!("state.db.init.{}", crate::pack::next_tmp_id()));
+                if fs::copy(&template_path, &tmp).is_ok() {
+                    let _ = fs::hard_link(&tmp, &db_path);
                 }
+                let _ = fs::remove_file(tmp);
             }
         }
         let conn = Connection::open(&db_path)
             .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
-        let _ = conn.set_db_config(
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
             true,
-        );
-        let _ = conn.busy_timeout(std::time::Duration::from_secs(30));
-
-        if db_warm {
-            conn.execute_batch(
-                "PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 30000; PRAGMA foreign_keys = ON;
-                 PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;",
-            )?;
-            if !from_template {
-                let uver: i64 = conn
-                    .query_row("PRAGMA user_version", [], |r| r.get(0))
-                    .unwrap_or(0);
-                if uver < 2 {
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 2;",
-                        WORKTREE_LEASES_DDL
-                    ))?;
-                }
-                if uver < 3 {
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 3;",
-                        KERNEL_REPLAYED_OLEANS_DDL
-                    ))?;
-                }
-                if uver < 4 {
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 4;",
-                        KERNEL_REPLAYED_OLEANS_AUTH_DDL
-                    ))?;
-                }
-                if uver < 7 {
-                    let _ = conn.execute("DELETE FROM file_stat_cache", []);
-                    let _ = conn.execute("DELETE FROM file_split_cache", []);
-                    conn.execute_batch(&format!(
-                        "{}\nPRAGMA user_version = 7;",
-                        KERNEL_AUDITED_OLEANS_AUTH_DDL
-                    ))?;
-                }
-                if uver < 8 {
-                    let _ = conn.execute("DELETE FROM file_stat_cache", []);
-                    let _ = conn.execute("DELETE FROM file_split_cache", []);
-                    let _ = conn.execute("DELETE FROM lake_env_cache", []);
-                    let _ = conn.execute("DELETE FROM inflight_leases", []);
-                    let _ = conn.execute("DELETE FROM attestations", []);
-                    let _ = conn.execute("DELETE FROM action_outputs", []);
-                    let _ = conn.execute("DELETE FROM actions", []);
-                    let _ = conn.execute("DELETE FROM kernel_replayed_oleans", []);
-                    let _ = conn.execute("DELETE FROM kernel_replayed_oleans_auth", []);
-                    let _ = conn.execute("DELETE FROM kernel_audited_oleans_auth", []);
-                    let _ = fs::remove_file(root.join("file_splits.sst"));
-                    crate::pack::purge_pre_epoch_locks_sidecars_durable(&root)?;
-                    conn.execute_batch("PRAGMA user_version = 8;")?;
-                }
+        )?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
+             PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;",
+        )?;
+        let version = || conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
+        if version()? < 8 {
+            if guard.is_none() {
+                guard = Some(lock_init()?);
             }
-        } else {
-            conn.execute_batch(&format!(
-                "PRAGMA busy_timeout = 30000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
-                 PRAGMA foreign_keys = ON; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;
-                 BEGIN;
+            let uver = version()?;
+            if uver < 8 {
+                Self::initialize_schema(&conn, root, uver)?;
+            }
+        }
+        drop(guard);
+        Ok(conn)
+    }
+
+    fn initialize_schema(conn: &Connection, root: &Path, uver: i64) -> Result<()> {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        let has_table = |name: &str| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        if uver == 0 && !has_table("actions")? {
+            let (template_path, uid) = template_shm_path();
+            let schema = format!(
+                "BEGIN IMMEDIATE;
                  CREATE TABLE IF NOT EXISTS meta_counters (name TEXT PRIMARY KEY, val INTEGER NOT NULL);
                  INSERT OR IGNORE INTO meta_counters (name, val) VALUES ('fencing_seq', 1), ('coalesced_waits', 0);
                  CREATE TABLE IF NOT EXISTS blobs (
@@ -998,6 +1047,7 @@ impl TurboStore {
                  {}
                  {}
                  {}
+                 {}
                  CREATE TABLE IF NOT EXISTS inflight_leases (
                      action_key TEXT PRIMARY KEY, fencing_token INTEGER NOT NULL, worker_pid INTEGER NOT NULL,
                      boot_id TEXT NOT NULL, started_at INTEGER NOT NULL, waiter_count INTEGER NOT NULL DEFAULT 1
@@ -1016,35 +1066,62 @@ impl TurboStore {
                      size_bytes INTEGER NOT NULL, split_key TEXT NOT NULL, updated_at INTEGER NOT NULL
                  );
                  PRAGMA user_version = 8;
-                 COMMIT;
-                 PRAGMA wal_checkpoint(TRUNCATE);",
+                 COMMIT;",
                 WORKTREE_LEASES_DDL,
                 KERNEL_REPLAYED_OLEANS_DDL,
                 KERNEL_REPLAYED_OLEANS_AUTH_DDL,
-                KERNEL_AUDITED_OLEANS_AUTH_DDL
-            ))?;
+                KERNEL_AUDITED_OLEANS_AUTH_DDL,
+                VERIFIED_IMPORT_CONES_DDL
+            );
+            conn.execute_batch(&schema)?;
             if !template_path.exists() {
-                if let Some(shm_base) = template_path.parent() {
-                    let tmp_tpl = shm_base.join(format!(
-                        "turbo_lean_tpl_tmp_{}_{}.db",
-                        uid,
-                        std::process::id()
-                    ));
-                    if fs::copy(&db_path, &tmp_tpl).is_ok() {
-                        let _ = fs::rename(&tmp_tpl, &template_path);
-                    }
+                let tmp = template_path.with_file_name(format!(
+                    "turbo_lean_tpl_tmp_{uid}_{}.db",
+                    crate::pack::next_tmp_id()
+                ));
+                let created = Connection::open(&tmp).and_then(|template| {
+                    template.execute_batch("PRAGMA journal_mode = WAL;")?;
+                    template.execute_batch(&schema)
+                });
+                if created.is_ok() {
+                    let _ = fs::rename(&tmp, &template_path);
+                }
+                let _ = fs::remove_file(tmp);
+            }
+        } else {
+            crate::pack::purge_pre_epoch_locks_sidecars_durable(root)?;
+            let tx = write_tx(conn)?;
+            for (since, ddl) in [
+                (2, WORKTREE_LEASES_DDL),
+                (3, KERNEL_REPLAYED_OLEANS_DDL),
+                (4, KERNEL_REPLAYED_OLEANS_AUTH_DDL),
+                (7, KERNEL_AUDITED_OLEANS_AUTH_DDL),
+            ] {
+                if uver < since {
+                    tx.execute_batch(ddl)?;
                 }
             }
+            for table in [
+                "file_stat_cache",
+                "file_split_cache",
+                "lake_env_cache",
+                "inflight_leases",
+                "attestations",
+                "action_outputs",
+                "actions",
+            ]
+            .into_iter()
+            .chain(REPLAY_AUTHORITY_TABLES)
+            {
+                if has_table(table)? {
+                    tx.execute(&format!("DELETE FROM {table}"), [])?;
+                }
+            }
+            let _ = fs::remove_file(root.join("file_splits.sst"));
+            tx.execute_batch("PRAGMA user_version = 8;")?;
+            tx.commit()?;
         }
-
-        let mut store = Self {
-            root,
-            conn,
-            inflight_staged_shards: std::cell::RefCell::new(None),
-        };
-        crate::pack::replay_pending_deferred_packs(&mut store)?;
-
-        Ok(store)
+        Ok(())
     }
 
     /// Compute the deterministic BLAKE3 cache key for `file_split_cache` from an existing
@@ -1445,7 +1522,7 @@ impl TurboStore {
     ) -> Result<()> {
         let env_json = serde_json::to_string(env_map)?;
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO lake_env_cache (project_key, env_json, updated_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(project_key) DO UPDATE SET
@@ -1457,12 +1534,8 @@ impl TurboStore {
     }
 
     pub fn blob_path(&self, blob_hash: &str) -> PathBuf {
-        let prefix = if blob_hash.len() >= 2 {
-            &blob_hash[0..2]
-        } else {
-            "00"
-        };
-        self.root.join("blobs").join(prefix).join(blob_hash)
+        if !canonical_digest(blob_hash) { return PathBuf::new(); }
+        self.root.join("blobs").join(&blob_hash[..2]).join(blob_hash)
     }
 
     /// Return a RAM-backed `tmpfs` staging directory (`/dev/shm/turbo-lean-staging-<uid>`) when available,
@@ -1591,7 +1664,7 @@ impl TurboStore {
         }
 
         if !hit_keys_in_order.is_empty() {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = write_tx(&self.conn)?;
             {
                 let mut upd_action = tx.prepare_cached(
                     "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
@@ -1653,7 +1726,7 @@ impl TurboStore {
             }
         }
         if !hits.is_empty() {
-            let tx = self.conn.unchecked_transaction()?;
+            let tx = write_tx(&self.conn)?;
             {
                 let mut upd = tx.prepare_cached(
                     "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
@@ -1807,8 +1880,10 @@ impl TurboStore {
              FROM actions a
              JOIN action_outputs ao ON ao.action_key = a.action_key
              JOIN blobs b ON b.blob_hash = ao.blob_hash
-             WHERE a.action_key = ?1 AND a.trust_domain = ?2 AND a.status = 'completed'
-               AND (?2 != 'trusted' OR b.trust_domain = 'trusted')
+             WHERE a.action_key = ?1
+               AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted'))
+               AND a.status = 'completed'
+               AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')
              ORDER BY ao.rel_path ASC",
         )?;
         let entries: Vec<BlobEntry> = stmt
@@ -1840,7 +1915,9 @@ impl TurboStore {
             .prepare_cached(
                 "SELECT duration_ms
                  FROM actions
-                 WHERE action_key = ?1 AND trust_domain = ?2 AND status = 'completed' AND kind = 'module_unit'",
+                 WHERE action_key = ?1
+                   AND (trust_domain = ?2 OR (?2 = 'local_unaudited' AND trust_domain = 'trusted'))
+                   AND status = 'completed' AND kind = 'module_unit'",
             )
             .and_then(|mut st| st.query_row(params![action_key, trust_domain], |r| r.get(0)).optional())
             .ok()
@@ -1858,8 +1935,10 @@ impl TurboStore {
              FROM actions a
              JOIN action_outputs ao ON ao.action_key = a.action_key
              JOIN blobs b ON b.blob_hash = ao.blob_hash
-             WHERE a.action_key = ?1 AND a.trust_domain = ?2 AND a.status = 'completed'
-               AND (?2 != 'trusted' OR b.trust_domain = 'trusted')
+             WHERE a.action_key = ?1
+               AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted'))
+               AND a.status = 'completed'
+               AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')
              ORDER BY ao.rel_path ASC",
         )?;
 
@@ -1889,7 +1968,7 @@ impl TurboStore {
             return Ok(None);
         }
 
-        if let Ok(tx) = self.conn.unchecked_transaction() {
+        if let Ok(tx) = write_tx(&self.conn) {
             if let Err(error) = tx.execute(
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                 params![action_key],
@@ -1928,7 +2007,7 @@ impl TurboStore {
             if let Ok(done_bytes) = fs::read(&done_path) {
                 if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                     if self.done_outputs_valid(action_key, trust_domain, &outputs) {
-                        if let Ok(tx) = self.conn.unchecked_transaction() {
+                        if let Ok(tx) = write_tx(&self.conn) {
                             if let Err(error) = tx.execute(
                                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                                 params![action_key],
@@ -2007,7 +2086,7 @@ impl TurboStore {
                     if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                         if self.done_outputs_valid(action_key, trust_domain, &outputs) {
                             if !counted_by_leader {
-                                if let Ok(tx) = self.conn.unchecked_transaction() {
+                                if let Ok(tx) = write_tx(&self.conn) {
                                     let _ = tx.execute(
                                         "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                                         params![action_key],
@@ -2107,7 +2186,7 @@ impl TurboStore {
         let (inode, size) = self.ensure_immutable_blob_on_disk(&hash, bytes)?;
         let now = now_unix();
 
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
              ON CONFLICT(blob_hash) DO UPDATE SET
@@ -2163,7 +2242,7 @@ impl TurboStore {
             });
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         {
             let mut ins_blob = tx.prepare_cached(
                 "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
@@ -2215,7 +2294,7 @@ impl TurboStore {
             }
         }
         let now = now_unix();
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         {
             let mut ins_blob = tx.prepare_cached(
                 "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
@@ -2287,7 +2366,7 @@ impl TurboStore {
     pub fn invalidate_action_for_reattestation(&self, action_key: &str) -> Result<()> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         self.remove_singleflight_markers(action_key);
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         tx.execute(
             "DELETE FROM action_outputs WHERE action_key = ?1",
             params![action_key],
@@ -2307,8 +2386,10 @@ impl TurboStore {
              FROM actions a
              JOIN action_outputs ao ON ao.action_key = a.action_key
              JOIN blobs b ON b.blob_hash = ao.blob_hash
-             WHERE a.action_key = ?1 AND a.trust_domain = ?2 AND a.status = 'completed'
-               AND (?2 != 'trusted' OR b.trust_domain = 'trusted')",
+             WHERE a.action_key = ?1
+               AND (a.trust_domain = ?2 OR (?2 = 'local_unaudited' AND a.trust_domain = 'trusted'))
+               AND a.status = 'completed'
+               AND (a.trust_domain != 'trusted' OR b.trust_domain = 'trusted')",
         )?;
         let hashes: Vec<String> = stmt
             .query_map(params![action_key, trust_domain], |row| row.get(0))?
@@ -2381,7 +2462,7 @@ impl TurboStore {
         if action_keys.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         {
             let mut upd = tx.prepare_cached(
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
@@ -2510,17 +2591,7 @@ impl TurboStore {
             let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL;");
             let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
         };
-        if let Err(e) = self
-            .conn
-            .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;")
-        {
-            restore_pragmas();
-            return Err(e.into());
-        }
-        if let Err(e) = self.conn.execute_batch("BEGIN IMMEDIATE;") {
-            restore_pragmas();
-            return Err(e.into());
-        }
+        begin_bulk_write(&self.conn)?;
         let res = (|| -> Result<()> {
             let end_fencing_token: i64 = {
                 let mut upd_seq = self.conn.prepare_cached(
@@ -2746,7 +2817,7 @@ impl TurboStore {
         let _ = self
             .conn
             .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         tx.execute(
             "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
             [],
@@ -2849,9 +2920,7 @@ impl TurboStore {
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
-        self.conn.execute_batch(
-            "PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF; BEGIN IMMEDIATE;",
-        )?;
+        begin_bulk_write(&self.conn)?;
         let mut act_updated = 0usize;
         let commit_res = (|| -> Result<()> {
             let fencing_token: i64 = {
@@ -2954,7 +3023,7 @@ impl TurboStore {
     ) -> Result<()> {
         let axioms_json = serde_json::to_string(axioms)?;
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(action_key, checker_name) DO UPDATE SET
@@ -3007,7 +3076,7 @@ impl TurboStore {
             toolchain_hash,
         );
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO kernel_replayed_oleans_auth (
                 artifact_digest, environment_digest, replay_version, toolchain_hash, module_name, replay_mac, verified_at
              )
@@ -3038,6 +3107,78 @@ impl TurboStore {
         }
         let key_path = self.root.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME);
         read_verified_replay_hmac_key_file(&key_path, disallowed_roots)
+    }
+
+    /// Whether this store attests that every module of the imported `.olean` cone `cone_digest`
+    /// (see `ReplayLookupBatchCache::import_cone_digest`) had a valid replay or audit authority row.
+    /// The row's MAC is keyed by the replay HMAC key and bound to the build epoch like the row MACs.
+    pub(crate) fn has_verified_import_cone(
+        &self,
+        key: &[u8; 32],
+        cone_digest: &str,
+        toolchain_hash: &str,
+    ) -> bool {
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT cone_mac, verified_at FROM verified_import_cones
+             WHERE cone_digest = ?1 AND toolchain_hash = ?2",
+        ) else {
+            return false;
+        };
+        let Ok((stored_mac, verified_at)) = stmt
+            .query_row(params![cone_digest, toolchain_hash], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+        else {
+            return false;
+        };
+        let expected_mac = compute_import_cone_mac(key, cone_digest, toolchain_hash);
+        let valid = stored_mac.len() == expected_mac.len()
+            && stored_mac
+                .as_bytes()
+                .iter()
+                .zip(expected_mac.as_bytes().iter())
+                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
+                == 0;
+        let now = now_unix();
+        if valid && verified_at < now - 3600 {
+            // Keep hot cones out of the cap's eviction order; best effort (read-only stores).
+            let _ = self.upsert(
+                "UPDATE verified_import_cones SET verified_at = ?3
+                 WHERE cone_digest = ?1 AND toolchain_hash = ?2",
+                params![cone_digest, toolchain_hash, now],
+            );
+        }
+        valid
+    }
+
+    /// Record a verified import cone, keeping only the most recent `VERIFIED_IMPORT_CONES_CAP`.
+    pub(crate) fn record_verified_import_cone(
+        &self,
+        key: &[u8; 32],
+        cone_digest: &str,
+        toolchain_hash: &str,
+    ) -> Result<()> {
+        sqlite_busy_retry(|| Ok(self.conn.execute_batch(VERIFIED_IMPORT_CONES_DDL)?))?;
+        self.upsert(
+            "INSERT INTO verified_import_cones (cone_digest, toolchain_hash, cone_mac, verified_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cone_digest, toolchain_hash) DO UPDATE SET
+                cone_mac = excluded.cone_mac,
+                verified_at = excluded.verified_at",
+            params![
+                cone_digest,
+                toolchain_hash,
+                compute_import_cone_mac(key, cone_digest, toolchain_hash),
+                now_unix()
+            ],
+        )?;
+        self.upsert(
+            "DELETE FROM verified_import_cones WHERE rowid NOT IN (
+                SELECT rowid FROM verified_import_cones ORDER BY verified_at DESC, rowid DESC LIMIT ?1
+             )",
+            params![VERIFIED_IMPORT_CONES_CAP],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn has_kernel_replayed_olean_with_key(
@@ -3143,7 +3284,7 @@ impl TurboStore {
             policy_digest,
         );
         let now = now_unix();
-        self.conn.execute(
+        self.upsert(
             "INSERT INTO kernel_audited_oleans_auth (
                 artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest, module_name, audit_mac, verified_at
              )
@@ -3313,7 +3454,7 @@ impl TurboStore {
             return Ok(0);
         };
         let now = now_unix();
-        let tx = self.conn.transaction()?;
+        let tx = write_tx(&self.conn)?;
         let mut installed = 0usize;
         {
             let mut ins = tx.prepare_cached(
@@ -3421,7 +3562,7 @@ impl TurboStore {
         let _ = self
             .conn
             .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
 
         tx.execute(
             "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
@@ -3577,12 +3718,12 @@ impl TurboStore {
         project_name: &str,
         outputs: &[BlobEntry],
     ) -> Result<usize> {
+        anyhow::ensure!(outputs.iter().all(|out| out.rel_path.starts_with("thm:") || canonical_digest(&out.blob_hash)), "Invalid CAS digest");
         if crate::lake_build::worktree_auto_link_disabled(worktree_root) {
             return reuse_worktree_outputs(worktree_root, outputs);
         }
-        let canon_root = worktree_root
-            .canonicalize()
-            .unwrap_or_else(|_| worktree_root.to_path_buf());
+        let (canon_root, root_fd) = anchor_worktree(worktree_root)?;
+        let pinned = root_fd.metadata()?;
         let root_str = canon_root.to_string_lossy().to_string();
         let wt_id = blake3::hash(root_str.as_bytes()).to_hex().to_string();
         let now = now_unix();
@@ -3625,116 +3766,115 @@ impl TurboStore {
             }
         }
 
-        let mut created_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        use crate::materialize_plan::{
+            is_safe_rel_path, propose_verified_plan, ArtifactReq, ExistingArtifact,
+            HardlinkAndSkipVerifiedPlanner, MaterializeMode,
+        };
+        let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
+        let cached_or_fd_digest = |p: &Path, f: &mut File, meta: &fs::Metadata, expected_len: u64| -> Option<String> {
+            let sig = crate::zygote::OleanFileStatSig::from_meta(meta);
+            crate::module_builder::lookup_cached_artifact_file_hash(p, sig, false, allow_shm)
+                .map(|h| blake3::Hash::from(h.blake3).to_hex().to_string())
+                .or_else(|| verify_fd_digest(f, None, Some(expected_len)).ok())
+        };
+        let dest_policy_ok = |dst_in_lake_build: bool, is_exe_bin: bool, hash: &str, sm: Option<&fs::Metadata>, dm: &fs::Metadata| -> bool {
+            if dst_in_lake_build {
+                let same_ino = sm.is_some_and(|s| s.dev() == dm.dev() && s.ino() == dm.ino());
+                let required = if is_exe_bin { 0o700 } else { 0o200 };
+                !same_ino && dm.nlink() == 1 && dm.mode() & required == required
+                    && (!is_exe_bin || dm.uid() == unsafe { libc::geteuid() })
+            } else if let Some(s) = sm {
+                let dst_owned = is_exclusively_created_immutable_cas_inode(dm, hash);
+                dst_owned && ((s.dev() == dm.dev() && s.ino() == dm.ino()
+                    && is_exclusively_created_immutable_cas_inode(s, hash))
+                    || s.dev() != dm.dev())
+            } else { false }
+        };
+        let mut reqs = Vec::with_capacity(outputs.len());
+        let mut existing = Vec::new();
+        let mut out_by_dest: std::collections::HashMap<&str, (&BlobEntry, PathBuf, bool, bool)> =
+            std::collections::HashMap::with_capacity(outputs.len());
+        for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
+            let safe = is_safe_rel_path(&out.rel_path);
+            let dst = if safe { canon_root.join(&out.rel_path) } else { PathBuf::new() };
+            let is_exe_bin = safe && (matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
+                || is_lake_build_bin_executable_path(&dst));
+            let dst_in_lake_build = safe && (is_exe_bin || is_non_package_lake_build_path(&dst));
+            let src = self.blob_path(&out.blob_hash);
+            let src_meta = open_regular_nofollow(&src).ok().map(|(_, m)| m);
+            let parent_open = if safe {
+                open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false).ok()
+            } else { None };
+            let dst_dev = parent_open.as_ref().and_then(|(d, _)| d.metadata().ok()).map(|m| m.dev())
+                .unwrap_or(pinned.dev());
+            let same_fs = safe && src_meta.as_ref().is_some_and(|sm|
+                dst_dev == sm.dev() && sm.mode() & 0o777 == 0o444);
+            reqs.push(ArtifactReq {
+                dest: out.rel_path.clone(), expected_digest: out.blob_hash.clone(), required: true,
+                expected_size: out.size_bytes,
+                require_detached: !safe || is_mutable_sidecar_dest(&dst, is_exe_bin),
+                same_fs_hardlink_ok: same_fs,
+            });
+            if !safe { continue; }
+            if let Some(Ok((mut dst_f, dm))) = parent_open.as_ref().map(|(d, leaf)| open_regular_at_nofollow(d.as_raw_fd(), leaf)) {
+                let policy_compatible = dest_policy_ok(dst_in_lake_build, is_exe_bin, &out.blob_hash, src_meta.as_ref(), &dm);
+                let verified_digest = if policy_compatible && dm.len() == out.size_bytes {
+                    if !dst_in_lake_build && src_meta.as_ref().is_some_and(|s| s.dev() == dm.dev() && s.ino() == dm.ino()) {
+                        Some(out.blob_hash.clone())
+                    } else {
+                        cached_or_fd_digest(&dst, &mut dst_f, &dm, out.size_bytes)
+                    }
+                } else { None };
+                existing.push(ExistingArtifact {
+                    dest: out.rel_path.clone(), size_bytes: dm.len(), verified_digest, policy_compatible,
+                });
+            }
+            out_by_dest.insert(out.rel_path.as_str(), (out, dst, is_exe_bin, dst_in_lake_build));
+        }
+        let plan = propose_verified_plan(&HardlinkAndSkipVerifiedPlanner, &reqs, &existing)?;
+
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_MATERIALIZE_PLAN_EXEC_HOOK.with(|h| h.borrow().clone()) {
+            hook(&canon_root);
+        }
+
+        check_root_identity(&canon_root, &pinned)?;
         let mut linked = 0usize;
         let mut db_updates: Vec<(&str, &str, &'static str)> = Vec::new();
-
-        for out in outputs {
-            if out.rel_path.starts_with("thm:") {
-                continue;
-            }
-            let dst = canon_root.join(&out.rel_path);
-            let is_exe_bin = matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
-                || is_lake_build_bin_executable_path(&dst);
-            // Mutable sidecars (every root `.lake/build/` path) are byte-copied, so an already
-            // uncompressed CAS blob must not be rewritten in place just to seal a hardlink inode.
+        for op in &plan {
+            let &(out, ref dst, is_exe_bin, dst_in_lake_build) = out_by_dest
+                .get(op.dest.as_str()).ok_or_else(|| anyhow::anyhow!("Validated op `{}` missing", op.dest))?;
             let src = self.ensure_blob_uncompressed_with_promote(
-                &out.blob_hash,
-                !is_mutable_sidecar_dest(&dst, is_exe_bin),
-            )?;
-            if !matches!(
-                probe_blob_digest(&src, &out.blob_hash, out.size_bytes),
-                BlobDisk::Intact
-            ) {
-                #[cfg(unix)]
-                unseal_cas_inode_at_path(&src);
-                let _ = fs::remove_file(&src);
-                anyhow::bail!(
-                    "CAS blob {} is missing or torn; refusing to link",
-                    out.blob_hash
-                );
-            }
-            let dst_in_lake_build = is_exe_bin || is_non_package_lake_build_path(&dst);
-
-            let already_valid_in_place = if dst_in_lake_build {
-                match (fs::symlink_metadata(&src), fs::symlink_metadata(&dst)) {
-                    (Ok(src_meta), Ok(dst_meta)) if src_meta.is_file() && dst_meta.is_file() => {
-                        let same_ino =
-                            src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino();
-                        let exec_ok = !is_exe_bin || (dst_meta.permissions().mode() & 0o111) != 0;
-                        !same_ino
-                            && dst_meta.nlink() == 1
-                            && (dst_meta.permissions().mode() & 0o200) != 0
-                            && exec_ok
-                            && src_meta.len() == dst_meta.len()
-                            && existing_map.get(&out.rel_path) == Some(&out.blob_hash)
-                            && read_regular_nofollow(&dst).is_some_and(|(b, _)| {
-                                b.len() as u64 == out.size_bytes
-                                    && blake3::hash(&b).to_hex().as_str() == out.blob_hash
-                            })
+                &op.source_digest, op.mode == MaterializeMode::Hardlink)?;
+            let mode = if op.mode == MaterializeMode::SkipExistingVerified {
+                let src_meta = verify_cas_source_or_evict_torn(&src, &op.source_digest, out.size_bytes)?;
+                let skip_ok = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false)
+                        .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
+                        .is_ok_and(|(mut dst_f, dm)| {
+                            dest_policy_ok(dst_in_lake_build, is_exe_bin, &out.blob_hash, Some(&src_meta), &dm)
+                                && dm.len() == out.size_bytes
+                                && verify_fd_digest(&mut dst_f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok()
+                        });
+                if skip_ok {
+                    if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
+                        db_updates.push((&out.rel_path, &out.blob_hash, if dst_in_lake_build { "copy" } else { "hardlink" }));
                     }
-                    _ => false,
+                    linked += 1;
+                    continue;
                 }
-            } else {
-                match (open_regular_nofollow(&src), open_regular_nofollow(&dst)) {
-                    (Ok((_src_f, src_meta)), Ok((mut dst_f, dst_meta))) => {
-                        let dst_owned =
-                            is_exclusively_created_immutable_cas_inode(&dst_meta, &out.blob_hash);
-                        (src_meta.dev() == dst_meta.dev()
-                            && src_meta.ino() == dst_meta.ino()
-                            && dst_owned
-                            && is_exclusively_created_immutable_cas_inode(
-                                &src_meta,
-                                &out.blob_hash,
-                            ))
-                            || (src_meta.dev() != dst_meta.dev()
-                                && dst_owned
-                                && src_meta.len() == dst_meta.len()
-                                && {
-                                    let mut b = Vec::with_capacity(
-                                        dst_meta.len().min(64 * 1024 * 1024) as usize,
-                                    );
-                                    dst_f.read_to_end(&mut b).is_ok()
-                                        && b.len() as u64 == out.size_bytes
-                                        && blake3::hash(&b).to_hex().as_str() == out.blob_hash
-                                })
-                    }
-                    _ => false,
+                // The skip witness expired. A detached copy is always admissible.
+                MaterializeMode::Copy
+            } else { op.mode };
+            let (parent_fd, leaf_c) = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, true)
+                .with_context(|| format!("Refusing symlinked or invalid parent for `{}`", out.rel_path))?;
+            let mode = match install_blob_in_dir_checked(&src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin, Some(mode)) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = verify_cas_source_or_evict_torn(&src, &out.blob_hash, out.size_bytes);
+                    return Err(e);
                 }
             };
-
-            if already_valid_in_place {
-                if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
-                    db_updates.push((
-                        &out.rel_path,
-                        &out.blob_hash,
-                        if dst_in_lake_build {
-                            "copy"
-                        } else {
-                            "hardlink"
-                        },
-                    ));
-                }
-                linked += 1;
-                continue;
-            }
-
-            if let Some(parent) = dst.parent() {
-                if created_dirs.insert(parent.to_path_buf()) {
-                    fs::create_dir_all(parent)?;
-                }
-            }
-
-            let mode = install_verified_blob_to_path_with_kind(
-                &src,
-                &dst,
-                &out.blob_hash,
-                out.size_bytes,
-                is_exe_bin,
-            )?;
-            if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
-                db_updates.push((&out.rel_path, &out.blob_hash, mode));
-            }
+            db_updates.push((&out.rel_path, &out.blob_hash, mode));
             linked += 1;
         }
 
@@ -3753,22 +3893,24 @@ impl TurboStore {
             }) else {
                 continue;
             };
+            let unlink_rel = |rel: &str| {
+                ignore_missing(open_rel_parent_dir_nofollow(&root_fd, rel, false)
+                    .and_then(|(dir, leaf)| unlinkat_in_dir(&dir, &leaf)))
+            };
             for suffix in ["ltar", "ltar.hash", "bc", "bc.hash"] {
                 let ir_rel = format!("{prefix}/ir/{rel_no_ext}.{suffix}");
-                if !output_rel_paths.contains(ir_rel.as_str()) {
-                    let _ = fs::remove_file(canon_root.join(&ir_rel));
-                }
+                if !output_rel_paths.contains(ir_rel.as_str()) { unlink_rel(&ir_rel)?; }
             }
             let c_rel = format!("{prefix}/ir/{rel_no_ext}.c");
             if !output_rel_paths.contains(c_rel.as_str()) {
-                let trace_dst = canon_root.join(&out.rel_path);
-                let trace_outputs_null = fs::read(&trace_dst)
-                    .ok()
+                let trace_outputs_null = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false).ok()
+                    .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf).ok())
+                    .and_then(|(mut f, _)| { let mut b = Vec::new(); f.read_to_end(&mut b).ok().map(|_| b) })
                     .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                     .is_some_and(|tv| tv.get("outputs") == Some(&serde_json::Value::Null));
                 if trace_outputs_null {
-                    let _ = fs::remove_file(canon_root.join(&c_rel));
-                    let _ = fs::remove_file(canon_root.join(format!("{c_rel}.hash")));
+                    unlink_rel(&c_rel)?;
+                    unlink_rel(&format!("{c_rel}.hash"))?;
                 }
             }
         }
@@ -3777,7 +3919,7 @@ impl TurboStore {
             return Ok(linked);
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         record_worktree_outputs_and_supersede(&tx, &wt_id, &root_str, project_name, now, outputs)?;
         if !db_updates.is_empty() {
             let mut ins_inst = tx.prepare_cached(
@@ -3832,7 +3974,13 @@ impl TurboStore {
         let src = self.blob_path(blob_hash);
         let mut f = match open_regular_nofollow(&src) {
             Ok((file, _)) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(src),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && canonical_digest(blob_hash) => {
+                let raw = crate::pack::recover_packed_blob(self, blob_hash)
+                    .with_context(|| format!("CAS blob {blob_hash} is missing"))?;
+                let _guard = acquire_cas_publication_guard(&self.root)?;
+                write_blob_atomic(&self.root, &src, blob_hash, &raw, false)?;
+                return Ok(src);
+            }
             Err(e) => {
                 anyhow::bail!(
                     "CAS blob {} at {} is not a regular file: {}",
@@ -3850,6 +3998,9 @@ impl TurboStore {
             let mut compressed = magic.to_vec();
             f.read_to_end(&mut compressed)?;
             drop(f);
+            if blake3::hash(&compressed).to_hex().as_str() == blob_hash {
+                return Ok(src);
+            }
             let Some(raw) = decompress_tlz1(&compressed)
                 .filter(|b| blake3::hash(b).to_hex().as_str() == blob_hash)
             else {
@@ -3922,24 +4073,10 @@ impl TurboStore {
             )
             .optional()?;
         let len = match recorded {
-            Some(sz) => matches!(
-                probe_blob_digest(src, blob_hash, sz.max(0) as u64),
-                BlobDisk::Intact
-            )
-            .then_some(sz.max(0) as u64),
-            None => read_cas_blob_verified(src, blob_hash, None).map(|b| b.len() as u64),
+            Some(sz) => u64::try_from(sz)?,
+            None => open_regular_nofollow(src)?.1.len(),
         };
-        let Some(len) = len else {
-            if fs::symlink_metadata(src).is_ok_and(|m| m.is_file()) {
-                #[cfg(unix)]
-                unseal_cas_inode_at_path(src);
-                let _ = fs::remove_file(src);
-            }
-            anyhow::bail!(
-                "CAS blob {} is missing or torn; refusing to link",
-                blob_hash
-            );
-        };
+        verify_cas_source_or_evict_torn(src, blob_hash, len)?;
         Ok(len)
     }
 
@@ -3948,9 +4085,6 @@ impl TurboStore {
     pub fn restore_blob_to_path(&self, blob_hash: &str, dest_path: &Path) -> Result<&'static str> {
         let src = self.ensure_blob_uncompressed(blob_hash)?;
         let len = self.verify_blob_before_link(blob_hash, &src)?;
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         install_verified_blob_to_path(&src, dest_path, blob_hash, len)
     }
 
@@ -3968,7 +4102,7 @@ impl TurboStore {
         let now = now_unix();
         let pid = std::process::id() as i64;
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = write_tx(&self.conn)?;
         tx.execute(
             "INSERT INTO worktree_leases (worktree_id, worktree_path, pid, head_commit, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -5064,7 +5198,7 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
         "untrusted"
     };
     let now = now_unix();
-    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF; BEGIN IMMEDIATE;")?;
+    begin_bulk_write(conn)?;
     let res = (|| -> Result<(usize, usize)> {
         let mut ins_blob = conn.prepare_cached(
             "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
@@ -5195,7 +5329,7 @@ pub fn batch_put_file_splits(
         return Ok(());
     }
     let now = now_unix();
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO file_split_cache (file_hash, split_json, hygiene_issues_json, updated_at) VALUES (?1, ?2, ?3, ?4)
@@ -5269,7 +5403,7 @@ pub fn batch_put_file_stats(
         return Ok(());
     }
     let now = now_unix();
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO file_stat_cache (path_key, mtime_sec, mtime_nsec, size_bytes, split_key, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -5362,37 +5496,37 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 /// Allocate a unique staging file `<dir>/<stem>.<pid>.<seq>.<nanos>.tmp` with `O_CREAT | O_EXCL`
 /// (`create_new(true)`), retrying up to 8 times if a crashed predecessor with a recycled PID left
 /// a colliding filename on disk.
-fn open_unique_staging_file(dir: &Path, stem: &str, mode: u32) -> std::io::Result<(File, PathBuf)> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn open_unique_staging_file_at(dir_fd: libc::c_int, stem: &str, mode: u32) -> std::io::Result<(File, std::ffi::CString)> {
+    use std::os::unix::io::FromRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     for _attempt in 0..8u64 {
         let nanos = next_staging_nanos();
         #[cfg(test)]
-        let seq = if STAGING_NANOS_HOOK.with(|h| h.borrow().is_some()) {
-            _attempt
-        } else {
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        };
+        let seq = if STAGING_NANOS_HOOK.with(|h| h.borrow().is_some()) { _attempt } else { SEQ.fetch_add(1, Ordering::Relaxed) };
         #[cfg(not(test))]
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("{stem}.{}.{seq}.{nanos}.tmp", std::process::id()));
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&path)
-        {
-            Ok(file) => return Ok((file, path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
+        let name = std::ffi::CString::new(format!("{stem}.{}.{seq}.{nanos}.tmp", std::process::id()))
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in staging name"))?;
+        let fd = unsafe {
+            libc::openat(dir_fd, name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode as libc::c_uint)
+        };
+        if fd >= 0 {
+            return Ok((unsafe { File::from_raw_fd(fd) }, name));
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate a unique staging file",
-    ))
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate a unique staging file"))
+}
+
+fn open_unique_staging_file(dir: &Path, stem: &str, mode: u32) -> std::io::Result<(File, PathBuf)> {
+    use std::os::unix::io::AsRawFd;
+    let dfd = open_dir_fd(dir, false)?;
+    let (file, name) = open_unique_staging_file_at(dfd.as_raw_fd(), stem, mode)?;
+    Ok((file, dir.join(name.to_string_lossy().as_ref())))
 }
 
 /// Stage into a unique temporary file `<stage_dir>/<stem>.<pid>.<seq>.<nanos>.tmp`, populate it via
@@ -5510,6 +5644,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK: std::cell::RefCell<Option<BeforeBlobInstallHook>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_MATERIALIZE_PLAN_EXEC_HOOK: std::cell::RefCell<Option<std::sync::Arc<dyn Fn(&Path) + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_before_materialize_exec_hook(hook: Option<std::sync::Arc<dyn Fn(&Path) + Send + Sync>>) {
+    BEFORE_MATERIALIZE_PLAN_EXEC_HOOK.with(|h| *h.borrow_mut() = hook);
 }
 
 #[cfg(test)]
@@ -5532,29 +5673,126 @@ pub(crate) fn clear_after_blob_verify_before_rename_hook() {
     AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
 }
 
+fn open_dir_fd(dir: &Path, nofollow: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    OpenOptions::new().read(true).custom_flags(flags).open(dir)
+}
+
+fn check_root_identity(path: &Path, pinned: &fs::Metadata) -> std::io::Result<()> {
+    let current = fs::symlink_metadata(path)?;
+    if !current.is_dir() || (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
+        return Err(std::io::Error::other("worktree root replaced"));
+    }
+    Ok(())
+}
+
+// Resolve an existing workspace alias once. Create only missing components relative
+// to the pinned ancestor, never by following the root pathname a second time.
+fn anchor_worktree(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    match open_dir_fd(path, false) {
+        Ok(fd) => {
+            let root = path.canonicalize()?;
+            check_root_identity(&root, &fd.metadata()?)?;
+            Ok((root, fd))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(name) = path.file_name() else { return Err(e) };
+            let (base, parent) = anchor_worktree(path.parent().unwrap())?;
+            let dir = child_directory(&parent, name, true)?;
+            Ok((base.join(name), dir))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn child_directory(parent: &File, name: &std::ffi::OsStr, create: bool) -> std::io::Result<File> {
+    use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
+    let name = std::ffi::CString::new(name.as_bytes())?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let open = || unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    let mut fd = open();
+    if fd < 0 && create && std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::AlreadyExists { return Err(err); }
+        }
+        fd = open();
+    }
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+type ArtifactParent = (File, std::ffi::CString);
+
+fn artifact_parent(path: &Path) -> std::io::Result<ArtifactParent> {
+    use std::os::unix::ffi::OsStrExt;
+    let leaf = path.file_name().ok_or_else(|| std::io::Error::other("missing artifact name"))?;
+    let parent = path.parent().unwrap();
+    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+    let dir = anchor_worktree(parent)?.1;
+    Ok((dir, std::ffi::CString::new(leaf.as_bytes())?))
+}
+
+fn module_parent(root: &Path, path: &Path) -> std::io::Result<ArtifactParent> {
+    let rel = path.strip_prefix(root).ok().and_then(Path::to_str)
+        .ok_or_else(|| std::io::Error::other("artifact outside package root"))?;
+    open_rel_parent_dir_nofollow(&open_dir_fd(&root.canonicalize()?, true)?, rel, false)
+}
+
+fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+pub(crate) fn remove_artifact(root: &Path, path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    ignore_missing(module_parent(root, path).and_then(|(dir, leaf)| unlinkat_in_dir(&dir, &leaf)))
+        .with_context(|| format!("removing module artifact {}", path.display()))
+}
+
+pub(crate) fn refresh_artifact(root: &Path, path: &Path, threshold: SystemTime) -> Result<()> {
+    let (dir, leaf) = module_parent(root, path)?;
+    let (file, meta) = open_regular_at_nofollow(dir.as_raw_fd(), &leaf)?;
+    if meta.nlink() == 1 && meta.modified()? < threshold { file.set_modified(SystemTime::now())?; }
+    Ok(())
+}
+
+fn open_rel_parent_dir_nofollow(root_fd: &File, rel_path: &str, create: bool) -> std::io::Result<ArtifactParent> {
+    if !crate::materialize_plan::is_safe_rel_path(rel_path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unsafe relative path"));
+    }
+    let mut segs = rel_path.split('/');
+    let leaf = std::ffi::CString::new(segs.next_back().unwrap())?;
+    let mut cur = root_fd.try_clone()?;
+    for seg in segs {
+        cur = child_directory(&cur, seg.as_ref(), create)?;
+    }
+    Ok((cur, leaf))
+}
+
+fn open_regular_at_nofollow(dir_fd: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<(File, fs::Metadata)> {
+    use std::os::unix::io::FromRawFd;
+    let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let f = unsafe { File::from_raw_fd(fd) };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "opened descriptor is not a regular file"));
+    }
+    Ok((f, meta))
+}
+
 /// Open `path` without following symlinks (`O_NOFOLLOW`) and verify the opened descriptor is a
 /// regular file (`S_ISREG` / `meta.is_file()`).
 pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let sym = fs::symlink_metadata(path)?;
-    if sym.file_type().is_symlink() || !sym.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    let meta = f.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} opened descriptor is not a regular file", path.display()),
-        ));
-    }
-    Ok((f, meta))
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    open_regular_at_nofollow(libc::AT_FDCWD, &c)
 }
 
 /// Read all bytes from `path` only if it resolves directly (`O_NOFOLLOW`) to a regular file.
@@ -5565,34 +5803,75 @@ pub(crate) fn read_regular_nofollow(path: &Path) -> Option<(Vec<u8>, fs::Metadat
     Some((buf, meta))
 }
 
+fn verify_fd_digest(f: &mut File, expected_hash: Option<&str>, expected_len: Option<u64>) -> std::io::Result<String> {
+    let mut h = blake3::Hasher::new();
+    let n = std::io::copy(f, &mut h)?;
+    if expected_len.is_some_and(|exp| n != exp) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "length mismatch"));
+    }
+    let dig = h.finalize().to_hex().to_string();
+    if expected_hash.is_some_and(|eh| dig != eh) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "digest mismatch"));
+    }
+    Ok(dig)
+}
+
+fn verified_cold_length(file: &mut File, expected_hash: &str) -> std::io::Result<Option<u64>> {
+    use std::io::Seek;
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut bytes)?;
+    Ok(decompress_tlz1(&bytes)
+        .filter(|raw| blake3::hash(raw).to_hex().as_str() == expected_hash)
+        .map(|raw| raw.len() as u64))
+}
+
+fn verify_cas_source_or_evict_torn(src: &Path, expected_hash: &str, expected_len: u64) -> Result<fs::Metadata> {
+    let (mut f, meta) = open_regular_nofollow(src)
+        .with_context(|| format!("CAS blob {expected_hash} is missing or symlinked; refusing to link"))?;
+    // A manifest controls the length claim, never the lifetime of a valid shared blob.
+    if verify_fd_digest(&mut f, None, None)? == expected_hash {
+        anyhow::ensure!(meta.len() == expected_len, "CAS manifest size mismatch for {expected_hash}");
+        return Ok(meta);
+    }
+    // A concurrent cold rewrite may have replaced the raw body.
+    if meta.len() >= 12 {
+        if let Some(len) = verified_cold_length(&mut f, expected_hash)? {
+            anyhow::ensure!(len == expected_len, "CAS manifest size mismatch for {expected_hash}");
+            return Ok(meta);
+        }
+    }
+    // Keep the descriptor pinned until unlink so the inode number cannot be reused.
+    let (dev, ino) = (meta.dev(), meta.ino());
+    if fs::symlink_metadata(src).is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
+        unseal_cas_inode(dev, ino);
+        let _ = fs::remove_file(src);
+    }
+    anyhow::bail!("CAS blob {expected_hash} is missing or torn; refusing to link")
+}
+
+fn link_regular_nofollow_at(src: &Path, dst_dir_fd: libc::c_int, dst_c: &std::ffi::CStr) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    open_regular_nofollow(src)?;
+    let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in source path"))?;
+    if unsafe { libc::linkat(libc::AT_FDCWD, src_c.as_ptr(), dst_dir_fd, dst_c.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Create a hardlink at `dst` to `src` without following symlinks (`linkat(..., 0)`), rejecting
 /// non-regular source inodes.
 pub(crate) fn link_regular_nofollow(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    let (_, meta) = open_regular_nofollow(src)?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "refusing to hardlink non-regular source",
-        ));
-    }
-    let src_c = CString::new(src.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in source path")
-    })?;
-    let dst_c = CString::new(dst.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in dest path")
-    })?;
-    if unsafe {
-        libc::linkat(
-            libc::AT_FDCWD,
-            src_c.as_ptr(),
-            libc::AT_FDCWD,
-            dst_c.as_ptr(),
-            0,
-        )
-    } != 0
-    {
+    let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in dest path"))?;
+    link_regular_nofollow_at(src, libc::AT_FDCWD, &dst_c)
+}
+
+fn unlinkat_in_dir(dir_fd: &File, name: &std::ffi::CStr) -> std::io::Result<()> {
+    if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -6544,22 +6823,6 @@ pub(crate) fn install_verified_blob_to_path(
     install_blob_to_path_checked(src, dst, Some(expected_hash), Some(expected_len), false)
 }
 
-pub(crate) fn install_verified_blob_to_path_with_kind(
-    src: &Path,
-    dst: &Path,
-    expected_hash: &str,
-    expected_len: u64,
-    force_executable: bool,
-) -> Result<&'static str> {
-    install_blob_to_path_checked(
-        src,
-        dst,
-        Some(expected_hash),
-        Some(expected_len),
-        force_executable,
-    )
-}
-
 #[cfg(test)]
 pub(crate) fn try_reflink_or_hardlink(
     src: &Path,
@@ -6588,254 +6851,156 @@ fn install_blob_to_path_checked(
     expected_len: Option<u64>,
     force_executable: bool,
 ) -> Result<&'static str> {
+    let (parent_fd, leaf_c) = artifact_parent(dst)?;
+    install_blob_in_dir_checked(src, &parent_fd, &leaf_c, dst, expected_hash, expected_len, force_executable, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_blob_in_dir_checked(
+    src: &Path,
+    parent_fd: &File,
+    leaf_c: &std::ffi::CStr,
+    dst: &Path,
+    expected_hash: Option<&str>,
+    expected_len: Option<u64>,
+    force_executable: bool,
+    requested: Option<crate::materialize_plan::MaterializeMode>,
+) -> Result<&'static str> {
+    use crate::materialize_plan::MaterializeMode;
     #[cfg(test)]
     if let Some(hook) = BEFORE_BLOB_INSTALL_HOOK.with(|h| h.borrow().clone()) {
         hook(src, dst);
     }
-    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-    let fname = dst
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "artifact".to_string());
-    let stem = format!(".{}.tl_tmp", fname);
     let is_exe_bin = force_executable || is_lake_build_bin_executable_path(dst);
-    let is_mutable_sidecar = is_mutable_sidecar_dest(dst, is_exe_bin);
-
-    let verify_bytes = |bytes: &[u8]| -> Result<()> {
-        if expected_len.is_some_and(|n| bytes.len() as u64 != n) {
-            anyhow::bail!("CAS blob changed while linking into {}", dst.display());
+    let detached = is_mutable_sidecar_dest(dst, is_exe_bin);
+    anyhow::ensure!(requested != Some(MaterializeMode::SkipExistingVerified), "skip requires revalidation");
+    let parent = parent_fd.as_raw_fd();
+    let nanos = next_staging_nanos();
+    let mut attempt = 0u32;
+    let (name, dir) = loop {
+        let name = format!(".tl_tmp.{}.{nanos}.{attempt}", std::process::id());
+        let dir = std::ffi::CString::new(name.as_str())?;
+        if unsafe { libc::mkdirat(parent, dir.as_ptr(), 0o700) } == 0 { break (name, dir); }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::AlreadyExists || attempt >= 63 {
+            return Err(err.into());
         }
-        if expected_hash.is_some_and(|h| blake3::hash(bytes).to_hex().as_str() != h) {
-            anyhow::bail!(
-                "CAS blob digest mismatch while installing into {}",
-                dst.display()
-            );
-        }
-        Ok(())
+        attempt += 1;
     };
-
-    if is_mutable_sidecar {
-        let perm_mode = if is_exe_bin { 0o755 } else { 0o644 };
-        let (src_bytes, src_file) = {
-            let (mut f, meta) = open_regular_nofollow(src)
-                .with_context(|| format!("CAS source {} is not a regular file", src.display()))?;
-            let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-            f.read_to_end(&mut b)?;
-            verify_bytes(&b)?;
-            (b, f)
+    let install = || -> Result<&'static str> {
+        let (stage, link) = open_rel_parent_dir_nofollow(parent_fd, &format!("{name}/link"), false)?;
+        let meta = stage.metadata()?;
+        anyhow::ensure!(meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o777 == 0o700, "unsafe staging directory");
+        let stage_fd = stage.as_raw_fd();
+        let publish = |file: &File, tmp: &std::ffi::CStr, digest: &str| -> Result<()> {
+            #[cfg(test)]
+            if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) {
+                hook(src, dst);
+            }
+            let verified = file.metadata()?;
+            let (mut staged, actual) = open_regular_at_nofollow(stage_fd, tmp)?;
+            anyhow::ensure!((actual.dev(), actual.ino()) == (verified.dev(), verified.ino()),
+                "artifact replaced during publication");
+            verify_fd_digest(&mut staged, Some(digest), expected_len)?;
+            let (_, final_meta) = open_regular_at_nofollow(stage_fd, tmp)?;
+            anyhow::ensure!((final_meta.dev(), final_meta.ino()) == (verified.dev(), verified.ino()),
+                "artifact replaced while verifying staged bytes");
+            if tmp == link.as_c_str() {
+                anyhow::ensure!(final_meta.mode() & 0o777 == 0o444, "unsafe hardlink permissions");
+            }
+            if unsafe { libc::renameat(stage_fd, tmp.as_ptr(), parent, leaf_c.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // A concurrent installer may already own the destination.
+            Ok(())
         };
-        let (mut dst_file, tmp_dst) = open_unique_staging_file(parent, &stem, perm_mode)?;
-        let install_res = (|| -> Result<&'static str> {
+        let verify_bytes = |bytes: &[u8]| -> Result<()> {
+            if expected_len.is_some_and(|n| bytes.len() as u64 != n) {
+                anyhow::bail!("CAS blob changed while linking into {}", dst.display());
+            }
+            if expected_hash.is_some_and(|h| blake3::hash(bytes).to_hex().as_str() != h) {
+                anyhow::bail!("CAS blob digest mismatch while installing into {}", dst.display());
+            }
+            Ok(())
+        };
+        let try_ficlone = |dst_file: &mut File, src_file: &File, expected_cap: usize| -> std::io::Result<bool> {
             #[cfg(target_os = "linux")]
             {
                 use std::io::Seek;
-                use std::os::unix::io::AsRawFd;
                 const FICLONE: libc::c_ulong = 0x40049409;
-                if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0
-                {
+                if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
                     if dst_file.seek(std::io::SeekFrom::Start(0)).is_ok() {
-                        let mut cloned_buf = Vec::with_capacity(src_bytes.len());
-                        if dst_file.read_to_end(&mut cloned_buf).is_ok()
-                            && verify_bytes(&cloned_buf).is_ok()
-                        {
-                            #[cfg(test)]
-                            if let Some(hook) =
-                                AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone())
-                            {
-                                hook(src, dst);
-                            }
-                            drop(dst_file);
-                            fs::rename(&tmp_dst, dst)?;
-                            return Ok("reflink");
+                        let mut cloned_buf = Vec::with_capacity(expected_cap);
+                        if dst_file.read_to_end(&mut cloned_buf).is_ok() && verify_bytes(&cloned_buf).is_ok() {
+                            return Ok(true);
                         }
                     }
                     dst_file.set_len(0)?;
                     dst_file.seek(std::io::SeekFrom::Start(0))?;
                 }
             }
-            let _ = &src_file;
-            dst_file.write_all(&src_bytes)?;
-            #[cfg(test)]
-            if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) {
-                hook(src, dst);
+            let _ = (dst_file, src_file, expected_cap);
+            Ok(false)
+        };
+
+        if requested != Some(MaterializeMode::Copy) && !detached && link_regular_nofollow_at(src, stage_fd, &link).is_ok() {
+            let attempt = || -> Result<bool> {
+                let (mut file, meta) = open_regular_at_nofollow(stage_fd, &link)?;
+                let digest = verify_fd_digest(&mut file, expected_hash, expected_len)
+                    .with_context(|| format!("CAS blob digest mismatch while installing into {}", dst.display()))?;
+                if !is_exclusively_created_immutable_cas_inode(&meta, &digest) { return Ok(false); }
+                publish(&file, &link, &digest)?;
+                Ok(true)
+            };
+            let linked = attempt();
+            ignore_missing(unlinkat_in_dir(&stage, &link))?;
+            if linked? { return Ok("hardlink"); }
+        }
+
+        anyhow::ensure!(requested != Some(MaterializeMode::Hardlink), "verified hardlink unavailable");
+
+        // Read and verify the regular source descriptor once; never re-open `src` by pathname afterward.
+        let (src_bytes, src_file, effective_hash) = {
+            let (mut f, meta) = open_regular_nofollow(src)
+                .with_context(|| format!("CAS source {} is not a regular file", src.display()))?;
+            let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+            f.read_to_end(&mut b)?;
+            verify_bytes(&b)?;
+            let h = expected_hash.map(str::to_string).unwrap_or_else(|| blake3::hash(&b).to_hex().to_string());
+            (b, f, h)
+        };
+
+        if requested.is_none() && !detached {
+            if let Ok((mut file, meta)) = open_regular_at_nofollow(parent, leaf_c) {
+                if is_exclusively_created_immutable_cas_inode(&meta, &effective_hash)
+                    && verify_fd_digest(&mut file, Some(&effective_hash), Some(src_bytes.len() as u64)).is_ok()
+                { return Ok("hardlink"); }
             }
-            drop(dst_file);
-            fs::rename(&tmp_dst, dst)?;
-            Ok("copy")
+        }
+        let perm = if is_exe_bin { 0o755 } else if detached { 0o644 } else { 0o600 };
+        let (mut dst_file, tmp_name) = open_unique_staging_file_at(stage_fd, "copy", perm)?;
+        let mut sealed_key: Option<ExclusivelyCreatedCasKey> = None;
+        let install_res = (|| -> Result<&'static str> {
+            let mode = if try_ficlone(&mut dst_file, &src_file, src_bytes.len())? {
+                "reflink"
+            } else {
+                dst_file.write_all(&src_bytes)?;
+                "copy"
+            };
+            if !detached {
+                let hint = dst.with_file_name(&name).join(tmp_name.to_string_lossy().as_ref());
+                sealed_key = Some(seal_exclusively_created_cas_inode(&dst_file, &hint, 0o444, &effective_hash)?);
+            }
+            publish(&dst_file, &tmp_name, &effective_hash)?;
+            Ok(mode)
         })();
-        let _ = fs::remove_file(&tmp_dst);
-        return install_res;
-    }
-
-    // 1. Try immutable hardlink (`linkat(..., 0)`, no symlink following) to a private staging path
-    //    ONLY when the staged inode is proven in-process to have been created exclusively by
-    //    `turbo-lean` via `O_CREAT | O_EXCL` (`is_exclusively_created_immutable_cas_inode`).
-    //    Externally supplied files (even with `0o444` or forged `user.*` xattrs) fall through to
-    //    fresh-inode isolation so retained writable fds can never mutate `dst` between verification
-    //    and rename or after return.
-    if let Ok(tmp_link) = reserve_unique_staging_path(parent, &stem) {
-        if link_regular_nofollow(src, &tmp_link).is_ok() {
-            enum HardlinkAttempt {
-                Linked,
-                UnstampedFallback,
-                Corrupt(anyhow::Error),
-            }
-            let hardlink_res = (|| -> HardlinkAttempt {
-                let Ok((mut f, meta)) = open_regular_nofollow(&tmp_link) else {
-                    return HardlinkAttempt::UnstampedFallback;
-                };
-                if expected_len.is_some_and(|n| meta.len() != n) {
-                    return HardlinkAttempt::Corrupt(anyhow::anyhow!(
-                        "CAS blob changed while linking into {}",
-                        dst.display()
-                    ));
-                }
-                let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-                if let Err(e) = f.read_to_end(&mut b) {
-                    return HardlinkAttempt::Corrupt(e.into());
-                }
-                if let Err(e) = verify_bytes(&b) {
-                    return HardlinkAttempt::Corrupt(e);
-                }
-                #[cfg(unix)]
-                {
-                    let computed;
-                    let hash_for_stamp = match expected_hash {
-                        Some(h) => h,
-                        None => {
-                            computed = blake3::hash(&b).to_hex().to_string();
-                            computed.as_str()
-                        }
-                    };
-                    if !is_exclusively_created_immutable_cas_inode(&meta, hash_for_stamp) {
-                        return HardlinkAttempt::UnstampedFallback;
-                    }
-                }
-                #[cfg(not(unix))]
-                if (meta.permissions().mode() & 0o222) != 0 {
-                    return HardlinkAttempt::UnstampedFallback;
-                }
-                #[cfg(test)]
-                if let Some(hook) =
-                    AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone())
-                {
-                    hook(src, dst);
-                }
-                drop(f);
-                match fs::rename(&tmp_link, dst) {
-                    Ok(()) => HardlinkAttempt::Linked,
-                    Err(_) => HardlinkAttempt::UnstampedFallback,
-                }
-            })();
-            let _ = fs::remove_file(&tmp_link);
-            match hardlink_res {
-                HardlinkAttempt::Linked => return Ok("hardlink"),
-                HardlinkAttempt::Corrupt(e) => return Err(e),
-                HardlinkAttempt::UnstampedFallback => {}
-            }
-        }
-    }
-
-    // Read and verify the regular source descriptor once; never re-open `src` by pathname afterward.
-    let (src_bytes, src_file, effective_hash) = {
-        let (mut f, meta) = open_regular_nofollow(src)
-            .with_context(|| format!("CAS source {} is not a regular file", src.display()))?;
-        let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-        f.read_to_end(&mut b)?;
-        verify_bytes(&b)?;
-        let h = match expected_hash {
-            Some(eh) => eh.to_string(),
-            None => blake3::hash(&b).to_hex().to_string(),
-        };
-        (b, f, h)
+        ignore_missing(unlinkat_in_dir(&stage, &tmp_name))?;
+        if let (Err(_), Some((dev, ino))) = (&install_res, sealed_key) { unseal_cas_inode(dev, ino); }
+        install_res
     };
-
-    // If hardlinking was unavailable (e.g. EXDEV across filesystems) and `dst` already exists as an
-    // exclusively created store-owned `0o444` file with identical verified bytes, preserve `dst`.
-    if let Ok((mut dst_f, dst_meta)) = open_regular_nofollow(dst) {
-        let dst_owned = {
-            #[cfg(unix)]
-            {
-                is_exclusively_created_immutable_cas_inode(&dst_meta, &effective_hash)
-            }
-            #[cfg(not(unix))]
-            {
-                (dst_meta.permissions().mode() & 0o222) == 0
-            }
-        };
-        if dst_owned && dst_meta.len() == src_bytes.len() as u64 {
-            let mut db = Vec::with_capacity(src_bytes.len());
-            if dst_f.read_to_end(&mut db).is_ok() && db == src_bytes {
-                return Ok("hardlink");
-            }
-        }
-    }
-
-    // 2. Stage into a fresh `O_CREAT | O_EXCL` temp file (FICLONE from verified `src_file` when on
-    //    a CoW FS and re-verified on the independent snapshot, otherwise write `src_bytes`), seal
-    //    in-process exclusive immutability + `chmod 0o444`, and atomically rename onto `dst`.
-    let (mut dst_file, tmp_dst) = open_unique_staging_file(parent, &stem, 0o600)?;
-    #[cfg(unix)]
-    let mut sealed_key: Option<ExclusivelyCreatedCasKey> = None;
-    let install_res = (|| -> Result<&'static str> {
-        let mut finalize_immutable = |f: &File| -> std::io::Result<()> {
-            #[cfg(unix)]
-            {
-                sealed_key = Some(seal_exclusively_created_cas_inode(
-                    f,
-                    &tmp_dst,
-                    0o444,
-                    &effective_hash,
-                )?);
-            }
-            Ok(())
-        };
-        #[cfg(target_os = "linux")]
-        {
-            use std::io::Seek;
-            use std::os::unix::io::AsRawFd;
-            const FICLONE: libc::c_ulong = 0x40049409;
-            if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
-                if dst_file.seek(std::io::SeekFrom::Start(0)).is_ok() {
-                    let mut cloned_buf = Vec::with_capacity(src_bytes.len());
-                    if dst_file.read_to_end(&mut cloned_buf).is_ok()
-                        && verify_bytes(&cloned_buf).is_ok()
-                    {
-                        finalize_immutable(&dst_file)?;
-                        #[cfg(test)]
-                        if let Some(hook) =
-                            AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone())
-                        {
-                            hook(src, dst);
-                        }
-                        drop(dst_file);
-                        fs::rename(&tmp_dst, dst)?;
-                        return Ok("reflink");
-                    }
-                }
-                dst_file.set_len(0)?;
-                dst_file.seek(std::io::SeekFrom::Start(0))?;
-            }
-        }
-        let _ = &src_file;
-        dst_file.write_all(&src_bytes)?;
-        finalize_immutable(&dst_file)?;
-        #[cfg(test)]
-        if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) {
-            hook(src, dst);
-        }
-        drop(dst_file);
-        fs::rename(&tmp_dst, dst)?;
-        Ok("copy")
-    })();
-    let _ = fs::remove_file(&tmp_dst);
-    #[cfg(unix)]
-    if install_res.is_err() {
-        if let Some((dev, ino)) = sealed_key {
-            unseal_cas_inode(dev, ino);
-        }
-    }
-    install_res
+    let result = install();
+    unsafe { libc::unlinkat(parent, dir.as_ptr(), libc::AT_REMOVEDIR); }
+    result
 }
 
 #[cfg(test)]
@@ -6843,11 +7008,261 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    fn shared_db_burst() -> Result<()> {
+        const WORKERS: usize = 16;
+        let root = std::env::temp_dir().join(format!("tl-burst-{}", crate::pack::next_tmp_id()));
+        let db = root.join("state.db");
+        for phase in ["fresh", "warm", "migration", "interrupted"] {
+            if phase == "migration" {
+                Connection::open(&db)?.execute_batch("PRAGMA user_version = 7;")?;
+            } else if phase == "interrupted" {
+                fs::remove_dir_all(&root)?;
+                fs::create_dir_all(&root)?;
+                Connection::open(&db)?.execute_batch("PRAGMA journal_mode = WAL;")?;
+            }
+            let barrier = std::sync::Barrier::new(WORKERS);
+            std::thread::scope(|scope| {
+                for worker in 0..WORKERS {
+                    let root = &root;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut store = TurboStore::open(Some(root)).unwrap();
+                        for round in 0..4 {
+                            let key = format!("{phase}-{worker}-{round}");
+                            let keys = std::slice::from_ref(&key);
+                            assert!(store
+                                .batch_get_theorem_shards_readonly(keys, "trusted")
+                                .unwrap()
+                                .is_empty());
+                            store
+                                .put_theorem_shard("tc", &key, &key, key.as_bytes(), 1)
+                                .unwrap();
+                            assert!(store
+                                .batch_get_theorem_shards_readonly(keys, "trusted")
+                                .unwrap()
+                                .contains_key(&key));
+                        }
+                    });
+                }
+            });
+            let store = TurboStore::open(Some(&root))?;
+            let count: usize = store
+                .conn
+                .query_row("SELECT count(*) FROM actions", [], |row| row.get(0))?;
+            assert_eq!(count, WORKERS * 4 * if phase == "warm" { 2 } else { 1 });
+            let _writer = write_tx(&store.conn)?;
+            let reader = TurboStore::open(Some(&root))?;
+            reader.conn.execute_batch("PRAGMA query_only = ON;")?;
+            assert_eq!(
+                reader
+                    .batch_get_theorem_shards_readonly(&[format!("{phase}-0-0")], "trusted")?
+                    .len(),
+                1
+            );
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     fn tmp_store(name: &str) -> Result<(PathBuf, TurboStore)> {
         let dir = std::env::temp_dir().join(format!("turbo_lean_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = TurboStore::open(Some(&dir))?;
         Ok((dir, store))
+    }
+
+    #[test]
+    fn materialize_alias_parent_and_root_swap() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (dir, mut store) = tmp_store("alias_swap")?;
+        let real = dir.join("private");
+        let alias = dir.join("var");
+        fs::create_dir_all(real.join("pkg"))?;
+        symlink(&real, &alias)?;
+        let pkg = alias.join("pkg");
+        let dst = pkg.join("lib/out.olean");
+        let hash = store.store_immutable_blob(b"good", "olean", "trusted", 0)?;
+        store.restore_blob_to_path(&hash, &alias.join("./pkg/../pkg/lib/out.olean"))?;
+        refresh_artifact(&pkg, &dst, SystemTime::now())?;
+        remove_artifact(&pkg, &dst)?;
+        remove_artifact(&pkg, &dst)?;
+        assert!(!dst.exists());
+        assert!(remove_artifact(&pkg, pkg.join("lib")).is_err());
+        let outside = dir.join("outside");
+        fs::create_dir(&outside)?;
+        let target = outside.clone();
+        let entry = BlobEntry { blob_hash: hash, kind: "olean".into(), size_bytes: 4, rel_path: "out.olean".into() };
+        set_before_materialize_exec_hook(Some(std::sync::Arc::new(move |root| {
+            fs::rename(root, root.with_extension("old")).unwrap();
+            symlink(&target, root).unwrap();
+        })));
+        let result = store.materialize_into_worktree(&pkg.join("new"), "proj", &[entry]);
+        set_before_materialize_exec_hook(None);
+        assert!(result.is_err() && !outside.join("out.olean").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_manifest_size_writable_source_and_duplicate_rows() -> Result<()> {
+        let (dir, mut store) = tmp_store("manifest_size")?;
+        let hash = store.store_immutable_blob(b"good", "olean", "trusted", 0)?;
+        let src = store.blob_path(&hash);
+        let mut entry = BlobEntry { blob_hash: hash, kind: "olean".into(), size_bytes: 5,
+            rel_path: ".lake/build/lib/Foo.olean".into() };
+        assert!(store.materialize_into_worktree(&dir, "proj", &[entry.clone()]).is_err());
+        assert_eq!(fs::read(&src)?, b"good");
+        entry.size_bytes = 4;
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o644))?;
+        let ino = src.metadata()?.ino();
+        for _ in 0..2 {
+            assert_eq!(store.materialize_into_worktree(&dir, "proj", &[entry.clone(), entry.clone()])?, 1);
+            assert_eq!(src.metadata()?.ino(), ino);
+            assert_eq!(src.metadata()?.mode() & 0o777, 0o644);
+            assert_eq!(fs::read(dir.join(&entry.rel_path))?, b"good");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_skip_from_cached_pack_without_loose_blob() -> Result<()> {
+        let (dir, mut store) = tmp_store("skip_pack")?;
+        let bytes = format!("packed-{}", std::process::id());
+        let hash = store.store_immutable_blob(bytes.as_bytes(), "olean", "trusted", 0)?;
+        let entry = BlobEntry { blob_hash: hash.clone(), kind: "olean".into(),
+            size_bytes: bytes.len() as u64, rel_path: ".lake/build/lib/lean/Foo.olean".into() };
+        let SingleflightOutcome::Leader(lease) = store.acquire_singleflight("pack", "tc", "olean", "trusted")?
+            else { panic!("expected leader") };
+        let rows = std::slice::from_ref(&entry);
+        store.publish_action(&lease, rows, 5, 0, 0, "trusted")?;
+        drop(lease);
+        let empty = std::collections::HashSet::new();
+        let (_, count, _, _) = crate::pack::export_pack_filtered_bytes(&store, false, &empty, &empty)?;
+        assert_eq!(count, 1);
+        store.materialize_into_worktree(&dir, "proj", rows)?;
+        let dst = dir.join(&entry.rel_path);
+        let original = File::open(&dst)?;
+        fs::remove_file(store.blob_path(&hash))?;
+        assert_eq!(store.materialize_into_worktree(&dir, "proj", rows)?, 1);
+        assert_eq!(dst.metadata()?.ino(), original.metadata()?.ino());
+        assert_eq!(store.read_blob_verified(&hash)?, bytes.as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_copy_retries_stage_collision_and_detects_in_place_write() -> Result<()> {
+        let (dir, store) = tmp_store("copy_stage")?;
+        let hash = store.store_immutable_blob(b"good", "olean", "trusted", 0)?;
+        let src = store.blob_path(&hash);
+        let dst = dir.join("pkg.olean");
+        let (parent, leaf) = artifact_parent(&dst)?;
+        let leftover = dir.join(format!(".tl_tmp.{}.0.0", std::process::id()));
+        fs::create_dir(&leftover)?;
+        STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = Some(0));
+        let result = install_blob_in_dir_checked(&src, &parent, &leaf, &dst, Some(&hash), Some(4),
+            false, Some(crate::materialize_plan::MaterializeMode::Copy));
+        STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = None);
+        assert_ne!(result?, "hardlink");
+        assert_ne!(dst.metadata()?.ino(), src.metadata()?.ino());
+        assert_eq!(fs::read(&dst)?, b"good");
+        fs::remove_dir(leftover)?;
+        let mutable = dir.join("foo.c");
+        fs::write(&mutable, b"prev")?;
+        set_after_blob_verify_before_rename_hook(std::sync::Arc::new(move |_, dst| {
+            let stage = fs::read_dir(dst.parent().unwrap()).unwrap().flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(".tl_tmp.")).unwrap();
+            let temp = fs::read_dir(stage.path()).unwrap().next().unwrap().unwrap();
+            fs::write(temp.path(), b"evil").unwrap();
+        }));
+        let result = install_verified_blob_to_path(&src, &mutable, &hash, 4);
+        clear_after_blob_verify_before_rename_hook();
+        assert!(result.is_err());
+        assert_eq!(fs::read(mutable)?, b"prev");
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_concurrent_identical_copies() -> Result<()> {
+        let (dir, store) = tmp_store("concurrent_publish")?;
+        let hash = store.store_immutable_blob(b"good", "olean", "trusted", 0)?;
+        let src = store.blob_path(&hash);
+        let dst = dir.join("same.c");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..8 {
+                        install_verified_blob_to_path(&src, &dst, &hash, 4).unwrap();
+                        assert_eq!(fs::read(&dst).unwrap(), b"good");
+                    }
+                });
+            }
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_rejects_truncated_cold_reread() -> Result<()> {
+        let (dir, _store) = tmp_store("cold_reread")?;
+        let mut file = File::create_new(dir.join("cold"))?;
+        file.write_all(&compress_tlz1(b"good"))?;
+        let hash = blake3::hash(b"good").to_hex();
+        assert_eq!(verified_cold_length(&mut file, &hash)?, Some(4));
+        for len in (0..12).rev() {
+            file.set_len(len)?;
+            assert_eq!(verified_cold_length(&mut file, &hash)?, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_rejects_stage_substitution() -> Result<()> {
+        let (dir, store) = tmp_store("stage_swap")?;
+        let hash = store.store_immutable_blob(b"good", "olean", "trusted", 0)?;
+        let cas = store.blob_path(&hash);
+        let raw = dir.join("raw");
+        fs::write(&raw, b"good")?;
+        for (src, leaf, hardlink) in [(&cas, "pkg.olean", true), (&cas, "foo.c", false), (&raw, "copy.olean", false)] {
+            let dst = dir.join(leaf);
+            fs::write(&dst, b"prior")?;
+            set_after_blob_verify_before_rename_hook(std::sync::Arc::new(move |_, dst| {
+                let stage = fs::read_dir(dst.parent().unwrap()).unwrap().flatten()
+                    .find(|entry| entry.file_name().to_string_lossy().starts_with(".tl_tmp.")).unwrap();
+                let entry = fs::read_dir(stage.path()).unwrap().next().unwrap().unwrap();
+                assert_eq!(entry.file_name() == "link", hardlink);
+                fs::remove_file(entry.path()).unwrap();
+                fs::write(entry.path(), b"evil").unwrap();
+            }));
+            let result = install_verified_blob_to_path(src, &dst, &hash, 4);
+            clear_after_blob_verify_before_rename_hook();
+            assert!(result.unwrap_err().to_string().contains("replaced"));
+            assert_eq!(fs::read(dst)?, b"prior");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_rejects_escaping_paths_and_digests() -> Result<()> {
+        let (dir, mut store) = tmp_store("materialize_escape")?;
+        let victim = dir.join("victim");
+        fs::write(&victim, b"safe")?;
+        let before = victim.metadata()?.modified()?;
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias)?;
+        let dst = alias.join("victim");
+        assert!(remove_artifact(&dir, &dst).is_err());
+        assert!(refresh_artifact(&dir, &dst, before + std::time::Duration::from_secs(60)).is_err());
+        let hash = store.store_immutable_blob(b"good", "olean", "trusted", 0)?;
+        store.restore_blob_to_path(&hash, &alias.join("new/file"))?;
+        assert_eq!(fs::read(dir.join("new/file"))?, b"good");
+        for blob_hash in [victim.display().to_string(), "../victim".into(), "aé".into(), "A".repeat(64), "a".repeat(63), "z".repeat(64)] {
+            assert!(store.blob_path(&blob_hash).as_os_str().is_empty());
+            let entry = BlobEntry { blob_hash, rel_path: "out".into(), kind: "olean".into(), size_bytes: 4 };
+            assert!(store.materialize_into_worktree(&dir, "proj", &[entry]).is_err());
+        }
+        assert_eq!(victim.metadata()?.modified()?, before);
+        assert_eq!(fs::read(victim)?, b"safe");
+        Ok(())
     }
 
     /// Simulate the leftover of a pre-fix writer that died mid `write_all`.
@@ -9760,6 +10175,81 @@ mod tests {
             .contains(crate::build_epoch_short()));
         drop(migrated);
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn pre_panic_guard_decl_receipts_are_cache_misses() -> Result<()> {
+        use crate::zygote::{ZYGOTE_REPLAY_VERSION as R, ZYGOTE_SCANNER_VERSION as S};
+
+        let (dir, mut store) = tmp_store("panic_guard_receipts")?;
+        let hash = "ab".repeat(32);
+        for (scanner, replay, accepted) in [
+            (5, 3, false),
+            (5, R, false),
+            (S, 3, false),
+            (S, R, true),
+        ] {
+            let key = format!("receipt-{scanner}-{replay}");
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "decl": "App.t", "kernel_type_hash": hash,
+                "scanner_version": scanner, "replay_version": replay,
+            }))?;
+            store.put_theorem_shard("tc", &key, "App.t", &bytes, 1)?;
+            assert!(store.get_cached_action_no_hit_bump(&key, "trusted")?.is_some());
+            assert_eq!(
+                store.has_attested_decl_receipt(&key, "trusted", "App.t", &hash),
+                accepted,
+                "{key}"
+            );
+        }
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_panic_guard_olean_authority_is_stale_locally_and_on_import() -> Result<()> {
+        use crate::zygote::ZYGOTE_REPLAY_VERSION as CURRENT;
+
+        let (src_dir, src) = tmp_store("panic_guard_src")?;
+        let (dst_dir, mut dst) = tmp_store("panic_guard_dst")?;
+        let art = "11".repeat(32);
+        let env = "22".repeat(32);
+        let tc = "ab".repeat(20);
+        let allowed = std::collections::HashSet::from([tc.clone()]);
+        let record = |version| -> Result<()> {
+            src.record_kernel_replayed_olean(&art, &env, version, &tc, "Dep.M", &[])?;
+            src.record_kernel_audited_olean(&art, &env, version, &tc, "policy", "Dep.M", &[])
+        };
+        // Genuine v3 MACs over identical inputs must confer no current authority.
+        record(3)?;
+        let key = src.load_verified_replay_hmac_key(&[]).unwrap();
+        let audited = |version| {
+            src.has_kernel_audited_olean_with_key(&key, &art, &env, version, &tc, "policy")
+        };
+        assert!(audited(3));
+        assert!(src.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        let old = src.export_verified_kernel_replayed_oleans(&[])?;
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].replay_version, 3);
+        assert_eq!(dst.import_attested_replayed_oleans(&old, "trusted", &allowed, &[])?, 0);
+        assert!(!dst.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        assert!(!dst.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        assert!(!audited(CURRENT));
+        assert!(!src.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+
+        record(CURRENT)?;
+        assert!(audited(CURRENT));
+        assert!(src.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        let mixed = src.export_verified_kernel_replayed_oleans(&[])?;
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(dst.import_attested_replayed_oleans(&mixed, "trusted", &allowed, &[])?, 1);
+        assert!(dst.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        assert!(!dst.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        drop((src, dst));
+        fs::remove_dir_all(src_dir)?;
+        fs::remove_dir_all(dst_dir)?;
         Ok(())
     }
 

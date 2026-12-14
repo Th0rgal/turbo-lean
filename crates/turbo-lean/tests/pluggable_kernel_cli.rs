@@ -5,15 +5,15 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod c_abi {
-    pub fn route_kernel_engine(requested_engine: u8, con_leche_supported: bool) -> u8 {
-        match (requested_engine, con_leche_supported) {
-            (0, false) => 1,
-            (0, true) => 2,
-            (1, _) => 1,
-            (2, true) => 2,
-            (2, false) => 0,
-            (3, true) => 3,
-            (3, false) => 0,
+    pub fn route_kernel_engine(req: u8, con_leche: bool, alien: bool, trusted: bool) -> u8 {
+        match (req, con_leche, alien, trusted) {
+            (0, false, _, _) => 1,
+            (0, true, _, _) => 2,
+            (1, _, _, _) => 1,
+            (2, true, _, _) => 2,
+            (3, true, _, _) => 3,
+            (4, _, true, false) => 4,
+            (5, _, true, _) => 5,
             _ => 0,
         }
     }
@@ -26,6 +26,10 @@ mod lake_build {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown".to_string())
     }
+}
+
+mod db {
+    pub fn export_auth_key(_: Option<&std::path::Path>) -> Option<[u8; 32]> { Some([7; 32]) }
 }
 
 mod shm_cache {
@@ -107,7 +111,10 @@ impl KernelTestFixture {
             .env_remove("TURBO_LEAN_KERNEL_ENGINE_FROM_CONFIG")
             // Never inherit an ambient con-leche override; tests that need one set it explicitly
             // on the spawned `Command` (`.env(kernel::CON_LECHE_BIN_ENV, ..)`).
-            .env_remove(kernel::CON_LECHE_BIN_ENV);
+            .env_remove(kernel::CON_LECHE_BIN_ENV)
+            .env_remove(kernel::ALIEN_BIN_ENV)
+            .env_remove(kernel::ALIEN_SHA256_ENV)
+            .env_remove(kernel::LEAN_EXPORT_BIN_ENV);
         cmd
     }
 }
@@ -1582,4 +1589,175 @@ fn b2_check_emit_olean_auto_exit2_and_exit1_no_poisoned_cas_shards() {
         exit1_keys.is_empty(),
         "check --emit-olean --kernel auto on exit 1 must leave ZERO shards in CAS, found: {exit1_keys:?}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn alien_kernel_security_gates_exit_codes_and_lockstep_cli() {
+    let f = KernelTestFixture::new("alien_cli");
+    if f.root.canonicalize().unwrap_or_else(|_| f.root.clone()).ancestors().any(|p| p.join(".git").exists()) {
+        return;
+    }
+    let repo = f.root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let toolchain = include_str!("../../../lean/lean-toolchain").trim();
+    f.run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
+    fs::write(repo.join("lakefile.toml"), "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n").unwrap();
+    fs::write(repo.join("Demo.lean"), "theorem sample : 1 + 1 = 2 := rfl\n").unwrap();
+    f.run_git(&repo, &["add", "."]);
+    f.run_git(&repo, &["commit", "-m", "init"]);
+
+    let mock_alien = f.root.join("mock-alien.sh");
+    write_executable_script(&mock_alien, "#!/bin/sh\ncase \"${MOCK_ALIEN_CODE:-0}\" in\n  0) echo 'alien: ok'; exit 0;;\n  1) echo 'alien: reject' >&2; exit 1;;\n  2) echo 'alien: decline' >&2; exit 2;;\n  *) echo 'alien: fatal' >&2; exit \"${MOCK_ALIEN_CODE}\";;\nesac\n");
+    let alien_sha = kernel::compute_file_sha256_hex(&mock_alien).unwrap();
+    let mock_export = f.root.join("mock-lean4export.sh");
+    write_executable_script(&mock_export, "#!/bin/sh\necho '{\"meta\":{\"format\":{\"version\":\"3.0.0\"}}}'\n");
+
+    // 1. Missing TURBO_ALIEN_BIN fails closed.
+    let missing = f.cli("a1").env("PATH", "/nonexistent").args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien"]).output().unwrap();
+    assert_err(&missing, "missing TURBO_ALIEN_BIN must fail closed");
+
+    // 2. SHA-256 digest mismatch fails closed.
+    let bad_sha = f.cli("a2").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, "0".repeat(64)).args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien"]).output().unwrap();
+    assert_err(&bad_sha, "SHA-256 mismatch must fail closed");
+
+    // 3. Workspace-local alien binary refused.
+    let ws_alien = repo.join("alien-local.sh");
+    write_executable_script(&ws_alien, "#!/bin/sh\nexit 0\n");
+    let ws_refused = f.cli("a3").env(kernel::ALIEN_BIN_ENV, &ws_alien).args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien"]).output().unwrap();
+    assert_err(&ws_refused, "workspace-local alien binary must be refused");
+    fs::remove_file(&ws_alien).unwrap();
+
+    // 4. Exit code 2 (decline), 1 (reject), 3 (fatal), 64 (usage) fail closed.
+    let ndjson = f.root.join("sample.ndjson");
+    fs::write(&ndjson, "{}\n").unwrap();
+    for code in ["1", "2", "3", "64"] {
+        std::env::set_var("MOCK_ALIEN_CODE", code);
+        assert!(kernel::verify_ndjson_with_alien(&mock_alien, &ndjson, None).is_err(), "alien exit {code} must fail closed");
+    }
+    std::env::remove_var("MOCK_ALIEN_CODE");
+
+    // 5. `--kernel alien` rejected on trusted `ci-verify` and `pr-verify` paths.
+    let ci_alien = f.cli("a5_ci").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "alien"]).output().unwrap();
+    assert_err(&ci_alien, "ci-verify --kernel alien must fail closed");
+    let pr_alien = f.cli("a5_pr").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).args(["--json", "pr-verify", "--project-dir", repo.to_str().unwrap(), "--base", "main", "--mode", "trusted", "--kernel", "alien"]).output().unwrap();
+    assert_err(&pr_alien, "pr-verify --kernel alien must fail closed");
+
+    // 6. Lockstep `both-alien` accepts on agreement (0 + official accept) and emits verifiable receipt,
+    //    and fails closed on disagreement (1 vs official accept) without emitting a receipt.
+    let ok_receipt = f.root.join("alien-ok-receipt.json");
+    let lock_ok = f.cli("a6_ok").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).env(kernel::LEAN_EXPORT_BIN_ENV, &mock_export).env("MOCK_ALIEN_CODE", "0").args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien", "--receipt", ok_receipt.to_str().unwrap()]).output().unwrap();
+    assert_ok(&lock_ok, "ci-verify --kernel both-alien agreement");
+    let rec_val: Value = serde_json::from_slice(&fs::read(&ok_receipt).unwrap()).unwrap();
+    assert_eq!(rec_val["kernel_engine"], "both-alien");
+    assert_eq!(rec_val["alien_rev"], kernel::PINNED_ALIEN_REV);
+    assert_eq!(rec_val["alien_bin_digest"], alien_sha);
+    assert_eq!(rec_val["export_format"], kernel::ALIEN_EXPORT_FORMAT);
+    assert_eq!(rec_val["partition_count"], 1);
+    let vr = f.cli("a6_vr").args(["--json", "verify-receipt", ok_receipt.to_str().unwrap()]).output().unwrap();
+    assert_ok(&vr, "verify-receipt accepts both-alien receipt");
+
+    let bad_receipt = f.root.join("alien-bad-receipt.json");
+    let lock_bad = f.cli("a6_bad").env(kernel::ALIEN_BIN_ENV, &mock_alien).env(kernel::ALIEN_SHA256_ENV, &alien_sha).env(kernel::LEAN_EXPORT_BIN_ENV, &mock_export).env("MOCK_ALIEN_CODE", "1").args(["--json", "ci-verify", "--project-dir", repo.to_str().unwrap(), "--mode", "trusted", "--kernel", "both-alien", "--receipt", bad_receipt.to_str().unwrap()]).output().unwrap();
+    assert_err(&lock_bad, "ci-verify --kernel both-alien disagreement must fail closed");
+    assert!(!bad_receipt.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn kernel_alien_cached_streaming_leanexport_invalidation_tamper_and_multi_root() {
+    let f = KernelTestFixture::new("alien_cache_p1");
+    if f.root.canonicalize().unwrap_or_else(|_| f.root.clone()).ancestors().any(|p| p.join(".git").exists()) {
+        return;
+    }
+    let sp_dir = f.root.join("oleans");
+    let cache_root = f.root.join("scratch-cache");
+    fs::create_dir_all(&sp_dir).unwrap();
+    fs::create_dir_all(&cache_root).unwrap();
+    fs::write(sp_dir.join("ModA.olean"), b"olean-v1").unwrap();
+    fs::write(sp_dir.join("ModB.olean"), b"olean-b-v1").unwrap();
+    fs::write(sp_dir.join("ModC.olean"), b"olean-c-v1").unwrap();
+
+    let exp_log = f.root.join("export.log");
+    let alien_log = f.root.join("alien.log");
+    let mock_export = f.root.join("mock-counting-export.sh");
+    write_executable_script(&mock_export, &format!(
+        "#!/bin/sh\necho \"$*\" >> \"{}\"\ncase \" $* \" in *\" ModA \"*) case \" $* \" in *\" ModB \"*)\n  echo \"uncaught exception: import ModB failed, environment already contains 'main' from ModA\" >&2\n  exit 1;; esac;; esac\necho '{{\"meta\":{{\"valid\":true}},\"roots\":\"'$*'\"}}'\n",
+        exp_log.display()
+    ));
+    let mock_alien = f.root.join("mock-validating-alien.sh");
+    write_executable_script(&mock_alien, &format!(
+        "#!/bin/sh\necho \"$1\" >> \"{}\"\ngrep -q '\"valid\":true' \"$1\" || {{ echo 'alien: corrupted NDJSON' >&2; exit 1; }}\necho \"alien: ok $(cat \"$1\")\"\n",
+        alien_log.display()
+    ));
+    let alien_sha = kernel::compute_file_sha256_hex(&mock_alien).unwrap();
+    let mut prov = kernel::KernelProvenance {
+        requested_engine: kernel::KernelEngineSelection::Alien,
+        kernel_engine: kernel::ResolvedKernelEngine::Alien,
+        lean_toolchain: "leanprover/lean4:v4.36.0".to_string(),
+        con_leche_rev: None, con_leche_bin_digest: None,
+        alien_rev: Some(kernel::PINNED_ALIEN_REV.to_string()),
+        alien_bin_digest: Some(alien_sha),
+        fallback_reason: None, con_leche_bin_path: None,
+        alien_bin_path: Some(mock_alien.clone()), export: None,
+    };
+    let count_lines = |p: &Path| fs::read_to_string(p).map(|s| s.lines().count()).unwrap_or(0);
+    std::env::set_var(kernel::LEAN_EXPORT_BIN_ENV, &mock_export);
+    let sp = vec![sp_dir.clone()];
+
+    // 1. Cold run invokes exporter once + alien once; warm run skips exporter, STILL invokes alien.
+    kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &["ModA".into()], Some(&cache_root), "cold").unwrap();
+    let cold = prov.export.clone().unwrap();
+    assert_eq!(cold.partition_count, 1);
+    assert_eq!(count_lines(&exp_log), 1);
+    assert_eq!(count_lines(&alien_log), 1);
+    kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &["ModA".into()], Some(&cache_root), "warm").unwrap();
+    assert_eq!(prov.export.as_ref(), Some(&cold));
+    assert_eq!(count_lines(&exp_log), 1, "warm NDJSON cache hit must skip leanexport");
+    assert_eq!(count_lines(&alien_log), 2, "alien kernel must still verify cached NDJSON");
+
+    // 2. Modifying an .olean invalidates cached NDJSON and re-runs leanexport.
+    fs::write(sp_dir.join("ModA.olean"), b"olean-v2-modified").unwrap();
+    kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &["ModA".into()], Some(&cache_root), "inv").unwrap();
+    assert_eq!(count_lines(&exp_log), 2, ".olean change must invalidate NDJSON cache");
+    assert_eq!(count_lines(&alien_log), 3);
+
+    let cache_dir = cache_root.join("leanexport-ndjson-cache-v1");
+    let ndjson_files: Vec<PathBuf> = fs::read_dir(&cache_dir).unwrap().flatten().map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ndjson")).collect();
+    assert!(!ndjson_files.is_empty());
+    for payload in ["{\"meta\":{\"valid\":true},\"roots\":\"ModB\"}\n", "corrupt"] {
+        for path in &ndjson_files { fs::write(path, payload).unwrap(); }
+        let err = kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &["ModA".into()], Some(&cache_root), "tamper").unwrap_err();
+        assert!(format!("{err:#}").contains("digest mismatch"));
+    }
+    for path in &ndjson_files {
+        let sidecar = path.with_extension("manifest");
+        let mut manifest: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        manifest[1] = serde_json::json!(blake3::hash(b"corrupt").to_hex().to_string());
+        fs::write(sidecar, manifest.to_string()).unwrap();
+    }
+    let err = kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &["ModA".into()], Some(&cache_root), "forged").unwrap_err();
+    assert!(format!("{err:#}").contains("bad export MAC"));
+    for path in &ndjson_files { fs::remove_file(path.with_extension("manifest")).unwrap(); }
+    let err = kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &["ModA".into()], Some(&cache_root), "missing").unwrap_err();
+    assert!(format!("{err:#}").contains("missing manifest"));
+    assert_eq!(count_lines(&alien_log), 3);
+    assert_eq!(count_lines(&exp_log), 2, "tamper must fail closed without silently re-exporting");
+    for p in &ndjson_files { let _ = fs::remove_file(p); }
+
+    // 4. Multi-root `main`-collision partitioning succeeds cleanly; warm repeat skips leanexport.
+    let multi = vec!["ModA".into(), "ModB".into(), "ModC".into()];
+    let out = kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &multi, Some(&cache_root), "multi").unwrap();
+    assert!(out.contains("ModA") && out.contains("ModB") && out.contains("ModC"), "all roots verified: {out}");
+    let exp_after_cold_multi = count_lines(&exp_log);
+    let alien_after_cold_multi = count_lines(&alien_log);
+    let multi_info = prov.export.clone().unwrap();
+    assert_eq!(multi_info.partition_count, 2);
+    kernel::verify_and_run_alien_olean(&mut prov, None, &sp, &multi, Some(&cache_root), "multi-warm").unwrap();
+    assert_eq!(prov.export, Some(multi_info));
+    assert_eq!(count_lines(&exp_log), exp_after_cold_multi, "warm multi-root hit must skip leanexport");
+    assert_eq!(count_lines(&alien_log), alien_after_cold_multi + 2, "alien must re-verify each partition");
+    std::env::remove_var(kernel::LEAN_EXPORT_BIN_ENV);
 }

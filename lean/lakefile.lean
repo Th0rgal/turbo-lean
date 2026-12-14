@@ -17,18 +17,23 @@ lean_lib «TurboLean» where
     `TurboLean.ConLeche,
     `TurboLean.ElabAudit,
     `TurboLean.ProvedRuns,
+    `TurboLean.Contracts.MaterializePlan,
     `TurboLean.Proofs.KernelElabProofs,
     `TurboLean.Proofs.ProvedRunsProofs,
     `TurboLean.Proofs.AxiomAudit,
     `TurboLean.Tests.ZygoteWorkerSplitPin,
     `TurboLean.Tests.KernelAuditCtorIdxTests,
-    `TurboLean.Tests.NestedContainerTests
+    `TurboLean.Tests.NestedContainerTests,
+    `TurboLean.Tests.AuditChildPanicTests,
+    `TurboLean.Checker.ClosedSubst,
+    `TurboLean.Checker.ClosedSubstTests
   ]
   globs := #[
     .one `TurboLean,
     .one `TurboLean.FastCheckCore,
     .one `TurboLean.FastCheck,
     .one `TurboLean.PolicyGates,
+    .one `TurboLean.Contracts.DagSchedule,
     .one `TurboLean.Kernel,
     .one `TurboLean.Spec,
     .one `TurboLean.Blake3,
@@ -43,8 +48,10 @@ lean_lib «TurboLean» where
     .one `TurboLean.ConLeche,
     .one `TurboLean.ElabAudit,
     .one `TurboLean.ProvedRuns,
+    .submodules `TurboLean.Contracts,
     .submodules `TurboLean.Proofs,
-    .submodules `TurboLean.Tests
+    .submodules `TurboLean.Tests,
+    .submodules `TurboLean.Checker
   ]
 
 @[default_target]
@@ -55,3 +62,7 @@ lean_exe «turbo-zygote» where
 @[default_target]
 lean_exe «turbo-lean-native» where
   root := `TurboLean.Orchestrator
+
+@[default_target]
+lean_exe «bench-closed-subst» where
+  root := `TurboLean.Bench.ClosedSubst

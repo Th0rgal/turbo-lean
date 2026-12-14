@@ -52,7 +52,33 @@ pub(super) fn check_single_file(
     remote_http: Option<&str>,
     allow_sorry: bool,
     mut defer_shard_publish: Option<&mut Vec<DeferredShardPublish>>,
+    target: Option<&str>,
 ) -> Result<serde_json::Value> {
+    let mut resolved;
+    let full_digest;
+    let mut cached_file_blake3 = cached_file_blake3;
+    let mut original_ids = None;
+    let split = if split.has_ambiguous_scope {
+        *src = fs::read_to_string(resolved_file)?;
+        full_digest = blake3::hash(src.as_bytes()).to_hex().to_string();
+        cached_file_blake3 = Some(&full_digest);
+        let deps = compute_imported_olean_interface_hashes(src, canon_dir, None);
+        resolved = split_lean_source(src, &deps);
+        anyhow::ensure!(resolved.has_ambiguous_scope && (resolved.hygiene.is_clean_or_deferred_to_kernel_gate()
+            || (allow_sorry && resolved.hygiene.is_clean_modulo_sorry())),
+            "Ambiguous scope requires a complete, certifiable original file");
+        original_ids = Some(super::identity::resolve_scope_identities(
+            src, &mut resolved.shards, canon_dir, resolved_file, false, allow_sorry, &[], Some(*t0),
+        )?);
+        &resolved
+    } else {
+        split
+    };
+    let target_index = target.map(|name| -> Result<usize> {
+        splitter::find_decl_shard_index(&split.shards, name)?
+            .with_context(|| format!("Declaration {name} not found in {}", file.display()))
+    }).transpose()?;
+    // The fallback always audits the complete source, even for --decl.
     let cas_lookup_started = Instant::now();
     let file_lean_args = crate::module_builder::try_resolve_lean_args_for_path(
         canon_dir,
@@ -71,6 +97,17 @@ pub(super) fn check_single_file(
             )
         })
         .collect();
+    let report_target = |out: &mut serde_json::Value, cached: bool| {
+        if let Some(i) = target_index {
+            if out["used_sorry"] != true {
+                out["status"] = if cached { "theorem_cache_hit" } else { "theorem_verified" }.into();
+            }
+            out["decl"] = split.shards[i].decl_name().into();
+            out["shard_key"] = file_shard_keys[i].clone().into();
+            out["total_shards_in_file"] = split.shards.len().into();
+            out["fast_olean_import"] = false.into();
+        }
+    };
     let client_attested_keys: Vec<String> = file_shard_keys
         .iter()
         .map(|k| pack::client_attested_receipt_key(k))
@@ -79,7 +116,7 @@ pub(super) fn check_single_file(
         let mut lookup_keys = Vec::with_capacity(file_shard_keys.len() * 2);
         lookup_keys.extend(file_shard_keys.iter().cloned());
         lookup_keys.extend(client_attested_keys.iter().cloned());
-        store.batch_get_theorem_shards(&lookup_keys, "trusted")?
+        store.batch_get_theorem_shards_readonly(&lookup_keys, "trusted")?
     } else {
         HashMap::new()
     };
@@ -94,7 +131,13 @@ pub(super) fn check_single_file(
     } else {
         hygiene_deferrable
     };
-    if split.eligible_for_sharding && hygiene_ok_for_split && !split.shards.is_empty() {
+    let original_types: Vec<_> = original_ids.iter().flatten()
+        .map(|id| (id.decl_name.clone(), id.kernel_type_hash.clone())).collect();
+    if let Some(ids) = original_ids {
+        for (k, id) in file_shard_keys.iter().zip(ids) {
+            attested_kths.insert(k.clone(), id.kernel_type_hash);
+        }
+    } else if split.eligible_for_sharding && hygiene_ok_for_split && !split.shards.is_empty() {
         if src.is_empty() {
             *src = fs::read_to_string(resolved_file)
                 .with_context(|| format!("Failed to read {}", resolved_file.display()))?;
@@ -166,7 +209,7 @@ pub(super) fn check_single_file(
                 }
             );
         }
-        if misses == 0 && split.hygiene.is_clean_for_certification() && !split.shards.is_empty() {
+        if !split.has_ambiguous_scope && misses == 0 && split.hygiene.is_clean_for_certification() && !split.shards.is_empty() {
             let elapsed_ms = t0.elapsed().as_millis() as i64;
             let mut out_json = serde_json::json!({
                 "status": "all_shards_cached",
@@ -514,6 +557,7 @@ pub(super) fn check_single_file(
                 true,
             )?;
             if rep.import_ok && rep.ok && !rep.crashed && !rep.timed_out {
+                crate::zygote::verify_attested_decl_types(&rep.decl_types, &original_types)?;
                 whole_verified = true;
                 eval_stdout_text = rep.stdout;
                 eval_messages = rep.messages;
@@ -558,7 +602,7 @@ pub(super) fn check_single_file(
                 &names,
                 false,
                 true,
-                &[],
+                &original_types,
                 &file_lean_args,
                 Some(crate::zygote::remaining_timeout_ms(None, *t0)),
             )
@@ -613,6 +657,7 @@ pub(super) fn check_single_file(
             "messages": eval_messages,
             "elapsed_ms": dur_ms
         });
+        report_target(&mut out_json, false);
         kernel_prov.insert_json_fields(&mut out_json);
         crate::phase_timing::record_active_span_since("elaboration", elab_started);
         if emit_stdout {
@@ -680,7 +725,7 @@ pub(super) fn check_single_file(
     if hygiene_strictly_clean
         && misses == 0
         && !split.shards.is_empty()
-        && split.eligible_for_sharding
+        && (split.eligible_for_sharding || (split.has_ambiguous_scope && !split.hygiene.has_impure_metaprograms))
     {
         let elapsed_ms = t0.elapsed().as_millis();
         let mut out_json = serde_json::json!({
@@ -691,6 +736,7 @@ pub(super) fn check_single_file(
             "interface_hash": split.interface_hash,
             "elapsed_ms": elapsed_ms
         });
+        report_target(&mut out_json, true);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
         if emit_stdout {
@@ -1116,8 +1162,10 @@ pub(super) fn check_single_file(
                     let iface_ref = &split.interface_hash;
                     let args_ref = &file_lean_args;
                     let kth_ref = &attested_kths;
+                    let lean_phase = crate::zygote::lean_phase_mark();
 
                     handles.push(s.spawn(move || -> Result<Vec<(String, &splitter::TheoremShard, i64)>> {
+                            let _lean_phase = crate::zygote::LeanPhaseGuard::resume(lean_phase);
                             let worker_store = TurboStore::open(Some(store_root))?;
                             let mut verified = Vec::new();
                             loop {
@@ -1432,7 +1480,12 @@ pub(super) fn check_single_file(
             *src = fs::read_to_string(resolved_file)
                 .with_context(|| format!("Failed to read {}", resolved_file.display()))?;
             let actual_deps = compute_imported_olean_interface_hashes(src, canon_dir, None);
-            let actual_split = split_lean_source(src, &actual_deps);
+            let mut actual_split = split_lean_source(src, &actual_deps);
+            if split.has_ambiguous_scope {
+                super::identity::resolve_scope_identities(
+                    src, &mut actual_split.shards, canon_dir, resolved_file, false, allow_sorry, &[], Some(*t0),
+                )?;
+            }
             if !actual_split.hygiene.is_clean_or_deferred_to_kernel_gate() {
                 anyhow::bail!(
                     "Soundness hygiene violation in {}: {}",
@@ -1472,14 +1525,18 @@ pub(super) fn check_single_file(
         zygote_env
             .entry("TURBO_LEAN_CALLER_CWD".to_string())
             .or_insert_with(|| canon_dir.to_string_lossy().to_string());
-        let whole_expected_types: Vec<(String, String)> = uncached_shards
+        let whole_expected_types: Vec<(String, String)> = if split.has_ambiguous_scope {
+            original_types
+        } else {
+            uncached_shards
             .iter()
             .filter_map(|(k, sh)| {
                 attested_kths
                     .get(k)
                     .map(|kth| (sh.decl_name().to_string(), kth.clone()))
             })
-            .collect();
+            .collect()
+        };
         let run_cli_audit =
             |label: &str| -> Result<(String, std::collections::BTreeMap<String, String>)> {
                 let names: HashSet<String> = split.shards.iter().map(|s| s.rooted_name()).collect();
@@ -1526,7 +1583,11 @@ pub(super) fn check_single_file(
         // scratch `.olean` audit only when per-declaration runtime allowlists (`[unsafe]` /
         // `[csimp]` / `[implemented_by]`) require `run_cli_audit` or the file cannot run inside
         // the zygote (`module` header or `IO.Process.exit`).
+        // A directive followed by an apparent scope close can route a module
+        // with no theorem shards here. Audit its compiled module directly:
+        // the shard gate rejects even plain nested containers allowed in modules.
         let can_audit_in_zygote = actual_hygiene_strictly_clean
+            && !(split.has_ambiguous_scope && split.shards.is_empty())
             && !src.contains("IO.Process.exit")
             && !src.lines().take(20).any(|l| {
                 let t = l.split("--").next().unwrap_or(l).trim();
@@ -1736,6 +1797,7 @@ pub(super) fn check_single_file(
             "messages": eval_messages,
             "elapsed_ms": dur_ms
         });
+        report_target(&mut out_json, false);
         insert_allow_sorry_fields(&mut out_json, allow_sorry, false, &[]);
         kernel_prov.insert_json_fields(&mut out_json);
         if emit_stdout {

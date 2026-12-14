@@ -1,0 +1,27 @@
+{
+  "schema": "phase1_cached_leanexport_receipt_v1",
+  "host": "ashur",
+  "baseline_rev": "95c4d1c",
+  "lean_toolchain": "leanprover/lean4:v4.36.0",
+  "leanexport_version": "lean4export 3.1.0 (format 3.1.0; full transitive closure only, no per-module flag)",
+  "con_leche_note": "con-leche --olean reads .olean directly without leanexport",
+  "trials_per_config": 3,
+  "ci_verify_28mod_exclude_orchestrator": {
+    "ndjson_bytes": 773681961,
+    "before_buffered": {"median_wall_s": 84.828, "trials_s": [73.548, 84.828, 102.434], "median_rss_mib": 2231.4, "leanexport_calls": 1},
+    "after_cold_streaming": {"median_wall_s": 90.295, "trials_s": [77.330, 108.113, 90.295], "median_rss_mib": 2233.9, "leanexport_calls": 1},
+    "after_warm_cached": {"median_wall_s": 50.441, "trials_s": [49.736, 50.441, 52.079], "median_rss_mib": 1694.1, "leanexport_calls": 0, "alien_calls": 1, "speedup_vs_before": 1.682}
+  },
+  "ci_verify_29mod_full_no_exclude": {
+    "ndjson_bytes_total": 1277439926,
+    "before_buffered": {"exit_code": 1, "error": "import TurboLean.Orchestrator failed, environment already contains 'main' from TurboLean.ZygoteWorker"},
+    "after_cold_parallel": {"exit_code": 0, "wall_s": 88.919, "peak_rss_mib": 2228.6, "leanexport_calls": 3, "alien_calls": 2},
+    "after_warm_cached": {"exit_code": 0, "median_wall_s": 59.149, "trials_s": [59.149, 65.656, 56.689], "median_rss_mib": 1690.5, "leanexport_calls": 0, "alien_calls": 2}
+  },
+  "check_emit_olean_spec_alien": {
+    "ndjson_bytes": 355832913,
+    "before_buffered": {"median_wall_s": 30.415, "trials_s": [83.205, 29.108, 30.415], "median_rss_mib": 981.3, "leanexport_calls": 1},
+    "after_cold_streaming": {"median_wall_s": 39.218, "trials_s": [44.866, 39.218, 30.592], "median_rss_mib": 981.3, "leanexport_calls": 1},
+    "after_warm_cached": {"median_wall_s": 12.024, "trials_s": [12.024, 11.598, 12.246], "median_rss_mib": 851.3, "leanexport_calls": 0, "alien_calls": 1, "speedup_vs_before": 2.530}
+  }
+}

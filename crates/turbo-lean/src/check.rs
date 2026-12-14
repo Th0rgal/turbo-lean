@@ -35,7 +35,7 @@ pub use diagnostics::{
 pub(crate) use identity::{
     confirm_decl_identity, confirm_decl_identity_with_budget,
     confirm_file_decl_identities_with_budget, confirm_file_decl_identities_with_extra_dirs,
-    create_readonly_private_file, freeze_private_dir, stage_isolated_module_artifacts,
+    create_readonly_private_file, freeze_private_dir, resolve_scope_identities, stage_isolated_module_artifacts,
     thaw_private_dir_tree, verified_private_temp_scratch_base, PrivateScratchDir,
 };
 #[cfg(test)]
@@ -51,6 +51,12 @@ use directory::check_directory;
 use remote::resolve_check_project_and_target;
 use single_decl::check_single_decl;
 use single_file::check_single_file;
+
+/// The project directory `turbo-lean check <file>` runs in: `--project-dir`, or, when that is
+/// the default `.`, the Lean project containing `file`.
+pub(crate) fn check_project_dir(file: &Path, project_dir: &Path) -> PathBuf {
+    resolve_check_project_and_target(file, project_dir).0
+}
 
 pub(crate) fn make_shard_receipt_bytes(
     decl: &str,
@@ -311,16 +317,52 @@ pub fn run_check_command_with_options(
     .map(|_| ())
 }
 
+fn prepare_check_imports(
+    store: &mut TurboStore,
+    root: &Path,
+    file: &PathBuf,
+    allow_sorry: bool,
+) -> Result<()> {
+    let files = std::slice::from_ref(file);
+    let build_missing = !crate::lake_build::worktree_auto_link_disabled(root)
+        && crate::lake_build::has_lake_config(root);
+    let result = crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
+        root, files, build_missing,
+    ).and_then(|_| crate::module_builder::ensure_imported_oleans_replayed_with_options(
+        store, root, files, allow_sorry,
+    ));
+    if result.is_err() && allow_sorry {
+        crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(root, files);
+    }
+    result.map(|_| ())
+}
+
 fn resolve_workspace_imported_decl_submodule(
     canon_dir: &Path,
     initial_file: &Path,
     target_decl: &str,
+    mut resolve: impl FnMut(&Path, &str, &mut splitter::SplitResult) -> Result<()>,
 ) -> Result<Option<PathBuf>> {
     let Ok(initial_src) = fs::read_to_string(initial_file) else {
         return Ok(None);
     };
-    let initial_split = split_lean_source(&initial_src, &[]);
-    if splitter::find_decl_shard_index(&initial_split.shards, target_decl)?.is_some() {
+    // A matching short name is only a reason to ask Lean. Resolve all
+    // plausible candidates before selecting a module or declaring a tie.
+    let mut candidate = |file: &Path, src: &str, split: &mut splitter::SplitResult| -> Result<bool> {
+        if split.has_ambiguous_scope {
+            let target = splitter::host_name_components(target_decl.trim_start_matches("_root_."));
+            if !split.shards.iter().any(|sh| {
+                let name = splitter::host_name_components(sh.name.trim_start_matches("_root_."));
+                name.ends_with(&target) || target.ends_with(&name)
+            }) {
+                return Ok(false);
+            }
+            resolve(file, src, split)?;
+        }
+        Ok(splitter::find_decl_shard_index(&split.shards, target_decl)?.is_some())
+    };
+    let mut initial_split = split_lean_source(&initial_src, &[]);
+    if candidate(initial_file, &initial_src, &mut initial_split)? {
         return Ok(None);
     }
     let root_pkg_opt = crate::module_builder::optional_package_config(canon_dir)
@@ -366,8 +408,8 @@ fn resolve_workspace_imported_decl_submodule(
         let Ok(cand_src) = fs::read_to_string(&cand_path) else {
             continue;
         };
-        let cand_split = split_lean_source(&cand_src, &[]);
-        if splitter::find_decl_shard_index(&cand_split.shards, target_decl)?.is_some() {
+        let mut cand_split = split_lean_source(&cand_src, &[]);
+        if candidate(&cand_path, &cand_src, &mut cand_split)? {
             anyhow::ensure!(
                 found.is_none(),
                 "Ambiguous declaration `{target_decl}` in imported modules: {} and {}",
@@ -478,7 +520,16 @@ pub(crate) fn run_check_command_inner(
     if let Some(target_decl) = decl.as_deref() {
         if resolved_file.is_file() {
             if let Some(sub_path) =
-                resolve_workspace_imported_decl_submodule(&canon_dir, &resolved_file, target_decl)?
+                resolve_workspace_imported_decl_submodule(
+                    &canon_dir, &resolved_file, target_decl, |path, src, sp| {
+                        anyhow::ensure!(sp.hygiene.is_clean_or_deferred_to_kernel_gate()
+                            || (allow_sorry && sp.hygiene.is_clean_modulo_sorry()),
+                            "Uncertifiable extension module {}", path.display());
+                        prepare_check_imports(store, &canon_dir, &path.canonicalize()?, allow_sorry)?;
+                        resolve_scope_identities(src, &mut sp.shards, &canon_dir, path, false, allow_sorry, &[], Some(t0))?;
+                        Ok(())
+                    },
+                )?
             {
                 file = sub_path
                     .strip_prefix(&canon_dir)
@@ -507,7 +558,9 @@ pub(crate) fn run_check_command_inner(
                 let source = fs::read_to_string(&canon_resolved_initial)?;
                 let violations = if let Some(target) = decl.as_deref() {
                     let split = split_lean_source(&source, &[]);
-                    if let Some(idx) = splitter::find_decl_shard_index(&split.shards, target)? {
+                    if split.has_ambiguous_scope {
+                        hygiene.disallowed_items()
+                    } else if let Some(idx) = splitter::find_decl_shard_index(&split.shards, target)? {
                         let cone = single_decl::audited_cone_source(&source, &split.shards[idx])?;
                         splitter::audit_hygiene(&splitter::strip_lean_comments(&cone))
                             .disallowed_items()
@@ -537,35 +590,10 @@ pub(crate) fn run_check_command_inner(
         }
         phase_timer.record_span_since("split_and_hygiene", hygiene_started);
         let import_started = Instant::now();
-        let build_missing = !crate::lake_build::worktree_auto_link_disabled(&canon_dir)
-            && crate::lake_build::has_lake_config(&canon_dir);
-        let fresh_res = crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
-            &canon_dir,
-            std::slice::from_ref(&canon_resolved_initial),
-            build_missing,
-        );
-        if fresh_res.is_err() && allow_sorry {
-            crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(
-                &canon_dir,
-                std::slice::from_ref(&canon_resolved_initial),
-            );
-        }
-        fresh_res?;
-        let import_res = crate::module_builder::ensure_imported_oleans_replayed_with_options(
-            store,
-            &canon_dir,
-            std::slice::from_ref(&canon_resolved_initial),
-            allow_sorry,
-        );
-        if import_res.is_err() && allow_sorry {
-            crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(
-                &canon_dir,
-                std::slice::from_ref(&canon_resolved_initial),
-            );
-        }
-        import_res?;
+        prepare_check_imports(store, &canon_dir, &canon_resolved_initial, allow_sorry)?;
         phase_timer.record_span_since("import_refresh", import_started);
     }
+    let _lean_phase = crate::zygote::LeanPhaseGuard::start();
     let split_started = Instant::now();
     let file_stat_tuple: Option<(i64, i64, i64)> = fs::metadata(&canon_resolved_initial)
         .ok()
@@ -759,7 +787,7 @@ pub(crate) fn run_check_command_inner(
 
     let decl_mode = decl.is_some();
     let res_or_err: Result<serde_json::Value> = (|| {
-        if let Some(target_decl) = decl {
+        if let Some(target_decl) = decl.as_deref().filter(|_| !split.has_ambiguous_scope) {
             check_single_decl(
                 store,
                 db_warm_on_open,
@@ -772,7 +800,7 @@ pub(crate) fn run_check_command_inner(
                 &canon_resolved_initial,
                 &canon_dir,
                 &toolchain,
-                &target_decl,
+                target_decl,
                 src,
                 &mut cached_file_blake3,
                 &mut split,
@@ -811,6 +839,7 @@ pub(crate) fn run_check_command_inner(
                 remote_http.as_deref(),
                 allow_sorry,
                 defer_con_leche_shards.then_some(&mut deferred_shards),
+                decl.as_deref(),
             )?;
             if emit_olean {
                 let emit_olean_started = Instant::now();
@@ -956,6 +985,16 @@ pub(crate) fn run_check_command_inner(
                             }
                         }
                     }
+                } else if matches!(
+                    kernel_prov.kernel_engine,
+                    crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
+                ) {
+                    let (lp, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+                    let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).collect();
+                    crate::kernel::verify_and_run_alien_olean(
+                        &mut kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),
+                        None, &format!("`--emit-olean` module `{}`", mod_spec.module_name),
+                    )?;
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
                 if let Some(obj) = out_json.as_object_mut() {
@@ -1087,7 +1126,6 @@ pub fn verify_subshards_out_of_core(
     let (mut disk_cached_hits, mut newly_verified) = (0usize, 0usize);
     for (step_label, sub_shard_key, sub_decl_source) in subshards {
         if store_has_provenanced_subshard(store, sub_shard_key) {
-            let _ = store.batch_increment_action_hits(std::slice::from_ref(sub_shard_key));
             disk_cached_hits += 1;
             continue;
         }
@@ -1142,7 +1180,9 @@ pub(crate) struct UntrustedCutsVerdict {
 /// imports (`imports`, as the check path feeds the splitter) and the element itself. The `trusted`
 /// receipt table is one flat key space and a current receipt skips the replay, so a key the planner
 /// chose could alias another consumer's receipt, and one blind to the imports would hit after an
-/// imported module changed. The replays pass no Lean options, so that component stays empty.
+/// imported module changed. The replays pass no Lean options, so that component stays empty. The
+/// `v5` prefix excludes both pre-sandbox receipts and experimental v4 receipts
+/// produced without the effects gate.
 pub(crate) fn untrusted_cut_store_key(
     toolchain: &str,
     imports: &[String],
@@ -1155,7 +1195,7 @@ pub(crate) fn untrusted_cut_store_key(
     let env = format!("{}:{}", hash(&imports.join("\n")), hash(env_source));
     let step = format!("{label}:{}", hash(source));
     let key = fission(toolchain, &env, &step, &[]);
-    format!("untrusted-cuts-v3:{key}")
+    format!("untrusted-cuts-v5:{key}")
 }
 
 /// Replay `items` (`(step_label, receipt_key, decl_source)`) one by one over `env_source` with no
@@ -1167,6 +1207,9 @@ pub(crate) fn untrusted_cut_store_key(
 /// replay; a key with a current receipt is a hit. With `pinned` (`(declaration, kernel type hash)`)
 /// each replay's own reply must also elaborate that declaration to that hash, the receipt records
 /// the hash, and only a receipt that carries it is a hit. Returns `(hits, newly_verified)`.
+///
+/// The text is untrusted, so each replay runs in a worker under `bwrap` (`sandbox`), never in the
+/// shared pool: elaboration can run code, and the worker is all that stands between it and the host.
 #[allow(clippy::too_many_arguments)]
 fn replay_untrusted_cuts_audited(
     store: &mut TurboStore,
@@ -1174,6 +1217,7 @@ fn replay_untrusted_cuts_audited(
     lean_path: &str,
     env_vars: &HashMap<String, String>,
     lean_bin: &Path,
+    sandbox: &crate::zygote::UntrustedSandboxSpec,
     env_source: &str,
     items: &[(String, String, String)],
     pinned: Option<&(String, String)>,
@@ -1187,7 +1231,6 @@ fn replay_untrusted_cuts_audited(
             |(_, hash)| store.has_attested_decl_receipt(key, "trusted", label, hash),
         );
         if hit {
-            let _ = store.batch_increment_action_hits(std::slice::from_ref(key));
             hits += 1;
             continue;
         }
@@ -1214,6 +1257,7 @@ fn replay_untrusted_cuts_audited(
             &targets,
             None,
             &[],
+            Some(sandbox),
         )?;
         anyhow::ensure!(
             reply.import_ok && reply.ok && !reply.crashed && !reply.timed_out,
@@ -1274,15 +1318,15 @@ fn gate_cut_shard(label: &str, source: &str, name: &str) -> Result<()> {
         "{hygiene}: shard `{label}` is not clean: {blocked:?}"
     );
     reject_cut_shard_effects(label, source)?;
-    let word_break = |c: char| !(c.is_alphanumeric() || "_'!?.".contains(c));
+    let word_break = |c: char| !(c.is_alphanumeric() || "_'!?.#".contains(c));
     let mut words = clean.split(word_break).filter(|word| !word.is_empty());
-    let plain = label != name && !label.contains('.');
+    let plain = label != name && !label.contains(['.', '#']);
     anyhow::ensure!(
         plain && words.next() == Some("theorem") && words.next() == Some(label),
         "{parse}: shard `{label}` must start with `theorem {label}`, a plain name other than `{name}`"
     );
     let extra = words.find(|word| {
-        ["where", "rec"].contains(word) || splitter::COMMAND_START_WORDS.contains(word)
+        word.contains('#') || ["where", "rec"].contains(word) || splitter::COMMAND_START_WORDS.contains(word)
     });
     anyhow::ensure!(
         extra.is_none(),
@@ -1312,13 +1356,11 @@ const CUT_SHARD_EFFECT_SEGMENTS: &[&str] = &[
     "evalDecl",
 ];
 
-/// Stop-gap for the unsandboxed shard replays (Astra P1-2): the identity probe runs in `bwrap`,
-/// but the shard and discharge replays elaborate in the ordinary zygote worker, which has the
-/// host's filesystem and network. Until those replays run in the sandbox, a shard is rejected if
-/// it could run code at elaboration time at all: `#eval`, `run_tac`/`run_cmd`/`run_elab`, any
-/// `IO` (`liftIO`, `IO.*`), `unsafe`, `implemented_by`, `extern`, `initialize`, `evalConst` and the
-/// macro, attribute and host-read forms the splitter's effect scanners flag. A subgoal cut is a
-/// plain tactic or term proof, so honest shards never use these.
+/// Bubblewrap confines host effects. It cannot authenticate the worker's stdout:
+/// arbitrary elaborator code could forge a successful reply and hence a CAS receipt.
+/// Trust the toolchain, imported elaborators and source-of-record prefix/signature.
+/// Admit only plain cuts, scanning even signatures before any cache lookup. This
+/// conservative filter is defense in depth, not a verifier for arbitrary Lean plugins.
 fn reject_cut_shard_effects(label: &str, source: &str) -> Result<()> {
     let clean = splitter::strip_lean_comments(source);
     let effect = CUT_SHARD_EFFECT_SEGMENTS
@@ -1333,7 +1375,7 @@ fn reject_cut_shard_effects(label: &str, source: &str) -> Result<()> {
         });
     anyhow::ensure!(
         effect.is_none(),
-        "{}: shard `{label}` could run {} while it elaborates outside a sandbox",
+        "{}: shard `{label}` could run {} during elaboration",
         cuts_rejected("effects"),
         effect.unwrap_or_default()
     );
@@ -1436,11 +1478,18 @@ impl UntrustedCutEnv {
 /// that replays alone over `prefix`. `signature` is `theorem <name> <binders> : <goal>` and
 /// `prefix` the source before it, both as in the source of record; `project_dir` is its Lean
 /// project. Fails closed, naming the first rejecting stage: `size` (over 256 shards or 1 MiB of
-/// source), `hygiene`, `effects` (a shard that could run code while it elaborates, outside the
-/// sandbox), `parse`, `probe`, `identity` (the sandboxed probe, which needs `bwrap`, cannot attest
-/// the statement with no shard in scope), `shard replay`, `identity pin` (beside the shards the
+/// source), `hygiene`, `effects`, `parse`, `probe`, `env` (the project has no single replay environment, or
+/// sets Lean options), `identity` (the sandboxed probe, which needs `bwrap`, cannot attest the
+/// statement with no shard in scope), `shard replay`, `identity pin` (beside the shards the
 /// statement has another kernel hash) and `discharge` (whose own reply must carry that hash too).
 /// Receipt keys bind the digests of the modules `prefix` imports.
+///
+/// Elaborating untrusted text can run code, so every elaboration of it runs under `bwrap`: the
+/// identity probe, and the shard replays, the identity pin and the discharge each in a fresh worker
+/// spawned in a sandbox of its own ([`crate::zygote::UntrustedSandboxSpec`]) with the toolchain,
+/// a read-only import snapshot, a fresh `/tmp`, no network and no caller
+/// environment. Without a working `bwrap` the replays fail closed. The text gates in front defend
+/// the logic of the chain, and the sandbox defends the host.
 ///
 /// The probe, the shard replays and the discharge all elaborate in ONE environment, resolved here
 /// from `project_dir` exactly as the sandboxed probe resolves it ([`UntrustedCutEnv`]): the
@@ -1492,12 +1541,15 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
         })
         .with_context(|| cuts_rejected("identity"))?;
 
+    let sandbox = crate::zygote::UntrustedSandboxSpec {
+        project_dir: project_dir.to_path_buf(),
+    };
     let replay = |store: &mut TurboStore,
                   env: &str,
                   items: &[(String, String, String)],
                   pin: Option<&(String, String)>| {
         replay_untrusted_cuts_audited(
-            store, toolchain, lean_path, env_vars, lean_bin, env, items, pin,
+            store, toolchain, lean_path, env_vars, lean_bin, &sandbox, env, items, pin,
         )
     };
     let item = |(label, source): &(String, String)| {
@@ -1518,6 +1570,7 @@ pub(crate) fn verify_untrusted_subgoal_cuts(
         &chain,
         &stub,
         &[],
+        Some(&sandbox),
     )
     .with_context(|| cuts_rejected("identity pin"))?;
     anyhow::ensure!(

@@ -16,13 +16,16 @@
 pub mod c_abi;
 pub mod cache_sync;
 mod check;
+pub mod dag_scheduler;
 mod db;
 pub mod fast_check;
 pub mod kernel;
 mod lake_build;
+pub mod materialize_plan;
 pub mod matryoshka;
 pub mod mcp;
 pub mod module_builder;
+mod onboarding;
 mod pack;
 pub mod phase_timing;
 mod pr_verify;
@@ -130,6 +133,10 @@ enum Commands {
         /// Seed TheoremProofCAS with all verified theorem shards after build completes
         #[arg(long, default_value_t = false)]
         seed_shards: bool,
+        /// Run full independent kernel replay (`Kernel.Environment.replay`) and `KernelGate` audit
+        /// on all built/restored `.olean`s and mint `trusted` CAS authority
+        #[arg(long, default_value_t = false)]
+        audit: bool,
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
@@ -164,12 +171,13 @@ enum Commands {
         /// Offload uncached theorem shard verification to a remote `turbo-lean serve` HTTP endpoint (e.g. http://127.0.0.1:9400)
         #[arg(long)]
         remote_http: Option<String>,
-        /// Wall-clock budget in seconds for the whole check, shared by its Lean requests
-        /// (0 = no extra limit: the requests keep the `[zygote] timeout_secs` /
-        /// `TURBO_LEAN_TIMEOUT_MS` budget, 90 s by default)
+        /// Wall-clock budget in seconds for the whole check, from its start, shared by its Lean
+        /// requests (0 = the `[zygote] timeout_secs` / `TURBO_LEAN_TIMEOUT_MS` budget if set, else
+        /// 90 s per Lean request and 15 min in total for the checking phase; the one-time import
+        /// replay of a large dependency such as Mathlib is not counted)
         #[arg(long, default_value_t = 0)]
         timeout: u64,
-        /// Kernel verification engine (`auto`, `standard`, `con-leche`, or `both`)
+        /// Kernel verification engine (`auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`)
         #[arg(long)]
         kernel: Option<String>,
         /// Emit `.olean`, `.ilean`, `.hash`, and Lake `.trace` artifacts into `.lake/build` on 0-sorry module check
@@ -329,7 +337,7 @@ enum Commands {
         /// Optional subdirectory or file scope to restrict verification to (e.g. ProximityPrize/SubmissionUpper)
         #[arg(long)]
         scope: Option<PathBuf>,
-        /// Kernel verification engine (`auto`, `standard`, `con-leche`, or `both`)
+        /// Kernel verification engine (`auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`)
         #[arg(long)]
         kernel: Option<String>,
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
@@ -421,7 +429,7 @@ enum Commands {
         /// Absolute external kernel checker path outside the checkout for dual-auditor cross-checking
         #[arg(long)]
         nanoda_bin: Option<PathBuf>,
-        /// Kernel verification engine (`auto`, `standard`, `con-leche`, or `both`)
+        /// Kernel verification engine (`auto`, `standard`, `con-leche`, `both`, `alien`, or `both-alien`)
         #[arg(long)]
         kernel: Option<String>,
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
@@ -531,6 +539,33 @@ enum Commands {
         #[arg(long)]
         project_dir: Option<PathBuf>,
     },
+    /// Build the proof worker for a project's toolchain in the background.
+    #[command(hide = true)]
+    PrewarmWorker {
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
+    /// Register the MCP server with this machine's coding agents (Claude Code, Codex, OpenCode)
+    Setup {
+        /// Agent to configure (`auto` = every detected agent; `all` = try all three)
+        #[arg(long, value_enum, default_value = "auto")]
+        agent: onboarding::AgentChoice,
+        /// `user` registers once for every project; `project` writes `.mcp.json` (Claude Code only) in the project root of `--project-dir`
+        #[arg(long, value_enum, default_value = "user")]
+        scope: onboarding::Scope,
+        /// Project directory for `--scope project`
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        /// Show what would change without writing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Diagnose the install: toolchain, git >= 2.46, bwrap, MCP handshake and agent registration
+    Doctor {
+        /// Project directory (defaults to the current one)
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
     /// Inspect or reset live multi-agent /dev/shm latency, bottleneck, and token-efficiency analytics
     Analytics {
         /// Reset accumulated analytics counters
@@ -610,6 +645,21 @@ fn main() -> Result<()> {
     // `check` and `agent-step` vouch for declarations, not for the modules that use them: when the
     if matches!(&cli.command, Commands::Daemon { .. }) {
         return run(cli);
+    }
+    if let Commands::PrewarmWorker { project_dir } = &cli.command {
+        let note = zygote::ensure_worker_for_project(project_dir, cli.cache_dir.as_deref())?;
+        eprintln!("turbo-lean: proof worker ready ({})", note.as_deref().unwrap_or("already built"));
+        return Ok(());
+    }
+    match &cli.command {
+        Commands::Setup {
+            agent,
+            scope,
+            project_dir,
+            dry_run,
+        } => return onboarding::run_setup(*agent, *scope, project_dir, *dry_run, cli.json),
+        Commands::Doctor { project_dir } => return onboarding::run_doctor(project_dir, cli.json),
+        _ => {}
     }
     let _lifecycle = if matches!(
         &cli.command,
@@ -1138,6 +1188,7 @@ fn run(cli: Cli) -> Result<()> {
             "TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG",
             splitter::FFI_CACHE_SOURCES_ENV,
             splitter::HYGIENE_TEST_MODULES_ENV,
+            splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
             splitter::TRUSTED_HOST_EFFECTS_ENV,
             "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
             splitter::TRUSTED_PURE_ELAB_ENV,
@@ -1226,9 +1277,10 @@ fn run(cli: Cli) -> Result<()> {
             .filter(|s| !s.trim().is_empty())
     };
     let mut config_kernel_setting: Option<String> = None;
-    // `[ffi] cache_sources` and `[hygiene] test_modules` come only from the project config.
+    // `[ffi] cache_sources` and `[hygiene]` module lists come only from the project config.
     std::env::remove_var(splitter::FFI_CACHE_SOURCES_ENV);
     std::env::remove_var(splitter::HYGIENE_TEST_MODULES_ENV);
+    std::env::remove_var(splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
     if let Some(ref dir) = dir {
         let config = splitter::read_project_config(dir, rev)?.unwrap_or_default();
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
@@ -1288,6 +1340,12 @@ fn run(cli: Cli) -> Result<()> {
         std::env::set_var(
             splitter::HYGIENE_TEST_MODULES_ENV,
             test_modules.unwrap_or_default().join(","),
+        );
+        let neg_control_modules =
+            shm_cache::toml_string_array(&config, "hygiene", "negative_control_modules");
+        std::env::set_var(
+            splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+            neg_control_modules.unwrap_or_default().join(","),
         );
         if rev.is_some()
             || std::env::var_os(splitter::TRUSTED_HOST_EFFECTS_ENV).is_none()
@@ -1993,9 +2051,10 @@ fn run(cli: Cli) -> Result<()> {
             trust_domain,
             pin_level,
             seed_shards,
+            audit,
             diagnostics_out,
             ..
-        } => lake_build::run_build_command_with_diagnostics(
+        } => lake_build::run_build_command_with_diagnostics_and_audit(
             &mut store,
             cli.json,
             targets,
@@ -2004,6 +2063,7 @@ fn run(cli: Cli) -> Result<()> {
             pin_level,
             seed_shards,
             diagnostics_out.as_deref(),
+            audit,
         ),
 
         Commands::HydrateTraces { project_dir } => {
@@ -2060,6 +2120,20 @@ fn run(cli: Cli) -> Result<()> {
                 std::env::set_var(kernel::KERNEL_ENGINE_ENV, sel.as_str());
                 std::env::remove_var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV);
             }
+            // Build the proof worker (and the `--allow-macro-cmd` plugins) before `--timeout`
+            // or any request budget starts: the check's clock runs from process start, so it
+            // restarts after this process built or waited for the worker. The worker is the one
+            // of the project the check runs in, which `.` may only contain (`check proj/A.lean`).
+            let _budget_restart = if remote_http.is_none() {
+                let worker_project = check::check_project_dir(&file, &project_dir);
+                let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
+                if splitter::allow_macro_cmd_enabled() {
+                    zygote::ensure_poison_plugins_for_project(&worker_project, &store.root)?;
+                }
+                built.map(|_| phase_timing::activate_phase_timer(&phase_timing::PhaseTimer::new()))
+            } else {
+                None
+            };
             if timeout > 0 {
                 let file_disp = file.display().to_string();
                 let decl_disp = decl.clone();
@@ -2685,7 +2759,10 @@ fn run(cli: Cli) -> Result<()> {
             project_dir,
         } => mcp::run_telemetry_command(&action, project_dir.as_deref(), cli.json),
 
-        Commands::Daemon { .. } => unreachable!("handled before opening SQLite store"),
+        Commands::Daemon { .. } | Commands::PrewarmWorker { .. } => unreachable!("handled before opening SQLite store"),
         Commands::RemotePrebuild { .. } => unreachable!("handled before opening SQLite store"),
+        Commands::Setup { .. } | Commands::Doctor { .. } => {
+            unreachable!("handled before opening SQLite store")
+        }
     }
 }

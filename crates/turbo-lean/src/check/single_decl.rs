@@ -1035,6 +1035,28 @@ theorem good : Witness.value = 7 := rfl
     }
 
     #[test]
+    fn ambiguous_scope_import_routing() -> Result<()> {
+        let scratch = PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "routing")?;
+        let root = scratch.path.join("Root.lean");
+        let body = "namespace A\ndefine_pair Pair where\n  1\n  end A\ntheorem outside : True := trivial\n";
+        for module in ["L", "R"] {
+            fs::write(scratch.path.join(format!("{module}.lean")), body)?;
+        }
+        for local in ["", body] {
+            fs::write(&root, format!("import L\nimport R\n{local}"))?;
+            let found = crate::check::resolve_workspace_imported_decl_submodule(
+                &scratch.path, &root, "_root_.L.outside", |file, _, split| {
+                    let module = file.file_stem().unwrap().to_string_lossy();
+                    split.shards[0].qualified_name = format!("{module}.outside");
+                    Ok(())
+                },
+            )?;
+            assert_eq!(found, Some(scratch.path.join("L.lean")));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_umbrella_decl_ambiguity() -> Result<()> {
         let scratch =
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "umbrella")?;
@@ -1055,6 +1077,7 @@ theorem good : Witness.value = 7 := rfl
                 &scratch.path,
                 &scratch.path.join("Root.lean"),
                 target,
+                |_, _, _| unreachable!(),
             )
         };
         assert!(resolve("good").is_err());
@@ -4703,6 +4726,7 @@ pub(super) fn check_single_decl(
                             &prefix_src,
                             &stub_sig,
                             &file_lean_args,
+                            None,
                         )
                         .is_ok_and(|rep| {
                             rep.import_ok
@@ -4714,13 +4738,13 @@ pub(super) fn check_single_decl(
                                 .is_ok()
                         });
 
-                    let mut cached_hit_keys: Vec<String> = Vec::new();
+                    let mut cached_hits = 0;
                     let mut uncached_subs: Vec<(&splitter::FissionSubShard, &String, String)> =
                         Vec::new();
                     if prefix_type_matches {
                         for (sub, f_key) in fission_sub_shards.iter().zip(fission_keys.iter()) {
                             if cached_subs.contains_key(f_key) {
-                                cached_hit_keys.push(f_key.clone());
+                                cached_hits += 1;
                             } else {
                                 let sub_decl_full = if closing_suffix.trim().is_empty() {
                                     sub.sub_decl_source.clone()
@@ -4737,10 +4761,7 @@ pub(super) fn check_single_decl(
                     }
 
                     if prefix_type_matches && uncached_subs.is_empty() {
-                        if !cached_hit_keys.is_empty() {
-                            let _ = store.batch_increment_action_hits(&cached_hit_keys);
-                        }
-                        fission_cached_subshards = cached_hit_keys.len();
+                        fission_cached_subshards = cached_hits;
                         fission_verified_subshards = 0;
                         verified_via_zygote = true;
                         accelerator_assisted = true;
@@ -4818,10 +4839,7 @@ pub(super) fn check_single_decl(
                                     toolchain,
                                     &newly_verified_subshards,
                                 )?;
-                                if !cached_hit_keys.is_empty() {
-                                    let _ = store.batch_increment_action_hits(&cached_hit_keys);
-                                }
-                                fission_cached_subshards = cached_hit_keys.len();
+                                fission_cached_subshards = cached_hits;
                                 fission_verified_subshards = uncached_subs.len();
                                 verified_via_zygote = true;
                                 accelerator_assisted = true;

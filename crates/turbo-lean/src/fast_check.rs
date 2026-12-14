@@ -2414,6 +2414,13 @@ pub fn run_fast_check_command(
         let src_text = fs::read_to_string(&file)
             .with_context(|| format!("Failed to read {}", file.display()))?;
         let project_root = crate::lake_build::find_project_root(&file);
+        if crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]).has_ambiguous_scope {
+            return crate::check::run_check_command(
+                store, false, json, file,
+                (!decl_arg.is_empty() && decl_arg != "auto").then_some(decl_arg),
+                project_root, None, true, None,
+            );
+        }
         let confirmed_decl = confirm_single_fastcheck_decl(
             &src_text,
             Some(decl_arg.as_str()),
@@ -2502,6 +2509,11 @@ pub fn run_fast_check_command(
     let cpu_batch = if !src_text.contains("def main") {
         let project_root = crate::lake_build::find_project_root(&canon_file);
         let split = crate::splitter::split_lean_source(&src_text, &[]);
+        if split.has_ambiguous_scope {
+            return crate::check::run_check_command(
+                store, false, json, file, None, project_root, None, true, None,
+            );
+        }
         for shard in &split.shards {
             crate::check::confirm_decl_identity(&src_text, shard, &project_root, &canon_file)?;
         }
@@ -4208,6 +4220,8 @@ fn try_eval_decl_stage1_cex_json(
 /// Resolve against qualified shard identities before extracting any statement for evaluation.
 fn extract_selected_decls(src: &str, target: Option<&str>) -> Result<Vec<ExtractedDecl>> {
     let split = crate::splitter::split_lean_source_fast_no_cone(src, &[]);
+    anyhow::ensure!(!split.has_ambiguous_scope,
+        "Extension scope requires whole-file verification with turbo-lean check");
     match target.filter(|t| !t.is_empty() && *t != "auto") {
         Some(target) => Ok(
             crate::splitter::find_decl_shard_index(&split.shards, target)?
@@ -4253,6 +4267,8 @@ fn confirm_single_fastcheck_decl(
     file: &Path,
 ) -> Result<String> {
     let split = crate::splitter::split_lean_source_fast_no_cone(src, &[]);
+    anyhow::ensure!(!split.has_ambiguous_scope,
+        "Extension scope requires whole-file verification with turbo-lean check");
     match decl_filter.filter(|t| !t.is_empty() && *t != "auto") {
         Some(target) => {
             let idx = crate::splitter::find_decl_shard_index(&split.shards, target)?.with_context(
@@ -4297,6 +4313,8 @@ pub(crate) fn extract_confirmed_fastcheck_pairs(
         std::slice::from_ref(&canon_resolved),
     )?;
     let split = crate::splitter::split_lean_source_fast_no_cone(src, &[]);
+    anyhow::ensure!(!split.has_ambiguous_scope,
+        "Extension scope requires whole-file verification with turbo-lean check");
     let shards: Vec<&crate::splitter::TheoremShard> = match decl_filter
         .filter(|t| !t.is_empty() && *t != "auto")
     {
@@ -4354,6 +4372,7 @@ pub fn try_stateless_agent_step_cex(
         .unwrap_or_else(|_| resolved_file.clone());
     crate::module_builder::try_project_lake_inputs_tag(&canon_dir)?;
     let split = crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]);
+    if split.has_ambiguous_scope { return Ok(None); }
     let target_shards: Vec<&crate::splitter::TheoremShard> =
         match decl_filter.filter(|t| !t.is_empty() && *t != "auto") {
             Some(target) => match crate::splitter::find_decl_shard_index(&split.shards, target)? {
@@ -4496,7 +4515,9 @@ pub fn evaluate_agent_step_value(
             }
         };
 
+        // Skip lexical acceleration and fall through to Stage 2.
         let target_shards: Vec<&crate::splitter::TheoremShard> = match decl_filter {
+            _ if split.has_ambiguous_scope => Vec::new(),
             Some(df) if !df.is_empty() && df != "auto" => {
                 match crate::splitter::find_decl_shard_index(&split.shards, df)? {
                     Some(idx) => vec![&split.shards[idx]],

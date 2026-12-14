@@ -625,6 +625,173 @@ mod tests {
         Ok(())
     }
 
+    /// Mathlib/Verity shape: `dep_lint`'s `lake-manifest.json` lists an unimported git-pinned
+    /// sibling `dep_cli` (0 modules in the cone) alongside an imported sibling `dep_used`.
+    /// `install_dep_cones` + `dep_cone_set` must retain `dep_lint` and record replay authority for
+    /// both `dep_used` and `dep_lint` despite `dep_cli` having no cone, while still dropping
+    /// `dep_lint` fail-closed if `dep_used` (which `dep_lint` `.olean`-imports) is damaged.
+    #[test]
+    fn test_dep_cone_retains_authority_with_unimported_manifest_sibling_and_drops_missing_imported(
+    ) -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct ResetConeRoot;
+        impl Drop for ResetConeRoot {
+            fn drop(&mut self) {
+                set_dep_cone_store_root(None);
+            }
+        }
+        let _reset = ResetConeRoot;
+        set_dep_cone_store_root(None);
+        let dir = make_temp_test_dir("dep_cone_unimported_sibling");
+        let (proj, dep_lint) = make_git_pinned_dep_project(
+            &dir,
+            &[("Top", "import DepUsed.Base\ndef topVal : Nat := usedVal + 1\n")],
+            (
+                "lakefile.toml",
+                "name = \"dep_lint\"\ndefaultTargets = [\"DepLint\"]\n[[lean_lib]]\nname = \"DepLint\"\n",
+            ),
+            &[],
+        )?;
+        let packages_dir = proj.join(".lake/packages");
+        let rev_cli = "1111111111111111111111111111111111111111";
+        let rev_used = "2222222222222222222222222222222222222222";
+        let dep_cli = packages_dir.join("dep_cli");
+        let dep_used = packages_dir.join("dep_used");
+        fs::create_dir_all(dep_cli.join("DepCli"))?;
+        fs::create_dir_all(dep_used.join("DepUsed"))?;
+        let tc = fs::read_to_string(proj.join("lean-toolchain"))?;
+        fs::write(dep_cli.join("lean-toolchain"), &tc)?;
+        fs::write(
+            dep_cli.join("lakefile.toml"),
+            "name = \"dep_cli\"\ndefaultTargets = [\"DepCli\"]\n[[lean_lib]]\nname = \"DepCli\"\n",
+        )?;
+        fs::write(dep_cli.join("DepCli/Unused.lean"), "def unusedCli : Nat := 9\n")?;
+        mark_trusted_snapshot_git_pinned_dir(&dep_cli, rev_cli);
+
+        fs::write(dep_used.join("lean-toolchain"), &tc)?;
+        fs::write(
+            dep_used.join("lakefile.toml"),
+            "name = \"dep_used\"\ndefaultTargets = [\"DepUsed\"]\n[[lean_lib]]\nname = \"DepUsed\"\n",
+        )?;
+        fs::write(dep_used.join("DepUsed/Base.lean"), "def usedVal : Nat := 41\n")?;
+        mark_trusted_snapshot_git_pinned_dir(&dep_used, rev_used);
+
+        fs::write(
+            dep_lint.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "name": "dep_lint",
+                "lakeDir": ".lake",
+                "packages": [
+                    { "type": "git", "name": "dep_used", "rev": rev_used, "configFile": "lakefile.toml" },
+                    { "type": "git", "name": "dep_cli", "rev": rev_cli, "configFile": "lakefile.toml" }
+                ]
+            })
+            .to_string(),
+        )?;
+        let root_manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(proj.join("lake-manifest.json"))?)?;
+        let mut pkgs = root_manifest["packages"].as_array().unwrap().clone();
+        pkgs.push(serde_json::json!({
+            "type": "git", "scope": "", "name": "dep_used", "manifestFile": "lake-manifest.json",
+            "rev": rev_used, "inherited": true, "configFile": "lakefile.toml", "inputRev": rev_used,
+            "url": "https://example.invalid/dep_used"
+        }));
+        pkgs.push(serde_json::json!({
+            "type": "git", "scope": "", "name": "dep_cli", "manifestFile": "lake-manifest.json",
+            "rev": rev_cli, "inherited": true, "configFile": "lakefile.toml", "inputRev": rev_cli,
+            "url": "https://example.invalid/dep_cli"
+        }));
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "name": "app",
+                "lakeDir": ".lake",
+                "packages": pkgs
+            })
+            .to_string(),
+        )?;
+        fs::write(proj.join("App.lean"), "import App.Use\n")?;
+        fs::write(
+            proj.join("App/Use.lean"),
+            "import DepLint.Top\ntheorem t : topVal = 42 := rfl\n",
+        )?;
+
+        let mut producer = TurboStore::open(Some(&dir.join("producer")))?;
+        build_project_modules_native(&mut producer, &proj, &[], "trusted", 1, false, true, None)?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+        let pubs = collect_dep_cone_publications(&producer, &cfg, &dag)?;
+        assert_eq!(pubs.len(), 2, "only DepUsed.Base and DepLint.Top are published");
+
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage)?;
+        let mut by_key: BTreeMap<String, Vec<DepConeInstallModule>> = BTreeMap::new();
+        for p in &pubs {
+            let mut files = BTreeMap::new();
+            for (suffix, f, path) in &p.files {
+                let staged = stage.join(&f.blake3);
+                fs::copy(path, &staged)?;
+                files.insert(suffix.clone(), (f.clone(), staged));
+            }
+            by_key.entry(p.key.clone()).or_default().push(DepConeInstallModule {
+                module: p.module.clone(),
+                files,
+                csimp_posture: None,
+                env_digest: Some(p.env_digest.clone()),
+            });
+        }
+
+        let _ = fs::remove_dir_all(dep_lint.join(".lake"));
+        let _ = fs::remove_dir_all(dep_used.join(".lake"));
+        let consumer_root = dir.join("consumer");
+        let mut consumer = TurboStore::open(Some(&consumer_root))?;
+        set_dep_cone_store_root(Some(&consumer_root));
+        let ucfg = resolve_project_config_with_trust(&proj, true)?;
+        let rep = install_dep_cones(
+            &mut consumer,
+            &ucfg,
+            DepConeSource::Pinned,
+            by_key,
+            &["trusted"],
+        )?;
+        assert_eq!(
+            (rep.cones, rep.modules, rep.replay_authority_rows, rep.modules_without_authority),
+            (2, 2, 2, 0),
+            "unimported sibling dep_cli must not drop dep_lint authority: {rep:?}"
+        );
+        let udag = build_module_dag_with_trust(&ucfg, &[], true)?;
+        assert!(udag.nodes.keys().all(|m| m.starts_with("App")), "{:?}", udag.nodes.keys());
+
+        let used_key = pubs
+            .iter()
+            .find(|p| p.module == "DepUsed.Base")
+            .unwrap()
+            .key
+            .clone();
+        let used_olean = consumer_root
+            .join("dep-cones/pinned")
+            .join(&used_key)
+            .join("lib/lean/DepUsed/Base.olean");
+        let mut perm = fs::metadata(&used_olean)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(&used_olean, perm)?;
+        fs::write(&used_olean, b"corrupted")?;
+        assert!(
+            dep_cone_set(&ucfg).is_empty(),
+            "damaging imported sibling dep_used must drop dep_lint as well"
+        );
+
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// ProofWidgets shape: a pinned dependency library with a `needs` custom target turbo-lean cannot
     /// build, whose component embeds a git-tracked JS file with `include_str`. Without
     /// `[host_effects] trust` its Lake `.olean` is not reused, so the DAG reaches the
@@ -766,6 +933,219 @@ mod tests {
         Ok(())
     }
 
+    /// The refusal names the module whose own source reads host state, only counts the importers
+    /// that inherit it, and prints a `[host_effects] trust` snippet that, applied verbatim, clears
+    /// the whole refused closure.
+    #[test]
+    fn test_host_effects_error_names_root_cause_counts_importers_and_snippet_clears_it(
+    ) -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "");
+        let dir = make_temp_test_dir("host_effects_root_cause_error");
+        let bad = "initialize shadow : String ← IO.FS.readFile \"/etc/shadow\"\n";
+        let (proj, _dep) = make_git_pinned_lint_dep_project(
+            &dir,
+            &[
+                ("Header", HEADER_LIKE_LINTER),
+                ("Bad", bad),
+                ("Mid", "import DepLint.Bad\ndef mid : Nat := 1\n"),
+                ("Top", "import DepLint.Mid\ndef top : Nat := 1\n"),
+            ],
+        )?;
+        fs::write(proj.join("App/Use.lean"), "import DepLint.Top\ndef x : Nat := 1\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        let msg = format!(
+            "{:#}",
+            purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")])
+                .expect_err("a host-reading pinned dep module must be refused without trust")
+        );
+        assert!(
+            msg.contains("3 dependency module(s) are refused: 1 on their own account")
+                && msg.contains("2 only because they import one of those"),
+            "root cause and importers must be counted separately: {msg}"
+        );
+        assert!(
+            msg.contains("- `DepLint.Bad` (package `dep_lint`): reads host state"),
+            "the root cause must be named with its reason: {msg}"
+        );
+        assert!(
+            !msg.contains("DepLint.Mid") && !msg.contains("DepLint.Top"),
+            "collateral importers must not be listed: {msg}"
+        );
+        assert!(
+            msg.contains("existing `[host_effects]` table")
+                && msg.contains("docs/AGENT_ONBOARDING.md#trust-model"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("Rebuild that dependency package explicitly") && msg.len() < 4096,
+            "no misleading rebuild advice, bounded size: {msg}"
+        );
+        // Applying exactly the printed snippet clears the refusal: no further trust edits.
+        let trusted = printed_trust_list(&msg);
+        assert_eq!(trusted, ["DepLint.Bad"]);
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, trusted.join(","));
+        let purged = purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")])?;
+        assert!(!purged, "the printed trust list must clear the importers too");
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The `trust` array of the `[host_effects]` snippet in `msg`, parsed as TOML.
+    fn printed_trust_list(msg: &str) -> Vec<String> {
+        let start = msg.find("[host_effects]\ntrust = [").expect("snippet");
+        let end = start + msg[start..].find("\n]\n").expect("snippet end") + 3;
+        let table: toml::Table = toml::from_str(&msg[start..end]).expect("snippet is valid TOML");
+        table["host_effects"]["trust"]
+            .as_array()
+            .expect("trust array")
+            .iter()
+            .map(|v| v.as_str().expect("string").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_host_effects_error_render_cases() {
+        let root = |n: &'static str| (n, "mathlib", READS_HOST_WHY);
+        // Trusted git unavailable: say it first, offer no trust snippet and no root-cause list.
+        let roots = HostEffectRoots {
+            git_blocked: vec![root("Mathlib.A")],
+            collateral: 5,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, Some("git 2.43.0 < 2.46"));
+        assert!(msg.contains("\nFIRST: trusted git is unavailable (git 2.43.0 < 2.46)"), "{msg}");
+        assert!(
+            msg.contains("TURBO_LEAN_GIT") && msg.contains("AGENT_ONBOARDING.md#git-requirement"),
+            "{msg}"
+        );
+        assert!(!msg.contains("trust = [") && !msg.contains("Root causes"), "{msg}");
+        // Root-project / path / dirty roots: trust cannot apply, real fix given.
+        let roots = HostEffectRoots { other: vec![root("Dep.A")], ..Default::default() };
+        let msg = render_host_effect_error(&roots, None);
+        assert!(
+            msg.contains("cannot be trusted") && msg.contains("remove the host read"),
+            "{msg}"
+        );
+        assert!(!msg.contains("trust = [") && !msg.contains("FIRST"), "{msg}");
+        // Mixed: untrustable roots are listed before trustable ones, the snippet tells to merge,
+        // and the importers are not promised to be cleared by the snippet alone.
+        let trustable: Vec<_> = (0..12).map(|i| format!("Mathlib.T{i}")).collect();
+        let roots = HostEffectRoots {
+            trustable: trustable.iter().map(|n| (n.as_str(), "mathlib", READS_HOST_WHY)).collect(),
+            other: vec![("Path.Dep.Bad", "pathdep", EXEC_WHY)],
+            untraced: vec![("Pinned.Emb", "pinned", INCLUDE_WHY)],
+            collateral: 40,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, None);
+        let (bad, emb, t0) =
+            (msg.find("`Path.Dep.Bad`"), msg.find("`Pinned.Emb`"), msg.find("`Mathlib.T0`"));
+        assert!(bad < emb && emb < t0 && t0.is_some(), "untrustable roots first: {msg}");
+        assert!(msg.contains("Root causes (10 of 14 shown)"), "{msg}");
+        assert!(
+            msg.contains("existing `[host_effects]` table")
+                && msg.contains("keeping its current entries"),
+            "must tell to merge: {msg}"
+        );
+        assert!(
+            msg.contains("The 40 importers are cleared only once every root cause is.")
+                && !msg.contains("clears the 40"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("cannot be trusted") && msg.contains("never reads `[host_effects] trust`"),
+            "{msg}"
+        );
+        assert_eq!(printed_trust_list(&msg).len(), 12);
+    }
+
+    #[test]
+    fn test_host_effects_error_snippet_is_valid_toml_and_bounded() {
+        // TOML escaping of unusual names, and the promise to clear importers when nothing blocks.
+        let roots = HostEffectRoots {
+            trustable: vec![("Dep.«a\"b»", "dep", READS_HOST_WHY)],
+            collateral: 3,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, None);
+        assert_eq!(printed_trust_list(&msg), ["Dep.«a\"b»"]);
+        assert!(msg.contains("It clears the 3 importers too."), "{msg}");
+        // Thousands of roots and importers: a few KB, explicit truncation, still valid TOML.
+        let names: Vec<String> =
+            (0..3000).map(|i| format!("Mathlib.Some.Deep.Module{i}")).collect();
+        let roots = HostEffectRoots {
+            trustable: names.iter().map(|n| (n.as_str(), "mathlib", READS_HOST_WHY)).collect(),
+            collateral: 20_000,
+            ..Default::default()
+        };
+        let msg = render_host_effect_error(&roots, None);
+        assert!(msg.len() < 6144, "unbounded message: {} bytes", msg.len());
+        let printed = printed_trust_list(&msg);
+        assert!(printed.len() < 100 && names.starts_with(&printed), "{} names", printed.len());
+        assert!(
+            msg.contains(&format!("Only the first {} of 3000 names fit", printed.len())),
+            "truncation must be stated: {msg}"
+        );
+        assert!(msg.contains("The 20000 importers are cleared only once every root cause is."));
+        assert!(msg.contains("Root causes (10 of 3000 shown)"), "{msg}");
+    }
+
+    /// The untraced-`include_str` purge never reads `[host_effects] trust`, so a clean git-pinned
+    /// dependency refused there must not be offered a trust snippet that cannot clear it.
+    #[test]
+    fn test_host_effects_error_include_str_in_clean_pinned_dep_offers_no_trust_snippet(
+    ) -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "DepLint.Emb");
+        let dir = make_temp_test_dir("host_effects_pinned_include_str");
+        let (proj, _dep) = make_git_pinned_lint_dep_project(
+            &dir,
+            &[("Emb", "def embedded : String := include_str \"data.txt\"\n")],
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        assert!(is_git_pinned_manifest_package(&cfg, &dep_spec(&cfg, "DepLint.Emb")));
+        let mods = [String::from("DepLint.Emb")];
+        let msg = format!(
+            "{:#}",
+            purge_untraced_include_str_artifacts(&cfg, &mods)
+                .expect_err("an untraced external `include_str` stays refused even when trusted")
+        );
+        assert!(
+            msg.contains("- `DepLint.Emb` (package `dep_lint`): embeds files")
+                && msg.contains("no Lake input target covers")
+                && msg.contains("never reads `[host_effects] trust`"),
+            "{msg}"
+        );
+        assert!(!msg.contains("trust = ["), "no snippet that cannot clear the refusal: {msg}");
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn test_host_effects_include_str_purge_is_two_phase_and_keeps_project_oleans_on_external_bail(
     ) -> Result<()> {
@@ -826,6 +1206,12 @@ mod tests {
                 && msg.contains("`Dep.Embed`")
                 && !msg.contains("`App.Embed`"),
             "error must name only the external module: {msg}"
+        );
+        assert!(
+            msg.contains("1 on their own account")
+                && msg.contains("no Lake input target covers")
+                && !msg.contains("trust = ["),
+            "a path-dependency root cause gets no trust snippet: {msg}"
         );
         assert!(
             app_olean.exists(),
@@ -10682,8 +11068,12 @@ globs = ["Demo.+"]
         let _ = fs::remove_file(&fake_backup);
         assert!(
             rb_err.contains("publication state potentially inconsistent")
-                && !main_untrusted.olean_path.exists()
+                && rb_err.contains("failed to restore")
+                && rb_err.contains("artifact cleanup failed"),
+            "{rb_err}"
         );
+        assert!(!main_untrusted.olean_path.exists());
+        assert!(main_untrusted.ilean_path.join("blocker_subfile").is_dir());
         let _ = fs::remove_dir_all(&main_untrusted.ilean_path);
         fs::write(&main_untrusted.olean_path, &orig_olean_bytes).unwrap();
         fs::write(&main_untrusted.ilean_path, &orig_ilean_bytes).unwrap();
@@ -14974,7 +15364,7 @@ root = "Main"
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = make_temp_test_dir("sched_cap_ledger");
-        let bin_dir = tmp_dir.join("bin");
+        let bin_dir = tmp_dir.join("tc/bin");
         let store_root = tmp_dir.join("store");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
@@ -15091,8 +15481,7 @@ root = "Main"
         // chunk's, and each half's — a half's marked error is consumed by the
         // per-module retry, and its recorded exit status must be withdrawn with it.
         let capped = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n".to_string();
-        fs::write(&stub_path, capped).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, &capped);
         crate::shm_cache::reset_recorded_child_exit_status();
         let mut per_mod: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod);
@@ -15121,8 +15510,7 @@ root = "Main"
             "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo s >> '{singles}'\n  n=$(wc -l < '{singles}')\n  if [ \"$n\" -eq 1 ]; then\n    echo \"scheduler stub: transient single crash\" >&2\n    exit 1\n  fi\n  printf '{{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}}\\n' \"$last\"\n  exit 0\nfi\nif [ \"$mods\" = 2 ]; then\n  echo \"scheduler stub: half crash\" >&2\n  kill -KILL $$\n  exit 1\nfi\necho \"scheduler stub: chunk crash\" >&2\nkill -KILL $$\nexit 1\n",
             singles = singles_seen.display(),
         );
-        fs::write(&stub_path, transient).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, &transient);
         crate::shm_cache::reset_recorded_child_exit_status();
         let mut per_mod2: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod2);
@@ -15145,8 +15533,7 @@ root = "Main"
         // own SIGKILL is withdrawn by its own in-ladder recovery — its singles
         // passed — which is a per-level recovery, not the scheduler's.)
         let persistent = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  if [ \"$last\" = \"Stub.D\" ]; then\n    echo \"scheduler stub: persistent single failure\" >&2\n    exit 1\n  fi\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"scheduler stub: multi-module crash\" >&2\nkill -KILL $$\nexit 1\n";
-        fs::write(&stub_path, persistent).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, persistent);
         crate::shm_cache::reset_recorded_child_exit_status();
         let mut per_mod3: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod3);
@@ -15182,7 +15569,7 @@ root = "Main"
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = make_temp_test_dir("sched_clean_exit");
-        let bin_dir = tmp_dir.join("bin");
+        let bin_dir = tmp_dir.join("tc/bin");
         let store_root = tmp_dir.join("store");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
@@ -15245,8 +15632,7 @@ root = "Main"
         // reply; the other singles answer a clean audit reply. The bisection reaches
         // Stub.D's own validation failure, and every level's child exited cleanly.
         let clean_exit = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ] && [ \"$last\" != \"Stub.D\" ]; then\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"not a reply\"\nexit 0\n";
-        fs::write(&stub_path, clean_exit).unwrap();
-        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::zygote::install_test_worker(&stub_path, clean_exit);
         let chunk: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
             .map(|s| s.to_string())
@@ -15469,7 +15855,7 @@ root = "Main"
         let pair_hook = std::sync::Arc::clone(&pair);
         let hook: std::sync::Arc<NativeSchedulerTestHook> =
             std::sync::Arc::new(move |kind: &str, mods: &[String]| {
-                if kind == "compile_subprocess_start" && mods.iter().any(|m| m == "Fast.Child") {
+                if kind == "compile_subprocess_end" && mods.iter().any(|m| m == "Fast.Child") {
                     let (lk, cv) = &*pair_hook;
                     if let Ok(mut started) = lk.lock() {
                         *started = true;
@@ -17165,6 +17551,202 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_fast_local_build_soundness_isolation_and_audit_upgrade() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_soundness");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(proj_dir.join("FastLoc"))?;
+        fs::write(proj_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj_dir.join("lakefile.toml"),
+            "name = \"fastloc\"\ndefaultTargets = [\"FastLoc\"]\n[[lean_lib]]\nname = \"FastLoc\"\nglobs = [\"FastLoc.+\"]\n",
+        )?;
+        fs::write(proj_dir.join("FastLoc/A.lean"), "theorem thm_a : True := trivial\n")?;
+        fs::write(
+            proj_dir.join("FastLoc/B.lean"),
+            "import FastLoc.A\ntheorem thm_b : True := thm_a\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let run_b = |s: &mut TurboStore, seed_shards: bool, audit: bool| {
+            crate::lake_build::run_build_command_with_diagnostics_and_audit(
+                s,
+                true,
+                vec![],
+                proj_dir.clone(),
+                "trusted".to_string(),
+                1,
+                seed_shards,
+                None,
+                audit,
+            )
+        };
+        let count_sql = |s: &TurboStore, sql: &str| -> i64 {
+            s.conn.query_row(sql, [], |r| r.get(0)).expect("count query")
+        };
+
+        // 0. `--seed-shards` and custom `--trust-domain` without `--audit` must fail closed.
+        let seed_err = run_b(&mut store, true, false)
+            .expect_err("`--seed-shards` without `--audit` must be rejected");
+        assert!(format!("{seed_err:#}").contains("--audit"), "{seed_err:#}");
+        let custom_td_err = crate::lake_build::run_build_command_with_diagnostics_and_audit(
+            &mut store, true, vec![], proj_dir.clone(), "custom_team".to_string(), 1, false, None, false,
+        ).expect_err("custom `--trust-domain` without `--audit` must be rejected");
+        assert!(format!("{custom_td_err:#}").contains("--audit"), "{custom_td_err:#}");
+
+        // 1. Default fast-local build (`audit = false`): skips `--audit-modules`, writes ZERO
+        //    HMAC stamps, and writes ZERO `"trusted"` CAS actions.
+        let t1 = ScopedSchedulerTrace::start(None);
+        run_b(&mut store, false, false)?;
+        assert!(!t1.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_replayed_oleans_auth"), 0);
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth"), 0);
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'"), 0);
+        assert!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'local_unaudited'") > 0);
+
+        // 2. Warm clean-worktree fast-local build restores from `local_unaudited` CAS with
+        //    ZERO `--audit-modules` subprocesses and ZERO trusted stamps.
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let t2 = ScopedSchedulerTrace::start(None);
+        run_b(&mut store, false, false)?;
+        assert!(!t2.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth"), 0);
+        assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'"), 0);
+
+        // 3. Running `build --audit` right after fast-local on the SAME store MUST execute
+        //    full `--audit-modules` kernel replay and mint HMAC stamps + trusted CAS.
+        let t3 = ScopedSchedulerTrace::start(None);
+        run_b(&mut store, false, true)?;
+        assert!(t3.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        assert!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth") > 0);
+        let trusted_rows =
+            count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'");
+        assert!(trusted_rows > 0);
+
+        // 3b. Clean-worktree fast-local `build` reuses `trusted` CAS without downgrading rows.
+        store
+            .conn
+            .execute("DELETE FROM actions WHERE trust_domain = 'local_unaudited'", [])?;
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep_from_trusted = build_project_modules_native_with_audit(
+            &mut store,
+            &proj_dir,
+            &[],
+            "local_unaudited",
+            1,
+            false,
+            true,
+            None,
+            false,
+        )?;
+        assert_eq!(rep_from_trusted.modules_compiled, 0, "{rep_from_trusted:?}");
+        assert_eq!(rep_from_trusted.modules_cached, 2, "{rep_from_trusted:?}");
+        assert_eq!(
+            count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'"),
+            trusted_rows
+        );
+
+        // 4. Tampered `.olean` left on disk after fast-local build is rejected by `build --audit`
+        //    (when worktree is read-only / preserve-lake, `build --audit` fails closed instead of
+        //    accepting the unaudited artifact).
+        let b_olean = proj_dir.join(".lake/build/lib/lean/FastLoc/B.olean");
+        let orig_b_olean = fs::read(&b_olean)?;
+        fs::write(&b_olean, b"FORGED_OLEAN_BYTES")?;
+        {
+            let _no_link = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+            let forged_err = run_b(&mut store, false, true)
+                .expect_err("`build --audit` must reject tampered `.olean` on disk");
+            assert!(
+                !format!("{forged_err:#}").is_empty(),
+                "expected non-empty rejection error"
+            );
+        }
+        fs::write(&b_olean, orig_b_olean)?;
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_hygiene_negative_control_modules_build_uncached_without_stamps_or_leakage() -> Result<()>
+    {
+        let _guard = native_build_env_guard();
+        let _neg = ScopedEnvVar::set(
+            crate::splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+            "NegCtrl.*,NegRunner",
+        );
+        let dir = make_temp_test_dir("hygiene_neg_controls");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("NegCtrl"))?;
+        fs::create_dir_all(proj.join("App"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"negproj\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n[[lean_lib]]\nname = \"NegCtrl\"\nglobs = [\"NegCtrl.+\", \"NegRunner\"]\n",
+        )?;
+        fs::write(proj.join("App/Clean.lean"), "theorem ok : True := trivial\n")?;
+        fs::write(
+            proj.join("NegCtrl/Bad.lean"),
+            "axiom badAx : False\nset_option warn.sorry false in\ntheorem s : False := by sorry\n",
+        )?;
+        fs::write(
+            proj.join("NegRunner.lean"),
+            "import NegCtrl.Bad\nimport App.Clean\ntheorem r : True := ok\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let rep = build_project_modules_native(
+            &mut store,
+            &proj,
+            &["NegCtrl".to_string()],
+            "trusted",
+            1,
+            false,
+            true,
+            None,
+        )?;
+        assert_eq!(rep.modules_compiled, 3, "{rep:?}");
+        assert!(
+            rep.modules_outside_publication_gate
+                .contains(&"NegCtrl.Bad".to_string()),
+            "{rep:?}"
+        );
+        assert!(
+            !proj.join(".lake/build/lib/lean/NegCtrl/Bad.trace").exists()
+                && !proj.join(".lake/build/lib/lean/NegRunner.trace").exists(),
+            "negative-control modules must emit no Lake sidecars"
+        );
+        let cached_actions: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM actions WHERE kind = 'module_unit'", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(cached_actions, 1, "only App.Clean may enter CAS");
+        let neg_audits: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM kernel_audited_oleans_auth WHERE module_name LIKE 'Neg%'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(neg_audits, 0, "negative-control modules must mint 0 audit stamps");
+
+        // Any non-listed module importing a negative-control module fails closed at DAG time.
+        fs::write(
+            proj.join("App/Clean.lean"),
+            "import NegCtrl.Bad\ntheorem ok : True := trivial\n",
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        let err = build_module_dag_with_trust(&cfg, &["App".to_string()], false)
+            .expect_err("normal module importing negative control must be rejected");
+        assert!(
+            format!("{err:#}").contains("negative_control_modules"),
+            "{err:#}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_git_pinned_extern_lib_dep_mixed_manifest_stays_fresh_for_check() -> Result<()> {
         let _env_guard = native_build_env_guard();
         let dir = make_temp_test_dir("git_extern_lib_mixed_manifest");
@@ -17374,6 +17956,11 @@ globs = ["Down.+"]
         )
         .unwrap();
         let mut store = TurboStore::open(Some(&dir.join(".turbo_store")))?;
+        let canon = proj_dir.canonicalize()?;
+        let cfg = resolve_project_config(&canon)?;
+        // Compile the auditor before writing A.olean so a cold start cannot age it past the window.
+        let env = crate::zygote::build_auditor_bootstrap_env(&cfg);
+        crate::zygote::ensure_zygote_binary(&store, &cfg.lean_bin, &env)?;
         crate::zygote::digest_test_hooks::set_forced_ts_granularity_shared_ns(Some(100_000_000));
         let run = (|| -> Result<()> {
             build_project_modules_native(
@@ -17400,14 +17987,13 @@ globs = ["Down.+"]
             let mut tampered = clean_bytes.clone();
             let last = tampered.len() - 1;
             tampered[last] ^= 0x5a;
-            {
-                let mut f = fs::OpenOptions::new().write(true).open(&dep_olean)?;
+            let rewrite_in_place = |bytes: &[u8]| -> std::io::Result<()> {
                 use std::io::Write;
-                f.write_all(&tampered)?;
-                f.flush()?;
-            }
-            let canon = proj_dir.canonicalize()?;
-            let cfg = resolve_project_config(&canon)?;
+                let mut f = fs::OpenOptions::new().write(true).open(&dep_olean)?;
+                f.write_all(bytes)?;
+                f.flush()
+            };
+            rewrite_in_place(&tampered)?;
             let memo = DepImportMemo::default();
             assert!(
                 !import_pin_current(
@@ -17421,12 +18007,7 @@ globs = ["Down.+"]
                 ),
                 "in-place sub-window dep `.olean` mutation must invalidate `import_pin_current`"
             );
-            {
-                let mut f = fs::OpenOptions::new().write(true).open(&dep_olean)?;
-                use std::io::Write;
-                f.write_all(&clean_bytes)?;
-                f.flush()?;
-            }
+            rewrite_in_place(&clean_bytes)?;
             hydrate_project_traces(&canon)?;
             let m_young: VerifiedDepManifest =
                 serde_json::from_slice(&fs::read(&dep_manifest_path)?)?;
@@ -17776,6 +18357,269 @@ globs = ["Down.+"]
             "swapped sorry Fs/Mod.olean must never receive audited authority"
         );
         crate::zygote::purge_snapshot_dir(&dir);
+        Ok(())
+    }
+
+    struct RestoreEnv(&'static str, Option<String>);
+    impl RestoreEnv {
+        fn new(name: &'static str) -> Self {
+            Self(name, std::env::var(name).ok())
+        }
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    /// A one-module `Cm` project with `Cm.Leaf` built and `Cm/Top.lean` importing it.
+    fn make_import_cone_project(dir: &Path) -> Result<PathBuf> {
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Cm"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"cm\"\ndefaultTargets = [\"Cm\"]\n[[lean_lib]]\nname = \"Cm\"\nroots = [\"Cm.Leaf\"]\n",
+        )?;
+        fs::write(proj.join("Cm/Leaf.lean"), "def leafVal : Nat := 1\n")?;
+        fs::write(proj.join("Cm/Top.lean"), "import Cm.Leaf\ndef topVal : Nat := leafVal\n")?;
+        let out = Command::new("lake")
+            .args(["build", "Cm"])
+            .env("LEAN_NUM_THREADS", "2")
+            .current_dir(&proj)
+            .output()?;
+        anyhow::ensure!(out.status.success(), "lake build Cm failed");
+        Ok(proj)
+    }
+
+    fn seeded_import_cone(dir: &Path) -> Result<(TurboStore, ProjectConfig, String, PathBuf)> {
+        let proj = make_import_cone_project(dir)?;
+
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let cfg = resolve_project_config(&proj)?;
+        let (lp, _) = build_lean_search_path(&cfg, false);
+        // Any authority row creates the store's verified replay HMAC key.
+        store.record_kernel_replayed_olean(
+            "seed",
+            "seed",
+            crate::zygote::ZYGOTE_REPLAY_VERSION,
+            &cfg.lean_githash,
+            "seed",
+            &project_disallowed_replay_store_roots(&cfg),
+        )?;
+        Ok((store, cfg, lp, proj.join(".lake/build/lib/lean/Cm/Leaf.olean")))
+    }
+
+    #[test]
+    fn import_cone_digest_rejects_extra_root_shadowing_replay_path() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_cone_shadow");
+        let (store, cfg, lp, leaf) = seeded_import_cone(&dir)?;
+        let extra = dir.join("extra/Cm/Leaf.olean");
+        fs::create_dir_all(extra.parent().unwrap())?;
+        fs::copy(&leaf, &extra)?;
+        let mut batch = ReplayLookupBatchCache::new(&store, &cfg, &lp);
+        let matching = [("Cm.Leaf".to_string(), leaf, false)];
+        assert!(batch.import_cone_digest(&cfg, &[], &matching, &[]).is_some());
+        // Cone discovery saw a byte-identical file outside replay_lp.
+        let shadowed = [("Cm.Leaf".to_string(), extra.clone(), false)];
+        assert!(batch.import_cone_digest(&cfg, &[], &shadowed, &[]).is_none());
+        let tc = [("Cm.Leaf".to_string(), extra)];
+        assert!(batch.import_cone_digest(&cfg, &[], &[], &tc).is_none());
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The verified-import-cone digest that lets `ensure_imported_oleans_replayed` skip its
+    /// per-module authority lookups is a pure function of the cone, and any input of those
+    /// lookups changes it: a dependency `.olean` byte, the kernel policy (`[host_effects] trust`
+    /// list, csimp allowlist), the toolchain, the axiom allowlist, the audit classification, the
+    /// search dirs, the resolved `.olean` path, and the toolchain modules of the cone. Its row is
+    /// only accepted under the replay HMAC key that recorded it.
+    #[test]
+    fn import_cone_marker_invalidates_on_olean_trust_and_toolchain_change() -> Result<()> {
+        if Command::new("lean").arg("--version").output().is_err()
+            || Command::new("lake").arg("--version").output().is_err()
+        {
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let _restore_trust = RestoreEnv::new(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+        let _restore_csimp = RestoreEnv::new("TURBO_LEAN_ALLOWED_CSIMP");
+        let set_trust = |v: &str| std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v);
+        set_trust("");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP");
+        let dir = make_temp_test_dir("import_cone_marker");
+        let (store, cfg, lp, leaf) = seeded_import_cone(&dir)?;
+        let cone = vec![("Cm.Leaf".to_string(), leaf.clone(), false)];
+        let tc = vec![(
+            "Init".to_string(),
+            cfg.toolchain_lib_lean.join("Init.olean"),
+        )];
+        let axioms = crate::splitter::allowed_axioms();
+        let digest_on = |cfg: &ProjectConfig,
+                         lp: &str,
+                         axioms: &[String],
+                         cone: &[(String, PathBuf, bool)],
+                         tc: &[(String, PathBuf)]| {
+            ReplayLookupBatchCache::new(&store, cfg, lp)
+                .import_cone_digest(cfg, axioms, cone, tc)
+                .map(|(_, d)| d)
+        };
+        let digest = |cfg: &ProjectConfig,
+                      axioms: &[String],
+                      cone: &[(String, PathBuf, bool)],
+                      tc: &[(String, PathBuf)]| digest_on(cfg, &lp, axioms, cone, tc);
+        let (key, base) = ReplayLookupBatchCache::new(&store, &cfg, &lp)
+            .import_cone_digest(&cfg, &axioms, &cone, &tc)
+            .expect("store grants replay authority");
+        assert_eq!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+
+        store.record_verified_import_cone(&key, &base, &cfg.lean_githash)?;
+        assert!(store.has_verified_import_cone(&key, &base, &cfg.lean_githash));
+        let mut rotated = key;
+        rotated[0] ^= 1;
+        assert!(!store.has_verified_import_cone(&rotated, &base, &cfg.lean_githash));
+        assert!(!store.has_verified_import_cone(&key, &base, &"0".repeat(40)));
+
+        let audited = vec![("Cm.Leaf".to_string(), leaf.clone(), true)];
+        let audited_base = digest(&cfg, &axioms, &audited, &tc);
+        assert!(audited_base.is_some());
+        assert_ne!(audited_base.as_ref(), Some(&base));
+        let mut more_axioms = axioms.clone();
+        more_axioms.push("sorryAx".to_string());
+        assert_ne!(digest(&cfg, &more_axioms, &cone, &tc).as_ref(), Some(&base));
+        assert_ne!(digest(&cfg, &axioms, &cone, &[]).as_ref(), Some(&base));
+
+        let mut other_toolchain = cfg.clone();
+        other_toolchain.lean_githash = "0".repeat(40);
+        assert_ne!(
+            digest(&other_toolchain, &axioms, &cone, &tc).as_ref(),
+            Some(&base)
+        );
+
+        // Search dirs: a shadowing directory ahead of the project's changes module resolution.
+        let shadow = dir.join("shadow");
+        fs::create_dir_all(shadow.join("Cm"))?;
+        fs::copy(&leaf, shadow.join("Cm/Leaf.olean"))?;
+        let _ = fs::copy(leaf.with_extension("ilean"), shadow.join("Cm/Leaf.ilean"));
+        let shadow_lp = std::env::join_paths(
+            std::iter::once(shadow.clone()).chain(std::env::split_paths(&lp)),
+        )?
+        .to_string_lossy()
+        .into_owned();
+        let shadowed = digest_on(&cfg, &shadow_lp, &axioms, &cone, &tc);
+        assert!(shadowed.is_none());
+        // Same module name resolved to a different (byte-identical, non-root) `.olean` path.
+        let moved = vec![("Cm.Leaf".to_string(), shadow.join("Cm/Leaf.olean"), false)];
+        let resolved = digest_on(&cfg, &shadow_lp, &axioms, &moved, &tc);
+        assert!(resolved.is_some());
+        assert_ne!(resolved.as_ref(), Some(&base));
+
+        set_trust("Cm.*");
+        assert_ne!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+        set_trust("");
+        assert_eq!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+
+        // Audit policy digest: a csimp allowlist entry changes the policy both digests bind.
+        std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", "Cm.Leaf.leafVal");
+        assert_ne!(digest(&cfg, &axioms, &audited, &tc), audited_base);
+        assert_ne!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+        std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP");
+        assert_eq!(digest(&cfg, &axioms, &audited, &tc), audited_base);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut bytes = fs::read(&leaf)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&leaf, &bytes)?;
+        assert_ne!(digest(&cfg, &axioms, &cone, &tc).as_ref(), Some(&base));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// End to end through `ensure_imported_oleans_replayed`: the cone row is written only once
+    /// every lookup hits (never after a replay), a hit returns without the per-module lookups,
+    /// clearing the authority rows by schema migration or database reset clears the cone row
+    /// with them, and a flipped dependency `.olean` byte never reuses it.
+    #[test]
+    fn verified_import_cone_row_follows_authority_rows_end_to_end() -> Result<()> {
+        if Command::new("lean").arg("--version").output().is_err()
+            || Command::new("lake").arg("--version").output().is_err()
+        {
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("import_cone_e2e");
+        let proj = make_import_cone_project(&dir)?;
+        let top = proj.join("Cm/Top.lean");
+        let store_dir = dir.join("store");
+        let cone_rows = |store: &TurboStore| -> i64 {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM verified_import_cones", [], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        let clear_auth_rows = |store: &TurboStore| -> Result<()> {
+            store.conn.execute_batch(
+                "DELETE FROM kernel_replayed_oleans_auth; DELETE FROM kernel_audited_oleans_auth;",
+            )?;
+            Ok(())
+        };
+
+        let store = TurboStore::open(Some(&store_dir))?;
+        let replayed = ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?;
+        assert!(replayed >= 1, "fresh store must replay `Cm.Leaf`, got {replayed}");
+        assert_eq!(cone_rows(&store), 0, "no cone row after a replay");
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+        assert_eq!(cone_rows(&store), 1, "all lookups hit: cone row recorded");
+        // A hit answers from the cone row alone: with the authority rows gone it still skips. No
+        // code path deletes authority rows on its own (only migration and `state.db` deletion,
+        // both covered below), so raw SQL stands in to show that the lookups are skipped.
+        clear_auth_rows(&store)?;
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+
+        // Schema migration clears the cone row with the authority rows.
+        store.conn.execute_batch("PRAGMA user_version = 7;")?;
+        drop(store);
+        let store = TurboStore::open(Some(&store_dir))?;
+        assert_eq!(cone_rows(&store), 0, "migration must clear cone rows");
+        assert!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])? >= 1);
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+        assert_eq!(cone_rows(&store), 1);
+
+        // Deleting `state.db` (the replay key file survives) loses the cone row too.
+        drop(store);
+        for f in ["state.db", "state.db-wal", "state.db-shm"] {
+            let _ = fs::remove_file(store_dir.join(f));
+        }
+        let store = TurboStore::open(Some(&store_dir))?;
+        assert_eq!(cone_rows(&store), 0, "database reset must clear cone rows");
+        assert!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])? >= 1);
+        assert_eq!(ensure_imported_oleans_replayed(&store, &proj, &[top.clone()])?, 0);
+        assert_eq!(cone_rows(&store), 1);
+
+        // A flipped dependency `.olean` byte must replay (or fail closed), never hit.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let leaf = proj.join(".lake/build/lib/lean/Cm/Leaf.olean");
+        let mut bytes = fs::read(&leaf)?;
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        fs::write(&leaf, &bytes)?;
+        let flipped = ensure_imported_oleans_replayed(&store, &proj, &[top.clone()]);
+        assert!(
+            !matches!(flipped, Ok(0)),
+            "flipped `.olean` must not reuse the cone row: {flipped:?}"
+        );
+        assert_eq!(cone_rows(&store), 1, "no cone row for the flipped cone");
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 

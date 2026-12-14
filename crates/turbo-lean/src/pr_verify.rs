@@ -532,7 +532,7 @@ impl PrClassificationAccum {
             let qualified = format!("{}::{}", rel_path, s.name);
             if let Some(bs) = base_by_name.get(s.name.as_str()) {
                 let k = compute_shard_key_with_args(&self.toolchain, &s, file_lean_args, None);
-                if k == bs.shard_key(&self.toolchain, base_lean_args).as_ref() {
+                if !cur_split.has_ambiguous_scope && k == bs.shard_key(&self.toolchain, base_lean_args).as_ref() {
                     self.unchanged_theorems.push(qualified);
                 } else if s.stmt_hash == bs.stmt_hash()
                     && s.prefix_env_hash == bs.prefix_env_hash()
@@ -737,7 +737,7 @@ pub(crate) fn build_cached_head_file_entry(
                     }
                 }
             }
-            if p_len > 0 && p_len + 1024 < src_len {
+            if !sp.has_ambiguous_scope && p_len > 0 && p_len + 1024 < src_len {
                 let prefix_slice = &base_src[..p_len];
                 let suffix_slice = &base_src[p_len..];
                 let prefix_sp = split_lean_source_fast_no_cone(prefix_slice, &dep_hashes);
@@ -854,7 +854,7 @@ fn try_split_prefix_against_base(
     base_entry: &CachedHeadFileEntry,
 ) -> Option<splitter::SplitResult> {
     let mut prefix_sp = split_lean_source_fast_no_cone(prefix_src, &base_entry.dep_hashes);
-    if prefix_sp.interface_hash == base_entry.prefix_interface_hash
+    if !prefix_sp.has_ambiguous_scope && prefix_sp.interface_hash == base_entry.prefix_interface_hash
         && prefix_sp.shards.len() == base_entry.shards.len()
         && prefix_sp.hygiene.is_clean_for_certification()
     {
@@ -4726,7 +4726,8 @@ fn run_lean_temp_file(
         }
         let reader_lean_path_env = reader_lp_parts.join(":");
         let mut stub_ok = Vec::new();
-        for sh in crate::splitter::split_lean_source(src, &[]).shards {
+        let split = crate::splitter::split_lean_source(src, &[]);
+        for sh in split.shards.into_iter().filter(|_| !split.has_ambiguous_scope) {
             if crate::splitter::strip_lean_comments(&sh.proof_text).trim() == "sorry"
                 && !crate::splitter::matches_uncached_or_fast_verify_name(sh.decl_name(), audit)
             {
@@ -4828,10 +4829,11 @@ pub fn run_ci_verify_command(
         "trusted".to_string()
     };
     let toolchain = detect_toolchain(&canon_dir);
-    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
+        true,
     )?;
 
     if is_untrusted && crate::module_builder::probe_bwrap_sandbox(&canon_dir).is_none() {
@@ -5103,6 +5105,7 @@ pub fn run_ci_verify_command(
                 prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
+                    | crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
             ) {
                 return Ok(false);
             }
@@ -5119,9 +5122,12 @@ pub fn run_ci_verify_command(
             }
             let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
             let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
-                .filter(|p| !p.as_os_str().is_empty())
                 .collect();
             let ctx_label = format!("`.olean` module closure {:?}", root_mods);
+            if matches!(prov.kernel_engine, crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien) {
+                crate::kernel::verify_and_run_alien_olean(prov, Some(&canon_dir), &search_paths, &root_mods, None, &ctx_label)?;
+                return Ok(false);
+            }
             match crate::kernel::verify_and_run_con_leche_olean(
                 prov,
                 &search_paths,
@@ -5340,6 +5346,7 @@ pub fn run_ci_verify_command(
         0,
         per_file_interfaces,
     );
+    ver_receipt.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref(), kernel_prov.export.as_ref());
     let resolved_ci_csimp_posture = match ci_build_csimp_posture {
         Some(p) => Some(p),
         None => crate::zygote::compute_project_transitive_csimp_posture_digest(
@@ -5481,7 +5488,7 @@ fn build_pr_verification_receipt(
         &classification.current_interface_hash
             [..16.min(classification.current_interface_hash.len())]
     );
-    build_verification_receipt_with_full_provenance(
+    let mut rec = build_verification_receipt_with_full_provenance(
         mode,
         kernel_prov.kernel_engine.as_str(),
         &kernel_prov.lean_toolchain,
@@ -5493,7 +5500,9 @@ fn build_pr_verification_receipt(
         total_theorems,
         0,
         classification.per_file_interfaces.clone(),
-    )
+    );
+    rec.bind_alien_provenance(kernel_prov.alien_rev.as_deref(), kernel_prov.alien_bin_digest.as_deref(), kernel_prov.export.as_ref());
+    rec
 }
 
 fn serialize_shard_receipt_bytes(
@@ -5865,6 +5874,8 @@ fn parse_kernel_statement_dump_with_shared(
 // conversion (attributes, smudge/process filters, or EOL rewriting).
 struct StatementSnapshot {
     path: PathBuf,
+    // Only gitlinks classified outside Lean/Lake inputs in this exact tree.
+    gitlinks: BTreeMap<PathBuf, String>,
 }
 
 impl StatementSnapshot {
@@ -5880,19 +5891,25 @@ impl StatementSnapshot {
         pkg_cfg: Option<&crate::module_builder::PackageConfig>,
     ) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let snapshot = loop {
+        let mut snapshot = loop {
             let path = Path::new("/tmp").join(format!(
                 "turbo-statements-{}-{}",
                 std::process::id(),
                 pack::next_tmp_id()
             ));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => break Self { path },
+                Ok(()) => {
+                    break Self {
+                        path,
+                        gitlinks: BTreeMap::new(),
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
         };
-        materialize_statement_tree(repo, rev, &snapshot.path, None, pkg_prefix, pkg_cfg)?;
+        snapshot.gitlinks =
+            materialize_statement_tree(repo, rev, &snapshot.path, None, pkg_prefix, pkg_cfg)?;
         Ok(snapshot)
     }
 }
@@ -5926,7 +5943,7 @@ fn materialize_statement_tree(
     dep_spec: Option<StatementDependencySpec<'_>>,
     pkg_prefix: &Path,
     pkg_for_gitlinks: Option<&crate::module_builder::PackageConfig>,
-) -> Result<()> {
+) -> Result<BTreeMap<PathBuf, String>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::{
         ffi::OsStrExt,
@@ -5946,6 +5963,7 @@ fn materialize_statement_tree(
         String::from_utf8_lossy(&tree.stderr)
     );
     let effective_gitlink_pkg = dep_spec.and_then(|s| s.dep).or(pkg_for_gitlinks);
+    let mut gitlinks = BTreeMap::new();
     let mut deferred_gitlinks: Vec<PathBuf> = Vec::new();
     let mut entries = Vec::new();
     for entry in tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
@@ -5961,7 +5979,12 @@ fn materialize_statement_tree(
         anyhow::ensure!(!rel.as_os_str().is_empty() && rel.components().all(|c|
             matches!(c, std::path::Component::Normal(p) if !p.eq_ignore_ascii_case(".git"))),
             "Invalid statement snapshot path: {}", rel.display());
-        if fields[0] == "160000" {
+        anyhow::ensure!(
+            matches!(fields[2].len(), 40 | 64) && fields[2].bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid Git object ID: {}",
+            rel.display()
+        );
+        if fields[0] == "160000" && fields[1] == "commit" {
             match (effective_gitlink_pkg, rel.strip_prefix(pkg_prefix)) {
                 (Some(pkg), Ok(pkg_rel)) => {
                     anyhow::ensure!(
@@ -5969,6 +5992,7 @@ fn materialize_statement_tree(
                         "Statement snapshots do not support submodule gitlinks: {}",
                         rel.display()
                     );
+                    gitlinks.insert(rel.to_path_buf(), fields[2].to_owned());
                 }
                 (None, Ok(_)) if dep_spec.is_some_and(|s| s.dep.is_none()) => {
                     deferred_gitlinks.push(rel.to_path_buf());
@@ -5981,10 +6005,7 @@ fn materialize_statement_tree(
             continue;
         }
         anyhow::ensure!(
-            fields[1] == "blob"
-                && matches!(fields[0], "100644" | "100755" | "120000")
-                && matches!(fields[2].len(), 40 | 64)
-                && fields[2].bytes().all(|b| b.is_ascii_hexdigit()),
+            fields[1] == "blob" && matches!(fields[0], "100644" | "100755" | "120000"),
             "Unsupported Git tree entry: {}",
             rel.display()
         );
@@ -6144,7 +6165,7 @@ fn materialize_statement_tree(
     let status = child.wait()?;
     result?;
     anyhow::ensure!(status.success(), "Git batch object read failed");
-    Ok(())
+    Ok(gitlinks)
 }
 
 // Stock toolchain commands run inside bwrap for untrusted inputs. The Lake configuration
@@ -6507,7 +6528,16 @@ fn statement_snapshot_rel_is_lean_build_input(rel: &Path) -> bool {
 // the HEAD snapshot already materialized the byte-identical symlink and it resolves inside the
 // snapshot; it is then left untouched. Every other symlink fails closed. Writes never go through
 // a symlinked parent or leaf.
-fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
+fn overlay_statement_sources(
+    repo: &Path,
+    snapshot: &Path,
+    gitlinks: &BTreeMap<PathBuf, String>,
+) -> Result<()> {
+    let repo = &fs::canonicalize(repo)?;
+    anyhow::ensure!(
+        verify_index_gitlinks_clean_at_pinned_oid(repo, &[], Some(gitlinks)) == Some(true),
+        "Statement snapshot requires clean gitlinks matching HEAD"
+    );
     let out = crate::trusted_tools::git(repo)?
         .arg("-C")
         .arg(repo)
@@ -6526,7 +6556,12 @@ fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
     let snapshot_canon = fs::canonicalize(snapshot)?;
     for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let rel = Path::new(std::str::from_utf8(entry)?);
-        if rel.components().any(|c| c.as_os_str() == ".lake") {
+        anyhow::ensure!(
+            !rel.ancestors().skip(1).any(|p| gitlinks.contains_key(p)),
+            "Unexpected source under a statement gitlink: {}",
+            rel.display()
+        );
+        if gitlinks.contains_key(rel) || rel.components().any(|c| c.as_os_str() == ".lake") {
             continue;
         }
         anyhow::ensure!(
@@ -6706,36 +6741,127 @@ fn seed_statement_dependencies(
     Ok(())
 }
 
+/// Trusted-only source of clean, pinned dependencies for projects whose
+/// native Lake recipes need pre-fetched inputs. The statement sources still
+/// come from the Git snapshot. Never consult this worktree in untrusted mode.
+fn trusted_base_checkout(repo: &Path, base: &str, path: &Path) -> Result<PathBuf> {
+    let dir = path.canonicalize()?;
+    anyhow::ensure!(resolve_git_toplevel(&dir)? == dir, "Expected base worktree root");
+    let expected = resolve_git_commit_sha(repo, base)?;
+    anyhow::ensure!(
+        resolve_git_commit_sha(&dir, "HEAD")? == expected,
+        "Trusted dependency checkout is not at base revision {expected}"
+    );
+    let status = crate::trusted_tools::git(&dir)?
+        .arg("-C").arg(&dir)
+        .args(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])
+        .output()?;
+    anyhow::ensure!(
+        status.status.success() && status.stdout.is_empty(),
+        "Trusted dependency checkout must be clean"
+    );
+    Ok(dir)
+}
+
+fn ignored_local_package(root: &Path, path: &Path) -> Result<bool> {
+    ensure_statement_snapshot_path(root, path)?;
+    Ok(path.is_dir() && crate::trusted_tools::git(root)?
+        .arg("-C").arg(root)
+        .args(["check-ignore", "-q", "--"]).arg(path)
+        .status()?.success())
+}
+
+// Recheck eligibility before taking either shortcut. Git ignore rules can
+// change independently of the manifest, dependency bytes and base tree.
+fn local_packages_reusable(cfg: &crate::module_builder::ProjectConfig) -> bool {
+    let root = &cfg.root_pkg.pkg_root;
+    if !cfg.manifest_packages.iter().any(|mp| mp.pkg_type == "path") {
+        return true;
+    }
+    let Ok((dir, entries, _)) = crate::module_builder::parse_lake_manifest(root, cfg.is_untrusted)
+    else {
+        return false;
+    };
+    let packages = root.join(dir);
+    entries == cfg.manifest_packages && entries.iter().all(|mp| {
+        mp.pkg_type != "path" || !mp.dir.starts_with(&packages)
+            || (ignored_local_package(root, &mp.dir).unwrap_or(false)
+                && cfg.dep_pkgs.iter().any(|dep| {
+                    dep.pkg_root == mp.dir && dep.base_name == mp.name
+                }))
+    })
+}
+
 fn seed_base_statement_dependencies(
     base_project: &Path,
     head_project: &Path,
     head_cfg: &crate::module_builder::ProjectConfig,
-    seed_matching_head_deps: bool,
     is_untrusted: bool,
 ) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    if seed_matching_head_deps {
-        seed_statement_dependencies(base_project, head_cfg)?;
-    }
-    let (_, manifest_packages, _) =
+    let (packages_dir, manifest_packages, _) =
         crate::module_builder::parse_lake_manifest(base_project, is_untrusted)?;
+    let mut shared = head_cfg.clone();
+    shared.dep_pkgs.clear();
+    let mut seen = std::collections::HashSet::new();
     let canon_head = head_project
         .canonicalize()
         .unwrap_or_else(|_| head_project.to_path_buf());
     for mp in manifest_packages {
-        let target = mp.dir;
-        if !is_untrusted && !target.starts_with(base_project) {
-            if mp.pkg_type == "path" {
+        let target = &mp.dir;
+        ensure_statement_snapshot_path(base_project, target)?;
+        anyhow::ensure!(seen.insert(target.clone()), "Duplicate base dependency {}", mp.name);
+        if mp.pkg_type == "path" {
+            if target.is_dir() {
                 continue;
             }
-            ensure_statement_snapshot_path(base_project, &target)?;
-        }
-        ensure_statement_snapshot_path(base_project, &target)?;
-        if target.exists() {
+            // An ignored Lake package has no Git snapshot. Only trusted builds
+            // can reuse this local input, whose contents enter the cache key.
+            anyhow::ensure!(
+                !is_untrusted && target.starts_with(base_project.join(&packages_dir)),
+                "Missing base path dependency {}", mp.name
+            );
+            let mut expected = mp.clone();
+            expected.dir = canon_head.join(target.strip_prefix(base_project)?);
+            anyhow::ensure!(
+                head_cfg.manifest_packages.contains(&expected)
+                    && ignored_local_package(&canon_head, &expected.dir)?,
+                "Unmatched base path dependency {}", mp.name
+            );
+            let dep = head_cfg.dep_pkgs.iter().find(|dep| {
+                dep.pkg_root == expected.dir && dep.base_name == mp.name
+            }).context("Missing local Lake package")?;
+            shared.dep_pkgs.push(dep.clone());
             continue;
         }
+        let rev = mp.rev.as_deref().unwrap_or("");
+        anyhow::ensure!(
+            mp.pkg_type == "git" && matches!(rev.len(), 40 | 64)
+                && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Base dependency {} requires a pinned Git commit", mp.name
+        );
+        anyhow::ensure!(
+            *target == base_project.join(&packages_dir).join(&mp.name),
+            "Unsupported base Git dependency subDir for {}", mp.name
+        );
+        anyhow::ensure!(!target.exists(), "Pre-existing base Git dependency {}", mp.name);
         let rel = target.strip_prefix(base_project)?;
+        // Defer only identical, clean pins. All other Git inputs must be
+        // materialized from the base revision, including in untrusted mode.
+        if !is_untrusted {
+            let mut expected = mp.clone();
+            expected.dir = head_project.join(rel);
+            if head_cfg.manifest_packages.contains(&expected) {
+                if let Some(dep) = head_cfg.dep_pkgs.iter().find(|dep| {
+                    dep.pkg_root == expected.dir && dep.base_name == mp.name
+                        && pinned_git_manifest_dep_rev(head_cfg, dep) == Some(rev)
+                }) {
+                    shared.dep_pkgs.push(dep.clone());
+                    continue;
+                }
+            }
+        }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -6750,26 +6876,14 @@ fn seed_base_statement_dependencies(
                 "Statement dependency {} resolves outside head project",
                 mp.name
             );
-            let clone_rev = match mp.rev.as_deref().filter(|r| !r.is_empty()) {
-                Some(rev) => {
-                    anyhow::ensure!(
-                        !rev.starts_with('-'),
-                        "Invalid base manifest dependency revision for {}",
-                        mp.name
-                    );
-                    rev
-                }
-                None => "HEAD",
-            };
-            let has_rev_locally = clone_rev == "HEAD"
-                || crate::trusted_tools::git(base_project)?
-                    .arg("-C")
-                    .arg(&source)
-                    .args(["cat-file", "-e", &format!("{clone_rev}^{{commit}}")])
-                    .current_dir("/")
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
+            let clone_rev = rev;
+            let has_rev_locally = crate::trusted_tools::git(base_project)?
+                .arg("-C")
+                .arg(&source)
+                .args(["cat-file", "-e", &format!("{clone_rev}^{{commit}}")])
+                .current_dir("/")
+                .output()
+                .is_ok_and(|o| o.status.success());
             if has_rev_locally {
                 let out = crate::trusted_tools::git(base_project)?
                     .env("GIT_ALLOW_PROTOCOL", "file")
@@ -6777,7 +6891,7 @@ fn seed_base_statement_dependencies(
                     .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
                     .arg("--")
                     .arg(&source)
-                    .arg(&target)
+                    .arg(target)
                     .current_dir("/")
                     .output()?;
                 anyhow::ensure!(
@@ -6787,9 +6901,9 @@ fn seed_base_statement_dependencies(
                     String::from_utf8_lossy(&out.stderr)
                 );
                 materialize_statement_tree(
-                    &target,
+                    target,
                     clone_rev,
-                    &target,
+                    target,
                     Some(StatementDependencySpec {
                         dep: None,
                         config_file: mp.config_file.as_deref(),
@@ -6797,27 +6911,12 @@ fn seed_base_statement_dependencies(
                     Path::new(""),
                     None,
                 )?;
-                pin_and_index_materialized_git_tree(base_project, &target, clone_rev)?;
-                if mp.pkg_type == "git"
-                    && matches!(clone_rev.len(), 40 | 64)
-                    && clone_rev.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    crate::module_builder::mark_trusted_snapshot_git_pinned_dir(&target, clone_rev);
-                }
+                pin_and_index_materialized_git_tree(base_project, target, clone_rev)?;
+                crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, clone_rev);
                 continue;
             }
         }
-        if mp.pkg_type == "git" {
-            let rev = mp.rev.as_deref().unwrap_or("");
-            anyhow::ensure!(
-                !rev.is_empty()
-                    && !rev.starts_with('-')
-                    && matches!(rev.len(), 40 | 64)
-                    && rev.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Base manifest git dependency {} lacks a pinned hex commit SHA: {:?}",
-                mp.name,
-                mp.rev
-            );
+        {
             let url = mp.url.as_deref().unwrap_or("");
             let protocol = if url.starts_with("https://") {
                 "https"
@@ -6913,7 +7012,7 @@ fn seed_base_statement_dependencies(
                 .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
                 .arg("--")
                 .arg(&scratch.0)
-                .arg(&target)
+                .arg(target)
                 .current_dir("/")
                 .output()?;
             anyhow::ensure!(
@@ -6923,9 +7022,9 @@ fn seed_base_statement_dependencies(
                 String::from_utf8_lossy(&clone_out.stderr)
             );
             materialize_statement_tree(
-                &target,
+                target,
                 fetched_rev,
-                &target,
+                target,
                 Some(StatementDependencySpec {
                     dep: None,
                     config_file: mp.config_file.as_deref(),
@@ -6933,9 +7032,33 @@ fn seed_base_statement_dependencies(
                 Path::new(""),
                 None,
             )?;
-            pin_and_index_materialized_git_tree(base_project, &target, fetched_rev)?;
-            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(&target, fetched_rev);
+            pin_and_index_materialized_git_tree(base_project, target, fetched_rev)?;
+            crate::module_builder::mark_trusted_snapshot_git_pinned_dir(target, fetched_rev);
         }
+    }
+    if !is_untrusted {
+        // Resolve aliases, explicit configFile entries and source roots from
+        // the base tree. Only shared packages are still absent at this point.
+        let mut scan = crate::module_builder::snapshot_import_config(base_project)?;
+        anyhow::ensure!(
+            scan.dep_pkgs.len() + shared.dep_pkgs.len() == seen.len(),
+            "Incomplete dependency graph in base statement snapshot"
+        );
+        for dep in &shared.dep_pkgs {
+            let rel = dep.pkg_root.strip_prefix(&canon_head)?;
+            let target = base_project.join(rel);
+            ensure_statement_snapshot_path(base_project, &target)?;
+            anyhow::ensure!(!target.exists(), "Unexpected shared dependency {}", dep.name);
+            let absolute = base_project.canonicalize()?.join(rel);
+            let mp = scan.manifest_packages.iter_mut().find(|mp| mp.dir == absolute)
+                .context("Missing shared dependency in base manifest")?;
+            mp.dir = dep.pkg_root.clone();
+        }
+        // The cone indexes follow dep_pkgs order. Only the leading shared
+        // entries can be linked; the remaining entries are base sources.
+        scan.dep_pkgs.splice(0..0, shared.dep_pkgs.iter().cloned());
+        let cone = compute_dep_import_cone(&scan, RootImportSeedSource::WorktreeAt(base_project), None);
+        seed_trusted_statement_from_cone(base_project, &shared, cone)?;
     }
     Ok(())
 }
@@ -8193,9 +8316,84 @@ fn seed_trusted_statement_dependencies(
     project: &Path,
     cfg: &crate::module_builder::ProjectConfig,
 ) -> Result<()> {
+    let cone = compute_dep_import_cone(cfg, RootImportSeedSource::WorktreeAt(project), None);
+    seed_trusted_statement_from_cone(project, cfg, cone)
+}
+
+/// Stock Lake would try to fetch a Git package over a private copy
+/// stripped of Git metadata. Point Lake at exactly the tree we materialized.
+/// Keep the original manifest (including its revision) intact for Turbo.
+fn register_private_lake_packages(
+    project: &Path,
+    source: &Path,
+    pins: &[(String, PathBuf, String)],
+) -> Result<()> {
+    if pins.is_empty() {
+        return Ok(());
+    }
+    let file = ".lake/package-overrides.json";
+    anyhow::ensure!(project.canonicalize()? != source.canonicalize()?,
+        "Lake package overrides require a private snapshot");
+    anyhow::ensure!(!source.join(file).try_exists()? && !source.join(file).is_symlink(),
+        "Unexpected package overrides in trusted dependency source");
+    let manifest = project.join("lake-manifest.json");
+    ensure_statement_snapshot_path(project, &manifest)?;
+    let bytes = fs::read_to_string(&manifest)?;
+    let (packages_dir, entries, _) =
+        crate::module_builder::parse_lake_manifest_str(project, &manifest, &bytes, false)?;
+    let raw: serde_json::Value = serde_json::from_str(&bytes)?;
+    let packages = raw["packages"].as_array().context("Missing Lake packages")?;
+    anyhow::ensure!(packages.len() == entries.len(), "Invalid Lake package entries");
+    let prepared: serde_json::Value =
+        serde_json::from_slice(&fs::read(source.join("lake-manifest.json"))?)?;
+    let inputs = prepared["packages"].as_array().context("Missing prepared packages")?;
+    let mut names = std::collections::HashSet::new();
+    let mut dirs = std::collections::HashSet::new();
+    for entry in &entries {
+        anyhow::ensure!(names.insert(&entry.name) && dirs.insert(&entry.dir),
+            "Duplicate Lake dependency name or directory");
+    }
+    let mut overrides = Vec::new();
+    for (name, target, rev) in pins {
+        let (entry, original) = entries.iter().zip(packages).find(|(e, _)| &e.name == name)
+            .context("Missing private dependency in statement manifest")?;
+        let mut matches = inputs.iter().filter(|e| e["name"] == original["name"]);
+        anyhow::ensure!(matches.next() == Some(original) && matches.next().is_none(),
+            "Private dependency metadata mismatch for {name}");
+        let rel = packages_dir.join(name);
+        ensure_statement_snapshot_path(project, target)?;
+        anyhow::ensure!(entry.pkg_type == "git" && entry.rev.as_ref() == Some(rev)
+            && original["subDir"].is_null() && entry.dir == *target
+            && project.join(&rel) == *target && normal_rel_path(&rel).is_some()
+            && target.is_dir() && !target.join(".git").exists()
+            && crate::module_builder::is_clean_pinned_git_checkout(target, rev, None),
+            "Unverified private Lake package {name}");
+        let mut path_entry = original.clone();
+        let obj = path_entry.as_object_mut().context("Invalid Lake entry")?;
+        for key in ["url", "rev", "inputRev", "subDir"] {
+            obj.remove(key);
+        }
+        path_entry["type"] = "path".into();
+        path_entry["dir"] = rel.to_str().context("Non-UTF8 Lake path")?.into();
+        path_entry["copy"] = false.into();
+        overrides.push(path_entry);
+    }
+    let path = project.join(file);
+    ensure_statement_snapshot_path(project, &path)?;
+    fs::create_dir_all(project.join(".lake"))?;
+    let out = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    serde_json::to_writer(out, &serde_json::json!({"version":"1.1.0", "packages":overrides}))?;
+    Ok(())
+}
+
+fn seed_trusted_statement_from_cone(
+    project: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    dep_cone: DepImportCone,
+) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    let dep_cone = compute_dep_import_cone(cfg, RootImportSeedSource::WorktreeAt(project), None);
+    let mut private_pins = Vec::new();
     for (dep_idx, dep) in cfg.dep_pkgs.iter().enumerate() {
         let Some(rel) = trusted_dep_snapshot_rel_path(cfg, dep) else {
             continue;
@@ -8210,20 +8408,22 @@ fn seed_trusted_statement_dependencies(
         }
         let source = dep.pkg_root.canonicalize()?;
         if source.is_absolute() && source.is_dir() {
-            if let Err(violation) =
-                scan_dep_package_elab_host_effects(cfg, dep, None, dep_cone.get(dep_idx))
-            {
-                // Not symlinking the prebuilt `.olean`s: say why, so a fallback that rebuilds a
-                // whole dependency (e.g. Mathlib) from source is never silent.
-                eprintln!(
-                    "[turbo-lean] seed_trusted_dep_fallback: dep={} reason={} first_offending_file={}",
-                    dep.name,
-                    violation
-                        .cone_fallback_reason
-                        .as_deref()
-                        .unwrap_or("in_cone_host_effects"),
-                    violation.first_offending_file
-                );
+            let violation = scan_dep_package_elab_host_effects(cfg, dep, None, dep_cone.get(dep_idx));
+            let recipes = crate::module_builder::required_lake_recipe_names(
+                &cfg.root_pkg.pkg_root, dep, cfg.is_untrusted,
+            );
+            // Private copies carry the validated recipe bytes into the snapshot.
+            // A symlink would cause Lake to rerun recipes inside an offline tree.
+            if violation.is_err() || !recipes.is_empty() {
+                if let Err(v) = violation {
+                    eprintln!(
+                        "[turbo-lean] seed_trusted_dep_fallback: dep={} reason={} first_offending_file={}",
+                        dep.name, v.cone_fallback_reason.as_deref().unwrap_or("in_cone_host_effects"),
+                        v.first_offending_file
+                    );
+                } else {
+                    eprintln!("[turbo-lean] seed private recipe inputs: dep={}", dep.name);
+                }
                 if let Some(pinned_rev) =
                     pinned_git_manifest_dep_rev(cfg, dep).filter(|_| source.join(".git").exists())
                 {
@@ -8297,6 +8497,7 @@ fn seed_trusted_statement_dependencies(
                     crate::module_builder::mark_trusted_snapshot_git_pinned_dir(
                         &target, pinned_rev,
                     );
+                    private_pins.push((dep.base_name.clone(), target.clone(), pinned_rev.to_string()));
                 } else {
                     let build_abs = source.join(&dep.build_dir);
                     copy_dep_sources_without_build_products(&source, &target, &build_abs)?;
@@ -8339,7 +8540,7 @@ fn seed_trusted_statement_dependencies(
             }
         }
     }
-    Ok(())
+    register_private_lake_packages(project, &cfg.root_pkg.pkg_root, &private_pins)
 }
 
 // Share source-root resolution between stock compilation and digest reporting.
@@ -9979,6 +10180,7 @@ fn certify_head_statement_modules_and_replay(
                 kernel_prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
+                    | crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
             ) || all_mods.is_empty()
             {
                 return Ok(());
@@ -9991,9 +10193,12 @@ fn certify_head_statement_modules_and_replay(
                 replay_lp.clone()
             };
             let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
-                .filter(|p| !p.as_os_str().is_empty())
                 .collect();
             let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
+            if matches!(kernel_prov.kernel_engine, crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien) {
+                crate::kernel::verify_and_run_alien_olean(kernel_prov, Some(head_project), &search_paths, &all_mods, None, &ctx_label)?;
+                return Ok(());
+            }
             match crate::kernel::verify_and_run_con_leche_olean(
                 kernel_prov,
                 &search_paths,
@@ -10718,6 +10923,9 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     {
         return Err("base_config_files_differ_from_live".to_string());
     }
+    if !local_packages_reusable(cfg) {
+        return Err("unavailable_local_package".to_string());
+    }
     let ws_inputs_digest = crate::module_builder::workspace_lake_inputs_digest(cfg)
         .map_err(|e| format!("workspace_lake_inputs_digest_err({e})"))?;
     let spec = if proj_rel_in_repo.as_os_str().is_empty() {
@@ -11328,7 +11536,13 @@ fn run_git_ls_files_ignored_z(
 /// Verify every mode-`160000` gitlink recorded in the index under `pathspecs` is either
 /// uninitialized (absent or empty directory) or a clean checkout at its exact pinned OID,
 /// inspected via isolated `trusted_tools::git` (never running untrusted submodule hooks/filters).
-fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[String]) -> Option<bool> {
+/// For HEAD overlays also require exact stage-zero coverage, including absent worktrees.
+fn verify_index_gitlinks_clean_at_pinned_oid(
+    canon_repo: &Path,
+    pathspecs: &[String],
+    expected: Option<&BTreeMap<PathBuf, String>>,
+) -> Option<bool> {
+    let mut remaining = expected.cloned();
     let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
     cmd.args([
         "--no-optional-locks",
@@ -11346,13 +11560,13 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
     if !out.status.success() {
         return None;
     }
-    for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+    'entries: for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let tab = entry.iter().position(|&b| b == b'\t')?;
         let header = std::str::from_utf8(&entry[..tab]).ok()?;
         let mut fields = header.split_whitespace();
         let mode = fields.next()?;
         let oid = fields.next()?;
-        let _stage = fields.next()?;
+        let stage = fields.next()?;
         if fields.next().is_some() {
             return None;
         }
@@ -11360,45 +11574,64 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
             continue;
         }
         let rel_path = std::str::from_utf8(&entry[tab + 1..]).ok()?;
-        let submod_abs = canon_repo.join(rel_path);
-        match fs::symlink_metadata(&submod_abs) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Some(false),
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_dir() {
-                    return Some(false);
-                }
-            }
+        let rel = Path::new(rel_path);
+        if stage != "0"
+            || remaining
+                .as_mut()
+                .is_some_and(|pins| pins.remove(rel).as_deref() != Some(oid))
+        {
+            return Some(false);
         }
-        if !submod_abs.join(".git").exists() {
-            if fs::read_dir(&submod_abs).ok()?.next().is_some() {
+        // Check ancestors before interpreting a missing leaf as an uninitialized checkout.
+        let mut submod_abs = canon_repo.to_path_buf();
+        for part in rel.components() {
+            if !matches!(part, std::path::Component::Normal(_)) {
                 return Some(false);
             }
+            submod_abs.push(part);
+            match fs::symlink_metadata(&submod_abs) {
+                Ok(md) if md.is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'entries,
+                _ => return Some(false),
+            }
+        }
+        if fs::read_dir(&submod_abs).ok()?.next().is_none() {
             continue;
         }
-        let Ok(canon_sub) = fs::canonicalize(&submod_abs) else {
+        // Validate metadata before asking Git to inspect an initialized checkout.
+        // Linked worktrees keep their modules under the superproject's Git directory.
+        use crate::trusted_tools::resolve_repo_toplevel_and_gitdirs_no_exec as layout;
+        let Some((canon_sub, gitdir, common)) = layout(&submod_abs) else {
             return Some(false);
         };
-        if crate::trusted_tools::reject_gitlinks(&canon_sub, &[oid], Path::new(".")).is_err() {
+        let (_, _, super_common) = layout(canon_repo)?;
+        if canon_sub != submod_abs
+            || [&gitdir, &common]
+                .iter()
+                .any(|p| !p.starts_with(canon_repo) && !p.starts_with(&super_common))
+        {
             return Some(false);
         }
         let head_out = crate::trusted_tools::git(&canon_sub)
             .ok()?
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(&canon_sub)
             .args([
-                "--no-optional-locks",
-                "-C",
-                &canon_sub.to_string_lossy(),
                 "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
                 "--verify",
                 "HEAD",
             ])
             .output()
             .ok()?;
-        if !head_out.status.success() {
-            return Some(false);
-        }
-        let actual_oid = String::from_utf8(head_out.stdout).ok()?.trim().to_string();
-        if !actual_oid.eq_ignore_ascii_case(oid) {
+        // Git must agree with the inspected layout, without falling back to a parent.
+        if !head_out.status.success()
+            || head_out.stdout
+                != format!("{}\n{}\n{oid}\n", canon_sub.to_str()?, gitdir.to_str()?).as_bytes()
+            || crate::trusted_tools::reject_gitlinks(&canon_sub, &[oid], Path::new(".")).is_err()
+        {
             return Some(false);
         }
         let sub_dirty = run_git_status_porcelain_z(&canon_sub, &[])?;
@@ -11406,7 +11639,7 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
             return Some(false);
         }
     }
-    Some(true)
+    Some(remaining.is_none_or(|pins| pins.is_empty()))
 }
 
 fn collect_raw_lean_files_fail_closed(
@@ -11925,6 +12158,9 @@ fn statement_inputs_identical_with_policy_and_diag(
     {
         return (Some(false), Some("unsupported_pkg_config".to_string()));
     }
+    if !local_packages_reusable(cur_cfg) {
+        return (Some(false), Some("unavailable_local_package".to_string()));
+    }
     let Ok(canon_repo) = fs::canonicalize(repo) else {
         return (None, Some("canonicalize_repo_failed".to_string()));
     };
@@ -12011,7 +12247,8 @@ fn statement_inputs_identical_with_policy_and_diag(
 
     // Guard (e): Worktree status (including ALL untracked files) + untracked gitignored files
     // outside `.lake/`/`packages_dir` + isolated verification of every mode-160000 submodule.
-    let Some(gitlinks_clean) = verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)
+    let Some(gitlinks_clean) =
+        verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs, None)
     else {
         return (None, Some("verify_index_gitlinks_failed".to_string()));
     };
@@ -12397,7 +12634,7 @@ fn clean_git_tree_oids(
     }
     let canon_repo = fs::canonicalize(repo).ok()?;
     let pathspecs = build_fastpath_git_pathspecs(&canon_repo, proj_rel, cur_cfg);
-    if !verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)? {
+    if !verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs, None)? {
         return None;
     }
     let dirty = run_git_status_porcelain_z(&canon_repo, &pathspecs)?;
@@ -12850,7 +13087,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
         }
         Ok(())
     };
-    let identical_statement_inputs = !is_untrusted
+    let prepared_base = if is_untrusted {
+        None
+    } else {
+        std::env::var_os("TURBO_LEAN_TRUSTED_BASE_WORKTREE")
+    };
+    let identical_statement_inputs = !is_untrusted && prepared_base.is_none()
         && trusted_cfg.as_ref().is_some_and(|cfg| {
             let (res, diag) = statement_inputs_identical_with_policy_and_diag(
                 store, &repo, project, base, cfg, &policy,
@@ -12863,7 +13105,8 @@ fn kernel_statement_changes_and_csimp_with_trust(
             }
             ok
         });
-    let base_cache_key = if identical_statement_inputs {
+    // The normal base statement cache does not bind alternate recipe inputs.
+    let base_cache_key = if identical_statement_inputs || prepared_base.is_some() {
         None
     } else {
         trusted_cfg.as_ref().and_then(|cfg| {
@@ -12903,43 +13146,17 @@ fn kernel_statement_changes_and_csimp_with_trust(
         ensure_statement_lake_project(&base_project)?;
         if let Some(cfg) = untrusted_cfg {
             clear_untrusted_statement_build_products(&base_project)?;
-            seed_base_statement_dependencies(&base_project, project, cfg, true, true)?;
+            seed_base_statement_dependencies(&base_project, project, cfg, true)?;
             stock_statement_build_with_trust(&base_project, statement_scope, true)?;
         } else {
             if let Some(ref cfg) = trusted_cfg {
-                let (_, base_mps, _) =
-                    crate::module_builder::parse_lake_manifest(&base_project, false)?;
-                let mut filtered_cfg = cfg.clone();
-                let mut had_unseeded_git_dep = false;
-                filtered_cfg.dep_pkgs.retain(|dep| {
-                    let Some(rel) = trusted_dep_snapshot_rel_path(cfg, dep) else {
-                        return false;
-                    };
-                    let Some(head_rev) = pinned_git_manifest_dep_rev(cfg, dep) else {
-                        return true;
-                    };
-                    let base_target = base_project.join(rel);
-                    let matches_base = base_mps.iter().any(|bmp| {
-                        bmp.pkg_type == "git"
-                            && bmp.dir == base_target
-                            && bmp
-                                .rev
-                                .as_deref()
-                                .map(str::trim)
-                                .is_some_and(|r| r.eq_ignore_ascii_case(head_rev))
-                    });
-                    if !matches_base {
-                        had_unseeded_git_dep = true;
-                    }
-                    matches_base
-                });
-                seed_trusted_statement_dependencies(&base_project, &filtered_cfg)?;
-                if had_unseeded_git_dep
-                    || base_mps
-                        .iter()
-                        .any(|bmp| bmp.pkg_type == "git" && !bmp.dir.exists())
-                {
-                    seed_base_statement_dependencies(&base_project, project, cfg, false, false)?;
+                if let Some(dir) = prepared_base {
+                    let root = trusted_base_checkout(&repo, base, Path::new(&dir))?;
+                    let source = root.join(&proj_rel_in_repo);
+                    let base_cfg = crate::module_builder::resolve_project_config(&source)?;
+                    seed_base_statement_dependencies(&base_project, &source, &base_cfg, false)?;
+                } else {
+                    seed_base_statement_dependencies(&base_project, project, cfg, false)?;
                 }
             }
             trusted_statement_build(&base_project, true, true, None)?;
@@ -12989,7 +13206,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
             .or_else(|| trusted_cfg.as_ref().map(|cfg| &cfg.root_pkg));
         let snapshot =
             StatementSnapshot::at_scoped(&repo, "HEAD", &proj_rel_in_repo, head_pkg_for_gitlinks)?;
-        overlay_statement_sources(&repo, &snapshot.path)?;
+        overlay_statement_sources(&repo, &snapshot.path, &snapshot.gitlinks)?;
         let snapshot_project = snapshot.path.join(&proj_rel_in_repo);
         let _snap_exclude_root_guard = ExcludeRootEnvGuard::enter(&snapshot_project);
         ensure_statement_lake_project(&snapshot_project)?;
@@ -13693,10 +13910,11 @@ pub fn run_pr_verify_command(
             .then(|| canon_dir.join("lake-manifest.json")),
     };
     let toolchain = detect_toolchain(&canon_dir);
-    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
+        true,
     )?;
     let is_untrusted = mode == "untrusted";
     if !is_untrusted
@@ -14022,23 +14240,44 @@ pub fn run_pr_verify_command(
     } else {
         None
     };
+    let requires_original = |path: &str| current_splits.get(path).is_some_and(|sp| sp.has_ambiguous_scope);
+    let mut original_types = std::collections::HashMap::new();
     let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
-    for (rel_path, file_shards) in shards_by_file {
+    for (rel_path, mut file_shards) in shards_by_file {
         let src = current_files
             .get(&rel_path)
             .context("Missing source for declaration identity confirmation")?;
         let abs_file = canon_dir.join(&rel_path);
-        let shard_refs: Vec<&splitter::TheoremShard> =
-            file_shards.iter().map(|(_, sh, _)| sh).collect();
-        let attested = crate::check::confirm_file_decl_identities_with_extra_dirs(
-            src,
-            &shard_refs,
-            &canon_dir,
-            &abs_file,
-            is_untrusted,
-            &verification_trust.extra_ro_olean_dirs,
-            None,
-        )?;
+        let attested = if requires_original(&rel_path) {
+            let mut inventory = current_splits[&rel_path].shards.clone();
+            anyhow::ensure!(inventory.len() == file_shards.len() &&
+                inventory.iter().zip(&file_shards).all(|(a, (_, b, _))|
+                    a.start_line == b.start_line && a.prefix_env_hash == b.prefix_env_hash),
+                "Incomplete ambiguous scope inventory in {rel_path}");
+            let ids = crate::check::resolve_scope_identities(
+                src, &mut inventory, &canon_dir, &abs_file, is_untrusted, false,
+                &verification_trust.extra_ro_olean_dirs, None,
+            )?;
+            original_types.insert(rel_path.clone(), ids.iter().map(|id|
+                (id.decl_name.clone(), id.kernel_type_hash.clone())).collect::<Vec<_>>());
+            for ((_, sh, fast), resolved) in file_shards.iter_mut().zip(inventory) {
+                *sh = resolved;
+                *fast = false;
+            }
+            ids
+        } else {
+            let shard_refs: Vec<&splitter::TheoremShard> =
+                file_shards.iter().map(|(_, sh, _)| sh).collect();
+            crate::check::confirm_file_decl_identities_with_extra_dirs(
+                src,
+                &shard_refs,
+                &canon_dir,
+                &abs_file,
+                is_untrusted,
+                &verification_trust.extra_ro_olean_dirs,
+                None,
+            )?
+        };
         let file_lean_args_for_kernel = if kernel_audit_digest.is_some() {
             if let Some(ref cfg) = untrusted_pr_cfg {
                 crate::module_builder::resolve_file_lean_args_in_package(&cfg.root_pkg, &abs_file)
@@ -14095,7 +14334,7 @@ pub fn run_pr_verify_command(
             for (rel_path, file_shards) in &attested_shards_by_file {
                 let strictly_clean = file_hygiene_strictly_clean(rel_path);
                 let mut uncached = Vec::new();
-                let mut can_fast_olean = !is_untrusted && strictly_clean;
+                let mut can_fast_olean = !is_untrusted && strictly_clean && !requires_original(rel_path);
                 for (std_k, eff_k, sh, fast_ok, kth) in file_shards {
                     let k = if use_standard_keys {
                         std_k.clone()
@@ -14167,7 +14406,7 @@ pub fn run_pr_verify_command(
     let proof_only_rel_files: Vec<String> = classification
         .modified_files
         .iter()
-        .filter(|f| !classification.altered_interface_files.contains(f))
+        .filter(|f| !requires_original(f) && !classification.altered_interface_files.contains(f))
         .cloned()
         .collect();
     let KernelStatementDiffOutcome {
@@ -14608,7 +14847,7 @@ pub fn run_pr_verify_command(
             if let Some(ref remote_url) = remote_http {
                 for (rel_path, file_uncached, can_fast_olean) in uncached_by_file {
                     if !classification.axiom_flags.is_empty()
-                        || !file_hygiene_strictly_clean(&rel_path)
+                        || requires_original(&rel_path) || !file_hygiene_strictly_clean(&rel_path)
                     {
                         remaining_local.push((rel_path, file_uncached, false));
                         continue;
@@ -14750,13 +14989,13 @@ pub fn run_pr_verify_command(
                     } else {
                         std::borrow::Cow::Owned(fs::read_to_string(&abs_file).unwrap_or_default())
                     };
-                    let uncached_names: std::collections::HashSet<String> = file_uncached
-                        .iter()
-                        .map(|(_, sh, _)| sh.rooted_name())
-                        .collect();
-                    let file_expected_types: Vec<(String, String)> = file_uncached
-                        .iter()
-                        .map(|(_, sh, kth)| (sh.decl_name().to_string(), kth.clone()))
+                    // Replaying the original module checks every recovered type.
+                    // Publication remains restricted to the missing receipts.
+                    let file_expected_types = original_types.get(rel_path).cloned().unwrap_or_else(||
+                        file_uncached.iter().map(|(_, sh, kth)|
+                            (sh.decl_name().to_string(), kth.clone())).collect());
+                    let uncached_names: std::collections::HashSet<String> = file_expected_types.iter()
+                        .map(|(name, _)| format!("_root_.{}", splitter::canonicalize_lean_name(name)))
                         .collect();
                     let f_t0 = Instant::now();
 
@@ -14923,7 +15162,7 @@ pub fn run_pr_verify_command(
                     };
 
                     let strictly_clean_file = file_hygiene_strictly_clean(rel_path);
-                    if !verified_ok && (is_untrusted || !strictly_clean_file) {
+                    if !verified_ok && (is_untrusted || !strictly_clean_file || requires_original(rel_path)) {
                         let out = if is_untrusted {
                             run_lean_temp_file(
                                 worker_store,
@@ -16285,6 +16524,102 @@ globs = ["Demo.+"]
         let snap = StatementSnapshot::at_scoped(&proj, "HEAD", Path::new(""), Some(&pkg))?;
         assert!(snap.path.join("Demo/Basic.lean").is_file());
         assert!(!snap.path.join("lib/forge-std").exists());
+        let link = proj.join("lib/forge-std");
+        let overlay = || overlay_statement_sources(&proj, &snap.path, &snap.gitlinks);
+        overlay()?; // absent
+        fs::create_dir_all(&link)?;
+        overlay()?; // uninitialized after clone
+        fs::write(link.join("stray"), "")?;
+        assert!(overlay().is_err());
+        fs::remove_file(link.join("stray"))?;
+        let dot_git = link.join(".git");
+        std::os::unix::fs::symlink(sub_src.join(".git"), &dot_git)?;
+        assert!(overlay().is_err());
+        fs::remove_file(&dot_git)?;
+        fs::write(&dot_git, format!("gitdir: {}/.git\n", sub_src.display()))?;
+        assert!(overlay().is_err());
+        fs::remove_file(&dot_git)?;
+        fs::create_dir(&dot_git)?;
+        assert!(overlay().is_err());
+        fs::remove_dir(&dot_git)?;
+        fs::remove_dir(&link)?;
+
+        std::os::unix::fs::symlink(&sub_src, &link)?;
+        assert!(overlay().is_err());
+        fs::remove_file(&link)?;
+        fs::remove_dir(proj.join("lib"))?;
+        std::os::unix::fs::symlink(&sub_src, proj.join("lib"))?;
+        assert!(overlay().is_err()); // missing leaf below a symlink
+        fs::remove_file(proj.join("lib"))?;
+        fs::create_dir(proj.join("lib"))?;
+
+        fs::rename(&sub_src, &link)?;
+        overlay()?; // initialized and pinned
+        assert!(!snap.path.join("lib/forge-std").exists());
+        let modules = proj.join(".git/modules/lib/forge-std");
+        fs::create_dir_all(modules.parent().unwrap())?;
+        fs::rename(&dot_git, &modules)?;
+        fs::write(&dot_git, "gitdir: ../../.git/modules/lib/forge-std\n")?;
+        overlay()?; // normal submodule gitfile layout
+        let alias = dir.join("checkout-alias");
+        std::os::unix::fs::symlink(&proj, &alias)?;
+        overlay_statement_sources(&alias, &snap.path, &snap.gitlinks)?;
+        fs::write(link.join("extra"), "")?;
+        assert!(overlay().is_err());
+        fs::remove_file(link.join("extra"))?;
+        fs::write(link.join("Std.sol"), "// changed")?;
+        assert!(overlay().is_err());
+        git_commit_all(&link, "move checkout")?;
+        assert!(overlay().is_err());
+        fs::remove_file(&dot_git)?;
+        fs::rename(&modules, &dot_git)?;
+        fs::rename(&link, &sub_src)?;
+
+        // Even with the worktree absent the index must match the HEAD gitlinks exactly.
+        let index = |args: &[&str]| -> Result<()> {
+            assert!(Command::new("git")
+                .current_dir(&proj)
+                .arg("update-index")
+                .args(args)
+                .status()?
+                .success());
+            Ok(())
+        };
+        index(&["--force-remove", "lib/forge-std"])?;
+        assert!(overlay().is_err());
+        let mut conflict = Command::new("git")
+            .current_dir(&proj)
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        std::io::Write::write_all(
+            &mut conflict.stdin.take().unwrap(),
+            format!("160000 {sub_sha} 2\tlib/forge-std\n").as_bytes(),
+        )?;
+        assert!(conflict.wait()?.success());
+        assert!(overlay().is_err());
+        index(&["--force-remove", "lib/forge-std"])?;
+        fs::write(&link, "replacement")?;
+        assert!(Command::new("git")
+            .current_dir(&proj)
+            .args(["add", "lib/forge-std"])
+            .status()?
+            .success());
+        assert!(overlay().is_err());
+        fs::remove_file(&link)?;
+        let moved = git_rev_head(&sub_src)?;
+        index(&[
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{moved},lib/forge-std"),
+        ])?;
+        assert!(overlay().is_err());
+        add_gitlink(&proj, "lib/forge-std")?;
+        add_gitlink(&proj, "lib/extra")?;
+        assert!(overlay().is_err());
+        index(&["--force-remove", "lib/extra"])?;
+        fs::create_dir(&link)?;
+        overlay()?;
         drop(snap);
 
         // Without a resolved static PackageConfig, StatementSnapshot fails closed on any gitlink.
@@ -16314,6 +16649,18 @@ globs = ["Demo.+"]
             0,
             None,
         )?;
+
+        if crate::module_builder::probe_bwrap_sandbox(Path::new(".")).is_some() {
+            // Force a real statement change and check the sandboxed HEAD overlay sees it.
+            fs::write(
+                proj.join("Demo/Basic.lean"),
+                "namespace Demo\ntheorem ok : True := trivial\nend Demo\n",
+            )?;
+            let cfg = crate::module_builder::resolve_project_config_with_trust(&proj, true)?;
+            let changed =
+                kernel_statement_changes_with_trust(&store, &proj, "HEAD", None, Some(&cfg), &[])?;
+            assert_eq!(changed, ["Demo/Basic.lean::Demo.ok"]);
+        }
 
         // 2. Gitlink overlapping a Lean library path (`Demo/Submod`) fails closed immediately.
         add_gitlink(&proj, "Demo/Submod")?;
@@ -19640,6 +19987,101 @@ lean_lib «Assurance» where
         }
 
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_scope_original_module_checks() -> Result<()> {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = crate::module_builder::BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = crate::check::PrivateScratchDir::create(
+            &crate::check::verified_private_temp_scratch_base()?, "scope_replay",
+        )?;
+        let root = scratch.path.join("repo");
+        let dir = root.join("Demo");
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("Basic.lean");
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(root.join("lakefile.toml"), r#"name = "fixture"
+defaultTargets = ["Demo"]
+[[lean_lib]]
+name = "Demo"
+roots = ["Demo.Basic", "Demo.Support"]
+"#)?;
+        fs::write(dir.join("Support.lean"), "import Lean\n")?;
+        let source = r#"import Demo.Support
+macro "define_pair" n:ident "where" v:num "end" ident : command => `(command| def $n := ($v, $v))
+namespace A
+define_pair Pair where
+  1
+  end A
+  theorem outside : True := trivial
+end A
+"#;
+        fs::write(&file, source)?;
+        git_init_and_commit(&root, "base")?;
+        let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
+        let sandbox = crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(&scratch.path)?;
+        let check = |store: &mut TurboStore, path: &Path, decl: Option<&str>| {
+            crate::check::evaluate_check_command_value(
+                store, path.to_path_buf(), decl.map(String::from), root.clone(),
+            )
+        };
+        let verify = |store: &mut TurboStore, mode: &str| {
+            let _fixture = crate::module_builder::ScopedTestBwrapOverride::set(
+                sandbox.to_string_lossy().into_owned(),
+            );
+            run_pr_verify_command(store, true, root.clone(), "HEAD".into(), mode.into(),
+                true, None, None, None, None, false, 0, None)
+        };
+        fs::write(&file, source.replace("trivial", "True.intro"))?;
+        assert!(!root.join(".lake/build/lib/lean/Demo/Support.olean").exists());
+        assert_eq!(check(&mut store, &file, Some("A.outside"))?["decl"], "A.outside");
+        check(&mut store, &file, None)?;
+        assert_eq!(check(&mut store, &dir, None)?["shard_hits"], 1);
+        let hit = check(&mut store, &file, Some("_root_.A.outside"))?;
+        assert_eq!(hit["decl"], "A.outside");
+        assert_eq!(hit["status"], "theorem_cache_hit");
+        assert!(check(&mut store, &file, Some("_root_.outside")).is_err());
+        for mode in ["trusted", "untrusted"] {
+            verify(&mut store, mode)?;
+        }
+        fs::write(&file, source.replace("trivial", "False.elim True.intro"))?;
+        assert!(check(&mut store, &file, None).is_err());
+        assert!(check(&mut store, &dir, None).is_err());
+        assert!(check(&mut store, &file, Some("A.outside")).is_err());
+        for mode in ["trusted", "untrusted"] {
+            assert!(verify(&mut store, mode).is_err());
+        }
+        // The apparent scope close follows #eval. With no theorem to shard,
+        // check every declaration under the compiled-module kernel policy.
+        let nested = r#"import Lean
+namespace Probe
+inductive Alt (C : Type) where
+  | mk (body : C)
+inductive Code where
+  | ret
+  | cases (alts : List (Alt Code))
+#eval IO.println "nested-probe"
+end Probe
+"#;
+        fs::write(&file, nested)?;
+        let report = check(&mut store, &file, None)?;
+        assert!(report["stdout"].as_str().unwrap_or_default().contains("nested-probe"));
+        for result in [report, check(&mut store, &dir, None)?] {
+            assert_eq!(result["shard_hits"], 0);
+            assert_eq!(result["shard_misses"], 0);
+        }
+        for bad in [
+            nested.replace("body : C", "body : Nat → C"),
+            nested.replace("#eval", "axiom untrusted : False\n#eval"),
+            nested.replace("#eval", "def bogus : False := sorry\n#eval"),
+            nested.replace("IO.println", "IO.doesNotExist"),
+        ] {
+            fs::write(&file, bad)?;
+            assert!(check(&mut store, &file, None).is_err());
+            assert!(check(&mut store, &dir, None).is_err());
+        }
         Ok(())
     }
 
@@ -23520,6 +23962,40 @@ end ParityNs
     }
 
     #[test]
+    fn local_package_reuse_follows_manifest_packages_dir() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "turbo_custom_packages_{}_{}", std::process::id(), crate::pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            fs::create_dir_all(&root)?;
+            fs::write(root.join("lean-toolchain"), include_str!("../../../lean/lean-toolchain"))?;
+            fs::write(root.join("lakefile.toml"), "name = \"demo\"\n")?;
+            fs::write(root.join("lake-manifest.json"), r#"{
+                "version":"1.1.0", "packagesDir":"local",
+                "packages":[{"type":"path","name":"dep","dir":"local/dep","configFile":"lakefile.toml"}]
+            }"#)?;
+            git_init_and_commit(&root, "base")?;
+            let dep = root.join("local/dep");
+            fs::create_dir_all(&dep)?;
+            fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n")?;
+            let exclude = root.join(".git/info/exclude");
+            fs::create_dir_all(exclude.parent().unwrap())?;
+            fs::write(&exclude, "local/\n")?;
+            let cfg = crate::module_builder::resolve_project_config(&root)?;
+            assert_ne!(cfg.root_pkg.packages_dir, Path::new("local"));
+            assert!(local_packages_reusable(&cfg));
+            fs::write(exclude, "")?;
+            assert!(!local_packages_reusable(&cfg));
+            Ok(())
+        };
+        let result = run();
+        let _ = fs::remove_dir_all(&root);
+        result
+    }
+
+    #[test]
     fn base_statement_cache_key_binds_local_dep_sources_artifacts_and_lake_inputs() -> Result<()> {
         if Command::new("lean").arg("--version").output().is_err()
             || Command::new("lake").arg("--version").output().is_err()
@@ -23595,8 +24071,20 @@ end ParityNs
             "initial clean run should have 0 changes"
         );
         let cfg1 = crate::module_builder::resolve_project_config(&proj)?;
+        // A trusted local dependency must never fill a missing untrusted input.
+        let snap = StatementSnapshot::at_scoped(&proj, "HEAD", Path::new(""), None)?;
+        assert!(seed_base_statement_dependencies(&snap.path, &proj, &cfg1, true).is_err());
+        assert!(!snap.path.join(".lake/packages/dep").exists());
+
         let key1 = base_statement_cache_action_key(&proj, "HEAD", Path::new(""), None, &cfg1)
             .expect("base statement cache key v1");
+
+        // A warm cache must not mask loss of local-package eligibility.
+        fs::write(proj.join(".gitignore"), "")?;
+        assert!(base_statement_cache_action_key(&proj, "HEAD", Path::new(""), None, &cfg1).is_none());
+        assert_eq!(statement_inputs_identical(&warm_store, &proj, &proj, "HEAD", &cfg1), Some(false));
+        assert!(seed_base_statement_dependencies(&snap.path, &proj, &cfg1, false).is_err());
+        fs::write(proj.join(".gitignore"), ".lake/\n")?;
 
         // 1. Mutate `spec.txt` (Lake `input_file` tracked at `v1` in `HEAD`, modified in working tree)
         // without touching `lakefile.lean`: `base_statement_cache_action_key` MUST rotate via `workspace_lake_inputs_digest`.
@@ -24624,6 +25112,91 @@ end ParityNs
     }
 
     #[test]
+    fn stock_lake_private_snapshot() -> Result<()> {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = crate::check::PrivateScratchDir::create(
+            &crate::check::verified_private_temp_scratch_base()?, "private_lake",
+        )?;
+        let root = scratch.path.join("app");
+        let project = scratch.path.join("snapshot");
+        let rel = ".lake/packages/dep";
+        let dep = root.join(rel);
+        fs::create_dir_all(&dep)?;
+        fs::create_dir_all(&project)?;
+        let tc = "leanprover/lean4:v4.36.0\n";
+        fs::write(dep.join("lean-toolchain"), tc)?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        let source = "initialize depEnv : Option String ← IO.getEnv \"TURBO_DUMMY_PIN_ENV\"\n";
+        fs::write(dep.join("Dep.lean"), source)?;
+        git_init_and_commit(&dep, "pinned")?;
+        let rev = git_head_sha_for_test(&dep)?;
+        let missing = scratch.path.join("offline").display().to_string();
+        let manifest = serde_json::json!({
+            "version":"1.1.0", "packagesDir":".lake/packages", "packages":[{
+                "type":"git", "scope":"", "name":"dep", "manifestFile":"lake-manifest.json",
+                "inherited":false, "url":missing, "rev":rev, "inputRev":rev,
+                "subDir":null, "configFile":"lakefile.toml"
+            }]
+        }).to_string();
+        for dir in [&root, &project] {
+            fs::write(dir.join("lean-toolchain"), tc)?;
+            fs::write(dir.join("lakefile.toml"), format!(
+                "name = \"app\"\n[[require]]\nname = \"dep\"\ngit = \"{missing}\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"
+            ))?;
+            fs::write(dir.join("lake-manifest.json"), &manifest)?;
+            fs::write(dir.join("App.lean"), "import Dep\ntheorem ok : True := trivial\n")?;
+        }
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg = crate::module_builder::resolve_project_config_with_trust(&root, false)?;
+        seed_trusted_statement_dependencies(&project, &cfg)?;
+        let private = project.join(rel);
+        assert!(!private.is_symlink() && !private.join(".git").exists());
+        assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
+        let path = project.join(".lake/package-overrides.json");
+        let pins = [("dep".to_owned(), private.clone(), rev.clone())];
+        let register = || register_private_lake_packages(&project, &root, &pins);
+        let saved = fs::read(&path)?;
+        assert!(register().is_err(), "must not replace overrides");
+        assert_eq!(fs::read(&path)?, saved);
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&dep, &path)?;
+        assert!(register().is_err());
+        fs::remove_file(&path)?;
+        let host = root.join(".lake/package-overrides.json");
+        fs::write(&host, "{}")?;
+        assert!(register().is_err());
+        fs::remove_file(&host)?;
+        for key in ["rev", "configFile", "scope", "manifestFile"] {
+            let mut changed: serde_json::Value = serde_json::from_str(&manifest)?;
+            changed["packages"][0][key] = "changed".into();
+            fs::write(project.join("lake-manifest.json"), changed.to_string())?;
+            assert!(register().is_err(), "accepted changed {key}");
+        }
+        let mut duplicated: serde_json::Value = serde_json::from_str(&manifest)?;
+        let packages = duplicated["packages"].as_array_mut().unwrap();
+        packages.push(packages[0].clone());
+        fs::write(project.join("lake-manifest.json"), duplicated.to_string())?;
+        assert!(register().is_err());
+        fs::write(project.join("lake-manifest.json"), &manifest)?;
+        let original = project.join("saved-lake");
+        fs::rename(project.join(".lake"), &original)?;
+        std::os::unix::fs::symlink(&original, project.join(".lake"))?;
+        assert!(register().is_err());
+        fs::remove_file(project.join(".lake"))?;
+        fs::rename(original, project.join(".lake"))?;
+        register()?;
+        assert_eq!(fs::read(&path)?, saved);
+        stock_statement_build_with_trust(&project, None, false)?;
+        assert!(project.join(".lake/build/lib/lean/App.olean").is_file());
+        assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
+        assert_eq!(fs::read_to_string(project.join("lake-manifest.json"))?, manifest);
+        assert!(!private.join(".git").exists());
+        assert!(!root.join(".lake/package-overrides.json").exists());
+        assert!(!dep.join(".lake/build").exists());
+        Ok(())
+    }
+
+    #[test]
     fn test_pinned_git_dep_cleanliness_and_snapshot_olean_stripping() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "turbo_pinned_git_clean_and_strip_{}_{}",
@@ -24730,6 +25303,7 @@ end ParityNs
 
             let snap_clean = dir.join("snap_clean");
             fs::create_dir_all(&snap_clean)?;
+            fs::copy(app_proj.join("lake-manifest.json"), snap_clean.join("lake-manifest.json"))?;
             seed_trusted_statement_dependencies(&snap_clean, &cfg_clean)?;
             let seeded_dep = snap_clean.join(".lake/packages/dep");
             assert!(seeded_dep.join("Dep.lean").is_file());
@@ -28039,10 +28613,12 @@ end ParityNs
         let run = || -> Result<()> {
             let evmyul_origin = dir.join("evmyul_origin");
             let plain_origin = dir.join("plainlib_origin");
+            let shared_origin = dir.join("shared_origin");
             let proj = dir.join("proj");
             let pkgs_dir = proj.join(".lake/packages");
             let evmyul_in_pkgs = pkgs_dir.join("evmyul");
             let plain_in_pkgs = pkgs_dir.join("plainlib");
+            let shared_in_pkgs = pkgs_dir.join("shared");
             let tc = include_str!("../../../lean/lean-toolchain");
 
             fs::create_dir_all(&evmyul_origin)?;
@@ -28056,18 +28632,32 @@ end ParityNs
             git_init_and_commit(&evmyul_origin, "evmyul_base")?;
             let evmyul_rev = git_head_sha_for_test(&evmyul_origin)?;
 
+            fs::create_dir_all(&shared_origin)?;
+            fs::write(shared_origin.join("lean-toolchain"), tc)?;
+            fs::write(
+                shared_origin.join("lakefile.toml"),
+                "name = \"shared\"\n[[lean_lib]]\nname = \"Shared\"\n",
+            )?;
+            fs::write(shared_origin.join("Shared.lean"), "def sharedVal : Nat := 7\n")?;
+            git_init_and_commit(&shared_origin, "shared")?;
+            let shared_rev = git_head_sha_for_test(&shared_origin)?;
+
             fs::create_dir_all(&plain_origin)?;
             fs::write(plain_origin.join("lean-toolchain"), tc)?;
             fs::write(
                 plain_origin.join("lakefile.toml"),
                 "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
             )?;
-            fs::write(plain_origin.join("PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+            fs::write(plain_origin.join("PlainLib.lean"), "import EvmYul\nimport Shared\ndef plainConst : Nat := evmConst + sharedVal\n")?;
             git_init_and_commit(&plain_origin, "plain_base")?;
             let plain_rev1 = git_head_sha_for_test(&plain_origin)?;
 
             fs::create_dir_all(&pkgs_dir)?;
-            for (origin, dst) in [(&evmyul_origin, &evmyul_in_pkgs), (&plain_origin, &plain_in_pkgs)] {
+            for (origin, dst) in [
+                (&evmyul_origin, &evmyul_in_pkgs),
+                (&plain_origin, &plain_in_pkgs),
+                (&shared_origin, &shared_in_pkgs),
+            ] {
                 let st = crate::trusted_tools::git(&proj)?
                     .env("GIT_ALLOW_PROTOCOL", "file")
                     .args(["clone", "--quiet", "--"])
@@ -28085,11 +28675,13 @@ end ParityNs
             fs::write(
                 proj.join("lakefile.lean"),
                 format!(
-                    "import Lake\nopen Lake DSL\npackage demo where\nrequire evmyul from git {:?}@{:?}\nrequire plainlib from git {:?}@{:?}\n@[default_target]\nlean_lib Demo\n",
+                    "import Lake\nopen Lake DSL\npackage demo where\nrequire evmyul from git {:?}@{:?}\nrequire plainlib from git {:?}@{:?}\nrequire shared from git {:?}@{:?}\n@[default_target]\nlean_lib Demo\n",
                     evmyul_origin.to_string_lossy(),
                     evmyul_rev,
                     plain_origin.to_string_lossy(),
                     plain_rev1,
+                    shared_origin.to_string_lossy(),
+                    shared_rev,
                 ),
             )?;
             let write_manifest = |p_rev: &str, pretty: bool| -> Result<()> {
@@ -28118,6 +28710,17 @@ end ParityNs
                             "configFile": "lakefile.toml",
                             "inputRev": "main",
                             "url": plain_origin.to_string_lossy()
+                        },
+                        {
+                            "type": "git",
+                            "scope": "",
+                            "name": "shared",
+                            "manifestFile": "lake-manifest.json",
+                            "rev": shared_rev,
+                            "inherited": false,
+                            "configFile": "lakefile.toml",
+                            "inputRev": shared_rev,
+                            "url": shared_origin.to_string_lossy()
                         }
                     ]
                 });
@@ -28130,12 +28733,14 @@ end ParityNs
                 Ok(())
             };
             write_manifest(&plain_rev1, false)?;
-            fs::write(proj.join("Demo.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(proj.join("Demo.lean"), "import PlainLib\ntheorem ok : True := trivial\n")?;
             git_init_and_commit(&proj, "base")?;
             let base_sha = git_head_sha_for_test(&proj)?;
 
             let store = TurboStore::open(Some(&dir.join("store")))?;
             let canon_proj = proj.canonicalize()?;
+            assert_eq!(trusted_base_checkout(&proj, &base_sha, &proj)?, canon_proj);
+            assert!(trusted_base_checkout(&proj, &base_sha, &plain_origin).is_err());
 
             // Baseline: identical manifest matches cleanly with no diagnostic.
             crate::module_builder::reset_lake_inputs_tag_memo();
@@ -28179,6 +28784,57 @@ end ParityNs
 
             crate::module_builder::reset_lake_inputs_tag_memo();
             let drifted_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            assert!(trusted_base_checkout(&proj, &base_sha, &proj).is_err());
+            // A clean shared dependency used to be linked, then rejected during
+            // the second manifest traversal. Native inputs need a private copy.
+            let snapshot = || StatementSnapshot::at_scoped(
+                &canon_proj, &base_sha, Path::new(""), base_pkg.as_ref(),
+            );
+            for (untrusted, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
+                let snap = snapshot()?;
+                if reverse {
+                    let file = snap.path.join("lake-manifest.json");
+                    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+                    data["packages"].as_array_mut().unwrap().reverse();
+                    fs::write(file, serde_json::to_vec(&data)?)?;
+                }
+                seed_base_statement_dependencies(&snap.path, &canon_proj, &drifted_cfg, untrusted)?;
+                let pkgs = snap.path.join(".lake/packages");
+                assert_eq!(
+                    fs::read_to_string(pkgs.join("plainlib/PlainLib.lean"))?,
+                    "import EvmYul\nimport Shared\ndef plainConst : Nat := evmConst + sharedVal\n"
+                );
+                assert_eq!(git_head_sha_for_test(&pkgs.join("plainlib"))?, plain_rev1);
+                assert!(!pkgs.join("plainlib").is_symlink());
+                assert!(!pkgs.join("evmyul").is_symlink());
+                assert!(pkgs.join("evmyul/EvmYul.lean").is_file());
+                let shared = pkgs.join("shared");
+                assert_eq!(shared.is_symlink(), !untrusted);
+                if untrusted {
+                    assert_eq!(git_head_sha_for_test(&shared)?, shared_rev);
+                } else {
+                    assert_eq!(shared.canonicalize()?, shared_in_pkgs.canonicalize()?);
+                    // The private native archive must remain usable offline.
+                    let resolved = crate::module_builder::resolve_project_config(&snap.path)?;
+                    assert_eq!(resolved.dep_pkgs.len(), 3);
+                }
+
+                let bad = snapshot()?;
+                fs::create_dir_all(bad.path.join(".lake/packages/plainlib"))?;
+                assert!(seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, untrusted).is_err());
+                let link = snapshot()?;
+                fs::create_dir_all(link.path.join(".lake"))?;
+                std::os::unix::fs::symlink(&pkgs_dir, link.path.join(".lake/packages"))?;
+                assert!(seed_base_statement_dependencies(&link.path, &canon_proj, &drifted_cfg, untrusted).is_err());
+            }
+            for (key, value) in [("rev", "HEAD"), ("rev", ""), ("subDir", "sub")] {
+                let bad = snapshot()?;
+                let file = bad.path.join("lake-manifest.json");
+                let mut data: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+                data["packages"][1][key] = value.into();
+                fs::write(file, serde_json::to_vec(&data)?)?;
+                assert!(seed_base_statement_dependencies(&bad.path, &canon_proj, &drifted_cfg, false).is_err());
+            }
             let drifted_cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
                 &crate::module_builder::workspace_lake_inputs_digest(&drifted_cfg)?,
             );
@@ -30461,7 +31117,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
         }
 
         fn overlay(&self) -> Result<()> {
-            overlay_statement_sources(&self.repo, &self.snap)
+            overlay_statement_sources(&self.repo, &self.snap, &BTreeMap::new())
         }
     }
 

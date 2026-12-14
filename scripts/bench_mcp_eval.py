@@ -495,12 +495,17 @@ def _extract_lean_theorem_header(lines: list[str], start_line: int) -> str | Non
     return "".join(out).rstrip()
 
 
-def _active_lean_namespace(lines: list[str], target_line: int) -> str:
-    """Compute the enclosing Lean 4 namespace active at 1-indexed ``target_line``."""
+def _active_lean_namespaces(lines: list[str], targets: set[int]) -> dict[int, str]:
+    """Record the namespace just before each requested line in one forward scan."""
     stack: list[tuple[str, list[str]]] = []
     in_block = 0
-    limit = min(max(0, target_line - 1), len(lines))
+    result: dict[int, str] = {}
+    limit = min(len(lines), max(targets, default=0))
     for idx in range(limit):
+        if idx + 1 in targets:
+            result[idx + 1] = ".".join(
+                part for kind, parts in stack if kind == "namespace" for part in parts
+            )
         line = lines[idx]
         if in_block == 0 and "/-" not in line:
             dash = line.find("--")
@@ -564,11 +569,7 @@ def _active_lean_namespace(lines: list[str], target_line: int) -> str:
                             rem = rem[: -len(parts)]
                         else:
                             break
-    ns_parts: list[str] = []
-    for kind, parts in stack:
-        if kind == "namespace":
-            ns_parts.extend(parts)
-    return ".".join(ns_parts)
+    return result
 
 
 # ------------------------------------------------------------------ corpus
@@ -742,7 +743,12 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
         root = repo_root()
         if _in_git_repo(root):
             blobs = _git_show_batch(root, git_specs)
+            targets: dict[tuple[str, str], set[int]] = {}
+            for _, ob in git_targets:
+                src = ob["source"]
+                targets.setdefault((src["commit"], src["path"]), set()).add(src["line"])
             lines_cache: dict[tuple[str, str], list[str]] = {}
+            namespaces: dict[tuple[str, str], dict[int, str]] = {}
             for label, ob in git_targets:
                 src = ob["source"]
                 key = (src["commit"], src["path"])
@@ -752,6 +758,7 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                     continue
                 if key not in lines_cache:
                     lines_cache[key] = content.splitlines()
+                    namespaces[key] = _active_lean_namespaces(lines_cache[key], targets[key])
                 lines = lines_cache[key]
                 line_no = src["line"]
                 extracted = _extract_lean_theorem_header(lines, line_no)
@@ -766,7 +773,7 @@ def validate_corpus(doc: dict, *, check_files: bool = True, check_git: bool = Tr
                     errors.append(
                         f"{label}: statement does not match git show {src['commit'][:12]}:{src['path']}:{line_no}"
                     )
-                expected_ns = _active_lean_namespace(lines, line_no)
+                expected_ns = namespaces[key][line_no]
                 actual_ns = ob.get("namespace", "")
                 if isinstance(actual_ns, str) and actual_ns != expected_ns:
                     errors.append(
@@ -1546,12 +1553,18 @@ def compare_results(baseline: dict, candidate: dict, *, allow_host_mismatch: boo
         elif cls == "improved":
             improvements.append(metric)
 
+    # Identical paired observations have the same fixed-seed bootstrap.
+    # Reuse only within this comparison, after validating both inputs.
+    intervals: dict[tuple[float, ...], tuple[float, float, float]] = {}
     for metric in HIGHER_IS_BETTER:
         b = _require_finite(b_metrics[metric], f"baseline.{metric}", CompareError)
         c = _require_finite(c_metrics[metric], f"candidate.{metric}", CompareError)
         field = "pass_at_1" if metric == "pass_at_1" else "sound_rate"
         paired_deltas = [c_row[field] - b_row[field] for b_row, c_row in pairs]
-        mean_delta, ci_low, ci_high = paired_bootstrap_ci(paired_deltas)
+        key = tuple(paired_deltas)
+        if key not in intervals:
+            intervals[key] = paired_bootstrap_ci(paired_deltas)
+        mean_delta, ci_low, ci_high = intervals[key]
         band = _require_finite(max(0.0, (ci_high - ci_low) / 2.0), f"{metric}.noise_band", CompareError)
         if ci_high < 0.0:
             cls = "regressed"
@@ -1860,6 +1873,12 @@ def run_self_test() -> int:
     _assert(len(doc["obligations"]) == 60, "expected 60 obligations", failures)
     digest = corpus_digest(doc)
     _assert(corpus_digest(_json_loads_strict(path.read_text(encoding="utf-8"))) == digest, "digest unstable", failures)
+
+    lines = ["namespace A.B", "/- outer", "/- inner -/ end A.B", "-/",
+             "section S", "end S", "end B", "end A", "theorem outside : True := trivial"]
+    _assert(_active_lean_namespaces(lines, {9, 1, 8, 7, 5, 2}) ==
+            {1: "", 2: "A.B", 5: "A.B", 7: "A.B", 8: "A", 9: ""},
+            "batched namespace scan lost a scope boundary", failures)
 
     # --- Adversarial test 1: Corpus fidelity, git source-check & schema strictness ---
     if _in_git_repo(repo_root()):

@@ -225,6 +225,7 @@ theorem user_b_holds : slowId 1 = 1 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -374,6 +375,7 @@ theorem user_b_holds : slowId 1 = 1 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -614,6 +616,7 @@ theorem user_b_holds : slowId 1 = 1 := rfl
         &cache_imported,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -666,6 +669,7 @@ theorem user_b_holds : slowId 1 = 1 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -801,6 +805,7 @@ theorem app_main_ok : extSlow 3 = 3 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -910,6 +915,7 @@ theorem app_main_ok : extSlow 3 = 3 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -949,6 +955,7 @@ theorem app_main_ok : extSlow 3 = 3 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1086,6 +1093,7 @@ theorem consumer_ok : slowId 2 = 2 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1145,6 +1153,7 @@ theorem consumer_ok : slowId 2 = 2 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1208,6 +1217,7 @@ theorem consumer_ok : slowId 2 = 2 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1294,6 +1304,7 @@ theorem user_b_holds : slowId 1 = 1 := by
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1364,6 +1375,7 @@ theorem user_b_holds : slowId 1 = 1 := by
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1591,6 +1603,7 @@ def extFast (n : Nat) : Nat := n
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1656,6 +1669,7 @@ def extFast (n : Nat) : Nat := n
         &cache_imported,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1726,6 +1740,7 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1768,6 +1783,7 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
             &cache,
             &[
                 "build",
+                "--audit",
                 "--no-daemon",
                 "--no-telemetry",
                 "--json",
@@ -1838,6 +1854,7 @@ def fastId (n : Nat) : Nat := n
         &cache_clean,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -1880,6 +1897,7 @@ def fastId (n : Nat) : Nat := n
         &cache_real,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -2108,6 +2126,7 @@ theorem root_b_ok : collidingDup = 2 := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -2193,6 +2212,7 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
         &cache,
         &[
             "build",
+            "--audit",
             "--no-daemon",
             "--no-telemetry",
             "--json",
@@ -2248,6 +2268,7 @@ theorem slowId_eq_fastId : @slowId = @fastId := rfl
             &cache,
             &[
                 "build",
+                "--audit",
                 "--no-daemon",
                 "--no-telemetry",
                 "--json",

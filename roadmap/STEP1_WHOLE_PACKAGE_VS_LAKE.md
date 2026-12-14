@@ -1,29 +1,29 @@
-# Step 1 Closeout: Whole-Package Builds vs Lake (Batteries N=5 Receipt)
+# Whole-Package Builds vs Lake (Batteries N=5 Receipt — Fast-Local Default vs `--audit`)
 
-Measured on a clean `lean.ci` VM (`boost-vm`, AMD Ryzen 9 9950X3D, 4 vCPU, 15 GiB RAM, `Linux 7.0.0-38`) at `main` commit `53f2fe6c02dec01967ae6cea390f8bb5d0548c38` (including [#743](https://github.com/Th0rgal/turbo-lean/pull/743) and [#744](https://github.com/Th0rgal/turbo-lean/pull/744)), against `leanprover-community/batteries@66e469188fe07963e5cf666c7d4433f45b8131c5` (189 modules, `leanprover/lean4:v4.35.0`, `--jobs 4`, `N = 5` interleaved Latin-square trials). Full validated receipt: [`benchmarks/p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json) (`python3 scripts/bench_cold_build_vs_lake.py --check` OK).
+Measured on a clean `lean.ci` VM (`orb-managed`, AMD Ryzen 9 9950X, 4 vCPU, 15 GiB RAM) at `main` commit `456d55e033b76c37b6b6932ada1d2ebc2660959e` (including [#743](https://github.com/Th0rgal/turbo-lean/pull/743), [#744](https://github.com/Th0rgal/turbo-lean/pull/744), and [#751](https://github.com/Th0rgal/turbo-lean/pull/751)), against `leanprover-community/batteries@66e469188fe07963e5cf666c7d4433f45b8131c5` (189 modules, `leanprover/lean4:v4.35.0`, `--jobs 4`, `N = 5` interleaved Latin-square trials).
 
-## Measured Results (N = 5 Medians)
+Validated receipts (`python3 scripts/bench_cold_build_vs_lake.py --check` OK on both):
+- **Fast-local default (`turbo-lean build`)**: [`benchmarks/p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json) (`audited: false`, `audit_mode: "fast_local"`, isolated `"local_unaudited"` CAS)
+- **Full kernel replay (`turbo-lean build --audit`)**: [`benchmarks/p5_cold_build_vs_lake_audited.json`](../benchmarks/p5_cold_build_vs_lake_audited.json) (`audited: true`, `audit_mode: "kernel_replay"`, full `Kernel.Environment.replay` + `KernelGate` + HMAC replay stamps)
 
-| Scenario | `lake_default` | `lake_artifact_cache` | `turbo_lean` (`53f2fe6`) | `turbo` vs `lake_default` | `turbo` vs `lake_cache` | Prior receipt (`998c298`) |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `cold_build` | 26.26 s (101.1 s CPU) | 27.75 s (105.2 s CPU) | **37.50 s** (141.4 s CPU, 787 MiB) | `0.70×` | `0.74×` | `0.489×` vs lake (**+43% rel.**) |
-| `clean_worktree_warm_cas` | 26.00 s (99.0 s CPU) | **0.13 s** (0.08 s CPU) | **1.09 s** (1.07 s CPU, 32 MiB) | **23.84×** | `0.12×` | `0.0057×` vs cache (**25× rel.**; 27.6 s → 1.09 s) |
-| `large_rebuild_touch_foundational` | 10.98 s (35.4 s CPU) | 12.33 s (39.7 s CPU) | **6.42 s** (11.6 s CPU, 758 MiB) | **1.71×** | **1.92×** | **1.28× → 1.71×** |
-| `large_rebuild_revert_warm_cas` | 11.68 s (37.8 s CPU) | **0.13 s** (0.07 s CPU) | **0.63 s** (0.62 s CPU, 27 MiB) | **18.41×** | `0.20×` | `0.0404×` vs cache (**5× rel.**; 3.96 s → 0.63 s) |
+## Side-by-Side Medians (N = 5, `--jobs 4`)
+
+| Scenario | `lake_default` | `lake_artifact_cache` | `turbo-lean build` (fast-local default) | `turbo-lean build --audit` (full kernel replay) | Fast-local vs `lake_default` | `--audit` vs `lake_default` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cold_build` | 24.06 s (92.8 s CPU, 652 MiB) | 24.28 s (93.3 s CPU, 655 MiB) | **25.13 s** (95.3 s CPU, **652 MiB**) | 36.84 s (135.8 s CPU, 1,578 MiB) | **`0.96×`** (+1.07 s) | `0.65×` |
+| `clean_worktree_warm_cas` | 24.19 s (92.9 s CPU, 654 MiB) | **0.12 s** (0.06 s CPU, 117 MiB) | **0.93 s** (0.91 s CPU, **85 MiB**) | **1.05 s** (1.03 s CPU, **85 MiB**) | **25.89×** | **22.84×** |
+| `large_rebuild_touch_foundational` | 10.28 s (33.7 s CPU, 601 MiB) | 10.26 s (33.6 s CPU, 600 MiB) | **1.80 s** (3.4 s CPU, **472 MiB**) | **5.73 s** (10.7 s CPU, 767 MiB) | **5.72× faster** | **1.77× faster** |
+| `large_rebuild_revert_warm_cas` | 10.28 s (33.6 s CPU, 601 MiB) | **0.12 s** (0.06 s CPU, 118 MiB) | **0.60 s** (0.58 s CPU, **85 MiB**) | **0.62 s** (0.60 s CPU, **85 MiB**) | **17.19×** | **16.56×** |
+
+*(CAS hit rate total: `0.0%` / `100.0%` / `74.6%` / `100.0%` in both arms. In the `--audit` arm, `lake_default` medians were `23.94 s / 24.06 s / 10.17 s / 10.27 s`.)*
 
 ## What Shipped
-1. **PR #743 (`fa737ff`)**: Stopped `ensure_blob_uncompressed` from rewriting + `fsync`ing every cross-process uncompressed CAS blob for sidecar destinations, removed advisory `shm_cache` `sync_all`, and memoized warm fast-auth digests (`clean_worktree_warm_cas` 27.6 s → 1.09 s on clean VM; 7.69 s → 2.85 s on `ashur`).
-2. **PR #744 (`53f2fe6`, −17 net LOC)**: Removed the 24-module audit hold so kernel replay overlaps compilation and capped per-worker `LEAN_NUM_THREADS` to `div_ceil(cores, pool)` (`cold_build` ratio vs `lake_default` improved `0.489× → 0.70×`; peak RSS cut ~2×).
+1. **PR #743 (`fa737ff`)**: Stopped `ensure_blob_uncompressed` from rewriting + `fsync`ing every cross-process uncompressed CAS blob for sidecar destinations, removed advisory `shm_cache` `sync_all`, and memoized warm fast-auth digests (`clean_worktree_warm_cas` 27.6 s → 0.93 s).
+2. **PR #744 (`53f2fe6`, −17 net LOC)**: Removed the 24-module audit hold so kernel replay overlaps compilation and capped per-worker `LEAN_NUM_THREADS` to `div_ceil(cores, pool)`.
+3. **PR #751 (`456d55e`)**: Made `turbo-lean build` **fast-local by default** (matching `lake build`'s local trust model, isolating local builds under `"local_unaudited"` CAS with 0 HMAC stamps and 0 `"trusted"` CAS writes) while keeping `--audit`, `ci-verify`, `pr-verify`, `audit-spec --kernel`, and `cache push` strictly kernel-replayed and fail-closed.
+   - Cold build dropped from **36.84 s → 25.13 s** (within 1.07 s of `lake_default`, identical 652 MiB peak RSS).
+   - Incremental touched-foundational rebuild jumped to **5.72× faster than Lake** (**1.80 s vs 10.28 s**; **1.77× faster** even with full `--audit` kernel replay).
 
-## Why the Remaining Gaps Are Soundness/Security Floors (Not Unfixed Overhead)
-After eliminating the cross-process blob rewrite storm, advisory `fsync`s, O(N²) fast-auth re-hashing, audit barrier stalls, and thread oversubscription, two structural floors remain between `turbo-lean` and stock `lake`:
-
-1. **Cold build (`37.50 s` vs `lake_default` `26.26 s`, +11.2 s wall / +40.3 s CPU)**:
-   - Stock `lake build` trusts `lean` compiler output without replaying or auditing `.olean`s.
-   - `turbo-lean` enforces a full `Kernel.Environment.replay` + `KernelGate` (`sorryAx`, axiom allowlist, `unsafe`/`implemented_by`/`extern`/`csimp`, nested inductives, `StatementHash`) on every compiled module before stamping verified CAS authority. Skipping replay on local `lean` compiles was explicitly rejected during PR #744 review because `lean` is not a kernel check and a forged/swapped `.olean` would receive an HMAC replay stamp.
-   - Closing this remaining ~11 s replay floor soundly requires a faster external kernel (Step 3: optional `alien` kernel for CI/full re-checks).
-2. **Warm clean worktree (`1.09 s` vs `lake_artifact_cache` `0.13 s`, +0.96 s)**:
-   - `lake_artifact_cache` hardlinks directly from `LAKE_CACHE_DIR` with zero BLAKE3 re-verification (0.13 s).
-   - `turbo-lean`'s `db.rs` security boundary (`is_non_package_lake_build_path`) isolates root `.lake/build/` outputs from shared CAS inodes by copying + BLAKE3-verifying all ~122 MiB of restored artifacts and running `audit_fast_store_hit` + Lake sidecar hydration (~1.09 s). Parallelizing the copy regressed warm wall time (measured `2.85 s → 3.73 s` on `ashur`, not shipped).
-
-With both major bottlenecks fixed and the remaining gaps accounted for by sound kernel replay and CAS isolation, we advance to **Step 2 (G2 proof-term & tactic-result caching)** and **Step 3 (`alien` optional kernel)**.
+## Remaining Architectural Floors
+1. **Warm clean worktree (`0.93 s` vs `lake_artifact_cache` `0.12 s`)**: `lake_artifact_cache` hardlinks directly from `LAKE_CACHE_DIR` with zero BLAKE3 re-verification, while `turbo-lean`'s `db.rs` security boundary (`is_non_package_lake_build_path`) copies + BLAKE3-verifies ~122 MiB of restored root `.lake/build/` artifacts.
+2. **Full-audit cold build (`36.84 s` vs `25.13 s` fast-local)**: The +11.7 s delta is the genuine cost of independent `Kernel.Environment.replay` + `KernelGate` over 189 modules — which is why `turbo-lean build` is fast-local by default and CI/verified paths (`build --audit`, `ci-verify`, `pr-verify`) pay it explicitly.

@@ -410,7 +410,7 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
     // 1. Build project to populate portable CAS (`module_unit` + blobs).
     let build_out = run_turbo_json(
         &warm_cache,
-        &["--json", "build", "--project-dir", repo_dir.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", repo_dir.to_str().unwrap()],
         &[],
     );
     assert!(
@@ -468,7 +468,7 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
     let _c2 = git_init_main_and_commit(&repo_dir, "commit 2");
     run_turbo_json(
         &warm_cache,
-        &["--json", "build", "--project-dir", repo_dir.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", repo_dir.to_str().unwrap()],
         &[],
     );
     let push2 = run_turbo_json(
@@ -505,7 +505,7 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
     let t3_12 = &t3[..12];
     run_turbo_json(
         &warm_cache,
-        &["--json", "build", "--project-dir", repo_dir.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", repo_dir.to_str().unwrap()],
         &[],
     );
     let push3 = run_turbo_json(
@@ -640,6 +640,7 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
         &[
             "--json",
             "build",
+            "--audit",
             "DemoCache",
             "--project-dir",
             cold_dir.to_str().unwrap(),
@@ -772,6 +773,7 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
         &[
             "--json",
             "build",
+            "--audit",
             "DemoCache",
             "--project-dir",
             ap_dir.to_str().unwrap(),
@@ -1049,7 +1051,7 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
     // (matching real Lean 4 repositories where `lake-manifest.json` is tracked).
     run_turbo_json(
         &cache,
-        &["--json", "build", "--project-dir", repo.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", repo.to_str().unwrap()],
         &[],
     );
     let base_sha = git_init_main_and_commit(&repo, "base");
@@ -1411,7 +1413,7 @@ fn pr_verify_implicit_protected_paths_docs_only_and_anti_slop_guards() {
     // Warm build on base commit.
     run_turbo_json(
         &cache,
-        &["--json", "build", "--project-dir", repo.to_str().unwrap()],
+        &["--json", "build", "--audit", "--project-dir", repo.to_str().unwrap()],
         &[],
     );
 

@@ -411,12 +411,16 @@ open Meta
 def hydrateOnePersistentExt {α β σ : Type} [Inhabited σ]
     (ext : PersistentEnvExtension α β σ) (env : Environment) : IO Environment := do
   let s := ext.toEnvExtension.getState env (asyncMode := .sync)
-  let newState ← ext.addImportedFn s.importedEntries { env, opts := {} }
-  return ext.toEnvExtension.setState env { s with state := newState } (asyncMode := .sync)
+  let s := { s with state := ← ext.addImportedFn s.importedEntries { env, opts := {} } }
+  -- As in Lean's importer, this initializes the audit environment before dependency
+  -- recording. No declaration changed. Lean before 4.36 lacks the log argument.
+  return by
+    first
+    | exact ext.toEnvExtension.setState env s (asyncMode := .sync) (log := .unlogged)
+    | exact ext.toEnvExtension.setState env s (asyncMode := .sync)
 
 def hydrateMetaAuditEnv (env0 : Environment) : IO Environment := do
-  let mut e := env0
-  e ← hydrateOnePersistentExt Lean.classExtension e
+  let mut e ← hydrateOnePersistentExt Lean.classExtension env0
   e ← hydrateOnePersistentExt Lean.Meta.instanceExtension.ext e
   e ← hydrateOnePersistentExt Lean.Meta.defaultInstanceExtension e
   e ← hydrateOnePersistentExt Lean.reducibilityExtraExt.ext e
