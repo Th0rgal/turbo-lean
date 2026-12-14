@@ -91,6 +91,32 @@ uses Git status including nonignored untracked files. Initialized checkouts
 with nested submodules or Git metadata outside the repository and its Git
 directory are unsupported. No submodule contents are copied into the overlay.
 
+Some Lean commands find their package by walking up from the input file to a
+Lake configuration file. For trusted local verification, keep declaration
+probes and audited proof shards inside that package. From its root, run
+
+```sh
+(
+  set -eu
+  test ! -L .lake
+  mkdir -p .lake
+  scratch=$(mktemp -d "$PWD/.lake/pr-verify.XXXXXXXX")
+  trap 'rm -rf "$scratch"' EXIT
+  mkdir -m 700 "$scratch/tmp"
+  export TMPDIR="$scratch/tmp" TURBO_LEAN_STAGING_DIR="$scratch/staging"
+  export TURBO_LEAN_NO_DAEMON=1
+  turbo-lean pr-verify --mode trusted --base origin/main --json
+)
+```
+
+Use a trusted checkout with a Git-ignored, non-symlinked `.lake` directory.
+Let Turbo create the private staging directory with mode `0700`. A directory
+with wider permissions may cause a fallback outside the package.
+Setting only `TMPDIR`
+can leave proof shards under `/dev/shm`. The generated files still have temporary
+names. This setup supports ancestor lookup only. It cannot reproduce the exact
+source filename or provide a sandbox for untrusted code.
+
 If native Lake recipes need offline inputs, trusted callers can set
 `TURBO_LEAN_TRUSTED_BASE_WORKTREE` to a clean checkout of the exact base commit with
 its dependencies prepared. Verify the provenance of ignored inputs such as C sources

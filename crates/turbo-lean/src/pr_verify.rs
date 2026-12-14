@@ -20226,6 +20226,97 @@ end Probe
     }
 
     #[test]
+    fn trusted_pr_replay_with_package_relative_staging() -> Result<()> {
+        let _env = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _sandbox = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("pr-context-{}", pack::next_tmp_id()));
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join("Demo"))?;
+        fs::write(repo.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            repo.join("lakefile.toml"),
+            "name = \"demo\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nglobs = [\"Demo.+\"]\n",
+        )?;
+        fs::write(repo.join(".gitignore"), "/.lake/\n")?;
+        fs::write(repo.join("demo.marker"), "expected package")?;
+        fs::write(
+            repo.join("Demo/Context.lean"),
+            r#"import Lean
+open Lean Elab Command
+elab "check_package" : command => do
+  let mut path ← IO.FS.realPath (← getFileName)
+  while !(← (path / "lakefile.toml").pathExists) do
+    let some parent := path.parent | throwError "package root not found"
+    if parent == path then throwError "package root not found"
+    path := parent
+  unless (← IO.FS.readFile (path / "demo.marker")) == "expected package" do
+    throwError "wrong package"
+"#,
+        )?;
+        let file = repo.join("Demo/Basic.lean");
+        let source = "import Demo.Context\ncheck_package\n#guard_msgs in\n#guard true\ntheorem witness : True := ";
+        fs::write(&file, format!("{source}True.intro\n"))?;
+        git_init_and_commit(&repo, "base")?;
+        // Both the declaration probe and the final shard locate their package by filename.
+        let scratch = repo.join(".lake/pr-verify");
+        let temp = scratch.join("tmp");
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&temp)?;
+        let _daemon = V4EnvVar::set("TURBO_LEAN_NO_DAEMON", "1");
+        let _tmp = V4EnvVar::set("TMPDIR", temp.to_str().unwrap());
+        let stage = scratch.join("staging");
+        let _stage = V4EnvVar::set("TURBO_LEAN_STAGING_DIR", stage.to_str().unwrap());
+        let receipt = dir.join("receipt.json");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let mut verify = |proof: &str| -> Result<()> {
+            fs::write(&file, format!("{source}{proof}\n"))?;
+            run_pr_verify_command(
+                &mut store,
+                true,
+                repo.clone(),
+                "HEAD".into(),
+                "trusted".into(),
+                false,
+                Some(receipt.clone()),
+                None,
+                None,
+                None,
+                false,
+                0,
+                None,
+            )
+        };
+        verify("True.intro")?;
+        crate::receipt::verify_receipt_file(&receipt, None, None)?;
+        fs::remove_file(&receipt)?;
+
+        // Model the Linux default without relying on the host having /dev/shm.
+        // TMPDIR alone relocates the identity probe but leaves audited shards outside.
+        {
+            let outside = dir.join("outside");
+            let _external = V4EnvVar::set("TURBO_LEAN_STAGING_DIR", outside.to_str().unwrap());
+            let err = verify("by trivial").unwrap_err();
+            assert!(format!("{err:#}").contains("package root not found"), "{err:#}");
+            assert!(!receipt.exists());
+        }
+
+        verify("by trivial")?;
+        crate::receipt::verify_receipt_file(&receipt, None, None)?;
+        fs::remove_file(&receipt)?;
+        assert!(verify("by exact 42").is_err());
+        assert!(!receipt.exists());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_trusted_pr_verify_rejects_metaprogram_sorry_proof_edits() -> Result<()> {
         let _env_guard = crate::pack::tests::env_test_lock()
             .lock()
