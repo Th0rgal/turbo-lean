@@ -5874,6 +5874,8 @@ fn parse_kernel_statement_dump_with_shared(
 // conversion (attributes, smudge/process filters, or EOL rewriting).
 struct StatementSnapshot {
     path: PathBuf,
+    // Only gitlinks classified outside Lean/Lake inputs in this exact tree.
+    gitlinks: BTreeMap<PathBuf, String>,
 }
 
 impl StatementSnapshot {
@@ -5889,19 +5891,25 @@ impl StatementSnapshot {
         pkg_cfg: Option<&crate::module_builder::PackageConfig>,
     ) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        let snapshot = loop {
+        let mut snapshot = loop {
             let path = Path::new("/tmp").join(format!(
                 "turbo-statements-{}-{}",
                 std::process::id(),
                 pack::next_tmp_id()
             ));
             match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => break Self { path },
+                Ok(()) => {
+                    break Self {
+                        path,
+                        gitlinks: BTreeMap::new(),
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e.into()),
             }
         };
-        materialize_statement_tree(repo, rev, &snapshot.path, None, pkg_prefix, pkg_cfg)?;
+        snapshot.gitlinks =
+            materialize_statement_tree(repo, rev, &snapshot.path, None, pkg_prefix, pkg_cfg)?;
         Ok(snapshot)
     }
 }
@@ -5935,7 +5943,7 @@ fn materialize_statement_tree(
     dep_spec: Option<StatementDependencySpec<'_>>,
     pkg_prefix: &Path,
     pkg_for_gitlinks: Option<&crate::module_builder::PackageConfig>,
-) -> Result<()> {
+) -> Result<BTreeMap<PathBuf, String>> {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::{
         ffi::OsStrExt,
@@ -5955,6 +5963,7 @@ fn materialize_statement_tree(
         String::from_utf8_lossy(&tree.stderr)
     );
     let effective_gitlink_pkg = dep_spec.and_then(|s| s.dep).or(pkg_for_gitlinks);
+    let mut gitlinks = BTreeMap::new();
     let mut deferred_gitlinks: Vec<PathBuf> = Vec::new();
     let mut entries = Vec::new();
     for entry in tree.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
@@ -5970,7 +5979,12 @@ fn materialize_statement_tree(
         anyhow::ensure!(!rel.as_os_str().is_empty() && rel.components().all(|c|
             matches!(c, std::path::Component::Normal(p) if !p.eq_ignore_ascii_case(".git"))),
             "Invalid statement snapshot path: {}", rel.display());
-        if fields[0] == "160000" {
+        anyhow::ensure!(
+            matches!(fields[2].len(), 40 | 64) && fields[2].bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid Git object ID: {}",
+            rel.display()
+        );
+        if fields[0] == "160000" && fields[1] == "commit" {
             match (effective_gitlink_pkg, rel.strip_prefix(pkg_prefix)) {
                 (Some(pkg), Ok(pkg_rel)) => {
                     anyhow::ensure!(
@@ -5978,6 +5992,7 @@ fn materialize_statement_tree(
                         "Statement snapshots do not support submodule gitlinks: {}",
                         rel.display()
                     );
+                    gitlinks.insert(rel.to_path_buf(), fields[2].to_owned());
                 }
                 (None, Ok(_)) if dep_spec.is_some_and(|s| s.dep.is_none()) => {
                     deferred_gitlinks.push(rel.to_path_buf());
@@ -5990,10 +6005,7 @@ fn materialize_statement_tree(
             continue;
         }
         anyhow::ensure!(
-            fields[1] == "blob"
-                && matches!(fields[0], "100644" | "100755" | "120000")
-                && matches!(fields[2].len(), 40 | 64)
-                && fields[2].bytes().all(|b| b.is_ascii_hexdigit()),
+            fields[1] == "blob" && matches!(fields[0], "100644" | "100755" | "120000"),
             "Unsupported Git tree entry: {}",
             rel.display()
         );
@@ -6153,7 +6165,7 @@ fn materialize_statement_tree(
     let status = child.wait()?;
     result?;
     anyhow::ensure!(status.success(), "Git batch object read failed");
-    Ok(())
+    Ok(gitlinks)
 }
 
 // Stock toolchain commands run inside bwrap for untrusted inputs. The Lake configuration
@@ -6516,7 +6528,16 @@ fn statement_snapshot_rel_is_lean_build_input(rel: &Path) -> bool {
 // the HEAD snapshot already materialized the byte-identical symlink and it resolves inside the
 // snapshot; it is then left untouched. Every other symlink fails closed. Writes never go through
 // a symlinked parent or leaf.
-fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
+fn overlay_statement_sources(
+    repo: &Path,
+    snapshot: &Path,
+    gitlinks: &BTreeMap<PathBuf, String>,
+) -> Result<()> {
+    let repo = &fs::canonicalize(repo)?;
+    anyhow::ensure!(
+        verify_index_gitlinks_clean_at_pinned_oid(repo, &[], Some(gitlinks)) == Some(true),
+        "Statement snapshot requires clean gitlinks matching HEAD"
+    );
     let out = crate::trusted_tools::git(repo)?
         .arg("-C")
         .arg(repo)
@@ -6535,7 +6556,12 @@ fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
     let snapshot_canon = fs::canonicalize(snapshot)?;
     for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let rel = Path::new(std::str::from_utf8(entry)?);
-        if rel.components().any(|c| c.as_os_str() == ".lake") {
+        anyhow::ensure!(
+            !rel.ancestors().skip(1).any(|p| gitlinks.contains_key(p)),
+            "Unexpected source under a statement gitlink: {}",
+            rel.display()
+        );
+        if gitlinks.contains_key(rel) || rel.components().any(|c| c.as_os_str() == ".lake") {
             continue;
         }
         anyhow::ensure!(
@@ -11510,7 +11536,13 @@ fn run_git_ls_files_ignored_z(
 /// Verify every mode-`160000` gitlink recorded in the index under `pathspecs` is either
 /// uninitialized (absent or empty directory) or a clean checkout at its exact pinned OID,
 /// inspected via isolated `trusted_tools::git` (never running untrusted submodule hooks/filters).
-fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[String]) -> Option<bool> {
+/// For HEAD overlays also require exact stage-zero coverage, including absent worktrees.
+fn verify_index_gitlinks_clean_at_pinned_oid(
+    canon_repo: &Path,
+    pathspecs: &[String],
+    expected: Option<&BTreeMap<PathBuf, String>>,
+) -> Option<bool> {
+    let mut remaining = expected.cloned();
     let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
     cmd.args([
         "--no-optional-locks",
@@ -11528,13 +11560,13 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
     if !out.status.success() {
         return None;
     }
-    for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+    'entries: for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let tab = entry.iter().position(|&b| b == b'\t')?;
         let header = std::str::from_utf8(&entry[..tab]).ok()?;
         let mut fields = header.split_whitespace();
         let mode = fields.next()?;
         let oid = fields.next()?;
-        let _stage = fields.next()?;
+        let stage = fields.next()?;
         if fields.next().is_some() {
             return None;
         }
@@ -11542,45 +11574,64 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
             continue;
         }
         let rel_path = std::str::from_utf8(&entry[tab + 1..]).ok()?;
-        let submod_abs = canon_repo.join(rel_path);
-        match fs::symlink_metadata(&submod_abs) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Some(false),
-            Ok(md) => {
-                if md.file_type().is_symlink() || !md.is_dir() {
-                    return Some(false);
-                }
-            }
+        let rel = Path::new(rel_path);
+        if stage != "0"
+            || remaining
+                .as_mut()
+                .is_some_and(|pins| pins.remove(rel).as_deref() != Some(oid))
+        {
+            return Some(false);
         }
-        if !submod_abs.join(".git").exists() {
-            if fs::read_dir(&submod_abs).ok()?.next().is_some() {
+        // Check ancestors before interpreting a missing leaf as an uninitialized checkout.
+        let mut submod_abs = canon_repo.to_path_buf();
+        for part in rel.components() {
+            if !matches!(part, std::path::Component::Normal(_)) {
                 return Some(false);
             }
+            submod_abs.push(part);
+            match fs::symlink_metadata(&submod_abs) {
+                Ok(md) if md.is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue 'entries,
+                _ => return Some(false),
+            }
+        }
+        if fs::read_dir(&submod_abs).ok()?.next().is_none() {
             continue;
         }
-        let Ok(canon_sub) = fs::canonicalize(&submod_abs) else {
+        // Validate metadata before asking Git to inspect an initialized checkout.
+        // Linked worktrees keep their modules under the superproject's Git directory.
+        use crate::trusted_tools::resolve_repo_toplevel_and_gitdirs_no_exec as layout;
+        let Some((canon_sub, gitdir, common)) = layout(&submod_abs) else {
             return Some(false);
         };
-        if crate::trusted_tools::reject_gitlinks(&canon_sub, &[oid], Path::new(".")).is_err() {
+        let (_, _, super_common) = layout(canon_repo)?;
+        if canon_sub != submod_abs
+            || [&gitdir, &common]
+                .iter()
+                .any(|p| !p.starts_with(canon_repo) && !p.starts_with(&super_common))
+        {
             return Some(false);
         }
         let head_out = crate::trusted_tools::git(&canon_sub)
             .ok()?
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(&canon_sub)
             .args([
-                "--no-optional-locks",
-                "-C",
-                &canon_sub.to_string_lossy(),
                 "rev-parse",
+                "--show-toplevel",
+                "--absolute-git-dir",
                 "--verify",
                 "HEAD",
             ])
             .output()
             .ok()?;
-        if !head_out.status.success() {
-            return Some(false);
-        }
-        let actual_oid = String::from_utf8(head_out.stdout).ok()?.trim().to_string();
-        if !actual_oid.eq_ignore_ascii_case(oid) {
+        // Git must agree with the inspected layout, without falling back to a parent.
+        if !head_out.status.success()
+            || head_out.stdout
+                != format!("{}\n{}\n{oid}\n", canon_sub.to_str()?, gitdir.to_str()?).as_bytes()
+            || crate::trusted_tools::reject_gitlinks(&canon_sub, &[oid], Path::new(".")).is_err()
+        {
             return Some(false);
         }
         let sub_dirty = run_git_status_porcelain_z(&canon_sub, &[])?;
@@ -11588,7 +11639,7 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
             return Some(false);
         }
     }
-    Some(true)
+    Some(remaining.is_none_or(|pins| pins.is_empty()))
 }
 
 fn collect_raw_lean_files_fail_closed(
@@ -12196,7 +12247,8 @@ fn statement_inputs_identical_with_policy_and_diag(
 
     // Guard (e): Worktree status (including ALL untracked files) + untracked gitignored files
     // outside `.lake/`/`packages_dir` + isolated verification of every mode-160000 submodule.
-    let Some(gitlinks_clean) = verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)
+    let Some(gitlinks_clean) =
+        verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs, None)
     else {
         return (None, Some("verify_index_gitlinks_failed".to_string()));
     };
@@ -12582,7 +12634,7 @@ fn clean_git_tree_oids(
     }
     let canon_repo = fs::canonicalize(repo).ok()?;
     let pathspecs = build_fastpath_git_pathspecs(&canon_repo, proj_rel, cur_cfg);
-    if !verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)? {
+    if !verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs, None)? {
         return None;
     }
     let dirty = run_git_status_porcelain_z(&canon_repo, &pathspecs)?;
@@ -13154,7 +13206,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
             .or_else(|| trusted_cfg.as_ref().map(|cfg| &cfg.root_pkg));
         let snapshot =
             StatementSnapshot::at_scoped(&repo, "HEAD", &proj_rel_in_repo, head_pkg_for_gitlinks)?;
-        overlay_statement_sources(&repo, &snapshot.path)?;
+        overlay_statement_sources(&repo, &snapshot.path, &snapshot.gitlinks)?;
         let snapshot_project = snapshot.path.join(&proj_rel_in_repo);
         let _snap_exclude_root_guard = ExcludeRootEnvGuard::enter(&snapshot_project);
         ensure_statement_lake_project(&snapshot_project)?;
@@ -16472,6 +16524,102 @@ globs = ["Demo.+"]
         let snap = StatementSnapshot::at_scoped(&proj, "HEAD", Path::new(""), Some(&pkg))?;
         assert!(snap.path.join("Demo/Basic.lean").is_file());
         assert!(!snap.path.join("lib/forge-std").exists());
+        let link = proj.join("lib/forge-std");
+        let overlay = || overlay_statement_sources(&proj, &snap.path, &snap.gitlinks);
+        overlay()?; // absent
+        fs::create_dir_all(&link)?;
+        overlay()?; // uninitialized after clone
+        fs::write(link.join("stray"), "")?;
+        assert!(overlay().is_err());
+        fs::remove_file(link.join("stray"))?;
+        let dot_git = link.join(".git");
+        std::os::unix::fs::symlink(sub_src.join(".git"), &dot_git)?;
+        assert!(overlay().is_err());
+        fs::remove_file(&dot_git)?;
+        fs::write(&dot_git, format!("gitdir: {}/.git\n", sub_src.display()))?;
+        assert!(overlay().is_err());
+        fs::remove_file(&dot_git)?;
+        fs::create_dir(&dot_git)?;
+        assert!(overlay().is_err());
+        fs::remove_dir(&dot_git)?;
+        fs::remove_dir(&link)?;
+
+        std::os::unix::fs::symlink(&sub_src, &link)?;
+        assert!(overlay().is_err());
+        fs::remove_file(&link)?;
+        fs::remove_dir(proj.join("lib"))?;
+        std::os::unix::fs::symlink(&sub_src, proj.join("lib"))?;
+        assert!(overlay().is_err()); // missing leaf below a symlink
+        fs::remove_file(proj.join("lib"))?;
+        fs::create_dir(proj.join("lib"))?;
+
+        fs::rename(&sub_src, &link)?;
+        overlay()?; // initialized and pinned
+        assert!(!snap.path.join("lib/forge-std").exists());
+        let modules = proj.join(".git/modules/lib/forge-std");
+        fs::create_dir_all(modules.parent().unwrap())?;
+        fs::rename(&dot_git, &modules)?;
+        fs::write(&dot_git, "gitdir: ../../.git/modules/lib/forge-std\n")?;
+        overlay()?; // normal submodule gitfile layout
+        let alias = dir.join("checkout-alias");
+        std::os::unix::fs::symlink(&proj, &alias)?;
+        overlay_statement_sources(&alias, &snap.path, &snap.gitlinks)?;
+        fs::write(link.join("extra"), "")?;
+        assert!(overlay().is_err());
+        fs::remove_file(link.join("extra"))?;
+        fs::write(link.join("Std.sol"), "// changed")?;
+        assert!(overlay().is_err());
+        git_commit_all(&link, "move checkout")?;
+        assert!(overlay().is_err());
+        fs::remove_file(&dot_git)?;
+        fs::rename(&modules, &dot_git)?;
+        fs::rename(&link, &sub_src)?;
+
+        // Even with the worktree absent the index must match the HEAD gitlinks exactly.
+        let index = |args: &[&str]| -> Result<()> {
+            assert!(Command::new("git")
+                .current_dir(&proj)
+                .arg("update-index")
+                .args(args)
+                .status()?
+                .success());
+            Ok(())
+        };
+        index(&["--force-remove", "lib/forge-std"])?;
+        assert!(overlay().is_err());
+        let mut conflict = Command::new("git")
+            .current_dir(&proj)
+            .args(["update-index", "--index-info"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        std::io::Write::write_all(
+            &mut conflict.stdin.take().unwrap(),
+            format!("160000 {sub_sha} 2\tlib/forge-std\n").as_bytes(),
+        )?;
+        assert!(conflict.wait()?.success());
+        assert!(overlay().is_err());
+        index(&["--force-remove", "lib/forge-std"])?;
+        fs::write(&link, "replacement")?;
+        assert!(Command::new("git")
+            .current_dir(&proj)
+            .args(["add", "lib/forge-std"])
+            .status()?
+            .success());
+        assert!(overlay().is_err());
+        fs::remove_file(&link)?;
+        let moved = git_rev_head(&sub_src)?;
+        index(&[
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{moved},lib/forge-std"),
+        ])?;
+        assert!(overlay().is_err());
+        add_gitlink(&proj, "lib/forge-std")?;
+        add_gitlink(&proj, "lib/extra")?;
+        assert!(overlay().is_err());
+        index(&["--force-remove", "lib/extra"])?;
+        fs::create_dir(&link)?;
+        overlay()?;
         drop(snap);
 
         // Without a resolved static PackageConfig, StatementSnapshot fails closed on any gitlink.
@@ -16501,6 +16649,18 @@ globs = ["Demo.+"]
             0,
             None,
         )?;
+
+        if crate::module_builder::probe_bwrap_sandbox(Path::new(".")).is_some() {
+            // Force a real statement change and check the sandboxed HEAD overlay sees it.
+            fs::write(
+                proj.join("Demo/Basic.lean"),
+                "namespace Demo\ntheorem ok : True := trivial\nend Demo\n",
+            )?;
+            let cfg = crate::module_builder::resolve_project_config_with_trust(&proj, true)?;
+            let changed =
+                kernel_statement_changes_with_trust(&store, &proj, "HEAD", None, Some(&cfg), &[])?;
+            assert_eq!(changed, ["Demo/Basic.lean::Demo.ok"]);
+        }
 
         // 2. Gitlink overlapping a Lean library path (`Demo/Submod`) fails closed immediately.
         add_gitlink(&proj, "Demo/Submod")?;
@@ -30957,7 +31117,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
         }
 
         fn overlay(&self) -> Result<()> {
-            overlay_statement_sources(&self.repo, &self.snap)
+            overlay_statement_sources(&self.repo, &self.snap, &BTreeMap::new())
         }
     }
 
