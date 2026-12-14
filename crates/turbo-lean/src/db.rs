@@ -27,10 +27,63 @@ pub struct BlobEntry {
     pub rel_path: String,
 }
 
+fn trace_module(path: &str) -> Option<(&str, &str)> {
+    if path.starts_with("thm:") {
+        return None;
+    }
+    path.strip_suffix(".trace")?.rsplit_once("/lib/lean/")
+}
+
+fn trace_outputs_null(bytes: &[u8]) -> serde_json::Result<bool> {
+    let trace: serde_json::Value = serde_json::from_slice(bytes)?;
+    Ok(trace.get("outputs") == Some(&serde_json::Value::Null))
+}
+
+// Only an orphan hash paired with a trace needs a content check. Match the
+// cleanup namespace exactly, including nested packages and module directories.
+fn check_trace_companions<'a, T>(
+    rows: impl Iterator<Item = (&'a str, T)> + Clone,
+    read: impl Fn(&str, T) -> Result<Vec<u8>>,
+) -> Result<()> {
+    if !rows.clone().any(|(path, _)| path.ends_with(".c.hash")) {
+        return Ok(());
+    }
+    let paths: std::collections::HashSet<_> = rows.clone().map(|(path, _)| path).collect();
+    for (path, row) in rows {
+        let Some((prefix, module)) = trace_module(path) else { continue };
+        let c = format!("{prefix}/ir/{module}.c");
+        if !paths.contains(c.as_str()) && paths.contains(format!("{c}.hash").as_str()) {
+            let null = trace_outputs_null(&read(path, row)?)
+                .with_context(|| format!("Invalid trace {path} for orphan {c}.hash"))?;
+            anyhow::ensure!(!null, "Refusing orphan {c}.hash without {c}: {path} has null outputs");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_worktree_trace_companions<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str> + Clone,
+) -> Result<()> {
+    check_trace_companions(paths.map(|path| (path, ())), |path, ()| {
+        let fd = open_dir_fd(&root.canonicalize()?, true)?;
+        read_worktree_trace(&fd, path)
+    })
+}
+
+fn read_worktree_trace(root: &File, path: &str) -> Result<Vec<u8>> {
+    let (parent, leaf) = open_rel_parent_dir_nofollow(root, path, false)?;
+    let (mut file, _) = open_regular_at_nofollow(parent.as_raw_fd(), &leaf)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Reuse verified outputs without touching the worktree or the CAS. Validate the
 /// entire manifest before accepting a cache hit; an opt-out must not hide stale
 /// or missing artifacts behind a successful no-op restoration.
 pub(crate) fn reuse_worktree_outputs(worktree_root: &Path, outputs: &[BlobEntry]) -> Result<usize> {
+    check_worktree_trace_companions(worktree_root, outputs.iter().map(|o| o.rel_path.as_str()))?;
     let mut root_fd: Option<File> = None;
     for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
         anyhow::ensure!(crate::materialize_plan::is_safe_rel_path(&out.rel_path),
@@ -3491,6 +3544,13 @@ impl TurboStore {
         Ok(installed)
     }
 
+    fn check_cas_trace_companions(&self, outputs: &[BlobEntry]) -> Result<()> {
+        check_trace_companions(outputs.iter().map(|o| (o.rel_path.as_str(), o)), |path, o| {
+            read_cas_blob_verified(&self.blob_path(&o.blob_hash), &o.blob_hash, Some(o.size_bytes))
+                .with_context(|| format!("Cannot verify trace {path} for orphan C hash"))
+        })
+    }
+
     /// Single-transaction publication of an ingested worktree build action:
     /// atomically registers `reg_blobs`, publishes `action_key` + `outputs`, records
     /// `worktrees` + `worktree_installations`, optionally caches `lake_env`, and optionally
@@ -3513,6 +3573,7 @@ impl TurboStore {
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
     ) -> Result<(String, usize)> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
+        self.check_cas_trace_companions(outputs)?;
         for (hash, _, size, _) in reg_blobs {
             if !matches!(
                 probe_blob_digest(&self.blob_path(hash), hash, (*size).max(0) as u64),
@@ -3722,6 +3783,7 @@ impl TurboStore {
         if crate::lake_build::worktree_auto_link_disabled(worktree_root) {
             return reuse_worktree_outputs(worktree_root, outputs);
         }
+        self.check_cas_trace_companions(outputs)?;
         let (canon_root, root_fd) = anchor_worktree(worktree_root)?;
         let pinned = root_fd.metadata()?;
         let root_str = canon_root.to_string_lossy().to_string();
@@ -3884,15 +3946,7 @@ impl TurboStore {
             .map(|o| o.rel_path.as_str())
             .collect();
         for out in outputs {
-            if out.rel_path.starts_with("thm:") || !out.rel_path.ends_with(".trace") {
-                continue;
-            }
-            let Some((prefix, rel_no_ext)) = out.rel_path.rfind("/lib/lean/").and_then(|idx| {
-                let rest = out.rel_path[idx + "/lib/lean/".len()..].strip_suffix(".trace")?;
-                Some((&out.rel_path[..idx], rest))
-            }) else {
-                continue;
-            };
+            let Some((prefix, rel_no_ext)) = trace_module(&out.rel_path) else { continue };
             let unlink_rel = |rel: &str| {
                 ignore_missing(open_rel_parent_dir_nofollow(&root_fd, rel, false)
                     .and_then(|(dir, leaf)| unlinkat_in_dir(&dir, &leaf)))
@@ -3903,14 +3957,14 @@ impl TurboStore {
             }
             let c_rel = format!("{prefix}/ir/{rel_no_ext}.c");
             if !output_rel_paths.contains(c_rel.as_str()) {
-                let trace_outputs_null = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false).ok()
-                    .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf).ok())
-                    .and_then(|(mut f, _)| { let mut b = Vec::new(); f.read_to_end(&mut b).ok().map(|_| b) })
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .is_some_and(|tv| tv.get("outputs") == Some(&serde_json::Value::Null));
-                if trace_outputs_null {
+                let null = read_worktree_trace(&root_fd, &out.rel_path)
+                    .is_ok_and(|bytes| trace_outputs_null(&bytes).unwrap_or(false));
+                if null {
+                    let hash = format!("{c_rel}.hash");
+                    anyhow::ensure!(!output_rel_paths.contains(hash.as_str()),
+                        "Trace cleanup would remove listed output {hash}");
                     unlink_rel(&c_rel)?;
-                    unlink_rel(&format!("{c_rel}.hash"))?;
+                    unlink_rel(&hash)?;
                 }
             }
         }
@@ -7071,6 +7125,55 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let store = TurboStore::open(Some(&dir))?;
         Ok((dir, store))
+    }
+
+    #[test]
+    fn null_trace_orphan_rejected_before_publication_and_restore() -> Result<()> {
+        let (dir, mut store) = tmp_store("trace_orphan")?;
+        let root = dir.join("project");
+        let entry = |path: &str, kind: &str, bytes: &[u8]| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: format!(".lake/build/{path}"),
+                blob_hash: store.store_immutable_blob(bytes, kind, "trusted", 0)?,
+                kind: kind.into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trace = entry("lib/lean/Sub/M.trace", "trace", br#"{"outputs":null}"#)?;
+        let other = entry("lib/lean/Sub/M.trace", "trace", b"{}")?;
+        let hash = entry("ir/Sub/M.c.hash", "hash", b"hash")?;
+        let c = entry("ir/Sub/M.c", "c", b"code")?;
+        let pair = [hash.clone(), trace.clone()];
+        let dst = root.join(&hash.rel_path);
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::write(&dst, b"sentinel")?;
+        let restore = store.materialize_into_worktree(&root, "proj", &pair);
+        let publish = store.publish_ingested_worktree_action(
+            None, "orphan", "tc", "module_full", &root, "proj", &[], &pair,
+            1, "trusted", 0, None, None,
+        );
+        assert!(restore.is_err() && publish.is_err(), "{restore:?}, {publish:?}");
+        assert_eq!(fs::read(&dst)?, b"sentinel");
+        assert!(!root.join(&trace.rel_path).exists());
+        for table in ["actions", "worktree_installations", "worktree_file_blobs"] {
+            let count: i64 = store.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+        }
+
+        // A missing outputs field does not request cleanup. A listed C protects both files.
+        store.materialize_into_worktree(&root, "proj", &[other, hash.clone()])?;
+        assert_eq!(fs::read(&dst)?, b"hash");
+        store.materialize_into_worktree(&root, "proj", &[trace.clone(), hash, c.clone()])?;
+        assert_eq!(fs::read(root.join(&c.rel_path))?, b"code");
+        assert_eq!(fs::read(&dst)?, b"hash");
+        assert!(reuse_worktree_outputs(&root, &pair).is_err());
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root).is_ok());
+        fs::remove_file(root.join(&c.rel_path))?;
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root).is_err());
+        fs::write(root.join(&c.rel_path), b"stale")?;
+        store.materialize_into_worktree(&root, "proj", &[trace])?;
+        assert!(!dst.exists() && !root.join(&c.rel_path).exists());
+        Ok(())
     }
 
     #[test]

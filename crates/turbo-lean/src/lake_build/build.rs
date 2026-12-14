@@ -313,6 +313,7 @@ pub(super) fn stage_build_candidates(
     }
     candidates.sort_by(|a, b| a.2.cmp(&b.2));
     candidates.dedup_by(|a, b| a.2 == b.2);
+    crate::db::check_worktree_trace_companions(project_dir, candidates.iter().map(|c| c.2.as_str()))?;
 
     let mut sh = blake3::Hasher::new();
     sh.update(b"lake-build-ingest:v3\n");
