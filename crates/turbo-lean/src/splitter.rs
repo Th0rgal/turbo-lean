@@ -10537,8 +10537,21 @@ fn rename_decl_header_for_fast_check(
     } else {
         ":="
     };
-    let safe_name = sanitize_ident_for_fast_check(decl_name);
-    let replacement = format!("_turbo_verify_{}_{}", idx, safe_name);
+    // Rename only the last component: Lean elaborates `theorem A.b` inside namespace `A`, so
+    // `A._turbo_verify_<i>_b` keeps the namespace its body resolves names in.
+    let replacement = match split_lean_name_components(decl_name).split_last() {
+        Some((last, namespace)) if !namespace.is_empty() => format!(
+            "{}._turbo_verify_{}_{}",
+            namespace.join("."),
+            idx,
+            sanitize_ident_for_fast_check(last)
+        ),
+        _ => format!(
+            "_turbo_verify_{}_{}",
+            idx,
+            sanitize_ident_for_fast_check(decl_name)
+        ),
+    };
     let opt_proof = optimize_fast_check_proof_body(proof_orig);
 
     for kw in ["theorem", "lemma"] {
@@ -16865,6 +16878,34 @@ end MathlibEdgeCases
             &uncached
         ));
         assert!(!matches_uncached_or_fast_verify_name("B.foo", &uncached));
+    }
+
+    #[test]
+    fn test_fast_verify_rename_keeps_dotted_declaration_namespace() {
+        // `helper` in `theorem Nat.user` resolves to `ChC.Nat.helper` only inside the namespace
+        // Lean adds for the dotted name, so the renamed copy must keep the `Nat.` prefix.
+        let src = "namespace ChC\ntheorem Nat.helper : True := trivial\ntheorem Nat.user : True := helper\nend ChC\n";
+        let uncached: HashSet<String> = ["ChC.Nat.user".to_string()].into_iter().collect();
+        let fast_src = build_fast_olean_shard_source(src, "Pkg.Demo", &uncached)
+            .expect("expected fast olean shard");
+        assert!(fast_src.contains("theorem Nat._turbo_verify_"), "{fast_src}");
+        let fast_shards = split_lean_source(&fast_src, &[]).shards;
+        let (resolved, map) =
+            resolve_shard_rooted_targets(&fast_src, &fast_shards, &["ChC.Nat.user".to_string()])
+                .expect("expected exact mapped resolution for ChC.Nat.user");
+        assert_eq!(resolved, vec!["_root_.ChC.Nat.user".to_string()]);
+        let generated = map
+            .gen_for_orig("_root_.ChC.Nat.user")
+            .expect("expected a generated name")
+            .to_string();
+        assert!(
+            generated.starts_with("_root_.ChC.Nat._turbo_verify_") && generated.ends_with("_user"),
+            "{generated}"
+        );
+        let generated = generated.strip_prefix("_root_.").unwrap();
+        assert!(matches_attested_decl_or_fast_verify(generated, "ChC.Nat.user"));
+        assert!(!matches_attested_decl_or_fast_verify(generated, "ChC.user"));
+        assert!(!matches_attested_decl_or_fast_verify(generated, "Nat.user"));
     }
 
     #[test]
