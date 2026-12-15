@@ -5164,6 +5164,57 @@ pub(super) fn strip_lake_target_attr_block(s: &str) -> Option<(&str, bool, usize
     ))
 }
 
+/// `t` trimmed, with every leading Lake target attribute block removed
+/// ([`strip_lake_target_attr_block`]), and whether one of them marks a default target. The
+/// declaration reader and the plainness check both read a header line through it.
+pub(super) fn strip_lake_target_attr_blocks(t: &str) -> (&str, bool) {
+    let mut rest = t.trim();
+    let mut is_default = false;
+    while let Some((after, default, _)) = strip_lake_target_attr_block(rest) {
+        is_default |= default;
+        rest = after.trim();
+    }
+    (rest, is_default)
+}
+
+/// Lake's `where` also accepts a target's first field on the header line, as in
+/// ``lean_exe «tests» where root := `TestMain``. Splits such a `lean_lib` / `lean_exe` header
+/// into the header up to and including `where` and the one field after it, so the field is read
+/// like the first line of the target's `where` block. Returns `None` unless the rest of the line
+/// is exactly one `key := value` with a plain field name that is not a command keyword and a
+/// non-empty value with no further `:=` whose brackets all close on the line; several
+/// `;`-separated fields, or a value that continues on later lines, are not split and keep
+/// failing closed.
+pub(super) fn split_inline_where_field(t: &str) -> Option<(&str, &str)> {
+    let kw = ["lean_lib", "lean_exe"].into_iter().find(|kw| {
+        t.strip_prefix(kw)
+            .is_some_and(|r| r.starts_with(char::is_whitespace))
+    })?;
+    let rest = t[kw.len()..].trim_start();
+    let name_end = rest.find(char::is_whitespace)?;
+    let after_name = rest[name_end..].trim_start();
+    let field = after_name.strip_prefix("where")?;
+    if !field.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let field = field.trim();
+    let (key, value) = field.split_once(":=")?;
+    let key = key.trim();
+    let value = value.trim();
+    let key_ok = key.chars().next().is_some_and(is_lean_id_first)
+        && key.chars().all(is_lean_id_rest)
+        && !BINDING_COMMANDS.contains(&key);
+    let one_piece = |sep: &str| {
+        lean_scan(value, sep).is_ok_and(|(parts, depth)| parts.len() == 1 && depth == 0)
+    };
+    let value_ok = !value.is_empty() && one_piece(";") && one_piece(":=");
+    if !key_ok || !value_ok {
+        return None;
+    }
+    let header_end = t.len() - after_name.len() + "where".len();
+    Some((&t[..header_end], field))
+}
+
 /// Identifier-like tokens (plus `#command`s and `;`) of each line of `src`, skipping string
 /// literals, char literals and backtick name literals; a `«...»` identifier is one token. The
 /// scan runs over the whole file, so a
@@ -5269,9 +5320,16 @@ pub(super) fn lakefile_is_plain_with_policy(clean: &str, is_root_pkg: bool) -> b
         let inline_attr = strip_lake_target_attr_block(t).and_then(|(rest, _, n)| {
             let rest = rest.trim();
             ((rest.starts_with("lean_lib ") || rest.starts_with("lean_exe "))
-                && (is_root_pkg || rest.ends_with('{') || rest.ends_with(" where")))
+                && (is_root_pkg
+                    || rest.ends_with('{')
+                    || rest.ends_with(" where")
+                    || split_inline_where_field(rest).is_some()))
             .then_some(n)
         });
+        // `lean_exe «tests» where root := `TestMain`: the header's `where` is followed by that
+        // target's one field (`split_inline_where_field`), whose words are still checked below.
+        let inline_where =
+            !indented && split_inline_where_field(strip_lake_target_attr_blocks(t).0).is_some();
         let tokens = match inline_attr {
             Some(n) if tokens.len() >= n => &tokens[n..],
             _ => &tokens[..],
@@ -5326,7 +5384,13 @@ pub(super) fn lakefile_is_plain_with_policy(clean: &str, is_root_pkg: bool) -> b
                     ))
                 || (i == 1 && !indented && tokens.first() == Some(&"nonrec") && *tok == "def")
                 || (i == 0 && *tok == "open" && open_line)
-                || (*tok == "where" && header && i + 1 == tokens.len())
+                || (*tok == "where"
+                    && header
+                    && if inline_where {
+                        tokens.iter().position(|w| *w == "where") == Some(i)
+                    } else {
+                        i + 1 == tokens.len()
+                    })
                 || (*tok == ";" && indented && in_dep_recipe_body)
         });
         if !keywords_ok {
@@ -6007,12 +6071,19 @@ pub(super) fn parse_lakefile_lean_inner(
     let mut block_keys: BTreeSet<String> = BTreeSet::new();
     let lines: Vec<&str> = clean.lines().collect();
     let mut i = 0usize;
-    while i < lines.len() {
-        let line_no = i + 1;
-        let raw_line = lines[i];
+    // The field written after a header's `where` on the header line, read next as the first
+    // (indented) line of that target's block, with the header's line number.
+    let mut inline_field: Option<(usize, String)> = None;
+    while i < lines.len() || inline_field.is_some() {
+        let (line_no, raw_line) = match inline_field.take() {
+            Some((header_line_no, field)) => (header_line_no, std::borrow::Cow::Owned(field)),
+            None => {
+                i += 1;
+                (i, std::borrow::Cow::Borrowed(lines[i - 1]))
+            }
+        };
         let trimmed = raw_line.trim();
         let indent = raw_line.len() - raw_line.trim_start().len();
-        i += 1;
         if trimmed.is_empty() {
             continue;
         }
@@ -6092,30 +6163,36 @@ pub(super) fn parse_lakefile_lean_inner(
             }
             // `@[test_driver]` / `@[lint_driver]` mark a target like `@[default_target]` does,
             // without making it a default target.
-            let mut after = trimmed;
-            while let Some((rest, is_default, _)) = strip_lake_target_attr_block(after) {
-                pending_default_target |= is_default;
-                after = rest.trim();
-            }
-            if after != trimmed {
-                if after.is_empty() {
-                    continue;
-                }
-                // Handle inline `@[default_target] lean_lib ...`
-                process_top_level_lake_decl(
-                    after,
-                    line_no,
-                    lean_path,
-                    pkg_root,
-                    is_root_pkg,
-                    &mut pkg,
-                    &mut current_block,
-                    &mut pending_default_target,
-                )?;
+            let (after, is_default) = strip_lake_target_attr_blocks(trimmed);
+            pending_default_target |= is_default;
+            if after != trimmed && after.is_empty() {
                 continue;
             }
+            // `lean_exe «tests» where root := `TestMain`: the header is read up to its `where`
+            // and the field after it as that target's block. Lake reads any further field of such
+            // a block only at the first field's column, which the block reader cannot check, so an
+            // indented line after it fails closed.
+            let (decl, field) = match split_inline_where_field(after) {
+                Some((header, field)) => (header, Some(field)),
+                None => (after, None),
+            };
+            if field.is_some()
+                && lines[i..]
+                    .iter()
+                    .find(|l| !l.trim().is_empty())
+                    .is_some_and(|l| l.starts_with(char::is_whitespace))
+            {
+                anyhow::bail!(
+                    "Unsupported indented line after the field on the `where` header line `{}` \
+                     in {} at line {}: fail-closed static Lake config gate",
+                    trimmed,
+                    lean_path.display(),
+                    line_no
+                );
+            }
+            // Also handles an inline `@[default_target] lean_lib ...`.
             process_top_level_lake_decl(
-                trimmed,
+                decl,
                 line_no,
                 lean_path,
                 pkg_root,
@@ -6124,6 +6201,7 @@ pub(super) fn parse_lakefile_lean_inner(
                 &mut current_block,
                 &mut pending_default_target,
             )?;
+            inline_field = field.map(|f| (line_no, format!("  {f}")));
             continue;
         }
         // Indented line inside a declaration block

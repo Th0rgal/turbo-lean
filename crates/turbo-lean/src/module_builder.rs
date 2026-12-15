@@ -2318,6 +2318,195 @@ relaxedAutoImplicit = true
         Ok(())
     }
 
+    /// Lake's `where` takes a target's first field on the header line, as in
+    /// ``lean_exe «tests» where root := `TestMain`` (a dependency lakefile may declare its test
+    /// driver this way). Such a `lean_lib` / `lean_exe` reads exactly like the same field written
+    /// on its own line of the block, in the root package and in a dependency.
+    #[test]
+    fn test_target_header_may_carry_its_first_where_field() {
+        let dir = make_temp_test_dir("inline_where_field");
+        let lf = dir.join("lakefile.lean");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::write(dir.join("web/index.txt"), "asset").unwrap();
+        let head = concat!(
+            "import Lake\nopen System Lake DSL\n",
+            "package «demo-slides» where\n  version := v!\"0.1.0\"\n",
+            "input_dir webAssets where\n  path := \"web\"\n",
+            "lean_lib Slides where\n  needs := #[webAssets]\n",
+        );
+        // A `where` in a trailing comment or in the field's string value is not a second one.
+        let inline = format!(
+            "{head}lean_lib Fixtures where srcDir := \"fixtures\" -- where\n\
+             lean_lib Strings where srcDir := \"where\"\n\
+             @[default_target] lean_exe «demo-main» where root := `Main\n\
+             @[test_driver]\nlean_exe «demo-test» where root := `TestMain\n\
+             lean_exe «demo-tool» where\n  root := `Tool\n"
+        );
+        let block = format!(
+            "{head}lean_lib Fixtures where\n  srcDir := \"fixtures\"\n\
+             lean_lib Strings where\n  srcDir := \"where\"\n\
+             @[default_target] lean_exe «demo-main» where\n  root := `Main\n\
+             @[test_driver]\nlean_exe «demo-test» where\n  root := `TestMain\n\
+             lean_exe «demo-tool» where\n  root := `Tool\n"
+        );
+        for root in [false, true] {
+            // The plainness check reads the text the guard returns (comments blanked), as the
+            // parser does.
+            let flat = lakefile_lexical_guard(&inline, root).unwrap().1;
+            assert!(lakefile_is_plain_with_policy(&flat, root), "root={root}");
+            fs::write(&lf, &inline).unwrap();
+            let got = parse_lakefile_lean(&dir, &lf, root).unwrap();
+            fs::write(&lf, &block).unwrap();
+            let want = parse_lakefile_lean(&dir, &lf, root).unwrap();
+            assert_eq!(got.libs, want.libs, "root={root}");
+            assert_eq!(got.exes, want.exes, "root={root}");
+            assert_eq!(got.default_targets, want.default_targets, "root={root}");
+            let exe = |n: &str| got.exes.iter().find(|e| e.name == n).unwrap();
+            assert_eq!(exe("demo-test").root, "TestMain");
+            assert!(!exe("demo-test").is_default_target);
+            assert_eq!(exe("demo-main").root, "Main");
+            assert!(exe("demo-main").is_default_target);
+            assert_eq!(exe("demo-tool").root, "Tool");
+            let lib = |n: &str| got.libs.iter().find(|l| l.name == n).unwrap();
+            assert_eq!(lib("Fixtures").src_dir, Some(PathBuf::from("fixtures")));
+            assert_eq!(lib("Strings").src_dir, Some(PathBuf::from("where")));
+            assert!(got.unsupported.is_none(), "root={root}");
+            assert!(
+                got.libs.iter().all(|l| l.unsupported.is_none()),
+                "root={root}"
+            );
+            assert!(
+                got.exes.iter().all(|e| e.unsupported.is_none()),
+                "root={root}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `where` header carries at most one field, and only on a `lean_lib` / `lean_exe`: a
+    /// malformed name, a second field (after `;`, or on an indented line, which Lake reads only at
+    /// the first field's column), a second `where`, a missing value or one left open on the header
+    /// line, a field named by a keyword or in `«»`, a value holding a second `:=`, a column-0
+    /// continuation and every other header kind still fail closed.
+    #[test]
+    fn test_target_header_where_field_fails_closed_when_unbounded() {
+        let dir = make_temp_test_dir("inline_where_field_bad");
+        let lf = dir.join("lakefile.lean");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::write(dir.join("web/index.txt"), "asset").unwrap();
+        let with = |decl: &str| {
+            format!(
+                "import Lake\nopen System Lake DSL\npackage demo\n\
+                 input_dir webAssets where\n  path := \"web\"\n\
+                 lean_lib Slides where\n  needs := #[webAssets]\n{decl}\nlean_lib After\n"
+            )
+        };
+        // A second field at the first field's column (27 characters in) is valid Lake, but the
+        // block reader cannot check columns, so it is refused too.
+        let same_column = format!(
+            "lean_exe «demo-test» where root := `TestMain\n{}supportInterpreter := true",
+            " ".repeat("lean_exe «demo-test» where ".chars().count())
+        );
+        let bad = [
+            "lean_exe «demo-test where root := `TestMain",
+            "lean_exe «demo-test» where root := `TestMain\n  supportInterpreter := true",
+            same_column.as_str(),
+            "lean_exe «demo-test» where root := `TestMain; supportInterpreter := true",
+            "lean_exe «demo-test» where root := `TestMain where",
+            "lean_exe «demo-test» where root :=",
+            "lean_exe «demo-test» where := `TestMain",
+            "lean_lib Fixtures where needs := #[\n  webAssets]",
+            "lean_lib Fixtures where needs := #[webAssets]\n++ #[webAssets]",
+            "lean_lib Fixtures where where := 1",
+            "lean_lib Fixtures where «srcDir» := \"fixtures\"",
+            "lean_exe «demo-test» where root := `TestMain := `Other",
+            "input_dir moreAssets where path := \"web\"",
+        ];
+        // The splitter itself refuses a keyword field name and a second `:=`.
+        for decl in [
+            "lean_lib Fixtures where where := 1",
+            "lean_exe «demo-test» where root := `TestMain := `Other",
+        ] {
+            assert!(split_inline_where_field(decl).is_none(), "{decl}");
+        }
+        for decl in bad {
+            let src = with(decl);
+            fs::write(&lf, &src).unwrap();
+            for root in [false, true] {
+                let err = parse_lakefile_lean(&dir, &lf, root)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("fail-closed") || err.contains("not plain"),
+                    "root={root}: {decl}\n=> {err}"
+                );
+            }
+        }
+        // Control: the same lakefile with a well-formed one-field header is read.
+        fs::write(&lf, with("lean_exe «demo-test» where root := `TestMain")).unwrap();
+        for root in [false, true] {
+            let pkg = parse_lakefile_lean(&dir, &lf, root).unwrap();
+            assert_eq!(pkg.exes.len(), 1);
+            assert_eq!(pkg.exes[0].root, "TestMain");
+            let libs: Vec<&str> = pkg.libs.iter().map(|l| l.name.as_str()).collect();
+            assert_eq!(libs, ["Slides", "After"]);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// End to end: a dependency whose lakefile declares its test driver as
+    /// ``lean_exe «dep-test» where root := `TestMain``, beside a library that needs an input
+    /// directory, resolves, and a root module importing that library builds.
+    #[test]
+    fn test_dependency_with_a_where_field_on_a_header_line_resolves() -> Result<()> {
+        let dir = make_temp_test_dir("inline_where_field_dag");
+        let proj = dir.join("proj");
+        let dep = proj.join(".lake/packages/dep_pkg");
+        fs::create_dir_all(dep.join("web"))?;
+        fs::write(dep.join("web/index.txt"), "asset")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dep.join("lakefile.lean"),
+            concat!(
+                "import Lake\nopen System Lake DSL\n",
+                "package dep_pkg where\n  version := v!\"0.1.0\"\n",
+                "input_dir webAssets where\n  path := \"web\"\n",
+                "lean_lib Slides where\n  needs := #[webAssets]\n",
+                "@[test_driver]\nlean_exe «dep-test» where root := `TestMain\n",
+            ),
+        )?;
+        fs::write(dep.join("Slides.lean"), "prelude\ndef slides : Nat := 2\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            r#"name = "app"
+defaultTargets = ["App"]
+[[require]]
+name = "dep_pkg"
+path = ".lake/packages/dep_pkg"
+[[lean_lib]]
+name = "App"
+"#,
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            concat!(
+                r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": "#,
+                r#"[{"type": "path", "scope": "", "name": "dep_pkg", "inherited": false, "#,
+                r#""dir": ".lake/packages/dep_pkg", "configFile": "lakefile.lean"}]}"#,
+            ),
+        )?;
+        fs::write(
+            proj.join("App.lean"),
+            "prelude\nimport Slides\ndef app : Nat := slides\n",
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag(&cfg, &["App".to_string()])?;
+        assert!(dag.nodes.contains_key("Slides") && dag.nodes.contains_key("App"));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     const INPUT_DIR_LAKEFILE: &str = r#"import Lake
 open Lake DSL
 package demo
