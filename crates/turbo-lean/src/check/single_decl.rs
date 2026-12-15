@@ -2156,6 +2156,75 @@ end Good
         scratch.remove()?;
         Ok(())
     }
+
+    #[test]
+    fn test_cone_keeps_source_line_numbers() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch =
+            PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_lines")?;
+        fs::write(
+            scratch.path.join("lean-toolchain"),
+            "leanprover/lean4:v4.36.0\n",
+        )?;
+        // The cone drops `unrelated` (lines 1-3) and the `left` element of the mutual block
+        // (line 7); every kept line must stay where it is in the source.
+        let src = "theorem unrelated : True := by
+  trivial
+
+theorem helper : True := trivial
+
+mutual
+theorem left : True := trivial
+theorem right : True := helper
+end
+
+theorem good : True := by
+  have := right
+  exact missing_name
+";
+        let split = split_lean_source(src, &[]);
+        let idx = splitter::find_decl_shard_index(&split.shards, "good")?.unwrap();
+        let cone = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+        assert!(
+            !cone.contains("unrelated") && !cone.contains("left"),
+            "{cone}"
+        );
+        let source_lines: Vec<&str> = src.lines().collect();
+        let cone_lines: Vec<&str> = cone.lines().collect();
+        for line in [4, 6, 8, 9, 11, 12, 13] {
+            assert_eq!(
+                cone_lines.get(line - 1),
+                source_lines.get(line - 1),
+                "line {line}\n{cone}"
+            );
+        }
+        fs::write(scratch.path.join("Cone.lean"), &cone)?;
+        let output = Command::new("lean")
+            .arg("Cone.lean")
+            .current_dir(&scratch.path)
+            .output()?;
+        let lean_output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(lean_output.contains("Cone.lean:13:"), "{lean_output}");
+        let file = scratch.path.join("Lines.lean");
+        fs::write(&file, src)?;
+        let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
+        let error = crate::check::evaluate_check_command_value(
+            &mut store,
+            file,
+            Some("good".into()),
+            scratch.path.clone(),
+        )
+        .expect_err("the target does not elaborate");
+        assert!(format!("{error:#}").contains("Lines.lean:13:"), "{error:#}");
+        scratch.remove()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -3296,6 +3365,17 @@ fn recover_decl_source(src: String, file: &Path) -> Result<String> {
     Ok(src)
 }
 
+/// Separate a kept cone span from the previous one (ending at `prev_end_line`, if any) with as
+/// many newlines as the dropped spans between them had, so each kept span stays on its source
+/// line and Lean reports shard errors at the original line numbers.
+fn cone_separate_kept_span(out: &mut String, prev_end_line: Option<usize>, start_line: usize) {
+    match prev_end_line {
+        Some(prev) if prev == start_line => out.push(' '),
+        Some(prev) => out.push_str(&"\n".repeat(start_line.saturating_sub(prev).max(1))),
+        None => out.push_str(&"\n".repeat(start_line.saturating_sub(1))),
+    }
+}
+
 pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> Result<String> {
     anyhow::ensure!(
         !splitter::audit_hygiene(&splitter::strip_lean_comments(src))
@@ -4134,42 +4214,28 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             if kept_subs.is_empty() {
                 continue;
             }
-            if let Some(pe) = prev_end_line {
-                out.push(if pe == span.start_line { ' ' } else { '\n' });
-            }
+            cone_separate_kept_span(&mut out, prev_end_line, span.start_line);
             out.push_str(hdr);
             let mut sub_prev_end = span.start_line + hdr.matches('\n').count();
             for sub in kept_subs {
-                out.push(if sub_prev_end == sub.start_line {
-                    ' '
-                } else {
-                    '\n'
-                });
+                cone_separate_kept_span(&mut out, Some(sub_prev_end), sub.start_line);
                 out.push_str(sub.orig_text);
                 sub_prev_end = sub.end_line;
             }
             let ftr_start_line = span.end_line.saturating_sub(ftr.matches('\n').count());
-            out.push(if sub_prev_end == ftr_start_line {
-                ' '
-            } else {
-                '\n'
-            });
+            cone_separate_kept_span(&mut out, Some(sub_prev_end), ftr_start_line);
             out.push_str(ftr);
             prev_end_line = Some(span.end_line);
         } else if let Some(&n_idx) = single_decl_by_top.get(&top_idx) {
             if needed[n_idx] {
-                if let Some(pe) = prev_end_line {
-                    out.push(if pe == span.start_line { ' ' } else { '\n' });
-                }
+                cone_separate_kept_span(&mut out, prev_end_line, span.start_line);
                 out.push_str(span.orig_text);
                 prev_end_line = Some(span.end_line);
             }
         } else {
             splitter::update_scope_stack_with_idx(&mut open_scopes, span.orig_text, top_idx);
             if !splitter::audit_hygiene(span.clean_text).has_sorry && !unused_export(top_idx) {
-                if let Some(pe) = prev_end_line {
-                    out.push(if pe == span.start_line { ' ' } else { '\n' });
-                }
+                cone_separate_kept_span(&mut out, prev_end_line, span.start_line);
                 out.push_str(span.orig_text);
                 prev_end_line = Some(span.end_line);
             }
