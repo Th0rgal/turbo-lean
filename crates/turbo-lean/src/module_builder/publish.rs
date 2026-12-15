@@ -1088,10 +1088,12 @@ pub(super) fn compute_lake_export_info_opts(
             mod_name
         );
     }
-    let resolved: Option<(Option<PathBuf>, PathBuf, bool)> =
-        if let Some(n) = dag.nodes.get(mod_name) {
-            Some((Some(n.src_path.clone()), n.olean_path.clone(), true))
-        } else if let Some((_, ext_p)) = requester
+    let node = dag.nodes.get(mod_name);
+    let is_in_dag = node.is_some();
+    let (src_opt, olean_path, c_path) = if let Some(n) = node {
+        (Some(n.src_path.clone()), n.olean_path.clone(), Some(n.c_path.clone()))
+    } else {
+        let external = requester
             .external_olean_deps
             .iter()
             .find(|(m, _)| m == mod_name)
@@ -1101,35 +1103,29 @@ pub(super) fn compute_lake_export_info_opts(
                     .flat_map(|n| n.external_olean_deps.iter())
                     .find(|(m, _)| m == mod_name)
             })
-        {
-            let src_opt = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name)
-                .or_else(|| {
-                    cfg.dep_pkgs
-                        .iter()
-                        .find_map(|dp| resolve_importable_module_in_package(dp, false, mod_name))
-                })
-                .map(|sp| sp.src_path);
-            Some((src_opt, ext_p.clone(), false))
+            .map(|(_, p)| p);
+        let spec = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name)
+            .or_else(|| {
+                cfg.dep_pkgs
+                    .iter()
+                    .find_map(|dp| resolve_importable_module_in_package(dp, false, mod_name))
+            });
+        if let Some(sp) = spec {
+            // A flattened import may point elsewhere. Only pair this package's C
+            // output with its own olean, including during recursive resolution.
+            let expected = spec_olean_path(&sp);
+            let c = external.is_none_or(|p| p == &expected).then(|| {
+                sp.build_ir_dir.join(format!("{}.c", module_name_to_rel_slash(mod_name)))
+            });
+            (Some(sp.src_path), external.cloned().unwrap_or(expected), c)
+        } else if let Some(p) = external {
+            (None, p.clone(), None)
+        } else if let ImportSite::Prebuilt(p) = resolve_import_site(cfg, mod_name) {
+            (None, p, None)
         } else {
-            resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name)
-                .or_else(|| {
-                    cfg.dep_pkgs
-                        .iter()
-                        .find_map(|dp| resolve_importable_module_in_package(dp, false, mod_name))
-                })
-                .map(|sp| {
-                    let rel_slash = module_name_to_rel_slash(mod_name);
-                    let olean_p = sp.build_lib_lean_dir.join(format!("{}.olean", rel_slash));
-                    (Some(sp.src_path), olean_p, false)
-                })
-                .or_else(|| match resolve_import_site(cfg, mod_name) {
-                    ImportSite::Prebuilt(pb_p) => Some((None, pb_p, false)),
-                    _ => None,
-                })
-        };
-    let Some((src_opt, olean_path, is_in_dag)) = resolved else {
-        visiting.remove(mod_name);
-        anyhow::bail!("Unresolved workspace/package import `{}`", mod_name);
+            visiting.remove(mod_name);
+            anyhow::bail!("Unresolved workspace/package import `{}`", mod_name);
+        }
     };
     let srv_path = PathBuf::from(format!("{}.server", olean_path.display()));
     let dep_src_info = match src_opt {
@@ -1161,11 +1157,12 @@ pub(super) fn compute_lake_export_info_opts(
         .as_ref()
         .map(|(_, _, h)| h.is_module)
         .unwrap_or_else(|| srv_path.is_file());
-    let tv = verify_trace_outputs_against_artifacts_with_existing_c_ext(
-        &olean_path,
-        is_mod,
-        allow_stale_src_in_dag || !requester.needs_c,
-    )?;
+    let allow_missing = allow_stale_src_in_dag || !requester.needs_c;
+    let tv = if let Some(c) = c_path {
+        verify_trace_outputs_against_artifacts_ext(&olean_path, is_mod, Some((&c, false)), allow_missing)
+    } else {
+        verify_trace_outputs_against_artifacts_with_existing_c_ext(&olean_path, is_mod, allow_missing)
+    }?;
     let (arts_trace, meta_arts_trace, all_arts_trace) =
         compute_module_arts_traces(&olean_path, is_mod, true)?;
     if !is_in_dag && dep_src_info.is_some() && lake_trace_is_synthetic(&tv) {

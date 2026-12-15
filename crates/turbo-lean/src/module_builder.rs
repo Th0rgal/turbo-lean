@@ -12882,6 +12882,60 @@ root = "Main"
     }
 
     #[test]
+    fn custom_ir_export_trace() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("custom_ir_export");
+        let dep = dir.join("dep");
+        fs::create_dir_all(dep.join("Dep"))?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), r#"name = "app"
+[[require]]
+name = "dep"
+path = "dep"
+[[lean_exe]]
+name = "tool"
+root = "Main"
+"#)?;
+        fs::write(dir.join("lake-manifest.json"), r#"{"version":"1.2.0","name":"app","packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"dep","configFile":"lakefile.toml","inherited":false}]}"#)?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\nleanLibDir = \"objs\"\nirDir = \"gen\"\n[[lean_lib]]\nname = \"Dep\"\n")?;
+        fs::write(dep.join("Dep/Core.lean"), "def val : Nat := 42\n")?;
+        fs::write(dep.join("Dep.lean"), "import Dep.Core\ndef answer := val\n")?;
+        fs::write(dir.join("Main.lean"), "import Dep\ndef main : IO Unit := IO.println answer\n")?;
+        let targets = ["tool".to_string()];
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        build_project_modules_native(&mut store, &dir, &targets, "trusted-internal", 1, false, true, None)?;
+
+        let cfg = resolve_project_config(&dir)?;
+        let mut dag = build_module_dag(&cfg, &targets)?;
+        assert_eq!(dag.nodes.len(), 1);
+        let check = |dag: &ModuleDag| compute_lake_export_info(
+            &cfg, dag, &dag.nodes["Main"], "Dep", &mut HashMap::new(), &mut HashSet::new(),
+        );
+        assert!(dag.nodes["Main"].needs_c);
+        assert_eq!(dag.nodes["Main"].external_olean_deps.len(), 2);
+        check(&dag)?;
+        // Also resolve the nested import from its package without a flattened entry.
+        dag.nodes.get_mut("Main").unwrap().external_olean_deps.retain(|(m, _)| m == "Dep");
+        check(&dag)?;
+        let c = dep.join(".lake/build/gen/Dep/Core.c");
+        fs::remove_file(&c)?;
+        fs::write(&c, "/* stale */")?;
+        assert!(check(&dag).is_err()); // bytes disagree with the hash
+        let hash = c.with_extension("c.hash");
+        fs::remove_file(&hash)?;
+        fs::write(&hash, format!("{:016x}", lake_hash_bytes(b"/* stale */")))?;
+        assert!(check(&dag).is_err()); // matching sidecar still disagrees with the trace
+        fs::remove_file(&c)?;
+        assert!(check(&dag).is_err());
+        dag.nodes.get_mut("Main").unwrap().needs_c = false;
+        assert!(check(&dag).is_err()); // stale hash with missing optional C
+        fs::remove_file(hash)?;
+        check(&dag)?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_direct_prebuilt_import_requires_valid_trace_and_hash_sidecars() {
         use crate::worktree_test_support::snapshot;
 
