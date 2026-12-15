@@ -2256,6 +2256,9 @@ pub(crate) fn ensure_project_imports_fresh_for_check_with_options(
     target_files: &[PathBuf],
     build_missing: bool,
 ) -> Result<usize> {
+    // Fills the memos the walks read, on worker threads; the walks still decide (#791).
+    let workers = crate::module_builder::import_prefetch_workers();
+    crate::module_builder::prefetch_import_closure(canon_dir, target_files, workers);
     ensure_project_imports_fresh(canon_dir, target_files, None, build_missing)
 }
 

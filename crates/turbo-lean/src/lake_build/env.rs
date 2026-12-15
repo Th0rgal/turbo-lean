@@ -833,7 +833,7 @@ pub(crate) fn compute_shard_key_with_args(
     key_hasher.finalize().to_hex().to_string()
 }
 
-pub(super) fn par_map_indexed<T: Send, F: Fn(usize) -> T + Sync>(
+pub(crate) fn par_map_indexed<T: Send, F: Fn(usize) -> T + Sync>(
     len: usize,
     min_parallel: usize,
     max_workers: usize,
