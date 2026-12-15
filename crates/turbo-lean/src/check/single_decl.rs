@@ -2225,6 +2225,124 @@ theorem good : True := by
         scratch.remove()?;
         Ok(())
     }
+
+    #[test]
+    fn test_cone_failure_names_dropped_declaration() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch =
+            PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_dropped")?;
+        fs::write(
+            scratch.path.join("lean-toolchain"),
+            "leanprover/lean4:v4.36.0\n",
+        )?;
+        // The resolver does not follow `open ... renaming`, so the cone drops `Op.ux`, which `vx`
+        // names, and its shard fails although Lean accepts the file.
+        let src = "namespace Op
+
+theorem ux : True := trivial
+
+end Op
+
+open Op renaming ux → vx
+
+theorem target : True := vx
+";
+        let file = scratch.path.join("Renaming.lean");
+        fs::write(&file, src)?;
+        let output = Command::new("lean")
+            .arg("Renaming.lean")
+            .current_dir(&scratch.path)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
+        let error = crate::check::evaluate_check_command_value(
+            &mut store,
+            file,
+            Some("target".into()),
+            scratch.path.clone(),
+        )
+        .expect_err("the cone drops `Op.ux`");
+        assert!(
+            format!("{error:#}").contains("Shard reconstruction dropped `Op.ux`"),
+            "{error:#}"
+        );
+        scratch.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_cone_fallback_names_dropped_declaration() {
+        for (src, reason) in [
+            (
+                "theorem ux : True := trivial\n\nnamespace Op\ntheorem ux : True := sorry\nend Op\n\nopen Op\n\ntheorem target : True := ux\n",
+                "`ux` may name the dropped `Op.ux`, which is not clean",
+            ),
+            (
+                "theorem ux : True := trivial\n\nnamespace Op\ntheorem bad : True := sorry\ntheorem ux : True := bad\nend Op\n\nopen Op\n\ntheorem target : True := ux\n",
+                "`ux` may name the dropped `Op.ux`, which depends on `Op.bad`, which is not clean",
+            ),
+            (
+                "structure S\n\ntheorem S.foo (s : S) : True := trivial\n\nstructure T extends S\n\ntheorem T.foo (t : T) : True := sorry\n\ntheorem target (t : T) : True ∧ True := ⟨t.foo, S.foo t.toS⟩\n",
+                "`t.foo` may name the dropped `T.foo`, which is not clean",
+            ),
+            (
+                "def Wrap : Prop := True\n\ntheorem Wrap.intro : Wrap := sorry\n\ntheorem target : Wrap := .intro\n",
+                "`.intro` may name the dropped `Wrap.intro`, which is not clean",
+            ),
+        ] {
+            let split = split_lean_source(src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")
+                .unwrap()
+                .unwrap();
+            let error = audited_cone_source(src, &split.shards[idx]).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn test_cone_dropped_names_in_unknown_identifier_errors() {
+        let dropped = [
+            "ChC.Nat.succ_add".to_string(),
+            "ChA.Nat.add".to_string(),
+            "helper".to_string(),
+        ];
+        let names = |err: &str| cone_dropped_names_in_error(err, &dropped);
+        assert_eq!(
+            names("NsRepro/Anon.lean:18:21: error: Unknown identifier `succ_add`\n[TurboLean.KernelGate] declaration `ChC.Nat.add_zero` transitively depends on disallowed axiom `sorryAx`"),
+            ["ChC.Nat.succ_add"]
+        );
+        assert_eq!(
+            names("Shard.lean:9:44: error(lean.unknownIdentifier): Unknown identifier `add`"),
+            ["ChA.Nat.add"]
+        );
+        assert_eq!(names("unknown identifier 'helper'"), ["helper"]);
+        assert_eq!(
+            names("unknown constant `ChC.Nat.succ_add`\nUnknown identifier `Nat.add`"),
+            ["ChC.Nat.succ_add", "ChA.Nat.add"]
+        );
+        for err in [
+            "Unknown identifier `missing_name`",
+            "Unknown identifier `dd`",
+            "Unknown identifier `succ`",
+            "Tactic `rfl` failed: The left-hand side\n  zero + zero\nis not definitionally equal to the right-hand side",
+        ] {
+            assert!(names(err).is_empty(), "{err}");
+        }
+        assert!(
+            cone_dropped_failure_note("Unknown identifier `missing_name`", &dropped).is_empty()
+        );
+        assert!(
+            cone_dropped_failure_note("Unknown identifier `succ_add`", &dropped)
+                .starts_with("Shard reconstruction dropped `ChC.Nat.succ_add`")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3376,26 +3494,106 @@ fn cone_separate_kept_span(out: &mut String, prev_end_line: Option<usize>, start
     }
 }
 
+/// A declaration's cone source and the names of the declarations it left out.
+struct DeclCone {
+    source: String,
+    dropped: Vec<String>,
+    /// Why the source is the whole file, when a dropped declaration that is not clean may be
+    /// the one a reference names.
+    fallback: Option<String>,
+}
+
+impl DeclCone {
+    fn whole_file(src: &str) -> Self {
+        DeclCone {
+            source: src.to_string(),
+            dropped: Vec::new(),
+            fallback: None,
+        }
+    }
+}
+
 pub(super) fn audited_cone_source(src: &str, shard: &splitter::TheoremShard) -> Result<String> {
+    audited_decl_cone(src, shard).map(|cone| cone.source)
+}
+
+fn audited_decl_cone(src: &str, shard: &splitter::TheoremShard) -> Result<DeclCone> {
     anyhow::ensure!(
         !splitter::audit_hygiene(&splitter::strip_lean_comments(src))
             .effective_has_checking_weakening(),
         "Soundness hygiene violation: checking weakening in declaration source"
     );
-    let cone = build_cone_scoped_decl_audit_source(src, shard);
-    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&cone));
+    let cone = build_decl_cone(src, shard);
+    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&cone.source));
     anyhow::ensure!(
         hygiene.is_clean_or_deferred_to_kernel_gate(),
-        "Soundness hygiene violation in declaration cone: {}",
-        hygiene.disallowed_items().join(", ")
+        "Soundness hygiene violation in declaration cone: {}{}",
+        hygiene.disallowed_items().join(", "),
+        cone.fallback
+            .as_deref()
+            .map(|reason| format!(" (the whole file was audited: {reason})"))
+            .unwrap_or_default()
     );
     Ok(cone)
 }
 
+#[cfg(test)]
 fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard) -> String {
+    build_decl_cone(src, shard).source
+}
+
+/// Declarations the cone dropped that a failed shard's `Unknown identifier` or `Unknown
+/// constant` error names, by full name or by a dotted suffix of it.
+fn cone_dropped_names_in_error(err_text: &str, dropped: &[String]) -> Vec<String> {
+    let mut starts: Vec<usize> = ["nknown identifier ", "nknown constant "]
+        .iter()
+        .flat_map(|marker| {
+            err_text
+                .match_indices(marker)
+                .map(move |(at, _)| at + marker.len())
+        })
+        .collect();
+    starts.sort_unstable();
+    let mut names: Vec<String> = Vec::new();
+    for start in starts {
+        let rest = &err_text[start..];
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '`' | '\'')) else {
+            continue;
+        };
+        let Some(len) = rest[1..].find(quote) else {
+            continue;
+        };
+        let reported = &rest[1..1 + len];
+        let reported =
+            splitter::canonicalize_lean_name(reported.strip_prefix("_root_.").unwrap_or(reported));
+        for name in dropped {
+            if (*name == reported || name.ends_with(&format!(".{reported}")))
+                && !names.contains(name)
+            {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// A first line for a shard failure on a declaration the cone dropped, so the failure does not
+/// read as one of the proof.
+fn cone_dropped_failure_note(err_text: &str, dropped: &[String]) -> String {
+    let names = cone_dropped_names_in_error(err_text, dropped);
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Shard reconstruction dropped `{}`, which the error below names: if Lean accepts the original file, the failure comes from the shard turbo-lean built, not from the proof.\n",
+        names.join("`, `")
+    )
+}
+
+fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
     let clean = splitter::strip_lean_comments(src);
     if clean.len() != src.len() {
-        return src.to_string();
+        return DeclCone::whole_file(src);
     }
     let mut normalized = String::with_capacity(clean.len());
     for (original, stripped) in src.split_inclusive('\n').zip(clean.split_inclusive('\n')) {
@@ -3410,7 +3608,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     }
     let spans = cone_segment_commands(&normalized, &normalized, 1, true, None);
     if spans.is_empty() {
-        return src.to_string();
+        return DeclCone::whole_file(src);
     }
 
     struct DeclNode {
@@ -3786,7 +3984,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     }
 
     let Some(t_node_idx) = target_node_idx else {
-        return src.to_string();
+        return DeclCone::whole_file(src);
     };
     let max_top_idx = target_top_idx.unwrap_or(spans.len() - 1);
 
@@ -4062,7 +4260,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 .enumerate()
                 .any(|(i, &seen)| seen && needed[i])
             {
-                return src.to_string();
+                return DeclCone::whole_file(src);
             }
         }
     }
@@ -4127,13 +4325,15 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 .then(|| reference.clone())
             })
         };
-        let candidates: Vec<usize> = nodes
+        let candidates: Vec<(usize, &String, String)> = nodes
             .iter()
             .enumerate()
-            .filter(|(idx, node)| {
-                !needed[*idx] && node.names.iter().any(|name| reference_to(node, name).is_some())
+            .filter(|(idx, _)| !needed[*idx])
+            .filter_map(|(idx, node)| {
+                node.names
+                    .iter()
+                    .find_map(|name| reference_to(node, name).map(|r| (idx, name, r)))
             })
-            .map(|(idx, _)| idx)
             .collect();
         if !candidates.is_empty() {
             let node_dirty = |node: &DeclNode| {
@@ -4169,8 +4369,25 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     }
                 }
             }
-            if candidates.iter().any(|&idx| dirty_reach[idx].is_some()) {
-                return src.to_string();
+            if let Some((idx, name, reference, dirty)) = candidates
+                .iter()
+                .find_map(|(idx, name, r)| dirty_reach[*idx].map(|d| (*idx, name, r, d)))
+            {
+                let reason = if dirty == idx {
+                    format!("`{reference}` may name the dropped `{name}`, which is not clean")
+                } else {
+                    let dependency = nodes[dirty]
+                        .names
+                        .first()
+                        .map_or_else(|| "a declaration".to_string(), |dep| format!("`{dep}`"));
+                    format!(
+                        "`{reference}` may name the dropped `{name}`, which depends on {dependency}, which is not clean"
+                    )
+                };
+                return DeclCone {
+                    fallback: Some(reason),
+                    ..DeclCone::whole_file(src)
+                };
             }
         }
     }
@@ -4180,6 +4397,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             .get(&top_idx)
             .is_some_and(|(targets, all_known)| *all_known && !targets.iter().any(|&i| needed[i]))
     };
+    let dropped: Vec<String> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(idx, node)| !needed[*idx] && node.top_idx <= max_top_idx)
+        .flat_map(|(_, node)| node.names.iter().cloned())
+        .collect();
 
     let mut single_decl_by_top: HashMap<usize, usize> = HashMap::new();
     let mut mutual_decls_by_top: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
@@ -4275,7 +4498,11 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
     }
     out.push('\n');
-    out
+    DeclCone {
+        source: out,
+        dropped,
+        fallback: None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4390,11 +4617,16 @@ pub(super) fn check_single_decl(
         );
     }
     let shard_has_sorry = shard_text_contains_sorry_or_admit(shard);
-    let cone_src = if allow_sorry {
-        build_cone_scoped_decl_audit_source(&active_src, shard)
+    let DeclCone {
+        source: cone_src,
+        dropped: cone_dropped,
+        ..
+    } = if allow_sorry {
+        build_decl_cone(&active_src, shard)
     } else {
-        audited_cone_source(&active_src, shard)?
+        audited_decl_cone(&active_src, shard)?
     };
+    let dropped_note = |err_text: &str| cone_dropped_failure_note(err_text, &cone_dropped);
     let cone_clean_for_certification =
         splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src))
             .is_clean_for_certification();
@@ -4517,12 +4749,17 @@ pub(super) fn check_single_decl(
             &file_lean_args,
             Some(crate::zygote::remaining_timeout_ms(None, *t0)),
         )?;
-        anyhow::ensure!(
-            output.status.success() && !report.used_sorry && report.sorry_decls.is_empty(),
-            "Soundness audit failed for `{target_decl}`: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        if !(output.status.success() && !report.used_sorry && report.sorry_decls.is_empty()) {
+            let combined_err = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            anyhow::bail!(
+                "{}Soundness audit failed for `{target_decl}`: {combined_err}",
+                dropped_note(&combined_err)
+            );
+        }
         let mut verified_via_fast_olean = false;
         let rooted_target = shard.rooted_name();
         let prefix = active_src
@@ -4724,7 +4961,8 @@ pub(super) fn check_single_decl(
                 format!("\n{h_fmt}")
             };
             anyhow::bail!(
-                "lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                "{}lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                dropped_note(&raw_err),
                 target_decl,
                 file.display(),
                 shard.start_line,
@@ -4783,7 +5021,8 @@ pub(super) fn check_single_decl(
                     &combined_err,
                 );
                 anyhow::bail!(
-                    "Shard check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                    "{}Shard check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                    dropped_note(&combined_err),
                     target_decl,
                     orig_display,
                     shard.start_line,
@@ -5939,7 +6178,8 @@ pub(super) fn check_single_decl(
                             &raw_err,
                         );
                         anyhow::bail!(
-                            "lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                            "{}lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                            dropped_note(&raw_err),
                             target_decl,
                             file.display(),
                             shard.start_line,
@@ -6015,7 +6255,8 @@ pub(super) fn check_single_decl(
                             format!("\n{h_fmt}")
                         };
                         anyhow::bail!(
-                            "lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                            "{}lean check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                            dropped_note(&raw_err),
                             target_decl,
                             file.display(),
                             shard.start_line,
@@ -6074,7 +6315,8 @@ pub(super) fn check_single_decl(
                             &combined_err,
                         );
                         anyhow::bail!(
-                            "Shard check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                            "{}Shard check failed for `{}` in {} (lines {}..={}):\n{}{}{}",
+                            dropped_note(&combined_err),
                             target_decl,
                             orig_display,
                             shard.start_line,
