@@ -2169,7 +2169,7 @@ pub fn execute_mcp_agent_step_with_prior_goals(
             );
         }
     }
-    let compact_out = if compact {
+    let mut compact_out = if compact {
         let mut out = verdict.to_compact_json();
         if let Some(obj) = out.as_object_mut() {
             for k in [
@@ -2187,6 +2187,13 @@ pub fn execute_mcp_agent_step_with_prior_goals(
     } else {
         verdict.to_compact_json()
     };
+    // The call's wall time up to its verdict (policy checks, import refresh, hint extraction and
+    // the goal diff included, the telemetry record below not); `ms` stays the inner check's own
+    // `elapsed_ms`. Inserted before `compact_bytes` is measured, so the count includes it.
+    let wall_ms = serde_json::json!((t0.elapsed().as_secs_f64() * 10_000.0).round() / 10.0);
+    if let Some(obj) = compact_out.as_object_mut() {
+        obj.insert("wall_ms".to_string(), wall_ms.clone());
+    }
     let compact_bytes = serde_json::to_vec(&compact_out)
         .map(|b| b.len() as u64)
         .unwrap_or(96);
@@ -2290,10 +2297,13 @@ pub fn execute_mcp_agent_step_with_prior_goals(
     });
 
     if compact {
-        compact_out
-    } else {
-        verdict.to_full_json()
+        return compact_out;
     }
+    let mut out = verdict.to_full_json();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("wall_ms".to_string(), wall_ms);
+    }
+    out
 }
 
 /// Execute `turbo_audit_spec` MCP tool in `< 1 ms` in-process via unified `fast_check::audit_spec_file_or_source`.
@@ -6731,6 +6741,35 @@ theorem target (f : Nat → Nat) (h : ∀ x, f x = x) : ∀ y, f y = y := by
         }
         let after: Vec<_> = watched.iter().zip(&before).map(|(k, _)| std::env::var_os(k)).collect();
         assert_eq!(before, after, "in-process agent step must not leak process env");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_agent_step_reports_tool_wall_time_beside_inner_ms() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("wall");
+        crate::zygote::clear_inbound_policy();
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_wall_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Wall.lean");
+        fs::write(&file, "theorem t : 1 = 1 := rfl\n").unwrap();
+        // Without Lean the check fails before it measures anything and `ms` is a placeholder.
+        let lean = std::process::Command::new("lean")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        for (compact, inner) in [(true, "ms"), (false, "elapsed_ms")] {
+            let cache = dir.join(".cache");
+            let out = execute_mcp_agent_step(&file, Some("t"), compact, true, Some(&dir), Some(&cache));
+            let wall = out["wall_ms"].as_f64().unwrap_or_else(|| panic!("no `wall_ms`: {out}"));
+            assert!(!lean || out[inner].as_f64().is_none_or(|ms| wall >= ms), "{out}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
