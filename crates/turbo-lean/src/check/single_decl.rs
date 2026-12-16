@@ -2351,6 +2351,11 @@ end Good
                 "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := sorry\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\nmutual\nvariable (t : T)\ntheorem a (_ : t = t) : True ∧ True := ⟨t.foo, S.foo t⟩\ntheorem b : True := trivial\nend\n",
                 "a",
             ),
+            // An `open Foo in` before `mutual` opens `Foo` for the block's declarations.
+            (
+                "structure W where\n  n : Nat\ntheorem W.bar (_ : W) : True := trivial\ndef y : W := ⟨0⟩\nnamespace Foo\ndef y : Nat := 0\ntheorem y.bar : True := sorry\nend Foo\nopen Foo in\nmutual\ntheorem a : True := y.bar\ntheorem b : True := trivial\nend\ntheorem target : True := a\n",
+                "target",
+            ),
         ];
         // Every case runs, and the test reports each one that fails.
         let mut failures = Vec::new();
@@ -2520,6 +2525,34 @@ end Good
             ),
             (
                 "namespace B\ntheorem helper : True := trivial\nend B\nnamespace N\nopen B in\ntheorem unused : True := helper\nend N\ntheorem target : True := trivial\n",
+                "target",
+            ),
+            // Sixteen `open`s of namespaces the file declares nothing in, one per line.
+            (
+                "namespace Op\ntheorem helper : True := trivial\nend Op\nopen Nat\nopen Int\nopen List\nopen Array\nopen String\nopen Char\nopen Option\nopen Bool\nopen Fin\nopen Prod\nopen Sum\nopen Function\nopen Decidable\nopen Subtype\nopen Except\nopen Id\nopen Op\ntheorem target : True := helper\n",
+                "target",
+            ),
+            // With `open Foo in` before it, the `mutual` block is still split, so the target's
+            // `a` is a declaration and the sorry'd `b` is left out.
+            (
+                "namespace Foo\ntheorem helper : True := trivial\nend Foo\nopen Foo in\nmutual\ntheorem a : True := helper\ntheorem b : True := sorry\nend\ntheorem target : True := a\n",
+                "target",
+            ),
+            // An anonymous instance binder binds no local, so `C.card` is the class's field and
+            // not field notation that may name `Box.card`.
+            (
+                "structure Box where\n  n : Nat\ntheorem Box.card (_ : Box) : True := sorry\nclass C (α : Type) where\n  card : Nat\nvariable {α : Type} [C α]\ntheorem target : C.card α = C.card α := rfl\n",
+                "target",
+            ),
+            // `open Op hiding ux in` needs `Op.ux`, which is an `export` alias of `A.ux`.
+            (
+                "namespace A\ntheorem ux : True := trivial\nend A\nnamespace Op\nexport A (ux)\nend Op\nopen Op hiding ux in\ntheorem target : True := trivial\n",
+                "target",
+            ),
+            // `n.casesOn` on a `Nat` is `Nat.casesOn`; the file's `T.casesOn` exists with `T`,
+            // so field notation keeps no declaration for it.
+            (
+                "def bad : Nat := sorry\ninductive T where\n  | mk (f : Fin (bad + 1))\ntheorem target (n : Nat) : n = n := n.casesOn rfl (fun _ => rfl)\n",
                 "target",
             ),
         ];
@@ -3136,6 +3169,17 @@ theorem good : True := by
             bound.iter().any(|n| n == "x") && !bound.iter().any(|n| n == "g"),
             "{bound:?}"
         );
+        // An anonymous instance binder, and a literal inside a binder's type, bind nothing.
+        let bound =
+            binders("theorem target [Fintype α] (h : s = {a}) (k : l = [b]) : True := trivial");
+        assert!(
+            bound.iter().any(|n| n == "h")
+                && bound.iter().any(|n| n == "k")
+                && !bound
+                    .iter()
+                    .any(|n| matches!(n.as_str(), "Fintype" | "α" | "a" | "b")),
+            "{bound:?}"
+        );
     }
 
     #[test]
@@ -3216,10 +3260,41 @@ theorem good : True := by
                 "target",
                 "theorem ux : True := trivial",
             ),
+            // The same through an `export` alias: `Op.ux` is `A.ux`.
+            (
+                "namespace A\ntheorem ux : True := trivial\nend A\nnamespace Op\nexport A (ux)\nend Op\nopen Op hiding ux in\ntheorem target : True := trivial\n".to_string(),
+                "target",
+                "theorem ux : True := trivial",
+            ),
+            // An `open ... in` before `mutual` opens for the block's declarations.
+            (
+                format!("{fallback}namespace Foo\ndef y : Nat := 0\ntheorem y.bar : True := sorry\nend Foo\nopen Foo in\nmutual\ntheorem a : True := y.bar\ntheorem b : True := trivial\nend\ntheorem target : True := a\n"),
+                "target",
+                "theorem y.bar : True := sorry",
+            ),
         ] {
             let cone = cone_of(&src, decl);
             assert!(cone.contains(kept), "{decl} keeps `{kept}`:\n{src}---\n{cone}");
         }
+        // The block behind `open Foo in` is still split: `a` is kept with the prefix, the
+        // sorry'd `b` is not.
+        let cone = cone_of(
+            "namespace Foo\ntheorem helper : True := trivial\nend Foo\nopen Foo in\nmutual\ntheorem a : True := helper\ntheorem b : True := sorry\nend\ntheorem target : True := a\n",
+            "target",
+        );
+        assert!(
+            cone.contains("open Foo in\nmutual\ntheorem a") && !cone.contains("sorry"),
+            "{cone}"
+        );
+        // `n.casesOn` on a `Nat` keeps no inductive of the file for its generated `casesOn`.
+        let cone = cone_of(
+            "def bad : Nat := sorry\ninductive T where\n  | mk (f : Fin (bad + 1))\ntheorem target (n : Nat) : n = n := n.casesOn rfl (fun _ => rfl)\n",
+            "target",
+        );
+        assert!(
+            !cone.contains("inductive T") && !cone.contains("sorry"),
+            "{cone}"
+        );
         // `open Outer in #check ...` opens `Outer` for the `#check` alone, so the target's `ux`
         // is the root one; and a dropped declaration takes its `open B in` with it.
         let cone = cone_of(
@@ -3291,6 +3366,47 @@ theorem good : True := by
     }
 
     #[test]
+    fn test_cone_separate_opens_stay_bounded() {
+        // Each `open N` may also open `M.N` for an earlier `open M`, so with namespaces from
+        // imports unknown, k separate `open`s of names the file declares nothing in could
+        // give 2^k - 1 candidates. Only a namespace of the file's declarations can matter, so
+        // 20 of them build about as fast as 6. The 20 run in a thread, so a regression fails
+        // in 10 s instead of hanging.
+        fn build(opens: usize) -> std::time::Duration {
+            let mut src = String::from("namespace Op\ntheorem helper : True := trivial\nend Op\n");
+            for i in 0..opens {
+                src.push_str(&format!("open N{i}\n"));
+            }
+            src.push_str("open Op\ntheorem target : True := helper\n");
+            let split = split_lean_source(&src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")
+                .unwrap()
+                .unwrap();
+            let started = Instant::now();
+            let cone = build_decl_cone(&src, &split.shards[idx]);
+            let elapsed = started.elapsed();
+            assert!(
+                cone.source.contains("theorem helper : True := trivial"),
+                "{}",
+                cone.source
+            );
+            elapsed
+        }
+        let few = build(6);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(build(20));
+        });
+        let more = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("20 separate `open`s did not build a cone with `helper` in 10 s");
+        assert!(
+            more < few * 20 + std::time::Duration::from_millis(200),
+            "6 opens: {few:?}, 20 opens: {more:?}"
+        );
+    }
+
+    #[test]
     fn test_cone_reads_open_export_and_members() {
         let as_written = |name: &str| vec![splitter::canonicalize_lean_name(name)];
         let scope = ConeScope::default();
@@ -3304,6 +3420,27 @@ theorem good : True := by
             id: id.to_string(),
             scope: ConeScope::default(),
         };
+        // An `open` already in force adds nothing; one that hides a name, or an alias, does.
+        let mut opens = vec![(0, namespace("Op.", &[]))];
+        cone_add_opens(
+            &mut opens,
+            vec![
+                namespace("Op.", &[]),
+                namespace("Op.", &["ux"]),
+                alias("ux", "ux"),
+                alias("ux", "ux"),
+            ],
+            1,
+        );
+        assert_eq!(
+            opens,
+            vec![
+                (0, namespace("Op.", &[])),
+                (1, namespace("Op.", &["ux"])),
+                (1, alias("ux", "ux")),
+                (1, alias("ux", "ux")),
+            ]
+        );
         assert_eq!(
             cone_parse_open("scoped Classical", &scope, as_written),
             Some(vec![])
@@ -4229,19 +4366,22 @@ fn cone_segment_commands<'a>(
     spans
 }
 
+/// A `mutual` block's header (through the `mutual` line, with any `... in` prefixes before
+/// it, as in `open Ns in mutual ... end`), its commands, and its `end` line.
 fn cone_split_mutual_subspans<'a>(
     span: &ConeTopSpan<'a>,
 ) -> Option<(&'a str, Vec<ConeTopSpan<'a>>, &'a str)> {
-    let trimmed_clean = span.clean_text.trim_start();
-    if !cone_starts_command(trimmed_clean, "mutual") {
-        return None;
-    }
     let orig = span.orig_text;
     let clean = span.clean_text;
     if orig.len() != clean.len() {
         return None;
     }
-    let first_nl = orig.find('\n')?;
+    let after_prefixes = splitter::strip_leading_in_command_prefixes(clean);
+    if !cone_starts_command(after_prefixes, "mutual") {
+        return None;
+    }
+    let mutual_at = clean.len() - after_prefixes.len();
+    let first_nl = mutual_at + orig[mutual_at..].find('\n')?;
     let trimmed_end_len = clean.trim_end().len();
     if trimmed_end_len <= first_nl {
         return None;
@@ -4272,10 +4412,12 @@ fn cone_split_mutual_subspans<'a>(
                 .min(lc.len() - lc.trim_start().len())
         })
         .min()?;
+    // The body starts on the line after the header, which spans more than one line when
+    // `... in` prefixes stand on lines of their own.
     let inner = cone_segment_commands(
         body_orig,
         body_clean,
-        span.start_line + 1,
+        span.start_line + header_orig.matches('\n').count() + 1,
         false,
         Some(min_indent),
     );
@@ -4881,7 +5023,9 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
         bind(name);
     }
     // A group `(a b : T)`, `{a : T}`, `[inst : C]` or `⦃a : T⦄` anywhere, `{x // p}` and
-    // `{x | p}`, and an unannotated group `(t)` or `{t}` before the top-level `:` or `:=`.
+    // `{x | p}`, and an unannotated binder group `(t)`, `{t}` or `⦃t⦄` of the signature, before
+    // its `:` or `:=` and outside every bracket; an anonymous instance binder `[C α]` binds no
+    // name, and `{a}` or `[a]` inside a term is a literal.
     for (idx, &(token, start, _, d)) in tokens.iter().enumerate() {
         if !matches!(token, "(" | "{" | "[" | "⦃") {
             continue;
@@ -4898,7 +5042,10 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
         };
         let annotated = matches!(after, ":" | "|")
             || (after == "/" && tokens.get(end + 1).is_some_and(|t| t.0 == "/"));
-        let unannotated = matches!(after, ")" | "}" | "]" | "⦄") && start < signature_end;
+        let unannotated = matches!(token, "(" | "{" | "⦃")
+            && d == 0
+            && matches!(after, ")" | "}" | "⦄")
+            && start < signature_end;
         if annotated || unannotated {
             for &(name, ..) in &tokens[idx + 1..end] {
                 if name != "_" {
@@ -5088,6 +5235,19 @@ fn cone_open_requires(open: &ConeOpen) -> Option<(Vec<String>, Vec<String>)> {
         )),
         ConeOpen::Alias { namespaces, id, .. } => Some((namespaces.clone(), vec![id.clone()])),
         ConeOpen::Namespace { .. } => None,
+    }
+}
+
+/// Add the `open`s a command parsed to those in force, at `depth`. A namespace `open` that is
+/// already in force adds nothing: the one there is at `depth` or outside it, so it lasts as
+/// long, and repeating an `open` does not grow the list.
+fn cone_add_opens(opens: &mut Vec<(usize, ConeOpen)>, parsed: Vec<ConeOpen>, depth: usize) {
+    for open in parsed {
+        if matches!(open, ConeOpen::Namespace { .. }) && opens.iter().any(|(_, held)| *held == open)
+        {
+            continue;
+        }
+        opens.push((depth, open));
     }
 }
 
@@ -5410,6 +5570,28 @@ fn cone_atomic_ident(text: &str) -> Option<(String, &str)> {
     cone_take_leading_ident(text)
         .filter(|(name, _)| splitter::split_lean_name_components(name).len() == 1)
         .map(|(name, rest)| (splitter::canonicalize_lean_name(name), rest))
+}
+
+/// Whether a member that `cone_decl_members` reads (the name after the type's) is one of the
+/// auxiliary declarations Lean generates: `rec`, `casesOn`, `recOn`, `noConfusion`,
+/// `noConfusionType`, `ctorIdx`, `below` and `brecOn`, and a constructor's `inj`, `injEq`,
+/// `noConfusion` and `sizeOf_spec`.
+fn cone_is_generated_aux(member: &str) -> bool {
+    match splitter::split_lean_name_components(member).as_slice() {
+        [aux] => matches!(
+            *aux,
+            "rec"
+                | "casesOn"
+                | "recOn"
+                | "noConfusion"
+                | "noConfusionType"
+                | "ctorIdx"
+                | "below"
+                | "brecOn"
+        ),
+        [_, aux] => matches!(*aux, "inj" | "injEq" | "noConfusion" | "sizeOf_spec"),
+        _ => false,
+    }
 }
 
 /// The names an `inductive`, `structure` or `class` declares under its own name, each with
@@ -6055,7 +6237,13 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         /// The names the declaration binds as locals, with the section's `variable`s.
         binders: Vec<String>,
         names: Vec<String>,
+        /// The names field notation may reach: `names` without the auxiliary declarations
+        /// Lean generates, which exist whenever their type does.
+        field_names: Vec<String>,
         deps: Vec<String>,
+        /// What the `open`s in the command's `... in` prefixes require to exist (where, the
+        /// namespaces, the names), which the cone keeps with the declaration.
+        open_requires: Vec<(ConeScope, Vec<String>, Vec<String>)>,
         dot_fields: Vec<String>,
     }
 
@@ -6085,12 +6273,59 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
     let mut command_refs: Vec<(ConeScope, Vec<String>)> = Vec::new();
     let mut target_node_idx: Option<usize> = None;
     let mut target_top_idx: Option<usize> = None;
+    // `A.B` is a namespace once `A.B.x` is declared or `namespace A.B` is opened, and so is `A`.
+    let add_namespaces = |name: &str, namespaces: &mut HashSet<String>| {
+        let mut prefix = name;
+        while let Some((parent, _)) = prefix.rsplit_once('.') {
+            namespaces.insert(parent.to_string());
+            prefix = parent;
+        }
+    };
+    // Every namespace the file's declarations are in, read the way the pass below names them
+    // (their names and generated members, and `namespace` commands). A name does not depend on
+    // how `open`s resolve, so this comes first: an `open`ed namespace outside it prefixes no
+    // declaration of the file, so it cannot matter to the cone, and leaving it out keeps the
+    // `open`s from growing with every guess an earlier `open` adds.
+    let file_namespaces: HashSet<String> = {
+        let mut found = HashSet::new();
+        let mut stack: Vec<splitter::ScopeFrame> = Vec::new();
+        for (top_idx, span) in spans.iter().enumerate() {
+            // As below, a `mutual` block leaves the scope as it was.
+            let mutual = cone_split_mutual_subspans(span);
+            let commands: Vec<&str> = match &mutual {
+                Some((_, inner, _)) => inner.iter().map(|sub| sub.clean_text).collect(),
+                None => vec![splitter::strip_leading_in_command_prefixes(span.clean_text)],
+            };
+            for command in commands {
+                if let Some((kw, raw_name)) = cone_classify_decl(command) {
+                    let qual_name = splitter::qualified_decl_name(&raw_name, &stack);
+                    add_namespaces(&qual_name, &mut found);
+                    for (member, _) in cone_decl_members(kw, command) {
+                        add_namespaces(&format!("{qual_name}.{member}"), &mut found);
+                    }
+                }
+            }
+            if mutual.is_some() {
+                continue;
+            }
+            splitter::update_scope_stack_with_idx(&mut stack, span.orig_text, top_idx);
+            if span.clean_text.trim_start().starts_with("namespace ") {
+                add_namespaces(
+                    &format!("{}.", splitter::qualified_decl_name("", &stack)),
+                    &mut found,
+                );
+            }
+        }
+        found
+    };
     // Lean's `resolveNamespace`: `name` in the innermost enclosing namespace (the root last)
     // where it names a namespace, and under each `open`ed namespace where it names one. A
     // namespace that exists only in imports is unknown here, so every candidate that may be
     // one counts: each enclosing level from the innermost out, up to the first the file makes
     // a namespace, and each `open`ed one. Opening more namespaces than Lean does only keeps
-    // more declarations. `_root_.` names the root.
+    // more declarations. An `open`ed one joined with the name is left out unless it is a
+    // namespace of the file's declarations: nothing of the file is in it, and kept, the joins
+    // of joins would double with every `open`. `_root_.` names the root.
     let resolve_namespace = |name: &str,
                              stack: &[splitter::ScopeFrame],
                              namespaces: &HashSet<String>,
@@ -6120,7 +6355,10 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         for (_, open) in opens {
             if let ConeOpen::Namespace { prefix, hiding } = open {
                 let candidate = format!("{prefix}{name}");
-                if hiding.is_empty() && !found.contains(&candidate) {
+                if hiding.is_empty()
+                    && file_namespaces.contains(&candidate)
+                    && !found.contains(&candidate)
+                {
                     found.push(candidate);
                 }
             }
@@ -6136,7 +6374,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                               opens: &Rc<Vec<ConeOpen>>,
                               variables: &[(usize, String)],
                               variable_deps: &[(usize, Vec<String>)],
-                              extra_deps: &[String],
+                              open_requires: &[(ConeScope, Vec<String>, Vec<String>)],
                               nodes: &mut Vec<DeclNode>,
                               target_node_idx: &mut Option<usize>,
                               target_top_idx: &mut Option<usize>| {
@@ -6195,15 +6433,12 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 binders.push(variable.clone());
             }
         }
-        // A section `variable` the declaration may use brings what its binder names, and the
-        // command's `... in` prefixes what they name.
-        for dep in variable_deps
-            .iter()
-            .flat_map(|(_, deps)| deps)
-            .chain(extra_deps)
-        {
-            if !tokens.contains(dep) {
-                tokens.push(dep.clone());
+        // A section `variable` the declaration may use brings what its binder names.
+        for (_, deps) in variable_deps {
+            for dep in deps {
+                if !tokens.contains(dep) {
+                    tokens.push(dep.clone());
+                }
             }
         }
         let header = if attachment {
@@ -6370,43 +6605,104 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             },
             scope,
             binders,
+            field_names: names
+                .iter()
+                .filter(|name| {
+                    name.strip_prefix(qual_name.as_str())
+                        .and_then(|member| member.strip_prefix('.'))
+                        .is_none_or(|member| !cone_is_generated_aux(member))
+                })
+                .cloned()
+                .collect(),
             names,
             deps: tokens,
+            open_requires: open_requires.to_vec(),
             dot_fields: cone_dot_field_names(sub_span.clean_text),
         });
     };
 
-    // `A.B` is a namespace once `A.B.x` is declared or `namespace A.B` is opened, and so is `A`.
-    let add_namespaces = |name: &str, namespaces: &mut HashSet<String>| {
-        let mut prefix = name;
-        while let Some((parent, _)) = prefix.rsplit_once('.') {
-            namespaces.insert(parent.to_string());
-            prefix = parent;
-        }
-    };
     let scope_at =
         |top_idx: usize, stack: &[splitter::ScopeFrame], opens: &Rc<Vec<ConeOpen>>| ConeScope {
             at: top_idx,
             prefixes: cone_scope_prefixes(&splitter::qualified_decl_name("", stack), &[]),
             opens: Rc::clone(opens),
         };
+    // The `... in` prefixes of a command or a `mutual` block (`open Op in`, `variable (x : T) in`),
+    // which Lean expands to a section around it, so they apply to it alone: the `open`s and
+    // `variable`s in force for it, from `local` on, and what its `open`s require to exist (the
+    // names they hide, rename or name), which the cone keeps with what it declares.
+    let read_prefixes = |prefixes: &[String],
+                         top_idx: usize,
+                         stack: &[splitter::ScopeFrame],
+                         namespaces: &HashSet<String>,
+                         mut local: PrefixScope,
+                         unreadable_open: &mut Option<usize>| {
+        let depth = stack.len() + 1;
+        let mut requires: Vec<(ConeScope, Vec<String>, Vec<String>)> = Vec::new();
+        for prefix in prefixes {
+            if let Some(rest) = prefix.strip_prefix("open ") {
+                let scope = scope_at(top_idx, stack, &local.now);
+                let parsed = cone_parse_open(rest, &scope, |name| {
+                    resolve_namespace(name, stack, namespaces, &local.opens)
+                });
+                match parsed {
+                    Some(parsed) => {
+                        requires.extend(
+                            parsed
+                                .iter()
+                                .filter_map(cone_open_requires)
+                                .map(|(ns, ids)| (scope.clone(), ns, ids)),
+                        );
+                        cone_add_opens(&mut local.opens, parsed, depth);
+                        local.now = snapshot(&local.opens);
+                    }
+                    None => {
+                        unreadable_open.get_or_insert(top_idx);
+                    }
+                }
+            } else if let Some(rest) = cone_variable_binders(prefix) {
+                let rest = rest.trim_end();
+                let rest = rest.strip_suffix("in").unwrap_or(rest);
+                let (deps, names) = cone_dependency_tokens(&format!("example {rest} : True"));
+                local
+                    .variables
+                    .extend(names.into_iter().map(|name| (depth, name)));
+                local.variable_deps.push((depth, deps));
+            }
+            // `set_option`, `universe`, `include` and `omit` name options, universes and
+            // variables, no declaration.
+        }
+        (local, requires)
+    };
     for (top_idx, span) in spans.iter().enumerate() {
         let registered = nodes.len();
         if let Some((hdr, inner, ftr)) = cone_split_mutual_subspans(span) {
             let implicit_namespace = cone_mutual_implicit_namespace(&inner);
-            // The block's `open` and `variable` commands, which Lean moves into a `section`
-            // around the block (`expandMutualPreamble`), apply to its declarations only.
+            // The block's `... in` prefixes apply to it, and so do its own `open` and `variable`
+            // commands, which Lean moves into a `section` around the block
+            // (`expandMutualPreamble`); all of them end with the block.
+            let (_, prefixes) =
+                splitter::strip_leading_in_command_prefixes_with_list(span.clean_text);
+            let (mut block, requires) = read_prefixes(
+                &prefixes,
+                top_idx,
+                &scope_stack,
+                &namespaces,
+                PrefixScope {
+                    opens: opens.clone(),
+                    now: Rc::clone(&opens_now),
+                    variables: variables.clone(),
+                    variable_deps: variable_deps.clone(),
+                },
+                &mut unreadable_open,
+            );
             let depth = scope_stack.len() + 1;
-            let mut block_opens = opens.clone();
-            let mut block_now = Rc::clone(&opens_now);
-            let mut block_variables = variables.clone();
-            let mut block_variable_deps = variable_deps.clone();
             for (s_idx, sub) in inner.iter().enumerate() {
                 let sub_command = sub.clean_text.trim_start();
                 if let Some(rest) = sub_command.strip_prefix("open ") {
-                    let scope = scope_at(top_idx, &scope_stack, &block_now);
+                    let scope = scope_at(top_idx, &scope_stack, &block.now);
                     let parsed = cone_parse_open(rest, &scope, |name| {
-                        resolve_namespace(name, &scope_stack, &namespaces, &block_opens)
+                        resolve_namespace(name, &scope_stack, &namespaces, &block.opens)
                     });
                     match parsed {
                         Some(parsed) => {
@@ -6416,8 +6712,8 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                                     .filter_map(cone_open_requires)
                                     .map(|(ns, ids)| (scope.clone(), ns, ids)),
                             );
-                            block_opens.extend(parsed.into_iter().map(|open| (depth, open)));
-                            block_now = snapshot(&block_opens);
+                            cone_add_opens(&mut block.opens, parsed, depth);
+                            block.now = snapshot(&block.opens);
                         }
                         None => {
                             unreadable_open.get_or_insert(top_idx);
@@ -6427,8 +6723,10 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 }
                 if let Some(rest) = cone_variable_binders(sub_command) {
                     let (deps, names) = cone_dependency_tokens(&format!("example {rest} : True"));
-                    block_variables.extend(names.into_iter().map(|name| (depth, name)));
-                    block_variable_deps.push((depth, deps));
+                    block
+                        .variables
+                        .extend(names.into_iter().map(|name| (depth, name)));
+                    block.variable_deps.push((depth, deps));
                     continue;
                 }
                 register_decl_span(
@@ -6437,14 +6735,17 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                     Some(s_idx),
                     &scope_stack,
                     &implicit_namespace,
-                    &block_now,
-                    &block_variables,
-                    &block_variable_deps,
-                    &[],
+                    &block.now,
+                    &block.variables,
+                    &block.variable_deps,
+                    &requires,
                     &mut nodes,
                     &mut target_node_idx,
                     &mut target_top_idx,
                 );
+            }
+            if nodes.len() == registered {
+                open_names.extend(requires);
             }
             mutual_map.insert(top_idx, (hdr, inner, ftr));
         } else {
@@ -6453,56 +6754,23 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             let (inner_clean, prefixes) =
                 splitter::strip_leading_in_command_prefixes_with_list(span.clean_text);
             let mut prefixed: Option<PrefixScope> = None;
-            let mut prefix_deps: Vec<String> = Vec::new();
             let mut prefix_requires: Vec<(ConeScope, Vec<String>, Vec<String>)> = Vec::new();
             if !prefixes.is_empty() {
-                let depth = scope_stack.len() + 1;
-                let mut local = PrefixScope {
-                    opens: opens.clone(),
-                    now: Rc::clone(&opens_now),
-                    variables: variables.clone(),
-                    variable_deps: variable_deps.clone(),
-                };
-                for prefix in &prefixes {
-                    if let Some(rest) = prefix.strip_prefix("open ") {
-                        let scope = scope_at(top_idx, &scope_stack, &local.now);
-                        let parsed = cone_parse_open(rest, &scope, |name| {
-                            resolve_namespace(name, &scope_stack, &namespaces, &local.opens)
-                        });
-                        match parsed {
-                            Some(parsed) => {
-                                for (ns, ids) in parsed.iter().filter_map(cone_open_requires) {
-                                    for (namespace, id) in
-                                        ns.iter().flat_map(|n| ids.iter().map(move |id| (n, id)))
-                                    {
-                                        prefix_deps.push(format!("_root_.{namespace}.{id}"));
-                                    }
-                                    prefix_requires.push((scope.clone(), ns, ids));
-                                }
-                                local
-                                    .opens
-                                    .extend(parsed.into_iter().map(|open| (depth, open)));
-                                local.now = snapshot(&local.opens);
-                            }
-                            None => {
-                                unreadable_open.get_or_insert(top_idx);
-                            }
-                        }
-                        prefix_deps.extend(cone_extract_ident_tokens(prefix));
-                    } else if let Some(rest) = cone_variable_binders(prefix) {
-                        let rest = rest.trim_end();
-                        let rest = rest.strip_suffix("in").unwrap_or(rest);
-                        let (deps, names) =
-                            cone_dependency_tokens(&format!("example {rest} : True"));
-                        local
-                            .variables
-                            .extend(names.into_iter().map(|name| (depth, name)));
-                        local.variable_deps.push((depth, deps));
-                    }
-                    // `set_option`, `universe`, `include` and `omit` name options, universes
-                    // and variables, no declaration.
-                }
+                let (local, requires) = read_prefixes(
+                    &prefixes,
+                    top_idx,
+                    &scope_stack,
+                    &namespaces,
+                    PrefixScope {
+                        opens: opens.clone(),
+                        now: Rc::clone(&opens_now),
+                        variables: variables.clone(),
+                        variable_deps: variable_deps.clone(),
+                    },
+                    &mut unreadable_open,
+                );
                 prefixed = Some(local);
+                prefix_requires = requires;
             }
             let inner_span = ConeTopSpan {
                 clean_text: inner_clean,
@@ -6525,7 +6793,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 &cmd_now,
                 cmd_variables,
                 cmd_variable_deps,
-                &prefix_deps,
+                &prefix_requires,
                 &mut nodes,
                 &mut target_node_idx,
                 &mut target_top_idx,
@@ -6569,7 +6837,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                                 .map(|(ns, ids)| (scope.clone(), ns, ids)),
                         );
                         if prefixed.is_none() {
-                            opens.extend(parsed.into_iter().map(|open| (depth, open)));
+                            cone_add_opens(&mut opens, parsed, depth);
                             opens_now = snapshot(&opens);
                         }
                     }
@@ -6766,12 +7034,23 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         }
         expanded
     };
+    // What a declaration names, and what the `open`s in its `... in` prefixes require, read as
+    // the `open`s kept for the whole file are (`resolveNameUsingNamespaces`, aliases included).
     let dependencies: Vec<Vec<usize>> = nodes
         .iter()
         .map(|node| {
+            let required = node
+                .open_requires
+                .iter()
+                .flat_map(|(scope, namespaces, ids)| {
+                    ids.iter()
+                        .flat_map(|id| lookup.in_namespaces(namespaces, id, scope))
+                        .map(|(i, _)| i)
+                });
             node.deps
                 .iter()
                 .flat_map(|dep| resolve(node, dep))
+                .chain(required)
                 .collect()
         })
         .collect();
@@ -6833,7 +7112,10 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         refs
     };
     let field_refs: Vec<ConeFieldRefs> = nodes.iter().map(field_refs_of).collect();
-    let names: Vec<&[String]> = nodes.iter().map(|node| node.names.as_slice()).collect();
+    let names: Vec<&[String]> = nodes
+        .iter()
+        .map(|node| node.field_names.as_slice())
+        .collect();
     let tops: Vec<usize> = nodes.iter().map(|node| node.top_idx).collect();
     let dirty = |sub: &ConeTopSpan<'_>| splitter::audit_hygiene(sub.clean_text).has_sorry;
     // The cone keeps every `open` before the target, so it keeps what they name.
