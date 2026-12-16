@@ -2337,6 +2337,20 @@ end Good
                 "structure W where\n  n : Nat\ntheorem W.bar (_ : W) : True := trivial\ndef y : W := ⟨0⟩\nnamespace A\ntheorem other : True := trivial\nend A\nnamespace Op\ndef y : Nat := 0\ntheorem y.bar : True := sorry\nend Op\nopen A in open Op in\ntheorem target : True := y.bar\n",
                 "target",
             ),
+            // A `mutual` block with a `set_option` still gets `namespace Foo`, and its `open`
+            // and `variable` apply to its declarations.
+            (
+                "theorem helper : 1 = 1 := rfl\ntheorem Foo.helper : 1 = 1 := sorry\nmutual\nset_option maxHeartbeats 400000\ntheorem Foo.a : 1 = 1 := helper\ntheorem Foo.b : 1 = 1 := rfl\nend\n",
+                "Foo.a",
+            ),
+            (
+                "structure W where\n  n : Nat\ntheorem W.foo (_ : W) : True := trivial\ndef x : W := ⟨0⟩\nnamespace Op\ndef x : Nat := 0\ntheorem x.foo : True := sorry\nend Op\nmutual\nopen Op\ntheorem a : True := x.foo\ntheorem b : True := trivial\nend\n",
+                "a",
+            ),
+            (
+                "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := sorry\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\nmutual\nvariable (t : T)\ntheorem a (_ : t = t) : True ∧ True := ⟨t.foo, S.foo t⟩\ntheorem b : True := trivial\nend\n",
+                "a",
+            ),
         ];
         // Every case runs, and the test reports each one that fails.
         let mut failures = Vec::new();
@@ -3173,6 +3187,23 @@ theorem good : True := by
                 "target",
                 "theorem y.bar : True := sorry",
             ),
+            // A `mutual` block's `set_option` does not keep Lean from adding `namespace Foo`,
+            // and its `open` and `variable` apply to the block's declarations.
+            (
+                "theorem helper : 1 = 1 := rfl\ntheorem Foo.helper : 1 = 1 := sorry\nmutual\nset_option maxHeartbeats 400000\ntheorem Foo.a : 1 = 1 := helper\ntheorem Foo.b : 1 = 1 := rfl\nend\n".to_string(),
+                "Foo.a",
+                "theorem Foo.helper : 1 = 1 := sorry",
+            ),
+            (
+                "structure W where\n  n : Nat\ntheorem W.foo (w : W) : True := trivial\ndef x : W := ⟨0⟩\nnamespace Op\ndef x : Nat := 0\ntheorem x.foo : True := sorry\nend Op\nmutual\nopen Op\ntheorem a : True := x.foo\ntheorem b : True := trivial\nend\n".to_string(),
+                "a",
+                "theorem x.foo : True := sorry",
+            ),
+            (
+                "structure S where\n  n : Nat\ntheorem S.foo (s : S) : True := trivial\ndef T := S\ntheorem T.foo (t : T) : True := sorry\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\nmutual\nvariable (t : T)\ntheorem a (h : t = t) : True ∧ True := ⟨t.foo, S.foo t⟩\ntheorem b : True := trivial\nend\n".to_string(),
+                "a",
+                "theorem T.foo (t : T) : True := sorry",
+            ),
             // A `variable` behind `in` binds `t` for its command; an `open ... hiding ux in`
             // needs the `Op.ux` it hides.
             (
@@ -3201,6 +3232,15 @@ theorem good : True := by
             "target",
         );
         assert!(!cone.contains("open B in"), "{cone}");
+        // A `#check` in a `mutual` block's preamble is left out, as one at the top level is.
+        let cone = cone_of(
+            "theorem helper : True := sorry\nmutual\n#check helper\ntheorem a : True := trivial\ntheorem b : True := trivial\nend\n",
+            "a",
+        );
+        assert!(
+            !cone.contains("#check") && !cone.contains("sorry"),
+            "{cone}"
+        );
         let src = "open B in\ntheorem unused : True := helper\ntheorem other : True := trivial\n";
         let spans = cone_segment_commands(src, src, 1, true, None);
         assert_eq!(
@@ -4503,12 +4543,17 @@ fn cone_decl_implicit_namespace(clean_cmd: &str) -> Vec<String> {
 }
 
 /// The namespace Lean adds around a `mutual` block: the common prefix of its declarations'
-/// namespaces when every one of them is expanded (`expandMutualNamespace`), else none.
+/// namespaces when every one of them is expanded (`expandMutualNamespace`), else none. The
+/// block's other commands (`set_option`, `open`, `variable`) are its preamble, which Lean
+/// moves out of the block first (`expandMutualPreamble`), so they do not count.
 fn cone_mutual_implicit_namespace<'s, 'a: 's>(
     subs: impl IntoIterator<Item = &'s ConeTopSpan<'a>>,
 ) -> Vec<String> {
     let mut common: Option<Vec<String>> = None;
-    for sub in subs {
+    for sub in subs
+        .into_iter()
+        .filter(|sub| cone_classify_decl(sub.clean_text).is_some())
+    {
         let namespace = cone_decl_implicit_namespace(sub.clean_text);
         if namespace.is_empty() {
             return Vec::new();
@@ -6349,16 +6394,52 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         let registered = nodes.len();
         if let Some((hdr, inner, ftr)) = cone_split_mutual_subspans(span) {
             let implicit_namespace = cone_mutual_implicit_namespace(&inner);
+            // The block's `open` and `variable` commands, which Lean moves into a `section`
+            // around the block (`expandMutualPreamble`), apply to its declarations only.
+            let depth = scope_stack.len() + 1;
+            let mut block_opens = opens.clone();
+            let mut block_now = Rc::clone(&opens_now);
+            let mut block_variables = variables.clone();
+            let mut block_variable_deps = variable_deps.clone();
             for (s_idx, sub) in inner.iter().enumerate() {
+                let sub_command = sub.clean_text.trim_start();
+                if let Some(rest) = sub_command.strip_prefix("open ") {
+                    let scope = scope_at(top_idx, &scope_stack, &block_now);
+                    let parsed = cone_parse_open(rest, &scope, |name| {
+                        resolve_namespace(name, &scope_stack, &namespaces, &block_opens)
+                    });
+                    match parsed {
+                        Some(parsed) => {
+                            open_names.extend(
+                                parsed
+                                    .iter()
+                                    .filter_map(cone_open_requires)
+                                    .map(|(ns, ids)| (scope.clone(), ns, ids)),
+                            );
+                            block_opens.extend(parsed.into_iter().map(|open| (depth, open)));
+                            block_now = snapshot(&block_opens);
+                        }
+                        None => {
+                            unreadable_open.get_or_insert(top_idx);
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = cone_variable_binders(sub_command) {
+                    let (deps, names) = cone_dependency_tokens(&format!("example {rest} : True"));
+                    block_variables.extend(names.into_iter().map(|name| (depth, name)));
+                    block_variable_deps.push((depth, deps));
+                    continue;
+                }
                 register_decl_span(
                     sub,
                     top_idx,
                     Some(s_idx),
                     &scope_stack,
                     &implicit_namespace,
-                    &opens_now,
-                    &variables,
-                    &variable_deps,
+                    &block_now,
+                    &block_variables,
+                    &block_variable_deps,
                     &[],
                     &mut nodes,
                     &mut target_node_idx,
@@ -6974,9 +7055,13 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             let sub_map = mutual_decls_by_top.get(&top_idx);
             let mut kept_subs: Vec<&ConeTopSpan<'_>> = Vec::new();
             for (s_idx, sub) in inner.iter().enumerate() {
+                // A `#check` in the block's preamble is left out as one at the top level is.
                 let keep_sub = match sub_map.and_then(|m| m.get(&s_idx)) {
                     Some(&n_idx) => needed[n_idx],
-                    None => !splitter::audit_hygiene(sub.clean_text).has_sorry,
+                    None => {
+                        !splitter::audit_hygiene(sub.clean_text).has_sorry
+                            && !cone_query_command(sub.clean_text)
+                    }
                 };
                 if keep_sub {
                     kept_subs.push(sub);
