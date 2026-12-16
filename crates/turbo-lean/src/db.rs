@@ -79,6 +79,14 @@ fn read_worktree_trace(root: &File, path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn verify_worktree_output_fd(root_fd: &File, root: &Path, out: &BlobEntry) -> Result<()> {
+    let ok = open_rel_parent_dir_nofollow(root_fd, &out.rel_path, false)
+        .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
+        .is_ok_and(|(mut f, m)| m.len() == out.size_bytes && verify_fd_digest(&mut f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok());
+    anyhow::ensure!(ok, "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first", root.join(&out.rel_path).display());
+    Ok(())
+}
+
 /// Reuse verified outputs without touching the worktree or the CAS. Validate the
 /// entire manifest before accepting a cache hit; an opt-out must not hide stale
 /// or missing artifacts behind a successful no-op restoration.
@@ -92,10 +100,7 @@ pub(crate) fn reuse_worktree_outputs(worktree_root: &Path, outputs: &[BlobEntry]
             Some(fd) => fd,
             None => root_fd.insert(open_dir_fd(&worktree_root.canonicalize().unwrap_or_else(|_| worktree_root.to_path_buf()), true)?),
         };
-        let ok = open_rel_parent_dir_nofollow(rfd, &out.rel_path, false)
-            .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
-            .is_ok_and(|(mut f, m)| m.len() == out.size_bytes && verify_fd_digest(&mut f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok());
-        anyhow::ensure!(ok, "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first", worktree_root.join(&out.rel_path).display());
+        verify_worktree_output_fd(rfd, worktree_root, out)?;
     }
     Ok(0)
 }
@@ -3850,14 +3855,15 @@ impl TurboStore {
                     || s.dev() != dm.dev())
             } else { false }
         };
-        let mut reqs = Vec::with_capacity(outputs.len());
-        let mut existing = Vec::new();
+        let sub_opted_out = |p: &Path| crate::lake_build::worktree_auto_link_disabled(p.ancestors().find(|a| a.is_dir()).unwrap_or(&canon_root));
+        let (mut reqs, mut existing, mut opted_out) = (Vec::with_capacity(outputs.len()), Vec::new(), Vec::new());
         let mut out_by_dest: std::collections::HashMap<&str, (&BlobEntry, PathBuf, bool, bool)> =
             std::collections::HashMap::with_capacity(outputs.len());
         for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
             let safe = is_safe_rel_path(&out.rel_path);
             let rel_p = Path::new(&out.rel_path);
             let dst = if safe { canon_root.join(rel_p) } else { PathBuf::new() };
+            if safe && sub_opted_out(dst.parent().unwrap_or(&canon_root)) { opted_out.push(out); continue; }
             let is_exe_bin = safe && (matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
                 || is_lake_build_bin_executable_path(rel_p));
             let dst_in_lake_build = safe && is_detached_worktree_rel_path(rel_p, is_exe_bin);
@@ -3893,6 +3899,7 @@ impl TurboStore {
             out_by_dest.insert(out.rel_path.as_str(), (out, dst, is_exe_bin, dst_in_lake_build));
         }
         let plan = propose_verified_plan(&HardlinkAndSkipVerifiedPlanner, &reqs, &existing)?;
+        for out in opted_out { verify_worktree_output_fd(&root_fd, &canon_root, out)?; }
 
         #[cfg(test)]
         if let Some(hook) = BEFORE_MATERIALIZE_PLAN_EXEC_HOOK.with(|h| h.borrow().clone()) {
@@ -3946,6 +3953,7 @@ impl TurboStore {
             .collect();
         for out in outputs {
             let Some((prefix, rel_no_ext)) = trace_module(&out.rel_path) else { continue };
+            if sub_opted_out(&canon_root.join(prefix)) { continue; }
             let unlink_rel = |rel: &str| {
                 ignore_missing(open_rel_parent_dir_nofollow(&root_fd, rel, false)
                     .and_then(|(dir, leaf)| unlinkat_in_dir(&dir, &leaf)))
