@@ -13274,7 +13274,7 @@ pub(crate) fn strip_leading_in_command_prefixes(s: &str) -> &str {
     strip_leading_in_command_prefixes_with_list(s).0
 }
 
-fn strip_leading_in_command_prefixes_with_list(s: &str) -> (&str, Vec<String>) {
+pub(crate) fn strip_leading_in_command_prefixes_with_list(s: &str) -> (&str, Vec<String>) {
     let mut rest = s.trim_start();
     let mut prefixes = Vec::new();
     loop {
