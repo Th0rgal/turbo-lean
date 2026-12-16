@@ -10601,6 +10601,1155 @@ mod tests {
         Ok(())
     }
 
+    /// The DAG verifier (`are_dag_modules_fresh_by_lake_trace`, through
+    /// `find_dirty_modules_in_otherwise_fresh_dag`) and the warm probe
+    /// (`probe_warm_on_disk_module_candidate`) never match a library candidate whose
+    /// `target_needs` is non-empty, so a package-qualified entry (`@helper/helper-tool`) never
+    /// matches there either: traces that every verifier accepts for the library without the entry
+    /// are refused once it is recorded, for a `depHash`-only and a full trace alike. This fixture
+    /// is a root library, which the pinned-package trust never covers; the clean, git-pinned
+    /// dependency case is `test_package_qualified_needs_never_take_the_pinned_package_trust`.
+    #[test]
+    fn package_qualified_target_needs_never_match_dag_verifier_or_warm_probe() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_qualified_target_needs_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp)?;
+        let mod_name = "Slides";
+        let src_path = tmp.join("Slides.lean");
+        let src_raw = "prelude\ndef slides : Nat := 1\n";
+        fs::write(&src_path, src_raw)?;
+        let fake_githash = "0123456789abcdef0123456789abcdef01234567";
+        let plain = make_test_lean_lib(mod_name, vec![GlobSpec::One(mod_name.to_string())], vec![]);
+        let mut qualified = plain.clone();
+        qualified.target_needs = vec!["@helper/helper-tool".to_string()];
+        let build_cfg = |lib: LeanLibConfig| ProjectConfig {
+            toolchain: "leanprover/lean4:v4.31.0".to_string(),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            lean_githash: fake_githash.to_string(),
+            toolchain_lib_lean: tmp.join("tc_lib_lean"),
+            toolchain_lib: tmp.join("tc_lib"),
+            root_pkg: make_test_pkg(tmp.clone(), vec![lib], Vec::new()),
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "canon_test".to_string(),
+            is_untrusted: false,
+        };
+        let cfg_plain = build_cfg(plain);
+        let cfg_qualified = build_cfg(qualified);
+        let spec = resolve_module_in_package(&cfg_plain.root_pkg, true, mod_name)
+            .expect("Slides must resolve");
+        let inputs = build_expected_lake_module_inputs_value(
+            &cfg_plain,
+            &spec.pkg_root,
+            &spec.pkg_name,
+            &spec.pkg_base_name,
+            mod_name,
+            false,
+            mod_name,
+            false,
+            None,
+            &LeanOptionsMap::new(),
+            &[],
+            &src_path,
+            lake_hash_text(src_raw),
+            Vec::new(),
+            &[],
+        )
+        .expect("expected inputs");
+        let dag = build_module_dag(&cfg_plain, &[mod_name.to_string()]).expect("build_module_dag");
+        for full_trace in [true, false] {
+            write_synthetic_lake_artifacts(
+                &spec_olean_path(&spec),
+                fake_githash,
+                inputs.clone(),
+                full_trace,
+            )?;
+            for (cfg, accepted) in [(&cfg_plain, true), (&cfg_qualified, false)] {
+                let label = format!("full_trace={full_trace}, accepted={accepted}");
+                let mut cache = LakeClosureCache {
+                    ignore_mtime_skew: true,
+                    post_lake_refresh: true,
+                    ..Default::default()
+                };
+                let mut visiting = HashSet::new();
+                assert_eq!(
+                    lake_closure_export_info(cfg, &spec, false, &mut cache, &mut visiting)
+                        .is_some(),
+                    accepted,
+                    "{label}"
+                );
+                assert_eq!(
+                    are_dag_modules_fresh_by_lake_trace(cfg, &dag),
+                    accepted,
+                    "{label}"
+                );
+                let ws_inputs = workspace_lake_inputs_digest(cfg)?;
+                let mut exp_memo = HashMap::new();
+                let mut probe_manifest_cache = HashMap::new();
+                let warm = probe_warm_on_disk_module_candidate(
+                    cfg,
+                    &dag,
+                    &dag.nodes[mod_name],
+                    true,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                    &[],
+                    &mut exp_memo,
+                    &mut probe_manifest_cache,
+                    Some(&ws_inputs),
+                );
+                assert_eq!(warm.is_some(), accepted, "{label}");
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// Package-qualified `target_needs` are followed through the package's own libraries and
+    /// executables: a target that reaches another package's target directly, through a sibling or
+    /// through an executable refuses the pinned trust as package-qualified; targets whose names
+    /// form a cycle, a target that needs itself included, refuse it as a cycle; a target needing
+    /// only siblings without such an entry takes it. Custom targets are not followed (what their
+    /// recipes fetch is not read).
+    #[test]
+    fn package_qualified_target_needs_are_followed_through_own_targets() {
+        let lib = |name: &str, target_needs: &[&str]| {
+            let mut l = make_test_lean_lib(name, vec![GlobSpec::One(name.to_string())], vec![]);
+            l.target_needs = target_needs.iter().map(|n| n.to_string()).collect();
+            l
+        };
+        let mut pkg = make_test_pkg(
+            PathBuf::from("/tmp/fake_target_needs_closure"),
+            vec![
+                lib("Base", &[]),
+                lib("Own", &["Base"]),
+                lib("Direct", &["@helper/tool"]),
+                lib("Through", &["Own", "Direct"]),
+                lib("ViaExe", &["tool"]),
+                lib("CycleA", &["CycleB"]),
+                lib("CycleB", &["CycleA"]),
+                lib("SelfNeed", &["SelfNeed"]),
+                lib("Custom", &["widgetJs"]),
+            ],
+            Vec::new(),
+        );
+        pkg.custom_targets = vec!["widgetJs".to_string()];
+        pkg.exes.push(LeanExeConfig {
+            name: "tool".to_string(),
+            exe_name: None,
+            src_dir: None,
+            root: "Main".to_string(),
+            support_interpreter: false,
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: LeanOptionsMap::new(),
+            platform_independent: None,
+            is_default_target: false,
+            needs: Vec::new(),
+            target_needs: vec!["@helper/+Gen:c".to_string()],
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+            unread_field: None,
+        });
+        use PinnedTrustRefusal::{Cycle, NotOwnTarget, PackageQualified};
+        let refusals = pinned_trust_refusals(&pkg);
+        let mut got: Vec<(&str, PinnedTrustRefusal)> =
+            refusals.iter().map(|(n, r)| (n.as_str(), *r)).collect();
+        got.sort_unstable_by_key(|&(n, _)| n);
+        assert_eq!(
+            got,
+            [
+                ("CycleA", Cycle),
+                ("CycleB", Cycle),
+                ("Direct", PackageQualified),
+                ("SelfNeed", Cycle),
+                ("Through", PackageQualified),
+                ("ViaExe", PackageQualified),
+                ("tool", PackageQualified),
+            ]
+        );
+        let needs = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        for (target_needs, refusal) in [
+            (needs(&[]), None),
+            (needs(&["Base"]), None),
+            (needs(&["Own", "widgetJs"]), None),
+            (needs(&["Through"]), Some(PackageQualified)),
+            (needs(&["@other/x"]), Some(PackageQualified)),
+            (needs(&["SelfNeed"]), Some(Cycle)),
+            (needs(&["Base", "helper/tool"]), Some(NotOwnTarget)),
+        ] {
+            assert_eq!(
+                target_needs_pinned_trust_refusal(&pkg, &refusals, &target_needs),
+                refusal,
+                "{target_needs:?}"
+            );
+        }
+    }
+
+    /// A `target_needs` entry that is not one of the package's own target names fails closed:
+    /// Lake resolves a `pkg/target` key written without `@` and a `+Module` key across the
+    /// workspace (another package's target or module), a facet or module key on one of the
+    /// package's own targets (`Base:static`, `+Base.Mod:c`) is not a target name, and an
+    /// undeclared name is nobody's own target, so each refuses the pinned trust, directly and
+    /// through a sibling, in the package's refusals and at the candidate that takes or refuses the
+    /// trust; a module facet of another package refuses it as package-qualified, and one of the
+    /// package's own `extern_lib`s (whose recipe is not read) as such. Each row is read on both
+    /// paths that classify an entry: the package's refusals, which classify each target's own
+    /// entries and those it reaches, and the candidate, which classifies the entries it needs; a
+    /// facet of a refusing target (`Through:static`) refuses on both. The package's own libraries
+    /// and custom targets still do not, and a needed library whose module cannot be read refuses it
+    /// as unread.
+    #[test]
+    fn unclassified_target_needs_entries_refuse_the_pinned_trust() {
+        let lib = |name: &str, target_needs: &[&str]| {
+            let mut l = make_test_lean_lib(name, vec![GlobSpec::One(name.to_string())], vec![]);
+            l.target_needs = target_needs.iter().map(|n| n.to_string()).collect();
+            l
+        };
+        let root = std::env::temp_dir().join(format!(
+            "turbo_unclassified_target_needs_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // Only `Base` has a source: the modules of `Unread` cannot be listed.
+        fs::write(root.join("Base.lean"), "prelude\n").unwrap();
+        let mut pkg = make_test_pkg(
+            root.clone(),
+            vec![
+                lib("Base", &[]),
+                lib("Slash", &["helper/tool"]),
+                lib("Plus", &["+Helper.Mod"]),
+                lib("Undeclared", &["missingTarget"]),
+                lib("Through", &["Slash"]),
+                lib("Own", &["Base", "widgetJs"]),
+                lib("OwnFacet", &["Base:static"]),
+                lib("OwnModuleFacet", &["+Base.Mod:c"]),
+                lib("OtherModule", &["+Other.Mod"]),
+                lib("QualifiedModuleFacet", &["@helper/+Gen:c"]),
+                lib("Unread", &[]),
+                lib("NeedsUnread", &["Unread"]),
+                lib("NeedsExtern", &["ext"]),
+                lib("ViaExtern", &["NeedsExtern"]),
+                lib("ThroughFacet", &["Through:static"]),
+                lib("ViaThroughFacet", &["ThroughFacet"]),
+            ],
+            Vec::new(),
+        );
+        pkg.custom_targets = vec!["widgetJs".to_string()];
+        pkg.extern_libs.push(ExternLibConfig {
+            name: "ext".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: None,
+        });
+        let refusals = pinned_trust_refusals(&pkg);
+        let cfg = ProjectConfig {
+            toolchain: "leanprover/lean4:v4.31.0".to_string(),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            lean_githash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            toolchain_lib_lean: root.join("tc_lib_lean"),
+            toolchain_lib: root.join("tc_lib"),
+            root_pkg: pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "canon_test".to_string(),
+            is_untrusted: false,
+        };
+        use PinnedTrustRefusal::{ExternLibRecipe, ImportsOutsidePackage, UnreadModules};
+        // `None`: the candidate has no `target_needs` (matched by hash); else what the pinned
+        // grant's read of the module's targets says.
+        type Read = Option<Result<(), PinnedTrustRefusal>>;
+        let not_own: Read = Some(Err(PinnedTrustRefusal::NotOwnTarget));
+        let qualified: Read = Some(Err(PinnedTrustRefusal::PackageQualified));
+        let (none, own): (Read, Read) = (None, Some(Ok(())));
+        let mut got = Vec::new();
+        let mut expected = Vec::new();
+        let rows: [(&str, Read); 16] = [
+            ("Base", none),
+            ("Slash", not_own),
+            ("Plus", not_own),
+            ("Undeclared", not_own),
+            ("Through", not_own),
+            ("Own", own),
+            ("OwnFacet", not_own),
+            ("OwnModuleFacet", not_own),
+            ("OtherModule", not_own),
+            ("QualifiedModuleFacet", qualified),
+            ("Unread", none),
+            ("NeedsUnread", Some(Err(UnreadModules))),
+            ("NeedsExtern", Some(Err(ExternLibRecipe))),
+            ("ViaExtern", Some(Err(ExternLibRecipe))),
+            ("ThroughFacet", not_own),
+            ("ViaThroughFacet", not_own),
+        ];
+        for (module, trust) in rows {
+            let candidates = resolve_trace_target_candidates(
+                &cfg,
+                &root,
+                module,
+                false,
+                module,
+                None,
+                &LeanOptionsMap::new(),
+                &[],
+                &[],
+            )
+            .expect("candidates");
+            let flags: Vec<(String, Read)> = candidates
+                .into_iter()
+                .map(|c| {
+                    let has = c.target_needs_trust == TargetNeedsTrust::HasTargetNeeds;
+                    let read = has.then(|| {
+                        pinned_trust_targets_refusal(&cfg, &root, &c.target_name, false, module)
+                    });
+                    (c.target_name, read)
+                })
+                .collect();
+            // The package's refusals follow only the names; what a needed target's modules
+            // import is read for the candidate.
+            let named = match trust {
+                Some(Err(UnreadModules))
+                | Some(Err(ImportsOutsidePackage))
+                | None
+                | Some(Ok(())) => None,
+                Some(Err(reason)) => Some(reason),
+            };
+            got.push((module, refusals.get(module).copied(), flags));
+            expected.push((module, named, vec![(module.to_string(), trust)]));
+        }
+        assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What Lake builds for a followed target beyond its modules' imports refuses the pinned trust
+    /// too (measured on Lake v4.37.0-rc2): an executable links the `extern_lib`s of the package
+    /// and of every package it depends on; a library links the package's `extern_lib`s into its
+    /// shared library and into precompiled modules, but not into its static library or its
+    /// `.olean`s; a module imported from another library of the package is built after that
+    /// library's own `needs`, through which the trust is followed and refused as before; and a
+    /// field the reader does not read (other than `needs`) names what Lake builds or links with
+    /// nothing here reading it. A sibling whose only unread field is its `needs` keeps the trust.
+    #[test]
+    fn followed_targets_refuse_the_pinned_trust_for_what_lake_builds_beyond_imports() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_followed_target_builds_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (dep, project, helper) = (root.join("dep"), root.join("app"), root.join("helper"));
+        for dir in [&dep, &project, &helper] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for (module, import) in [
+            ("Base", None),
+            ("Tool2", Some("Base")),
+            ("Prec", None),
+            ("Sh", None),
+            ("St", None),
+            ("Imp", Some("Prec")),
+            ("Slides", None),
+            ("Mid2", Some("Slides")),
+            ("Runs2", None),
+            ("Mid5", Some("Runs2")),
+            ("Extra", None),
+            ("Lnk", None),
+            ("OwnN", None),
+        ] {
+            let import = import.map_or(String::new(), |m| format!("import {m}\n"));
+            let path = dep.join(format!("{module}.lean"));
+            fs::write(path, format!("prelude\n{import}")).unwrap();
+        }
+        let lib = |name: &str, target_needs: &[&str]| {
+            let mut l = make_test_lean_lib(name, vec![GlobSpec::One(name.to_string())], vec![]);
+            l.target_needs = target_needs.iter().map(|n| n.to_string()).collect();
+            l
+        };
+        let mut prec = lib("Prec", &[]);
+        prec.precompile_modules = Some(true);
+        let mut sh = lib("Sh", &[]);
+        sh.default_facets = vec!["LeanLib.sharedFacet".to_string()];
+        let mut st = lib("St", &[]);
+        st.default_facets = vec!["LeanLib.staticFacet".to_string()];
+        let mut slides = lib("Slides", &["@helper/tool"]);
+        slides.unsupported = Some("Unsupported `needs` package-qualified target".to_string());
+        let mut extra = lib("Extra", &[]);
+        extra.unsupported = Some("Unsupported `extraDepTargets` on library `Extra`".to_string());
+        extra.unread_field = extra.unsupported.clone();
+        let mut lnk = lib("Lnk", &[]);
+        lnk.link_unsupported = Some("Unsupported `moreLinkObjs` on library `Lnk`".to_string());
+        let mut own_n = lib("OwnN", &["Base"]);
+        own_n.unsupported = Some("Unsupported `needs` sibling target `Base`".to_string());
+        let mut pkg = make_test_pkg(
+            dep.clone(),
+            vec![
+                lib("Base", &[]),
+                prec,
+                sh,
+                st,
+                lib("Imp", &[]),
+                slides,
+                lib("Mid2", &[]),
+                lib("Runs2", &["Tool2"]),
+                lib("Mid5", &[]),
+                extra,
+                lnk,
+                own_n,
+            ],
+            Vec::new(),
+        );
+        pkg.name = "dep".to_string();
+        pkg.base_name = "dep".to_string();
+        pkg.exes.push(LeanExeConfig {
+            name: "Tool2".to_string(),
+            exe_name: None,
+            src_dir: None,
+            root: "Tool2".to_string(),
+            support_interpreter: false,
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: LeanOptionsMap::new(),
+            platform_independent: None,
+            is_default_target: false,
+            needs: Vec::new(),
+            target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+            unread_field: None,
+        });
+        let mut helper_pkg = make_test_pkg(helper.clone(), vec![lib("Helper", &[])], Vec::new());
+        helper_pkg.name = "helper".to_string();
+        helper_pkg.base_name = "helper".to_string();
+        let ext = ExternLibConfig {
+            name: "ext".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: None,
+        };
+        let root_pkg = make_test_pkg(project.clone(), vec![lib("App", &[])], Vec::new());
+        use PinnedTrustRefusal::{ExternLibRecipe, PackageQualified, UnreadTargetConfig};
+        let (p, e) = (Ok(()), Err(ExternLibRecipe));
+        let (q, u) = (Err(PackageQualified), Err(UnreadTargetConfig));
+        // Per row: no `extern_lib` in the workspace, one only in another package, one in the
+        // package itself.
+        let rows = [
+            ("Base", [p, p, p]),
+            ("Tool2", [p, e, e]),
+            ("Prec", [p, p, e]),
+            ("Sh", [p, p, e]),
+            ("St", [p, p, p]),
+            ("Imp", [p, p, e]),
+            ("Mid2", [q, q, q]),
+            ("Mid5", [p, e, e]),
+            ("Extra", [u, u, u]),
+            ("Lnk", [u, u, u]),
+            ("OwnN", [p, p, p]),
+        ];
+        let mut got = Vec::new();
+        let mut expected = Vec::new();
+        for (variant, (in_helper, in_pkg)) in [(false, false), (true, false), (false, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let (mut pkg, mut helper_pkg) = (pkg.clone(), helper_pkg.clone());
+            if in_helper {
+                helper_pkg.extern_libs.push(ext.clone());
+            }
+            if in_pkg {
+                pkg.extern_libs.push(ext.clone());
+            }
+            // Distinct configs, as distinct workspaces have.
+            pkg.config_digest = format!("followed_builds_{variant}");
+            let cfg = ProjectConfig {
+                toolchain: "leanprover/lean4:v4.31.0".to_string(),
+                lean_bin: PathBuf::from("/nonexistent/lean"),
+                lean_githash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                toolchain_lib_lean: root.join("tc_lib_lean"),
+                toolchain_lib: root.join("tc_lib"),
+                root_pkg: root_pkg.clone(),
+                manifest_packages: Vec::new(),
+                dep_pkgs: vec![pkg.clone(), helper_pkg],
+                canonical_config_digest: format!("followed_builds_canon_{variant}"),
+                is_untrusted: false,
+            };
+            let refusals = pinned_trust_refusals(&pkg);
+            // A clean candidate: the rows read what its entries reach.
+            let cand = lib("Cand", &[]);
+            let cand = Some(TrustCandidate::Lib(&cand));
+            for (needed, trust) in rows {
+                let target_needs = vec![needed.to_string()];
+                let trust_got = target_needs_refusal(&cfg, &pkg, &refusals, cand, &target_needs);
+                got.push((variant, needed, trust_got));
+                expected.push((variant, needed, trust[variant]));
+            }
+        }
+        assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The memoized walk reads the project too (whether the package is the root, a root module
+    /// that shadows an import, how an import resolves), so two projects that share a dependency
+    /// directory do not share an answer: not across project roots with one config digest, nor
+    /// across config digests of one root. The memo stays bounded.
+    #[test]
+    fn followed_target_walk_memo_keys_on_the_project() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_followed_target_memo_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (dep, shadowing, plain) = (root.join("dep"), root.join("app1"), root.join("app2"));
+        for dir in [&dep, &shadowing, &plain] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(dep.join("Sib.lean"), "prelude\nimport Shadow\n").unwrap();
+        fs::write(dep.join("Shadow.lean"), "prelude\n").unwrap();
+        fs::write(shadowing.join("Shadow.lean"), "prelude\n").unwrap();
+        let lib =
+            |name: &str| make_test_lean_lib(name, vec![GlobSpec::One(name.to_string())], vec![]);
+        let mut pkg = make_test_pkg(dep.clone(), vec![lib("Sib"), lib("Shadow")], Vec::new());
+        pkg.name = "dep".to_string();
+        pkg.base_name = "dep".to_string();
+        pkg.config_digest = "followed_memo_dep".to_string();
+        let cfg = |project: &Path, digest: &str| ProjectConfig {
+            toolchain: "leanprover/lean4:v4.31.0".to_string(),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            lean_githash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            toolchain_lib_lean: root.join("tc_lib_lean"),
+            toolchain_lib: root.join("tc_lib"),
+            root_pkg: make_test_pkg(project.to_path_buf(), vec![lib("Shadow")], Vec::new()),
+            manifest_packages: Vec::new(),
+            dep_pkgs: vec![pkg.clone()],
+            canonical_config_digest: digest.to_string(),
+            is_untrusted: false,
+        };
+        let refusals = pinned_trust_refusals(&pkg);
+        let needs = vec!["Sib".to_string()];
+        let outside = Err(PinnedTrustRefusal::ImportsOutsidePackage);
+        let cand = lib("Cand");
+        let cand = Some(TrustCandidate::Lib(&cand));
+        let trust = |cfg: &ProjectConfig| target_needs_refusal(cfg, &pkg, &refusals, cand, &needs);
+        // The root package's own `Shadow` shadows the dependency's, so `Sib` imports outside it.
+        assert_eq!(trust(&cfg(&shadowing, "followed_memo_a")), outside);
+        // Another root, the same config digest: the import is the dependency's own.
+        let plain_cfg = cfg(&plain, "followed_memo_a");
+        assert_eq!(trust(&plain_cfg), Ok(()));
+        // The first root without its `Shadow`, read again under a new config digest.
+        fs::remove_file(shadowing.join("Shadow.lean")).unwrap();
+        let edited = cfg(&shadowing, "followed_memo_b");
+        assert_eq!(trust(&edited), Ok(()));
+        // The same root, digest and window with its `Shadow` back: the memo keeps no `Ok` the
+        // edit could make stale, so the walk reads the shadow again.
+        fs::write(shadowing.join("Shadow.lean"), "prelude\n").unwrap();
+        let refused = own_targets_refusal_memo(&edited, &pkg, &refusals, &["Sib"]);
+        assert_eq!(
+            refused, outside,
+            "a root module added within one memo window"
+        );
+        // Every distinct key is a new entry; the map never holds more than its cap.
+        for i in 0..OWN_TARGETS_MEMO_CAP + 8 {
+            let mut other = pkg.clone();
+            other.pkg_root = root.join(format!("missing_{i}"));
+            let _ = own_targets_refusal_memo(&plain_cfg, &other, &refusals, &["Sib"]);
+        }
+        let memo = OWN_TARGETS_MEMO.get();
+        let len = memo.map_or(0, |m| m.lock().map_or(0, |g| g.len()));
+        assert!(len <= OWN_TARGETS_MEMO_CAP, "{len}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The walk's memo never serves a stale grant: under one project root, one config digest and
+    /// one memo window, a root module added after a read that passed (it shadows an import of a
+    /// followed target) refuses the next read.
+    #[test]
+    fn followed_target_walk_memo_never_serves_a_stale_grant() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_followed_target_stale_ok_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (dep, project) = (root.join("dep"), root.join("app"));
+        for dir in [&dep, &project] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(dep.join("Sib.lean"), "prelude\nimport Shadow\n").unwrap();
+        fs::write(dep.join("Shadow.lean"), "prelude\n").unwrap();
+        let lib =
+            |name: &str| make_test_lean_lib(name, vec![GlobSpec::One(name.to_string())], vec![]);
+        let mut pkg = make_test_pkg(dep.clone(), vec![lib("Sib"), lib("Shadow")], Vec::new());
+        pkg.name = "dep".to_string();
+        pkg.base_name = "dep".to_string();
+        pkg.config_digest = "followed_stale_ok_dep".to_string();
+        let cfg = ProjectConfig {
+            toolchain: "leanprover/lean4:v4.31.0".to_string(),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            lean_githash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            toolchain_lib_lean: root.join("tc_lib_lean"),
+            toolchain_lib: root.join("tc_lib"),
+            root_pkg: make_test_pkg(project.clone(), vec![lib("Shadow")], Vec::new()),
+            manifest_packages: Vec::new(),
+            dep_pkgs: vec![pkg.clone()],
+            canonical_config_digest: "followed_stale_ok".to_string(),
+            is_untrusted: false,
+        };
+        let refusals = pinned_trust_refusals(&pkg);
+        let first = own_targets_refusal_memo(&cfg, &pkg, &refusals, &["Sib"]);
+        fs::write(project.join("Shadow.lean"), "prelude\n").unwrap();
+        let second = own_targets_refusal_memo(&cfg, &pkg, &refusals, &["Sib"]);
+        let want = (Ok(()), Err(PinnedTrustRefusal::ImportsOutsidePackage));
+        assert_eq!((first, second), want);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The candidate passes the refusals of a target it needs, and the walk resolves an import the
+    /// way Lake does. Rows per workspace variant (no `extern_lib`; one in another package; one in
+    /// the package; an unread field of the package itself, `unsupported`, `link_unsupported` or
+    /// `native_unsupported`):
+    /// - a candidate library with an unread field of its own refuses as unread;
+    /// - a precompiling candidate refuses where the package declares an `extern_lib`;
+    /// - a candidate executable refuses where any package of the workspace declares one; Lake
+    ///   never builds an executable for an import, so this arm keeps the one rule for every
+    ///   target rather than closing a reach an import could make;
+    /// - a package-level unread field refuses every candidate of the package;
+    /// - an import Lake resolves to the library covering the module, never to an executable whose
+    ///   root it is (Lake's `findModule?` reads libraries only), takes that library's refusal,
+    ///   and an import that a library needing nothing covers keeps the trust;
+    /// - a library deserialized from a stored config that predates the unread-field record
+    ///   refuses as unread.
+    #[test]
+    fn candidate_config_and_lake_import_resolution_take_the_refusals() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_candidate_config_refusals_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (dep, project, helper) = (root.join("dep"), root.join("app"), root.join("helper"));
+        for dir in [&dep, &project, &helper] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for (module, import) in [
+            ("Base", None),
+            ("CandOk", None),
+            ("CandExtra", None),
+            ("CandPrec", None),
+            ("CandTool", None),
+            ("N9", Some("X9")),
+            ("X9", None),
+            ("M9", Some("Y9")),
+            ("Y9", None),
+            ("Stored", None),
+            ("Reach", None),
+            ("CustOk", None),
+            ("CustPrec", None),
+            ("CustExtra", None),
+            ("CustStored", None),
+            ("CustTool", None),
+        ] {
+            let import = import.map_or(String::new(), |m| format!("import {m}\n"));
+            fs::write(
+                dep.join(format!("{module}.lean")),
+                format!("prelude\n{import}"),
+            )
+            .unwrap();
+        }
+        // A config field this test sets through the stored form, so it reads the same at a tip
+        // that predates the field (where it is ignored).
+        let with_unread = |lib: LeanLibConfig, why: &str| -> LeanLibConfig {
+            let mut v = serde_json::to_value(&lib).unwrap();
+            v["unread_field"] = serde_json::json!(why);
+            serde_json::from_value(v).unwrap()
+        };
+        let lib = |name: &str, glob: &str, target_needs: &[&str]| {
+            let mut l = make_test_lean_lib(name, vec![GlobSpec::One(glob.to_string())], vec![]);
+            l.target_needs = target_needs.iter().map(|n| n.to_string()).collect();
+            l
+        };
+        let mut cand_extra = lib("CandExtra", "CandExtra", &["Base"]);
+        cand_extra.unsupported =
+            Some("Unsupported value for lean_lib field `extraDepTargets`".into());
+        let cand_extra = with_unread(
+            cand_extra,
+            "Unsupported value for lean_lib field `extraDepTargets`",
+        );
+        let mut cand_prec = lib("CandPrec", "CandPrec", &["Base"]);
+        cand_prec.precompile_modules = Some(true);
+        // A stored config written before the unread-field record existed: the key is absent.
+        let stored_form = |l: LeanLibConfig| {
+            let mut v = serde_json::to_value(l).unwrap();
+            v.as_object_mut().unwrap().remove("unread_field");
+            serde_json::from_value::<LeanLibConfig>(v).unwrap()
+        };
+        let stored = stored_form(lib("Stored", "Stored", &[]));
+        // Candidates that need only the package's custom target (ProofWidgets' shape).
+        let cust = |name: &str| lib(name, name, &["widgetJsAll"]);
+        let mut cust_prec = cust("CustPrec");
+        cust_prec.precompile_modules = Some(true);
+        let cust_extra = with_unread(
+            cust("CustExtra"),
+            "Unsupported value for lean_lib field `extraDepTargets`",
+        );
+        let mut base_pkg = make_test_pkg(
+            dep.clone(),
+            vec![
+                lib("Base", "Base", &[]),
+                lib("CandOk", "CandOk", &["Base"]),
+                cand_extra,
+                cand_prec,
+                lib("N9", "N9", &[]),
+                lib("B9", "X9", &["@helper/tool"]),
+                lib("M9", "M9", &[]),
+                lib("C9", "Y9", &[]),
+                stored,
+                cust("CustOk"),
+                cust_prec,
+                cust_extra,
+                stored_form(cust("CustStored")),
+            ],
+            Vec::new(),
+        );
+        base_pkg.name = "dep".to_string();
+        base_pkg.base_name = "dep".to_string();
+        base_pkg.custom_targets.push("widgetJsAll".to_string());
+        base_pkg.exes.push(LeanExeConfig {
+            name: "CandTool".to_string(),
+            exe_name: None,
+            src_dir: None,
+            root: "CandTool".to_string(),
+            support_interpreter: false,
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: LeanOptionsMap::new(),
+            platform_independent: None,
+            is_default_target: false,
+            needs: Vec::new(),
+            target_needs: vec!["Base".to_string()],
+            unsupported: Some("Unsupported `needs` sibling target `Base`".to_string()),
+            native_unsupported: None,
+            link_unsupported: None,
+            unread_field: None,
+        });
+        let mut e9 = base_pkg.exes[0].clone();
+        e9.name = "E9".to_string();
+        e9.root = "X9".to_string();
+        e9.target_needs = Vec::new();
+        e9.unsupported = None;
+        // The no-needs control: `Y9` is also an executable's root, and the library covering it
+        // needs nothing.
+        let mut e10 = e9.clone();
+        e10.name = "E10".to_string();
+        e10.root = "Y9".to_string();
+        let mut cust_tool = base_pkg.exes[0].clone();
+        cust_tool.name = "CustTool".to_string();
+        cust_tool.root = "CustTool".to_string();
+        cust_tool.target_needs = vec!["widgetJsAll".to_string()];
+        base_pkg.exes.push(e9);
+        base_pkg.exes.push(e10);
+        base_pkg.exes.push(cust_tool);
+        let mut helper_pkg = make_test_pkg(
+            helper.clone(),
+            vec![lib("Helper", "Helper", &[])],
+            Vec::new(),
+        );
+        helper_pkg.name = "helper".to_string();
+        helper_pkg.base_name = "helper".to_string();
+        let ext = ExternLibConfig {
+            name: "ext".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: None,
+        };
+        let root_pkg = make_test_pkg(project.clone(), vec![lib("App", "App", &[])], Vec::new());
+        use PinnedTrustRefusal::{ExternLibRecipe, PackageQualified, UnreadTargetConfig};
+        let (p, e, u, q) = (
+            Ok(()),
+            Err(ExternLibRecipe),
+            Err(UnreadTargetConfig),
+            Err(PackageQualified),
+        );
+        // Candidates, then the reached rows (a target needing N9, M9 or Stored), then candidates
+        // that need only the package's custom target. The package's link and native fields
+        // refuse only a candidate or reached target that links or precompiles; a field of the
+        // package the reader did not read refuses only a candidate whose entries reach the
+        // package's own targets.
+        // Variants: none, helper extern, package extern, package unsupported, link, native.
+        let rows: [(&str, [Result<(), PinnedTrustRefusal>; 6]); 12] = [
+            ("CandOk", [p, p, p, u, p, p]),
+            ("CandExtra", [u, u, u, u, u, u]),
+            ("CandPrec", [p, p, e, u, u, u]),
+            ("CandTool", [p, e, e, u, u, u]),
+            ("needs N9", [q, q, q, u, q, q]),
+            ("needs M9", [p, p, p, u, p, p]),
+            ("needs Stored", [u, u, u, u, u, u]),
+            ("CustOk", [p, p, p, p, p, p]),
+            ("CustPrec", [p, p, e, p, u, u]),
+            ("CustExtra", [u, u, u, u, u, u]),
+            ("CustStored", [u, u, u, u, u, u]),
+            ("CustTool", [p, e, e, p, u, u]),
+        ];
+        let mut got = Vec::new();
+        let mut expected = Vec::new();
+        for variant in 0..6 {
+            let mut pkg = base_pkg.clone();
+            let mut helper_pkg = helper_pkg.clone();
+            match variant {
+                1 => helper_pkg.extern_libs.push(ext.clone()),
+                2 => pkg.extern_libs.push(ext.clone()),
+                3 => {
+                    pkg.unsupported =
+                        Some("Unsupported value for package field `extraDepTargets`".into())
+                }
+                4 => pkg.link_unsupported = Some("Unsupported `moreLinkArgs` on package".into()),
+                5 => pkg.native_unsupported = Some("Unsupported `moreLeancArgs` on package".into()),
+                _ => {}
+            }
+            pkg.config_digest = format!("candidate_config_{variant}");
+            let cfg = ProjectConfig {
+                toolchain: "leanprover/lean4:v4.31.0".to_string(),
+                lean_bin: PathBuf::from("/nonexistent/lean"),
+                lean_githash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                toolchain_lib_lean: root.join("tc_lib_lean"),
+                toolchain_lib: root.join("tc_lib"),
+                root_pkg: root_pkg.clone(),
+                manifest_packages: Vec::new(),
+                dep_pkgs: vec![pkg.clone(), helper_pkg],
+                canonical_config_digest: format!("candidate_config_canon_{variant}"),
+                is_untrusted: false,
+            };
+            for (row, trust) in &rows {
+                // The candidate carries only its marker; the grant's read gives the refusal.
+                let (rcfg, target, is_exe) = match *row {
+                    "CandTool" | "CustTool" => (cfg.clone(), *row, true),
+                    "needs N9" | "needs M9" | "needs Stored" => {
+                        let needed = row.trim_start_matches("needs ").to_string();
+                        // The reached rows read through a candidate that needs only them.
+                        let mut cpkg = pkg.clone();
+                        cpkg.libs.push(lib("Reach", "Reach", &[needed.as_str()]));
+                        cpkg.config_digest.push_str(row);
+                        let mut ccfg = cfg.clone();
+                        ccfg.dep_pkgs[0] = cpkg;
+                        ccfg.canonical_config_digest.push_str(row);
+                        (ccfg, "Reach", false)
+                    }
+                    module => (cfg.clone(), module, false),
+                };
+                let marker = resolve_trace_target_candidates(
+                    &rcfg,
+                    &dep,
+                    target,
+                    is_exe,
+                    target,
+                    None,
+                    &LeanOptionsMap::new(),
+                    &[],
+                    &[],
+                )
+                .and_then(|c| c.first().map(|c| c.target_needs_trust));
+                let granted = pinned_trust_targets_refusal(&rcfg, &dep, target, is_exe, target);
+                got.push((variant, *row, marker, granted));
+                let has = Some(TargetNeedsTrust::HasTargetNeeds);
+                expected.push((variant, *row, has, trust[variant]));
+            }
+        }
+        assert_eq!(got, expected);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Every production line that names the `HasTargetNeeds` marker, the candidate's marker
+    /// field (so every comparison shape, `!= NoTargetNeeds` included, is a named read) or the pin
+    /// decision, as `item: token` by enclosing top-level item (comments and the `tests` module
+    /// skipped). The scan stops at the file's first `#[cfg(test)] mod tests {` marker, so a
+    /// production item written below it is not read.
+    fn pin_trust_census(src: &str) -> Vec<String> {
+        let prod = src
+            .split("\n#[cfg(test)]\nmod tests {")
+            .next()
+            .unwrap_or(src);
+        let tokens = [
+            "HasTargetNeeds",
+            "spec_in_clean_git_pinned_manifest_package",
+            "target_needs_trust",
+        ];
+        let mut item = String::from("<file>");
+        let mut out = Vec::new();
+        for line in prod.lines() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            if !line.starts_with(char::is_whitespace) {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                let head = words
+                    .windows(2)
+                    .find(|w| matches!(w[0], "fn" | "enum" | "struct"))
+                    .map(|w| {
+                        w[1].split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .next()
+                    });
+                if let Some(Some(name)) = head {
+                    item = name.to_string();
+                }
+            }
+            for token in tokens {
+                for _ in code.matches(token) {
+                    out.push(format!("{item}: {token}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// The census of the pinned trust (H1's class): the trust is granted in one place,
+    /// `pinned_trust_grant`, the only caller of the pin decision (private to this file, so the
+    /// compiler holds that for every other file), and the `HasTargetNeeds` marker is named only
+    /// where it is made (the enum, `needs_marker`, the candidates' builder) and by the grant. The
+    /// candidate's marker field is private, so another file reads it only through
+    /// `matchable_by_hash`, and in this file it is read only there and by the grant. A new site
+    /// that names any of them fails this test; the planted controls prove it fires. The files
+    /// read are the fixed list below, so a new submodule is not read until it is added to it.
+    #[test]
+    fn pinned_trust_is_granted_in_one_place() {
+        let freshness = include_str!("freshness.rs");
+        let want = [
+            "TraceTargetCandidate: target_needs_trust",
+            "TraceTargetCandidate: target_needs_trust",
+            "TargetNeedsTrust: HasTargetNeeds",
+            "resolve_trace_target_candidates: target_needs_trust",
+            "resolve_trace_target_candidates: target_needs_trust",
+            "resolve_trace_target_candidates: target_needs_trust",
+            "resolve_trace_target_candidates: target_needs_trust",
+            "resolve_trace_target_candidates: HasTargetNeeds",
+            "needs_marker: HasTargetNeeds",
+            "spec_in_clean_git_pinned_manifest_package: spec_in_clean_git_pinned_manifest_package",
+            "pinned_trust_grant: HasTargetNeeds",
+            "pinned_trust_grant: target_needs_trust",
+            "pinned_trust_grant: spec_in_clean_git_pinned_manifest_package",
+        ];
+        assert_eq!(pin_trust_census(freshness), want);
+        // Every other file of the module builder and its readers, `host_effects.rs` and
+        // `dep_cone.rs` included.
+        for (file, src) in [
+            ("module_builder.rs", include_str!("../module_builder.rs")),
+            ("dag.rs", include_str!("dag.rs")),
+            ("dep_cone.rs", include_str!("dep_cone.rs")),
+            ("host_effects.rs", include_str!("host_effects.rs")),
+            ("publish.rs", include_str!("publish.rs")),
+            ("pr_verify.rs", include_str!("../pr_verify.rs")),
+            (
+                "lake_build/build.rs",
+                include_str!("../lake_build/build.rs"),
+            ),
+            (
+                "lake_build/cache.rs",
+                include_str!("../lake_build/cache.rs"),
+            ),
+            ("lake_build/env.rs", include_str!("../lake_build/env.rs")),
+            (
+                "lake_build/freshness.rs",
+                include_str!("../lake_build/freshness.rs"),
+            ),
+            (
+                "lake_build/impact.rs",
+                include_str!("../lake_build/impact.rs"),
+            ),
+            (
+                "lake_build/policy.rs",
+                include_str!("../lake_build/policy.rs"),
+            ),
+        ] {
+            assert_eq!(pin_trust_census(src), Vec::<String>::new(), "{file}");
+        }
+        // Must-fail controls: a new reader of the marker, a reader that compares the field with
+        // `NoTargetNeeds` only, and a second pin decision in the closure export, each change the
+        // census.
+        let marker = "\n#[cfg(test)]\nmod tests {";
+        let (prod, rest) = freshness
+            .split_once(marker)
+            .expect("the tests module marker");
+        let planted_reader = format!(
+            "{prod}\nfn planted_reader(c: &TraceTargetCandidate) -> bool {{\n    \
+             c.target_needs_trust == TargetNeedsTrust::HasTargetNeeds\n}}\n{marker}{rest}"
+        );
+        let head = "\npub(super) fn lake_closure_export_info_inner(";
+        let planted_decision = freshness.replacen(
+            head,
+            &format!(
+                "{head}\n    let _ = spec_in_clean_git_pinned_manifest_package(cfg, spec, cache);"
+            ),
+            1,
+        );
+        let planted_shape = format!(
+            "{prod}\nfn planted_shape(c: &TraceTargetCandidate) -> bool {{\n    \
+             c.target_needs_trust != TargetNeedsTrust::NoTargetNeeds\n}}\n{marker}{rest}"
+        );
+        assert_ne!(planted_decision, freshness, "the closure export head");
+        for planted in [planted_reader, planted_shape, planted_decision] {
+            assert_ne!(pin_trust_census(&planted), want);
+        }
+    }
+
+    /// A candidate whose config the package does not declare (no library or executable of the
+    /// spec's name for the module) refuses the pinned trust when it has `target_needs`: there is
+    /// no config to read its refusals from. With none it is matched by hash, as before.
+    #[test]
+    fn an_undeclared_candidate_with_target_needs_refuses_the_pinned_trust() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_undeclared_candidate_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (dep, project) = (root.join("dep"), root.join("app"));
+        for dir in [&dep, &project] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(dep.join("Base.lean"), "prelude\n").unwrap();
+        fs::write(dep.join("Loose.lean"), "prelude\n").unwrap();
+        let lib =
+            |name: &str| make_test_lean_lib(name, vec![GlobSpec::One(name.to_string())], vec![]);
+        let mut pkg = make_test_pkg(dep.clone(), vec![lib("Base")], Vec::new());
+        pkg.name = "dep".to_string();
+        pkg.base_name = "dep".to_string();
+        let cfg = ProjectConfig {
+            toolchain: "leanprover/lean4:v4.31.0".to_string(),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            lean_githash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            toolchain_lib_lean: root.join("tc_lib_lean"),
+            toolchain_lib: root.join("tc_lib"),
+            root_pkg: make_test_pkg(project.clone(), vec![lib("App")], Vec::new()),
+            manifest_packages: Vec::new(),
+            dep_pkgs: vec![pkg],
+            canonical_config_digest: "undeclared_candidate".to_string(),
+            is_untrusted: false,
+        };
+        let mut got = Vec::new();
+        for (target, is_exe, needs) in [
+            ("Ghost", false, vec!["Base".to_string()]),
+            ("GhostExe", true, vec!["Base".to_string()]),
+            ("Ghost", false, Vec::new()),
+        ] {
+            let trust = resolve_trace_target_candidates(
+                &cfg,
+                &dep,
+                target,
+                is_exe,
+                "Loose",
+                None,
+                &LeanOptionsMap::new(),
+                &[],
+                &needs,
+            )
+            .and_then(|c| c.first().map(|c| c.target_needs_trust));
+            let granted = pinned_trust_targets_refusal(&cfg, &dep, target, is_exe, "Loose");
+            got.push(format!("{target} {}: {trust:?} {granted:?}", needs.len()));
+        }
+        let want = [
+            "Ghost 1: Some(HasTargetNeeds) Err(UnknownTarget)",
+            "GhostExe 1: Some(HasTargetNeeds) Err(UnknownTarget)",
+            "Ghost 0: Some(NoTargetNeeds) Err(UnknownTarget)",
+        ];
+        assert_eq!(got, want);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An import two dependency packages both cover refuses the trust (the walk does not pick
+    /// between them, where Lake's `findModule?` would), and the same import covered by the
+    /// walked package alone does not; the grant's own read refuses the same way.
+    #[test]
+    fn an_import_two_dependency_packages_cover_refuses_the_pinned_trust() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_two_dep_cover_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let (dep, project, other) = (root.join("dep"), root.join("app"), root.join("other"));
+        for dir in [&dep, &project, &other] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(dep.join("Base.lean"), "prelude\nimport Shared\n").unwrap();
+        fs::write(dep.join("Shared.lean"), "prelude\n").unwrap();
+        fs::write(dep.join("Cand.lean"), "prelude\n").unwrap();
+        fs::write(other.join("Shared.lean"), "prelude\n").unwrap();
+        let lib = |name: &str, glob: &str, target_needs: &[&str]| {
+            let mut l = make_test_lean_lib(name, vec![GlobSpec::One(glob.to_string())], vec![]);
+            l.target_needs = target_needs.iter().map(|n| n.to_string()).collect();
+            l
+        };
+        let mut pkg = make_test_pkg(
+            dep.clone(),
+            vec![
+                lib("Base", "Base", &[]),
+                lib("SharedD", "Shared", &[]),
+                lib("Cand", "Cand", &["Base"]),
+            ],
+            Vec::new(),
+        );
+        pkg.name = "dep".to_string();
+        pkg.base_name = "dep".to_string();
+        let mut other_pkg = make_test_pkg(
+            other.clone(),
+            vec![lib("SharedO", "Shared", &[])],
+            Vec::new(),
+        );
+        other_pkg.name = "other".to_string();
+        other_pkg.base_name = "other".to_string();
+        let root_pkg = make_test_pkg(project.clone(), vec![lib("App", "App", &[])], Vec::new());
+        let mut got = Vec::new();
+        for (case, deps) in [
+            ("two packages", vec![pkg.clone(), other_pkg]),
+            ("one package", vec![pkg.clone()]),
+        ] {
+            let cfg = ProjectConfig {
+                toolchain: "leanprover/lean4:v4.31.0".to_string(),
+                lean_bin: PathBuf::from("/nonexistent/lean"),
+                lean_githash: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                toolchain_lib_lean: root.join("tc_lib_lean"),
+                toolchain_lib: root.join("tc_lib"),
+                root_pkg: root_pkg.clone(),
+                manifest_packages: Vec::new(),
+                dep_pkgs: deps,
+                canonical_config_digest: format!("two_dep_cover_{case}"),
+                is_untrusted: false,
+            };
+            let trust = resolve_trace_target_candidates(
+                &cfg,
+                &dep,
+                "Cand",
+                false,
+                "Cand",
+                None,
+                &LeanOptionsMap::new(),
+                &[],
+                &[],
+            )
+            .and_then(|c| c.first().map(|c| c.target_needs_trust));
+            let granted = pinned_trust_targets_refusal(&cfg, &dep, "Cand", false, "Cand");
+            got.push((case, trust, granted));
+        }
+        let has = Some(TargetNeedsTrust::HasTargetNeeds);
+        let want = vec![
+            (
+                "two packages",
+                has,
+                Err(PinnedTrustRefusal::ImportsOutsidePackage),
+            ),
+            ("one package", has, Ok(())),
+        ];
+        assert_eq!(got, want);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn dual_homed_disjoint_needs_and_mismatched_options_args_fail_closed() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!(

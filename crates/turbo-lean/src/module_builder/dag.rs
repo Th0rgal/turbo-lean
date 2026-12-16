@@ -14818,6 +14818,167 @@ mod tests {
         res
     }
 
+    /// A dependency library's unread field is recorded in its `unread_field` wherever the field
+    /// sits in the block, after its `needs` included (a field written with `:=` or a bare line),
+    /// and a `needs` written twice fails closed (the duplicate-field gate), so neither the order
+    /// nor a repetition of `needs` hides a field from the pinned trust.
+    #[test]
+    fn lakefile_lean_unread_field_survives_needs_order_and_repeated_needs_fail_closed() -> Result<()>
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-unread-field-order-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let lean = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL\npackage dep where\nlean_lib Base\n";
+        let res = (|| -> Result<()> {
+            for (block, unread) in [
+                (
+                    "lean_lib A where\n  needs := #[Base]\n  extraDepTargets := #[`Base]\n",
+                    true,
+                ),
+                (
+                    "lean_lib A where\n  extraDepTargets := #[`Base]\n  needs := #[Base]\n",
+                    true,
+                ),
+                (
+                    "lean_lib A where\n  needs := #[Base]\n  moreLinkObjs\n",
+                    true,
+                ),
+                (
+                    "lean_lib A where\n  moreLinkObjs\n  needs := #[Base]\n",
+                    true,
+                ),
+                ("lean_lib A where\n  needs := #[Base]\n", false),
+                // An executable's block, in both orders (its own writers).
+                (
+                    "lean_exe A where\n  root := `Base\n  needs := #[Base]\n  extraDepTargets := #[`Base]\n",
+                    true,
+                ),
+                (
+                    "lean_exe A where\n  root := `Base\n  moreLinkObjs\n  needs := #[Base]\n",
+                    true,
+                ),
+                ("lean_exe A where\n  root := `Base\n  needs := #[Base]\n", false),
+            ] {
+                fs::write(&lean, format!("{head}{block}"))?;
+                let pkg = parse_lakefile_lean(&dir, &lean, false)?;
+                let (target_needs, stored) = if block.starts_with("lean_exe") {
+                    let a = pkg.exes.iter().find(|e| e.name == "A").expect("executable A");
+                    (a.target_needs.clone(), serde_json::to_value(a)?)
+                } else {
+                    let a = pkg.libs.iter().find(|l| l.name == "A").expect("library A");
+                    (a.target_needs.clone(), serde_json::to_value(a)?)
+                };
+                assert_eq!(target_needs, vec!["Base".to_string()], "{block}");
+                // Read through the stored form: at a tip without the field the key is absent, so
+                // the rows with an unread field fail there, as a red-first check should.
+                assert_eq!(
+                    stored["unread_field"].is_string(),
+                    unread,
+                    "{block}: {stored}"
+                );
+            }
+            let twice = "lean_lib A where\n  needs := #[Base]\n  needs := #[Base]\n";
+            fs::write(&lean, format!("{head}{twice}"))?;
+            let err = parse_lakefile_lean(&dir, &lean, false).expect_err("a repeated `needs`");
+            assert!(
+                format!("{err:#}").contains("Duplicate field `needs`"),
+                "{err:#}"
+            );
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A comment opener inside a string above a real `needs` (`"/-"`, `"--"`) does not hide the
+    /// `needs` from the reader: the read either records the entry or fails closed, never reads
+    /// the library as needing nothing. A `needs` naming the needing target itself, plain or as a
+    /// backtick name, is recorded (the package still resolves, and the library is unsupported),
+    /// while a target declared after it is refused with that reason.
+    #[test]
+    fn lakefile_lean_comment_opener_in_a_string_never_hides_a_needs() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-needs-comment-in-string-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let lean = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL\npackage dep where\nlean_lib Base\n";
+        let res = (|| -> Result<()> {
+            let mut got = Vec::new();
+            let disagree = "comment/string scanners disagree: fail-closed";
+            let recorded = "target_needs [\"Base\"]";
+            let flag = "Unsupported effective Lean compiler flag";
+            for (field, opener, want) in [
+                // A read field: the flag check refuses the value itself.
+                ("moreLeanArgs", "#[\"/-\"]", flag),
+                ("moreLeanArgs", "#[\"--\"]", flag),
+                ("moreLeanArgs", "#[\"-/\"]", flag),
+                // A passive field the trust does not read: the `needs` below is still recorded.
+                ("libName", "\"/-\"", recorded),
+                ("libName", "\"--\"", recorded),
+                ("libName", "\"-/\"", recorded),
+            ] {
+                let block =
+                    format!("lean_lib A where\n  {field} := {opener}\n  needs := #[Base]\n");
+                fs::write(&lean, format!("{head}{block}"))?;
+                let read = match parse_lakefile_lean(&dir, &lean, false) {
+                    Err(e) if format!("{e:#}").contains(disagree) => disagree.to_string(),
+                    Err(e) if format!("{e:#}").contains(flag) => flag.to_string(),
+                    Err(e) => format!("other error: {e:#}"),
+                    Ok(pkg) => {
+                        let a = pkg.libs.iter().find(|l| l.name == "A").expect("library A");
+                        format!("target_needs {:?}", a.target_needs)
+                    }
+                };
+                got.push((field, opener, read == want, read));
+            }
+            assert!(got.iter().all(|(_, _, exact, _)| *exact), "{got:?}");
+            let mut selves = Vec::new();
+            for block in [
+                "lean_lib A where\n  needs := #[A]\n",
+                "lean_lib A where\n  needs := #[`A]\n",
+            ] {
+                fs::write(&lean, format!("{head}{block}"))?;
+                let read = match parse_lakefile_lean(&dir, &lean, false) {
+                    Err(e) => format!("error: {e:#}"),
+                    Ok(pkg) => {
+                        let a = pkg.libs.iter().find(|l| l.name == "A").expect("library A");
+                        format!("{:?} {}", a.target_needs, a.unsupported.is_some())
+                    }
+                };
+                selves.push((block, read));
+            }
+            let recorded = "[\"A\"] true".to_string();
+            assert_eq!(
+                selves,
+                vec![
+                    ("lean_lib A where\n  needs := #[A]\n", recorded.clone()),
+                    ("lean_lib A where\n  needs := #[`A]\n", recorded),
+                ]
+            );
+            let later = "lean_lib A where\n  needs := #[Later]\nlean_lib Later\n";
+            fs::write(&lean, format!("{head}{later}"))?;
+            let err = format!(
+                "{:#}",
+                parse_lakefile_lean(&dir, &lean, false).expect_err(later)
+            );
+            assert!(
+                err.contains("not a previously declared `input_file` / `input_dir` or target")
+                    && err.contains("fail-closed"),
+                "{err}"
+            );
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// Issue #710: whole-project DAG resolution (`targets = &[]`, as used by `pr-verify`'s
     /// transitive `csimp` posture pass) drops CLI-excluded root modules at module granularity
     /// even when their owning library contains a tracked symlink or mixes excluded and
