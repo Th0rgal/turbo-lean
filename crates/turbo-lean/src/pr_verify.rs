@@ -6657,7 +6657,7 @@ fn clear_untrusted_statement_build_products(project: &Path) -> Result<()> {
 }
 
 fn pin_and_index_materialized_git_tree(project: &Path, target: &Path, rev: &str) -> Result<()> {
-    let head = crate::trusted_tools::git(project)?
+    let head = crate::trusted_tools::git_with(project, &[target])?
         .arg("-C")
         .arg(target)
         .args(["update-ref", "--no-deref", "HEAD", rev])
@@ -6669,7 +6669,7 @@ fn pin_and_index_materialized_git_tree(project: &Path, target: &Path, rev: &str)
         target.display(),
         String::from_utf8_lossy(&head.stderr)
     );
-    let idx = crate::trusted_tools::git(project)?
+    let idx = crate::trusted_tools::git_with(project, &[target])?
         .arg("-C")
         .arg(target)
         .args(["read-tree", rev])
@@ -6710,7 +6710,7 @@ fn seed_statement_dependencies(
             "Statement dependency {} is not a local directory",
             dep.name
         );
-        let out = crate::trusted_tools::git(project)?
+        let out = crate::trusted_tools::git_with(project, &[&source])?
             .env("GIT_ALLOW_PROTOCOL", "file")
             .args(["clone", "--local"])
             .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
@@ -6877,7 +6877,7 @@ fn seed_base_statement_dependencies(
                 mp.name
             );
             let clone_rev = rev;
-            let has_rev_locally = crate::trusted_tools::git(base_project)?
+            let has_rev_locally = crate::trusted_tools::git_with(base_project, &[&source])?
                 .arg("-C")
                 .arg(&source)
                 .args(["cat-file", "-e", &format!("{clone_rev}^{{commit}}")])
@@ -6885,7 +6885,7 @@ fn seed_base_statement_dependencies(
                 .output()
                 .is_ok_and(|o| o.status.success());
             if has_rev_locally {
-                let out = crate::trusted_tools::git(base_project)?
+                let out = crate::trusted_tools::git_with(base_project, &[&source])?
                     .env("GIT_ALLOW_PROTOCOL", "file")
                     .args(["clone", "--local"])
                     .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
@@ -6963,7 +6963,12 @@ fn seed_base_statement_dependencies(
                 mp.name,
                 String::from_utf8_lossy(&init.stderr)
             );
-            let fetch = crate::trusted_tools::git(base_project)?
+            let local = url.strip_prefix("file://").map(Path::new);
+            let repos: Vec<&Path> = [Some(scratch.0.as_path()), local]
+                .into_iter()
+                .flatten()
+                .collect();
+            let fetch = crate::trusted_tools::git_with(base_project, &repos)?
                 .env("GIT_ALLOW_PROTOCOL", protocol)
                 .arg("-C")
                 .arg(&scratch.0)
@@ -6976,7 +6981,7 @@ fn seed_base_statement_dependencies(
                 mp.name,
                 String::from_utf8_lossy(&fetch.stderr)
             );
-            let parsed = crate::trusted_tools::git(base_project)?
+            let parsed = crate::trusted_tools::git_with(base_project, &[&scratch.0])?
                 .arg("-C")
                 .arg(&scratch.0)
                 .args(["rev-parse", "FETCH_HEAD"])
@@ -6994,7 +6999,7 @@ fn seed_base_statement_dependencies(
                 "Fetched commit mismatch for base statement dependency {}: expected {rev}, got {fetched_rev}",
                 mp.name
             );
-            let update_head = crate::trusted_tools::git(base_project)?
+            let update_head = crate::trusted_tools::git_with(base_project, &[&scratch.0])?
                 .arg("-C")
                 .arg(&scratch.0)
                 .args(["update-ref", "--no-deref", "HEAD", fetched_rev])
@@ -7006,7 +7011,7 @@ fn seed_base_statement_dependencies(
                 mp.name,
                 String::from_utf8_lossy(&update_head.stderr)
             );
-            let clone_out = crate::trusted_tools::git(base_project)?
+            let clone_out = crate::trusted_tools::git_with(base_project, &[&scratch.0])?
                 .env("GIT_ALLOW_PROTOCOL", "file")
                 .args(["clone", "--local"])
                 .args(["--quiet", "--no-hardlinks", "--no-checkout", "--template="])
@@ -8446,7 +8451,7 @@ fn seed_trusted_statement_from_cone(
                         }
                     };
                     let clone_repo = scratch.0.join("repo.git");
-                    let out = crate::trusted_tools::git(project)?
+                    let out = crate::trusted_tools::git_with(project, &[&source])?
                         .env("GIT_ALLOW_PROTOCOL", "file")
                         .args([
                             "clone",

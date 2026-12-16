@@ -790,7 +790,7 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
     });
 
     checks.push(match crate::trusted_tools::git(&root) {
-        Ok(git) => Check::new("git", Status::Ok, format!("trusted git >= 2.46 at {}", Path::new(git.get_program()).display()), None),
+        Ok(git) => Check::new("git", Status::Ok, format!("trusted git at {} (>= 2.46, or >= 2.39 on this provable full clone)", Path::new(git.get_program()).display()), None),
         Err(e) => Check::new(
             "git",
             Status::Warn,

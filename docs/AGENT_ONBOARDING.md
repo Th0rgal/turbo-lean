@@ -109,7 +109,16 @@ If the same modules are refused again after the edit, the dependency is probably
 
 ## Git requirement
 
-TurboLean runs git only through a trusted wrapper that requires git ≥ 2.46 (`crates/turbo-lean/src/trusted_tools.rs`, `MIN_GIT`), because older git silently fetches missing objects of partial clones through repository-configured helpers. Without it, TurboLean fails closed wherever it needs git: `pr-verify` / `ci-verify`, `impact`, cache sync, and the check that a dependency is a clean checkout of its pinned revision (`module_builder/freshness.rs`). That last check is what `[host_effects] trust` depends on, so without git ≥ 2.46 Mathlib-style dependencies count as not pinned, the trust list cannot apply and their host-effect modules stay refused. A project without git dependencies or host-effect modules can still use `check` and MCP. `turbo-lean doctor` reports a too-old git as a warning, not a blocking failure.
+TurboLean runs git only through a trusted wrapper that requires git ≥ 2.46 (`crates/turbo-lean/src/trusted_tools.rs`, `MIN_GIT`), because older git silently fetches missing objects of partial clones through repository-configured helpers and has no `GIT_NO_LAZY_FETCH` to stop it.
+
+Git 2.39 to 2.45 (Debian 12 ships 2.39, Ubuntu 24.04 ships 2.43) is accepted for one repository at a time, when its metadata on disk shows there is nothing to fetch lazily (`no_lazy_fetch_source`). The check reads the `.git` directory, the `.git` file plus `commondir` of a linked worktree or submodule, or a bare repository itself. It runs on every repository a command touches, including a `-C` target and the source of a local clone or fetch. It requires all of the following:
+
+- no `promisor`, `partialclone` or `include` in `config` / `config.worktree`, and every `repositoryformatversion` entry exactly 0 or 1;
+- a valid `HEAD` and `refs`, and no stray bare-repository files (`HEAD`, `objects`, `refs`, `commondir`) between the directory and its repository;
+- a real `objects` directory with no `*.promisor` pack and no `objects/info/alternates`;
+- no symlinked or unreadable metadata.
+
+A plain `git clone` and its `git worktree add` checkouts pass. A `--filter` partial clone, a `--reference`/`--shared` clone, or a directory outside any repository still needs git ≥ 2.46, and the warning names the marker it found. Without a usable git, TurboLean fails closed wherever it needs git: `pr-verify` / `ci-verify`, `impact`, cache sync, and the check that a dependency is a clean checkout of its pinned revision (`module_builder/freshness.rs`). That last check is what `[host_effects] trust` depends on, so without git ≥ 2.46 Mathlib-style dependencies count as not pinned, the trust list cannot apply and their host-effect modules stay refused. A project without git dependencies or host-effect modules can still use `check` and MCP. `turbo-lean doctor` reports a too-old git as a warning, not a blocking failure.
 
 Check with `turbo-lean doctor`. Remedies:
 
@@ -141,7 +150,7 @@ Set `TURBO_LEAN_GIT` before running `turbo-lean setup` so the MCP server inherit
 |---|---|
 | `turbo-lean: command not found` | `export PATH="$HOME/.local/bin:$PATH"` (or the `TURBO_LEAN_INSTALL_DIR` you used). |
 | Tools are missing in the agent session | Restart the session after `turbo-lean setup`; verify with `turbo-lean doctor` (`mcp_registration`). |
-| `Trusted Git unavailable ... Git >= 2.46` | See [Git requirement](#git-requirement). |
+| `Trusted Git unavailable ... Git >= 2.46` | See [Git requirement](#git-requirement). With git 2.39–2.45, the message names the partial-clone marker that was found. |
 | `Refusing to trust stale external host-effect dependency module(s)` | Follow the [procedure](#procedure-when-check-refuses-host-effect-modules). |
 | `doctor` reports the toolchain as not usable | Run the `elan toolchain install <toolchain>` line it prints (the project's `lean-toolchain`). TurboLean refuses toolchains older than Lean 4.31 (`resolve_toolchain_compiler_with_roots` in `crates/turbo-lean/src/module_builder/dag.rs`). |
 | First check on a large project times out | Run `turbo-lean check <file> --timeout 600` from the shell and allow time for the first library replay. |
