@@ -468,6 +468,256 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
     Ok((seeded_count, first_skip_reason))
 }
 
+/// A warm DAG may flatten a dependency into oleans. Reconstruct the native
+/// graph from source before deriving any library identities or load order.
+fn native_posture_sources(cfg: &ProjectConfig, warm: &ModuleDag) -> Result<Option<ModuleDag>> {
+    anyhow::ensure!(!cfg.is_untrusted, "Trusted posture overlay required");
+    let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    if !packages().any(|pkg| {
+        pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true))
+    }) && warm.shared_libs.is_empty()
+        && !warm
+            .nodes
+            .values()
+            .any(|n| n.needs_dynlib || n.precompile_modules)
+    {
+        return Ok(None);
+    }
+    let source = build_posture_source_dag(cfg)?;
+    // Expansion may supply hidden dependencies but cannot discard a known
+    // provider, change its role, or reverse its original load or link order.
+    fn retained<T: PartialEq>(old: Vec<T>, new: Vec<T>) -> bool {
+        let mut expanded = new.iter();
+        old.iter().all(|item| expanded.any(|next| next == item))
+    }
+    for old in &warm.shared_libs {
+        let new = source
+            .shared_libs
+            .iter()
+            .find(|s| s.pkg_root == old.pkg_root && s.lib_name == old.lib_name)
+            .context("Lost posture shared library")?;
+        anyhow::ensure!(
+            new.path == old.path
+                && new.is_plugin == old.is_plugin
+                && retained(old.local_modules.clone(), new.local_modules.clone())
+                && retained(
+                    compute_shared_lib_link_libs(warm, old),
+                    compute_shared_lib_link_libs(&source, new)
+                ),
+            "Changed shared posture provider {}",
+            old.lib_name
+        );
+    }
+    for (name, old) in &warm.nodes {
+        let new = source.nodes.get(name).context("Lost posture source")?;
+        anyhow::ensure!(
+            new.pkg_root == old.pkg_root
+                && new.src_path == old.src_path
+                && new.olean_path == old.olean_path
+                && new.target_name == old.target_name
+                && new.precompile_modules == old.precompile_modules,
+            "Changed posture provider for {name}"
+        );
+        let before = compute_module_raw_import_dynlibs(warm, old);
+        let after = compute_module_raw_import_dynlibs(&source, new);
+        anyhow::ensure!(
+            retained(
+                mk_load_order_paths(warm, &before)?,
+                mk_load_order_paths(&source, &after)?
+            ) && retained(before, after)
+                && (!old.needs_dynlib
+                    || (new.needs_dynlib
+                        && retained(
+                            compute_module_dynlib_link_libs(warm, old),
+                            compute_module_dynlib_link_libs(&source, new),
+                        ))),
+            "Lost native posture input for {name}"
+        );
+        for (dep, path) in &old.external_olean_deps {
+            anyhow::ensure!(
+                source.nodes.get(dep).is_some_and(|n| n.olean_path == *path),
+                "Cannot expand posture provider {dep} from {}",
+                path.display()
+            );
+        }
+    }
+    Ok(Some(source))
+}
+
+// Keep the package identity used for cwd, manifest policy and native lookups.
+// Only staging and publication need a separate root. The caller has
+// already redirected the node's output paths into this overlay.
+fn compile_overlay_module(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    node: &ModuleNode,
+    lp: &str,
+    ld: &str,
+    root: &Path,
+) -> Result<()> {
+    let staged = compile_single_module_staged_with_priority(
+        cfg, dag, node, root, lp, ld, false, None, true, 1, false,
+    )?;
+    // Publication and rollback both constrain filesystem operations to
+    // pkg_root. Never feed this storage-only copy back into the DAG or Lean.
+    let mut publication = node.clone();
+    publication.pkg_root = root.to_path_buf();
+    publish_staged_module_compile_output(&publication, staged)?;
+    Ok(())
+}
+
+pub(crate) fn compile_posture_overlay(
+    cfg: &ProjectConfig,
+    warm: &ModuleDag,
+    dirty: &[String],
+    root: &Path,
+) -> Result<PathBuf> {
+    let Some(source) = native_posture_sources(cfg, warm)? else {
+        return compile_overlay_modules(cfg, warm, dirty, root, true);
+    };
+    let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    let (_, _, _, _, custom_cc) = lake_cc_and_flags(cfg)?;
+    anyhow::ensure!(
+        !custom_cc && packages().all(|p| p.extern_libs.is_empty()),
+        "Native posture overlay requires bundled compiler and no external archives"
+    );
+
+    // Retain original package roots for DAG lookups and Lean compilation.
+    let lib = root.join("lib/lean");
+    let ir = root.join("ir");
+    fs::create_dir_all(&lib)?;
+    fs::create_dir_all(&ir)?;
+    let mut private = source.clone();
+    let mut paths = BTreeMap::new();
+    let mut destinations = BTreeSet::new();
+    let mut register = |old: PathBuf, new: PathBuf| -> Result<()> {
+        anyhow::ensure!(
+            old.file_name() == new.file_name()
+                && new.parent() == Some(&lib)
+                && destinations.insert(new.clone())
+                && paths.insert(old, new).is_none(),
+            "Ambiguous native posture output"
+        );
+        Ok(())
+    };
+    for (name, node) in &mut private.nodes {
+        anyhow::ensure!(
+            node.external_olean_deps.is_empty(),
+            "Opaque native posture input for {name}"
+        );
+        let rel = module_name_to_rel_slash(name);
+        let suffix = format!("{rel}.olean");
+        anyhow::ensure!(
+            crate::materialize_plan::is_safe_rel_path(&suffix),
+            "Invalid overlay module {name}"
+        );
+        node.olean_path = lib.join(suffix);
+        node.ilean_path = lib.join(format!("{rel}.ilean"));
+        node.c_path = ir.join(format!("{rel}.c"));
+        if node.needs_dynlib {
+            register(
+                module_dynlib_so_path(&source.nodes[name]).context("Missing plugin")?,
+                module_dynlib_so_path(node).context("Missing private plugin")?,
+            )?;
+        }
+    }
+    for sl in &mut private.shared_libs {
+        let dst = lib.join(sl.path.file_name().context("Missing shared library name")?);
+        register(sl.path.clone(), dst.clone())?;
+        sl.path = dst;
+    }
+    let relocate = |p: &PathBuf| {
+        paths
+            .get(p)
+            .cloned()
+            .with_context(|| format!("Unbound native input {}", p.display()))
+    };
+    let mapped = |ps: Vec<PathBuf>| ps.iter().map(relocate).collect::<Result<Vec<_>>>();
+    let lp = format!("{}:{}", lib.display(), cfg.toolchain_lib_lean.display());
+    let ld = format!("{lp}:{}", cfg.toolchain_lib.display());
+    let mut built = BTreeSet::new();
+    let mut objects = BTreeMap::new();
+    for name in &source.topological_order {
+        let original = &source.nodes[name];
+        let node = &private.nodes[name];
+        let raw = compute_module_raw_import_dynlibs(&source, original);
+        let redirected = compute_module_raw_import_dynlibs(&private, node);
+        anyhow::ensure!(
+            mapped(raw.clone())? == redirected,
+            "Changed native imports for {name}"
+        );
+        let order = mk_load_order_paths(&source, &raw)?;
+        let expected = order
+            .iter()
+            .map(|(p, plugin)| Ok((relocate(p)?, *plugin)))
+            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            expected == mk_load_order_paths(&private, &redirected)?
+                && redirected
+                    .iter()
+                    .all(|p| expected.iter().any(|(q, _)| q == p)),
+            "Changed native load order for {name}"
+        );
+
+        // Link on demand, in dependency order. Only objects produced in this
+        // overlay may supply a module plugin or a whole shared library.
+        for ((path, _), (dst, _)) in order.iter().zip(&expected) {
+            if built.contains(dst) {
+                continue;
+            }
+            let (members, links, private_links) =
+                if let Some(i) = source.shared_libs.iter().position(|sl| sl.path == *path) {
+                    let sl = &source.shared_libs[i];
+                    (
+                        sl.local_modules.clone(),
+                        compute_shared_lib_link_libs(&source, sl),
+                        compute_shared_lib_link_libs(&private, &private.shared_libs[i]),
+                    )
+                } else {
+                    let provider = source
+                        .nodes
+                        .values()
+                        .find(|n| n.needs_dynlib && module_dynlib_so_path(n).as_ref() == Some(path))
+                        .context("Missing posture plugin provider")?;
+                    (
+                        vec![provider.module_name.clone()],
+                        compute_module_dynlib_link_libs(&source, provider),
+                        compute_module_dynlib_link_libs(
+                            &private,
+                            &private.nodes[&provider.module_name],
+                        ),
+                    )
+                };
+            anyhow::ensure!(
+                mapped(links)? == private_links && private_links.iter().all(|p| built.contains(p)),
+                "Missing or changed posture link inputs for {}",
+                path.display()
+            );
+            let objs = members
+                .iter()
+                .map(|m| {
+                    objects
+                        .get(m)
+                        .cloned()
+                        .with_context(|| format!("Missing fresh object for {m}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                !objs.is_empty() && !dst.exists(),
+                "Invalid posture output {}",
+                dst.display()
+            );
+            build_shared_object(cfg, &private, dst, &objs, &private_links)?;
+            built.insert(dst.clone());
+        }
+        compile_overlay_module(cfg, &private, node, &lp, &ld, root)?;
+        if node.needs_co_export {
+            objects.insert(name.clone(), build_module_co_export(cfg, node)?);
+        }
+    }
+    Ok(lib)
+}
+
 /// Compile `dirty_mods` (already in topological wave order) into `overlay_root/{lib/lean,ir}`
 /// after seeding fresh non-dirty root-package artifacts so `overlay_lib_dir/<pkg>/` never shadows
 /// sibling `.lake/build` modules under Lean's package-root `findOLean` rule, without mutating
@@ -477,6 +727,16 @@ pub(crate) fn compile_overlay_modules_direct(
     dag: &ModuleDag,
     dirty_mods: &[String],
     overlay_root: &Path,
+) -> Result<PathBuf> {
+    compile_overlay_modules(cfg, dag, dirty_mods, overlay_root, false)
+}
+
+fn compile_overlay_modules(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    dirty_mods: &[String],
+    overlay_root: &Path,
+    posture: bool,
 ) -> Result<PathBuf> {
     let overlay_lib_dir = overlay_root.join("lib/lean");
     let overlay_ir_dir = overlay_root.join("ir");
@@ -532,7 +792,9 @@ pub(crate) fn compile_overlay_modules_direct(
         let rel_slash = module_name_to_rel_slash(mod_name);
         let dst_olean = seed_olean_into_overlay(mod_name, &orig_node.olean_path)?;
         let mut seeded_node = orig_node.clone();
-        seeded_node.pkg_root = overlay_root.to_path_buf();
+        if !posture {
+            seeded_node.pkg_root = overlay_root.to_path_buf();
+        }
         seeded_node.olean_path = dst_olean;
         seeded_node.ilean_path = overlay_lib_dir.join(format!("{rel_slash}.ilean"));
         overlay_dag.nodes.insert(mod_name.clone(), seeded_node);
@@ -547,22 +809,13 @@ pub(crate) fn compile_overlay_modules_direct(
             .clone();
         let rel_slash = module_name_to_rel_slash(mod_name);
         let mut node = orig_node;
-        node.pkg_root = overlay_root.to_path_buf();
+        if !posture {
+            node.pkg_root = overlay_root.to_path_buf();
+        }
         node.olean_path = overlay_lib_dir.join(format!("{}.olean", rel_slash));
         node.ilean_path = overlay_lib_dir.join(format!("{}.ilean", rel_slash));
         node.c_path = overlay_ir_dir.join(format!("{}.c", rel_slash));
-        let staged = compile_single_module_staged(
-            cfg,
-            &overlay_dag,
-            &node,
-            &overlay_lp,
-            &ld_lp,
-            false,
-            None,
-            true,
-            1,
-        )?;
-        let _ = publish_staged_module_compile_output(&node, staged)?;
+        compile_overlay_module(cfg, &overlay_dag, &node, &overlay_lp, &ld_lp, overlay_root)?;
         overlay_dag.nodes.insert(mod_name.clone(), node);
     }
     Ok(overlay_lib_dir)
@@ -2315,7 +2568,10 @@ pub(super) fn compute_shared_lib_link_libs(dag: &ModuleDag, sl: &SharedLibSpec) 
     out
 }
 
-pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+pub(super) fn mk_load_order_paths(
+    dag: &ModuleDag,
+    paths: &[PathBuf],
+) -> Result<Vec<(PathBuf, bool)>> {
     let mut by_path: HashMap<PathBuf, &SharedLibSpec> = HashMap::new();
     for sl in &dag.shared_libs {
         by_path.insert(sl.path.clone(), sl);
@@ -2338,7 +2594,7 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
                 .to_string()
         }
     };
-    let mut visited: HashSet<String> = HashSet::new();
+    let mut visited = HashMap::new();
     let mut order = Vec::new();
     #[allow(clippy::too_many_arguments)]
     fn go(
@@ -2348,16 +2604,25 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
         dynlib_name: &dyn Fn(&Path) -> String,
         p: &Path,
         visiting: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
+        visited: &mut HashMap<String, PathBuf>,
         order: &mut Vec<(PathBuf, bool)>,
-    ) {
+    ) -> Result<()> {
         let name = dynlib_name(p);
-        if visited.contains(&name) {
-            return;
+        // Lake deduplicates loads by stem. A second provider cannot be
+        // represented by that order without silently dropping an input.
+        if let Some(first) = visited.get(&name) {
+            anyhow::ensure!(
+                first == p,
+                "Ambiguous native load stem {name}: {} and {}",
+                first.display(),
+                p.display()
+            );
+            return Ok(());
         }
-        if !visiting.insert(name.clone()) {
-            return;
-        }
+        anyhow::ensure!(
+            visiting.insert(name.clone()),
+            "Cyclic native load at {name}"
+        );
         if let Some(sl) = by_path.get(p) {
             for dep_p in compute_shared_lib_link_libs(dag, sl) {
                 go(
@@ -2369,7 +2634,7 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
                     visiting,
                     visited,
                     order,
-                );
+                )?;
             }
             order.push((sl.path.clone(), sl.is_plugin));
         } else if let Some(mn) = mod_by_dynlib.get(p) {
@@ -2383,14 +2648,15 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
                     visiting,
                     visited,
                     order,
-                );
+                )?;
             }
             order.push((p.to_path_buf(), true));
         } else {
             order.push((p.to_path_buf(), true));
         }
         visiting.remove(&name);
-        visited.insert(name);
+        visited.insert(name, p.to_path_buf());
+        Ok(())
     }
     let mut visiting = HashSet::new();
     for p in paths {
@@ -2403,17 +2669,17 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
             &mut visiting,
             &mut visited,
             &mut order,
-        );
+        )?;
     }
-    order
+    Ok(order)
 }
 
 pub(super) fn compute_module_setup_load_order(
     dag: &ModuleDag,
     node: &ModuleNode,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let raw = compute_module_raw_import_dynlibs(dag, node);
-    let ordered = mk_load_order_paths(dag, &raw);
+    let ordered = mk_load_order_paths(dag, &raw)?;
     let mut dynlibs = Vec::new();
     let mut plugins = Vec::new();
     for (p, is_plugin) in ordered {
@@ -2423,7 +2689,7 @@ pub(super) fn compute_module_setup_load_order(
             dynlibs.push(p);
         }
     }
-    (dynlibs, plugins)
+    Ok((dynlibs, plugins))
 }
 
 /// Setup-JSON import information of modules outside the DAG (dependency packages), keyed by
@@ -2455,7 +2721,7 @@ pub(super) fn build_setup_json(
             verification_lake_option(k, v).to_json_value(),
         );
     }
-    let (mut dynlibs, mut plugins) = compute_module_setup_load_order(dag, node);
+    let (mut dynlibs, mut plugins) = compute_module_setup_load_order(dag, node)?;
     if let Some(paths) = import_dynlib_paths {
         for p in paths {
             if !dynlibs.contains(p) && !plugins.contains(p) {
@@ -6216,6 +6482,7 @@ fn build_project_modules_native_inner(
                     cfg_ref,
                     dag_ref,
                     node,
+                    &node.pkg_root,
                     lp_ref,
                     ld_ref,
                     is_untrusted,

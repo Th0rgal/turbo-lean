@@ -2973,7 +2973,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
         let scratch_base = crate::check::verified_private_temp_scratch_base()?;
         let ov_guard =
             crate::check::PrivateScratchDir::create(&scratch_base, "turbo_csimp_posture_ov")?;
-        let ov_lib = crate::module_builder::compile_overlay_modules_direct(
+        let ov_lib = crate::module_builder::compile_posture_overlay(
             &cfg,
             &dag,
             &dirty_mods,
