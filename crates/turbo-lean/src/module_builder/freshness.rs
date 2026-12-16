@@ -7341,17 +7341,312 @@ pub(super) fn resolve_olean_import_closure_cached_with_stat_memo(
     )
 }
 
-#[allow(clippy::type_complexity)]
-#[derive(Clone)]
-pub(super) struct ReplayClosureMemoEntry {
+/// Per-node replay memo (#835): only the node's *direct* imports plus a reachability bitset over
+/// node ids. Transitive closures are assembled on demand from the set bits, so memory is
+/// O(edges + nodes^2/8 bytes) instead of one owned copy of every closure per DAG node.
+pub(super) struct NodeMeta {
+    /// Strictly increasing per memoized node; a closure is consistent only while no node it
+    /// reaches carries a newer generation than its own (see `replay_closure_of`).
     pub(super) generation: u64,
     /// Set once the entry's resolution and replay digests have been re-verified; afterwards only
     /// the stat signatures of its reach are re-checked (see `closure_memo_is_fresh`).
     pub(super) digests_verified: std::cell::Cell<bool>,
+    /// Bit `i` is set iff node `i` is this node or a non-toolchain `.olean` it imports transitively.
+    pub(super) reach_bits: Vec<u64>,
+    pub(super) direct_resolved: Vec<(String, PathBuf)>,
+    pub(super) direct_tc: Vec<String>,
+    pub(super) direct_non_tc: Vec<(String, PathBuf, String)>,
+}
+
+/// Transitive closure of one memoized node, borrowed from `node_meta`: `reach` ascending, module
+/// lists sorted and deduplicated by module name (the order the env digest binds).
+#[derive(Default)]
+pub(super) struct ReplayClosure<'a> {
     pub(super) reach: Vec<usize>,
-    pub(super) resolved_mods: Vec<(String, PathBuf)>,
-    pub(super) tc_mods: Vec<String>,
-    pub(super) non_tc_mods: Vec<(String, PathBuf, String)>,
+    pub(super) resolved_mods: Vec<&'a (String, PathBuf)>,
+    pub(super) tc_mods: Vec<&'a str>,
+    pub(super) non_tc_mods: Vec<&'a (String, PathBuf, String)>,
+}
+
+pub(super) fn reach_bit_ids(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter().enumerate().flat_map(|(w, &word)| {
+        let mut rest = word;
+        std::iter::from_fn(move || {
+            (rest != 0).then(|| {
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                w * 64 + bit
+            })
+        })
+    })
+}
+
+/// Reach bitset of `uid`: itself plus the union of its children's reach bitsets.
+pub(super) fn merge_reach_bits<'a>(
+    uid: usize,
+    children: impl Iterator<Item = &'a [u64]>,
+) -> Vec<u64> {
+    let mut bits = vec![0u64; uid / 64 + 1];
+    bits[uid / 64] |= 1 << (uid % 64);
+    for child in children {
+        if child.len() > bits.len() {
+            bits.resize(child.len(), 0);
+        }
+        for (dst, src) in bits.iter_mut().zip(child) {
+            *dst |= *src;
+        }
+    }
+    bits
+}
+
+/// Closure of `root`, or `None` when any reached node is missing or was re-memoized after `root`
+/// (then the caller must recompute: fail closed instead of mixing metadata generations).
+pub(super) fn replay_closure_of(
+    node_meta: &[Option<NodeMeta>],
+    root: usize,
+) -> Option<ReplayClosure<'_>> {
+    let entry = node_meta.get(root)?.as_ref()?;
+    let mut closure = ReplayClosure {
+        reach: reach_bit_ids(&entry.reach_bits).collect(),
+        ..Default::default()
+    };
+    for &nid in &closure.reach {
+        let meta = node_meta.get(nid)?.as_ref()?;
+        if meta.generation > entry.generation {
+            return None;
+        }
+        closure.resolved_mods.extend(meta.direct_resolved.iter());
+        closure
+            .tc_mods
+            .extend(meta.direct_tc.iter().map(String::as_str));
+        closure.non_tc_mods.extend(meta.direct_non_tc.iter());
+    }
+    closure.resolved_mods.sort_unstable();
+    closure.resolved_mods.dedup_by(|a, b| a.0 == b.0);
+    closure.tc_mods.sort_unstable();
+    closure.tc_mods.dedup();
+    closure.non_tc_mods.sort_unstable();
+    closure.non_tc_mods.dedup_by(|a, b| a.0 == b.0);
+    Some(closure)
+}
+
+/// `turbo-lean-olean-transitive-env-v1` digest over a closure's sorted module lists.
+pub(super) fn transitive_env_digest(
+    githash: &str,
+    policy_dig: &str,
+    closure: &ReplayClosure<'_>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-olean-transitive-env-v1\n");
+    update_lp(&mut h, b"githash", githash.as_bytes());
+    if !policy_dig.is_empty() {
+        update_lp(&mut h, b"kernel_policy", policy_dig.as_bytes());
+    }
+    h.update(&(closure.tc_mods.len() as u64).to_le_bytes());
+    for tc_m in &closure.tc_mods {
+        update_lp(&mut h, b"tc", tc_m.as_bytes());
+    }
+    h.update(&(closure.non_tc_mods.len() as u64).to_le_bytes());
+    for (dep_m, _, dep_dig) in &closure.non_tc_mods {
+        update_lp(&mut h, b"dep_mod", dep_m.as_bytes());
+        update_lp(&mut h, b"dep_dig", dep_dig.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Every 1024th call, fail closed when this process's private RSS exceeds `TURBO_LEAN_MAX_MEMORY_MB`
+/// (#835/#794): a clear error instead of a silent kernel OOM-kill of the host process.
+pub(crate) fn host_rss_guard(tick: &mut u32, what: &str) -> Result<()> {
+    *tick = tick.wrapping_add(1);
+    if *tick % 1024 != 0 {
+        return Ok(());
+    }
+    let Some(budget_mb) = std::env::var("TURBO_LEAN_MAX_MEMORY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+    else {
+        return Ok(());
+    };
+    let rss_mb = crate::zygote::measure_private_rss_mb(std::process::id());
+    anyhow::ensure!(
+        rss_mb <= budget_mb,
+        "turbo-lean host process reached {rss_mb} MiB private RSS during {what}, above `--max-memory-mb {budget_mb}` (`TURBO_LEAN_MAX_MEMORY_MB`): aborting before the kernel OOM-kills it. Raise `--max-memory-mb`, or narrow the build/check to fewer modules"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod replay_closure_tests {
+    use super::*;
+
+    /// 2,500-node dense diamond DAG (#835): node `i` imports `i+1..=i+3` plus one toolchain
+    /// module. Closures built from reach bitsets must hash exactly like a reference walk that
+    /// recomputes each closure from scratch with the pre-#835 sort/dedup/digest encoding.
+    #[test]
+    fn dense_diamond_closure_digests_match_reference_walk_with_bounded_heap() {
+        const N: usize = 2500;
+        let name = |i: usize| format!("Dep.M{i:04}");
+        let path =
+            |i: usize| PathBuf::from(format!("/pkgs/dep/.lake/build/lib/lean/Dep/M{i:04}.olean"));
+        let children = |i: usize| (i + 1..=(i + 3).min(N - 1)).filter(move |&c| c != i);
+        let mut meta: Vec<Option<NodeMeta>> = (0..N).map(|_| None).collect();
+        for (generation, uid) in (0..N).rev().enumerate() {
+            let tc = format!("Init.T{}", uid % 7);
+            let mut direct_resolved = vec![(tc.clone(), PathBuf::from(format!("/tc/{tc}.olean")))];
+            let mut direct_non_tc = Vec::new();
+            for c in children(uid) {
+                direct_resolved.push((name(c), path(c)));
+                direct_non_tc.push((name(c), path(c), format!("dig{c}")));
+            }
+            let reach_bits = merge_reach_bits(
+                uid,
+                children(uid).map(|c| meta[c].as_ref().unwrap().reach_bits.as_slice()),
+            );
+            meta[uid] = Some(NodeMeta {
+                generation: generation as u64 + 1,
+                digests_verified: std::cell::Cell::new(true),
+                reach_bits,
+                direct_resolved,
+                direct_tc: vec![tc],
+                direct_non_tc,
+            });
+        }
+        let reference = |root: usize, policy: &str| -> (Vec<usize>, String) {
+            let mut seen = vec![false; N];
+            let mut stack = vec![root];
+            let (mut tc, mut non_tc) = (Vec::new(), Vec::new());
+            while let Some(u) = stack.pop() {
+                if std::mem::replace(&mut seen[u], true) {
+                    continue;
+                }
+                tc.push(format!("Init.T{}", u % 7));
+                for c in children(u) {
+                    non_tc.push((name(c), format!("dig{c}")));
+                    stack.push(c);
+                }
+            }
+            tc.sort_unstable();
+            tc.dedup();
+            non_tc.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            non_tc.dedup_by(|a, b| a.0 == b.0);
+            let mut h = blake3::Hasher::new();
+            h.update(b"turbo-lean-olean-transitive-env-v1\n");
+            update_lp(&mut h, b"githash", b"abc123");
+            if !policy.is_empty() {
+                update_lp(&mut h, b"kernel_policy", policy.as_bytes());
+            }
+            h.update(&(tc.len() as u64).to_le_bytes());
+            for m in &tc {
+                update_lp(&mut h, b"tc", m.as_bytes());
+            }
+            h.update(&(non_tc.len() as u64).to_le_bytes());
+            for (m, d) in &non_tc {
+                update_lp(&mut h, b"dep_mod", m.as_bytes());
+                update_lp(&mut h, b"dep_dig", d.as_bytes());
+            }
+            let reach = (0..N).filter(|&i| seen[i]).collect();
+            (reach, h.finalize().to_hex().to_string())
+        };
+        for root in (0..N).step_by(97).chain([N - 1, N - 2, N - 3]) {
+            let closure = replay_closure_of(&meta, root).unwrap();
+            for policy in ["", "policy-digest"] {
+                let (reach, digest) = reference(root, policy);
+                assert_eq!(closure.reach, reach, "reach of node {root}");
+                assert_eq!(
+                    transitive_env_digest("abc123", policy, &closure),
+                    digest,
+                    "node {root}"
+                );
+            }
+            assert_eq!(closure.non_tc_mods.len(), N - 1 - root);
+            assert_eq!(
+                closure.resolved_mods.len(),
+                closure.non_tc_mods.len() + closure.tc_mods.len()
+            );
+        }
+        // O(N^2 / 8) bitset bytes and O(edges) direct entries, never a closure copy per node.
+        let bitset_bytes: usize = meta.iter().flatten().map(|m| m.reach_bits.len() * 8).sum();
+        assert!(
+            bitset_bytes <= N * N.div_ceil(64) * 8,
+            "{bitset_bytes} bitset bytes"
+        );
+        let direct_entries: usize = meta.iter().flatten().map(|m| m.direct_non_tc.len()).sum();
+        assert_eq!(
+            direct_entries,
+            (0..N).map(|i| children(i).count()).sum::<usize>()
+        );
+        // A reached node re-memoized after its parent invalidates the parent's closure.
+        meta[N - 1].as_mut().unwrap().generation = u64::MAX;
+        assert!(replay_closure_of(&meta, 0).is_none());
+    }
+
+    /// Pseudo-random DAGs: bitset closures equal the pre-#835 per-node clone/sort/dedup memo.
+    #[test]
+    fn random_dag_closures_match_pre_835_clone_memo() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % m
+        };
+        const N: usize = 400;
+        // Children have larger ids: memoized in reverse id order like a post-order walk.
+        let kids: Vec<Vec<usize>> = (0..N)
+            .map(|u| {
+                (0..next(6))
+                    .map(|_| u + 1 + next(N - u))
+                    .filter(|&c| c < N)
+                    .collect()
+            })
+            .collect();
+        type Old = (Vec<usize>, Vec<String>, Vec<(String, PathBuf, String)>);
+        let mut old: Vec<Option<Old>> = (0..N).map(|_| None).collect();
+        let mut meta: Vec<Option<NodeMeta>> = (0..N).map(|_| None).collect();
+        for (generation, uid) in (0..N).rev().enumerate() {
+            let tc: Vec<String> = (0..next(3)).map(|_| format!("T{}", next(20))).collect();
+            let dep = |c| {
+                (
+                    format!("D.M{c}"),
+                    PathBuf::from(format!("/d/M{c}")),
+                    format!("h{c}"),
+                )
+            };
+            let non_tc: Vec<(String, PathBuf, String)> = kids[uid].iter().map(dep).collect();
+            let (mut reach, mut tc_v, mut non_v) = (vec![uid], tc.clone(), non_tc.clone());
+            for &c in &kids[uid] {
+                let (r, t, n) = old[c].as_ref().unwrap();
+                reach.extend_from_slice(r);
+                tc_v.extend(t.iter().cloned());
+                non_v.extend(n.iter().cloned());
+            }
+            reach.sort_unstable();
+            reach.dedup();
+            tc_v.sort_unstable();
+            tc_v.dedup();
+            non_v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            non_v.dedup_by(|a, b| a.0 == b.0);
+            old[uid] = Some((reach, tc_v, non_v));
+            let bits = kids[uid]
+                .iter()
+                .map(|&c| meta[c].as_ref().unwrap().reach_bits.as_slice());
+            let reach_bits = merge_reach_bits(uid, bits);
+            meta[uid] = Some(NodeMeta {
+                generation: generation as u64 + 1,
+                digests_verified: std::cell::Cell::new(true),
+                reach_bits,
+                direct_resolved: Vec::new(),
+                direct_tc: tc,
+                direct_non_tc: non_tc,
+            });
+        }
+        for uid in 0..N {
+            let (reach, tc, non_tc) = old[uid].as_ref().unwrap();
+            let c = replay_closure_of(&meta, uid).unwrap();
+            assert_eq!(&c.reach, reach);
+            assert_eq!(c.tc_mods, tc.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(c.non_tc_mods, non_tc.iter().collect::<Vec<_>>());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -7369,7 +7664,8 @@ pub(crate) struct ReplayLookupBatchCache {
     pub(super) next_closure_gen: u64,
     pub(super) node_pool: Vec<PathBuf>,
     pub(super) node_ids: HashMap<PathBuf, usize>,
-    pub(super) node_closures: Vec<Option<ReplayClosureMemoEntry>>,
+    pub(super) node_meta: Vec<Option<NodeMeta>>,
+    pub(super) rss_tick: u32,
     pub(super) node_header_sigs: Vec<Option<crate::zygote::OleanFileStatSig>>,
     pub(super) batch_read_only: bool,
     /// Opt-in (`reuse_verified_closures`): a closure entry verified since the last
@@ -7449,7 +7745,8 @@ impl ReplayLookupBatchCache {
             next_closure_gen: 1,
             node_pool: Vec::new(),
             node_ids: HashMap::new(),
-            node_closures: Vec::new(),
+            node_meta: Vec::new(),
+            rss_tick: 0,
             node_header_sigs: Vec::new(),
             batch_read_only: false,
             reuse_verified_closures: false,
@@ -7582,20 +7879,30 @@ impl ReplayLookupBatchCache {
         let owned = path.to_path_buf();
         self.node_pool.push(owned.clone());
         self.node_ids.insert(owned, id);
-        self.node_closures.push(None);
+        self.node_meta.push(None);
         self.node_header_sigs.push(None);
         id
     }
 
-    pub(super) fn closure_memo_is_fresh(&self, entry: &ReplayClosureMemoEntry) -> bool {
+    pub(super) fn replay_closure(&self, id: usize) -> Option<ReplayClosure<'_>> {
+        replay_closure_of(&self.node_meta, id)
+    }
+
+    pub(super) fn closure_memo_is_fresh(&self, id: usize) -> bool {
+        let Some(entry) = self.node_meta.get(id).and_then(Option::as_ref) else {
+            return false;
+        };
         if self.batch_read_only {
             return true;
         }
-        for &nid in &entry.reach {
+        for nid in reach_bit_ids(&entry.reach_bits) {
             let Some(expected_sig) = self.node_header_sigs[nid] else {
                 return false;
             };
-            if !crate::zygote::dev_records_subsecond_timestamps(&expected_sig)
+            if self.node_meta[nid]
+                .as_ref()
+                .is_none_or(|m| m.generation > entry.generation)
+                || !crate::zygote::dev_records_subsecond_timestamps(&expected_sig)
                 || path_olean_stat_sig(&self.node_pool[nid]) != Some(expected_sig)
             {
                 return false;
@@ -7610,12 +7917,15 @@ impl ReplayLookupBatchCache {
         if self.reuse_verified_closures && entry.digests_verified.get() {
             return true;
         }
-        for (m, cached_p) in &entry.resolved_mods {
+        let Some(closure) = self.replay_closure(id) else {
+            return false;
+        };
+        for (m, cached_p) in closure.resolved_mods {
             if self.resolve_module_along_dirs_memoized(m).as_ref() != Some(cached_p) {
                 return false;
             }
         }
-        for (_, dep_p, expected_dig) in &entry.non_tc_mods {
+        for (_, dep_p, expected_dig) in closure.non_tc_mods {
             let Some(cur_dig) = self.verified_dep_digest(dep_p) else {
                 return false;
             };
@@ -7629,8 +7939,8 @@ impl ReplayLookupBatchCache {
 
     pub(super) fn ensure_node_closure(&mut self, cfg: &ProjectConfig, olean_path: &Path) -> Result<usize> {
         let mut root_id = self.intern_node(olean_path);
-        if let Some(ref entry) = self.node_closures[root_id] {
-            if self.closure_memo_is_fresh(entry) {
+        if self.node_meta[root_id].is_some() {
+            if self.closure_memo_is_fresh(root_id) {
                 return Ok(root_id);
             }
             self.invalidate_memo();
@@ -7652,12 +7962,12 @@ impl ReplayLookupBatchCache {
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Enter(uid) => {
-                    if let Some(ref existing) = self.node_closures[uid] {
-                        if fresh_this_call.contains(&uid) || self.closure_memo_is_fresh(existing) {
+                    if self.node_meta[uid].is_some() {
+                        if fresh_this_call.contains(&uid) || self.closure_memo_is_fresh(uid) {
                             fresh_this_call.insert(uid);
                             continue;
                         }
-                        self.node_closures[uid] = None;
+                        self.node_meta[uid] = None;
                         self.node_header_sigs[uid] = None;
                     }
                     if !visiting.insert(uid) {
@@ -7712,11 +8022,9 @@ impl ReplayLookupBatchCache {
                         if fresh_this_call.contains(&cid) {
                             continue;
                         }
-                        if let Some(ref e) = self.node_closures[cid] {
-                            if self.closure_memo_is_fresh(e) {
-                                fresh_this_call.insert(cid);
-                                continue;
-                            }
+                        if self.closure_memo_is_fresh(cid) {
+                            fresh_this_call.insert(cid);
+                            continue;
                         }
                         to_visit.push(cid);
                     }
@@ -7731,37 +8039,27 @@ impl ReplayLookupBatchCache {
                         stack.push(Frame::Enter(cid));
                     }
                 }
-                Frame::Exit(uid, child_ids, mut resolved_vec, mut tc_vec, mut non_tc_vec) => {
+                Frame::Exit(uid, child_ids, direct_resolved, direct_tc, direct_non_tc) => {
                     visiting.remove(&uid);
-                    let mut reach: Vec<usize> = Vec::with_capacity(1 + child_ids.len() * 8);
-                    reach.push(uid);
-                    for cid in child_ids {
-                        if let Some(ch_entry) = &self.node_closures[cid] {
-                            reach.extend_from_slice(&ch_entry.reach);
-                            resolved_vec.extend(ch_entry.resolved_mods.iter().cloned());
-                            tc_vec.extend(ch_entry.tc_mods.iter().cloned());
-                            non_tc_vec.extend(ch_entry.non_tc_mods.iter().cloned());
-                        }
-                    }
-                    reach.sort_unstable();
-                    reach.dedup();
-                    resolved_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    resolved_vec.dedup_by(|a, b| a.0 == b.0);
-                    tc_vec.sort_unstable();
-                    tc_vec.dedup();
-                    non_tc_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    non_tc_vec.dedup_by(|a, b| a.0 == b.0);
+                    let reach_bits = merge_reach_bits(
+                        uid,
+                        child_ids
+                            .iter()
+                            .filter_map(|&cid| self.node_meta[cid].as_ref())
+                            .map(|m| m.reach_bits.as_slice()),
+                    );
                     let generation = self.next_closure_gen;
                     self.next_closure_gen += 1;
-                    self.node_closures[uid] = Some(ReplayClosureMemoEntry {
+                    self.node_meta[uid] = Some(NodeMeta {
                         generation,
                         digests_verified: std::cell::Cell::new(true),
-                        reach,
-                        resolved_mods: resolved_vec,
-                        tc_mods: tc_vec,
-                        non_tc_mods: non_tc_vec,
+                        reach_bits,
+                        direct_resolved,
+                        direct_tc,
+                        direct_non_tc,
                     });
                     fresh_this_call.insert(uid);
+                    host_rss_guard(&mut self.rss_tick, "replay closure memoization")?;
                 }
             }
         }
@@ -7809,7 +8107,7 @@ impl ReplayLookupBatchCache {
         binds_policy: bool,
     ) -> Result<(usize, String)> {
         let root_id = self.ensure_node_closure(cfg, olean_path)?;
-        let Some(entry) = &self.node_closures[root_id] else {
+        let Some(entry) = self.node_meta[root_id].as_ref() else {
             anyhow::bail!(
                 "Failed to memoize binary import closure for `{}`: fail-closed",
                 olean_path.display()
@@ -7821,27 +8119,18 @@ impl ReplayLookupBatchCache {
                 return Ok((root_id, hit.clone()));
             }
         }
-        let policy_dig_ref = if binds_policy {
+        let Some(closure) = self.replay_closure(root_id) else {
+            anyhow::bail!(
+                "Inconsistent binary import closure memo for `{}`: fail-closed",
+                olean_path.display()
+            );
+        };
+        let policy_dig = if binds_policy {
             self.policy_dig.as_str()
         } else {
             ""
         };
-        let mut h = blake3::Hasher::new();
-        h.update(b"turbo-lean-olean-transitive-env-v1\n");
-        update_lp(&mut h, b"githash", cfg.lean_githash.as_bytes());
-        if binds_policy && !policy_dig_ref.is_empty() {
-            update_lp(&mut h, b"kernel_policy", policy_dig_ref.as_bytes());
-        }
-        h.update(&(entry.tc_mods.len() as u64).to_le_bytes());
-        for tc_m in entry.tc_mods.iter() {
-            update_lp(&mut h, b"tc", tc_m.as_bytes());
-        }
-        h.update(&(entry.non_tc_mods.len() as u64).to_le_bytes());
-        for (dep_m, _, dep_dig) in entry.non_tc_mods.iter() {
-            update_lp(&mut h, b"dep_mod", dep_m.as_bytes());
-            update_lp(&mut h, b"dep_dig", dep_dig.as_bytes());
-        }
-        let res = h.finalize().to_hex().to_string();
+        let res = transitive_env_digest(&cfg.lean_githash, policy_dig, &closure);
         self.env_memo.insert(
             (binds_policy, olean_path.to_path_buf()),
             (cur_gen, res.clone()),
@@ -7854,22 +8143,22 @@ impl ReplayLookupBatchCache {
         root_id: usize,
         artifact_digest: String,
     ) -> Option<VerifiedFastStoreAuthority> {
-        let entry = self.node_closures.get(root_id)?.as_ref()?;
-        if !self.closure_memo_is_fresh(entry) {
+        if !self.closure_memo_is_fresh(root_id) {
             return None;
         }
-        let mut reach_sigs = Vec::with_capacity(entry.reach.len());
-        for &nid in &entry.reach {
+        let closure = self.replay_closure(root_id)?;
+        let mut reach_sigs = Vec::with_capacity(closure.reach.len());
+        for &nid in &closure.reach {
             let sig = self.node_header_sigs.get(nid).copied().flatten()?;
             reach_sigs.push((self.node_pool.get(nid)?.clone(), sig));
         }
         Some(VerifiedFastStoreAuthority {
             artifact_digest,
             reach_sigs,
-            resolved_mods: entry.resolved_mods.clone(),
-            non_tc_mods: entry
+            resolved_mods: closure.resolved_mods.into_iter().cloned().collect(),
+            non_tc_mods: closure
                 .non_tc_mods
-                .iter()
+                .into_iter()
                 .map(|(_, p, d)| (p.clone(), d.clone()))
                 .collect(),
         })
@@ -8000,7 +8289,7 @@ impl ReplayLookupBatchCache {
         self.env_memo.clear();
         self.node_pool.clear();
         self.node_ids.clear();
-        self.node_closures.clear();
+        self.node_meta.clear();
         self.node_header_sigs.clear();
         self.batch_resolved_memo.clear();
         self.batch_digest_memo.clear();

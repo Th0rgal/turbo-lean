@@ -2736,7 +2736,7 @@ pub(super) static REPLAY_PERMITS: ReplayPermits = ReplayPermits::new();
 /// Private (anonymous) resident MiB of `pid`: `statm` resident minus file-backed/shared pages, so
 /// mmapped `.olean` imports shared through the page cache do not count. Elsewhere
 /// [`measure_process_rss_mb`].
-pub(super) fn measure_private_rss_mb(pid: u32) -> u64 {
+pub(crate) fn measure_private_rss_mb(pid: u32) -> u64 {
     #[cfg(target_os = "linux")]
     if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm")) {
         let pages: Vec<u64> = statm.split_whitespace().take(3).filter_map(|f| f.parse().ok()).collect();
