@@ -364,18 +364,17 @@ impl LakeClosureCache {
     pub(crate) fn resolve_import_site_cached(&mut self, cfg: &ProjectConfig, imp: &str) -> ImportSite {
         if let Some(&cached_tc_sig) = self.verified_toolchain_mods.get(imp) {
             let now_ns = crate::zygote::wall_clock_ns();
-            let rel = format!("{}.olean", module_name_to_rel_slash(imp));
-            let tc_olean = cfg.toolchain_lib_lean.join(&rel);
-            let not_shadowed_by_dep = cfg
-                .dep_pkgs
-                .iter()
-                .all(|dp| resolve_module_in_package(dp, false, imp).is_none())
-                && cfg
-                    .dep_pkgs
-                    .iter()
-                    .map(|dp| dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir))
-                    .chain(trusted_lean_path_dirs(cfg))
-                    .all(|d| fs::symlink_metadata(d.join(&rel)).is_err());
+            let rel_mod = module_name_to_rel_slash(imp);
+            let pkg_head = rel_mod.split('/').next().unwrap_or_default();
+            let tc_olean = cfg.toolchain_lib_lean.join(format!("{rel_mod}.olean"));
+            let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+            let not_shadowed_by_dep = resolve_importable_module_in_package(&cfg.root_pkg, true, imp).is_none()
+                && cfg.dep_pkgs.iter().all(|dp| resolve_importable_module_in_package(dp, false, imp).is_none())
+                && earlier_pkg_lib_shadows(cfg, None, imp).is_none()
+                && (cfg.is_untrusted
+                    || trusted_lean_path_dirs(cfg).into_iter().all(|d| {
+                        crate::zygote::is_toolchain_dir_match(&d, tc_opt) || !dir_claims_module_prefix(&d, pkg_head)
+                    }));
             if not_shadowed_by_dep
                 && olean_stat_sig_trusted_at(&cached_tc_sig, now_ns)
                 && path_regular_stat_sig_nofollow(&tc_olean) == Some(cached_tc_sig)
@@ -572,7 +571,7 @@ impl LakeClosureCache {
                 return true;
             }
             for imp in &hdr_to_walk.imports {
-                let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+                let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
                     Some(rs) => ImportSite::Module(Box::new(rs)),
                     None => self.resolve_import_site_cached(cfg, imp),
                 };
@@ -678,33 +677,163 @@ pub(super) fn trusted_lean_path_dirs(cfg: &ProjectConfig) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+pub(crate) fn pkg_lean_lib_dir(pkg: &PackageConfig) -> PathBuf {
+    pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir)
+}
+
+pub(crate) fn dir_claims_module_prefix(dir: &Path, pkg_head: &str) -> bool {
+    !pkg_head.is_empty()
+        && (dir.join(pkg_head).is_dir() || fs::symlink_metadata(dir.join(format!("{pkg_head}.olean"))).is_ok())
+}
+
+pub(crate) fn pkg_libs_claim_module_prefix(pkg: &PackageConfig, pkg_head: &str) -> bool {
+    !pkg_head.is_empty() && pkg.libs.iter().any(|lib| {
+        expand_lib_configured_modules(pkg, lib).ok().into_iter().flatten()
+            .any(|(m, _)| module_name_to_rel_slash(&m).split('/').next() == Some(pkg_head))
+    })
+}
+
+fn pkg_exe_rels_for_head<'a>(pkg: &'a PackageConfig, pkg_head: &'a str) -> impl Iterator<Item = (&'a str, String)> + 'a {
+    let base = pkg.pkg_root.join(&pkg.src_dir);
+    pkg.exes.iter().filter_map(move |e| {
+        let rel = module_name_to_rel_slash(&e.root);
+        let sd = e.src_dir.as_ref().map_or_else(|| base.clone(), |d| base.join(d));
+        (!pkg_head.is_empty() && rel.split('/').next() == Some(pkg_head) && sd.join(format!("{rel}.lean")).is_file())
+            .then_some((e.root.as_str(), rel))
+    })
+}
+
+pub(crate) fn pkg_claims_module_prefix(pkg: &PackageConfig, lib_dir: &Path, pkg_head: &str) -> bool {
+    dir_claims_module_prefix(lib_dir, pkg_head)
+        || pkg_exe_rels_for_head(pkg, pkg_head).next().is_some()
+        || pkg_libs_claim_module_prefix(pkg, pkg_head)
+}
+
+fn pkg_dir_prefix_solely_owned_by_exes(pkg: &PackageConfig, is_root: bool, lib_dir: &Path, pkg_head: &str) -> bool {
+    const EXTS: [&str; 13] = [
+        "olean", "olean.hash", "olean.server", "olean.server.hash", "olean.private",
+        "olean.private.hash", "ilean", "ilean.hash", "ir", "ir.hash", "trace", "ltar", "ltar.hash",
+    ];
+    let exes: Vec<String> = pkg_exe_rels_for_head(pkg, pkg_head)
+        .filter(|(root, _)| resolve_importable_module_in_package(pkg, is_root, root).is_none())
+        .map(|(_, rel)| rel)
+        .collect();
+    if exes.is_empty()
+        || fs::symlink_metadata(lib_dir.join(format!("{pkg_head}.olean")))
+            .is_ok_and(|m| !m.file_type().is_file() || !exes.iter().any(|r| r == pkg_head))
+    {
+        return false;
+    }
+    let sub = lib_dir.join(pkg_head);
+    let Ok(sm) = fs::symlink_metadata(&sub) else { return true };
+    if !sm.file_type().is_dir() { return false; }
+    let mut stack = vec![sub];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { return false };
+        let mut n = 0usize;
+        for ent in rd {
+            n += 1;
+            let Ok(p) = ent.map(|e| e.path()) else { return false };
+            let (Ok(em), Ok(rel)) = (fs::symlink_metadata(&p), p.strip_prefix(lib_dir)) else { return false };
+            let rs = rel.to_string_lossy().replace('\\', "/");
+            if em.file_type().is_dir() && exes.iter().any(|r| r.starts_with(&format!("{rs}/"))) {
+                stack.push(p);
+            } else if !em.file_type().is_file() || !exes.iter().any(|r| EXTS.iter().any(|x| rs == format!("{r}.{x}"))) {
+                return false;
+            }
+        }
+        if n == 0 { return false; }
+    }
+    true
+}
+
+pub(crate) fn other_pkg_shadows_exe_prefix(cfg: &ProjectConfig, spec_pkg_root: &Path, pkg_head: &str) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (target_root, mut precedes_spec) = (canon(spec_pkg_root), true);
+    for p in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        if canon(&p.pkg_root) == target_root {
+            precedes_spec = false;
+            continue;
+        }
+        let (lib_dir, is_root) = (pkg_lean_lib_dir(p), p.pkg_root == cfg.root_pkg.pkg_root);
+        if pkg_libs_claim_module_prefix(p, pkg_head)
+            || (dir_claims_module_prefix(&lib_dir, pkg_head)
+                && (precedes_spec || !pkg_dir_prefix_solely_owned_by_exes(p, is_root, &lib_dir, pkg_head)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn root_lib_shadows(cfg: &ProjectConfig, mod_name: &str) -> Option<PathBuf> {
+    let rel = module_name_to_rel_slash(mod_name);
+    let pkg_head = rel.split('/').next().unwrap_or_default();
+    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+    let root_lib = pkg_lean_lib_dir(&cfg.root_pkg);
+    (!crate::zygote::is_toolchain_dir_match(&root_lib, tc_opt)
+        && pkg_claims_module_prefix(&cfg.root_pkg, &root_lib, pkg_head))
+    .then_some(root_lib)
+}
+
+pub(crate) fn earlier_pkg_lib_shadows(
+    cfg: &ProjectConfig,
+    stop_at_lib_dir: Option<&Path>,
+    mod_name: &str,
+) -> Option<PathBuf> {
+    let rel = module_name_to_rel_slash(mod_name);
+    let pkg_head = rel.split('/').next().unwrap_or_default();
+    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+    for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        let lib_dir = pkg_lean_lib_dir(pkg);
+        if stop_at_lib_dir.is_some_and(|stop| lib_dir == stop) {
+            break;
+        }
+        if !crate::zygote::is_toolchain_dir_match(&lib_dir, tc_opt)
+            && pkg_claims_module_prefix(pkg, &lib_dir, pkg_head)
+        {
+            return Some(lib_dir);
+        }
+    }
+    None
+}
+
 pub(crate) fn resolve_import_site(cfg: &ProjectConfig, imp: &str) -> ImportSite {
-    let mut deps = cfg
-        .dep_pkgs
-        .iter()
-        .filter_map(|dp| resolve_module_in_package(dp, false, imp));
+    if resolve_importable_module_in_package(&cfg.root_pkg, true, imp).is_none() && root_lib_shadows(cfg, imp).is_some() {
+        return ImportSite::Unresolved;
+    }
+    let mut deps = cfg.dep_pkgs.iter().filter_map(|dp| resolve_importable_module_in_package(dp, false, imp));
     match (deps.next(), deps.next()) {
-        (Some(spec), None) => return ImportSite::Module(Box::new(spec)),
+        (Some(spec), None) => {
+            return if earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), imp).is_some() {
+                ImportSite::Unresolved
+            } else {
+                ImportSite::Module(Box::new(spec))
+            };
+        }
         (Some(_), Some(_)) => return ImportSite::Unresolved,
         _ => {}
     }
-    let rel = format!("{}.olean", module_name_to_rel_slash(imp));
-    if let Some(pb) = cfg
-        .dep_pkgs
-        .iter()
-        .map(|dp| dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir))
-        .chain(trusted_lean_path_dirs(cfg))
-        .map(|d| d.join(&rel))
-        .find(|p| {
-            p.is_file()
-                && !is_verified_toolchain_olean_file(
-                    &cfg.toolchain_lib_lean,
-                    Some(&cfg.lean_githash),
-                    p,
-                )
-        })
-    {
-        return ImportSite::Prebuilt(pb);
+    if earlier_pkg_lib_shadows(cfg, None, imp).is_some() {
+        return ImportSite::Unresolved;
+    }
+    if !cfg.is_untrusted {
+        let rel_mod = module_name_to_rel_slash(imp);
+        let pkg_head = rel_mod.split('/').next().unwrap_or_default();
+        let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+        if let Some(first_dir) = trusted_lean_path_dirs(cfg)
+            .into_iter()
+            .find(|d| !crate::zygote::is_toolchain_dir_match(d, tc_opt) && dir_claims_module_prefix(d, pkg_head))
+        {
+            let cand = first_dir.join(format!("{rel_mod}.olean"));
+            return if cand.is_file()
+                && !is_verified_toolchain_olean_file(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), &cand)
+            {
+                ImportSite::Prebuilt(cand)
+            } else {
+                ImportSite::Unresolved
+            };
+        }
     }
     if is_builtin_toolchain_module(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), imp) {
         ImportSite::Toolchain
@@ -875,7 +1004,7 @@ pub(crate) fn import_pin_current_with_policy(
     pin: Option<ImportPinSpec<'_>>,
     strict_policy: bool,
 ) -> bool {
-    let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+    let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
         Some(spec) => ImportSite::Module(Box::new(spec)),
         None => resolve_import_site(cfg, imp),
     };
@@ -1023,7 +1152,7 @@ pub(crate) fn forget_refreshed_dep_module(cfg: &ProjectConfig, imp: &str) {
             .unwrap_or_default();
         stack.push((spec, true));
         for sub in sub_imps {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, &sub) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, &sub) {
                 Some(rs) => ImportSite::Module(Box::new(rs)),
                 None => resolve_import_site(cfg, &sub),
             };
@@ -1085,7 +1214,7 @@ pub(crate) fn forget_refreshed_dep_module(cfg: &ProjectConfig, imp: &str) {
 /// manifest's `src_blake3` and import pins or with `root_pkg_lake_module_stale`, which recomputes
 /// its `depHash`.
 pub(crate) fn root_module_lake_sidecars_current(cfg: &ProjectConfig, imp: &str) -> bool {
-    let Some(spec) = resolve_module_in_package(&cfg.root_pkg, true, imp) else {
+    let Some(spec) = resolve_importable_module_in_package(&cfg.root_pkg, true, imp) else {
         return false;
     };
     let Ok(src) = fs::read_to_string(&spec.src_path) else {
@@ -1205,7 +1334,7 @@ pub(crate) fn root_pkg_lake_module_stale(
     cache: &mut LakeClosureCache,
     imp: &str,
 ) -> bool {
-    let Some(spec) = resolve_module_in_package(&cfg.root_pkg, true, imp) else {
+    let Some(spec) = resolve_importable_module_in_package(&cfg.root_pkg, true, imp) else {
         return false;
     };
     let olean = spec_olean_path(&spec);
@@ -2319,7 +2448,7 @@ pub(crate) fn resolve_source_spec_for_prebuilt_olean(
                     .trim_matches('/')
                     .replace('/', ".");
                 if !mod_name.is_empty() {
-                    if let Some(spec) = resolve_module_in_package(pkg, is_root, &mod_name) {
+                    if let Some(spec) = resolve_importable_module_in_package(pkg, is_root, &mod_name) {
                         return Some(spec);
                     }
                 }
@@ -2434,6 +2563,18 @@ pub(super) fn prebuilt_closure_export_info(
                 return None;
             }
         }
+        let pb_mod = mapped_spec_opt.as_ref().map(|s| s.module_name.clone()).unwrap_or_else(|| {
+            std::iter::once(&cfg.root_pkg)
+                .chain(cfg.dep_pkgs.iter())
+                .find_map(|p| {
+                    let lc = pkg_lean_lib_dir(p);
+                    canon.strip_prefix(&lc.canonicalize().unwrap_or(lc)).ok().map(|r| {
+                        r.with_extension("").to_string_lossy().replace('\\', "/").trim_matches('/').replace('/', ".")
+                    })
+                })
+                .unwrap_or_default()
+        });
+        verify_imported_package_module_source_hygiene(cfg, &pb_mod, olean_path, &crate::splitter::allowed_axioms()).ok()?;
         let (mut info, is_mod, tv) = prebuilt_artifact_traces(olean_path)?;
         if lake_trace_inputs(&tv).is_none() {
             let mapped_spec = mapped_spec_opt?;
@@ -2486,7 +2627,7 @@ pub(super) fn prebuilt_closure_export_info(
         let mut all_trans_trace = 1723u64;
         let mut legacy_trans_trace = 1723u64;
         for sub_imp in &specs {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
                 Some(root_spec) => ImportSite::Module(Box::new(root_spec)),
                 None => resolve_import_site(cfg, &sub_imp.module),
             };
@@ -2837,7 +2978,7 @@ pub(super) fn lake_closure_export_info_inner(
         let mut legacy_trans_trace = 1723u64;
         let hdr_vis_map = header_direct_import_visibilities(&hdr);
         for sub_imp in &hdr.import_specs {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
                 Some(root_spec) => ImportSite::Module(Box::new(root_spec)),
                 None => resolve_import_site(cfg, &sub_imp.module),
             };
@@ -3447,7 +3588,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
         };
         let pins_ok = sidecars_ok
             && verified_entry_imports_current_for_header(&entry, hdr, |imp, sub_pin| {
-                let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+                let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
                     Some(root_spec) => ImportSite::Module(Box::new(root_spec)),
                     None => cache.resolve_import_site_cached(cfg, imp),
                 };
@@ -4257,11 +4398,11 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                         .external_olean_deps
                         .iter()
                         .any(|(m, _)| m == &imp.module)
-                    || resolve_module_in_package(&cfg.root_pkg, true, &imp.module).is_some()
+                    || resolve_importable_module_in_package(&cfg.root_pkg, true, &imp.module).is_some()
                     || cfg
                         .dep_pkgs
                         .iter()
-                        .any(|dp| resolve_module_in_package(dp, false, &imp.module).is_some());
+                        .any(|dp| resolve_importable_module_in_package(dp, false, &imp.module).is_some());
                 if !is_ws_or_pkg {
                     if is_builtin_toolchain_module(
                         &cfg.toolchain_lib_lean,
@@ -4608,10 +4749,14 @@ impl DepClosureMemo {
             &mut pb_visiting,
             Some(&mut pairs),
         )
-        .map(|_| {
+        .and_then(|_| {
+            let allowed = crate::splitter::allowed_axioms();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             pairs.dedup_by(|a, b| a.0 == b.0);
             pairs
+                .iter()
+                .all(|(m, p)| verify_imported_package_module_source_hygiene(cfg, m, p, &allowed).is_ok())
+                .then_some(pairs)
         });
         self.pb_olean_closure.insert(key, res.clone());
         res
@@ -4891,7 +5036,10 @@ pub(super) fn collect_fresh_dep_pkg_closure(
                     );
                 }
                 if let Some(sub_spec) = matches.first().cloned() {
-                    if sub_spec.precompile_modules {
+                    if sub_spec.precompile_modules
+                        || earlier_pkg_lib_shadows(cfg, Some(&sub_spec.build_lib_lean_dir), &imp)
+                            .is_some()
+                    {
                         return Ok(None);
                     }
                     let key = (sub_spec.pkg_root.clone(), sub_spec.module_name.clone());
@@ -6864,6 +7012,7 @@ pub(crate) fn project_disallowed_replay_store_roots(cfg: &ProjectConfig) -> Vec<
 /// full content digest is folded into `environment_digest`, modifying a child module's interface
 /// immediately invalidates the parent module's replay authority even when the parent `.olean` bytes
 /// were left untouched on disk.
+#[cfg(test)]
 pub(crate) fn is_root_project_olean_path(cfg: &ProjectConfig, olean_path: &Path) -> bool {
     let canon_olean = olean_path
         .canonicalize()

@@ -1897,9 +1897,14 @@ pub(crate) fn compute_project_interface_key_fast_summary(
             hasher.update(inputs_digest.as_bytes());
         }
         effective_targets = crate::module_builder::normalize_build_targets(&cfg, targets);
-        if !trust_domain.starts_with("untrusted") {
-            let (exe_targets, _) =
-                crate::module_builder::resolve_requested_exe_link_targets(&cfg, &effective_targets);
+        let is_untrusted = trust_domain.starts_with("untrusted");
+        let (exe_targets, prep_targets) = if is_untrusted {
+            (Vec::new(), effective_targets.clone())
+        } else {
+            crate::module_builder::resolve_requested_exe_link_targets(&cfg, &effective_targets)
+        };
+        let _ = crate::module_builder::build_module_dag_with_trust(&cfg, &prep_targets, is_untrusted)?;
+        if !is_untrusted {
             if !exe_targets.is_empty() {
                 hasher.update(b"exe_link:v1\n");
                 for exe_t in &exe_targets {
@@ -2632,3 +2637,100 @@ pub(crate) fn nonlocal_edits(files: &[PathBuf], rev: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+mod slice1a_tests {
+    use super::*;
+    use crate::module_builder::{
+        build_module_dag_with_trust, build_project_modules_native_with_audit,
+        ensure_imported_oleans_replayed_with_roots_and_axioms, import_pin_current,
+        prebuilt_olean_export_info, resolve_import_site, resolve_project_config,
+        resolve_project_config_with_trust, verify_imported_package_module_source_hygiene,
+        DepImportMemo, ImportSite, LakeClosureCache,
+    };
+
+    #[test]
+    fn pkg_authority_and_exe_roots_fail_closed_cold_and_warm() -> Result<()> {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("LEAN_PATH");
+        std::env::remove_var("LEAN_PATH");
+        let dir = std::env::temp_dir().join(format!("s1a-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        for sub in ["app/vendor/a", "app/vendor/d"] { fs::create_dir_all(dir.join(sub))?; }
+        let root = dir.join("app").canonicalize()?;
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lake-manifest.json", "{\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"name\":\"a\",\"dir\":\"vendor/a\",\"configFile\":\"lakefile.toml\",\"inherited\":false},{\"type\":\"path\",\"name\":\"d\",\"dir\":\"vendor/d\",\"configFile\":\"lakefile.toml\",\"inherited\":false}],\"name\":\"app\"}\n"), ("vendor/a/lakefile.toml", "name = \"a\"\n[[lean_lib]]\nname = \"Depa\"\n"), ("vendor/a/Depa.lean", "def depaVal : Nat := 1\n"), ("vendor/d/lakefile.toml", "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n"), ("vendor/d/Depd.lean", "def depVal : Nat := 7\n"), ("App.lean", "import Std\nimport Depd\ntheorem ok : depVal = 7 := rfl\n")] { fs::write(root.join(p), s)?; }
+        let reqs = "[[require]]\nname = \"a\"\npath = \"vendor/a\"\n[[require]]\nname = \"d\"\npath = \"vendor/d\"\n";
+        let res = (|| -> Result<()> {
+            fs::write(root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n{reqs}"))?;
+            let (root_lib, depa_lib, depd_lib) = (root.join(".lake/build/lib/lean"), root.join("vendor/a/.lake/build/lib/lean"), root.join("vendor/d/.lake/build/lib/lean"));
+            for d in [&root_lib, &depa_lib, &depd_lib] { fs::create_dir_all(d)?; }
+            let (cfg, ucfg, mut store) = (resolve_project_config(&root)?, resolve_project_config_with_trust(&root, true)?, TurboStore::open(Some(&dir.join("store")))?);
+            assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && matches!(resolve_import_site(&cfg, "Depd"), ImportSite::Module(_)));
+            for (lib_dir, mods) in [(&root_lib, &["Std", "Depd"][..]), (&depa_lib, &["Std", "Depd"][..]), (&depd_lib, &["Std"][..])] {
+                for &m in mods {
+                    let rogue = lib_dir.join(format!("{m}.olean"));
+                    fs::write(&rogue, b"rogue")?;
+                    assert!(matches!(resolve_import_site(&cfg, m), ImportSite::Unresolved) && !import_pin_current(&cfg, &DepImportMemo::default(), m, None) && prebuilt_olean_export_info(&cfg, false, &rogue, &mut LakeClosureCache::default()).is_none());
+                    assert!(verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err() && build_module_dag_with_trust(&cfg, &[], false).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err());
+                    assert!(crate::lake_build::ensure_project_imports_fresh_for_check_with_options(&root, &[root.join("App.lean")], true, None).is_err() && build_project_modules_native_with_audit(&mut store, &root, &[], "trusted", 0, false, true, None, true).is_err());
+                    fs::remove_file(&rogue)?;
+                }
+                fs::create_dir_all(lib_dir.join("Std"))?;
+                fs::write(root.join("App.lean"), "import Std.Data.HashSet\ntheorem ok : True := trivial\n")?;
+                assert!(matches!(resolve_import_site(&cfg, "Std.Data.HashSet"), ImportSite::Unresolved) && build_module_dag_with_trust(&cfg, &[], false).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && crate::lake_build::ensure_project_imports_fresh_for_check_with_options(&root, &[root.join("App.lean")], true, None).is_err());
+                fs::remove_dir_all(lib_dir.join("Std"))?;
+                fs::write(root.join("App.lean"), "import Std\nimport Depd\ntheorem ok : depVal = 7 := rfl\n")?;
+            }
+            for (exe_root, src_rel) in [("Std", "Std.lean"), ("Std.Tool", "Std/Tool.lean"), ("Depd", "Depd.lean"), ("App", "bin/App.lean")] {
+                let _ = fs::remove_dir_all(root.join(".lake"));
+                let (src_file, exe_sd) = (root.join(src_rel), if src_rel.starts_with("bin/") { "srcDir = \"bin\"\n" } else { "" });
+                fs::create_dir_all(src_file.parent().unwrap())?;
+                fs::write(&src_file, "def main : IO Unit := pure ()\n")?;
+                fs::write(root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\", \"tool\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"tool\"\n{exe_sd}root = \"{exe_root}\"\n{reqs}"))?;
+                let (ecfg, eucfg) = (resolve_project_config(&root)?, resolve_project_config_with_trust(&root, true)?);
+                assert!(build_module_dag_with_trust(&ecfg, &[], false).is_err() && build_module_dag_with_trust(&ecfg, &["tool".into()], false).is_err() && build_module_dag_with_trust(&eucfg, &[], true).is_err());
+                if exe_root != "App" {
+                    let probe_imp = if exe_root == "Std.Tool" { "Std.Data.HashSet" } else { exe_root };
+                    assert!(matches!(resolve_import_site(&ecfg, probe_imp), ImportSite::Unresolved) && build_module_dag_with_trust(&ecfg, &["App".into()], false).is_err());
+                    let fake = root.join(".lake/build/lib/lean").join(format!("{}.olean", exe_root.replace('.', "/")));
+                    fs::create_dir_all(fake.parent().unwrap())?;
+                    fs::write(&fake, b"exe-olean")?;
+                    assert!(verify_imported_package_module_source_hygiene(&ecfg, exe_root, &fake, &[]).is_err());
+                }
+                fs::remove_file(&src_file)?;
+            }
+            for (p, s) in [("vendor/d/lakefile.toml", "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n[[lean_exe]]\nname = \"d-cli\"\nroot = \"Main\"\n"), ("vendor/d/Main.lean", "def main : IO Unit := pure ()\n"), ("Main.lean", "import App\ndef main : IO Unit := pure ()\n"), ("Rogue.lean", "def main : IO Unit := pure ()\n"), ("Helper.lean", "def h : Nat := 1\n"), ("Consumer.lean", "import Helper\ntheorem t : h = 1 := rfl\n"), ("BadExe.lean", "import Helper\nimport Main\ntheorem t : True := trivial\n")] { fs::write(root.join(p), s)?; }
+            let write_exe = |r: &str| fs::write(root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\", \"app\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"app\"\nroot = \"{r}\"\n{reqs}"));
+            write_exe("Main")?;
+            let mcfg = resolve_project_config(&root)?;
+            assert!(build_module_dag_with_trust(&mcfg, &[], false).is_ok() && build_module_dag_with_trust(&mcfg, &["app".into(), "@d/d-cli".into()], false).is_err());
+            fs::create_dir_all(&depd_lib)?;
+            fs::write(depd_lib.join("Main.olean"), b"dep-exe")?;
+            assert!(build_module_dag_with_trust(&mcfg, &[], false).is_ok());
+            fs::write(depd_lib.join("Rogue.olean"), b"rogue")?;
+            write_exe("Rogue")?;
+            assert!(build_module_dag_with_trust(&resolve_project_config(&root)?, &[], false).is_err());
+            fs::remove_file(depd_lib.join("Rogue.olean"))?;
+            write_exe("Main")?;
+            fs::create_dir_all(&root_lib)?;
+            fs::write(root_lib.join("Main.olean"), b"root-exe")?;
+            assert!(build_module_dag_with_trust(&mcfg, &["@d/d-cli".into()], false).is_err());
+            assert!(ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("Consumer.lean")], &[], &[]).is_ok() && ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("BadExe.lean")], &[], &[]).is_err());
+            assert!(crate::lake_build::build_imported_standalone_modules_overlay(&mut store, &root, &[root.join("BadExe.lean")], true, "untrusted", false, None).is_err());
+            fs::write(root.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+            assert!(std::process::Command::new("lean").current_dir(&root).args(["Main.lean", "-o", ".lake/build/lib/lean/Main.olean"]).status()?.success() && ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("Consumer.lean")], &["Main".into()], &[]).is_ok() && ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("BadExe.lean")], &["Main".into()], &[]).is_err());
+            let (_bg, p3) = (crate::module_builder::BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()), dir.join("s1a3"));
+            fs::create_dir_all(&p3)?;
+            for (p, s) in [(".gitignore", ".lake/\n"), ("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lakefile.toml", "name = \"p\"\ndefaultTargets = [\"App\", \"tool\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"OnlyExe\"\n"), ("App.lean", "def a : Nat := 1\n"), ("OnlyExe.lean", "def exeSecret : Nat := 99\ndef main : IO Unit := pure ()\n"), ("Helper.lean", "def h : Nat := 1\n"), ("Probe.lean", "import Helper\nimport OnlyExe\ntheorem t : exeSecret + h = 100 := by decide\n")] { fs::write(p3.join(p), s)?; }
+            let git = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".into());
+            for a in [&["init", "-q"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"], &["add", "."], &["commit", "-q", "--no-gpg-sign", "-m", "b"]] { assert!(std::process::Command::new(&git).args(a).current_dir(&p3).status()?.success()); }
+            fs::write(p3.join("Probe.lean"), "import Helper\nimport OnlyExe\ntheorem t : exeSecret + h = 100 := rfl\n")?;
+            let fb = crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(&dir)?;
+            let _bw = crate::module_builder::ScopedTestBwrapOverride::set(fb.to_string_lossy());
+            let err = format!("{:#}", crate::pr_verify::run_pr_verify_command(&mut store, true, p3, "HEAD".into(), "untrusted".into(), false, None, None, None, None, false, 0, None).unwrap_err());
+            assert!(err.contains("OnlyExe"), "BF-S1A-3 untrusted pr-verify must reject OnlyExe: {err}");
+            Ok(())
+        })();
+        match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+}
