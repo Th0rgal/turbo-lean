@@ -95,9 +95,11 @@ pub struct LeanLibConfig {
     #[serde(default)]
     pub needs: Vec<String>,
     /// The other entries of `needs := #[...]` in a dependency package: names of its custom
-    /// `target`s and sibling libraries or executables. turbo-lean builds none of these, so a
-    /// non-empty list also marks the library `unsupported`. The serialized name is the old one,
-    /// kept so stored configs read back.
+    /// `target`s, sibling libraries or executables and `extern_lib`s, and package-qualified build
+    /// keys (`@pkg/target`, `@pkg/+Module:facet`, which start with `@`). turbo-lean builds none
+    /// of these, so a non-empty list also marks the library `unsupported`. The serialized name is
+    /// the old one, kept so stored configs read back; it now also holds the `@` keys, so a reader
+    /// of the serialized config must not take every entry for one of the package's own targets.
     #[serde(default, rename = "custom_target_needs")]
     pub target_needs: Vec<String>,
     /// Why turbo-lean cannot build this dependency target like Lake (see `PackageConfig`).
@@ -181,7 +183,7 @@ pub struct LeanExeConfig {
     #[serde(default)]
     pub needs: Vec<String>,
     /// The other `needs` entries of a dependency executable, as for
-    /// [`LeanLibConfig::target_needs`] (the same old serialized name).
+    /// [`LeanLibConfig::target_needs`] (the same old serialized name, `@` keys included).
     #[serde(default, rename = "custom_target_needs")]
     pub target_needs: Vec<String>,
     #[serde(default)]
@@ -3350,8 +3352,8 @@ pub(super) fn unsupported_lake_field(slot: &mut Option<String>, is_root_pkg: boo
     Ok(())
 }
 /// Whether a dependency package declares `name` as one of its own build targets: a custom
-/// `target`, a `lean_lib` or a `lean_exe`. turbo-lean builds none of these as a `needs`
-/// prerequisite, so a dependency's `needs` on one is recorded as unsupported on the needing
+/// `target`, a `lean_lib`, a `lean_exe` or an `extern_lib`. turbo-lean builds none of these as a
+/// `needs` prerequisite, so a dependency's `needs` on one is recorded as unsupported on the needing
 /// library or executable (building one of *its* modules still fails closed) instead of
 /// rejecting the whole package. ProofWidgets (Mathlib v4.36.0) declares
 /// `lean_lib test where needs := #[ProofWidgets.Demos]`, which no dependent ever builds.
@@ -3368,8 +3370,25 @@ pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
         .cloned()
         .chain(pkg.libs.iter().map(|l| l.name.clone()))
         .chain(pkg.exes.iter().map(|e| e.name.clone()))
+        .chain(pkg.extern_libs.iter().map(|x| x.name.clone()))
         .collect()
 }
+
+/// Why a `needs` entry the package may not record is refused: a non-root package may also name
+/// a target it declared so far.
+pub(super) fn needs_refusal_reason(entry: &str, is_root_pkg: bool) -> &'static str {
+    if entry.starts_with('@') {
+        "a package-qualified target is read only in a dependency package of the workspace"
+    } else if is_root_pkg {
+        "not a previously declared `input_file` / `input_dir` of the package"
+    } else {
+        "not a previously declared `input_file` / `input_dir` or target of the package"
+    }
+}
+
+/// How [`split_target_needs`] begins the reason it records on a target whose `needs` names
+/// targets.
+const NEEDS_MARK: &str = "Unsupported `needs` ";
 
 /// Records a dependency target's unread field (`why`, from an empty slot) in `slot`, where the
 /// first reason recorded stays: the slot only says that the target cannot be built here, and
@@ -3393,6 +3412,77 @@ pub(super) fn record_unread_field(
         unread_field.get_or_insert_with(|| why.clone());
         mark_unread_field(unsupported, Some(why));
     }
+}
+
+/// Sorts one library's or executable's `needs` entries into `(needs, target_needs)`. A declared
+/// `input_file` / `input_dir` stays in `needs`. Any package but the root may name one of its own
+/// targets declared so far (`declared_targets`, see [`dep_declared_target_names`]), the needing
+/// target itself included (Lake cannot load that `needs`, but the package resolves as it did
+/// before this reader named targets, and the pinned trust refuses the self-reference as a
+/// cycle), and a workspace dependency may also name another package's target (`@pkg/target`);
+/// such an entry moves to `target_needs` and marks the needing target unsupported. Anything else
+/// fails closed.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn split_target_needs(
+    needs: Vec<String>,
+    inputs: &[InputTargetConfig],
+    custom_targets: &[String],
+    extern_libs: &[ExternLibConfig],
+    declared_targets: &[String],
+    role: LakefileRole,
+    unsupported: &mut Option<String>,
+    (kind, target): (&str, &str),
+    location: &dyn Fn() -> String,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let is_root_pkg = role == LakefileRole::Root;
+    let mut input_needs = Vec::with_capacity(needs.len());
+    let mut target_needs = Vec::new();
+    for n in needs {
+        if inputs.iter().any(|i| i.name == n) {
+            input_needs.push(n);
+        } else if (role == LakefileRole::WorkspaceDependency && n.starts_with('@'))
+            || (!is_root_pkg && declared_targets.contains(&n))
+        {
+            let what = if n == target {
+                "self-reference"
+            } else if custom_targets.contains(&n) {
+                "custom target"
+            } else if extern_libs.iter().any(|x| x.name == n) {
+                "extern_lib"
+            } else if n.starts_with('@') {
+                "package-qualified target"
+            } else {
+                "sibling target"
+            };
+            unsupported_lake_field(
+                unsupported,
+                is_root_pkg,
+                format!(
+                    "{NEEDS_MARK}{} `{}` on {} `{}` in {}",
+                    what,
+                    n,
+                    kind,
+                    target,
+                    location()
+                ),
+            )?;
+            target_needs.push(n);
+        } else {
+            if is_root_pkg {
+                let _ = c_abi::verify_static_lake_config(true, true, false, false);
+            }
+            anyhow::bail!(
+                "Unsupported `needs` entry `{}` on {} `{}` in {} ({}): \
+                 fail-closed static Lake config gate",
+                n,
+                kind,
+                target,
+                location(),
+                needs_refusal_reason(&n, is_root_pkg)
+            );
+        }
+    }
+    Ok((input_needs, target_needs))
 }
 /// A `needs := [...]` in a `lakefile.toml` that actually names a target.
 ///
@@ -4462,6 +4552,78 @@ pub(super) fn parse_lean_ident_array_expr(expr: &str) -> Result<Vec<String>> {
 /// `defaultFacets := #[...]` / `needs := #[...]`: names written bare (`LeanLib.staticFacet`) or
 /// as name literals; callers check them (facet allowlist, `needs` against the package inputs).
 pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result<Vec<String>> {
+    parse_lean_name_array_expr(expr, field, false)
+}
+
+/// `needs := #[...]`: like [`parse_lean_bare_name_array_expr`], and a package-qualified target
+/// reference (`` `@pkg/target ``, `` `@pkg/+Module:facet ``) is read too, returned as written
+/// without its backtick and `«»` (`@pkg/target`). A bare name never starts with `@`, so callers
+/// tell the two apart by that character.
+pub(super) fn parse_lean_needs_array_expr(expr: &str, field: &str) -> Result<Vec<String>> {
+    parse_lean_name_array_expr(expr, field, true)
+}
+
+/// Bytes of the name component at the start of `s`: `«...»` over the target-name alphabet, or a
+/// plain identifier.
+fn build_key_component_len(s: &str) -> Option<usize> {
+    if let Some(body) = s.strip_prefix('«') {
+        let end = body.find('»')?;
+        let name = &body[..end];
+        let ok = !name.is_empty()
+            && !name.contains("--")
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+        return ok.then_some('«'.len_utf8() + end + '»'.len_utf8());
+    }
+    // A character count, which is the byte length only because the alphabet is ASCII.
+    let len = s
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .count();
+    (len > 0 && !s.starts_with(|c: char| c.is_ascii_digit())).then_some(len)
+}
+
+/// Bytes of the dotted name (`A.B.«c-d»`) at the start of `s`.
+fn build_key_name_len(s: &str) -> Option<usize> {
+    let mut len = build_key_component_len(s)?;
+    while s[len..].starts_with('.') {
+        len += 1 + build_key_component_len(&s[len + 1..])?;
+    }
+    Some(len)
+}
+
+/// A package-qualified Lake build key written as a name literal: `` `@pkg/target ``,
+/// `` `@pkg/target:facet `` or `` `@pkg/+Module.Name:facet ``, where the package, target and
+/// module names are plain identifiers or `«»` over the target-name alphabet and the facet is a
+/// plain (dotted) identifier (the lexical guard admits no `«»` after the `:`).
+pub(super) fn is_package_qualified_build_key(item: &str) -> bool {
+    let Some(rest) = item.trim().strip_prefix("`@") else {
+        return false;
+    };
+    let Some(pkg_len) = build_key_component_len(rest) else {
+        return false;
+    };
+    let Some(rest) = rest[pkg_len..].strip_prefix('/') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('+').unwrap_or(rest);
+    let Some(name_len) = build_key_name_len(rest) else {
+        return false;
+    };
+    match &rest[name_len..] {
+        "" => true,
+        facet => facet
+            .strip_prefix(':')
+            .is_some_and(|f| !f.contains('«') && build_key_name_len(f) == Some(f.len())),
+    }
+}
+
+fn parse_lean_name_array_expr(
+    expr: &str,
+    field: &str,
+    allow_package_qualified: bool,
+) -> Result<Vec<String>> {
     let s = expr.trim();
     let s = s.strip_prefix('#').map_or(s, str::trim_start);
     if !s.starts_with('[')
@@ -4477,6 +4639,10 @@ pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result
     let mut out = Vec::new();
     for item in split_top_level_comma(&s[1..s.len() - 1])? {
         let cleaned = clean_lake_ident(&item);
+        if allow_package_qualified && is_package_qualified_build_key(&item) {
+            out.push(cleaned);
+            continue;
+        }
         if cleaned.is_empty()
             || !cleaned
                 .chars()
@@ -4912,17 +5078,20 @@ pub(super) const BINDING_COMMANDS: [&str; 61] = [
 /// (`strip_lean_comments`, `lean_tokens_by_line`, `lean_scan`) agree with Lean. This is for
 /// fidelity: soundness does not rest on it, because `is_allowed_lean_arg` admits only harmless
 /// option keys and every compile forces `warn.sorry=true` and `debug.skipKernelTC=false`.
-/// Rejects raw strings, char literals, `«»` anywhere but a target or `require` name, string braces
+/// Rejects raw strings, char literals, `«»` anywhere but a target or `require` name or a
+/// package-qualified target reference (`` `@pkg/«name» ``) read as code, string braces
 /// (interpolation) holding anything but one dotted name, `;`, `--` glued to an operator (Lean
 /// lexes `<--` as `<-` `-`), non-ASCII letters in code (Lean's identifier boundaries differ from
 /// Rust's), `#command`s, attributes other than Lake's target attributes, and every word in
 /// `FORBIDDEN_IDENTS` (metaprogramming, elaboration-time IO, `buildType`). Returns `src` with
 /// comments blanked byte for byte, as `strip_lean_comments` does, so the caller can check that
-/// both lexers agree (`/--/` opens a doc comment in Lean and fails that check).
+/// both lexers agree (`/--/` opens a doc comment in Lean and fails that check), and the lines
+/// where it admitted a `«»` inside a reference, each of which the caller must find in a `needs`
+/// array it read.
 pub(super) fn lakefile_lexical_guard(
     src: &str,
     is_root_pkg: bool,
-) -> std::result::Result<(String, String, BTreeSet<usize>), String> {
+) -> std::result::Result<GuardedLakefile, String> {
     const FORBIDDEN_IDENTS: [&str; 26] = [
         "run_io",
         "run_cmd",
@@ -4967,11 +5136,21 @@ pub(super) fn lakefile_lexical_guard(
     };
     let mut chars = src.char_indices().peekable();
     let mut line_start = 0usize;
+    // 0-based line of `out` being written: the count of `\n` pushed so far, kept next to
+    // `line_start` so a reference's line is known without rescanning `out`.
+    let mut line = 0usize;
     let mut prev: Option<char> = None;
     // Byte spans of string interiors that cross a line break.
     let mut multiline_strings: Vec<(usize, usize)> = Vec::new();
     // 0-based lines a multi-line string starts, ends or runs through.
     let mut multiline_lines: BTreeSet<usize> = BTreeSet::new();
+    // Inside a `` `@pkg/target `` reference read as code (never in a string or comment): set by a
+    // backtick followed by `@`, kept across its name components and `/`, `+`, `.`, `:`, cleared by
+    // anything else.
+    let mut in_reference = false;
+    // 0-based lines of each `«»` admitted only because it follows the `@`, `/` or `+` of such a
+    // reference; the caller checks that a `needs` array it read holds every one.
+    let mut reference_lines: BTreeSet<usize> = BTreeSet::new();
     while let Some((i, c)) = chars.next() {
         let next = chars.peek().map(|&(_, d)| d);
         if c == '-' && next == Some('-') {
@@ -4991,6 +5170,7 @@ pub(super) fn lakefile_lexical_guard(
                 chars.next();
             }
             prev = None;
+            in_reference = false;
             continue;
         }
         if c == '/' && next == Some('-') {
@@ -5018,11 +5198,13 @@ pub(super) fn lakefile_lexical_guard(
                 } else {
                     if d == '\n' {
                         line_start = out.len() + 1;
+                        line += 1;
                     }
                     blank(&mut out, d);
                 }
             }
             prev = None;
+            in_reference = false;
             continue;
         }
         if c == '"' {
@@ -5042,9 +5224,13 @@ pub(super) fn lakefile_lexical_guard(
                         out.push(e);
                         if e == '\n' {
                             line_start = out.len();
+                            line += 1;
                         }
                     }
-                    '\n' => line_start = out.len(),
+                    '\n' => {
+                        line_start = out.len();
+                        line += 1;
+                    }
                     '{' => {
                         let mut name = String::new();
                         loop {
@@ -5082,6 +5268,7 @@ pub(super) fn lakefile_lexical_guard(
                 multiline_lines.extend(first..=last);
             }
             prev = Some('"');
+            in_reference = false;
             continue;
         }
         // Words are consumed whole below, so a `'` or `r"`/`r#` seen here is never inside one.
@@ -5112,7 +5299,19 @@ pub(super) fn lakefile_lexical_guard(
                 head = rest.trim_start();
             }
             let in_name_literal = matches!(prev, Some('`' | '.'));
+            // A package-qualified target reference (`` `@pkg/«tool-name» ``) spells a name that is
+            // not a plain identifier in `«»` right after its `@`, `/` or `+`.
+            let in_target_reference = in_reference && matches!(prev, Some('@' | '/' | '+'));
+            if in_target_reference {
+                // The caller matches these lines against the lines of the `needs` values it
+                // read. That is sound because a `needs` line holds that value and nothing else:
+                // the `needs` reader parses every byte after `:=` on each of its lines as one
+                // array, and a lakefile with a `needs` token fails closed in every role when it is
+                // not plain (a `;` outside a dependency's recipe body makes it so).
+                reference_lines.insert(line);
+            }
             if !in_name_literal
+                && !in_target_reference
                 && (!matches!(
                     head,
                     "package" | "lean_lib" | "lean_exe" | "input_file" | "input_dir" | "require"
@@ -5178,7 +5377,13 @@ pub(super) fn lakefile_lexical_guard(
         out.push(c);
         if c == '\n' {
             line_start = out.len();
+            line += 1;
         }
+        in_reference = if c == '`' {
+            next == Some('@')
+        } else {
+            in_reference && matches!(c, '@' | '/' | '+' | '.' | ':')
+        };
         prev = Some(c);
     }
     // Line-based declaration scanning must not read the lines inside a multi-line string
@@ -5192,8 +5397,25 @@ pub(super) fn lakefile_lexical_guard(
         }
     }
     let flat = String::from_utf8(flat).expect("only ASCII spaces were written over whole chars");
-    Ok((out, flat, multiline_lines))
+    Ok(GuardedLakefile(out, flat, multiline_lines, reference_lines))
 }
+
+/// What [`lakefile_lexical_guard`] returns for a lakefile it accepts. The fields are positional,
+/// in the order the guard has always returned them.
+#[must_use]
+#[derive(Debug)]
+pub(super) struct GuardedLakefile(
+    /// The source with comments blanked byte for byte.
+    pub(super) String,
+    /// The same text with the interiors of multi-line strings blanked too, for the line-based
+    /// declaration scanners.
+    pub(super) String,
+    /// The 0-based lines a multi-line string starts, ends or runs through.
+    pub(super) BTreeSet<usize>,
+    /// The 0-based lines where a `«»` was admitted inside a package-qualified reference; the
+    /// caller must find each of them in a `needs` value it read.
+    pub(super) BTreeSet<usize>,
+);
 
 /// Lake's target attributes (`Lake.DSL` registers exactly these three tags for targets).
 const LAKE_TARGET_ATTRS: [&str; 3] = ["default_target", "test_driver", "lint_driver"];
@@ -5833,7 +6055,7 @@ pub fn parse_lakefile_lean(
     lean_path: &Path,
     is_root_pkg: bool,
 ) -> Result<PackageConfig> {
-    parse_lakefile_lean_inner(pkg_root, lean_path, is_root_pkg, true)
+    parse_lakefile_lean_inner(pkg_root, lean_path, LakefileRole::of(is_root_pkg), true)
 }
 
 pub(crate) fn parse_lakefile_lean_without_disk_inputs(
@@ -5841,19 +6063,52 @@ pub(crate) fn parse_lakefile_lean_without_disk_inputs(
     lean_path: &Path,
     is_root_pkg: bool,
 ) -> Result<PackageConfig> {
-    parse_lakefile_lean_inner(pkg_root, lean_path, is_root_pkg, false)
+    parse_lakefile_lean_inner(pkg_root, lean_path, LakefileRole::of(is_root_pkg), false)
+}
+
+/// Which package a lakefile is read for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LakefileRole {
+    /// The project root.
+    Root,
+    /// Any other package directory, read on its own (`is_root_pkg = false`). Callers also read
+    /// *root* directories this way (pr-verify's working-tree resolve,
+    /// `try_resolve_lean_args_for_path`) and see only the resolved config.
+    Standalone,
+    /// A dependency that the workspace reached through its manifest or packages directory, never
+    /// the root. Only such a package may record a `needs` entry naming another package's target
+    /// (`@pkg/target`) instead of failing closed: for a standalone read the named prerequisite
+    /// would be one that nothing hashes.
+    ///
+    /// Only `lakefile.lean` reads this role. `lakefile.toml` is read by `is_root_pkg` alone, and
+    /// a TOML `needs` that names a target fails closed for every package
+    /// ([`toml_needs_names_a_target`]), so a TOML dependency with `needs = ["@helper/tool"]` still
+    /// fails the whole workspace resolve where the same entry in `lakefile.lean` marks only the
+    /// needing target unsupported.
+    WorkspaceDependency,
+}
+
+impl LakefileRole {
+    pub(super) fn of(is_root_pkg: bool) -> Self {
+        if is_root_pkg {
+            Self::Root
+        } else {
+            Self::Standalone
+        }
+    }
 }
 
 pub(super) fn parse_lakefile_lean_inner(
     pkg_root: &Path,
     lean_path: &Path,
-    is_root_pkg: bool,
+    role: LakefileRole,
     hash_inputs_from_disk: bool,
 ) -> Result<PackageConfig> {
+    let is_root_pkg = role == LakefileRole::Root;
     let raw = fs::read_to_string(lean_path)
         .with_context(|| format!("Failed to read {}", lean_path.display()))?;
     let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
-    let (guarded, flat, multiline_lines) =
+    let GuardedLakefile(guarded, flat, multiline_lines, reference_lines) =
         lakefile_lexical_guard(&raw, is_root_pkg).map_err(|e| {
             anyhow::anyhow!(
                 "Unsupported Lean syntax in {}: {}: fail-closed static Lake config gate",
@@ -6069,6 +6324,8 @@ pub(super) fn parse_lakefile_lean_inner(
     let mut empty_roots: BTreeSet<usize> = BTreeSet::new();
     // Lake keeps only the last assignment of a repeated field; fail closed instead.
     let mut block_keys: BTreeSet<String> = BTreeSet::new();
+    // 0-based lines of every library or executable `needs` value read below.
+    let mut needs_lines: BTreeSet<usize> = BTreeSet::new();
     let lines: Vec<&str> = clean.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
@@ -6306,6 +6563,14 @@ pub(super) fn parse_lakefile_lean_inner(
                         line_no
                     );
                 }
+                if key == "needs"
+                    && matches!(
+                        current_block,
+                        DeclBlock::LeanLib { .. } | DeclBlock::LeanExe { .. }
+                    )
+                {
+                    needs_lines.extend(line_no - 1..i);
+                }
                 let location = || format!("{} at line {}", lean_path.display(), line_no);
                 match current_block {
                     DeclBlock::Package { .. } => match key {
@@ -6413,49 +6678,18 @@ pub(super) fn parse_lakefile_lean_inner(
                                 )?);
                             }
                             "needs" => {
-                                let needs = parse_lean_bare_name_array_expr(&val_accum, key)?;
-                                let mut input_needs = Vec::with_capacity(needs.len());
-                                let mut custom_needs = Vec::new();
-                                for n in needs {
-                                    if pkg.inputs.iter().any(|i| i.name == n) {
-                                        input_needs.push(n);
-                                    } else if !is_root_pkg
-                                        && declared_targets.iter().any(|t| *t == n)
-                                    {
-                                        custom_needs.push(n.clone());
-                                        unsupported_lake_field(
-                                            &mut lib.unsupported,
-                                            is_root_pkg,
-                                            format!(
-                                                "Unsupported `needs` {} `{}` on library `{}` in {} at line {}",
-                                                if pkg.custom_targets.contains(&n) {
-                                                    "custom target"
-                                                } else {
-                                                    "sibling target"
-                                                },
-                                                n,
-                                                lib.name,
-                                                lean_path.display(),
-                                                line_no
-                                            ),
-                                        )?;
-                                    } else {
-                                        if is_root_pkg {
-                                            let _ = c_abi::verify_static_lake_config(
-                                                true, true, false, false,
-                                            );
-                                        }
-                                        anyhow::bail!(
-                                            "Unsupported `needs` entry `{}` on library `{}` in {} at line {} (not a previously declared `input_file` / `input_dir` of the package): fail-closed static Lake config gate",
-                                            n,
-                                            lib.name,
-                                            lean_path.display(),
-                                            line_no
-                                        );
-                                    }
-                                }
-                                lib.needs = input_needs;
-                                lib.target_needs = custom_needs;
+                                let needs = parse_lean_needs_array_expr(&val_accum, key)?;
+                                (lib.needs, lib.target_needs) = split_target_needs(
+                                    needs,
+                                    &pkg.inputs,
+                                    &pkg.custom_targets,
+                                    &pkg.extern_libs,
+                                    &declared_targets,
+                                    role,
+                                    &mut lib.unsupported,
+                                    ("library", &lib.name),
+                                    &location,
+                                )?;
                             }
                             "defaultFacets" => {
                                 let facets = parse_lean_bare_name_array_expr(&val_accum, key)?;
@@ -6564,49 +6798,18 @@ pub(super) fn parse_lakefile_lean_inner(
                                 )?);
                             }
                             "needs" => {
-                                let needs = parse_lean_bare_name_array_expr(&val_accum, key)?;
-                                let mut input_needs = Vec::with_capacity(needs.len());
-                                let mut custom_needs = Vec::new();
-                                for n in needs {
-                                    if pkg.inputs.iter().any(|i| i.name == n) {
-                                        input_needs.push(n);
-                                    } else if !is_root_pkg
-                                        && declared_targets.iter().any(|t| *t == n)
-                                    {
-                                        custom_needs.push(n.clone());
-                                        unsupported_lake_field(
-                                            &mut exe.unsupported,
-                                            is_root_pkg,
-                                            format!(
-                                                "Unsupported `needs` {} `{}` on executable `{}` in {} at line {}",
-                                                if pkg.custom_targets.contains(&n) {
-                                                    "custom target"
-                                                } else {
-                                                    "sibling target"
-                                                },
-                                                n,
-                                                exe.name,
-                                                lean_path.display(),
-                                                line_no
-                                            ),
-                                        )?;
-                                    } else {
-                                        if is_root_pkg {
-                                            let _ = c_abi::verify_static_lake_config(
-                                                true, true, false, false,
-                                            );
-                                        }
-                                        anyhow::bail!(
-                                            "Unsupported `needs` entry `{}` on executable `{}` in {} at line {} (not a previously declared `input_file` / `input_dir` of the package): fail-closed static Lake config gate",
-                                            n,
-                                            exe.name,
-                                            lean_path.display(),
-                                            line_no
-                                        );
-                                    }
-                                }
-                                exe.needs = input_needs;
-                                exe.target_needs = custom_needs;
+                                let needs = parse_lean_needs_array_expr(&val_accum, key)?;
+                                (exe.needs, exe.target_needs) = split_target_needs(
+                                    needs,
+                                    &pkg.inputs,
+                                    &pkg.custom_targets,
+                                    &pkg.extern_libs,
+                                    &declared_targets,
+                                    role,
+                                    &mut exe.unsupported,
+                                    ("executable", &exe.name),
+                                    &location,
+                                )?;
                             }
                             other => {
                                 let (c_why, l_why) = classify_native_unsupported_field(
@@ -6697,6 +6900,21 @@ pub(super) fn parse_lakefile_lean_inner(
         anyhow::bail!(
             "Unclosed braced Lake declaration in {}: fail-closed static Lake config gate",
             lean_path.display()
+        );
+    }
+    // The lexical guard admits a `«»` after the `@`, `/` or `+` of a `` `@pkg/target `` reference
+    // only for the `needs` parser, which validates the whole reference; nothing reads one
+    // anywhere else (a helper's value, another field), so it fails closed there. The match is by
+    // line. It is sound because a `needs` line holds that value and nothing else: the reader
+    // parses every byte after `:=` on each line it adds as one array of names and keys, failing
+    // closed on anything else, and a non-plain lakefile with a `needs` token (a `;` outside a
+    // dependency's recipe body makes it non-plain) has already failed closed above, in every role.
+    if let Some(line) = reference_lines.iter().find(|l| !needs_lines.contains(l)) {
+        anyhow::bail!(
+            "Unsupported `«»` in a package-qualified target reference outside a `needs` array \
+             in {} at line {}: fail-closed static Lake config gate",
+            lean_path.display(),
+            line + 1
         );
     }
     check_empty_roots(&pkg, &empty_roots)?;
@@ -7469,7 +7687,9 @@ pub(super) fn finalize_package_config(
         }
     }
     // `needs` may only name the package's declarative file inputs; anything else (other
-    // targets, modules, facets, other packages) would need Lake's build graph.
+    // targets, modules, facets, other packages) would need Lake's build graph. A dependency's
+    // other entries never reach `needs`: the reader keeps them in `target_needs` and marks the
+    // target unsupported, so only building one of its modules fails closed.
     //
     // The three input gates below hold for dependency packages too, not only the root. Their
     // declarations are hashed into cache keys for every package now, and `resolve_package_config`
@@ -7659,8 +7879,17 @@ pub(crate) fn package_config_path(
         .map(|ext| pkg_root.join(&rel).with_extension(ext))
         .find(|p| p.is_file()))
 }
-pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<&str>) -> PathBuf {
-    resolve_package_config_file(pkg_root, false, config_file)
+/// The `.olean` directory of a package that the workspace rooted at `root` reached through its
+/// manifest or packages directory, read as `resolve_project_config` reads it
+/// ([`resolve_reached_package_config_file`]): a dependency whose `needs` names another package's
+/// target keeps its own `buildDir` / `leanLibDir`. A config that does not resolve falls back to
+/// Lake's default directory.
+pub(crate) fn resolve_package_lean_lib_dir(
+    root: &Path,
+    pkg_root: &Path,
+    config_file: Option<&str>,
+) -> PathBuf {
+    resolve_reached_package_config_file(root, pkg_root, config_file)
         .map(|cfg| pkg_root.join(cfg.build_dir).join(cfg.lean_lib_dir))
         .unwrap_or_else(|_| pkg_root.join(".lake/build/lib/lean"))
 }
@@ -7669,13 +7898,49 @@ pub(super) fn resolve_package_config_file(
     is_root_pkg: bool,
     config_file: Option<&str>,
 ) -> Result<PackageConfig> {
+    resolve_package_config_file_as(pkg_root, LakefileRole::of(is_root_pkg), config_file)
+}
+
+/// [`resolve_package_config_file`] for a package directory `dir` that the workspace rooted at
+/// `root` reached through its manifest or packages directory. It is read as a dependency
+/// ([`LakefileRole::WorkspaceDependency`]) only when both directories canonicalize and differ: an
+/// entry that leads back to the root under another spelling (`.`, an absolute path, a symlinked
+/// packages directory) is not a dependency, and a directory that cannot be canonicalized is never
+/// read as one, so neither may record another package's target. Where the directory sits is not
+/// checked: a `path` dependency outside the root (`../lib`, which Lake allows) is a dependency
+/// because the workspace reached it.
+pub(super) fn resolve_reached_package_config_file(
+    root: &Path,
+    dir: &Path,
+    config_file: Option<&str>,
+) -> Result<PackageConfig> {
+    let is_dependency = matches!(
+        (fs::canonicalize(dir), fs::canonicalize(root)),
+        (Ok(dir), Ok(root)) if dir != root
+    );
+    let role = if is_dependency {
+        LakefileRole::WorkspaceDependency
+    } else {
+        LakefileRole::Standalone
+    };
+    resolve_package_config_file_as(dir, role, config_file)
+}
+
+fn resolve_package_config_file_as(
+    pkg_root: &Path,
+    role: LakefileRole,
+    config_file: Option<&str>,
+) -> Result<PackageConfig> {
+    let is_root_pkg = role == LakefileRole::Root;
     let path = package_config_path(pkg_root, config_file)?;
     match path
         .as_ref()
         .and_then(|p| p.extension())
         .and_then(|e| e.to_str())
     {
-        Some("lean") => return parse_lakefile_lean(pkg_root, path.as_ref().unwrap(), is_root_pkg),
+        Some("lean") => {
+            return parse_lakefile_lean_inner(pkg_root, path.as_ref().unwrap(), role, true)
+        }
         Some("toml") => return parse_lakefile_toml(pkg_root, path.as_ref().unwrap(), is_root_pkg),
         _ => {}
     }
@@ -8115,7 +8380,10 @@ fn resolve_project_config_impl(
             );
         }
         if let Some(cfg_path) = package_config_path(&dep_dir, config_file)? {
-            let mut dep_cfg = resolve_package_config_file(&dep_dir, false, config_file)?;
+            // The collected paths may be memoized or kept as spelled, so an entry that leads back
+            // to the project root is told apart only after both are canonicalized afresh.
+            let mut dep_cfg =
+                resolve_reached_package_config_file(&canon_dir, &dep_dir, config_file)?;
             if let Some(mn) = manifest_name {
                 let assigned = clean_lake_ident(mn);
                 if !assigned.is_empty() && assigned != dep_cfg.base_name {
