@@ -1463,6 +1463,47 @@ theorem good : Witness.value = 7 := rfl
         Ok(())
     }
 
+    /// `t.foo` is `T.foo`, which the resolver does not see; the cone answers it with the
+    /// parent's `S.foo`. A dropped `T.foo` that reaches a sorry, by `(U.mk).bar` or by name,
+    /// makes a field-notation `.foo` force the whole-file audit.
+    #[test]
+    fn test_cone_field_notation_reaching_sorry_through_a_dropped_declaration() -> Result<()> {
+        let file = |dirty: bool, lemma: &str, body: &str| {
+            let dirty = ["trivial", "sorry"][dirty as usize];
+            format!(
+                "structure S\ntheorem S.foo (s : S) : True := trivial\nstructure T extends S\n\
+                 {lemma} := {dirty}\ntheorem T.foo (t : T) : True := {body}\n\
+                 theorem target (t : T) : True ∧ True := ⟨t.foo, S.foo t.toS⟩\n"
+            )
+        };
+        let via_field = "structure U\ntheorem U.bar (u : U) : True";
+        let mut cases = Vec::new();
+        for dirty in [true, false] {
+            cases.push((file(dirty, via_field, "(U.mk).bar"), "target", dirty));
+            cases.push((file(dirty, "theorem bad : True", "bad"), "target", dirty));
+        }
+        // `simp` uses `bad` with no word naming it.
+        let simp_lemma = "def g : Nat := 0\n@[simp] theorem bad : g = 0";
+        let dirty_simp = file(true, simp_lemma, "by\n  have : g = 0 := by simp\n  trivial");
+        let clean_simp = swap(&dirty_simp, "g = 0 := sorry", "g = 0 := rfl");
+        cases.push((dirty_simp, "target", true));
+        cases.push((clean_simp, "target", false));
+        // A `namespace`, `section` or `end` header names no declaration: the tainted `Bar` after
+        // the unclean `wip` leaves the cone the target alone.
+        let headers = "def g : Nat := 0\n@[simp] theorem wip : g = 0 := sorry\n\
+                       structure Bar where x : Nat\nnamespace Bar\nsection Bar\n\
+                       theorem one : True := trivial\nend Bar\nend Bar\n\
+                       theorem target : 1 + 1 = 2 := rfl\n";
+        cases.push((headers.to_string(), "target", false));
+        // A `def` or a theorem owns no name Lean does not generate under it (`Foo.rfl`).
+        for owner in ["def Foo : Nat := sorry", "theorem Foo : True := sorry"] {
+            let src =
+                format!("{owner}\nnamespace Foo\ntheorem target : 1 + 1 = 2 := rfl\nend Foo\n");
+            cases.push((src, "Foo.target", false));
+        }
+        assert_cone_agrees_with_lean("cone_taint", &cases)
+    }
+
     /// #790: a dotted declaration's body resolves short names in its implicit namespace first.
     #[test]
     fn test_cone_dotted_decl_implicit_namespace() -> Result<()> {
@@ -3666,6 +3707,16 @@ fn cone_has_alias_command(clean_text: &str) -> bool {
     })
 }
 
+/// A `namespace`, `section` or `end` header, whose name refers to no declaration.
+fn cone_is_scope_header(clean_text: &str) -> bool {
+    let head = splitter::strip_decl_prefixes(clean_text.trim());
+    let keyword = |kw: &str| {
+        head.strip_prefix(kw)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    };
+    keyword("namespace") || keyword("end") || splitter::is_section_header_line(head)
+}
+
 /// The `{...}` expression slices of the interpolated string `text[start..end]`.
 fn cone_interpolations(text: &str, start: usize, end: usize) -> Vec<&str> {
     let bytes = text.as_bytes();
@@ -4784,28 +4835,70 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     // Fail closed (audit the whole file) when a dropped unclean declaration could be named in a
     // way the resolver does not model: aliasing `open`/`export`, `x.f`/`x.«f»`/`. f`, `alias`.
     let unquote = |c: &&str| c.replace(['«', '»'], "");
-    let dropped_unclean: HashSet<String> = (0..nodes.len())
-        .filter(|&i| !needed[i] && nodes[i].unclean && nodes[i].top_idx <= max_top_idx)
-        .flat_map(|i| &nodes[i].names)
-        .filter_map(|n| splitter::split_lean_name_components(n).last().map(unquote))
-        .collect();
-    let mentions = |text: &str, any_position: bool| {
-        let words = cone_words(text);
+    let last_names = |set: &[bool]| -> HashSet<String> {
+        (0..nodes.len())
+            .filter(|&i| set[i])
+            .flat_map(|i| &nodes[i].names)
+            .filter_map(|n| splitter::split_lean_name_components(n).last().map(unquote))
+            .collect()
+    };
+    let mentions = |names: &HashSet<String>, words: &[&str], any_position: bool| {
         words.iter().enumerate().any(|(i, w)| {
             let after_dot = any_position || (i > 0 && words[i - 1] == ".");
             splitter::split_lean_name_components(w)
                 .into_iter()
                 .skip(usize::from(!after_dot))
-                .any(|c| dropped_unclean.contains(&unquote(&c)))
+                .any(|c| names.contains(&unquote(&c)))
         })
     };
+    // A dropped declaration that reaches a dropped unclean one, through a resolved name, a
+    // field-notation word, or a later use of an unclean simp lemma, instance or notation that
+    // needs no name, is as unsafe to name (`theorem T.foo (t : T) := (U.mk).bar`). The last is
+    // by position: which later proofs elaborate through such an entry is not known here (a
+    // file's own tactic macro can run `simp`), so every later dropped declaration is tainted.
+    // Then a needed declaration naming one by its last component (`h.symm` and a tainted
+    // `Foo.symm`), or a command of no declaration naming one anywhere, sends the cone to the
+    // whole file. Keeping the named declaration instead would not do: what taints it by
+    // position is not in its closure, so the cone could prove it without the sorry Lean uses,
+    // and keeping that too puts a sorry in the cone, which the audit refuses all the same. A
+    // `namespace`, `section` or `end` header names no declaration, so it is not such a command.
+    let node_words: Vec<_> = nodes.iter().map(|node| cone_words(&node.text)).collect();
+    let dropped = |i: usize| !needed[i] && nodes[i].top_idx <= max_top_idx;
+    let mut tainted: Vec<bool> = (0..nodes.len())
+        .map(|i| dropped(i) && nodes[i].unclean)
+        .collect();
+    loop {
+        let names = last_names(&tainted);
+        let implicit_from = (0..nodes.len())
+            .filter(|&j| tainted[j] && nodes[j].implicit_dependency)
+            .map(|j| nodes[j].top_idx)
+            .min();
+        let reached: Vec<usize> = (0..nodes.len())
+            .filter(|&i| {
+                !tainted[i]
+                    && dropped(i)
+                    && (dependencies[i].iter().any(|&j| tainted[j])
+                        || implicit_from.is_some_and(|top| nodes[i].top_idx > top)
+                        || mentions(&names, &node_words[i], false))
+            })
+            .collect();
+        if reached.is_empty() {
+            break;
+        }
+        for i in reached {
+            tainted[i] = true;
+        }
+    }
+    let dropped_unclean = last_names(&tainted);
     if !dropped_unclean.is_empty()
-        && ((0..nodes.len()).any(|i| needed[i] && mentions(&nodes[i].text, false))
+        && ((0..nodes.len())
+            .any(|i| needed[i] && mentions(&dropped_unclean, &node_words[i], false))
             || spans[..=max_top_idx].iter().enumerate().any(|(i, span)| {
                 cone_has_alias_command(span.clean_text)
                     || (!single_decl_by_top.contains_key(&i)
                         && !mutual_map.contains_key(&i)
-                        && mentions(span.clean_text, true))
+                        && !cone_is_scope_header(span.clean_text)
+                        && mentions(&dropped_unclean, &cone_words(span.clean_text), true))
             }))
     {
         return src.to_string();
