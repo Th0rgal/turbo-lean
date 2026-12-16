@@ -363,6 +363,9 @@ impl LakeClosureCache {
     /// encounters still verify a fresh `path_regular_stat_sig_nofollow` + `ctime < now - 2s` (C1).
     pub(crate) fn resolve_import_site_cached(&mut self, cfg: &ProjectConfig, imp: &str) -> ImportSite {
         if let Some(&cached_tc_sig) = self.verified_toolchain_mods.get(imp) {
+            let Ok(lp_dirs) = (if cfg.is_untrusted { Ok(Vec::new()) } else { try_trusted_lean_path_dirs(cfg) }) else {
+                return ImportSite::Unresolved;
+            };
             let now_ns = crate::zygote::wall_clock_ns();
             let rel_mod = module_name_to_rel_slash(imp);
             let pkg_head = rel_mod.split('/').next().unwrap_or_default();
@@ -372,7 +375,7 @@ impl LakeClosureCache {
                 && cfg.dep_pkgs.iter().all(|dp| resolve_importable_module_in_package(dp, false, imp).is_none())
                 && earlier_pkg_lib_shadows(cfg, None, imp).is_none()
                 && (cfg.is_untrusted
-                    || trusted_lean_path_dirs(cfg).into_iter().all(|d| {
+                    || lp_dirs.into_iter().all(|d| {
                         crate::zygote::is_toolchain_dir_match(&d, tc_opt) || !dir_claims_module_prefix(&d, pkg_head)
                     }));
             if not_shadowed_by_dep
@@ -665,16 +668,116 @@ pub(crate) enum ImportSite {
     Unresolved,
 }
 
-pub(super) fn trusted_lean_path_dirs(cfg: &ProjectConfig) -> Vec<PathBuf> {
-    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
-        .then_some(cfg.toolchain_lib_lean.as_path());
+pub(crate) const INVALID_LEAN_PATH_SENTINEL: &str = "\0__TURBO_INVALID_NON_UTF8_LEAN_PATH__\0";
+
+thread_local! {
+    static SCOPED_CALLER_ENV: std::cell::RefCell<Option<(Option<String>, Option<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct ScopedCallerEnvGuard(Option<(Option<String>, Option<PathBuf>)>);
+impl ScopedCallerEnvGuard {
+    pub(crate) fn new(lean_path: Option<String>, caller_cwd: Option<PathBuf>) -> Self {
+        Self(SCOPED_CALLER_ENV.with(|c| c.replace(Some((lean_path, caller_cwd)))))
+    }
+}
+impl Drop for ScopedCallerEnvGuard {
+    fn drop(&mut self) { SCOPED_CALLER_ENV.with(|c| *c.borrow_mut() = self.0.take()); }
+}
+
+pub(crate) fn apply_scoped_caller_lean_path(cmd: &mut Command) -> Result<()> {
+    match caller_lean_path_utf8()? {
+        Some(lp) => { cmd.env("LEAN_PATH", lp); }
+        None => { cmd.env_remove("LEAN_PATH"); }
+    }
+    Ok(())
+}
+
+pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
+    if let Some((_, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return Ok(cwd_opt);
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        return Ok(None);
+    }
+    Ok(Some(std::env::current_dir()?))
+}
+
+pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {
+    let valid = |x: &Path| x.to_str().is_some_and(|s| !s.contains('\0'));
+    anyhow::ensure!(valid(p), "non-UTF8 LEAN_PATH is unsupported");
+    for anc in p.ancestors() {
+        anyhow::ensure!(!fs::canonicalize(anc).is_ok_and(|c| !valid(&c)), "non-UTF8 LEAN_PATH is unsupported");
+        let mut cur = anc.to_path_buf();
+        for _ in 0..40 {
+            let Ok(target) = fs::read_link(&cur) else { break };
+            anyhow::ensure!(valid(&target), "non-UTF8 LEAN_PATH is unsupported");
+            cur = if target.is_absolute() { target } else { cur.parent().unwrap_or_else(|| Path::new("")).join(target) };
+            anyhow::ensure!(!cur.ancestors().any(|a| fs::canonicalize(a).is_ok_and(|c| !valid(&c))), "non-UTF8 LEAN_PATH is unsupported");
+        }
+    }
+    Ok(p.to_str().unwrap().to_owned())
+}
+
+pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Path>) -> Result<PathBuf> {
+    anyhow::ensure!(p.to_str().is_some_and(|s| !s.contains('\0')), "non-UTF8 LEAN_PATH is unsupported");
+    let anchored = if p.is_absolute() {
+        p
+    } else {
+        let base = base_opt.filter(|b| !b.as_os_str().is_empty() && b.is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("relative LEAN_PATH requires a valid absolute caller cwd"))?;
+        path_to_utf8_lean_path_entry(base)?;
+        base.join(p)
+    };
+    path_to_utf8_lean_path_entry(&anchored)?;
+    Ok(anchored)
+}
+
+pub(crate) fn anchor_lean_path_entry(p: PathBuf) -> Result<PathBuf> {
+    anchor_lean_path_entry_with_base(p, default_lean_path_anchor_cwd()?.as_deref())
+}
+
+pub(crate) fn anchor_lean_path_str(raw: &str, base_opt: Option<&Path>) -> Result<String> {
+    anyhow::ensure!(!raw.contains('\0'), "non-UTF8 LEAN_PATH is unsupported");
+    split_lean_path_entries(std::ffi::OsStr::new(raw))
+        .map(|p| anchor_lean_path_entry_with_base(p, base_opt).and_then(|a| path_to_utf8_lean_path_entry(&a)))
+        .collect::<Result<Vec<_>>>()
+        .map(|v| v.join(":"))
+}
+
+pub(crate) fn caller_lean_path_utf8() -> Result<Option<String>> {
+    if let Some((lp_opt, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return lp_opt.map(|raw| anchor_lean_path_str(&raw, cwd_opt.as_deref())).transpose();
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir().ok();
     std::env::var_os("LEAN_PATH")
-        .map(|lp| {
-            std::env::split_paths(&lp)
-                .filter(|p| p.is_dir() && !crate::zygote::is_toolchain_dir_match(p, tc_opt))
-                .collect()
+        .map(|os| {
+            let raw = os.into_string().ok().filter(|s| !s.contains('\0'))
+                .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
+            anchor_lean_path_str(&raw, cwd.as_deref())
         })
-        .unwrap_or_default()
+        .transpose()
+}
+
+pub(crate) fn ensure_caller_lean_path_utf8() -> Result<()> { caller_lean_path_utf8().map(|_| ()) }
+
+pub(crate) fn split_lean_path_entries(lp: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> + '_ {
+    std::env::split_paths(lp).filter(|p| !p.as_os_str().is_empty())
+}
+
+pub(crate) fn try_trusted_lean_path_dirs(cfg: &ProjectConfig) -> Result<Vec<PathBuf>> {
+    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+    Ok(caller_lean_path_utf8()?
+        .into_iter()
+        .flat_map(|lp| split_lean_path_entries(std::ffi::OsStr::new(&lp)).collect::<Vec<_>>())
+        .filter(|p| p.is_dir() && !crate::zygote::is_toolchain_dir_match(p, tc_opt))
+        .collect())
+}
+
+pub(super) fn trusted_lean_path_dirs(cfg: &ProjectConfig) -> Vec<PathBuf> {
+    try_trusted_lean_path_dirs(cfg).unwrap_or_default()
 }
 
 pub(crate) fn pkg_lean_lib_dir(pkg: &PackageConfig) -> PathBuf {
@@ -817,11 +920,14 @@ pub(crate) fn resolve_import_site(cfg: &ProjectConfig, imp: &str) -> ImportSite 
     if earlier_pkg_lib_shadows(cfg, None, imp).is_some() {
         return ImportSite::Unresolved;
     }
+    let Ok(lp_dirs) = (if cfg.is_untrusted { Ok(Vec::new()) } else { try_trusted_lean_path_dirs(cfg) }) else {
+        return ImportSite::Unresolved;
+    };
     if !cfg.is_untrusted {
         let rel_mod = module_name_to_rel_slash(imp);
         let pkg_head = rel_mod.split('/').next().unwrap_or_default();
         let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
-        if let Some(first_dir) = trusted_lean_path_dirs(cfg)
+        if let Some(first_dir) = lp_dirs
             .into_iter()
             .find(|d| !crate::zygote::is_toolchain_dir_match(d, tc_opt) && dir_claims_module_prefix(d, pkg_head))
         {

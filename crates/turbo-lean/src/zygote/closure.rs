@@ -494,8 +494,8 @@ pub(crate) fn is_toolchain_dir_match(dir: &Path, toolchain_lib: Option<&Path>) -
     }
 }
 
-pub(crate) fn is_resolved_toolchain_builtin_with_githash(
-    search_dirs: &[&Path],
+pub(crate) fn is_resolved_toolchain_builtin_with_githash<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
     toolchain_githash: Option<&str>,
@@ -514,12 +514,12 @@ pub(crate) fn is_resolved_toolchain_builtin_with_githash(
         };
         return crate::module_builder::is_builtin_toolchain_module(tc, gh, mod_name);
     }
-    if !search_dirs.iter().copied().any(is_sysroot_lib_lean_dir) {
+    if !search_dirs.iter().map(AsRef::as_ref).any(is_sysroot_lib_lean_dir) {
         return true;
     }
     search_dirs
         .iter()
-        .copied()
+        .map(AsRef::as_ref)
         .filter(|d| is_sysroot_lib_lean_dir(d))
         .any(|d| {
             let owned_gh;
@@ -534,8 +534,8 @@ pub(crate) fn is_resolved_toolchain_builtin_with_githash(
         })
 }
 
-pub(crate) fn is_resolved_toolchain_builtin(
-    search_dirs: &[&Path],
+pub(crate) fn is_resolved_toolchain_builtin<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
 ) -> bool {
@@ -547,8 +547,8 @@ pub(crate) fn is_resolved_toolchain_builtin(
 /// so a closure snapshot with one search root resolves every module exactly as the live
 /// search path did. `None` for a toolchain builtin no other directory shadows, or for a
 /// missing module.
-pub(crate) fn resolve_closure_module_with_githash(
-    search_dirs: &[&Path],
+pub(crate) fn resolve_closure_module_with_githash<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
     toolchain_githash: Option<&str>,
@@ -558,6 +558,7 @@ pub(crate) fn resolve_closure_module_with_githash(
     let pkg = rel.split('/').next().unwrap_or_default();
     let root = search_dirs
         .iter()
+        .map(AsRef::as_ref)
         .find(|d| d.join(pkg).is_dir() || d.join(format!("{pkg}.olean")).exists());
     if is_resolved_toolchain_builtin_with_githash(
         search_dirs,
@@ -571,21 +572,16 @@ pub(crate) fn resolve_closure_module_with_githash(
     resolved
 }
 
-pub(crate) fn resolve_closure_module(
-    search_dirs: &[&Path],
+pub(crate) fn resolve_closure_module<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
 ) -> Option<PathBuf> {
     resolve_closure_module_with_githash(search_dirs, mod_name, toolchain_lib, None)
 }
 
-pub(super) fn split_lean_path(lean_path: &str) -> Vec<&Path> {
-    lean_path
-        .split(':')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(Path::new)
-        .collect()
+pub(super) fn split_lean_path(lean_path: &str) -> Vec<PathBuf> {
+    crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lean_path)).collect()
 }
 
 /// The imported `.olean` closure of `imports_csv`: its digest, and per module the resolved
@@ -917,7 +913,13 @@ impl ClosureSnapshot {
         toolchain_lib: Option<&Path>,
         mut epoch: Option<&mut EpochAuditClosure>,
     ) -> Self {
-        let search_dirs = split_lean_path(lean_path);
+        let anchored_res: Result<Vec<PathBuf>> = (!lean_path.contains('\0'))
+            .then(|| split_lean_path(lean_path).into_iter().map(crate::module_builder::anchor_lean_path_entry).collect())
+            .unwrap_or_else(|| Err(anyhow::anyhow!("invalid LEAN_PATH")));
+        let (lp_valid, search_dirs) = match anchored_res {
+            Ok(v) => (true, v),
+            Err(_) => (false, Vec::new()),
+        };
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut live_links_lease = live_closure_links_lease(&search_dirs);
         let taken_at_ns = wall_clock_ns();
@@ -928,8 +930,8 @@ impl ClosureSnapshot {
         let mut entries = std::collections::BTreeMap::new();
         let mut reused_mods: std::collections::HashMap<String, i128> =
             std::collections::HashMap::new();
-        let mut complete = true;
-        if !root_is_module {
+        let mut complete = lp_valid;
+        if lp_valid && !root_is_module {
             let mut worklist: Vec<String> = imports_csv
                 .split(',')
                 .filter_map(|m| parse_zygote_import_entry(m).map(|e| e.0))
@@ -2232,12 +2234,12 @@ pub(super) fn lock_blob_links(blobs: &Path, exclusive: bool) -> Option<LinksLock
 /// the first read, it keeps any run from linking a blob, so moving a `ctime` the closure
 /// records, until it is dropped: such a run, the closure's own materialization included,
 /// clones or copies instead.
-fn live_closure_links_lease(search_dirs: &[&Path]) -> Option<LinksLock> {
+fn live_closure_links_lease<P: AsRef<Path>>(search_dirs: &[P]) -> Option<LinksLock> {
     let root = closure_snapshot_root();
     let realm = fs::canonicalize(&root).ok()?;
     search_dirs
         .iter()
-        .any(|d| fs::canonicalize(d).is_ok_and(|c| c.starts_with(&realm)))
+        .any(|d| fs::canonicalize(d.as_ref()).is_ok_and(|c| c.starts_with(&realm)))
         .then(|| lock_blob_links(&root.join(CLOSURE_BLOB_DIR), false))
         .flatten()
 }
@@ -2812,7 +2814,7 @@ pub(super) fn compute_lean_path_lake_inputs_digest(
     match project_root {
         Some(root) => record_workspace(&root),
         None => {
-            for part in effective_lean_path.split(':').filter(|p| !p.is_empty()) {
+            for part in split_lean_path(effective_lean_path) {
                 // Walk every ancestor without an arbitrary depth cap so deeply nested custom
                 // `buildDir` / `leanLibDir` layouts still resolve their enclosing package root.
                 // Skip Lake-managed dependencies under `<workspace>/.lake/packages/<dep>` when
@@ -2820,7 +2822,7 @@ pub(super) fn compute_lean_path_lake_inputs_digest(
                 // enclosing workspace's toolchain (and `resolve_project_config(<workspace>)`
                 // already covers every `dep_pkg`), whereas treating `<dep>` as a standalone root
                 // evaluates `<dep>`'s own potentially-older `lean-toolchain` and custom targets.
-                for anc in Path::new(part).ancestors() {
+                for anc in part.ancestors() {
                     if !crate::lake_build::has_lake_config(anc) {
                         continue;
                     }
@@ -2882,12 +2884,19 @@ pub(super) fn compute_search_path_oleans_digest_with_toolchain(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"turbo-zygote-search-path-oleans:v2:");
     let mut olean_files = Vec::new();
-    for seg in effective_lean_path.split(':') {
-        let s = seg.trim();
-        if s.is_empty() {
+    if effective_lean_path.contains('\0') {
+        hasher.update(b"\0invalid-lean-path:");
+        hasher.update(effective_lean_path.as_bytes());
+    }
+    for dir_pb in split_lean_path(effective_lean_path) {
+        let Ok((anchored, s)) = crate::module_builder::anchor_lean_path_entry(dir_pb.clone())
+            .and_then(|a| crate::module_builder::path_to_utf8_lean_path_entry(&a).map(|s| (a, s)))
+        else {
+            hasher.update(b"\0non-utf8-dir:");
+            hasher.update(dir_pb.as_os_str().as_encoded_bytes());
             continue;
-        }
-        let dir = Path::new(s);
+        };
+        let dir = anchored.as_path();
         if !dir.is_dir() || is_toolchain_dir_match(dir, toolchain_lib) {
             continue;
         }

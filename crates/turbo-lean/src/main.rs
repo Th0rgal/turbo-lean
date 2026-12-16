@@ -643,6 +643,13 @@ enum DaemonCommands {
 fn main() -> Result<()> {
     let process_t0 = std::time::Instant::now();
     let cli = Cli::parse();
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        for k in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {
+            std::env::remove_var(k);
+        }
+    } else if let Some(anchored_lp) = module_builder::caller_lean_path_utf8()? {
+        std::env::set_var("LEAN_PATH", anchored_lp);
+    }
     // Global flags (`--max-memory-mb`, `--no-auto-worktree-link`, `--no-rebuild-upstream` /
     // `--frozen-cone`) must reach the process env before ANY early return (the `daemon`
     // short-circuit below) or lifecycle/one-shot setup, not only inside `run`. Idempotent.
@@ -959,6 +966,7 @@ pub(crate) fn apply_global_cli_env(cli: &Cli) {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
     apply_global_cli_env(&cli);
     if let Some((what, project_dir)) = match &cli.command {
@@ -1544,6 +1552,7 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
+    module_builder::ensure_caller_lean_path_utf8()?;
     // Fast stateless paths that do not need to open SQLite (`state.db`):
     if let Commands::Impact {
         file,
@@ -1753,12 +1762,16 @@ fn run(cli: Cli) -> Result<()> {
         verify_determinism: false,
     } = cli.command
     {
+        let anchored_cli_lp = match lean_path.as_deref() {
+            Some(lp) => Some(module_builder::anchor_lean_path_str(lp, Some(&std::env::current_dir()?))?),
+            None => None,
+        };
         if std::env::var("TURBO_LEAN_VERIFY_DETERMINISM").as_deref() != Ok("1") {
             if let Some((_, reply)) = zygote::try_stateless_eval_shm_cache(
                 &resolved_cache_root,
                 file,
                 project_dir.as_deref(),
-                lean_path.as_deref(),
+                anchored_cli_lp.as_deref(),
             ) {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&reply)?);
@@ -2581,13 +2594,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             let may_declare_inputs = module_builder::workspace_may_declare_lake_inputs(&proj_dir);
 
-            let (mut env_vars, lean_bin, req_lp) = if let Some(lp) = lean_path {
+            let caller_cwd = std::env::current_dir()?;
+            let caller_cwd_utf8 = module_builder::path_to_utf8_lean_path_entry(&caller_cwd)?;
+            let (mut env_vars, lean_bin, req_lp) = if let Some(raw_lp) = lean_path {
+                let lp = module_builder::anchor_lean_path_str(&raw_lp, Some(&caller_cwd))?;
                 let (mut ev, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
-                if lp.is_empty() {
-                    ev.remove("LEAN_PATH");
-                } else {
-                    ev.insert("LEAN_PATH".to_string(), lp.clone());
-                }
+                ev.insert("LEAN_PATH".to_string(), lp.clone());
                 (ev, lb, lp)
             } else if !may_declare_inputs
                 && !proj_dir.join(".lake/packages").is_dir()
@@ -2595,7 +2607,7 @@ fn run(cli: Cli) -> Result<()> {
                 && zygote::has_active_local_zygote_daemon(&store)
             {
                 let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
-                let lp = lake_build::resolve_remote_lean_path(&canon_proj, None);
+                let lp = lake_build::try_resolve_remote_lean_path(&canon_proj, None)?;
                 let mut ev = std::collections::HashMap::new();
                 ev.insert("LEAN_PATH".to_string(), lp.clone());
                 (
@@ -2614,14 +2626,14 @@ fn run(cli: Cli) -> Result<()> {
                         proj_dir.display()
                     );
                 } else {
-                    let caller_lp = std::env::var("LEAN_PATH").unwrap_or_default();
+                    let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
                     let (ev, lb) =
                         pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
                     let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
                     (ev, lb, lp)
                 }
             } else {
-                let caller_lp = std::env::var("LEAN_PATH").unwrap_or_default();
+                let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
                 let (ev, lb) =
                     pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
                 let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
@@ -2640,12 +2652,7 @@ fn run(cli: Cli) -> Result<()> {
                     canon_proj.to_string_lossy().to_string(),
                 );
             }
-            if let Ok(cwd) = std::env::current_dir() {
-                env_vars.insert(
-                    "TURBO_LEAN_CALLER_CWD".to_string(),
-                    cwd.to_string_lossy().to_string(),
-                );
-            }
+            env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), caller_cwd_utf8);
 
             let needs_direct_lean = source.contains("IO.Process.exit")
                 || source.lines().take(20).any(|l| {
