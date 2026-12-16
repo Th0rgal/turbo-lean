@@ -604,6 +604,8 @@ pub(crate) struct ClosureSnapshot {
     pub(super) materialize_changed: bool,
     /// Materialization was refused before writing (low disk space): the actionable reason.
     pub(crate) materialize_error: Option<String>,
+    /// Materialization failed with an I/O error (#711: reported, no longer swallowed).
+    pub(super) materialize_io_error: Option<String>,
     /// Shared `lock_blob_links` lease, held from before the first read for as long as this
     /// snapshot lives when its live closure resolves to files that share an inode with blobs
     /// (a search path through another snapshot, e.g. the CoW pool's base): a link or unlink
@@ -1187,6 +1189,7 @@ impl ClosureSnapshot {
             materialized: None,
             materialize_changed: false,
             materialize_error: None,
+            materialize_io_error: None,
             live_links_lease,
         }
     }
@@ -1201,7 +1204,9 @@ impl ClosureSnapshot {
         match materialize_closure(&self.entries, toolchain_lib) {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
-            Err(SnapshotError::Io) => {}
+            Err(SnapshotError::Io(e)) => {
+                self.materialize_io_error = Some(e.unwrap_or_else(|| "unknown I/O error".into()))
+            }
             Err(SnapshotError::LowDisk(msg)) => self.materialize_error = Some(msg),
         }
     }
@@ -1219,7 +1224,9 @@ impl ClosureSnapshot {
         match materialize_closure_with_epoch(&self.entries, toolchain_lib, epoch) {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
-            Err(SnapshotError::Io) => {}
+            Err(SnapshotError::Io(e)) => {
+                self.materialize_io_error = Some(e.unwrap_or_else(|| "unknown I/O error".into()))
+            }
             Err(SnapshotError::LowDisk(msg)) => self.materialize_error = Some(msg),
         }
     }
@@ -1259,6 +1266,62 @@ impl ClosureSnapshot {
             ClosureBinding::Changed => ClosureBinding::Changed,
             _ if self.materialize_changed => ClosureBinding::Changed,
             _ => ClosureBinding::Unproven,
+        }
+    }
+
+    /// Why this snapshot did not bind (#711): the unresolved modules of an incomplete walk, the
+    /// first module whose `.olean` now resolves or reads differently (expected vs actual path,
+    /// stat and BLAKE3), or the materialization I/O error.
+    pub(crate) fn bind_failure_detail(&self, binding: ClosureBinding) -> String {
+        if !self.complete {
+            let missing: Vec<&str> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.is_none())
+                .map(|(m, _)| m.as_str())
+                .collect();
+            return match missing.is_empty() {
+                true => "incomplete closure: a module's `.olean` read differently across the two scan passes".into(),
+                false => format!("incomplete closure: no `.olean` found for {missing:?} on the search path"),
+            };
+        }
+        if let Some(e) = &self.materialize_io_error {
+            return format!("I/O error while materializing the closure snapshot: {e}");
+        }
+        let search_dirs = split_lean_path(&self.lean_path);
+        for (mod_name, entry) in &self.entries {
+            let Some((path, prev)) = entry else { continue };
+            let now = resolve_closure_module(&search_dirs, mod_name, self.toolchain_lib.as_deref());
+            let Some(now_path) = now.clone().filter(|p| p == path) else {
+                return format!(
+                    "module `{mod_name}`: `{}` now resolves to {now:?}",
+                    path.display()
+                );
+            };
+            let cur = digest_olean_path_entry_tiered(&now_path, prev.export_only);
+            if let Some(i) = (0..prev.stats.len())
+                .find(|&i| prev.stats[i] != cur.stats[i] || prev.hashes[i] != cur.hashes[i])
+            {
+                return format!(
+                    "module `{mod_name}` changed at `{}` (file #{i}): expected stat {:?} blake3 {:?}, actual stat {:?} blake3 {:?}",
+                    path.display(), prev.stats[i], prev.hashes[i], cur.stats[i], cur.hashes[i]
+                );
+            }
+        }
+        match (
+            binding,
+            self.materialized.is_some(),
+            self.materialize_changed,
+        ) {
+            (_, false, true) => {
+                "a source `.olean` changed while it was copied into the snapshot".into()
+            }
+            (ClosureBinding::Changed, true, _) => {
+                "the materialized snapshot directory changed after verification".into()
+            }
+            (b, _, _) => format!(
+                "binding {b:?}: no change observed but none can be excluded (no ctime fence)"
+            ),
         }
     }
 
@@ -1318,7 +1381,8 @@ impl ClosureSnapshot {
 pub(super) enum SnapshotError {
     /// A source file no longer holds the bytes the scan hashed.
     Changed,
-    Io,
+    /// An I/O error, with its text when one was available.
+    Io(Option<String>),
     /// Refused before writing: too little free disk space (the actionable message).
     LowDisk(String),
 }
@@ -1336,8 +1400,8 @@ impl std::fmt::Display for ClosureLowDisk {
 impl std::error::Error for ClosureLowDisk {}
 
 impl From<std::io::Error> for SnapshotError {
-    fn from(_: std::io::Error) -> Self {
-        SnapshotError::Io
+    fn from(e: std::io::Error) -> Self {
+        SnapshotError::Io(Some(e.to_string()))
     }
 }
 
@@ -1562,7 +1626,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<PathBuf, SnapshotError> {
             if p == dir || p == cache_base || p.starts_with(&cache_base) {
                 let m = fs::symlink_metadata(p)?;
                 if !m.is_dir() || m.uid() != uid {
-                    return Err(SnapshotError::Io);
+                    return Err(SnapshotError::Io(None));
                 }
                 if m.mode() & 0o077 != 0 {
                     fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
@@ -1576,7 +1640,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<PathBuf, SnapshotError> {
         let canon = fs::canonicalize(dir)?;
         let meta = fs::symlink_metadata(&canon)?;
         if !meta.is_dir() || meta.uid() != uid {
-            return Err(SnapshotError::Io);
+            return Err(SnapshotError::Io(None));
         }
         if meta.mode() & 0o077 != 0 {
             fs::set_permissions(&canon, fs::Permissions::from_mode(0o700))?;
@@ -1586,7 +1650,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<PathBuf, SnapshotError> {
     #[cfg(not(unix))]
     {
         let _ = dir;
-        Err(SnapshotError::Io)
+        Err(SnapshotError::Io(None))
     }
 }
 
@@ -1638,7 +1702,7 @@ pub(super) fn stat_snapshot_ancestors(
     canon_cache_base: &Path,
 ) -> Result<Vec<(PathBuf, u64, u64, i128, bool, bool)>, SnapshotError> {
     let _ = (dir, canon_cache_base);
-    Err(SnapshotError::Io)
+    Err(SnapshotError::Io(None))
 }
 
 #[cfg(target_os = "linux")]
@@ -1660,7 +1724,7 @@ pub(super) fn open_pinned_snapshot_dir(
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
     let c_dir =
-        std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| SnapshotError::Io)?;
+        std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| SnapshotError::Io(None))?;
     let raw = unsafe {
         libc::open(
             c_dir.as_ptr(),
@@ -1837,7 +1901,7 @@ fn materialize_closure_inner(
         let verify_one = |(rel, hash, _): &(PathBuf, Option<String>, PathBuf)|
          -> Result<Option<(PathBuf, OleanFileStatSig)>, SnapshotError> {
             let path = dir.join(rel);
-            match read_file_digest_opts(&path, false).map_err(|_| SnapshotError::Io)? {
+            match read_file_digest_opts(&path, false).map_err(|_| SnapshotError::Io(None))? {
                 // Opened by its canonical path: a symlink inside the snapshot is not ours. A
                 // writable file is not sealed: its inode may be shared with a blob.
                 Some(r)
@@ -2176,8 +2240,8 @@ fn check_closure_disk_space(dir: &Path, need: u64) -> Result<(), SnapshotError> 
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let c_dir =
-            std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| SnapshotError::Io)?;
+        let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| SnapshotError::Io(None))?;
         let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
         if need > 0 && unsafe { libc::statvfs(c_dir.as_ptr(), st.as_mut_ptr()) } == 0 {
             let st = unsafe { st.assume_init() };
@@ -2293,7 +2357,10 @@ fn par_try_map<T: Send>(
             });
         }
     });
-    if let Some(e) = first_err.into_inner().unwrap_or(Some(SnapshotError::Io)) {
+    if let Some(e) = first_err
+        .into_inner()
+        .unwrap_or(Some(SnapshotError::Io(None)))
+    {
         return Err(e);
     }
     slots
@@ -2404,7 +2471,7 @@ fn ensure_closure_blob_inner(
             let _ = fs::remove_file(&blob);
         }
         // Unreadable, or read while another run linked it: never unlink a possibly good blob.
-        _ => return Err(SnapshotError::Io),
+        _ => return Err(SnapshotError::Io(None)),
     }
     let tmp = blobs.join(format!(".tmp-{}-{}", std::process::id(), next_tmp_id()));
     let res = (|| -> Result<(), SnapshotError> {
@@ -2422,9 +2489,9 @@ fn ensure_closure_blob_inner(
         {
             use std::os::unix::ffi::OsStrExt;
             let c_tmp = std::ffi::CString::new(tmp.as_os_str().as_bytes())
-                .map_err(|_| SnapshotError::Io)?;
+                .map_err(|_| SnapshotError::Io(None))?;
             let c_blob = std::ffi::CString::new(blob.as_os_str().as_bytes())
-                .map_err(|_| SnapshotError::Io)?;
+                .map_err(|_| SnapshotError::Io(None))?;
             // On Linux one no-replace rename publishes it: the blob never has a second name
             // whose later unlink would move its `ctime` once a snapshot links it.
             #[cfg(target_os = "linux")]
@@ -2453,7 +2520,7 @@ fn ensure_closure_blob_inner(
                         return Ok(());
                     }
                     Ok(Some(r)) if r.stable => {}
-                    _ => return Err(SnapshotError::Io),
+                    _ => return Err(SnapshotError::Io(None)),
                 }
             }
         }
