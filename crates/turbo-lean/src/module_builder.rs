@@ -11374,6 +11374,111 @@ roots = ["Fast"]
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn default_source_dir_keeps_package_digest_spelling() -> Result<()> {
+        let dir = make_temp_test_dir("default_src_dir");
+        for (file, raw) in [
+            ("lakefile.toml", "name = \"demo\"\n"),
+            ("lakefile.lean", "import Lake\nopen Lake DSL\npackage demo\n"),
+        ] {
+            let path = dir.join(file);
+            fs::write(&path, raw)?;
+            let mut pkg = resolve_package_config(&dir, true)?;
+            assert_eq!(pkg.src_dir.as_os_str(), "");
+            assert_eq!(pkg.build_dir.as_os_str(), ".lake/build");
+            let hash = blake3::hash(raw.as_bytes()).to_hex();
+            pkg.src_dir = ".".into();
+            assert_eq!(pkg.config_digest, compute_package_config_digest(&pkg, &hash));
+            pkg.src_dir = "src".into();
+            assert_ne!(pkg.config_digest, compute_package_config_digest(&pkg, &hash));
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dotted_module_ir_uses_safe_relative_artifact_names() -> Result<()> {
+        let dir = make_temp_test_dir("dotted_module_ir");
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\nbuildDir = \"vendor\"\nirDir = \".\"\n")?;
+        let pkg = resolve_package_config(&dir, true)?;
+        let c = pkg.build_root().join(&pkg.ir_dir).join("Dep/Sub.c");
+        let rel = c.strip_prefix(&dir)?.to_str().unwrap();
+        assert_eq!(rel, "vendor/Dep/Sub.c");
+        assert!(crate::materialize_plan::is_safe_rel_path(rel));
+        assert!(!crate::materialize_plan::is_safe_rel_path("vendor/./Dep/Sub.c"));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lake_directories_are_normalized_after_validation() -> Result<()> {
+        for field in ["binDir", "srcDir", "buildDir", "irDir", "leanLibDir", "nativeLibDir"] {
+            for (raw, expected) in [
+                ("", ""), (".", ""), ("././", ""), ("./a//./b/.", "a/b"),
+                (".lake/./build", ".lake/build"), ("a.b/..data", "a.b/..data"),
+            ] {
+                let expected = if field == "buildDir" && expected.is_empty() {
+                    "."
+                } else {
+                    expected
+                };
+                assert_eq!(lake_rel_path(field, raw)?.as_os_str(), expected, "{field}={raw}");
+            }
+            assert!(lake_rel_path(field, "./a/../b").is_err());
+        }
+        let dir = make_temp_test_dir("normalized_lake_dirs");
+        for (file, config) in [
+            ("lakefile.toml", r#"name = "demo"
+buildDir = "./out/."
+binDir = "."
+[leanOptions]
+autoImplicit = false
+maxRecDepth = 512
+weak.linter.fixture = "./keep//./this"
+[[lean_lib]]
+name = "Tiny"
+srcDir = "./pkg/"
+[[lean_exe]]
+name = "tool"
+srcDir = "./app/."
+"#),
+            ("lakefile.lean", r#"import Lake
+open Lake DSL
+package demo where
+  buildDir := "./out/."
+  binDir := "."
+  leanOptions := #[⟨`autoImplicit, .ofBool false⟩, ⟨`maxRecDepth, .ofNat 512⟩, ⟨`weak.linter.fixture, .ofString "./keep//./this"⟩]
+lean_lib Tiny where
+  srcDir := "./pkg/"
+lean_exe tool where
+  srcDir := "./app/."
+"#),
+        ] {
+            let path = dir.join(file);
+            fs::write(&path, config)?;
+            let pkg = resolve_package_config(&dir, true)?;
+            assert!(pkg.src_dir.as_os_str().is_empty());
+            assert_eq!(pkg.libs[0].src_dir.as_ref().unwrap().as_os_str(), "pkg");
+            assert_eq!(pkg.exes[0].src_dir.as_ref().unwrap().as_os_str(), "app");
+            assert_eq!(pkg.exe_binary_path(&pkg.exes[0]).as_os_str(), dir.join("out/tool").as_os_str());
+            for (key, value) in [
+                ("autoImplicit", LeanOptionValue::Bool(false)),
+                ("maxRecDepth", LeanOptionValue::Nat(512)),
+                ("weak.linter.fixture", LeanOptionValue::Str("./keep//./this".into())),
+            ] {
+                assert_eq!(pkg.lean_options.get(&LeanName::from_str_to_name(key)?), Some(&value));
+            }
+            let mut dot = pkg;
+            dot.build_dir = lake_rel_path("buildDir", "././")?;
+            assert_eq!(dot.build_root().as_os_str(), dir.as_os_str());
+            assert_eq!(dot.exe_binary_path(&dot.exes[0]).as_os_str(), dir.join("tool").as_os_str());
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_lakefile_and_manifest_path_fields_reject_escapes() {
         // P0-5: `irDir = "/abs"` (or `..`) in any package used to send `.c` writes and stale
         // deletes anywhere on the host.
@@ -11383,6 +11488,7 @@ roots = ["Fast"]
         for (field, lean_block) in [
             ("srcDir", "package p where\n  srcDir := {v}\n"),
             ("buildDir", "package p where\n  buildDir := {v}\n"),
+            ("binDir", "package p where\n  binDir := {v}\n"),
             ("leanLibDir", "package p where\n  leanLibDir := {v}\n"),
             ("irDir", "package p where\n  irDir := {v}\n"),
             ("packagesDir", "package p where\n  packagesDir := {v}\n"),

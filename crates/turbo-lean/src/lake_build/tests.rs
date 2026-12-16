@@ -11,6 +11,49 @@ use crate::splitter::split_lean_source;
 
 use super::*;
 
+    #[test]
+    fn configured_lean_path_preserves_base_and_search_order() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-lean-path-{}-{}", std::process::id(), pack::next_tmp_id()
+        ));
+        let dep = dir.join("vendor/dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lake-manifest.json"), r#"{"packages":[
+            {"name":"dep","type":"path","dir":"vendor/dep","configFile":"lakefile.lean"}
+        ]}"#)?;
+        let root = dir.canonicalize()?;
+        let fallback = root.join(".lake/build/lib/lean");
+        let extra = root.join(".lake/packages/extra/.lake/build/lib/lean");
+        fs::create_dir_all(&fallback)?;
+        fs::create_dir_all(&extra)?;
+        fs::create_dir_all(root.join(".lake/packages/missing"))?;
+        assert!(collect_project_lean_lib_dirs(Path::new("")).is_empty());
+        for (raw, prefix) in [("", ""), (".", ""), ("././", ""), ("./out/.", "out")] {
+            fs::write(root.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{raw}\"\n"))?;
+            fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{raw}\"\n"))?;
+            let rel = Path::new(prefix).join("lib/lean");
+            let local = root.join(&rel);
+            let dependency = dep.canonicalize()?.join(&rel);
+            fs::create_dir_all(&local)?;
+            fs::create_dir_all(&dependency)?;
+            // Preserve a dot supplied by the caller, but never add one from buildDir.
+            let base = root.join(".");
+            let dirs = collect_project_lean_lib_dirs(&base);
+            let expected = [base.join(&rel), base.join(".lake/build/lib/lean"), dependency.clone(), base.join(".lake/packages/extra/.lake/build/lib/lean")];
+            assert_eq!(dirs.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), expected.each_ref().map(|p| p.as_os_str()));
+            let paths = [&local, &fallback, &dependency, &extra].map(|p| p.to_str().unwrap());
+            let env = spawn_lake_env(&root)?;
+            let remote = resolve_remote_lean_path(&root, None);
+            for rendered in [&env["LEAN_PATH"], &remote] {
+                assert_eq!(rendered.split(':').take(paths.len()).collect::<Vec<_>>(), paths);
+            }
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn cached_lake_environments_cannot_supply_verifier_executables() -> Result<()> {

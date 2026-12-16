@@ -543,7 +543,7 @@ pub(crate) fn auto_hardlink_worktree_oleans_from_main_repo(project_dir: &Path) -
             // an un-rebuilt dirty main repo from being copied into a worktree with matching bytes).
             main_inputs_verified = load_verified_project_manifest(&main_project_dir).is_some()
                 && m_cfg.dep_pkgs.iter().all(|dp| {
-                    let dp_build = dp.pkg_root.join(&dp.build_dir);
+                    let dp_build = dp.build_root();
                     if !dp_build.is_dir() {
                         return true;
                     }
@@ -695,7 +695,7 @@ pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
     push(
         root_pkg
             .as_ref()
-            .map(|c| project_dir.join(&c.build_dir).join(&c.lean_lib_dir))
+            .map(|c| c.build_root().join(&c.lean_lib_dir))
             .unwrap_or_else(|| project_dir.join(".lake/build/lib/lean")),
     );
     push(project_dir.join(".lake/build/lib/lean"));

@@ -753,7 +753,7 @@ pub(crate) fn try_build_lean_search_path(
             vec.push(s);
         }
     };
-    let root_build = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.build_dir);
+    let root_build = cfg.root_pkg.build_root();
     let root_lib_lean = root_build.join(&cfg.root_pkg.lean_lib_dir);
     let root_native_lib = root_build.join(&cfg.root_pkg.native_lib_dir);
     let root_lib = root_build.join("lib");
@@ -763,7 +763,7 @@ pub(crate) fn try_build_lean_search_path(
     push_unique(&mut ld_parts, root_lib.to_string_lossy().to_string());
     push_unique(&mut ld_parts, root_lp);
     for dp in &cfg.dep_pkgs {
-        let dep_build = dp.pkg_root.join(&dp.build_dir);
+        let dep_build = dp.build_root();
         let dep_lib_lean = dep_build.join(&dp.lean_lib_dir);
         let dep_native_lib = dep_build.join(&dp.native_lib_dir);
         let dep_lib = dep_build.join("lib");
@@ -1328,7 +1328,7 @@ pub(super) fn validate_build_write_dirs(
         Ok(())
     };
     for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
-        let build = pkg.pkg_root.join(&pkg.build_dir);
+        let build = pkg.build_root();
         for dir in [
             build.join(&pkg.bin_dir),
             build.join(&pkg.lean_lib_dir),

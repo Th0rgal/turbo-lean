@@ -410,11 +410,7 @@ pub(super) fn infer_module_name_from_olean_path(
     cfg: &crate::module_builder::ProjectConfig,
     olean_path: &Path,
 ) -> Option<(String, bool)> {
-    let root_lib = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.lean_lib_dir);
+    let root_lib = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
     if let Ok(rel) = olean_path.strip_prefix(&root_lib) {
         let rel_no_ext = rel.with_extension("");
         let parts: Vec<String> = rel_no_ext
@@ -431,7 +427,7 @@ pub(super) fn infer_module_name_from_olean_path(
         }
     }
     for dp in &cfg.dep_pkgs {
-        let dep_lib = dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir);
+        let dep_lib = dp.build_root().join(&dp.lean_lib_dir);
         if let Ok(rel) = olean_path.strip_prefix(&dep_lib) {
             let rel_no_ext = rel.with_extension("");
             let parts: Vec<String> = rel_no_ext
@@ -1489,10 +1485,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
     let root_lib_lean_dir = root_cfg
         .as_ref()
         .map(|cfg| {
-            cfg.root_pkg
-                .pkg_root
-                .join(&cfg.root_pkg.build_dir)
-                .join(&cfg.root_pkg.lean_lib_dir)
+            cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir)
         })
         .unwrap_or_else(|| canon_dir.join(".lake/build/lib/lean"));
     let opt_out = worktree_auto_link_disabled(canon_dir);
@@ -3240,11 +3233,7 @@ pub(super) fn missing_target_import_oleans(
     cfg: &crate::module_builder::ProjectConfig,
     imports: &[String],
 ) -> Vec<(String, PathBuf)> {
-    let lib_lean_dir = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.lean_lib_dir);
+    let lib_lean_dir = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
     imports
         .iter()
         .filter_map(|m| {
@@ -3284,7 +3273,7 @@ pub(super) fn merge_pkg_oleans_into_staging(
     verified_target_modules: Option<&HashSet<String>>,
 ) -> Result<()> {
     let pkg_preserve_lake = preserve_lake || worktree_auto_link_disabled(&pkg.pkg_root);
-    let src_dir = pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
+    let src_dir = pkg.build_root().join(&pkg.lean_lib_dir);
     if !src_dir.is_dir() {
         return Ok(());
     }
@@ -3517,24 +3506,17 @@ pub(super) fn check_and_audit_standalone_modules(
     // (preserving `--no-auto-worktree-link` worktrees) and run Stage 1C / kernel replay over the outputs.
     // #440: keep the staging base on the workspace `.olean` trees' filesystem when the fast
     // `/dev/shm` staging dir would force every `fs::hard_link` into a multi-GiB cross-device copy.
-    let root_build_dir = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.lean_lib_dir);
+    let root_build_dir = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
     let mut merge_source_dirs: Vec<PathBuf> = cfg
         .dep_pkgs
         .iter()
-        .map(|dp| dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir))
+        .map(|dp| dp.build_root().join(&dp.lean_lib_dir))
         .collect();
     // Root `.olean` tree first: it defines the workspace device the staging base must match.
     merge_source_dirs.insert(0, root_build_dir.clone());
     // Never stage inside `.lake` when it must stay untouched (`--no-auto-worktree-link`).
     let lake_scratch = (!worktree_auto_link_disabled(canon_dir)).then(|| {
-        cfg.root_pkg
-            .pkg_root
-            .join(&cfg.root_pkg.build_dir)
-            .join("turbo_recheck_staging")
+        cfg.root_pkg.build_root().join("turbo_recheck_staging")
     });
     let staging_base = choose_same_fs_staging_base(
         &store.fast_staging_dir(),
@@ -4746,9 +4728,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                     let _ = fs::remove_file(verified_sources_manifest_path(&dir));
                     for dp in &cfg.dep_pkgs {
                         let _ = fs::remove_file(
-                            dp.pkg_root
-                                .join(&dp.build_dir)
-                                .join(".turbo_verified_sources.json"),
+                            dp.build_root().join(".turbo_verified_sources.json"),
                         );
                     }
                 }
