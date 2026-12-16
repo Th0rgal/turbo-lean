@@ -469,7 +469,7 @@ use super::*;
             ],
         )?;
         let targets = [tree.project.join("P/B.lean")];
-        ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true)?;
+        ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, None)?;
         for suffix in ["olean.hash", "ilean.hash", "trace"] {
             let sidecar = tree
                 .project
@@ -477,7 +477,7 @@ use super::*;
             let original = fs::read(&sidecar)?;
             fs::write(&sidecar, "0")?;
             assert!(
-                ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true)
+                ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, None)
                     .is_err(),
                 "accepted {suffix}"
             );
@@ -576,7 +576,7 @@ use super::*;
         );
 
         let targets = [tree.project.join("P/B.lean")];
-        let gate = || ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true);
+        let gate = || ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, None);
         assert_eq!(gate()?, 0, "matching synthetic traces are fresh");
 
         let original = fs::read(trace("A"))?;
@@ -5083,7 +5083,7 @@ public def api := by
 
         // `build_missing = false` skips missing dependency `.olean`s.
         assert_eq!(
-            ensure_project_imports_fresh_for_check_with_options(&canon, &target, false)?,
+            ensure_project_imports_fresh_for_check_with_options(&canon, &target, false, None)?,
             0
         );
         assert!(
@@ -5096,7 +5096,7 @@ public def api := by
         let build_missing = !worktree_auto_link_disabled(&canon) && has_lake_config(&canon);
         assert!(build_missing);
         assert_eq!(
-            ensure_project_imports_fresh_for_check_with_options(&canon, &target, build_missing)?,
+            ensure_project_imports_fresh_for_check_with_options(&canon, &target, build_missing, None)?,
             1
         );
         assert!(

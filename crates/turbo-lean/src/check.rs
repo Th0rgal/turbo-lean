@@ -322,12 +322,13 @@ fn prepare_check_imports(
     root: &Path,
     file: &PathBuf,
     allow_sorry: bool,
+    jobs: Option<usize>,
 ) -> Result<()> {
     let files = std::slice::from_ref(file);
     let build_missing = !crate::lake_build::worktree_auto_link_disabled(root)
         && crate::lake_build::has_lake_config(root);
     let result = crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
-        root, files, build_missing,
+        root, files, build_missing, jobs,
     ).and_then(|_| crate::module_builder::ensure_imported_oleans_replayed_with_options(
         store, root, files, allow_sorry,
     ));
@@ -525,7 +526,7 @@ pub(crate) fn run_check_command_inner(
                         anyhow::ensure!(sp.hygiene.is_clean_or_deferred_to_kernel_gate()
                             || (allow_sorry && sp.hygiene.is_clean_modulo_sorry()),
                             "Uncertifiable extension module {}", path.display());
-                        prepare_check_imports(store, &canon_dir, &path.canonicalize()?, allow_sorry)?;
+                        prepare_check_imports(store, &canon_dir, &path.canonicalize()?, allow_sorry, jobs)?;
                         resolve_scope_identities(src, &mut sp.shards, &canon_dir, path, false, allow_sorry, &[], Some(t0))?;
                         Ok(())
                     },
@@ -590,7 +591,7 @@ pub(crate) fn run_check_command_inner(
         }
         phase_timer.record_span_since("split_and_hygiene", hygiene_started);
         let import_started = Instant::now();
-        prepare_check_imports(store, &canon_dir, &canon_resolved_initial, allow_sorry)?;
+        prepare_check_imports(store, &canon_dir, &canon_resolved_initial, allow_sorry, jobs)?;
         phase_timer.record_span_since("import_refresh", import_started);
     }
     let _lean_phase = crate::zygote::LeanPhaseGuard::start();

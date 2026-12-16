@@ -332,10 +332,6 @@ pub(crate) fn are_all_project_oleans_replayed_in_store(
         return false;
     };
     let (lean_path, _) = crate::module_builder::build_lean_search_path(&cfg, false);
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&lean_path).collect();
-    if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
-        dirs.push(cfg.toolchain_lib_lean.clone());
-    }
     let mut replay_batch =
         crate::module_builder::ReplayLookupBatchCache::new(store, &cfg, &lean_path);
     let mut worklist = Vec::new();
@@ -470,10 +466,7 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
     seed_oleans: Vec<(String, PathBuf, bool)>,
 ) -> Result<()> {
     let (replay_lp, _) = crate::module_builder::build_lean_search_path(cfg, false);
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&replay_lp).collect();
-    if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
-        dirs.push(cfg.toolchain_lib_lean.clone());
-    }
+    let dirs = crate::module_builder::olean_search_dirs(&replay_lp, &cfg.toolchain_lib_lean);
     let mut root_mods: Vec<(String, PathBuf)> = Vec::new();
     let mut dep_mods: Vec<(String, PathBuf)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1371,19 +1364,25 @@ pub(crate) fn ensure_project_imports_fresh(
     rev: Option<&str>,
     build_missing: bool,
 ) -> Result<usize> {
-    ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, false)
+    ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, false, None)
 }
 
+/// `prefetch_jobs` sizes the closure prefetch (#791), run after the Lake input check and before the
+/// csimp and macro-trigger checks, which read what it warms; none when `verify_only`.
 pub(super) fn ensure_project_imports_fresh_inner(
     canon_dir: &Path,
     target_files: &[PathBuf],
     rev: Option<&str>,
     build_missing: bool,
     verify_only: bool,
+    prefetch_jobs: Option<usize>,
 ) -> Result<usize> {
     // Fail closed immediately if the workspace may declare Lake file inputs (`input_dir` /
     // `input_file`) or has an unparseable manifest/config that fails static resolution.
     let _ = crate::module_builder::try_project_lake_inputs_tag(canon_dir)?;
+    if !verify_only {
+        crate::module_builder::prefetch_import_closure_for_refresh(canon_dir, target_files, prefetch_jobs);
+    }
 
     // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9): dependency-package
     // `@[csimp]` theorems are auto-allowed, while a project-owned `@[csimp]` theorem the
@@ -2204,7 +2203,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
                 crate::module_builder::forget_refreshed_dep_module(cfg, m);
             }
         }
-        ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, true)?;
+        ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, true, None)?;
         if let (Some(cfg), Some(dag)) = (root_cfg.as_ref(), locally_rebuilt.as_ref()) {
             crate::module_builder::record_locally_rebuilt_sources(cfg, dag, &lake_targets)?;
         }
@@ -2255,18 +2254,16 @@ pub(crate) fn ensure_project_imports_fresh_for_check_with_options(
     canon_dir: &Path,
     target_files: &[PathBuf],
     build_missing: bool,
+    jobs: Option<usize>,
 ) -> Result<usize> {
-    // Fills the memos the walks read, on worker threads; the walks still decide (#791).
-    let workers = crate::module_builder::import_prefetch_workers();
-    crate::module_builder::prefetch_import_closure(canon_dir, target_files, workers);
-    ensure_project_imports_fresh(canon_dir, target_files, None, build_missing)
+    ensure_project_imports_fresh_inner(canon_dir, target_files, None, build_missing, false, jobs)
 }
 
 pub(crate) fn ensure_project_imports_fresh_for_check(
     canon_dir: &Path,
     target_files: &[PathBuf],
 ) -> Result<usize> {
-    ensure_project_imports_fresh_for_check_with_options(canon_dir, target_files, false)
+    ensure_project_imports_fresh_for_check_with_options(canon_dir, target_files, false, None)
 }
 
 /// Verification rebuilds always use stock Lake. Project build_command wrappers may

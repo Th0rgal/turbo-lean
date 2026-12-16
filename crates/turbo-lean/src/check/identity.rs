@@ -289,11 +289,11 @@ impl IdentityElaborationContext {
             return None;
         }
         let lean_path = env.get("LEAN_PATH").map(String::as_str).unwrap_or("");
-        let mut dirs: Vec<PathBuf> = std::env::split_paths(lean_path)
+        let dirs: Vec<PathBuf> = crate::module_builder::olean_search_dirs(lean_path, tc_lib)
+            .into_iter()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| project_dir.join(p))
             .collect();
-        dirs.push(tc_lib.to_path_buf());
         let canon_tc_lib = tc_lib.canonicalize().ok();
         let search_dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         let cfg = crate::module_builder::resolve_project_config(project_dir).ok();

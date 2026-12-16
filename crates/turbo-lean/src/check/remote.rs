@@ -131,6 +131,7 @@ pub(super) fn resolve_check_project_and_target(
 fn prepare_stateless_remote_file(
     file: &Path,
     project_dir: &Path,
+    jobs: Option<usize>,
 ) -> Result<Option<StatelessRemoteInit>> {
     crate::module_builder::reset_lake_inputs_tag_memo();
     let (canon_dir, resolved_file) = resolve_check_project_and_target(file, project_dir);
@@ -145,9 +146,11 @@ fn prepare_stateless_remote_file(
         return Ok(None);
     }
     let canon_file = resolved_file.canonicalize().unwrap_or(resolved_file);
-    crate::lake_build::ensure_project_imports_fresh_for_check(
+    crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
         &canon_dir,
         std::slice::from_ref(&canon_file),
+        false,
+        jobs,
     )?;
     let toolchain = detect_toolchain(&canon_dir);
     let effective_tc = if toolchain.is_empty() || toolchain == "unknown" {
@@ -183,10 +186,6 @@ fn stateless_imports_replayed_in_store(
     let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) else {
         return false;
     };
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(local_lean_path).collect();
-    if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
-        dirs.push(cfg.toolchain_lib_lean.clone());
-    }
     let mut replay_batch =
         crate::module_builder::ReplayLookupBatchCache::new(ro_store, &cfg, local_lean_path);
     let mut worklist = crate::module_builder::parse_header_info(active_src).imports;
@@ -248,6 +247,7 @@ pub fn try_stateless_remote_check(
             file,
             target_decl,
             project_dir,
+            jobs,
             remote_url,
         );
     }
@@ -261,7 +261,7 @@ pub fn try_stateless_remote_check(
         local_lean_path,
         dep_hashes,
         split,
-    )) = prepare_stateless_remote_file(file, project_dir)?
+    )) = prepare_stateless_remote_file(file, project_dir, jobs)?
     else {
         return Ok(false);
     };
@@ -437,6 +437,7 @@ fn try_stateless_remote_single_decl_check(
     file: &Path,
     target_decl: &str,
     project_dir: &Path,
+    jobs: Option<usize>,
     remote_url: &str,
 ) -> Result<bool> {
     let t0 = Instant::now();
@@ -454,7 +455,7 @@ fn try_stateless_remote_single_decl_check(
         local_lean_path,
         dep_hashes,
         split,
-    )) = prepare_stateless_remote_file(file, project_dir)?
+    )) = prepare_stateless_remote_file(file, project_dir, jobs)?
     else {
         return Ok(false);
     };

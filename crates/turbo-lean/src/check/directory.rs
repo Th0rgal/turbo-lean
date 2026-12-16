@@ -41,6 +41,7 @@ pub(super) fn check_directory(
         canon_dir,
         &dir_files,
         build_missing,
+        jobs,
     );
     if fresh_res.is_err() && allow_sorry {
         crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(canon_dir, &dir_files);
