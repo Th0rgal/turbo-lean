@@ -19038,10 +19038,7 @@ globs = ["Down.+"]
             pw_pkg.custom_targets,
             vec!["widgetJsAll".to_string(), "widgetJsAllDev".to_string()]
         );
-        assert_eq!(
-            pw_pkg.libs[0].custom_target_needs,
-            vec!["widgetJsAll".to_string()]
-        );
+        assert_eq!(pw_pkg.libs[0].target_needs, vec!["widgetJsAll".to_string()]);
         assert!(!workspace_lake_inputs_digest(&cfg)?.is_empty());
 
         let write_fake_leantar_artifacts = |olean_path: &Path, dep_h: u64| -> Result<()> {

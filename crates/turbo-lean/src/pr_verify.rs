@@ -8626,7 +8626,7 @@ fn stock_statement_build(project: &Path) -> Result<()> {
 ///    (including any default target whose `needs`/input target or custom target is outside the
 ///    statement modules) are scheduled **first**.
 /// 2. Input-bearing `lean_lib` and `lean_exe` targets (`!needs.is_empty() ||
-///    !custom_target_needs.is_empty()`) owning statement modules are scheduled **before**
+///    !target_needs.is_empty()`) owning statement modules are scheduled **before**
 ///    `+<Mod>:olean`, so Lake memoizes every module under its input-bearing `extraDep`.
 /// 3. `+<Mod>:olean` targets for every owned statement module follow last.
 fn compute_stock_statement_lake_targets(
@@ -8704,7 +8704,7 @@ fn compute_stock_statement_lake_targets(
                 .libs
                 .iter()
                 .filter(|lib| {
-                    (!lib.needs.is_empty() || !lib.custom_target_needs.is_empty())
+                    (!lib.needs.is_empty() || !lib.target_needs.is_empty())
                         && !assurance_libs.contains(&lib.name)
                 })
                 .filter(|lib| crate::module_builder::lib_can_build_module(lib, &name))
@@ -8712,7 +8712,7 @@ fn compute_stock_statement_lake_targets(
                 push_unique(&mut input_targets, lib.name.clone());
             }
             for exe in pkg.exes.iter().filter(|exe| {
-                (!exe.needs.is_empty() || !exe.custom_target_needs.is_empty()) && exe.root == name
+                (!exe.needs.is_empty() || !exe.target_needs.is_empty()) && exe.root == name
             }) {
                 push_unique(
                     &mut input_targets,
@@ -11888,11 +11888,11 @@ fn verify_untracked_lean_files_safely_base_excluded(
                     || pkg.default_targets.iter().any(|dt| dt == &lib.name)
                     || pkg.libs.iter().any(|other| {
                         other.needs.iter().any(|n| n == &lib.name)
-                            || other.custom_target_needs.iter().any(|n| n == &lib.name)
+                            || other.target_needs.iter().any(|n| n == &lib.name)
                     })
                     || pkg.exes.iter().any(|exe| {
                         exe.needs.iter().any(|n| n == &lib.name)
-                            || exe.custom_target_needs.iter().any(|n| n == &lib.name)
+                            || exe.target_needs.iter().any(|n| n == &lib.name)
                     });
                 if !lib_is_default_or_needed
                     && lib_all_globs_excluded_by_patterns(pkg, lib, &policy.base_config_excludes)
@@ -11991,16 +11991,16 @@ fn verify_untracked_lean_files_safely_base_excluded(
         cand_canon_paths.insert(canon_abs);
     }
 
-    // Condition 3a: must NOT match any `custom_targets` / `needs` / `custom_target_needs`
+    // Condition 3a: must NOT match any `custom_targets` / `needs` / `target_needs`
     // (`extraDepTarget` / input target names).
     for pkg in std::iter::once(&cur_cfg.root_pkg).chain(base_pkg_cfg.iter().copied()) {
         for t in pkg
             .custom_targets
             .iter()
             .chain(pkg.libs.iter().flat_map(|l| l.needs.iter()))
-            .chain(pkg.libs.iter().flat_map(|l| l.custom_target_needs.iter()))
+            .chain(pkg.libs.iter().flat_map(|l| l.target_needs.iter()))
             .chain(pkg.exes.iter().flat_map(|e| e.needs.iter()))
-            .chain(pkg.exes.iter().flat_map(|e| e.custom_target_needs.iter()))
+            .chain(pkg.exes.iter().flat_map(|e| e.target_needs.iter()))
         {
             if cand_mods.contains(t) || cand_stems.contains(t) {
                 return Err(format!(
@@ -30883,10 +30883,11 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             default_facets: Vec::new(),
             is_default_target: false,
             needs: Vec::new(),
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
+            unread_field: None,
         }
     }
 
@@ -30905,23 +30906,26 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             // 1. An unimported `lean_exe` (Mathlib's `Cache`) with plugin args and an unimported
             //    `lean_lib` with `precompileModules = true` must NOT collapse dep_a's cone.
             let mut cfg = base_cfg.clone();
-            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig {
-                name: "cache".to_string(),
-                exe_name: None,
-                src_dir: None,
-                root: "Cache.Main".to_string(),
-                support_interpreter: false,
-                more_lean_args: vec!["--load-dynlib=libcache.so".to_string()],
-                weak_lean_args: Vec::new(),
-                lean_options: Default::default(),
-                platform_independent: None,
-                is_default_target: false,
-                needs: Vec::new(),
-                custom_target_needs: Vec::new(),
-                unsupported: None,
-                native_unsupported: None,
-                link_unsupported: None,
-            });
+            cfg.dep_pkgs[a]
+                .exes
+                .push(crate::module_builder::LeanExeConfig {
+                    name: "cache".to_string(),
+                    exe_name: None,
+                    src_dir: None,
+                    root: "Cache.Main".to_string(),
+                    support_interpreter: false,
+                    more_lean_args: vec!["--load-dynlib=libcache.so".to_string()],
+                    weak_lean_args: Vec::new(),
+                    lean_options: Default::default(),
+                    platform_independent: None,
+                    is_default_target: false,
+                    needs: Vec::new(),
+                    target_needs: Vec::new(),
+                    unsupported: None,
+                    native_unsupported: None,
+                    link_unsupported: None,
+                    unread_field: None,
+                });
             cfg.dep_pkgs[a].libs.push(v4_lib("Cache", "Cache", Some(true)));
             let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
             let map = cone

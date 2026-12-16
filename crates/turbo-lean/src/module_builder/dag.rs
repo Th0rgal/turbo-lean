@@ -94,18 +94,31 @@ pub struct LeanLibConfig {
     /// `needs := #[...]`: names of the package's `input_file` / `input_dir` targets.
     #[serde(default)]
     pub needs: Vec<String>,
-    /// Names of package `target ...` custom targets declared in `needs := #[...]` (dependency packages).
-    #[serde(default)]
-    pub custom_target_needs: Vec<String>,
+    /// The other entries of `needs := #[...]` in a dependency package: names of its custom
+    /// `target`s and sibling libraries or executables. turbo-lean builds none of these, so a
+    /// non-empty list also marks the library `unsupported`. The serialized name is the old one,
+    /// kept so stored configs read back.
+    #[serde(default, rename = "custom_target_needs")]
+    pub target_needs: Vec<String>,
     /// Why turbo-lean cannot build this dependency target like Lake (see `PackageConfig`).
     #[serde(default)]
     pub unsupported: Option<String>,
+    /// The first field or line of the target's block the reader did not read, other than its
+    /// `needs` (which the pinned trust follows itself): set only by the unread-field paths, never
+    /// by a `needs` entry, so a `needs` written first cannot hide it. A stored config that
+    /// predates this record reads as unread.
+    #[serde(default = "unread_field_not_recorded")]
+    pub unread_field: Option<String>,
     /// Native C-compilation setting (`buildType`, `moreLeancArgs`, `weakLeancArgs`) turbo-lean does not mirror.
     #[serde(default)]
     pub native_unsupported: Option<String>,
     /// Shared/dynlib linker setting (`moreLinkObjs`, `moreLinkLibs`, `moreLinkArgs`, `weakLinkArgs`, `libName`, `libPrefixOnWindows`).
     #[serde(default)]
     pub link_unsupported: Option<String>,
+}
+/// The `unread_field` of a stored config written before the field existed: unknown, so unread.
+pub(super) fn unread_field_not_recorded() -> Option<String> {
+    Some("config stored before unread fields were recorded".to_string())
 }
 /// Static `input_file` / `input_dir` target (Lake's declarative file inputs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,10 +180,15 @@ pub struct LeanExeConfig {
     /// Names of package `input_file` / `input_dir` targets declared in `needs := #[...]`.
     #[serde(default)]
     pub needs: Vec<String>,
-    #[serde(default)]
-    pub custom_target_needs: Vec<String>,
+    /// The other `needs` entries of a dependency executable, as for
+    /// [`LeanLibConfig::target_needs`] (the same old serialized name).
+    #[serde(default, rename = "custom_target_needs")]
+    pub target_needs: Vec<String>,
     #[serde(default)]
     pub unsupported: Option<String>,
+    /// As [`LeanLibConfig::unread_field`].
+    #[serde(default = "unread_field_not_recorded")]
+    pub unread_field: Option<String>,
     #[serde(default)]
     pub native_unsupported: Option<String>,
     #[serde(default)]
@@ -3352,6 +3370,30 @@ pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
         .chain(pkg.exes.iter().map(|e| e.name.clone()))
         .collect()
 }
+
+/// Records a dependency target's unread field (`why`, from an empty slot) in `slot`, where the
+/// first reason recorded stays: the slot only says that the target cannot be built here, and
+/// which of its fields was unread is recorded in the target's `unread_field`
+/// ([`record_unread_field`]), never read back from this text.
+pub(super) fn mark_unread_field(slot: &mut Option<String>, why: Option<String>) {
+    if let Some(why) = why {
+        slot.get_or_insert(why);
+    }
+}
+
+/// Records a target's unread field (`why`, from an empty slot) as [`mark_unread_field`] does,
+/// and in the target's `unread_field`, the one record of an unread field that the pinned trust
+/// reads (the `unsupported` slot may hold the mark the target's `needs` leave instead).
+pub(super) fn record_unread_field(
+    unsupported: &mut Option<String>,
+    unread_field: &mut Option<String>,
+    why: Option<String>,
+) {
+    if let Some(why) = why {
+        unread_field.get_or_insert_with(|| why.clone());
+        mark_unread_field(unsupported, Some(why));
+    }
+}
 /// A `needs := [...]` in a `lakefile.toml` that actually names a target.
 ///
 /// Such a `needs` fails closed for *every* package, so its call sites pass `is_root_pkg = true`
@@ -3874,10 +3916,11 @@ pub(super) fn parse_lakefile_toml_inner(
                             default_facets: Vec::new(),
                             is_default_target: false,
                             needs: Vec::new(),
-                            custom_target_needs: Vec::new(),
+                            target_needs: Vec::new(),
                             unsupported: None,
                             native_unsupported: None,
                             link_unsupported: None,
+                            unread_field: None,
                         });
                         section = Section::LeanLib(lib_idx);
                     }
@@ -3895,10 +3938,11 @@ pub(super) fn parse_lakefile_toml_inner(
                             platform_independent: None,
                             is_default_target: false,
                             needs: Vec::new(),
-                            custom_target_needs: Vec::new(),
+                            target_needs: Vec::new(),
                             unsupported: None,
                             native_unsupported: None,
                             link_unsupported: None,
+                            unread_field: None,
                         });
                         section = Section::LeanExe(exe_idx);
                     }
@@ -4163,8 +4207,9 @@ pub(super) fn parse_lakefile_toml_inner(
                                     | "modules"
                             ) {
                                 let _ = c_abi::verify_static_lake_config(true, false, false, true);
+                                let mut why = None;
                                 unsupported_lake_field(
-                                    &mut lib.unsupported,
+                                    &mut why,
                                     is_root_pkg,
                                     format!(
                                         "Unsupported defaultFacet `{}` on library `{}` in {}",
@@ -4173,19 +4218,29 @@ pub(super) fn parse_lakefile_toml_inner(
                                         toml_path.display()
                                     ),
                                 )?;
+                                record_unread_field(
+                                    &mut lib.unsupported,
+                                    &mut lib.unread_field,
+                                    why,
+                                );
                             }
                         }
                         lib.default_facets = facets;
                     }
-                    "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
-                        &mut lib.unsupported,
-                        true,
-                        format!(
-                            "Unsupported `needs` on library `{}` in {}",
-                            lib.name,
-                            location()
-                        ),
-                    )?,
+                    "needs" if toml_needs_names_a_target(&val_accum) => {
+                        // Not split into `target_needs`: the field stays unread.
+                        let mut why = None;
+                        unsupported_lake_field(
+                            &mut why,
+                            true,
+                            format!(
+                                "Unsupported `needs` on library `{}` in {}",
+                                lib.name,
+                                location()
+                            ),
+                        )?;
+                        record_unread_field(&mut lib.unsupported, &mut lib.unread_field, why);
+                    }
                     other => {
                         let (c_why, l_why) = classify_native_unsupported_field(
                             LakeScope::Lib,
@@ -4199,14 +4254,16 @@ pub(super) fn parse_lakefile_toml_inner(
                         if let Some(lwhy) = l_why {
                             lib.link_unsupported.get_or_insert(lwhy);
                         }
+                        let mut why = None;
                         check_lake_field(
-                            &mut lib.unsupported,
+                            &mut why,
                             is_root_pkg,
                             LakeScope::Lib,
                             other,
                             &val_accum,
                             location,
                         )?;
+                        record_unread_field(&mut lib.unsupported, &mut lib.unread_field, why);
                     }
                 }
             }
@@ -4243,15 +4300,20 @@ pub(super) fn parse_lakefile_toml_inner(
                         let tbl = parse_toml_lean_options_value(&val_accum, &[])?;
                         exe.lean_options.extend(tbl);
                     }
-                    "needs" if toml_needs_names_a_target(&val_accum) => unsupported_lake_field(
-                        &mut exe.unsupported,
-                        true,
-                        format!(
-                            "Unsupported `needs` on executable `{}` in {}",
-                            exe.name,
-                            location()
-                        ),
-                    )?,
+                    "needs" if toml_needs_names_a_target(&val_accum) => {
+                        // Not split into `target_needs`: the field stays unread.
+                        let mut why = None;
+                        unsupported_lake_field(
+                            &mut why,
+                            true,
+                            format!(
+                                "Unsupported `needs` on executable `{}` in {}",
+                                exe.name,
+                                location()
+                            ),
+                        )?;
+                        record_unread_field(&mut exe.unsupported, &mut exe.unread_field, why);
+                    }
                     other => {
                         let (c_why, l_why) = classify_native_unsupported_field(
                             LakeScope::Exe,
@@ -4265,14 +4327,16 @@ pub(super) fn parse_lakefile_toml_inner(
                         if let Some(lwhy) = l_why {
                             exe.link_unsupported.get_or_insert(lwhy);
                         }
+                        let mut why = None;
                         check_lake_field(
-                            &mut exe.unsupported,
+                            &mut why,
                             is_root_pkg,
                             LakeScope::Exe,
                             other,
                             &val_accum,
                             location,
                         )?;
+                        record_unread_field(&mut exe.unsupported, &mut exe.unread_field, why);
                     }
                 }
             }
@@ -6144,13 +6208,9 @@ pub(super) fn parse_lakefile_lean_inner(
                     );
                 }
                 let Some((k_raw, v_start)) = trimmed.split_once(":=") else {
-                    let slot = match current_block {
-                        DeclBlock::LeanLib { idx, .. } => &mut pkg.libs[idx].unsupported,
-                        DeclBlock::LeanExe { idx, .. } => &mut pkg.exes[idx].unsupported,
-                        _ => &mut pkg.unsupported,
-                    };
+                    let mut why = None;
                     unsupported_lake_field(
-                        slot,
+                        &mut why,
                         is_root_pkg,
                         format!(
                             "Unsupported statement `{}` inside declaration block in {} at line {}",
@@ -6159,6 +6219,23 @@ pub(super) fn parse_lakefile_lean_inner(
                             line_no
                         ),
                     )?;
+                    // A statement read after `needs` still marks the target: its `needs` mark
+                    // never hides an unread field.
+                    match current_block {
+                        DeclBlock::LeanLib { idx, .. } => {
+                            let lib = &mut pkg.libs[idx];
+                            record_unread_field(&mut lib.unsupported, &mut lib.unread_field, why);
+                        }
+                        DeclBlock::LeanExe { idx, .. } => {
+                            let exe = &mut pkg.exes[idx];
+                            record_unread_field(&mut exe.unsupported, &mut exe.unread_field, why);
+                        }
+                        _ => {
+                            if let Some(why) = why {
+                                pkg.unsupported.get_or_insert(why);
+                            }
+                        }
+                    }
                     continue;
                 };
                 let key = k_raw.trim();
@@ -6378,7 +6455,7 @@ pub(super) fn parse_lakefile_lean_inner(
                                     }
                                 }
                                 lib.needs = input_needs;
-                                lib.custom_target_needs = custom_needs;
+                                lib.target_needs = custom_needs;
                             }
                             "defaultFacets" => {
                                 let facets = parse_lean_bare_name_array_expr(&val_accum, key)?;
@@ -6400,8 +6477,9 @@ pub(super) fn parse_lakefile_lean_inner(
                                         let _ = c_abi::verify_static_lake_config(
                                             true, false, false, true,
                                         );
+                                        let mut why = None;
                                         unsupported_lake_field(
-                                            &mut lib.unsupported,
+                                            &mut why,
                                             is_root_pkg,
                                             format!(
                                                 "Unsupported defaultFacet `{}` on library `{}` in {}",
@@ -6410,6 +6488,11 @@ pub(super) fn parse_lakefile_lean_inner(
                                                 lean_path.display()
                                             ),
                                         )?;
+                                        record_unread_field(
+                                            &mut lib.unsupported,
+                                            &mut lib.unread_field,
+                                            why,
+                                        );
                                     }
                                 }
                                 lib.default_facets = facets;
@@ -6427,14 +6510,20 @@ pub(super) fn parse_lakefile_lean_inner(
                                 if let Some(lwhy) = l_why {
                                     lib.link_unsupported.get_or_insert(lwhy);
                                 }
+                                let mut why = None;
                                 check_lake_field(
-                                    &mut lib.unsupported,
+                                    &mut why,
                                     is_root_pkg,
                                     LakeScope::Lib,
                                     other,
                                     &val_accum,
                                     location,
                                 )?;
+                                record_unread_field(
+                                    &mut lib.unsupported,
+                                    &mut lib.unread_field,
+                                    why,
+                                );
                             }
                         }
                     }
@@ -6517,7 +6606,7 @@ pub(super) fn parse_lakefile_lean_inner(
                                     }
                                 }
                                 exe.needs = input_needs;
-                                exe.custom_target_needs = custom_needs;
+                                exe.target_needs = custom_needs;
                             }
                             other => {
                                 let (c_why, l_why) = classify_native_unsupported_field(
@@ -6532,14 +6621,20 @@ pub(super) fn parse_lakefile_lean_inner(
                                 if let Some(lwhy) = l_why {
                                     exe.link_unsupported.get_or_insert(lwhy);
                                 }
+                                let mut why = None;
                                 check_lake_field(
-                                    &mut exe.unsupported,
+                                    &mut why,
                                     is_root_pkg,
                                     LakeScope::Exe,
                                     other,
                                     &val_accum,
                                     location,
                                 )?;
+                                record_unread_field(
+                                    &mut exe.unsupported,
+                                    &mut exe.unread_field,
+                                    why,
+                                );
                             }
                         }
                     }
@@ -6741,10 +6836,11 @@ where
             default_facets: Vec::new(),
             is_default_target: is_def,
             needs: Vec::new(),
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
+            unread_field: None,
         });
         *current_block = T::lean_lib(idx, trimmed.ends_with('{'));
         return Ok(());
@@ -6765,10 +6861,11 @@ where
             platform_independent: None,
             is_default_target: is_def,
             needs: Vec::new(),
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
+            unread_field: None,
         });
         *current_block = T::lean_exe(idx, trimmed.ends_with('{'));
         return Ok(());
@@ -8142,7 +8239,8 @@ pub(crate) struct DiscoveredModuleSpec {
     pub(super) strong_args: Vec<String>,
     pub(super) weak_args: Vec<String>,
     pub(super) extern_lib_digests: Vec<String>,
-    pub(crate) custom_target_needs: Vec<String>,
+    /// The target's `target_needs`; this struct is in-memory only (not serialized).
+    pub(crate) target_needs: Vec<String>,
     pub(crate) pkg_config_digest: String,
     /// Set when turbo-lean cannot build the module like Lake (`PackageConfig::unsupported`).
     pub(super) unsupported: Option<String>,
@@ -8903,7 +9001,7 @@ pub(super) fn resolve_module_in_package_mode(
                         strong_args,
                         weak_args,
                         extern_lib_digests: extern_digests,
-                        custom_target_needs: exe.custom_target_needs.clone(),
+                        target_needs: exe.target_needs.clone(),
                         pkg_config_digest: pkg.config_digest.clone(),
                         unsupported: pkg.unsupported.clone().or_else(|| exe.unsupported.clone()),
                         native_unsupported: pkg
@@ -8968,7 +9066,7 @@ pub(super) fn resolve_module_in_package_mode(
                     strong_args,
                     weak_args,
                     extern_lib_digests: extern_digests,
-                    custom_target_needs: lib.custom_target_needs.clone(),
+                    target_needs: lib.target_needs.clone(),
                     pkg_config_digest: pkg.config_digest.clone(),
                     unsupported: pkg.unsupported.clone().or_else(|| lib.unsupported.clone()),
                     native_unsupported: pkg
@@ -9008,7 +9106,7 @@ pub(super) fn resolve_module_in_package_mode(
             strong_args,
             weak_args,
             extern_lib_digests: extern_digests,
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             pkg_config_digest: pkg.config_digest.clone(),
             unsupported: pkg.unsupported.clone(),
             native_unsupported: pkg.native_unsupported.clone(),
@@ -11245,7 +11343,7 @@ fn build_module_dag_inner_unchecked(
                     strong_args: strong_args.clone(),
                     weak_args: weak_args.clone(),
                     extern_lib_digests: extern_digests.clone(),
-                    custom_target_needs: lib.custom_target_needs.clone(),
+                    target_needs: lib.target_needs.clone(),
                     pkg_config_digest: target_pkg.config_digest.clone(),
                     unsupported: target_pkg
                         .unsupported
@@ -11684,7 +11782,7 @@ fn build_module_dag_inner_unchecked(
                             strong_args: strong_args.clone(),
                             weak_args: weak_args.clone(),
                             extern_lib_digests: extern_lib_digests.clone(),
-                            custom_target_needs: Vec::new(),
+                            target_needs: Vec::new(),
                             pkg_config_digest: root_pkg.config_digest.clone(),
                             unsupported: root_pkg.unsupported.clone(),
                             native_unsupported: root_pkg.native_unsupported.clone(),
@@ -11807,7 +11905,7 @@ fn build_module_dag_inner_unchecked(
                             spec.weak_args = weak_args;
                             spec.precompile_modules = precompile;
                             spec.emit_c_default = emit_c_default;
-                            spec.custom_target_needs = lib.custom_target_needs.clone();
+                            spec.target_needs = lib.target_needs.clone();
                             spec.unsupported =
                                 pkg.unsupported.clone().or_else(|| lib.unsupported.clone());
                             spec.native_unsupported = pkg
@@ -13455,10 +13553,11 @@ mod tests {
             default_facets: Vec::new(),
             is_default_target: false,
             needs: Vec::new(),
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
+            unread_field: None,
         }
     }
 

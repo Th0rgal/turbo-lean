@@ -1517,7 +1517,499 @@ pub(super) struct TraceTargetCandidate {
     pub(super) lean_options: LeanOptionsMap,
     pub(super) strong_args: Vec<String>,
     pub(super) needs_entries: Vec<serde_json::Value>,
-    pub(super) has_custom_target_needs: bool,
+    /// Whether the target has `target_needs`; in-memory only (not serialized). Private: other
+    /// files read it only through [`TraceTargetCandidate::matchable_by_hash`], and this file's
+    /// readers are listed by the census test `pinned_trust_is_granted_in_one_place`.
+    target_needs_trust: TargetNeedsTrust,
+}
+
+impl TraceTargetCandidate {
+    /// Whether the candidate's trace may be matched by hash: its target has no `target_needs`.
+    /// A candidate with them is accepted only by the module's [`pinned_trust_grant`].
+    pub(super) fn matchable_by_hash(&self) -> bool {
+        self.target_needs_trust == TargetNeedsTrust::NoTargetNeeds
+    }
+}
+
+/// Whether a candidate's target has `target_needs`, read from the target's own config (a target
+/// the package does not declare has the caller's `target_needs`, which never lower the marker).
+/// Every reader that matches a candidate's trace reads this one value. It carries no refusal:
+/// what the needs allow is decided only by the module's one pinned grant
+/// ([`pinned_trust_grant`]), so no reader can act on a refusal computed from other inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TargetNeedsTrust {
+    /// The target has no `target_needs`: its trace is matched by hash.
+    NoTargetNeeds,
+    /// The target has `target_needs`: nothing hashes what they make Lake build, so only the
+    /// module's pinned grant can accept the trace.
+    HasTargetNeeds,
+}
+
+/// Why a candidate with `target_needs` never takes the pinned-package trust. The entries are
+/// followed through the package's own libraries and executables, and so is what Lake builds for
+/// the targets they reach (see [`own_targets_refusal`]). Custom `target`s are not followed: a
+/// library needing only the package's custom targets took this trust before any other entry was
+/// read (the pin fixes their recipe code), and that is kept, refused only by the candidate's own
+/// config (a field it did not read or does not build like Lake, a stored config that predates
+/// that record, or, where it links or precompiles, the link and native fields and the
+/// `extern_lib`s of the package, see [`reached_lib_refusal`]), and by the check every target
+/// Lake could build the module under takes (it compiles the module with other arguments, see
+/// [`pinned_trust_targets_refusal`]); a field of the package the reader
+/// did not read refuses only a candidate whose entries reach the package's own libraries or
+/// executables. An `extern_lib` refuses it instead: no entry could name one before, and Lake
+/// links its output into native code. The trust is granted in one place,
+/// [`pinned_trust_grant`], which also reads every other library Lake could build the module
+/// under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PinnedTrustRefusal {
+    /// An entry names another package's target (`@pkg/...`).
+    PackageQualified,
+    /// An entry is not one of the package's own target names. The reader records no such entry
+    /// (Lake also resolves `pkg/target` and `+Module` keys across the workspace), so it fails
+    /// closed.
+    NotOwnTarget,
+    /// The names lead back to a target that is already being followed.
+    Cycle,
+    /// The package config is unknown, so the names cannot be followed.
+    UnknownPackage,
+    /// The package does not declare the candidate target, so its own config cannot be read.
+    UnknownTarget,
+    /// A module Lake builds for a target the names reach imports, directly or through other
+    /// modules of the package, a module that is neither the package's own nor the toolchain's.
+    ImportsOutsidePackage,
+    /// A module Lake builds for a target the names reach cannot be listed, read or parsed, so
+    /// what it imports is unknown.
+    UnreadModules,
+    /// An entry names one of the package's `extern_lib`s, whose recipe (what it fetches and
+    /// links) is not read here, or Lake links `extern_lib`s into a target the names reach.
+    ExternLibRecipe,
+    /// A target the names reach has a field the reader does not read, other than its `needs`
+    /// (`extraDepTargets`, link objects, ...), which can make Lake build or link more.
+    UnreadTargetConfig,
+    /// Another target Lake could build the module under passes Lake other arguments, options or
+    /// a platform setting than the spec's own target, so the `.olean` on disk may be that
+    /// target's build, not the one an import reads.
+    DivergentBuildConfig,
+}
+
+/// How the pinned-package trust reads one `target_needs` entry of a package. Both the package's
+/// refusals and a candidate's own entries are classified by [`trust_entry`], so the two cannot
+/// disagree on which entries name the package's own targets.
+enum TrustEntry {
+    /// One of the package's own libraries or executables: followed.
+    Followed,
+    /// One of the package's custom targets: not followed.
+    Custom,
+    /// Anything else refuses the trust, for this reason.
+    Refused(PinnedTrustRefusal),
+}
+
+fn trust_entry(pkg: &PackageConfig, entry: &str) -> TrustEntry {
+    if pkg.libs.iter().any(|l| l.name == entry) || pkg.exes.iter().any(|e| e.name == entry) {
+        TrustEntry::Followed
+    } else if pkg.custom_targets.iter().any(|t| t == entry) {
+        TrustEntry::Custom
+    } else if pkg.extern_libs.iter().any(|x| x.name == entry) {
+        TrustEntry::Refused(PinnedTrustRefusal::ExternLibRecipe)
+    } else if entry.starts_with('@') {
+        TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
+    } else {
+        TrustEntry::Refused(PinnedTrustRefusal::NotOwnTarget)
+    }
+}
+
+/// The package's own libraries and executables whose `target_needs`, followed through the
+/// package's own libraries and executables they name, refuse the pinned-package trust, each with
+/// the first reason found. Targets are visited in declaration order (libraries, then
+/// executables) and entries in the order written, so the reasons do not depend on hashing.
+pub(super) fn pinned_trust_refusals(pkg: &PackageConfig) -> HashMap<String, PinnedTrustRefusal> {
+    let targets: Vec<(&str, &[String])> = pkg
+        .libs
+        .iter()
+        .map(|l| (l.name.as_str(), l.target_needs.as_slice()))
+        .chain(
+            pkg.exes
+                .iter()
+                .map(|e| (e.name.as_str(), e.target_needs.as_slice())),
+        )
+        .collect();
+    let mut needs: HashMap<&str, Vec<&str>> = HashMap::new();
+    for &(name, entries) in &targets {
+        needs
+            .entry(name)
+            .or_default()
+            .extend(entries.iter().map(String::as_str));
+    }
+    let mut on_path = HashSet::new();
+    let mut done = HashSet::new();
+    let mut refusals = HashMap::new();
+    for &(name, _) in &targets {
+        target_pinned_trust_refusal(pkg, name, &needs, &mut on_path, &mut done, &mut refusals);
+    }
+    refusals
+}
+
+fn target_pinned_trust_refusal<'a>(
+    pkg: &PackageConfig,
+    name: &'a str,
+    needs: &HashMap<&'a str, Vec<&'a str>>,
+    on_path: &mut HashSet<&'a str>,
+    done: &mut HashSet<&'a str>,
+    refusals: &mut HashMap<String, PinnedTrustRefusal>,
+) -> Option<PinnedTrustRefusal> {
+    if done.contains(name) {
+        return refusals.get(name).copied();
+    }
+    if !on_path.insert(name) {
+        return Some(PinnedTrustRefusal::Cycle);
+    }
+    let mut refusal = None;
+    for &entry in needs.get(name).into_iter().flatten() {
+        let entry_refusal = match trust_entry(pkg, entry) {
+            TrustEntry::Followed => {
+                target_pinned_trust_refusal(pkg, entry, needs, on_path, done, refusals)
+            }
+            TrustEntry::Custom => None,
+            TrustEntry::Refused(reason) => Some(reason),
+        };
+        refusal = refusal.or(entry_refusal);
+    }
+    on_path.remove(name);
+    done.insert(name);
+    if let Some(reason) = refusal {
+        refusals.insert(name.to_string(), reason);
+    }
+    refusal
+}
+
+/// Why a target of `pkg` that needs `target_needs` refuses the pinned trust by the names alone,
+/// given the package's [`pinned_trust_refusals`]: the reason of the first entry that names a
+/// refusing target of the package or that [`trust_entry`] refuses.
+pub(super) fn target_needs_pinned_trust_refusal(
+    pkg: &PackageConfig,
+    refusals: &HashMap<String, PinnedTrustRefusal>,
+    target_needs: &[String],
+) -> Option<PinnedTrustRefusal> {
+    target_needs.iter().find_map(|n| match trust_entry(pkg, n) {
+        TrustEntry::Followed => refusals.get(n.as_str()).copied(),
+        TrustEntry::Custom => None,
+        TrustEntry::Refused(reason) => Some(reason),
+    })
+}
+
+/// The target of a [`TraceTargetCandidate`]: its own config is checked as a target its
+/// `target_needs` reach is ([`reached_lib_refusal`], [`reached_exe_refusal`]).
+#[derive(Clone, Copy)]
+pub(super) enum TrustCandidate<'a> {
+    Lib(&'a LeanLibConfig),
+    Exe(&'a LeanExeConfig),
+}
+
+/// What a target passes Lake when Lake compiles one of its modules, apart from its `needs`: its
+/// arguments, options and platform setting. An executable's root is compiled as the one module
+/// of a library made from the executable's config, which copies these fields.
+type TargetBuild<'a> = (&'a [String], &'a [String], &'a LeanOptionsMap, Option<bool>);
+
+fn target_build(target: TrustCandidate<'_>) -> TargetBuild<'_> {
+    match target {
+        TrustCandidate::Lib(l) => (
+            &l.more_lean_args,
+            &l.weak_lean_args,
+            &l.lean_options,
+            l.platform_independent,
+        ),
+        TrustCandidate::Exe(e) => (
+            &e.more_lean_args,
+            &e.weak_lean_args,
+            &e.lean_options,
+            e.platform_independent,
+        ),
+    }
+}
+
+/// Why a target of `pkg` (`candidate`) that needs `target_needs` refuses the pinned trust, given
+/// the package's [`pinned_trust_refusals`]: the entries' own refusal first, then, when the
+/// entries reach the package's own libraries or executables, a field of the package the reader
+/// did not read, then the target's own config (a target the package does not declare refuses),
+/// then what Lake builds for the package's own targets the entries reach
+/// ([`own_targets_refusal`]). Entries that name only custom targets keep the trust the pin gives
+/// their recipes (see [`PinnedTrustRefusal`]), and a target with no entries is read by its own
+/// config alone. Only [`pinned_trust_targets_refusal`] calls this, for each target the grant
+/// reads.
+pub(super) fn target_needs_refusal(
+    cfg: &ProjectConfig,
+    pkg: &PackageConfig,
+    refusals: &HashMap<String, PinnedTrustRefusal>,
+    candidate: Option<TrustCandidate<'_>>,
+    target_needs: &[String],
+) -> Result<(), PinnedTrustRefusal> {
+    if let Some(reason) = target_needs_pinned_trust_refusal(pkg, refusals, target_needs) {
+        return Err(reason);
+    }
+    let targets = followed_own_targets(pkg, target_needs);
+    if !targets.is_empty() {
+        package_unread_refusal(pkg)?;
+    }
+    candidate_config_refusal(cfg, pkg, candidate)?;
+    own_targets_refusal_memo(cfg, pkg, refusals, &targets)
+}
+
+/// Why a package refuses the trust for a target whose `target_needs` reach its own libraries or
+/// executables: a package field the reader did not read (`unsupported`), which can change what
+/// Lake builds for any target of the package. The link and native fields it read but does not
+/// build or link like Lake refuse only a target that links or precompiles
+/// ([`reached_lib_refusal`], [`reached_exe_refusal`]).
+fn package_unread_refusal(pkg: &PackageConfig) -> Result<(), PinnedTrustRefusal> {
+    if pkg.unsupported.is_some() {
+        Err(PinnedTrustRefusal::UnreadTargetConfig)
+    } else {
+        Ok(())
+    }
+}
+
+/// Why the candidate target's own config refuses the trust, as a target the entries reach would
+/// ([`reached_lib_refusal`], [`reached_exe_refusal`]). A candidate the package does not declare
+/// (`None`) has no config to read, so it refuses.
+fn candidate_config_refusal(
+    cfg: &ProjectConfig,
+    pkg: &PackageConfig,
+    candidate: Option<TrustCandidate<'_>>,
+) -> Result<(), PinnedTrustRefusal> {
+    match candidate {
+        Some(TrustCandidate::Lib(lib)) => reached_lib_refusal(pkg, lib),
+        Some(TrustCandidate::Exe(exe)) => reached_exe_refusal(cfg, pkg, exe),
+        None => Err(PinnedTrustRefusal::UnknownTarget),
+    }
+}
+
+/// The package's own libraries and executables that `target_needs` reach, directly or through
+/// the `target_needs` of the targets they name, sorted. Custom targets and every other entry are
+/// not followed.
+fn followed_own_targets<'a>(pkg: &'a PackageConfig, target_needs: &'a [String]) -> Vec<&'a str> {
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<&'a str> = target_needs.iter().map(String::as_str).collect();
+    while let Some(name) = stack.pop() {
+        if matches!(trust_entry(pkg, name), TrustEntry::Followed) && seen.insert(name) {
+            let libs = pkg.libs.iter().filter(|l| l.name == name);
+            let exes = pkg.exes.iter().filter(|e| e.name == name);
+            stack.extend(libs.flat_map(|l| &l.target_needs).map(String::as_str));
+            stack.extend(exes.flat_map(|e| &e.target_needs).map(String::as_str));
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Refusals of [`own_targets_refusal`] (never its `Ok`, whose files the key does not hold), kept
+/// for one memo window. The walk reads the project as
+/// well as the package (whether the package is the root, which root modules shadow an import,
+/// how an import resolves, which packages declare `extern_lib`s), so the key holds the project's
+/// root and config digest beside the package's root, config digest and the targets. The map is
+/// cleared when it holds [`OWN_TARGETS_MEMO_CAP`] entries, as the source-text memo is.
+type OwnTargetsMemo = HashMap<(PathBuf, PathBuf, String), (u64, PinnedTrustRefusal)>;
+static OWN_TARGETS_MEMO: OnceLock<Mutex<OwnTargetsMemo>> = OnceLock::new();
+const OWN_TARGETS_MEMO_CAP: usize = 256;
+
+fn own_targets_refusal_memo(
+    cfg: &ProjectConfig,
+    pkg: &PackageConfig,
+    refusals: &HashMap<String, PinnedTrustRefusal>,
+    targets: &[&str],
+) -> Result<(), PinnedTrustRefusal> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let window = current_memo_window();
+    let key = (
+        pkg.pkg_root.clone(),
+        cfg.root_pkg.pkg_root.clone(),
+        format!(
+            "{}\0{}\0{}",
+            cfg.canonical_config_digest,
+            pkg.config_digest,
+            targets.join("\0")
+        ),
+    );
+    let memo = OWN_TARGETS_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = memo.lock() {
+        if let Some(&(cached_window, reason)) = guard.get(&key) {
+            if cached_window == window {
+                return Err(reason);
+            }
+        }
+    }
+    let answer = own_targets_refusal(cfg, pkg, refusals, targets);
+    // Only a refusal is kept: the key does not hold the files the walk read, so a kept `Ok`
+    // could outlive an edit (a root module added that shadows an import) within the window.
+    if let (Err(reason), Ok(mut guard)) = (answer, memo.lock()) {
+        if guard.len() >= OWN_TARGETS_MEMO_CAP {
+            guard.clear();
+        }
+        guard.insert(key, (window, reason));
+    }
+    answer
+}
+
+/// Whether a target has a field the reader did not read other than its `needs` (which the
+/// trust follows itself; `unread_field`, which a config stored before that record existed reads
+/// as set), or one it read but does not build or link like Lake (`link_unsupported`,
+/// `native_unsupported`): Lake builds or links what such a field names (`extraDepTargets`, link
+/// objects, native arguments), and nothing here reads it. The target's `unsupported` slot is not
+/// read: it also holds the mark its `needs` leave.
+fn has_unread_fields(
+    unread_field: Option<&str>,
+    link_unsupported: Option<&str>,
+    native_unsupported: Option<&str>,
+) -> bool {
+    unread_field.is_some() || link_unsupported.is_some() || native_unsupported.is_some()
+}
+
+/// Whether the package has a link or native field the reader read but does not build or link
+/// like Lake (`link_unsupported`, `native_unsupported`); it reaches only a target that links or
+/// precompiles.
+fn package_links_unread(pkg: &PackageConfig) -> bool {
+    pkg.link_unsupported.is_some() || pkg.native_unsupported.is_some()
+}
+
+/// Why a library of `pkg` that Lake builds, or builds one module of, refuses the trust by its
+/// own config: an unread field, or, when Lake links its shared library or precompiles its
+/// modules (not for its static library or its `.olean`s), the package's link and native fields
+/// the reader does not mirror and the package's `extern_lib`s, which Lake links into them.
+fn reached_lib_refusal(pkg: &PackageConfig, lib: &LeanLibConfig) -> Result<(), PinnedTrustRefusal> {
+    let links = pkg.precompile_modules
+        || lib.precompile_modules == Some(true)
+        || lib
+            .default_facets
+            .iter()
+            .any(|f| matches!(f.as_str(), "shared" | "LeanLib.sharedFacet"));
+    if has_unread_fields(
+        lib.unread_field.as_deref(),
+        lib.link_unsupported.as_deref(),
+        lib.native_unsupported.as_deref(),
+    ) || (links && package_links_unread(pkg))
+    {
+        Err(PinnedTrustRefusal::UnreadTargetConfig)
+    } else if links && !pkg.extern_libs.is_empty() {
+        Err(PinnedTrustRefusal::ExternLibRecipe)
+    } else {
+        Ok(())
+    }
+}
+
+/// Why an executable of `pkg` that Lake builds refuses the trust by its own config: an unread
+/// field, the package's link and native fields the reader does not mirror (Lake links every
+/// executable), or any `extern_lib` of the workspace, which Lake links into every executable (a
+/// superset of its package and that package's dependencies).
+fn reached_exe_refusal(
+    cfg: &ProjectConfig,
+    pkg: &PackageConfig,
+    exe: &LeanExeConfig,
+) -> Result<(), PinnedTrustRefusal> {
+    let workspace_externs = std::iter::once(pkg)
+        .chain(&cfg.dep_pkgs)
+        .any(|p| !p.extern_libs.is_empty());
+    if has_unread_fields(
+        exe.unread_field.as_deref(),
+        exe.link_unsupported.as_deref(),
+        exe.native_unsupported.as_deref(),
+    ) || package_links_unread(pkg)
+    {
+        Err(PinnedTrustRefusal::UnreadTargetConfig)
+    } else if workspace_externs {
+        Err(PinnedTrustRefusal::ExternLibRecipe)
+    } else {
+        Ok(())
+    }
+}
+
+/// The first reason why what Lake builds for `targets` (libraries and executables of `pkg`)
+/// reaches outside the pin, as Lake v4.37.0-rc2 builds it: a needed library's modules or an
+/// executable's root, and every module they import, each imported module after its own
+/// library's `needs` (followed in turn); the `extern_lib`s Lake links into a library or into an
+/// executable (for an executable those of every package in the workspace count, a superset of
+/// its package and that package's dependencies); and any field of those targets the reader did
+/// not read. Imports resolve as Lake resolves them, to the last library that covers the module
+/// (an executable's root is not an importable module), the root package first, then the
+/// dependencies, which must agree on one package.
+fn own_targets_refusal(
+    cfg: &ProjectConfig,
+    pkg: &PackageConfig,
+    refusals: &HashMap<String, PinnedTrustRefusal>,
+    targets: &[&str],
+) -> Result<(), PinnedTrustRefusal> {
+    use PinnedTrustRefusal::{ImportsOutsidePackage, UnreadModules};
+    let is_root = pkg.pkg_root == cfg.root_pkg.pkg_root;
+    let (mut pending, mut followed) = (targets.to_vec(), HashSet::new());
+    let (mut queue, mut seen) = (Vec::new(), HashSet::new());
+    loop {
+        while let Some(name) = pending.pop() {
+            if !followed.insert(name) {
+                continue;
+            }
+            if let Some(lib) = pkg.libs.iter().find(|l| l.name == name) {
+                reached_lib_refusal(pkg, lib)?;
+                let modules = expand_lib_configured_modules(pkg, lib).map_err(|_| UnreadModules)?;
+                let modules = modules.into_iter().map(|(_, path)| path);
+                queue.extend(modules.filter(|path| seen.insert(path.clone())));
+            } else if let Some(exe) = pkg.exes.iter().find(|e| e.name == name) {
+                reached_exe_refusal(cfg, pkg, exe)?;
+                let root =
+                    resolve_module_in_package(pkg, is_root, &exe.root).ok_or(UnreadModules)?;
+                if seen.insert(root.src_path.clone()) {
+                    queue.push(root.src_path);
+                }
+            }
+        }
+        let Some(path) = queue.pop() else {
+            return Ok(());
+        };
+        // The source analysis other passes over the module read too (memoized per file stat).
+        let analysis = load_source_analysis_cached(&path).map_err(|_| UnreadModules)?;
+        let header = &analysis.header;
+        if header.header_error.is_some() {
+            return Err(UnreadModules);
+        }
+        for import in &header.imports {
+            let own = match resolve_importable_module_in_package(&cfg.root_pkg, true, import) {
+                Some(spec) => is_root.then_some(spec),
+                None => {
+                    let mut deps = cfg
+                        .dep_pkgs
+                        .iter()
+                        .filter_map(|dp| resolve_importable_module_in_package(dp, false, import));
+                    match (deps.next(), deps.next()) {
+                        (Some(spec), None) => (spec.pkg_root == pkg.pkg_root).then_some(spec),
+                        (Some(_), Some(_)) => None,
+                        (None, _) => match resolve_import_site(cfg, import) {
+                            ImportSite::Toolchain => continue,
+                            _ => None,
+                        },
+                    }
+                }
+            };
+            let spec = own.ok_or(ImportsOutsidePackage)?;
+            // Lake builds an imported module after its own library's `needs`, and a library
+            // whose modules Lake builds for some other reason may build it first under its own
+            // config, so every library that can build it is read (as in `pinned_trust_grant`).
+            let resolved = pkg.libs.iter().filter(|l| l.name == spec.target_name);
+            let others = pkg
+                .libs
+                .iter()
+                .filter(|l| l.name != spec.target_name && lib_can_build_module(l, import));
+            if let Some(&reason) = refusals.get(&spec.target_name) {
+                return Err(reason);
+            }
+            for lib in resolved.chain(others) {
+                if let Some(&reason) = refusals.get(&lib.name) {
+                    return Err(reason);
+                }
+                reached_lib_refusal(pkg, lib)?;
+                pending.extend(followed_own_targets(pkg, &lib.target_needs));
+            }
+            if seen.insert(spec.src_path.clone()) {
+                queue.push(spec.src_path);
+            }
+        }
+    }
 }
 
 pub(super) fn needs_trace_entries_for_names(
@@ -1541,7 +2033,7 @@ pub(super) fn resolve_trace_target_candidates(
     platform_independent: Option<bool>,
     lean_options: &LeanOptionsMap,
     strong_args: &[String],
-    custom_target_needs: &[String],
+    target_needs: &[String],
 ) -> Option<Vec<TraceTargetCandidate>> {
     let Some(pkg) = package_by_root(cfg, pkg_root) else {
         return Some(vec![TraceTargetCandidate {
@@ -1550,7 +2042,7 @@ pub(super) fn resolve_trace_target_candidates(
             lean_options: lean_options.clone(),
             strong_args: strong_args.to_vec(),
             needs_entries: Vec::new(),
-            has_custom_target_needs: !custom_target_needs.is_empty(),
+            target_needs_trust: needs_marker(None, target_needs),
         }]);
     };
     if is_exe_target {
@@ -1579,20 +2071,25 @@ pub(super) fn resolve_trace_target_candidates(
             lean_options: lean_options.clone(),
             strong_args: strong_args.to_vec(),
             needs_entries,
-            has_custom_target_needs: !custom_target_needs.is_empty(),
+            target_needs_trust: needs_marker(exe_opt.map(|e| &e.target_needs[..]), target_needs),
         }]);
     }
     let libs = sound_extra_dep_candidate_libs(pkg, module_name)?;
     if libs.is_empty() {
+        let lib = pkg.libs.iter().find(|l| l.name == target_name);
         return Some(vec![TraceTargetCandidate {
             target_name: target_name.to_string(),
             platform_independent,
             lean_options: lean_options.clone(),
             strong_args: strong_args.to_vec(),
             needs_entries: Vec::new(),
-            has_custom_target_needs: !custom_target_needs.is_empty(),
+            target_needs_trust: needs_marker(lib.map(|l| &l.target_needs[..]), target_needs),
         }]);
     }
+    // When the spec's own library (Lake's builder) has `target_needs`, what they make Lake build
+    // is in no candidate's hash, so every candidate is left to the pinned grant.
+    let builder = pkg.libs.iter().find(|l| l.name == target_name);
+    let builder = needs_marker(builder.map(|l| &l.target_needs[..]), target_needs);
     let mut out = Vec::with_capacity(libs.len());
     for lib in libs {
         let (eff_opts, eff_strong, _eff_weak) = compose_effective_args(
@@ -1607,10 +2104,25 @@ pub(super) fn resolve_trace_target_candidates(
             lean_options: eff_opts,
             strong_args: eff_strong,
             needs_entries: needs_trace_entries_for_names(pkg, &lib.needs),
-            has_custom_target_needs: !lib.custom_target_needs.is_empty(),
+            target_needs_trust: match builder {
+                TargetNeedsTrust::HasTargetNeeds => builder,
+                TargetNeedsTrust::NoTargetNeeds => needs_marker(Some(&lib.target_needs), &[]),
+            },
         });
     }
     Some(out)
+}
+
+/// The marker of a candidate whose target's own config has `own` `target_needs` (`None`: the
+/// package declares no such target), given the caller's `target_needs`: the target's own config
+/// decides, and the caller's argument can only raise the marker, never lower it (a caller that
+/// passes `&[]` for a target with needs still gets `HasTargetNeeds`).
+fn needs_marker(own: Option<&[String]>, caller: &[String]) -> TargetNeedsTrust {
+    if own.is_some_and(|n| !n.is_empty()) || !caller.is_empty() {
+        TargetNeedsTrust::HasTargetNeeds
+    } else {
+        TargetNeedsTrust::NoTargetNeeds
+    }
 }
 
 pub(super) fn expected_extra_dep_hash_for_candidate(
@@ -1999,13 +2511,13 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
     let rel = norm(rel);
     let has_lean_custom_target = pkg.precompile_modules
         || pkg.libs.iter().any(|l| {
-            !l.custom_target_needs.is_empty()
+            !l.target_needs.is_empty()
                 || l.precompile_modules == Some(true)
                 || l.default_facets
                     .iter()
                     .any(|f| matches!(f.as_str(), "shared" | "LeanLib.sharedFacet"))
         })
-        || pkg.exes.iter().any(|e| !e.custom_target_needs.is_empty())
+        || pkg.exes.iter().any(|e| !e.target_needs.is_empty())
         || pkg
             .custom_targets
             .iter()
@@ -2227,7 +2739,9 @@ pub(crate) fn is_clean_pinned_git_checkout(
     computed
 }
 
-pub(super) fn spec_in_clean_git_pinned_manifest_package(
+/// Whether `spec`'s package is a clean checkout at its manifest pin. Private: only
+/// [`pinned_trust_grant`] decides on it.
+fn spec_in_clean_git_pinned_manifest_package(
     cfg: &ProjectConfig,
     spec: &DiscoveredModuleSpec,
     cache: &mut LakeClosureCache,
@@ -2247,6 +2761,106 @@ pub(super) fn spec_in_clean_git_pinned_manifest_package(
         .clean_git_pin_memo
         .entry(spec_canon.clone())
         .or_insert_with(|| is_clean_pinned_git_checkout(&spec_canon, expected_rev, pkg_opt))
+}
+
+/// THE ONE PLACE the pinned-package trust is granted. Every reader that would accept the trace
+/// of `spec`'s module for a candidate with `target_needs` ([`TargetNeedsTrust::HasTargetNeeds`])
+/// asks this, nothing else reads that marker's `HasTargetNeeds` or the pin decision
+/// ([`spec_in_clean_git_pinned_manifest_package`], private to this file), and the refusals are
+/// computed nowhere else; the census test `pinned_trust_is_granted_in_one_place` lists every
+/// such site. The answer is `true` only when some candidate has `target_needs`, every target Lake
+/// could have built the module under passes the trust's checks
+/// ([`pinned_trust_targets_refusal`]), and the spec's package is a clean checkout at its manifest
+/// pin. Lake builds a module under one library (the last that covers it, by this repository's
+/// model), but the library a candidate stands for need not be that one, so no one candidate's
+/// config decides alone.
+pub(super) fn pinned_trust_grant(
+    cfg: &ProjectConfig,
+    spec: &DiscoveredModuleSpec,
+    candidates: &[TraceTargetCandidate],
+    cache: &mut LakeClosureCache,
+) -> bool {
+    candidates
+        .iter()
+        .any(|c| c.target_needs_trust == TargetNeedsTrust::HasTargetNeeds)
+        && spec_in_clean_git_pinned_manifest_package(cfg, spec, cache)
+        && pinned_trust_targets_refusal(
+            cfg,
+            &spec.pkg_root,
+            &spec.target_name,
+            spec.is_exe_target,
+            &spec.module_name,
+        )
+        .is_ok()
+}
+
+/// Why the pinned trust is refused for `module_name` of the package at `pkg_root`, read over
+/// every target Lake could build it under: each library of the package that can build it, in
+/// declaration order, then each executable whose root it is (Lake builds an executable's root
+/// as the one module of a library made from the executable's config, `needs` included, into
+/// the same `.olean` an import reads), then the spec's own target (`target_name`: an
+/// executable whose root is `module_name` when `is_exe_target`, else a library) when it is not
+/// one of those. Each passes
+/// [`target_needs_refusal`] for its own `target_needs` (one with none is read by its own config
+/// alone), then compiles the module with the spec's own target's arguments, options and
+/// platform setting ([`PinnedTrustRefusal::DivergentBuildConfig`]). An undeclared spec target
+/// refuses.
+pub(super) fn pinned_trust_targets_refusal(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    target_name: &str,
+    is_exe_target: bool,
+    module_name: &str,
+) -> Result<(), PinnedTrustRefusal> {
+    let pkg = package_by_root(cfg, pkg_root).ok_or(PinnedTrustRefusal::UnknownPackage)?;
+    let own = if is_exe_target {
+        pkg.exes
+            .iter()
+            .find(|e| e.name == target_name && e.root == module_name)
+            .map(TrustCandidate::Exe)
+    } else {
+        pkg.libs
+            .iter()
+            .find(|l| l.name == target_name)
+            .map(TrustCandidate::Lib)
+    };
+    let own = own.ok_or(PinnedTrustRefusal::UnknownTarget)?;
+    // An executable spec's own target is one of the executables read below, and a library spec's
+    // is read with the covering libraries when it can build the module.
+    let own_read = match own {
+        TrustCandidate::Lib(lib) => lib_can_build_module(lib, module_name),
+        TrustCandidate::Exe(_) => true,
+    };
+    let refusals = pinned_trust_refusals(pkg);
+    let covering = pkg
+        .libs
+        .iter()
+        .filter(|l| lib_can_build_module(l, module_name))
+        .map(TrustCandidate::Lib)
+        .chain(
+            pkg.exes
+                .iter()
+                .filter(|e| e.root == module_name)
+                .map(TrustCandidate::Exe),
+        );
+    let targets: Vec<TrustCandidate<'_>> = covering.chain((!own_read).then_some(own)).collect();
+    for &target in &targets {
+        let target_needs = match target {
+            TrustCandidate::Lib(lib) => &lib.target_needs,
+            TrustCandidate::Exe(exe) => &exe.target_needs,
+        };
+        target_needs_refusal(cfg, pkg, &refusals, Some(target), target_needs)?;
+    }
+    // The grant accepts a trace it cannot hash, and Lake writes the module's one `.olean` under
+    // whichever of these targets it built last: so each must compile the module as the spec's own
+    // target does (the `needs` are what the trust follows).
+    let own_build = target_build(own);
+    for &target in &targets {
+        if target_build(target) != own_build {
+            return Err(PinnedTrustRefusal::DivergentBuildConfig);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn prebuilt_artifact_traces(
@@ -2992,7 +3606,7 @@ pub(super) fn lake_closure_export_info_inner(
                 spec.platform_independent,
                 &spec.lean_options,
                 &spec.strong_args,
-                &spec.custom_target_needs,
+                &spec.target_needs,
             )?;
             if lake_trace_inputs(&tv).is_none() {
                 let actual_dep_h = tv
@@ -3000,13 +3614,13 @@ pub(super) fn lake_closure_export_info_inner(
                     .and_then(|v| v.as_str())
                     .filter(|s| is_valid_16hex_hash(s))
                     .and_then(|s| u64::from_str_radix(s, 16).ok())?;
+                // A candidate with `target_needs` is accepted only by the module's one pinned
+                // grant, which reads every candidate (a refused one included) and every library
+                // that can build the module; the others are matched by hash, first, so the grant
+                // is read only when none matches.
                 let mut dep_matched = false;
                 for cand in &candidates {
-                    if cand.has_custom_target_needs {
-                        if spec_in_clean_git_pinned_manifest_package(cfg, spec, cache) {
-                            dep_matched = true;
-                            break;
-                        }
+                    if !cand.matchable_by_hash() {
                         continue;
                     }
                     if compute_expected_lake_module_dep_hash_for_candidate(
@@ -3026,7 +3640,7 @@ pub(super) fn lake_closure_export_info_inner(
                         break;
                     }
                 }
-                if !dep_matched {
+                if !dep_matched && !pinned_trust_grant(cfg, spec, &candidates, cache) {
                     return None;
                 }
             } else {
@@ -3078,6 +3692,10 @@ pub(super) fn lake_closure_export_info_inner(
                     base_pkg_name.clone()
                 };
                 let inputs_arr = lake_trace_inputs(&tv).and_then(|v| v.as_array())?;
+                // As in the `depHash` arm: the `extraDep` check of a candidate with
+                // `target_needs` is the module's one pinned grant, read once, at the first such
+                // candidate that reaches the check.
+                let mut pinned = None;
                 let mut trace_matched = false;
                 for cand in &candidates {
                     let Some(base_idx) = verify_full_lake_trace_platform_entry(
@@ -3100,11 +3718,13 @@ pub(super) fn lake_closure_export_info_inner(
                     if !libs_ok {
                         continue;
                     }
-                    let extra_dep_ok = if cand.has_custom_target_needs {
-                        spec_in_clean_git_pinned_manifest_package(cfg, spec, cache)
-                    } else {
+                    let extra_dep_ok = if cand.matchable_by_hash() {
                         expected_extra_dep_hash_for_candidate(&pkg_base_ident, cand)
                             == Some(actual_extra_dep_h)
+                    } else {
+                        *pinned.get_or_insert_with(|| {
+                            pinned_trust_grant(cfg, spec, &candidates, cache)
+                        })
                     };
                     if !extra_dep_ok
                         || inputs_arr.len() != base_idx + 7
@@ -4324,7 +4944,7 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                     .and_then(|s| u64::from_str_radix(s, 16).ok());
                 let dep_matched = actual_dep_h.is_some_and(|actual| {
                     candidates.iter().any(|cand| {
-                        !cand.has_custom_target_needs
+                        cand.matchable_by_hash()
                             && compute_expected_lake_module_dep_hash_for_candidate(
                                 cfg,
                                 &node.pkg_name,
@@ -4395,7 +5015,7 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                 ));
             };
             let cand_matched = candidates.iter().any(|cand| {
-                if cand.has_custom_target_needs {
+                if !cand.matchable_by_hash() {
                     return false;
                 }
                 let Some(base_idx) = verify_full_lake_trace_platform_entry(
@@ -9046,7 +9666,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
             .filter(|s| is_valid_16hex_hash(s))
             .and_then(|s| u64::from_str_radix(s, 16).ok())?;
         let dep_matched = candidates.iter().any(|cand| {
-            !cand.has_custom_target_needs
+            cand.matchable_by_hash()
                 && compute_expected_lake_module_dep_hash_for_candidate(
                     cfg,
                     &node.pkg_name,
@@ -9156,7 +9776,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     let expected_pkg_id = format!("{:016x}", lake_hash_pkg_id(&node.pkg_name));
 
     let trace_matched = candidates.iter().any(|cand| {
-        if cand.has_custom_target_needs {
+        if !cand.matchable_by_hash() {
             return false;
         }
         let Some(base_idx) =
@@ -9539,10 +10159,11 @@ mod tests {
             default_facets: Vec::new(),
             is_default_target: false,
             needs: needs.into_iter().map(str::to_string).collect(),
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
+            unread_field: None,
         }
     }
 
