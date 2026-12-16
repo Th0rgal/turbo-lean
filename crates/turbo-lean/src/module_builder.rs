@@ -21262,6 +21262,10 @@ end Fixture
         let only_base = [fx.app.join("App/OnlyBase.lean")];
         fs::write(&only_base[0], "import App.Base\n")?;
         let transitive = in_one_window(|| {
+            // A new shm staging directory each window: were every companion's entry found there,
+            // `Dep.Leaf`'s worker would take no flock and never reach the panic raised under it.
+            let cold = dir.join(format!("shm_transitive_{}", current_memo_window()));
+            let _cold = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &cold.to_string_lossy());
             panic_at(Some("Dep.Leaf"));
             let first = prefetch_import_closure(&fx.app, &only_base, 4).modules;
             panic_at(None);
@@ -21581,6 +21585,63 @@ end Fixture
         })?;
         assert!(!waited, "the prefetch waited for the process-wide publication mutex");
         assert!(report.modules == 2 && stored == fx.artifacts.len(), "{report:?} {stored}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A worker whose companions all have entries for their current stats takes no flock: while a
+    /// publisher holds both packages' exclusive flocks, the prefetch of a closure the walks' miss
+    /// path has already hashed returns without waiting. The control: under the same flocks, the
+    /// prefetch of the same closure on empty memos waits for them, then reads every companion.
+    #[test]
+    fn import_prefetch_takes_no_flock_when_every_companion_is_cached() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_cached");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let oleans = [fx.app.join(".lake/build/lib/lean/App/Base.olean"), fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean")];
+        // Whether the prefetch returned while the flocks were held, its report, and how many
+        // artifacts had a memo entry before and after it.
+        let under_publishers = |cached: bool| {
+            in_one_window(|| {
+                // A new shm staging directory each window, so only what this window hashed is found.
+                let staging = dir.join(format!("shm_{cached}_{}", current_memo_window()));
+                let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+                if cached {
+                    // The walks' own miss path, not a prefetch, so no call has a visited record.
+                    for olean in &oleans {
+                        let specs: Vec<_> = olean_artifact_paths(olean).into_iter().map(|(t, p)| (t, p, t == "olean")).collect();
+                        resolve_artifact_bundle_hashes(olean, &specs, false, false, true, None, true, false)?;
+                    }
+                }
+                let before = memo_entries(&fx);
+                let publishers = [
+                    crate::shm_cache::acquire_publish_flock(&fx.app, true, true)?,
+                    crate::shm_cache::acquire_publish_flock(&fx.dep, true, true)?,
+                ];
+                let (app, targets, (tx, rx)) = (fx.app.clone(), fx.targets.clone(), std::sync::mpsc::channel());
+                let spawned = std::thread::Builder::new().spawn(move || tx.send(prefetch_import_closure(&app, &targets, 4)));
+                let wait = std::time::Duration::from_secs(if cached { 20 } else { 2 });
+                let within = if spawned.is_ok() { rx.recv_timeout(wait).ok() } else { None };
+                drop(publishers);
+                let _worker = spawned?;
+                let returned = within.is_some();
+                let report = match within {
+                    Some(report) => report,
+                    None => rx.recv()?,
+                };
+                Ok((returned, report, before, memo_entries(&fx)))
+            })
+        };
+        let (returned, report, before, after) = under_publishers(true)?;
+        assert_eq!(before, fx.artifacts.len(), "the walks' miss path hashed every artifact first");
+        assert!(returned, "the prefetch of a cached closure waited for a package's flock: {report:?}");
+        assert_eq!((report.modules, after), (2, fx.artifacts.len()), "{report:?}");
+        let (returned, report, before, after) = under_publishers(false)?;
+        assert_eq!(before, 0, "the control starts on empty memos");
+        assert!(!returned, "the prefetch of an uncached closure did not wait for the flocks: {report:?}");
+        assert_eq!((report.modules, after), (2, fx.artifacts.len()), "{report:?}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

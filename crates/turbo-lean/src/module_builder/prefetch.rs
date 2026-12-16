@@ -16,7 +16,15 @@
 //! read the same way. The prefetch adds no companion read the serial walk would not have made
 //! under the flock, and no other consistency guarantee.
 //!
-//! Each worker takes that flock itself and hands it to the miss path, so the process-wide
+//! Before that, a worker looks every companion up the way the walks' fast path does, lock-free: a
+//! stat that follows no link, then the stat-keyed per-file entry. When each one has an entry for
+//! its current stat, or is an optional companion that is absent, the miss path would read nothing,
+//! so the worker takes no flock and reads no companion bytes, only those entries. Any other
+//! answer, an error included, takes the flock. The lookup only decides whether to warm: were it
+//! ever to disagree with the walks' own, the cost would be a flock taken for nothing, or a
+//! companion left cold that the walk then reads under its own locks.
+//!
+//! A worker that needs the flock takes it itself and hands it to the miss path, so the process-wide
 //! publication mutex the walk takes there is never taken here. The flock alone keeps this
 //! process's publishers out: each takes the package's exclusive flock on its own open of the
 //! package directory before it writes, and `flock(2)` keeps separate opens apart even within one
@@ -275,8 +283,8 @@ fn record_visited(window: u64, root: &Path, read: Vec<(String, ReadModule)>) {
 struct Fetched {
     /// Its imports, for the next level.
     imports: Vec<String>,
-    /// The `.olean` read for it (with every companion) and that file's stat. `None` when no
-    /// `.olean` was found or one could not be read, so a later call tries again.
+    /// The `.olean` read for it (every companion read too, or found with an entry) and that file's
+    /// stat. `None` when no `.olean` was found or one could not be read, so a later call tries again.
     olean: Option<(PathBuf, OleanFileStatSig)>,
     /// It resolves as a toolchain module, which the walks skip too.
     toolchain: bool,
@@ -322,6 +330,11 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
     let Some(pkg_root) = infer_pkg_root_from_artifact_path(&olean) else {
         return fetched;
     };
+    let specs: Vec<_> = olean_artifact_paths(&olean).into_iter().map(|(tag, p)| (tag, p, tag == "olean")).collect();
+    if companions_cached(&specs, allow_shm) {
+        fetched.olean = Some((olean, entry.stat));
+        return fetched;
+    }
     let Ok(flock) = acquire_publish_flock_mode(&pkg_root, false, true) else {
         return fetched;
     };
@@ -332,9 +345,22 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
             panic!("injected prefetch panic at `{module}` under its package's flock");
         }
     }
-    let specs: Vec<_> = olean_artifact_paths(&olean).into_iter().map(|(tag, p)| (tag, p, tag == "olean")).collect();
     if resolve_artifact_bundle_hashes(&olean, &specs, false, false, true, Some(&flock), false, allow_shm).is_ok() {
         fetched.olean = Some((olean, entry.stat));
     }
     fetched
+}
+
+/// Whether every file of `specs` has a per-file hash entry for its current stat, looked up as the
+/// walks' fast path looks it up, lock-free (an absent optional companion needs none). Any other
+/// answer, a stat error or a file that is not regular included, is `false`, and the caller takes
+/// the flock as before.
+fn companions_cached(specs: &[(&'static str, PathBuf, bool)], allow_shm: bool) -> bool {
+    specs.iter().all(|(_, path, required)| match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            lookup_cached_artifact_file_hash(path, OleanFileStatSig::from_meta(&meta), false, allow_shm).is_some()
+        }
+        Ok(_) => false,
+        Err(e) => !*required && e.kind() == std::io::ErrorKind::NotFound,
+    })
 }
