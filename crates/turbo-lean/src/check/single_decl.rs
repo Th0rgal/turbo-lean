@@ -2401,6 +2401,9 @@ end Good
             "import Defs\ntheorem T.foo (t : T) : True := sorry\ntheorem target (t : T) : True := t.foo\n",
             "import Defs\ntheorem T.foo (t : T) : True := sorry\ntheorem target : T → True := fun (a : T) => a.foo\n",
             "import Defs\ntheorem T.foo (t : T) : True := sorry\ntheorem target : T × Nat → True := fun ⟨a, _⟩ => a.foo\n",
+            "import Defs\ntheorem T.foo (t : T) : True := sorry\ntheorem target (p : T × Nat) : True :=\n  let ⟨a, _⟩ := p\n  a.foo\n",
+            "import Defs\ntheorem T.foo (t : T) : True := sorry\ntheorem target (p : T × Nat) : True := by\n  have ⟨a, _⟩ := p\n  exact a.foo\n",
+            "import Defs\ntheorem T.foo (t : T) : True := sorry\ntheorem target : T → True := fun a ↦ a.foo\n",
         ] {
             let split = split_lean_source(src, &[]);
             let idx = splitter::find_decl_shard_index(&split.shards, "target")?.unwrap();
@@ -4142,6 +4145,8 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
                 | "rename_i"
                 | "next"
                 | "case"
+                | "let"
+                | "have"
                 | "∀"
                 | "∃"
                 | "λ"
@@ -4152,15 +4157,16 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
         ) {
             continue;
         }
-        // Binder notation reads the names of every group up to its `,` or `=>`, skipping each
-        // group's type (`fun (a b : T) ⟨c, d⟩ =>`).
+        // Binder notation reads the names of every group up to its `,`, `=>` or `↦`, skipping
+        // each group's type (`fun (a b : T) ⟨c, d⟩ =>`). The other forms (`let ⟨a, b⟩ :=`,
+        // `have h :`, `intro a b`) stop at their first `:`.
         let binder_notation = matches!(token, "∀" | "∃" | "λ" | "fun" | "∑" | "∏");
         let depth = tokens[idx].3;
         let mut angle = 0usize;
         let mut in_type = false;
         for &(next, at, _, next_depth) in &tokens[idx + 1..] {
             if text[start..at].contains('\n')
-                || matches!(next, ":=" | "=>" | ";" | "<;>")
+                || matches!(next, ":=" | "=>" | "↦" | ";" | "<;>")
                 || (binder_notation && next == "," && next_depth == depth && angle == 0)
                 || (!binder_notation && next == ":")
             {
