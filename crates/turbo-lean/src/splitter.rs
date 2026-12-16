@@ -10564,8 +10564,14 @@ fn rename_decl_header_for_fast_check(
     } else {
         ":="
     };
-    let safe_name = sanitize_ident_for_fast_check(decl_name);
-    let replacement = format!("_turbo_verify_{}_{}", idx, safe_name);
+    // Rename only the last component: `theorem A.b` elaborates inside namespace `A`
+    // (`expandDeclNamespace?`); `_root_.A.b` stays rooted as `_root_.A._turbo_verify_<i>_b`.
+    let (namespace, last) = match split_lean_name_components(decl_name).split_last() {
+        Some((last, namespace)) if !namespace.is_empty() => (namespace.join(".") + ".", *last),
+        _ => (String::new(), decl_name),
+    };
+    let safe_name = sanitize_ident_for_fast_check(last);
+    let replacement = format!("{namespace}_turbo_verify_{idx}_{safe_name}");
     let opt_proof = optimize_fast_check_proof_body(proof_orig);
 
     for kw in ["theorem", "lemma"] {
@@ -16428,6 +16434,27 @@ end MathlibEdgeCases
                 .nth(target_shard.start_line - 1)
                 .map(|l| l.trim())
         );
+    }
+
+    /// #790: the fast-check rename keeps a dotted name's namespace (Lean's `expandDeclNamespace?`).
+    #[test]
+    fn test_fast_check_rename_keeps_dotted_namespace() {
+        for name in ["Nat.user", "_root_.Nat.user", "user"] {
+            let src = format!("theorem {name} : True := helper");
+            let out = rename_decl_header_for_fast_check(&src, &src, name, 3, &[], "").unwrap();
+            let ns = name.strip_suffix("user").unwrap();
+            let want = format!("theorem {ns}_turbo_verify_3_user : True");
+            assert!(out.contains(&want), "{out}");
+        }
+        let src =
+            "namespace a\ndef Nat.helper : Nat := 1\ntheorem Nat.b : helper = 1 := rfl\nend a\n";
+        let uncached: HashSet<String> = ["a.Nat.b".to_string()].into_iter().collect();
+        let fast = build_fast_olean_shard_source(src, "Pkg.Demo", &uncached).unwrap();
+        assert!(fast.contains("theorem Nat._turbo_verify_0_b"), "{fast}");
+        let shards = split_lean_source(&fast, &[]).shards;
+        let (_, map) = resolve_shard_rooted_targets(&fast, &shards, &["a.Nat.b".into()]).unwrap();
+        let gen = map.gen_for_orig("_root_.a.Nat.b");
+        assert_eq!(gen, Some("_root_.a.Nat._turbo_verify_0_b"));
     }
 
     #[test]
