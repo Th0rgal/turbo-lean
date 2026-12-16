@@ -21471,6 +21471,9 @@ end Fixture
         };
         let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "8");
+        // The memory governor bounds `--jobs`, so a host short of memory would size one worker
+        // and the `--jobs 4` half below would never run; 64 GiB leaves it at `--jobs`.
+        let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
         let (top, both) = (&fx.targets[..], [fx.targets[0].clone(), fx.app.join("App/Extra.lean")]);
         let base = fx.app.join(".lake/build/lib/lean/App/Base.olean");
         let visits = in_one_window(|| {
