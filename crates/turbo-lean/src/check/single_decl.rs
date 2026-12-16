@@ -1048,6 +1048,292 @@ theorem good : Witness.value = 7 := rfl
         assert_cone_agrees_with_lean("cone_long_opens", &cases)
     }
 
+    /// Lean looks a name up at the root and in the opened namespaces together; two hits are an
+    /// ambiguity error, so the cone keeps both rather than stopping at the root's.
+    #[test]
+    fn test_cone_root_and_opened_namespaces_are_one_candidate_set() -> Result<()> {
+        let file = |root: &str, op: &str| {
+            format!(
+                "{root}namespace Op\ntheorem bad : True := sorry\n{op}end Op\nopen Op\n\
+                 theorem target : True := ux\n"
+            )
+        };
+        let root = "theorem ux : True := trivial\n";
+        let set_open_in = "set_option autoImplicit true in\nopen Op in\n";
+        let bad_ux = file(root, "theorem ux : True := sorry\n");
+        let ok_ux = file("", "theorem ux : True := trivial\n");
+        let ok_vx = file(root, "theorem vx : True := trivial\n");
+        let sib_in = "open Op in\ntheorem sib : True := trivial\n";
+        let mut cases = vec![
+            (file(root, "theorem ux : True := sorry\n"), "target", true),
+            (file(root, "theorem ux : True := trivial\n"), "target", true),
+            (file(root, "theorem ux : True := bad\n"), "target", true),
+            (
+                file(root, "theorem vx : True := trivial\n"),
+                "target",
+                false,
+            ),
+            (file("", "theorem ux : True := trivial\n"), "target", false),
+            (file("", "theorem ux : True := bad\n"), "target", true),
+            // `open Op in` opens `Op` for the next command only, on its own line too.
+            (
+                swap(&bad_ux, "open Op\n", "open Op in #check (0 : Nat)\n"),
+                "target",
+                false,
+            ),
+            (swap(&bad_ux, "open Op\n", sib_in), "target", false),
+            (swap(&bad_ux, "open Op\n", "open Op in\n"), "target", true),
+            (swap(&ok_ux, "open Op\n", "open Op in\n"), "target", false),
+            (
+                swap(&ok_ux, "open Op\n", "open Op in\n#guard_msgs in\n"),
+                "target",
+                false,
+            ),
+            // `set_option .. in` takes the next line into its span, `open Op in` too.
+            (swap(&bad_ux, "open Op\n", set_open_in), "target", true),
+            (swap(&ok_vx, "open Op\n", set_open_in), "target", false),
+        ];
+        // `open Op in` before `mutual` opens `Op` for the block, and only for it.
+        let (tail, ux) = (
+            "open Op\ntheorem target : True := ux\n",
+            "theorem ux : True := trivial\n",
+        );
+        let block = "open Op in\nmutual\ntheorem a : True := trivial\n\
+                     theorem sib : True := trivial\nend\n";
+        let inside = swap(block, "a : True := trivial", "target : True := ux");
+        cases.push((swap(&file("", ux), tail, &inside), "target", false));
+        let after = format!("{block}theorem target : True := ux\n");
+        cases.push((swap(&bad_ux, tail, &after), "target", false));
+        // Under `open Op`, `open Inner` is also `Op.Inner`, in one command too.
+        let nested = |root: &str, ux: &str, opens: &str| {
+            let src = swap(&file(root, ux), "namespace Op\n", "namespace Op.Inner\n");
+            swap(&src, "end Op\nopen Op\n", &format!("end Op.Inner\n{opens}"))
+        };
+        for opens in ["open Op\nopen Inner\n", "open Op Inner\n"] {
+            let dirty = nested(root, "theorem ux : True := sorry\n", opens);
+            cases.push((dirty, "target", true));
+            cases.push((nested("", ux, opens), "target", false));
+        }
+        // Inside `Outer`, `open T` opens the root `T` although a theorem is named `Outer.T`:
+        // every reading stays, not only the innermost.
+        let not_innermost = "theorem x : True := trivial\ntheorem keep : True := x\n\
+                             namespace T\ntheorem x : True := sorry\nend T\nnamespace Outer\n\
+                             theorem T : True := trivial\nopen T in\n\
+                             theorem target : True := by\n  have := keep\n  exact x\nend Outer\n";
+        cases.push((not_innermost.to_string(), "Outer.target", true));
+        // ... and so does a command's own `open T in`.
+        let in_body = "theorem x : True := trivial\ntheorem keep : True := x\n\
+                       namespace T\ntheorem x : True := sorry\nend T\nnamespace Outer\n\
+                       theorem T : True := trivial\ntheorem target : True := by\n  \
+                       have := keep\n  open T in exact x\nend Outer\n";
+        cases.push((in_body.to_string(), "Outer.target", true));
+        // A simp lemma's trigger takes Lean's reading alone: inside `Outer`, `open T` is
+        // `Outer.T`, so `f_zero` is about `Outer.T.f` and not also about the root `T.f`.
+        let shadowed = |proof: &str| {
+            format!(
+                "namespace T\ndef f (n : Nat) : Nat := n\nend T\nnamespace Outer\nnamespace T\n\
+                 def f (n : Nat) : Nat := n\nend T\nopen T\n\
+                 @[simp] theorem f_zero : f 0 = 0 := {proof}\nend Outer\n\
+                 theorem target : Outer.T.f 0 = 0 := by first | simp | rfl\n"
+            )
+        };
+        cases.push((shadowed("sorry"), "target", true));
+        cases.push((shadowed("rfl"), "target", false));
+        // So a target about the root `T.f` does not use the sorry'd `f_zero`, and the cone, read
+        // with every reading of `open T`, would keep it.
+        let root_target = swap(&shadowed("sorry"), "target : Outer.T.f", "target : T.f");
+        cases.push((root_target, "target", false));
+        // For a trigger too the root and `Op` are one candidate set, and Lean picks by type: the
+        // root `f` takes no argument, so `f_zero` is about `Op.f`.
+        let overload = |proof: &str| {
+            format!(
+                "def f : Nat := 1\nnamespace Op\ndef f (n : Nat) : Nat := n\nend Op\nopen Op\n\
+                 @[simp] theorem f_zero : f 0 = 0 := {proof}\n\
+                 theorem target : Op.f 0 = 0 := by first | simp | rfl\n"
+            )
+        };
+        cases.push((overload("sorry"), "target", true));
+        cases.push((overload("rfl"), "target", false));
+        // So it is under the lemma's own `open Op in`, on its line.
+        let own = |proof: &str| {
+            let src = overload(proof);
+            swap(&src, "open Op\n@[simp]", "open Op in @[simp]")
+        };
+        cases.push((own("sorry"), "target", true));
+        cases.push((own("rfl"), "target", false));
+        // In `namespace Nat`, `open le` opens the core `Nat.le`, which holds no earlier
+        // declaration of the file. That the file does not know, so where it names declarations
+        // under `Nat.le` later, a lemma there may be about `Nat.le.f` or about the root `le.f`.
+        let imported = |proof: &str| {
+            format!(
+                "namespace Nat\nopen le\ntheorem le.bad : True := {proof}\n\
+                 theorem target : True := by first | exact bad | trivial\nend Nat\n"
+            )
+        };
+        cases.push((imported("sorry"), "Nat.target", true));
+        let shadowed_root = "namespace le\ndef f (n : Nat) : Nat := n\nend le\nnamespace Nat\n\
+                             open le\ndef le.f (n : Nat) : Nat := n\n\
+                             @[simp] theorem f_zero : f 0 = 0 := sorry\nend Nat\n\
+                             theorem target : Nat.le.f 0 = 0 := by first | simp | rfl\n";
+        cases.push((shadowed_root.to_string(), "target", true));
+        // So does `open le` under `open Nat`, beside the root `le`: `foo 0` is not a `Bool`, so
+        // `foo_zero` is about the later `Nat.le.foo`.
+        let opened = |proof: &str| {
+            format!(
+                "namespace le\ndef foo (b : Bool) : Bool := b\nend le\nopen Nat\nopen le\n\
+                 def Nat.le.foo (n : Nat) : Nat := n\n@[simp] theorem foo_zero : foo 0 = 0 := \
+                 {proof}\ntheorem target : Nat.le.foo 0 = 0 := by first | simp | rfl\n"
+            )
+        };
+        cases.push((opened("sorry"), "target", true));
+        // At the root there is no outer reading: `open Nat` before the file's `Nat.foo` is read
+        // as Lean reads it.
+        let root_open = "open Nat\ntheorem Nat.foo : True := trivial\n\
+                         theorem target : True := foo\n";
+        cases.push((root_open.to_string(), "target", false));
+        // `open Op in` on its own line applies to the `open Inner` after it, and Lean ends both
+        // with that command: `f_zero` stays a lemma about `A.f` alone.
+        let body = |proof: &str| {
+            format!(
+                "namespace A\ndef f (n : Nat) : Nat := n\nend A\nnamespace Op.Inner\n\
+                 def f (n : Nat) : Nat := n\nend Op.Inner\nopen A\nopen Op in\nopen Inner\n\
+                 @[simp] theorem f_zero : f 0 = 0 := {proof}\n\
+                 theorem target : A.f 0 = 0 := by first | simp | rfl\n"
+            )
+        };
+        cases.push((body("sorry"), "target", true));
+        cases.push((body("rfl"), "target", false));
+        // `#guard_msgs in` runs the `open Op` after it where it stands, so `Op` stays open.
+        let guarded = |op: &str| swap(&file(root, op), "open Op\n", "#guard_msgs in\nopen Op\n");
+        cases.push((guarded("theorem ux : True := sorry\n"), "target", true));
+        cases.push((guarded("theorem vx : True := trivial\n"), "target", false));
+        // So does `#info_trees in`, and so do both on the `open`'s own line; a `set_option .. in`
+        // there ends it with its section. A file's own `elab ".." " in " c:command` may do
+        // either, and there the cone is the whole file.
+        for (prefix, stays) in [
+            ("#info_trees in\n", true),
+            ("#guard_msgs in ", true),
+            ("#info_trees in ", true),
+            ("set_option autoImplicit true in ", false),
+        ] {
+            let at = |op: &str| swap(&file(root, op), "open Op\n", &format!("{prefix}open Op\n"));
+            cases.push((at("theorem ux : True := sorry\n"), "target", stays));
+            cases.push((at("theorem vx : True := trivial\n"), "target", false));
+        }
+        let wrap = |op: &str| {
+            let elab = "import Lean\nopen Lean Elab Command in\n\
+                        elab \"wrap_cmd\" \" in \" c:command : command => elabCommand c\n";
+            let src = swap(&file(root, op), "open Op\n", "wrap_cmd in\nopen Op\n");
+            format!("{elab}{src}")
+        };
+        cases.push((wrap("theorem ux : True := sorry\n"), "target", true));
+        // Whether `Outer.T` is a namespace when `open T` runs: it is for a structure and an empty
+        // `namespace T`, so `f_zero` is about `Outer.T.f`, and for a `def T` or a theorem `T` with
+        // a `match` in its statement (Lean's `T.match_1`); not for a theorem without one, a `match`
+        // in its proof or a `where` helper notwithstanding, so `f_zero` is about the root `T.f`.
+        // The file cannot tell for a `def` or a theorem, so there the cone audits the whole file.
+        let named = |decl: &str, target: &str, proof: &str| {
+            format!(
+                "namespace T\ndef f (n : Nat) : Nat := n\nend T\nnamespace Outer\n{decl}\nopen T\n\
+                 def T.f (n : Nat) : Nat := n\n@[simp] theorem f_zero : f 0 = 0 := {proof}\n\
+                 end Outer\ntheorem target : {target}.f 0 = 0 := by first | simp | rfl\n"
+            )
+        };
+        let theorem = "theorem T : True := trivial";
+        let matched = "theorem T : True := match (0 : Nat) with\n  | 0 => trivial\n  \
+                       | _ + 1 => trivial";
+        let stated = "theorem T : (match (0 : Nat) with | _ => True) := trivial";
+        let helper = "theorem T : True := aux\n  where aux : True := trivial";
+        let def_match = "def T : Nat → Nat\n  | 0 => 0\n  | n + 1 => n";
+        let structure = "structure T where\n  x : Nat";
+        for (decl, target, rejects) in [
+            (theorem, "T", true),
+            (stated, "Outer.T", true),
+            (helper, "T", true),
+            (structure, "Outer.T", true),
+            ("namespace T\nend T", "Outer.T", true),
+            (def_match, "Outer.T", true),
+            ("def T : Nat := 0", "T", true),
+        ] {
+            cases.push((named(decl, target, "sorry"), "target", rejects));
+        }
+        assert_cone_agrees_with_lean("cone_open_union", &cases)?;
+        // The costs: a `def` without a `match`, or a theorem without one in its statement, makes
+        // no namespace, so Lean reads `f_zero` as about the root `T.f` and verifies a target about
+        // `Outer.T.f`, which the whole file's audit refuses; a theorem with one makes it, so the
+        // same holds for a target about the root `T.f`, and for any such target a sorry anywhere
+        // in the file does; where
+        // the file names `Nat.le.bad` or `Nat.le.foo` after `open le`, so does a sorry anywhere;
+        // where the type picks the root `f`, the cone keeps `f_zero` for `Op.f` all the same;
+        // and behind an `... in` the cone does not know, the file's `Op.bad` refuses a clean
+        // target.
+        let stray_imported = format!("theorem stray : False := sorry\n{}", imported("trivial"));
+        let stray_opened = format!("theorem stray : False := sorry\n{}", opened("rfl"));
+        let stray_named = format!(
+            "theorem stray : False := sorry\n{}",
+            named(theorem, "T", "rfl")
+        );
+        let picked_root = "def f (n : Nat) : Nat := n\nnamespace Op\n\
+                           def f (b : Bool) : Bool := b\nend Op\nopen Op\n\
+                           @[simp] theorem f_zero : f 0 = 0 := sorry\n\
+                           theorem target : Op.f true = true := by first | simp | rfl\n";
+        for (costly, decl) in [
+            (named("def T : Nat := 0", "Outer.T", "sorry"), "target"),
+            (named(matched, "Outer.T", "sorry"), "target"),
+            (named(helper, "Outer.T", "sorry"), "target"),
+            (named(stated, "T", "sorry"), "target"),
+            (stray_named, "target"),
+            (stray_imported, "Nat.target"),
+            (stray_opened, "target"),
+            (picked_root.to_string(), "target"),
+            (wrap("theorem vx : True := trivial\n"), "target"),
+        ] {
+            let split = split_lean_source(&costly, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, decl)?.context("target")?;
+            assert!(audited_cone_source(&costly, &split.shards[idx]).is_err());
+        }
+        // Past `CONE_TRIGGER_READINGS_CAP` choices the lemma is kept: a root `gI` and an `Op.gI`
+        // for each of nine names make 512, where two names make 4 and leave `lem` out.
+        let decl = |i: usize| {
+            format!("def g{i} : Nat := 0\nnamespace Op\ndef g{i} : Bool := true\nend Op\n")
+        };
+        for (names, kept) in [(9, true), (2, false)] {
+            let decls: String = (0..names).map(&decl).collect();
+            let sum: Vec<String> = (0..names).map(|i| format!("g{i}")).collect();
+            let src = format!(
+                "{decls}open Op\n@[simp] theorem lem : {} = 0 := sorry\n\
+                 theorem target : True := trivial\n",
+                sum.join(" + ")
+            );
+            let split = split_lean_source(&src, &[]);
+            let idx =
+                splitter::find_decl_shard_index(&split.shards, "target")?.context("target")?;
+            let refused = audited_cone_source(&src, &split.shards[idx]).is_err();
+            assert_eq!(refused, kept, "{names} names");
+        }
+        Ok(())
+    }
+
+    /// Past `CONE_OPEN_READINGS_CAP` open namespace readings in force, the cone is the whole
+    /// file: here one per word, `S.W0` and on (the structure's `S` may hold generated names).
+    #[test]
+    fn test_cone_open_reading_cap_audits_the_whole_file() -> Result<()> {
+        let file = |words: usize| {
+            let words: Vec<String> = (0..words).map(|i| format!("W{i}")).collect();
+            format!(
+                "structure S where\n  x : Nat\nopen S {}\ntheorem stray : False := sorry\n\
+                 theorem target : True := trivial\n",
+                words.join(" ")
+            )
+        };
+        for (words, whole) in [(CONE_OPEN_READINGS_CAP, true), (100, false)] {
+            let src = file(words);
+            let cone = cone_within(&src, "target", 60).context("over 60 s")??;
+            assert_eq!(cone == src, whole, "{words} words");
+        }
+        Ok(())
+    }
+
     /// #790: a dotted declaration's body resolves short names in its implicit namespace first.
     #[test]
     fn test_cone_dotted_decl_implicit_namespace() -> Result<()> {
@@ -3078,6 +3364,86 @@ fn cone_open_readings(
         .collect()
 }
 
+/// Of `open N`'s readings, the ones Lean takes when only the file's declarations exist: the
+/// innermost scope reading `declared` holds a namespace (else the root one) and each open one it
+/// holds. A reading `declared` says may be one (`Some(false)`: a `def` or a theorem, once Lean
+/// adds its `f.match_1`) leaves no telling, `None`, and so does an inner scope or open reading
+/// the file names declarations under only `later`: an import may already make it a namespace
+/// (`open le` in `namespace Nat`, or under `open Nat`, is the core `Nat.le`), which Lean takes
+/// over the outer readings or opens beside the root one. Trigger matching reads only these, so a
+/// lemma about `Outer.T.f` is not also read as one about `T.f`.
+fn cone_exact_open_readings(
+    name: &str,
+    scopes: &[String],
+    opens: &[String],
+    declared: impl Fn(&str) -> Option<bool>,
+    later: impl Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    let name = splitter::canonicalize_lean_name(name);
+    let read = |prefix: &String| format!("{prefix}{name}");
+    let mut readings = Vec::new();
+    let root = scopes.len().saturating_sub(1);
+    for (i, ns) in scopes.iter().map(read).enumerate() {
+        match declared(&ns) {
+            Some(true) => {
+                readings.push(ns);
+                break;
+            }
+            Some(false) => return None,
+            None if i < root && later(&ns) => return None,
+            None => {}
+        }
+    }
+    if readings.is_empty() {
+        readings.push(name.clone());
+    }
+    for ns in opens.iter().map(read) {
+        match declared(&ns) {
+            Some(true) => readings.push(ns),
+            Some(false) => return None,
+            None if later(&ns) => return None,
+            None => {}
+        }
+    }
+    Some(readings)
+}
+
+/// Past this many choices of a candidate per name, a lemma is kept without reading them.
+const CONE_TRIGGER_READINGS_CAP: usize = 256;
+
+/// Whether the last word of `text` is `word`: an `... in` prefix ends with `in`.
+fn cone_ends_with_word(text: &str, word: &str) -> bool {
+    text.split_whitespace().last() == Some(word)
+}
+
+/// Past this many open namespace readings in force at once, the cone audits the whole file.
+const CONE_OPEN_READINGS_CAP: usize = 4096;
+
+/// What an `... in` prefix does to an `open` in the command after it. Lean's `c in cmd` is
+/// `section c cmd end`, so that `open` ends with the section; `#guard_msgs in` and
+/// `#info_trees in` elaborate `cmd` where they stand, so it stays in force. Of a chain, the
+/// greatest kind holds; another prefix (a file's own `elab ".." " in " c:command`, say) may do
+/// either, and the file is then audited whole.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ConeInPrefix {
+    InPlace,
+    Unknown,
+    Section,
+}
+
+/// The kind of the `... in` prefix that starts at `words[at]`.
+fn cone_in_prefix_kind(words: &[&str], at: usize) -> ConeInPrefix {
+    match words[at] {
+        "open" | "set_option" | "attribute" | "include" | "omit" | "variable" | "universe" => {
+            ConeInPrefix::Section
+        }
+        "#" if matches!(words.get(at + 1), Some(&("guard_msgs" | "info_trees"))) => {
+            ConeInPrefix::InPlace
+        }
+        _ => ConeInPrefix::Unknown,
+    }
+}
+
 /// Identifiers (dotted, `«...»` kept whole) and symbol characters of `clean_text`, sans literals.
 /// Interpolations (`s!"{e}"`, nested too) are scanned as segments, each starting with `;`.
 fn cone_words(clean_text: &str) -> Vec<&str> {
@@ -3489,6 +3855,13 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         runtime_attachment: bool,
         prefixes: Vec<String>,
         local_opens: Vec<String>,
+        // The readings of the command's own `open ... in`s, which `local_opens` holds too.
+        own_opens: Vec<String>,
+        // Whether the declaration's own name is a namespace: `Some(true)` for a structure, class
+        // or inductive (`S.mk`), `Some(false)` for a `def` or a theorem, where Lean may add one
+        // (`f.match_1`, a theorem's `T.match_1` from a `match` in its statement), `None` for an
+        // `example`, which has no name.
+        namespace: Option<bool>,
         uncertain_prefixes: usize,
         protected_decl: bool,
         names: Vec<String>,
@@ -3500,9 +3873,29 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     let mut nodes: Vec<DeclNode> = Vec::new();
     let mut mutual_map: HashMap<usize, (&str, Vec<ConeTopSpan<'_>>, &str)> = HashMap::new();
     let mut scope_stack: Vec<splitter::ScopeFrame> = Vec::new();
-    let mut opens: Vec<(usize, String)> = Vec::new();
+    // (scope depth, namespace, whether it is Lean's reading of the `open`).
+    let mut opens: Vec<(usize, String, bool)> = Vec::new();
     let mut target_node_idx: Option<usize> = None;
     let mut target_top_idx: Option<usize> = None;
+    // Whether the file so far makes `ns` a namespace: `namespace ns` entered it, a declaration is
+    // named under it, or a structure is named it (`S.mk`, which `names` does not list); a `def`
+    // or a theorem named it may (`f.match_1`; a theorem's `T.match_1` only from its statement).
+    let mut entered: HashSet<String> = HashSet::new();
+    let declared = |nodes: &[DeclNode], entered: &HashSet<String>, ns: &str| {
+        let under = |n: &String| n.strip_prefix(ns).is_some_and(|r| r.starts_with('.'));
+        let named = |node: &DeclNode| node.names.iter().any(|n| n == ns);
+        let holds = |node: &DeclNode| {
+            node.names.iter().any(under) || (node.namespace == Some(true) && named(node))
+        };
+        if entered.contains(ns) || nodes.iter().any(holds) {
+            Some(true)
+        } else {
+            nodes
+                .iter()
+                .any(|n| n.namespace.is_some() && named(n))
+                .then_some(false)
+        }
+    };
     // The file's declaration names, read ahead: an open namespace reaches one only if named in
     // it or one level under it (Lean generates `K.mk.inj`, no deeper namespace). Any other
     // reading finds nothing and is left out; read under one another, `open A B C ..` would give
@@ -3540,7 +3933,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                               sub_idx: Option<usize>,
                               stack: &[splitter::ScopeFrame],
                               implicit: &(Vec<String>, bool),
-                              opens: &[(usize, String)],
+                              opens: &[(usize, String, bool)],
                               nodes: &mut Vec<DeclNode>,
                               target_node_idx: &mut Option<usize>,
                               target_top_idx: &mut Option<usize>| {
@@ -3713,14 +4106,20 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         });
         let namespace = splitter::qualified_decl_name("", stack);
         let scopes = cone_scope_prefixes(&namespace, &implicit.0);
+        // Lean's reading of each open namespace joins the lookups; the readings it may take
+        // instead (an import's) are lookups of the edges only, after the root.
+        let open_prefixes = |exact: bool| {
+            let opens = opens.iter().rev().filter(move |open| open.2 == exact);
+            opens.map(|(_, name, _)| format!("{name}."))
+        };
         let mut prefixes = scopes.clone();
-        prefixes.extend(opens.iter().rev().map(|(_, name)| format!("{name}.")));
+        prefixes.extend(open_prefixes(true));
+        let mut local_opens: Vec<String> = open_prefixes(false).collect();
         // `open N in e` inside the command opens `N` for `e` (`first | open Dirty in exact ux
         // true | exact ux`): every scope's and every open namespace's reading of `N` joins the
         // edges' lookups. Lean opens the names one by one, each read under those already open,
         // and a nested `open Dirty in open Inner in` reads `Inner` under `Dirty` too.
         let words = cone_words(sub_span.clean_text);
-        let mut local_opens = Vec::new();
         let mut this_open: Vec<String> = Vec::new();
         for (i, _) in words.iter().enumerate().filter(|(_, w)| **w == "open") {
             let (opened, in_at) = cone_open_clause(&words[i + 1..]);
@@ -3728,7 +4127,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 continue;
             }
             for name in opened {
-                let open = opens.iter().map(|(_, open)| open).chain(&this_open);
+                let open = opens.iter().map(|(_, open, _)| open).chain(&this_open);
                 let open: Vec<_> = open.map(|ns| format!("{ns}.")).collect();
                 let found = cone_open_readings(name, &scopes, &open, reaches);
                 local_opens.extend(found.iter().map(|ns| format!("{ns}.")));
@@ -3761,6 +4160,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             runtime_attachment,
             prefixes,
             local_opens,
+            own_opens: this_open.iter().map(|ns| format!("{ns}.")).collect(),
+            namespace: match kw {
+                "structure" | "class" | "inductive" | "coinductive" => Some(true),
+                "example" => None,
+                _ => Some(false),
+            },
             uncertain_prefixes: if implicit.1 { 0 } else { implicit.0.len() },
             protected_decl: attributes.iter().any(|t| t == "protected"),
             names,
@@ -3770,7 +4175,16 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         });
     };
 
+    // What the `... in` prefixes of the spans before do to this one (`ConeInPrefix`): through a
+    // chain of them, an `open` here ends with a section one of them opens.
+    let mut around = ConeInPrefix::InPlace;
+    // `open X in cmd` opens `X` for `cmd` only. When `cmd` is a later span, `X` waits in
+    // `pending` through further `... in` prefixes.
+    let mut pending: Vec<(usize, String, bool)> = Vec::new();
     for (top_idx, span) in spans.iter().enumerate() {
+        let visible: Vec<_> = opens.iter().chain(&pending).cloned().collect();
+        let carry = cone_ends_with_word(span.clean_text, "in");
+        let mut next_pending = if carry { pending.clone() } else { Vec::new() };
         if let Some((hdr, inner, ftr)) = cone_split_mutual_subspans(span) {
             let implicit = cone_mutual_implicit_namespace(&inner);
             for (s_idx, sub) in inner.iter().enumerate() {
@@ -3780,7 +4194,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     Some(s_idx),
                     &scope_stack,
                     &implicit,
-                    &opens,
+                    &visible,
                     &mut nodes,
                     &mut target_node_idx,
                     &mut target_top_idx,
@@ -3794,43 +4208,93 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 None,
                 &scope_stack,
                 &cone_decl_implicit_namespace(span.clean_text),
-                &opens,
+                &visible,
                 &mut nodes,
                 &mut target_node_idx,
                 &mut target_top_idx,
             );
             splitter::update_scope_stack_with_idx(&mut scope_stack, span.orig_text, top_idx);
-            opens.retain(|(depth, _)| *depth <= scope_stack.len());
-            if let Some(rest) = span.clean_text.trim_start().strip_prefix("open ") {
-                if !rest.starts_with("scoped ") {
-                    for name in rest.split_whitespace().take_while(|s| *s != "in") {
-                        if cone_take_leading_ident(name)
-                            .is_some_and(|(n, r)| n == name && r.is_empty())
-                        {
-                            let namespace = splitter::qualified_decl_name("", &scope_stack);
-                            let mut prefix = namespace.as_str();
-                            let resolved = loop {
-                                let candidate = if prefix.is_empty() {
-                                    splitter::canonicalize_lean_name(name)
-                                } else {
-                                    format!("{prefix}.{}", splitter::canonicalize_lean_name(name))
-                                };
-                                if prefix.is_empty()
-                                    || nodes.iter().any(|node| {
-                                        node.names
-                                            .iter()
-                                            .any(|n| n.starts_with(&format!("{candidate}.")))
-                                    })
-                                {
-                                    break candidate;
-                                }
-                                prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-                            };
-                            opens.push((scope_stack.len(), resolved));
+            opens.retain(|(depth, _, _)| *depth <= scope_stack.len());
+            // Entering `namespace A.B` makes `A` and `A.B` namespaces, empty or not.
+            let namespace = splitter::qualified_decl_name("", &scope_stack);
+            let ends = namespace.match_indices('.').map(|(end, _)| end);
+            for end in ends.chain([namespace.len()]).filter(|&end| end > 0) {
+                entered.insert(namespace[..end].to_string());
+            }
+            // `open` starts the command, or follows an `... in` whose span took its line in
+            // (`set_option .. in` does, and so does one on the same line).
+            let words = cone_words(span.clean_text);
+            let starts = |i: usize| words[i] == "open" && matches!(words[i - 1], ";" | "in");
+            let scopes = cone_scope_prefixes(&namespace, &[]);
+            // Each name is also read under the namespaces this command opened before it, in an
+            // earlier clause too; an entry is flagged when it is Lean's reading, which trigger
+            // matching takes.
+            let (mut this_exact, mut this_all) = (Vec::new(), Vec::new());
+            // Where each command of the span starts: the first, and each after an `in`.
+            let heads: Vec<usize> = (1..words.len())
+                .filter(|&i| matches!(words[i - 1], ";" | "in"))
+                .collect();
+            for at in (1..words.len()).filter(|&i| starts(i)) {
+                let (names, in_at) = cone_open_clause(&words[at + 1..]);
+                // In a span ending with `in`, each `open ... in` applies to the next command
+                // (`open A in open Nat in`); a command after an `in` in this span reads it as its
+                // own; and an `open X` the prefixes before it, on this span or those before,
+                // wrap in a section ends with it (Lean's `section open Op open X end`).
+                let prefixes = heads.iter().take_while(|&&h| h < at);
+                let kind = prefixes.fold(around, |k, &h| k.max(cone_in_prefix_kind(&words, h)));
+                let target = match (in_at, kind) {
+                    (None, ConeInPrefix::InPlace) => Some(&mut opens),
+                    (None, ConeInPrefix::Unknown) => return src.to_string(),
+                    (Some(_), _) if carry => Some(&mut next_pending),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    for name in names {
+                        if visible.len() + this_all.len() > CONE_OPEN_READINGS_CAP {
+                            return src.to_string();
                         }
+                        let under = |exact_only: bool, this: &[String]| -> Vec<String> {
+                            let open = visible.iter().filter(|open| open.2 || !exact_only);
+                            let open = open.map(|(_, open, _)| open).chain(this);
+                            open.map(|ns| format!("{ns}.")).collect()
+                        };
+                        let in_file = |ns: &str| declared(&nodes[..], &entered, ns);
+                        // A later declaration of the file is under `ns`, and no earlier one is
+                        // named `ns` (`in_file` answers for one first).
+                        let later = |ns: &str| {
+                            decl_prefixes.contains(ns)
+                                && !nodes.iter().any(|n| n.names.iter().any(|m| m == ns))
+                        };
+                        let exact_opens = under(true, &this_exact);
+                        let exact =
+                            cone_exact_open_readings(name, &scopes, &exact_opens, in_file, later);
+                        // Whether Lean added a namespace under a `def` or a theorem is not known
+                        // here.
+                        let Some(mut exact) = exact else {
+                            return src.to_string();
+                        };
+                        exact.retain(|ns| reaches(ns));
+                        let all = under(false, &this_all);
+                        let all = cone_open_readings(name, &scopes, &all, reaches);
+                        for ns in &all {
+                            target.push((scope_stack.len(), ns.clone(), exact.contains(ns)));
+                        }
+                        this_exact.extend(exact);
+                        this_all.extend(all);
                     }
                 }
             }
+        }
+        pending = next_pending;
+        around = if carry {
+            let words = cone_words(span.clean_text);
+            let heads = (1..words.len()).filter(|&i| matches!(words[i - 1], ";" | "in"));
+            heads.fold(around, |k, h| k.max(cone_in_prefix_kind(&words, h)))
+        } else {
+            ConeInPrefix::InPlace
+        };
+        if opens.len() + pending.len() > CONE_OPEN_READINGS_CAP {
+            return src.to_string();
         }
     }
 
@@ -3845,15 +4309,25 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             name_to_nodes.entry(nm.clone()).or_default().push(idx);
         }
     }
-    // `edges` reads a dependency the cone must keep, so it also takes the command's own
-    // `open ... in`s. Trigger matching keeps the narrower reading.
-    let resolve_with = |node: &DeclNode, dep: &str, edges: bool| -> Vec<usize> {
+    // Lean looks a name up at the root and in the opened namespaces as one candidate set, and
+    // takes the candidate that fits (two that fit are an ambiguity error): `union` reads past a
+    // root hit. `edges` reads a dependency the cone must keep, so it also takes every reading of
+    // the opens, the command's own `open ... in`s included. Trigger matching takes Lean's readings
+    // of the opens, and the command's own `open ... in`s.
+    let resolve_with = |node: &DeclNode, dep: &str, edges: bool, union: bool| -> Vec<usize> {
         let rooted = dep.strip_prefix("_root_.");
         let atomic = splitter::split_lean_name_components(dep).len() == 1;
         let mut opened = Vec::new();
         let mut in_opens = false;
-        let local: &[String] = if edges { &node.local_opens } else { &[] };
+        let local: &[String] = if edges {
+            &node.local_opens
+        } else if union {
+            &node.own_opens
+        } else {
+            &[]
+        };
         for (p_idx, prefix) in node.prefixes.iter().chain(local).enumerate() {
+            in_opens |= union && prefix.is_empty();
             let key = rooted
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{prefix}{dep}"));
@@ -3879,7 +4353,10 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
         opened
     };
-    let resolve = |node: &DeclNode, dep: &str| resolve_with(node, dep, false);
+    // An attribute's target and an alias's right-hand side stop at the root's hit; what a lemma
+    // or an instance is about is read over every candidate.
+    let resolve = |node: &DeclNode, dep: &str| resolve_with(node, dep, false, false);
+    let resolve_trigger = |node: &DeclNode, dep: &str| resolve_with(node, dep, false, true);
     let mut out_param_classes: Vec<_> = nodes.iter().map(|node| node.out_param_class).collect();
     let mut transparent_aliases: Vec<_> = nodes.iter().map(|node| node.transparent_alias).collect();
     for node in &nodes {
@@ -3890,7 +4367,8 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             }
         }
     }
-    let trigger_references = |source: &DeclNode, policy: &DeclNode| -> Vec<usize> {
+    // The candidates of each name in what `source` is about, under `policy`'s attributes.
+    let trigger_references = |source: &DeclNode, policy: &DeclNode| -> Vec<Vec<usize>> {
         if !source.has_explicit_type {
             return Vec::new();
         }
@@ -3902,7 +4380,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 .split_once(".{")
                 .map(|(b, _)| b)
                 .unwrap_or(head_raw);
-            resolve(source, head_base)
+            resolve_trigger(source, head_base)
                 .iter()
                 .any(|&i| out_param_classes[i])
         });
@@ -3915,7 +4393,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         cone_extract_ident_tokens(trigger)
             .iter()
             .filter(|t| source.result_type_deps.contains(t))
-            .flat_map(|t| resolve(source, t))
+            .map(|t| resolve_trigger(source, t))
             .collect()
     };
     let expand_aliases = |references: Vec<usize>| {
@@ -3954,12 +4432,37 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
         expanded
     };
+    // A lemma is about one candidate of each name, the one Lean's elaboration picks by type, so
+    // it may apply in the cone when, for one choice of a candidate per name, its references are
+    // all relevant. Past `CONE_TRIGGER_READINGS_CAP` choices it is kept.
+    let some_reading_relevant = |mut choices: Vec<Vec<usize>>, relevant: &[bool]| {
+        choices.retain(|c| !c.is_empty());
+        choices.sort_unstable();
+        choices.dedup();
+        let readings = choices.iter().try_fold(1usize, |n, c| {
+            n.checked_mul(c.len())
+                .filter(|&n| n <= CONE_TRIGGER_READINGS_CAP)
+        });
+        let Some(readings) = readings else {
+            return true;
+        };
+        (0..readings).any(|mut k| {
+            let reading = choices.iter().map(|c| {
+                let i = c[k % c.len()];
+                k /= c.len();
+                i
+            });
+            expand_aliases(reading.collect())
+                .iter()
+                .all(|&r| relevant[r])
+        })
+    };
     let dependencies: Vec<Vec<usize>> = nodes
         .iter()
         .map(|node| {
             node.deps
                 .iter()
-                .flat_map(|dep| resolve_with(node, dep, true))
+                .flat_map(|dep| resolve_with(node, dep, true, true))
                 .collect()
         })
         .collect();
@@ -3987,23 +4490,22 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                         let resolved = resolve(node, t);
                         resolved.is_empty()
                             || resolved.into_iter().any(|i| {
-                                expand_aliases(trigger_references(&nodes[i], node))
-                                    .iter()
-                                    .all(|&r| relevant[r])
+                                let choices = trigger_references(&nodes[i], node);
+                                some_reading_relevant(choices, &relevant)
                             })
                     })
             } else {
-                let references = if node.instance {
+                let choices = if node.instance {
                     trigger_references(node, node)
                 } else if !node.has_explicit_type {
                     Vec::new()
                 } else {
                     node.triggers
                         .iter()
-                        .flat_map(|t| resolve(node, t))
+                        .map(|t| resolve_trigger(node, t))
                         .collect()
                 };
-                expand_aliases(references).iter().all(|&i| relevant[i])
+                some_reading_relevant(choices, &relevant)
             };
             if matches_relevant {
                 additions.push(idx);
