@@ -79,6 +79,14 @@ fn read_worktree_trace(root: &File, path: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn verify_worktree_output_fd(root_fd: &File, root: &Path, out: &BlobEntry) -> Result<()> {
+    let ok = open_rel_parent_dir_nofollow(root_fd, &out.rel_path, false)
+        .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
+        .is_ok_and(|(mut f, m)| m.len() == out.size_bytes && verify_fd_digest(&mut f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok());
+    anyhow::ensure!(ok, "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first", root.join(&out.rel_path).display());
+    Ok(())
+}
+
 /// Reuse verified outputs without touching the worktree or the CAS. Validate the
 /// entire manifest before accepting a cache hit; an opt-out must not hide stale
 /// or missing artifacts behind a successful no-op restoration.
@@ -92,10 +100,7 @@ pub(crate) fn reuse_worktree_outputs(worktree_root: &Path, outputs: &[BlobEntry]
             Some(fd) => fd,
             None => root_fd.insert(open_dir_fd(&worktree_root.canonicalize().unwrap_or_else(|_| worktree_root.to_path_buf()), true)?),
         };
-        let ok = open_rel_parent_dir_nofollow(rfd, &out.rel_path, false)
-            .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
-            .is_ok_and(|(mut f, m)| m.len() == out.size_bytes && verify_fd_digest(&mut f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok());
-        anyhow::ensure!(ok, "Worktree opt-out prevents restoring `{}` from CAS; build with Lake first", worktree_root.join(&out.rel_path).display());
+        verify_worktree_output_fd(rfd, worktree_root, out)?;
     }
     Ok(0)
 }
@@ -3850,14 +3855,19 @@ impl TurboStore {
                     || s.dev() != dm.dev())
             } else { false }
         };
-        let mut reqs = Vec::with_capacity(outputs.len());
-        let mut existing = Vec::new();
+        let sub_opted_out = |p: &Path| crate::lake_build::worktree_auto_link_disabled(p.ancestors().find(|a| a.is_dir()).unwrap_or(&canon_root));
+        let (mut reqs, mut existing, mut opted_out) = (Vec::with_capacity(outputs.len()), Vec::new(), Vec::new());
+        // Stat signatures of destinations whose digest the plan verified, when old enough to trust.
+        let plan_started_ns = crate::zygote::wall_clock_ns();
+        let mut verified_sigs: std::collections::HashMap<&str, crate::zygote::OleanFileStatSig> =
+            std::collections::HashMap::new();
         let mut out_by_dest: std::collections::HashMap<&str, (&BlobEntry, PathBuf, bool, bool)> =
             std::collections::HashMap::with_capacity(outputs.len());
         for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
             let safe = is_safe_rel_path(&out.rel_path);
             let rel_p = Path::new(&out.rel_path);
             let dst = if safe { canon_root.join(rel_p) } else { PathBuf::new() };
+            if safe && sub_opted_out(dst.parent().unwrap_or(&canon_root)) { opted_out.push(out); continue; }
             let is_exe_bin = safe && (matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
                 || is_lake_build_bin_executable_path(rel_p));
             let dst_in_lake_build = safe && is_detached_worktree_rel_path(rel_p, is_exe_bin);
@@ -3886,6 +3896,10 @@ impl TurboStore {
                         cached_or_fd_digest(&dst, &mut dst_f, &dm, out.size_bytes)
                     }
                 } else { None };
+                let sig = crate::zygote::OleanFileStatSig::from_meta(&dm);
+                if verified_digest.is_some() && crate::module_builder::olean_stat_sig_trusted_at(&sig, plan_started_ns) {
+                    verified_sigs.insert(out.rel_path.as_str(), sig);
+                }
                 existing.push(ExistingArtifact {
                     dest: out.rel_path.clone(), size_bytes: dm.len(), verified_digest, policy_compatible,
                 });
@@ -3893,6 +3907,7 @@ impl TurboStore {
             out_by_dest.insert(out.rel_path.as_str(), (out, dst, is_exe_bin, dst_in_lake_build));
         }
         let plan = propose_verified_plan(&HardlinkAndSkipVerifiedPlanner, &reqs, &existing)?;
+        for out in opted_out { verify_worktree_output_fd(&root_fd, &canon_root, out)?; }
 
         #[cfg(test)]
         if let Some(hook) = BEFORE_MATERIALIZE_PLAN_EXEC_HOOK.with(|h| h.borrow().clone()) {
@@ -3902,7 +3917,26 @@ impl TurboStore {
         check_root_identity(&canon_root, &pinned)?;
         let mut linked = 0usize;
         let mut db_updates: Vec<(&str, &str, &'static str)> = Vec::new();
+        // An output the plan verified and whose stat signature has not changed since is skipped
+        // without reading, decompressing or re-hashing the CAS blob or the file (#792).
+        let unchanged_since_plan = |op: &crate::materialize_plan::MaterializeOp| -> Option<(&BlobEntry, bool)> {
+            let &(out, _, is_exe_bin, dst_in_lake_build) = out_by_dest.get(op.dest.as_str())?;
+            let sig = verified_sigs.get(op.dest.as_str()).filter(|_| op.mode == MaterializeMode::SkipExistingVerified)?;
+            let src_meta = open_regular_nofollow(&self.blob_path(&op.source_digest)).ok().map(|(_, m)| m);
+            let (pdir, leaf) = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false).ok()?;
+            let (_, dm) = open_regular_at_nofollow(pdir.as_raw_fd(), &leaf).ok()?;
+            (crate::zygote::OleanFileStatSig::from_meta(&dm) == *sig
+                && dest_policy_ok(dst_in_lake_build, is_exe_bin, &out.blob_hash, src_meta.as_ref(), &dm))
+                .then_some((out, dst_in_lake_build))
+        };
         for op in &plan {
+            if let Some((out, dst_in_lake_build)) = unchanged_since_plan(op) {
+                if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
+                    db_updates.push((&out.rel_path, &out.blob_hash, if dst_in_lake_build { "copy" } else { "hardlink" }));
+                }
+                linked += 1;
+                continue;
+            }
             let &(out, ref dst, is_exe_bin, dst_in_lake_build) = out_by_dest
                 .get(op.dest.as_str()).ok_or_else(|| anyhow::anyhow!("Validated op `{}` missing", op.dest))?;
             let src = self.ensure_blob_uncompressed_with_promote(
@@ -3946,6 +3980,7 @@ impl TurboStore {
             .collect();
         for out in outputs {
             let Some((prefix, rel_no_ext)) = trace_module(&out.rel_path) else { continue };
+            if sub_opted_out(&canon_root.join(prefix)) { continue; }
             let unlink_rel = |rel: &str| {
                 ignore_missing(open_rel_parent_dir_nofollow(&root_fd, rel, false)
                     .and_then(|(dir, leaf)| unlinkat_in_dir(&dir, &leaf)))
@@ -8099,6 +8134,51 @@ mod tests {
                 && fs::read(&olean_dst)? == b"olean_payload_1"
                 && fs::read(&cas_path)? == b"olean_payload_1"
         );
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn materialize_skips_verified_unchanged_outputs_without_reading_cas() -> Result<()> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_materialize_skip_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let (cache_dir, wt_dir) = (tmp_dir.join("cache"), tmp_dir.join("worktree"));
+        fs::create_dir_all(&wt_dir)?;
+        let mut store = TurboStore::open(Some(&cache_dir))?;
+        let item = |body: &[u8], kind: &str, rel: &str| {
+            (String::new(), body.to_vec(), kind.to_string(), rel.to_string(), body.len() as u64)
+        };
+        let entries = store.batch_store_immutable_blobs(
+            &[
+                item(b"olean_payload_1", "olean", ".lake/build/lib/lean/Demo.olean"),
+                item(b"ilean_payload_1", "ilean", ".lake/build/lib/lean/Demo.ilean"),
+            ],
+            "trusted",
+            0,
+        )?;
+        assert_eq!(store.materialize_into_worktree(&wt_dir, "DemoProj", &entries)?, 2);
+        let olean_dst = wt_dir.join(".lake/build/lib/lean/Demo.olean");
+        let stat = |p: &Path| fs::symlink_metadata(p).map(|m| (m.ino(), m.mtime_nsec(), m.ctime_nsec()));
+        let before = (stat(&olean_dst)?, stat(&wt_dir.join(".lake/build/lib/lean/Demo.ilean"))?);
+        // Past the stat trust window, unchanged outputs are skipped on their stat signature: the
+        // CAS blobs are not even opened for reading (they are moved away here).
+        std::thread::sleep(std::time::Duration::from_millis(2_200));
+        let blobs: Vec<PathBuf> = entries.iter().map(|e| store.blob_path(&e.blob_hash)).collect();
+        for b in &blobs {
+            fs::rename(b, b.with_extension("away"))?;
+        }
+        assert_eq!(store.materialize_into_worktree(&wt_dir, "DemoProj", &entries)?, 2);
+        assert_eq!((stat(&olean_dst)?, stat(&wt_dir.join(".lake/build/lib/lean/Demo.ilean"))?), before);
+        for b in &blobs {
+            fs::rename(b.with_extension("away"), b)?;
+        }
+        // A same-size in-place edit changes the stat signature, so the output is restored.
+        fs::write(&olean_dst, b"olean_payload_2")?;
+        assert_eq!(store.materialize_into_worktree(&wt_dir, "DemoProj", &entries)?, 2);
+        assert_eq!(fs::read(&olean_dst)?, b"olean_payload_1");
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
     }

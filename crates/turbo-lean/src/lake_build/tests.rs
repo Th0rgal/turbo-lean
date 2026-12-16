@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5802,8 +5802,11 @@ lean_lib «PrintAxioms» where
             assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
             assert_eq!(run_flat(&mut fstore, vec!["tool_b".into()], "tool_b")?, "B:40");
             fs::write(froot.join("out/Main.bc"), b"stale")?;
+            fs::write(fdep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            fs::write(fdep.join(".lake/build/FDep.bc"), b"keep")?;
             assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
-            assert!(!froot.join("out/Main.bc").exists());
+            assert!(!froot.join("out/Main.bc").exists() && fdep.join(".lake/build/FDep.bc").exists());
+            for f in ["turbo-lean.toml", ".lake/build/FDep.bc"] { fs::remove_file(fdep.join(f))?; }
             use std::os::unix::fs::PermissionsExt;
             let detached_rels = ["out/FApp.olean", "out/FApp.ilean", "out/bin/tool_a", ".lake/packages/Dep/.lake/build/c/shim.o", ".lake/packages/Dep/.lake/build/lib/libshim.a", ".lake/packages/Dep/.lake/build/FDep.c", ".lake/packages/Dep/.lake/build/FDep.c.hash"];
             for rp in detached_rels {
@@ -5857,11 +5860,186 @@ lean_lib «PrintAxioms» where
             let _ = std::env::set_current_dir(&prev_cwd);
             rel_res?;
 
+            let (droot, ddep) = (base.join("def_app"), base.join("def_app/.lake/packages/Dep"));
+            fs::create_dir_all(&ddep)?;
+            for (p, s) in [(droot.join("lean-toolchain"), format!("{tc}\n")), (droot.join("lakefile.toml"), "name = \"def_app\"\ndefaultTargets = [\"tool\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n".into()), (droot.join("lake-manifest.json"), "{\"name\":\"def_app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}]}\n".into()), (ddep.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"DDep\"]\n[[lean_lib]]\nname = \"DDep\"\n".into()), (ddep.join("DDep.lean"), "def ddepV : Nat := 40\n".into()), (droot.join("Main.lean"), "import DDep\ndef main : IO Unit := IO.println s!\"{ddepV + 2}\"\n".into())] { fs::write(p, s)?; }
+            let mut dstore = TurboStore::open(Some(&base.join("dstore")))?;
+            let run_def = |s: &mut TurboStore| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, vec!["tool".into()], droot.clone(), "trusted".into(), 1, false, None, false)?;
+                Ok(String::from_utf8(Command::new(droot.join(".lake/build/bin/tool")).output()?.stdout)?.trim().to_string())
+            };
+            assert!(Command::new("lake").args(["build", "tool"]).current_dir(&droot).output()?.status.success());
+            fs::remove_dir_all(droot.join(".lake/build"))?;
+            let (d_olean, d_bc, r_bc) = (ddep.join(".lake/build/lib/lean/DDep.olean"), ddep.join(".lake/build/ir/DDep.bc"), droot.join(".lake/build/ir/Main.bc"));
+            assert!(fs::metadata(&d_olean)?.nlink() == 1 && (fs::metadata(&d_olean)?.permissions().mode() & 0o200) != 0);
+            fs::write(ddep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            fs::write(&d_bc, b"keep-ir-bc")?;
+            let set_ddep_ro = |ro: bool| -> Result<()> {
+                let mut dirs: Vec<_> = WalkDir::new(&ddep).into_iter().flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
+                if ro { dirs.reverse(); }
+                for d in dirs { fs::set_permissions(&d, fs::Permissions::from_mode(if ro { 0o555 } else { 0o755 }))?; }
+                Ok(())
+            };
+            set_ddep_ro(true)?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            fs::write(&r_bc, b"prune-root-bc")?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            assert!(!r_bc.exists() && fs::read(&d_bc)? == b"keep-ir-bc" && fs::metadata(&d_olean)?.nlink() == 1 && (fs::metadata(&d_olean)?.permissions().mode() & 0o200) != 0);
+            set_ddep_ro(false)?;
+            fs::remove_file(ddep.join("turbo-lean.toml"))?;
+            assert!(dedup_worktree_packages(&dstore, &droot)?["files_hardlinked"].as_u64().unwrap_or(0) >= 1 && fs::metadata(&d_olean)?.nlink() >= 2);
+            fs::write(ddep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            set_ddep_ro(true)?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            fs::write(droot.join("Main.lean"), "import DDep\ndef main : IO Unit := IO.println s!\"{ddepV + 5}\"\n")?;
+            assert_eq!(run_def(&mut dstore)?, "45");
+            assert!(fs::read(&d_bc)? == b"keep-ir-bc" && fs::metadata(&d_olean)?.nlink() >= 2 && (fs::metadata(&d_olean)?.permissions().mode() & 0o777) == 0o444);
+            set_ddep_ro(false)?;
+
             Ok(())
         })();
+        for e in WalkDir::new(&base).into_iter().flatten().filter(|e| e.file_type().is_dir()) {
+            let _ = fs::set_permissions(e.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755));
+        }
         let _ = fs::remove_dir_all(&base);
         res
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_objects_follow_selected_exes_not_module_attribution() -> Result<()> {
+        use crate::module_builder::{resolve_project_config, resolve_requested_exe_link_targets};
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::symlink;
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("exe-membership-{}-{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(tmp.join("App"))?;
+        let root = tmp.canonicalize()?;
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\", \"alpha\"]\nirDir = \"gen space\"\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n[[lean_exe]]\nname = \"alpha\"\nroot = \"App.Main\"\n[[lean_exe]]\nname = \"beta\"\nroot = \"MainB\"\nsupportInterpreter = true\n"), ("App/Helper.lean", "def answer : Nat := 7\n"), ("App/Main.lean", "import App.Helper\ndef main : IO Unit := IO.println answer\n"), ("MainB.lean", "def main : IO Unit := IO.println 9\n")] {
+            fs::write(root.join(p), s)?;
+        }
+        assert!(Command::new("lake").current_dir(&root).args(["build", "alpha", "beta"]).output()?.status.success());
+        let cfg = resolve_project_config(&root)?;
+        let collect = |raw: &str| -> Result<BTreeSet<PathBuf>> {
+            let targets: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            let mut files = BTreeSet::new();
+            for exe in resolve_requested_exe_link_targets(&cfg, &targets).0 { files.extend(linked_executable_paths(&cfg, &exe)?.context("local only")?); }
+            Ok(files)
+        };
+        let (ir, alpha) = (root.join(".lake/build/gen space"), collect("alpha")?);
+        assert_eq!(alpha.len(), 10);
+        for name in ["App/Main", "App/Helper"] { for sfx in ["", ".hash", ".trace"] { assert!(alpha.contains(&ir.join(format!("{name}.c.o.export{sfx}")))); } }
+        for raw in ["App alpha", "alpha App", "@", "@app", "alpha +MainB", "alpha MainB.lean"] { assert_eq!(collect(raw)?, alpha, "{raw}"); }
+        assert_eq!(collect("alpha beta")?.len(), 17);
+        let (beta_tr, bytes) = (root.join(".lake/build/bin/beta.trace"), fs::read(root.join(".lake/build/bin/beta.trace"))?);
+        let mut beta: serde_json::Value = serde_json::from_slice(&bytes)?;
+        beta["inputs"][1][1] = serde_json::json!("00000000000006bb");
+        fs::write(&beta_tr, serde_json::to_vec(&beta)?)?; assert_eq!(collect("beta").unwrap_err().to_string(), "local only");
+        fs::write(&beta_tr, bytes)?;
+        let (obj, obj_saved, obj_tr) = (ir.join("App/Main.c.o.export"), ir.join("saved.o"), ir.join("App/Main.c.o.export.trace"));
+        fs::rename(&obj, &obj_saved)?;
+        let orig_obj = fs::read(&obj_tr)?;
+        let mut fetched: serde_json::Value = serde_json::from_slice(&orig_obj)?;
+        fetched["synthetic"] = serde_json::json!(true); fetched["inputs"] = serde_json::json!([]);
+        fs::write(&obj_tr, serde_json::to_vec(&fetched)?)?; assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&obj_tr, orig_obj)?; symlink(&obj_saved, &obj)?;
+        assert!(collect("alpha").unwrap_err().to_string().contains("ambiguous"));
+        fs::remove_file(&obj)?; fs::rename(obj_saved, &obj)?;
+        let (hash, saved) = (ir.join("App/Main.c.o.export.hash"), ir.join("saved"));
+        fs::rename(&hash, &saved)?; assert!(collect("alpha").is_err());
+        symlink(&saved, &hash)?; assert!(collect("alpha").is_err());
+        fs::remove_file(&hash)?; fs::rename(saved, &hash)?;
+        let (rsp, trace) = (root.join(".lake/build/bin/alpha.rsp"), root.join(".lake/build/bin/alpha.trace"));
+        let orig = fs::read(&trace)?;
+        let mut meta: serde_json::Value = serde_json::from_slice(&orig)?;
+        meta["inputs"][0][1][1][1] = serde_json::json!([["libextra.so", "abc"]]);
+        fs::write(&trace, serde_json::to_vec(&meta)?)?; assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&trace, orig)?;
+        fs::write(&rsp, fs::read_to_string(&rsp)?.replace("App/Main.c.o.export", "MainB.c.o.export"))?;
+        assert!(collect("alpha").is_err());
+        fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+#[test]
+fn module_proof_only_edit_prunes_impact_and_rewrites_no_dependent_outputs() -> Result<()> {
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "turbo_module_cutoff_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Cut"))?;
+    fs::write(proj.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"cut\"\n[[lean_lib]]\nname = \"Cut\"\nglobs = [\"Cut.+\"]\n",
+    )?;
+    // An autoParam binder (`:= by rfl`) made the proof count as part of the public signature.
+    let a_v1 = "module\npublic theorem a_ext (n : Nat) (h : n = n := by rfl) : n + 0 = n := by\n  exact Nat.add_zero n\n@[expose] public def pubVal : Nat := 1\n";
+    fs::write(proj.join("Cut/A.lean"), a_v1)?;
+    fs::write(proj.join("Cut/B.lean"), "module\npublic import Cut.A\npublic theorem b_thm (n : Nat) : n + 0 = n := a_ext n\n")?;
+    fs::write(proj.join("Cut/C.lean"), "module\nimport Cut.B\npublic theorem c_thm (n : Nat) : n + 0 = n := b_thm n\n")?;
+    let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&proj)? else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+        std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+    }
+    for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init"]] {
+        anyhow::ensure!(Command::new(&git_bin).current_dir(&proj).args(args).status()?.success());
+    }
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let mut build = || {
+        crate::module_builder::build_project_modules_native_with_audit(
+            &mut store, &proj, &[], "local_unaudited", 1, false, true, None, false,
+        )
+    };
+    assert_eq!(build()?.modules_compiled, 3);
+    // (inode, mtime) of every `.lake/build` file of the dependents `Cut.B` and `Cut.C`.
+    let dependent_outputs = || -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
+        WalkDir::new(proj.join(".lake/build"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().iter().any(|c| c == "Cut")
+                && e.file_name().to_str().is_some_and(|n| n.starts_with("B.") || n.starts_with("C.")))
+            .map(|e| {
+                let m = e.metadata().expect("stat");
+                (e.path().to_path_buf(), (std::os::unix::fs::MetadataExt::ino(&m), m.modified().expect("mtime")))
+            })
+            .collect()
+    };
+    let before = dependent_outputs();
+    assert!(before.len() >= 4, "{before:?}");
+
+    // The autoParam tactic itself is part of the statement.
+    let pub_sig = |s: &str| crate::splitter::extract_public_signature(s).public_signature_digest;
+    assert_ne!(pub_sig(a_v1), pub_sig(&a_v1.replace("by rfl)", "by simp)")));
+    let proof_edit = a_v1.replace(":= by\n", ":= by\n  have _probe : True := trivial\n");
+    fs::write(proj.join("Cut/A.lean"), &proof_edit)?;
+    let rep = compute_changed_from_impact_report("HEAD".to_string(), Some(proj.clone()))?;
+    assert!(!rep.full_project_invalidated);
+    assert_eq!(rep.affected_modules, vec!["Cut.A".to_string()], "{rep:?}");
+    assert!(rep.transitive_dependents.is_empty(), "{rep:?}");
+    assert!(!rep.file_reports[0].public_signature_changed, "{:?}", rep.file_reports[0]);
+    let rebuilt = build()?;
+    // `Cut.B` / `Cut.C` keep their action keys and are CAS hits whose outputs already match.
+    assert_eq!(rebuilt.compiled_modules, vec!["Cut.A".to_string()], "{rebuilt:?}");
+    assert_eq!(dependent_outputs(), before, "dependents' outputs were rewritten");
+
+    // A public edit (an `@[expose]` body) still invalidates the dependents.
+    fs::write(proj.join("Cut/A.lean"), proof_edit.replace("pubVal : Nat := 1", "pubVal : Nat := 2"))?;
+    let rep = compute_changed_from_impact_report("HEAD".to_string(), Some(proj.clone()))?;
+    assert!(rep.file_reports[0].public_signature_changed, "{:?}", rep.file_reports[0]);
+    assert!(rep.affected_modules.contains(&"Cut.B".to_string()), "{rep:?}");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
 
     /// With every thread spawn refused (here `RLIMIT_NPROC`, set in a child process so no other
     /// test shares the limit), `par_map_indexed` still returns every item in order, all computed on

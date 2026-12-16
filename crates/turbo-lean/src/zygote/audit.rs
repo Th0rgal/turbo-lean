@@ -316,16 +316,11 @@ pub(crate) fn materialize_bound_audit_closure(
     let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
         .then_some(cfg.toolchain_lib_lean.as_path());
     let csv = mod_names.join(",");
-    let mut snap = ClosureSnapshot::take(&csv, lean_path_env, tc_opt);
-    snap.materialize(tc_opt);
-    if let Some(msg) = snap.materialize_error.take() {
-        return Err(ClosureLowDisk(msg).into());
-    }
-    anyhow::ensure!(
-        snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
-        "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
-    );
-    Ok(snap)
+    bind_audit_closure(|| {
+        let mut snap = ClosureSnapshot::take(&csv, lean_path_env, tc_opt);
+        snap.materialize(tc_opt);
+        snap
+    })
 }
 
 /// Epoch-incremental variant of `materialize_bound_audit_closure`: reuses epoch-verified live
@@ -339,16 +334,43 @@ pub(crate) fn materialize_bound_audit_closure_in_epoch(
     let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
         .then_some(cfg.toolchain_lib_lean.as_path());
     let csv = mod_names.join(",");
-    let mut snap = ClosureSnapshot::take_with_epoch(&csv, lean_path_env, tc_opt, epoch);
-    snap.materialize_with_epoch(tc_opt, epoch);
-    if let Some(msg) = snap.materialize_error.take() {
-        return Err(ClosureLowDisk(msg).into());
+    bind_audit_closure(|| {
+        let mut snap = ClosureSnapshot::take_with_epoch(&csv, lean_path_env, tc_opt, epoch);
+        snap.materialize_with_epoch(tc_opt, epoch);
+        snap
+    })
+}
+
+/// Retries of a closure bind that observed a concurrent change (#711: a late artifact write
+/// that settles on re-run). Incomplete closures and I/O errors are not retried.
+const AUDIT_CLOSURE_BIND_RETRIES: usize = 1;
+
+/// Take and materialize a snapshot via `attempt` until it is `Bound`, retrying a `Changed`
+/// binding at most `AUDIT_CLOSURE_BIND_RETRIES` times; otherwise fail closed naming the cause.
+pub(super) fn bind_audit_closure(
+    mut attempt: impl FnMut() -> ClosureSnapshot,
+) -> Result<ClosureSnapshot> {
+    let mut tries = 0;
+    loop {
+        let mut snap = attempt();
+        if let Some(msg) = snap.materialize_error.take() {
+            return Err(ClosureLowDisk(msg).into());
+        }
+        let binding = snap.binding();
+        if snap.materialized.is_some() && binding == ClosureBinding::Bound {
+            return Ok(snap);
+        }
+        let detail = snap.bind_failure_detail(binding);
+        if binding != ClosureBinding::Changed || tries == AUDIT_CLOSURE_BIND_RETRIES {
+            anyhow::bail!(
+                "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases after {} attempt(s): {detail}: fail-closed",
+                tries + 1
+            );
+        }
+        tries += 1;
+        eprintln!("[turbo-lean] audit closure bind changed ({detail}); retry {tries}/{AUDIT_CLOSURE_BIND_RETRIES}");
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    anyhow::ensure!(
-        snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
-        "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
-    );
-    Ok(snap)
 }
 
 pub(crate) fn ensure_bound_audit_closure(
