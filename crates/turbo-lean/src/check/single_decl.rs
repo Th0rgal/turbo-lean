@@ -1504,6 +1504,102 @@ theorem good : Witness.value = 7 := rfl
         assert_cone_agrees_with_lean("cone_taint", &cases)
     }
 
+    /// #848 notes, case 3: Lean wraps a `mutual` block in its members' common namespace, `A`
+    /// here; pruned to `A.B.user`, the block's namespace becomes `A.B` and `helper` would be
+    /// `A.B.helper`. The siblings stay whenever pruning would narrow the namespace.
+    #[test]
+    fn test_cone_mutual_pruning_keeps_the_block_namespace() -> Result<()> {
+        let file = |outer: &str, helpers: &str, user: &str, other: &str| {
+            let (open, close) = if outer.is_empty() {
+                (String::new(), String::new())
+            } else {
+                (format!("namespace {outer}\n"), format!("end {outer}\n"))
+            };
+            format!(
+                "{open}namespace A\n{helpers}end A\nmutual\ntheorem A.B.user : True := {user}\n\
+                 theorem A.C.other : True := {other}\nend\n{close}"
+            )
+        };
+        let nat = "theorem helper : True := trivial\ndef B.helper : Nat := 0\n";
+        let two_refs = "(fun (_ : Nat) => helper) B.helper";
+        // `open Nat in mutual` leaves the members as commands of their own.
+        let in_mutual = file(
+            "",
+            "theorem helper : True := sorry\ntheorem B.helper : True := trivial\n",
+            "helper",
+            "trivial",
+        );
+        let in_mutual = swap(&in_mutual, "end A\nmutual\n", "end A\nopen Nat in mutual\n");
+        let cases = [
+            (
+                format!("{in_mutual}theorem target : True := A.B.user\n"),
+                "target",
+                true,
+            ),
+            (file("", nat, two_refs, "trivial"), "A.B.user", false),
+            (file("ChC", nat, two_refs, "trivial"), "ChC.A.B.user", false),
+            (file("", nat, "helper", "trivial"), "A.B.user", false),
+            (
+                file(
+                    "",
+                    "theorem helper : True := trivial\ntheorem B.helper : True := sorry\n",
+                    "helper",
+                    "trivial",
+                ),
+                "A.B.user",
+                false,
+            ),
+            (
+                file(
+                    "",
+                    "theorem helper : True := sorry\ndef B.helper : Nat := 0\n",
+                    two_refs,
+                    "trivial",
+                ),
+                "A.B.user",
+                true,
+            ),
+            // In `A.B`, `val` would be the projection `A.B.val`, a name the file never writes.
+            (
+                file(
+                    "",
+                    "theorem val : True := trivial\nstructure B where\n  val : Nat\n",
+                    "(fun (_ : A.B) => val) ⟨0⟩",
+                    "trivial",
+                ),
+                "A.B.user",
+                false,
+            ),
+            // In `Nat.le`, `step` would be the imported `Nat.le.step`, which the file never names:
+            // it does not fit `True` (a clean file refused), and it fits `step Nat.le.refl`, which
+            // Lean rejects.
+            (
+                "theorem Nat.step : True := trivial\nmutual\ntheorem Nat.le.user : True := step\n\
+                 theorem Nat.other : True := trivial\nend\ntheorem target : True := Nat.le.user\n"
+                    .to_string(),
+                "target",
+                false,
+            ),
+            (
+                "theorem Nat.step : True := trivial\nmutual\n\
+                 theorem Nat.le.user : (0 : Nat) ≤ 0 + 1 := step Nat.le.refl\n\
+                 theorem Nat.other : True := trivial\nend\n\
+                 theorem target : (0 : Nat) ≤ 0 + 1 := Nat.le.user\n"
+                    .to_string(),
+                "target",
+                true,
+            ),
+        ];
+        assert_cone_agrees_with_lean("cone_mutual_namespace", &cases)?;
+        // The cost: pruning the sorry'd `A.C.other` would narrow the namespace, so it stays and
+        // the cone refuses `A.B.user`, which Lean verifies.
+        let costly = file("", nat, "helper", "sorry");
+        let split = split_lean_source(&costly, &[]);
+        let idx = splitter::find_decl_shard_index(&split.shards, "A.B.user")?.context("user")?;
+        assert!(audited_cone_source(&costly, &split.shards[idx]).is_err());
+        Ok(())
+    }
+
     /// #790: a dotted declaration's body resolves short names in its implicit namespace first.
     #[test]
     fn test_cone_dotted_decl_implicit_namespace() -> Result<()> {
@@ -4415,9 +4511,16 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     // `open X in cmd` opens `X` for `cmd` only. When `cmd` is a later span, `X` waits in
     // `pending` through further `... in` prefixes.
     let mut pending: Vec<(usize, String, bool)> = Vec::new();
+    // `open X in mutual` on one line is not read as a `mutual` block (its members and `end` are
+    // commands of their own, with no block namespace), so a file with one at or before the
+    // target is audited whole.
+    let mut split_mutual = usize::MAX;
     for (top_idx, span) in spans.iter().enumerate() {
         let visible: Vec<_> = opens.iter().chain(&pending).cloned().collect();
         let carry = cone_ends_with_word(span.clean_text, "in");
+        if cone_ends_with_word(span.clean_text, "mutual") {
+            split_mutual = split_mutual.min(top_idx);
+        }
         let mut next_pending = if carry { pending.clone() } else { Vec::new() };
         if let Some((hdr, inner, ftr)) = cone_split_mutual_subspans(span) {
             let implicit = cone_mutual_implicit_namespace(&inner);
@@ -4536,6 +4639,9 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         return src.to_string();
     };
     let max_top_idx = target_top_idx.unwrap_or(spans.len() - 1);
+    if split_mutual <= max_top_idx {
+        return src.to_string();
+    }
 
     let mut name_to_nodes: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, node) in nodes.iter().enumerate() {
@@ -4776,9 +4882,34 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             relevant[idx] |= seen;
         }
     }
+    // Pruning a `mutual` block can narrow the namespace Lean adds around it
+    // (`expandMutualNamespace`), and in the narrower one a kept member's short name can find
+    // another declaration, of the file (`helper` turning into `A.B.helper`) or of an import
+    // (`step` turning into `Nat.le.step`): keep its other members whenever pruning narrows it.
+    let mutual_members_to_keep = |needed: &[bool]| -> Vec<usize> {
+        let mut keep = Vec::new();
+        for (&top, (_, inner, _)) in &mutual_map {
+            let members: Vec<usize> = (0..nodes.len())
+                .filter(|&i| nodes[i].top_idx == top && nodes[i].sub_idx.is_some())
+                .collect();
+            let kept: Vec<usize> = members.iter().copied().filter(|&i| needed[i]).collect();
+            if top > max_top_idx || kept.is_empty() || kept.len() == members.len() {
+                continue;
+            }
+            let wide = cone_mutual_implicit_namespace(inner).0;
+            let kept_subs: Vec<_> = kept
+                .iter()
+                .filter_map(|&i| nodes[i].sub_idx.map(|s| inner[s].clone()))
+                .collect();
+            if cone_mutual_implicit_namespace(&kept_subs).0 != wide {
+                keep.extend(members.into_iter().filter(|&i| !needed[i]));
+            }
+        }
+        keep
+    };
     let mut needed = relevant;
     loop {
-        let attachments: Vec<_> = nodes
+        let mut attachments: Vec<_> = nodes
             .iter()
             .enumerate()
             .filter(|(idx, node)| {
@@ -4794,6 +4925,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             })
             .map(|(idx, _)| idx)
             .collect();
+        attachments.extend(mutual_members_to_keep(&needed));
         if attachments.is_empty() {
             break;
         }
