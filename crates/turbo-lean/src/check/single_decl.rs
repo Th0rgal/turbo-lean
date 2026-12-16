@@ -2751,6 +2751,33 @@ end Op
     }
 
     #[test]
+    fn test_cone_reads_the_names_a_declaration_binds() {
+        let binders = |text: &str| cone_dependency_tokens(text).1;
+        // A pattern after `let` or `have` binds its names, up to `:=`.
+        for introducer in ["let", "have"] {
+            let text = format!(
+                "theorem target (p : T × Nat) : True := by\n  {introducer} ⟨a, b⟩ := p\n  exact a.foo"
+            );
+            let bound = binders(&text);
+            assert!(
+                bound.iter().any(|n| n == "a") && bound.iter().any(|n| n == "b"),
+                "{introducer}: {bound:?}"
+            );
+        }
+        // A type after `:` binds nothing, and the body after `↦` binds nothing.
+        let bound = binders("theorem target : True := by\n  have h : g = g := rfl\n  exact h.foo");
+        assert!(
+            bound.iter().any(|n| n == "h") && !bound.iter().any(|n| n == "g"),
+            "{bound:?}"
+        );
+        let bound = binders("theorem target : True := (fun a ↦ g a) 0");
+        assert!(
+            bound.iter().any(|n| n == "a") && !bound.iter().any(|n| n == "g"),
+            "{bound:?}"
+        );
+    }
+
+    #[test]
     fn test_cone_reads_open_export_and_members() {
         let none = |_: &str| -> Vec<String> { Vec::new() };
         let as_written = |name: &str| vec![splitter::canonicalize_lean_name(name)];
