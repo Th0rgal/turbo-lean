@@ -742,7 +742,10 @@ pub(crate) fn olean_search_dirs(lean_path: &str, toolchain_lib: &Path) -> Vec<Pa
     dirs
 }
 
-pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) -> (String, String) {
+pub(crate) fn try_build_lean_search_path(
+    cfg: &ProjectConfig,
+    is_untrusted: bool,
+) -> Result<(String, String)> {
     let mut lp_parts = Vec::new();
     let mut ld_parts = Vec::new();
     let push_unique = |vec: &mut Vec<String>, s: String| {
@@ -754,31 +757,31 @@ pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) ->
     let root_lib_lean = root_build.join(&cfg.root_pkg.lean_lib_dir);
     let root_native_lib = root_build.join(&cfg.root_pkg.native_lib_dir);
     let root_lib = root_build.join("lib");
-    push_unique(&mut lp_parts, root_lib_lean.to_string_lossy().to_string());
+    let root_lp = path_to_utf8_lean_path_entry(&root_lib_lean)?;
+    push_unique(&mut lp_parts, root_lp.clone());
     push_unique(&mut ld_parts, root_native_lib.to_string_lossy().to_string());
     push_unique(&mut ld_parts, root_lib.to_string_lossy().to_string());
-    push_unique(&mut ld_parts, root_lib_lean.to_string_lossy().to_string());
+    push_unique(&mut ld_parts, root_lp);
     for dp in &cfg.dep_pkgs {
         let dep_build = dp.pkg_root.join(&dp.build_dir);
         let dep_lib_lean = dep_build.join(&dp.lean_lib_dir);
         let dep_native_lib = dep_build.join(&dp.native_lib_dir);
         let dep_lib = dep_build.join("lib");
-        push_unique(&mut lp_parts, dep_lib_lean.to_string_lossy().to_string());
+        let dep_lp = path_to_utf8_lean_path_entry(&dep_lib_lean)?;
+        push_unique(&mut lp_parts, dep_lp.clone());
         push_unique(&mut ld_parts, dep_native_lib.to_string_lossy().to_string());
         push_unique(&mut ld_parts, dep_lib.to_string_lossy().to_string());
-        push_unique(&mut ld_parts, dep_lib_lean.to_string_lossy().to_string());
+        push_unique(&mut ld_parts, dep_lp);
     }
     if !is_untrusted {
-        if let Ok(caller_lp) = std::env::var("LEAN_PATH") {
-            for part in caller_lp.split(':') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() && !lp_parts.iter().any(|p| p == trimmed) {
-                    lp_parts.push(trimmed.to_string());
-                }
+        if let Some(caller_lp) = caller_lean_path_utf8()? {
+            for dir in split_lean_path_entries(std::ffi::OsStr::new(&caller_lp)) {
+                let anchored = anchor_lean_path_entry(dir)?;
+                push_unique(&mut lp_parts, path_to_utf8_lean_path_entry(&anchored)?);
             }
         }
     }
-    let tc_lp = cfg.toolchain_lib_lean.to_string_lossy().to_string();
+    let tc_lp = path_to_utf8_lean_path_entry(&cfg.toolchain_lib_lean)?;
     if !lp_parts.contains(&tc_lp) {
         lp_parts.push(tc_lp.clone());
     }
@@ -791,7 +794,12 @@ pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) ->
             }
         }
     }
-    (lp_parts.join(":"), ld_parts.join(":"))
+    Ok((lp_parts.join(":"), ld_parts.join(":")))
+}
+
+pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) -> (String, String) {
+    try_build_lean_search_path(cfg, is_untrusted)
+        .unwrap_or_else(|_| (INVALID_LEAN_PATH_SENTINEL.to_string(), String::new()))
 }
 pub(crate) fn scrub_untrusted_env(cmd: &mut Command) {
     for (k, _) in std::env::vars() {
@@ -1294,6 +1302,9 @@ pub(super) fn validate_build_write_dirs(
     canon_dir: &Path,
     is_untrusted: bool,
 ) -> Result<()> {
+    if !is_untrusted {
+        ensure_caller_lean_path_utf8()?;
+    }
     let roots = untrusted_package_roots(canon_dir);
     let check = |pkg_root: &Path, dir: &Path| -> Result<()> {
         let lexical_ok = dir.starts_with(pkg_root)
@@ -2219,10 +2230,10 @@ fn verify_target_quoted_macro_cmd_parse(
                 if !c.lean_bin.as_os_str().is_empty() {
                     let (lp, ld) = match lean_path_opt {
                         Some(custom_lp) => {
-                            let (_, def_ld) = build_lean_search_path(c, false);
+                            let (_, def_ld) = try_build_lean_search_path(c, false)?;
                             (custom_lp.to_string(), def_ld)
                         }
-                        None => build_lean_search_path(c, false),
+                        None => try_build_lean_search_path(c, false)?,
                     };
                     return Ok((c.root_pkg.pkg_root.clone(), c.lean_bin.clone(), lp, ld));
                 }
@@ -2239,7 +2250,7 @@ fn verify_target_quoted_macro_cmd_parse(
                     format!("{custom_lp}:{}", tc_lib_lean.display())
                 }
                 _ => {
-                    let remote_lp = lake_build::resolve_remote_lean_path(&work_dir, None);
+                    let remote_lp = lake_build::try_resolve_remote_lean_path(&work_dir, None)?;
                     if remote_lp.is_empty() {
                         tc_lib_lean.display().to_string()
                     } else {
@@ -2761,6 +2772,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         .flatten()
         .chain(root_modules.iter().cloned())
         .collect();
+    ensure_caller_lean_path_utf8()?;
     if worklist.is_empty() {
         return Ok(0);
     }
@@ -2768,8 +2780,8 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     let tc_lib = cfg.as_ref().map(|c| c.toolchain_lib_lean.clone()).ok();
     let tc_gh = cfg.as_ref().map(|c| c.lean_githash.clone()).ok();
     let lean_path = match &cfg {
-        Ok(c) => build_lean_search_path(c, false).0,
-        Err(_) => lake_build::resolve_remote_lean_path(canon_dir, None),
+        Ok(c) => try_build_lean_search_path(c, false)?.0,
+        Err(_) => lake_build::try_resolve_remote_lean_path(canon_dir, None)?,
     };
     reject_imported_macro_trigger_invocations_with_cfg(
         cfg.as_ref().ok(),
@@ -2777,7 +2789,8 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         None,
         Some(&lean_path),
     )?;
-    let dirs = olean_search_dirs(&lean_path, tc_lib.as_deref().unwrap_or(Path::new("")));
+    let mut dirs = olean_search_dirs(&lean_path, tc_lib.as_deref().unwrap_or(Path::new("")));
+    dirs.retain(|d| !d.as_os_str().is_empty());
     let mut seen = HashSet::new();
     let mut imported: Vec<(String, PathBuf)> = Vec::new();
     let mut toolchain_imported: Vec<(String, PathBuf)> = Vec::new();
@@ -2834,7 +2847,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     )?;
     let mut pending_audit = Vec::new();
     let mut pending_replay = Vec::new();
-    let (replay_lp, _) = build_lean_search_path(&cfg, false);
+    let (replay_lp, _) = try_build_lean_search_path(&cfg, false)?;
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &replay_lp);
     replay_batch.set_batch_read_only(true);
     let mut cone = Vec::with_capacity(imported.len());

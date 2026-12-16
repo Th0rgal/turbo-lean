@@ -2890,7 +2890,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
     all_roots.sort();
     all_roots.dedup();
 
-    let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+    let (lean_path_env, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
     let dirty_mods =
         find_stale_or_missing_posture_modules(&cfg, &dag, canon_dir, store, &lean_path_env);
 
@@ -2908,7 +2908,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
             &dirty_mods,
             &ov_guard.path,
         )?;
-        let (base_lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        let (base_lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, true)?;
         let overlay_lp = format!("{}:{}", ov_lib.display(), base_lp);
         let snap = materialize_bound_audit_closure(&cfg, &all_roots, &overlay_lp)?;
         let (snap_lp, _) = ensure_bound_audit_closure(&snap, "csimp_posture_overlay_dump")?;
@@ -3555,8 +3555,29 @@ fn run_audited_lean_shard_impl(
     let out_olean = out_dir.path.join(format!("{}.olean", mod_name));
     let reader_olean = reader_dir.path.join(format!("{}.olean", mod_name));
     let nonce_env_val = format!("shard_{}", nonce);
+    let def_cwd = crate::module_builder::default_lean_path_anchor_cwd()?;
+    let base_cwd = env_vars
+        .get("TURBO_LEAN_CALLER_CWD")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cwd.map(Path::to_path_buf))
+        .map(|p| if p.is_relative() { def_cwd.as_ref().map_or(p.clone(), |b| b.join(p)) } else { p })
+        .or(def_cwd);
+    let raw_lp_opt = match env_vars.get("LEAN_PATH") {
+        Some(lp) => Some(lp.clone()),
+        None => crate::module_builder::caller_lean_path_utf8()?,
+    };
+    let anchored_lp = match raw_lp_opt {
+        Some(ref raw) => crate::module_builder::anchor_lean_path_str(raw, base_cwd.as_deref())?,
+        None => String::new(),
+    };
     // Pinned toolchain executables replace any PATH/LEAN/LAKE/LEANC overrides in `env_vars`.
     let mut cmd = crate::module_builder::verifier_command(lean_bin, env_vars)?;
+    if anchored_lp.is_empty() {
+        cmd.env_remove("LEAN_PATH");
+    } else {
+        cmd.env("LEAN_PATH", &anchored_lp);
+    }
     let default_stack = env_vars
         .get("LEAN_STACK_SIZE_KB")
         .cloned()
@@ -3618,15 +3639,11 @@ fn run_audited_lean_shard_impl(
         "Lean verification produced no regular, nonempty `.olean` artifact"
     );
 
-    let lean_path = env_vars
-        .get("LEAN_PATH")
-        .cloned()
-        .or_else(|| std::env::var("LEAN_PATH").ok())
-        .filter(|lp| !lp.is_empty())
-        .map_or_else(
-            || reader_dir.path.display().to_string(),
-            |lp| format!("{}:{}", reader_dir.path.display(), lp),
-        );
+    let lean_path = if anchored_lp.is_empty() {
+        reader_dir.path.display().to_string()
+    } else {
+        format!("{}:{}", reader_dir.path.display(), anchored_lp)
+    };
     // A request budget bounds the whole fallback: compile, auditor preparation and audit.
     let budget_left = |stage: &str| -> Result<Option<std::time::Duration>> {
         timeout_ms
@@ -3662,6 +3679,9 @@ fn run_audited_lean_shard_impl(
         .env("LEAN", lean_bin)
         .env("LEAN_PATH", lean_path)
         .args(["--audit-modules", "--shard"]);
+    if let Some(dir) = cwd {
+        auditor.current_dir(dir);
+    }
     // The auditor links `libleanshared` from the toolchain, which an elan-proxied `lean` does not
     // put on the loader path.
     let mut prefix_cmd = crate::module_builder::verifier_command(lean_bin, env_vars)?;

@@ -726,38 +726,35 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             search_dirs.push(pb);
         }
     };
-    let push_lean_path = |search_dirs: &mut Vec<PathBuf>, lp: &str| {
-        for part in lp.split(':') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let p = Path::new(trimmed);
-            push_search_dir(
-                search_dirs,
-                if p.is_absolute() || project_dir.as_os_str().is_empty() {
-                    p.to_path_buf()
-                } else {
-                    project_dir.join(p)
-                },
-            );
+    let push_lean_path = |search_dirs: &mut Vec<PathBuf>, lp: &str| -> Result<()> {
+        for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp)) {
+            push_search_dir(search_dirs, crate::module_builder::anchor_lean_path_entry(p)?);
         }
+        Ok(())
+    };
+    let caller_lp = match lean_path.filter(|s| !s.is_empty()) {
+        Some(s) => Ok(Some(s.to_string())),
+        None => crate::module_builder::caller_lean_path_utf8(),
+    };
+    let Ok(lp_owned) = caller_lp else {
+        return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
     };
     for dir in collect_project_lean_lib_dirs(project_dir) {
         push_search_dir(&mut search_dirs, dir);
     }
-    let lp_owned: Option<String> = lean_path
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var("LEAN_PATH").ok().filter(|s| !s.is_empty()));
-    if let Some(ref lp) = lp_owned {
-        push_lean_path(&mut search_dirs, lp);
+    if let Some(ref lp) = lp_owned.filter(|s| !s.is_empty()) {
+        if push_lean_path(&mut search_dirs, lp).is_err() {
+            return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
+        }
     }
-    let search_key = search_dirs
+    let Ok(utf8_dirs) = search_dirs
         .iter()
-        .map(|d| d.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(":");
+        .map(|d| crate::module_builder::path_to_utf8_lean_path_entry(d))
+        .collect::<Result<Vec<_>>>()
+    else {
+        return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
+    };
+    let search_key = utf8_dirs.join(":");
     (search_dirs, search_key, resolved_tc)
 }
 
@@ -1850,6 +1847,9 @@ pub(crate) fn compute_project_interface_key_fast_summary(
     targets: &[String],
     trust_domain: &str,
 ) -> Result<(String, String, BTreeMap<String, String>)> {
+    if !trust_domain.starts_with("untrusted") {
+        crate::module_builder::ensure_caller_lean_path_utf8()?;
+    }
     let mut hasher = blake3::Hasher::new();
     // v3: `module_full` outputs must come from kernel-replayed (non-toolchain) modules; v2
     // outputs predate the replay. The provenance versions retire outputs across later bumps.

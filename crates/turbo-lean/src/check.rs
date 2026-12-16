@@ -466,6 +466,7 @@ pub(crate) fn run_check_command_inner(
             "`--emit-olean` cannot be combined with `--decl` (must check a full module file)"
         );
     }
+    crate::module_builder::ensure_caller_lean_path_utf8()?;
     let phase_timer = crate::phase_timing::active_phase_timer().unwrap_or_default();
     let _phase_guard = crate::phase_timing::activate_phase_timer(&phase_timer);
     let setup_started = Instant::now();
@@ -935,7 +936,7 @@ pub(crate) fn run_check_command_inner(
                     crate::kernel::ResolvedKernelEngine::ConLeche
                         | crate::kernel::ResolvedKernelEngine::Both
                 ) {
-                    let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, false);
+                    let (lp, _ldp) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
                     let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
                         .filter(|p| !p.as_os_str().is_empty())
                         .collect();
@@ -990,7 +991,7 @@ pub(crate) fn run_check_command_inner(
                     kernel_prov.kernel_engine,
                     crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
                 ) {
-                    let (lp, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+                    let (lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
                     let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).collect();
                     crate::kernel::verify_and_run_alien_olean(
                         &mut kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),
