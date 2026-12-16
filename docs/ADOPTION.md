@@ -196,6 +196,13 @@ engine = "standard" # "standard" | "con-leche" | "both" | "auto" | "both-alien" 
 
 **Trust policy:** `con-leche` is an optional differential/independent auditor pinned by SHA-256 (`TURBO_CON_LECHE_ALLOWLIST_SHA256` / `TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256=1`) and **never replaces the official Lean 4 kernel on trusted CI paths**. `alien` / `both-alien` assume a trusted exporter and a private node replay key (see [`docs/TRUSTED_BASE.md#alien-export-cache`](TRUSTED_BASE.md#alien-export-cache)). See [`docs/TRUSTED_BASE.md`](TRUSTED_BASE.md) for the full kernel routing and provenance specification.
 
+**Toolchain and binary pins:**
+
+- `--kernel con-leche` / `both` (and `auto`'s con-leche route) require the project's `lean-toolchain` to match the pinned con-leche toolchain **exactly**; release candidates such as `v4.37.0-rc1` against a `v4.36.0` pin are refused with `toolchain ... does not exactly match pinned ...` (`auto` falls back to `standard`). The pin is part of the kernel trust boundary, so turbo-lean does not accept an "export-format compatible" toolchain instead. To cross-check such a project now, run a stock con-leche over a `leanexport` NDJSON export outside turbo-lean; relaxing the pin needs a spec change (Spec Brief) to `kernel.rs`.
+- `--kernel alien` / `both-alien` verify the alien binary against `TURBO_ALIEN_SHA256` before spawning it. The digest depends on the build (SBCL version, build host), so two builds of the same alien revision usually differ: each locally built alien binary needs its own `TURBO_ALIEN_SHA256` entry, computed with `sha256sum` on that binary.
+
+**Sharing builds between machines (`export` / `import` / `sync`):** packs carry only audited (`trusted`) actions. A fast-local `turbo-lean build` records `local_unaudited` actions, which are never exported, so `turbo-lean export` on such a store fails with a message pointing at `turbo-lean build --audit` instead of writing an empty pack; `--allow-empty` writes the empty pack anyway. `export --cone <target>` reads the `--project-dir` (default: current directory) `turbo-lean.toml`, so `[host_effects] trust` applies to it as it does to `build`.
+
 ---
 
 ## 6. Troubleshooting & Escape Hatches

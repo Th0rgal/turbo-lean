@@ -261,6 +261,10 @@ enum Commands {
         /// Optional base `.tlpack` archive or manifest JSON; export only actions/blobs absent from the base with a bound `BaseAttestation`
         #[arg(long)]
         delta_from: Option<PathBuf>,
+        /// Write the pack even when it has 0 actions while the store holds `local_unaudited`
+        /// (fast-local build) actions, which are never exported; by default this fails
+        #[arg(long)]
+        allow_empty: bool,
     },
     /// Import and BLAKE3-verify a .tlpack CAS bundle into local SQLite & CAS
     Import {
@@ -1175,6 +1179,10 @@ fn run(cli: Cli) -> Result<()> {
             (imp_dir, None)
         }
         Commands::AgentStep { .. } | Commands::Eval { .. } => (eval_project_root.clone(), None),
+        // `--cone` builds the dependency cone, so it reads `[host_effects] trust` like `build`.
+        Commands::Export {
+            cone, project_dir, ..
+        } => (export_config_dir(cone.as_deref(), project_dir.as_deref()), None),
         Commands::Mcp { project_dir } => (
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
             None,
@@ -2362,6 +2370,7 @@ fn run(cli: Cli) -> Result<()> {
             cone,
             project_dir,
             delta_from,
+            allow_empty,
         } => pack::run_export_command_with_delta(
             &store,
             cli.json,
@@ -2371,6 +2380,7 @@ fn run(cli: Cli) -> Result<()> {
             cone,
             project_dir,
             delta_from,
+            allow_empty,
         ),
 
         Commands::Import {
@@ -2834,5 +2844,50 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Setup { .. } | Commands::Doctor { .. } => {
             unreachable!("handled before opening SQLite store")
         }
+    }
+}
+
+/// Directory whose `turbo-lean.toml` configures `export`: the `--cone` project (as resolved by
+/// the cone export), none for a whole-store export.
+fn export_config_dir(cone: Option<&str>, project_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    cone.map(|_| project_dir.unwrap_or(std::path::Path::new(".")).to_path_buf())
+}
+
+#[cfg(test)]
+mod export_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn export_cone_reads_project_config_and_allow_empty_parses() {
+        let dir = std::env::temp_dir().join(format!("tl_export_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("turbo-lean.toml"),
+            "[host_effects]\ntrust = [\"ProofWidgets.Component.Basic\"]\n",
+        )
+        .unwrap();
+        let p = dir.to_str().unwrap();
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Export {
+                cone,
+                project_dir,
+                allow_empty,
+                ..
+            } => (export_config_dir(cone.as_deref(), project_dir.as_deref()), allow_empty),
+            _ => unreachable!(),
+        };
+        let cone = ["turbo-lean", "export", "-o", "x", "--cone", "Main", "-p", p];
+        let (cfg, allow_empty) = parse(&cone);
+        assert!(!allow_empty);
+        let config = splitter::read_project_config(&cfg.unwrap(), None).unwrap().unwrap();
+        assert_eq!(
+            shm_cache::toml_string_array(&config, "host_effects", "trust").unwrap(),
+            ["ProofWidgets.Component.Basic"]
+        );
+        let (cfg, _) = parse(&["turbo-lean", "export", "-o", "x", "--cone", "Main"]);
+        assert_eq!(cfg.as_deref(), Some(std::path::Path::new(".")));
+        assert_eq!(parse(&["turbo-lean", "export", "-o", "x", "--allow-empty"]), (None, true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

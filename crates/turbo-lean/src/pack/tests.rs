@@ -3399,3 +3399,81 @@ fn test_import_refuses_nonportable_blobs_from_other_arch() -> Result<()> {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// #796: after a fast-local build only `local_unaudited` actions exist; `export` must fail loudly
+/// (writing nothing) instead of an rc-0 empty pack, unless `--allow-empty`; audited work round-trips.
+#[test]
+fn test_export_refuses_silent_empty_pack_over_local_unaudited_store() -> Result<()> {
+    // The fixture root takes the env lock on first use: resolve it before locking.
+    let dir = session_fixture_root().join(format!(
+        "tl_export_unaudited_{}_{}",
+        std::process::id(),
+        next_tmp_id()
+    ));
+    let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("src")))?;
+    let export = |store: &TurboStore, out: &Path, allow_empty: bool| {
+        run_export_command_with_delta(
+            store,
+            true,
+            out.to_path_buf(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            allow_empty,
+        )
+    };
+    // An empty store still exports an empty pack (nothing was skipped).
+    export(&store, &dir.join("blank.tlpack"), false)?;
+    let publish = |store: &mut TurboStore, key: &str, payload: &[u8], td: &str| -> Result<()> {
+        let hash = store.store_immutable_blob(payload, "olean", td, 0)?;
+        if let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight(key, "v4.36.0", "module_full", td)?
+        {
+            let blob = BlobEntry {
+                blob_hash: hash,
+                kind: "olean".into(),
+                size_bytes: payload.len() as u64,
+                rel_path: format!("{key}.olean"),
+            };
+            store.publish_action(&lease, &[blob], 10, 0, 0, td)?;
+        }
+        Ok(())
+    };
+    publish(
+        &mut store,
+        "fast-local",
+        b"unaudited-olean",
+        "local_unaudited",
+    )?;
+    let out = dir.join("full.tlpack");
+    let err = format!("{:#}", export(&store, &out, false).unwrap_err());
+    assert!(
+        err.contains("local_unaudited")
+            && err.contains("build --audit")
+            && err.contains("--allow-empty"),
+        "{err}"
+    );
+    assert!(
+        !out.exists(),
+        "a refused export must not leave an empty pack behind"
+    );
+    // A `--cone` that selects nothing audited is refused after the fact.
+    assert!(ensure_export_not_silently_empty(&store, Some((0, 0))).is_err());
+    export(&store, &out, true)?;
+    assert_eq!(&fs::read(&out)?[..4], b"TLPK");
+    // Audited actions export (the unaudited one stays local) and import cleanly elsewhere.
+    publish(&mut store, "audited", b"audited-olean", "trusted")?;
+    export(&store, &out, false)?;
+    ensure_export_not_silently_empty(&store, Some((1, 1)))?;
+    let mut dst = TurboStore::open(Some(&dir.join("dst")))?;
+    assert_eq!(
+        import_pack_with_policy(&mut dst, &out, Some("trusted"), None, true)?,
+        (1, 1)
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
