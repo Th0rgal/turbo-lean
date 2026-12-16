@@ -21796,15 +21796,34 @@ end Fixture
         }
     }
 
-    /// At most one prefetch worker of a process holds a package's flock at a time: with six modules
-    /// of one package on one level, four workers, and each worker kept under the flock for 50 ms,
-    /// never two hold it at once, and every module's companions are still read. `flock(2)` grants a
-    /// shared lock while a publisher waits for the exclusive one, so overlapping holds could keep a
-    /// publisher out for a whole prefetch.
+    /// Sets [`FLOCK_WINDOW_TEST_MS`] and clears it on drop, a failed assertion's unwind included.
+    struct FlockWindowGuard;
+
+    impl FlockWindowGuard {
+        fn set(ms: u64) -> Self {
+            FLOCK_WINDOW_TEST_MS.store(ms, Ordering::SeqCst);
+            FlockWindowGuard
+        }
+    }
+
+    impl Drop for FlockWindowGuard {
+        fn drop(&mut self) {
+            FLOCK_WINDOW_TEST_MS.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// Prefetch workers of a process hold a package's flock together only within one window:
+    /// with six modules of one package on one level, three workers and a 200 ms window, the first
+    /// holder kept under the flock for 2 s and the others for 600 ms, the workers that finish early
+    /// join no hold until the first has let go, so no two overlapping holds started more than the
+    /// window (and some scheduling slack) apart; holds started together do overlap, and every
+    /// module's companions are read. `flock(2)` grants a shared lock while a publisher waits for the
+    /// exclusive one, so holds that keep overlapping could keep a publisher out for a whole
+    /// prefetch, and one hold at a time would read a package's companions one module at a time.
     #[test]
-    fn import_prefetch_holds_each_package_flock_one_worker_at_a_time() -> Result<()> {
+    fn import_prefetch_shares_a_package_flock_only_within_a_window() -> Result<()> {
         let _env_guard = native_build_env_guard();
-        let dir = make_temp_test_dir("import_prefetch_turns");
+        let dir = make_temp_test_dir("import_prefetch_window");
         let Some(fx) = import_prefetch_fixture(&dir)? else {
             return Ok(());
         };
@@ -21824,52 +21843,66 @@ end Fixture
         let target = [fx.app.join("App/Wide.lean")];
         fs::write(&target[0], (1..=6).map(|i| format!("import Dep.W{i}\n")).collect::<String>())?;
         age_past_stat_trust_window();
-        let (active, most, held) = (
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        );
+        let (window, long, short) = (200u64, 2000u64, 600u64);
+        let _window = FlockWindowGuard::set(window);
+        // Every hold of `dep`'s flock, as (start, end); the first one to start is the long one.
+        let holds = std::sync::Arc::new(Mutex::new(Vec::<(Instant, Instant)>::new()));
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook: UnderFlockHook = {
-            let (dep, active, most, held) = (fx.dep.clone(), active.clone(), most.clone(), held.clone());
+            let (dep, holds, started) = (fx.dep.clone(), holds.clone(), started.clone());
             std::sync::Arc::new(move |pkg: &Path| {
                 if fs::canonicalize(pkg).ok().as_deref() != Some(dep.as_path()) {
                     return;
                 }
-                most.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-                held.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                active.fetch_sub(1, Ordering::SeqCst);
+                let first = started.fetch_add(1, Ordering::SeqCst) == 0;
+                let start = Instant::now();
+                std::thread::sleep(std::time::Duration::from_millis(if first { long } else { short }));
+                holds.lock().unwrap_or_else(|e| e.into_inner()).push((start, Instant::now()));
             })
         };
         let _clear = UnderFlockHookGuard;
         *PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
         let mut attempt = 0;
         let (report, stored) = in_one_window(|| {
-            // A new shm staging directory and fresh counts each attempt, so every companion is cold.
+            // A new shm staging directory and fresh records each attempt, so every companion is cold.
             attempt += 1;
             let staging = dir.join(format!("shm_{attempt}"));
             let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
-            most.store(0, Ordering::SeqCst);
-            held.store(0, Ordering::SeqCst);
-            let report = prefetch_import_closure(&fx.app, &target, 4);
+            holds.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            started.store(0, Ordering::SeqCst);
+            let report = prefetch_import_closure(&fx.app, &target, 3);
             let hit = |p: &PathBuf| path_regular_stat_sig_nofollow(p).and_then(|s| lookup_cached_artifact_file_hash(p, s, false, false));
             Ok((report, copies.iter().filter(|p| hit(p).is_some()).count()))
         })?;
+        let holds = holds.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // The first level is the six and the implicit `Init`.
-        assert!(report.modules == 6 && report.widest >= 6, "{report:?}");
-        assert_eq!(held.load(Ordering::SeqCst), 6, "every module's companions were read under the flock");
-        assert_eq!(most.load(Ordering::SeqCst), 1, "two workers held `dep`'s flock at once");
+        assert!(report.workers == 3 && report.modules == 6 && report.widest >= 6, "{report:?}");
+        assert_eq!(holds.len(), 6, "every module's companions were read under the flock");
         assert_eq!(stored, copies.len(), "every copied artifact has an entry");
+        let overlapping: Vec<_> = (0..holds.len())
+            .flat_map(|a| (a + 1..holds.len()).map(move |b| (a, b)))
+            .filter(|&(a, b)| holds[a].0 < holds[b].1 && holds[b].0 < holds[a].1)
+            .map(|(a, b)| holds[a].0.max(holds[b].0) - holds[a].0.min(holds[b].0))
+            .collect();
+        assert!(!overlapping.is_empty(), "no two workers held `dep`'s flock at once");
+        // Holds of one window start within it; a worker that joined the long hold after its
+        // window closed would start a short hold's length (600 ms) after it.
+        let slack = std::time::Duration::from_millis(window + 200);
+        assert!(
+            overlapping.iter().all(|apart| *apart < slack),
+            "a worker joined `dep`'s holders after their window closed: overlapping holds started {overlapping:?} apart"
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
-    /// A worker that waited for a package's turn looks the companions up again: two prefetches of
-    /// one cold closure in the same window (two requests at once, say), the first held under
-    /// `dep`'s flock until the second waits for the turn at `Dep.Leaf`, try that flock once, and the
-    /// second serves the entries the first stored.
+    /// A worker that waited for a package's window to drain looks the companions up again: two
+    /// prefetches of one cold closure in the same memo window (two requests at once, say), the first
+    /// held under `dep`'s flock until the second, arriving after a 1 ms flock window has closed,
+    /// waits for it to drain at `Dep.Leaf`, try that flock once, and the second serves the entries
+    /// the first stored.
     #[test]
-    fn import_prefetch_takes_no_flock_after_a_turn_that_read_the_companions() -> Result<()> {
+    fn import_prefetch_takes_no_flock_after_waiting_out_a_window_that_read_the_companions() -> Result<()> {
         let _env_guard = native_build_env_guard();
         let dir = make_temp_test_dir("import_prefetch_recheck");
         let Some(fx) = import_prefetch_fixture(&dir)? else {
@@ -21894,6 +21927,7 @@ end Fixture
         };
         let _clear = UnderFlockHookGuard;
         *PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        let _flock_window = FlockWindowGuard::set(1);
         reset_lake_inputs_tag_memo();
         let window = current_memo_window();
         let tries_from = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -21905,6 +21939,8 @@ end Fixture
         let (app, targets) = (fx.app.clone(), fx.targets.clone());
         let first = std::thread::spawn(move || prefetch_import_closure(&app, &targets, 4));
         entered_rx.recv_timeout(std::time::Duration::from_secs(30))?;
+        // Past the 1 ms window the first holder opened, so the second joins no hold.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         let (app, targets) = (fx.app.clone(), fx.targets.clone());
         let second = std::thread::spawn(move || prefetch_import_closure(&app, &targets, 4));
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
@@ -21923,9 +21959,9 @@ end Fixture
             eprintln!("skipping: another test moved the memo window");
             return Ok(());
         }
-        assert!(waited, "the second prefetch never waited for `dep`'s turn");
+        assert!(waited, "the second prefetch never waited for `dep`'s window to drain");
         assert_eq!((first.modules, second.modules), (2, 2), "{first:?} {second:?}");
-        assert_eq!(leaf_tries, 1, "the worker that waited for the turn took the flock too");
+        assert_eq!(leaf_tries, 1, "the worker that waited for the window took the flock too");
         assert_eq!(memo_entries(&fx), fx.artifacts.len(), "every artifact has an entry");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
