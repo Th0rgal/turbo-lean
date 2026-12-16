@@ -6445,6 +6445,31 @@ for raw in sys.stdin:
             assert_eq!(sig_rep.exit_signal, Some(9));
             assert!(sig_rep.errors[0].contains("signal=9"));
         }
+
+        // #794: Lean's allocation failure under the `--max-memory-mb` cap is a clean error
+        // naming the request and the cap, not a bare "closed stdout".
+        let mut capped = spawn_dummy_worker("echo 'INTERNAL PANIC: out of memory' >&2; exit 1");
+        capped.rlimit_mb = Some(2048);
+        let request = "imports=Mathlib file=CrystallineFrobenius.lean mode=strict bytes=64";
+        let diag = build_worker_crash_diagnostics(
+            &mut capped,
+            "Zygote worker closed stdout unexpectedly",
+            0,
+            request,
+        );
+        let rep = ZygoteEvalReply::crashed_reply_with_diag(false, diag);
+        let err = &rep.errors[0];
+        assert!(rep.crashed && !rep.ok, "{err}");
+        for needle in [
+            request,
+            "per-worker memory cap of 2048 MiB",
+            "--max-memory-mb",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?} in: {err}");
+        }
+        assert!(ReplayWorkerBudget::error_names_definite_memory_cap(
+            &anyhow::anyhow!("{err}")
+        ));
     }
 
     #[test]
@@ -9568,6 +9593,128 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             argv, expected,
             "one worker per accepted request, `<module> <old> <new>` in that order, none for refused inputs"
         );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// #795: slices are capped by summed `.olean` bytes as well as by count, and a module at or
+    /// over the byte budget replays alone; small modules still share slices of up to 32.
+    #[test]
+    fn test_replay_batches_cap_olean_bytes_and_isolate_oversized_modules() {
+        const MIB: u64 = 1024 * 1024;
+        let partition = |mods: &[(&str, u64)]| {
+            let sizes: std::collections::HashMap<String, u64> = mods
+                .iter()
+                .map(|(m, mb)| (m.to_string(), mb * MIB))
+                .collect();
+            let topo: Vec<String> = mods.iter().map(|(m, _)| m.to_string()).collect();
+            let targets = topo.iter().cloned().collect();
+            partition_replay_targets(topo, &targets, 32, 128 * MIB, |m| {
+                Ok((Vec::new(), sizes[m]))
+            })
+            .unwrap()
+            .0
+        };
+        let mods = [
+            ("A", 1),
+            ("B", 1),
+            ("Heavy", 200),
+            ("C", 60),
+            ("D", 60),
+            ("E", 60),
+            ("Edge", 128),
+        ];
+        assert_eq!(
+            partition(&mods),
+            [
+                vec!["A", "B"],
+                vec!["Heavy"],
+                vec!["C", "D"],
+                vec!["E"],
+                vec!["Edge"]
+            ]
+        );
+        let small: Vec<(String, u64)> = (0..40).map(|i| (format!("S{i}"), 1)).collect();
+        let small: Vec<(&str, u64)> = small.iter().map(|(m, b)| (m.as_str(), *b)).collect();
+        let sizes: Vec<usize> = partition(&small).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [32, 8]);
+    }
+
+    /// #795: replay slices are recorded as they pass, so a run whose audit fails afterwards
+    /// keeps the replay authority of the slices that passed (the next run skips them), and the
+    /// module that failed its audit gains no audit authority.
+    #[cfg(unix)]
+    #[test]
+    fn test_replay_and_audit_checkpoints_passed_replay_slices_before_a_failed_audit() {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_replay_checkpoint_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(proj.join("Ck")).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"ck_pkg\"\n[[lean_lib]]\nname = \"Ck\"\nroots = [\"Ck.Base\", \"Ck.Leaf\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("Ck/Base.lean"),
+            "theorem ck_base : True := trivial\n",
+        )
+        .unwrap();
+        // Kernel-sound, so it replays, but its own axiom fails the policy audit.
+        fs::write(
+            proj.join("Ck/Leaf.lean"),
+            "import Ck.Base\naxiom ck_ax : 1 = 2\ntheorem ck_leaf : 1 = 2 := ck_ax\n",
+        )
+        .unwrap();
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
+            eprintln!("skipped: no usable Lean toolchain for the fixture project");
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        };
+        let olean_dir = proj.join(".lake/build/lib/lean/Ck");
+        let tc_lp = cfg.toolchain_lib_lean.to_string_lossy().to_string();
+        compile_fixture_olean(
+            &cfg,
+            &proj,
+            "Ck/Base.lean",
+            &olean_dir.join("Base.olean"),
+            &tc_lp,
+        );
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        compile_fixture_olean(
+            &cfg,
+            &proj,
+            "Ck/Leaf.lean",
+            &olean_dir.join("Leaf.olean"),
+            &lean_path_env,
+        );
+        let store = TurboStore::open(Some(&tmp_dir.join("store"))).unwrap();
+        let err = replay_and_audit_modules_with_zygote(
+            &store,
+            &cfg,
+            &["Ck.Leaf".to_string()],
+            &["Ck.Base".to_string()],
+            &lean_path_env,
+            None,
+        )
+        .expect_err("an unallowlisted axiom must fail the audit");
+        let mut lookup =
+            crate::module_builder::ReplayLookupBatchCache::new(&store, &cfg, &lean_path_env);
+        for m in ["Base", "Leaf"] {
+            let olean = olean_dir.join(format!("{m}.olean"));
+            assert!(
+                lookup.is_replayed_in_store(&store, &cfg, &lean_path_env, &olean),
+                "replayed `Ck.{m}` must be checkpointed despite the later audit failure: {err:#}"
+            );
+        }
+        let leaf = olean_dir.join("Leaf.olean");
+        assert!(!lookup.is_audited_in_store(&store, &cfg, &lean_path_env, "Ck.Leaf", &leaf));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 

@@ -250,11 +250,11 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                         .external_olean_deps
                         .iter()
                         .any(|(m, _)| m == &imp.module)
-                    || resolve_module_in_package(&dst_cfg.root_pkg, true, &imp.module).is_some()
+                    || resolve_importable_module_in_package(&dst_cfg.root_pkg, true, &imp.module).is_some()
                     || dst_cfg
                         .dep_pkgs
                         .iter()
-                        .any(|dp| resolve_module_in_package(dp, false, &imp.module).is_some());
+                        .any(|dp| resolve_importable_module_in_package(dp, false, &imp.module).is_some());
                 if !is_ws_or_pkg {
                     if is_builtin_toolchain_module(
                         &dst_cfg.toolchain_lib_lean,
@@ -5176,6 +5176,7 @@ pub(crate) fn hydrate_project_traces_with_store(
         (st, replay_lp, batch)
     });
 
+    let mut rss_tick = 0u32;
     for (
         pkg_root,
         mod_name,
@@ -5188,10 +5189,11 @@ pub(crate) fn hydrate_project_traces_with_store(
         stat_fp,
     ) in ready_mods
     {
+        super::freshness::host_rss_guard(&mut rss_tick, "trace hydration")?;
         let mut import_pins: BTreeMap<String, String> = BTreeMap::new();
         let mut all_pins_resolved = true;
         for imp in &imports {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
                 Some(rs) => ImportSite::Module(Box::new(rs)),
                 None => resolve_import_site(&cfg, imp),
             };
@@ -5645,6 +5647,13 @@ fn build_project_modules_native_inner(
             }
         }
     }
+    let allowed_axioms = crate::splitter::allowed_axioms();
+    let mut ext_needs_audit: HashSet<String> = HashSet::new();
+    for (ext_mod, ext_path) in &unique_ext_paths {
+        if verify_imported_package_module_source_hygiene(&cfg, ext_mod, ext_path, &allowed_axioms)? {
+            ext_needs_audit.insert(ext_mod.clone());
+        }
+    }
     if unique_ext_paths.len() >= 2 && max_jobs > 1 {
         let workers = max_jobs.min(8).min(unique_ext_paths.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
@@ -5714,7 +5723,10 @@ fn build_project_modules_native_inner(
         for node in dag.nodes.values() {
             for (ext_mod, ext_path) in &node.external_olean_deps {
                 if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
-                    if crate::splitter::module_has_allowed_ffi(ext_mod) {
+                    if ext_needs_audit.contains(ext_mod)
+                        || crate::splitter::module_has_allowed_ffi(ext_mod)
+                    {
+                        unverified_external_deps.remove(ext_mod);
                         if !replay_batch
                             .is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
                         {

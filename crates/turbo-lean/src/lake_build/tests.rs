@@ -5639,6 +5639,230 @@ lean_lib «PrintAxioms» where
         }
     }
 
+    /// CI regression: `lean-sys` pins an uninstalled toolchain with an `extern_lib`; key and build under the root's.
+    #[cfg(unix)]
+    #[test]
+    fn slice2a_dep_with_uninstalled_toolchain_keys_and_builds_under_root() -> Result<()> {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("s2a-tc-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        let (root, dep, tc) = (base.join("app"), base.join("app/.lake/packages/Dep"), include_str!("../../../../lean/lean-toolchain").trim());
+        fs::create_dir_all(dep.join("c"))?;
+        for (p, s) in [
+            (root.join("lean-toolchain"), format!("{tc}\n")), (dep.join("lean-toolchain"), "leanprover/lean4:v99.99.99\n".into()),
+            (root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_lib]]\nname = \"App\"\n".into()),
+            (root.join("lake-manifest.json"), "{\"name\":\"app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.lean\",\"inherited\":false}]}\n".into()),
+            (dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\nopen System (FilePath)\npackage dep\ntarget shim_o pkg : FilePath := do\n  let srcJob ← inputTextFile <| pkg.dir / \"c\" / \"shim.c\"\n  buildO (pkg.buildDir / \"c\" / \"shim.o\") srcJob #[] #[\"-fPIC\"] \"cc\"\nextern_lib libshim pkg := do\n  let o ← shim_o.fetch\n  buildStaticLib (pkg.staticLibDir / nameToStaticLib \"shim\") #[o]\n@[default_target]\nlean_lib Dep\n".into()),
+            (dep.join("c/shim.c"), "int shim_v(void) { return 4; }\n".into()), (dep.join("Dep.lean"), "def depV : Nat := 4\n".into()),
+            (root.join("App.lean"), "import Dep\ntheorem app_thm : depV = 4 := rfl\n".into()),
+        ] { fs::write(p, s)?; }
+        let res = (|| -> Result<()> {
+            let mut store = TurboStore::open(Some(&base.join("store")))?; let k0 = compute_project_interface_key_fast_summary(&store, &root, tc, &[], "local_unaudited")?;
+            fs::write(dep.join("Dep.lean"), "def depV : Nat := 4\ndef depW : Nat := 1\n")?; let k1 = compute_project_interface_key_fast_summary(&store, &root, tc, &[], "local_unaudited")?;
+            assert!(k0.0 != k1.0 && k0.1 != k1.1, "dependency edit must move both keys"); run_build_command_with_diagnostics_and_audit(&mut store, true, vec!["App".into()], root.clone(), "trusted".into(), 1, false, None, false)?;
+            assert!(root.join(".lake/build/lib/lean/App.olean").is_file()); Ok(())
+        })();
+        let _ = fs::remove_dir_all(&base); res
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slice2a_hidden_dep_native_staging_and_cone_seeding() -> Result<()> {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("s2a-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        for sub in ["app/.lake/packages/Dep/Dep", "app/.lake/packages/Dep/lsrc/.hidden", "app/.lake/packages/Dep/esrc", "app/Unbuilt", "ext_a", "ext_b"] { fs::create_dir_all(dir.join(sub))?; }
+        let base = dir.canonicalize()?;
+        let (root, dep) = (base.join("app"), base.join("app/.lake/packages/Dep"));
+        let tc = "leanprover/lean4:v4.36.0";
+        let cfg_dirs = "leanLibDir = \"objs\"\nirDir = \"gen\"\n";
+        for s in ["ext_a/Sym.lean", "ext_b/Sym.lean"] { fs::write(base.join(s), "def symVal : Nat := 5\n")?; }
+        symlink(base.join("ext_a/Sym.lean"), dep.join("Dep/Sym.lean"))?;
+        let dep_toml = |extra: &str| format!("name = \"dep\"\ndefaultTargets = [\"Dep\"]\n{cfg_dirs}{extra}[[lean_lib]]\nname = \"Dep\"\n[[lean_lib]]\nname = \"SubLib\"\nsrcDir = \"lsrc\"\n[[lean_exe]]\nname = \"dep_cli\"\nsrcDir = \"esrc\"\nroot = \"DMain\"\n");
+        for (p, s) in [
+            (root.join("lean-toolchain"), format!("{tc}\n")),
+            (root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\"]\n{cfg_dirs}[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_lib]]\nname = \"App\"\n[[lean_lib]]\nname = \"ExtraLib\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n")),
+            (root.join("lake-manifest.json"), "{\"name\":\"app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}]}\n".into()),
+            (dep.join("lakefile.toml"), dep_toml("")),
+            (dep.join("Dep/Leaf.lean"), "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n".into()),
+            (dep.join("Dep/Stable.lean"), "def stableV : Nat := 7\n".into()),
+            (dep.join("Dep.lean"), "import Dep.Leaf\nimport Dep.Stable\ndef totalV : Nat := seed + stableV\n".into()),
+            (dep.join("lsrc/.hidden/DotMod.lean"), "def dotV : Nat := 3\n".into()),
+            (dep.join("esrc/DMain.lean"), "def main : IO Unit := pure ()\n".into()),
+            (root.join("App.lean"), "import Dep\ntheorem app_thm : totalV = 18 := rfl\n".into()),
+            (root.join("ExtraLib.lean"), "theorem extra_thm : 2 = 2 := rfl\n".into()),
+            (root.join("Unbuilt/Rogue.lean"), "theorem rogue_thm : 3 = 3 := rfl\n".into()),
+            (root.join("Main.lean"), "import Dep\ndef main : IO Unit := IO.println s!\"{seed}|{totalV}\"\n".into()),
+        ] { fs::write(p, s)?; }
+        let res = (|| -> Result<()> {
+            let mut store = TurboStore::open(Some(&base.join("store")))?;
+            let keys_all = |s: &TurboStore| -> Result<Vec<(String, String)>> {
+                [[].as_slice(), &["App".to_string()], &["tool".to_string()]].into_iter()
+                    .map(|t| compute_project_interface_key_fast_summary(s, &root, tc, t, "local_unaudited").map(|(k, ih, _)| (k, ih)))
+                    .collect()
+            };
+            let k_base = keys_all(&store)?;
+            for (path, edited, orig) in [
+                (dep.join("Dep/Leaf.lean"), "def seed : Nat := 29\ntheorem dep_thm : 29 = 29 := rfl\n", "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n"),
+                (dep.join("lsrc/.hidden/DotMod.lean"), "def dotV : Nat := 9\n", "def dotV : Nat := 3\n"),
+                (dep.join("esrc/DMain.lean"), "def dExtra : Nat := 1\ndef main : IO Unit := pure ()\n", "def main : IO Unit := pure ()\n"),
+            ] {
+                fs::write(&path, edited)?;
+                for ((k0, i0), (k1, i1)) in k_base.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+                fs::write(&path, orig)?;
+            }
+            fs::remove_file(dep.join("Dep/Sym.lean"))?; symlink(base.join("ext_b/Sym.lean"), dep.join("Dep/Sym.lean"))?;
+            for ((k0, i0), (k1, i1)) in k_base.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+            fs::write(dep.join("lakefile.toml"), dep_toml("weakLeanArgs = [\"-DwarningAsError=false\"]\n"))?;
+            for ((k0, i0), (k1, i1)) in k_base.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+            fs::write(dep.join("lakefile.toml"), dep_toml(""))?;
+            symlink(dep.join("Dep"), dep.join("Dep/cycle"))?;
+            assert!(compute_project_interface_key_fast_summary(&store, &root, tc, &[], "local_unaudited").is_err());
+            assert!(compute_project_interface_key_fast_summary(&store, &root, tc, &["tool".into()], "local_unaudited").is_err());
+            for f in ["Dep/cycle", "Dep/Sym.lean"] { fs::remove_file(dep.join(f))?; }
+
+            let run_tool = |s: &mut TurboStore| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, vec!["tool".into()], root.clone(), "trusted".into(), 1, false, None, false)?;
+                let o = Command::new(root.join(".lake/build/bin/tool")).output()?; assert!(o.status.success());
+                Ok(String::from_utf8(o.stdout)?.trim().to_string())
+            };
+            assert_eq!(run_tool(&mut store)?, "11|18");
+            let (leaf_obj, stable_obj) = (dep.join(".lake/build/gen/Dep/Leaf.c.o.export"), dep.join(".lake/build/gen/Dep/Stable.c.o.export"));
+            let cold_leaf_bytes = fs::read(&leaf_obj)?;
+            assert_eq!(run_tool(&mut store)?, "11|18"); assert_eq!(fs::metadata(&leaf_obj)?.nlink(), 1);
+            fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 29\ntheorem dep_thm : 29 = 29 := rfl\n")?;
+            assert_eq!(run_tool(&mut store)?, "29|36"); assert!(fs::read(&leaf_obj)? != cold_leaf_bytes && stable_obj.is_file());
+            let stale_bc = dep.join(".lake/build/gen/Dep/Leaf.bc");
+            for sfx in ["", ".hash", ".trace"] { fs::write(format!("{}{sfx}", stale_bc.display()), b"stale")?; }
+            fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n")?;
+            assert_eq!(run_tool(&mut store)?, "11|18"); assert!(fs::read(&leaf_obj)? == cold_leaf_bytes && !stale_bc.exists());
+            fs::write(format!("{}.hash", root.join(".lake/build/bin/tool").display()), "0000000000000000\n")?;
+            assert_eq!(run_tool(&mut store)?, "11|18");
+
+            run_build_command_with_diagnostics_and_audit(&mut store, true, vec!["App".into()], root.clone(), "trusted".into(), 1, true, None, true)?;
+            for req in [false, true] { let _ = seed_project_theorem_shards(&mut store, &root, tc, "trusted", req)?; }
+            let mut stmt = store.conn.prepare("SELECT o.rel_path FROM action_outputs o JOIN actions a ON a.action_key = o.action_key WHERE a.kind = 'theorem_shard' AND a.trust_domain = 'trusted' ORDER BY o.rel_path")?;
+            let seeded_names: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            assert_eq!(seeded_names, vec!["thm:app_thm".to_string()]); drop(stmt);
+
+            let prev_excl: Vec<_> = ["TURBO_LEAN_EXCLUDE", "TURBO_LEAN_CLI_EXCLUDE", "TURBO_LEAN_EXCLUDE_ROOT"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+            let excl_res = (|| -> Result<()> {
+                for (k, v) in [("TURBO_LEAN_CLI_EXCLUDE", "Dep,ExcludedReal/**"), ("TURBO_LEAN_EXCLUDE", "src/**,lsrc/**,esrc/**,Dep/**")] { std::env::set_var(k, v); }
+                std::env::set_var("TURBO_LEAN_EXCLUDE_ROOT", &root);
+                assert!(crate::splitter::rel_path_excluded("Dep/Leaf.lean") && crate::splitter::rel_path_excluded("lsrc/.hidden/DotMod.lean"));
+                let kx0 = keys_all(&store)?;
+                assert_eq!(run_tool(&mut store)?, "11|18");
+                fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 29\ntheorem dep_thm : 29 = 29 := rfl\n")?;
+                for ((k0, i0), (k1, i1)) in kx0.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+                assert_eq!(run_tool(&mut store)?, "29|36");
+                fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n")?;
+                fs::create_dir_all(root.join("ExcludedReal"))?; fs::write(root.join("ExcludedReal/RealMod.lean"), "theorem leaked_sym_thm : 4 = 4 := rfl\n")?;
+                fs::remove_file(root.join("ExtraLib.lean"))?; symlink(root.join("ExcludedReal/RealMod.lean"), root.join("ExtraLib.lean"))?;
+                assert_eq!(seed_project_theorem_shards_for_targets(&mut store, &root, tc, "trusted", &["ExtraLib".into()], false)?.1, 0);
+                Ok(())
+            })();
+            for (k, v) in prev_excl { match v { Some(val) => std::env::set_var(k, val), None => std::env::remove_var(k) } }
+            excl_res?;
+
+            let (froot, fdep) = (base.join("flat_app"), base.join("flat_app/.lake/packages/Dep"));
+            for sub in ["cmd_a", "cmd_b", ".lake/packages/Dep/.lake/build/c", ".lake/packages/Dep/.lake/build/lib"] { fs::create_dir_all(froot.join(sub))?; }
+            let flat_toml = |b_root: &str| format!("name = \"flat_app\"\ndefaultTargets = [\"tool_a\"]\nbuildDir = \"./out\"\nleanLibDir = \".\"\nirDir = \".\"\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_lib]]\nname = \"FApp\"\n[[lean_exe]]\nname = \"tool_a\"\nsrcDir = \"cmd_a\"\nroot = \"Main\"\n[[lean_exe]]\nname = \"tool_b\"\nsrcDir = \"cmd_b\"\nroot = \"{b_root}\"\n");
+            for (p, s) in [
+                (froot.join("lean-toolchain"), format!("{tc}\n")),
+                (froot.join("lakefile.toml"), flat_toml("Main")),
+                (froot.join("lake-manifest.json"), "{\"name\":\"flat_app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}]}\n".into()),
+                (fdep.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"FDep\"]\nleanLibDir = \".\"\nirDir = \".\"\n[[lean_lib]]\nname = \"FDep\"\n".into()),
+                (fdep.join("FDep.lean"), "def fdepV : Nat := 40\n".into()),
+                (froot.join("FApp.lean"), "import FDep\ndef fappV : Nat := fdepV + 2\n".into()),
+                (froot.join("cmd_a/Main.lean"), "import FApp\ndef main : IO Unit := IO.println s!\"A:{fappV}\"\n".into()),
+                (froot.join("cmd_b/Main.lean"), "import FDep\ndef main : IO Unit := IO.println s!\"B:{fdepV}\"\n".into()),
+                (froot.join("cmd_b/MainB.lean"), "import FDep\ndef main : IO Unit := IO.println s!\"B:{fdepV}\"\n".into()),
+                (fdep.join(".lake/build/c/shim.o"), "fake_obj_bytes".into()),
+                (fdep.join(".lake/build/lib/libshim.a"), "fake_archive_bytes".into()),
+            ] { fs::write(p, s)?; }
+            let dup_cfg = crate::module_builder::resolve_project_config(&froot)?;
+            let (et_a, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_a".into()]);
+            let (et_b, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_b".into()]);
+            assert!(super::build::collect_workspace_target_cone(&dup_cfg, &[], &et_a)?.1.iter().any(|s| s.src_path == froot.join("cmd_a/Main.lean")));
+            assert!(super::build::collect_workspace_target_cone(&dup_cfg, &["FDep".into()], &et_b)?.1.iter().any(|s| s.src_path == froot.join("cmd_b/Main.lean")));
+            fs::write(froot.join("lakefile.toml"), flat_toml("MainB"))?;
+            let mut fstore = TurboStore::open(Some(&base.join("fstore")))?;
+            let run_flat = |s: &mut TurboStore, tgts: Vec<String>, bin: &str| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, tgts, froot.clone(), "trusted".into(), 1, false, None, false)?;
+                let o = Command::new(froot.join("out/bin").join(bin)).output()?; assert!(o.status.success());
+                Ok(String::from_utf8(o.stdout)?.trim().to_string())
+            };
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            assert_eq!(run_flat(&mut fstore, vec!["tool_b".into()], "tool_b")?, "B:40");
+            for tbl in ["action_outputs", "worktree_installations"] {
+                let mut q = fstore.conn.prepare(&format!("SELECT rel_path FROM {tbl}"))?;
+                let rps: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                assert!(!rps.is_empty() && rps.iter().filter(|r| !r.starts_with("thm:")).all(|r| !r.contains("/./") && !r.starts_with("./") && crate::materialize_plan::is_safe_rel_path(r)));
+            }
+            for d in [froot.join("out"), fdep.join(".lake")] { fs::remove_dir_all(d)?; }
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            assert_eq!(run_flat(&mut fstore, vec!["tool_b".into()], "tool_b")?, "B:40");
+            fs::write(froot.join("out/Main.bc"), b"stale")?;
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            assert!(!froot.join("out/Main.bc").exists());
+            use std::os::unix::fs::PermissionsExt;
+            let detached_rels = ["out/FApp.olean", "out/FApp.ilean", "out/bin/tool_a", ".lake/packages/Dep/.lake/build/c/shim.o", ".lake/packages/Dep/.lake/build/lib/libshim.a", ".lake/packages/Dep/.lake/build/FDep.c", ".lake/packages/Dep/.lake/build/FDep.c.hash"];
+            for rp in detached_rels {
+                let m = fs::metadata(froot.join(rp))?;
+                let lm: String = fstore.conn.query_row("SELECT link_mode FROM worktree_installations WHERE rel_path = ?1", [rp], |r| r.get(0))?;
+                assert!(m.nlink() == 1 && (m.permissions().mode() & 0o200) != 0 && matches!(lm.as_str(), "copy" | "reflink"), "expected detached copy for {rp}: {lm}");
+            }
+            let pm = fs::metadata(froot.join(".lake/packages/Dep/.lake/build/FDep.olean"))?;
+            let plm: String = fstore.conn.query_row("SELECT link_mode FROM worktree_installations WHERE rel_path = '.lake/packages/Dep/.lake/build/FDep.olean'", [], |r| r.get(0))?;
+            assert!(pm.nlink() >= 2 && (pm.permissions().mode() & 0o222) == 0 && plm == "hardlink");
+            let inos0: Vec<u64> = detached_rels.iter().map(|rp| Ok(fs::metadata(froot.join(rp))?.ino())).collect::<Result<_>>()?;
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            let inos1: Vec<u64> = detached_rels.iter().map(|rp| Ok(fs::metadata(froot.join(rp))?.ino())).collect::<Result<_>>()?;
+            assert_eq!(inos0, inos1);
+            let cas_snap: Vec<(PathBuf, Vec<u8>)> = WalkDir::new(base.join("fstore/blobs")).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| Ok((e.path().to_path_buf(), fs::read(e.path())?))).collect::<Result<_>>()?;
+            fs::write(froot.join("FApp.lean"), "import FDep\ndef fappV : Nat := fdepV + 3\n")?;
+            assert!(Command::new("lake").args(["build", "tool_a"]).current_dir(&froot).output()?.status.success());
+            assert_eq!(String::from_utf8(Command::new(froot.join("out/bin/tool_a")).output()?.stdout)?.trim(), "A:43");
+            for (bp, orig_b) in cas_snap { assert_eq!(fs::read(&bp)?, orig_b); }
+
+            for p in [froot.join("./out/./FApp.olean"), PathBuf::from("./out/./FApp.olean")] {
+                assert_eq!(super::build::clean_worktree_rel_path(&p, Path::new("."), &froot).as_deref(), Some("out/FApp.olean"));
+            }
+            assert!(super::build::clean_worktree_rel_path(Path::new("../escape.olean"), Path::new("."), &froot).is_none());
+            let prev_cwd = std::env::current_dir()?;
+            let rel_res = (|| -> Result<()> {
+                let (ws, rels) = (base.join("rel_ws"), [(".lake/packages/Dep/.lake/build/lib/lean/Dep.olean", 0xA5u8), (".lake/packages/Dep/.git/objects/pack/pack-1234.pack", 0x5Au8), (".lake/packages/Dep/.git/objects/pack/pack-1234.idx", 0x3Cu8)]);
+                for wt in ["wt1", "wt2"] {
+                    for (rel, byte) in rels {
+                        let fp = ws.join(wt).join(rel); fs::create_dir_all(fp.parent().unwrap())?; fs::write(&fp, [byte; 512])?;
+                        if rel.contains(".git/") { fs::set_permissions(&fp, fs::Permissions::from_mode(0o444))?; }
+                    }
+                }
+                std::env::set_current_dir(&ws)?;
+                assert_eq!(dedup_worktree_packages(&fstore, Path::new("wt1"))?["files_hardlinked"], 3);
+                assert_eq!(dedup_worktree_packages(&fstore, Path::new("./wt1"))?["files_hardlinked"], 0);
+                std::env::set_current_dir(ws.join("wt1"))?;
+                assert_eq!(dedup_worktree_packages(&fstore, Path::new("../wt2"))?["files_hardlinked"], 3);
+                std::env::set_current_dir(&ws)?;
+                for (rel, byte) in rels {
+                    let h = blake3::hash(&[byte; 512]).to_hex().to_string();
+                    let (m1, m2, mc) = (fs::metadata(ws.join("wt1").join(rel))?, fs::metadata(ws.join("wt2").join(rel))?, fs::metadata(fstore.root.join("pkg_cas").join(&h[..2]).join(&h))?);
+                    assert!(m1.ino() == m2.ino() && m1.ino() == mc.ino() && m1.nlink() >= 3 && (m1.permissions().mode() & 0o777) == 0o444);
+                }
+                let bh = fstore.store_immutable_blob(&[0x7Eu8; 256], "olean", "trusted", 1)?;
+                assert_eq!(fstore.restore_blob_to_path(&bh, Path::new("rel_dir/rel_dst.olean"))?, "hardlink");
+                let rm = fs::metadata(ws.join("rel_dir/rel_dst.olean"))?;
+                assert!(rm.ino() == fs::metadata(fstore.blob_path(&bh))?.ino() && rm.nlink() >= 2 && (rm.permissions().mode() & 0o777) == 0o444);
+                Ok(())
+            })();
+            let _ = std::env::set_current_dir(&prev_cwd);
+            rel_res?;
+
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&base);
+        res
+    }
+
     /// With every thread spawn refused (here `RLIMIT_NPROC`, set in a child process so no other
     /// test shares the limit), `par_map_indexed` still returns every item in order, all computed on
     /// the calling thread, and no panic is raised (none is caught, none reaches the default hook's

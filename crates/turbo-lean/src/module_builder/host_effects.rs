@@ -9,7 +9,7 @@ pub(crate) fn purge_elab_host_effect_artifacts_in_closure(
     let mut stack: Vec<(DiscoveredModuleSpec, bool)> = seeds
         .iter()
         .filter_map(|imp| {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
                 Some(rs) => ImportSite::Module(Box::new(rs)),
                 None => resolve_import_site(cfg, imp),
             };
@@ -36,7 +36,7 @@ pub(crate) fn purge_elab_host_effect_artifacts_in_closure(
             .unwrap_or_default();
         stack.push((spec, true));
         for sub in sub_imps {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, &sub) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, &sub) {
                 Some(rs) => ImportSite::Module(Box::new(rs)),
                 None => resolve_import_site(cfg, &sub),
             };
@@ -60,7 +60,7 @@ pub(crate) fn purge_elab_host_effect_artifacts_in_closure(
         let hdr = parse_header_info(&src_raw);
         let imp_tainted = hdr.header_error.is_some()
             || hdr.imports.iter().any(|sub| {
-                let site = match resolve_module_in_package(&cfg.root_pkg, true, sub) {
+                let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, sub) {
                     Some(rs) => ImportSite::Module(Box::new(rs)),
                     None => resolve_import_site(cfg, sub),
                 };
@@ -742,7 +742,10 @@ pub(crate) fn olean_search_dirs(lean_path: &str, toolchain_lib: &Path) -> Vec<Pa
     dirs
 }
 
-pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) -> (String, String) {
+pub(crate) fn try_build_lean_search_path(
+    cfg: &ProjectConfig,
+    is_untrusted: bool,
+) -> Result<(String, String)> {
     let mut lp_parts = Vec::new();
     let mut ld_parts = Vec::new();
     let push_unique = |vec: &mut Vec<String>, s: String| {
@@ -754,31 +757,31 @@ pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) ->
     let root_lib_lean = root_build.join(&cfg.root_pkg.lean_lib_dir);
     let root_native_lib = root_build.join(&cfg.root_pkg.native_lib_dir);
     let root_lib = root_build.join("lib");
-    push_unique(&mut lp_parts, root_lib_lean.to_string_lossy().to_string());
+    let root_lp = path_to_utf8_lean_path_entry(&root_lib_lean)?;
+    push_unique(&mut lp_parts, root_lp.clone());
     push_unique(&mut ld_parts, root_native_lib.to_string_lossy().to_string());
     push_unique(&mut ld_parts, root_lib.to_string_lossy().to_string());
-    push_unique(&mut ld_parts, root_lib_lean.to_string_lossy().to_string());
+    push_unique(&mut ld_parts, root_lp);
     for dp in &cfg.dep_pkgs {
         let dep_build = dp.pkg_root.join(&dp.build_dir);
         let dep_lib_lean = dep_build.join(&dp.lean_lib_dir);
         let dep_native_lib = dep_build.join(&dp.native_lib_dir);
         let dep_lib = dep_build.join("lib");
-        push_unique(&mut lp_parts, dep_lib_lean.to_string_lossy().to_string());
+        let dep_lp = path_to_utf8_lean_path_entry(&dep_lib_lean)?;
+        push_unique(&mut lp_parts, dep_lp.clone());
         push_unique(&mut ld_parts, dep_native_lib.to_string_lossy().to_string());
         push_unique(&mut ld_parts, dep_lib.to_string_lossy().to_string());
-        push_unique(&mut ld_parts, dep_lib_lean.to_string_lossy().to_string());
+        push_unique(&mut ld_parts, dep_lp);
     }
     if !is_untrusted {
-        if let Ok(caller_lp) = std::env::var("LEAN_PATH") {
-            for part in caller_lp.split(':') {
-                let trimmed = part.trim();
-                if !trimmed.is_empty() && !lp_parts.iter().any(|p| p == trimmed) {
-                    lp_parts.push(trimmed.to_string());
-                }
+        if let Some(caller_lp) = caller_lean_path_utf8()? {
+            for dir in split_lean_path_entries(std::ffi::OsStr::new(&caller_lp)) {
+                let anchored = anchor_lean_path_entry(dir)?;
+                push_unique(&mut lp_parts, path_to_utf8_lean_path_entry(&anchored)?);
             }
         }
     }
-    let tc_lp = cfg.toolchain_lib_lean.to_string_lossy().to_string();
+    let tc_lp = path_to_utf8_lean_path_entry(&cfg.toolchain_lib_lean)?;
     if !lp_parts.contains(&tc_lp) {
         lp_parts.push(tc_lp.clone());
     }
@@ -791,7 +794,12 @@ pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) ->
             }
         }
     }
-    (lp_parts.join(":"), ld_parts.join(":"))
+    Ok((lp_parts.join(":"), ld_parts.join(":")))
+}
+
+pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) -> (String, String) {
+    try_build_lean_search_path(cfg, is_untrusted)
+        .unwrap_or_else(|_| (INVALID_LEAN_PATH_SENTINEL.to_string(), String::new()))
 }
 pub(crate) fn scrub_untrusted_env(cmd: &mut Command) {
     for (k, _) in std::env::vars() {
@@ -1294,6 +1302,9 @@ pub(super) fn validate_build_write_dirs(
     canon_dir: &Path,
     is_untrusted: bool,
 ) -> Result<()> {
+    if !is_untrusted {
+        ensure_caller_lean_path_utf8()?;
+    }
     let roots = untrusted_package_roots(canon_dir);
     let check = |pkg_root: &Path, dir: &Path| -> Result<()> {
         let lexical_ok = dir.starts_with(pkg_root)
@@ -1870,12 +1881,41 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
     olean_path: &Path,
     allowed_axioms: &[String],
 ) -> Result<bool> {
+    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false)
+}
+
+fn verify_package_module_source_hygiene(
+    cfg: &ProjectConfig,
+    mod_name: &str,
+    olean_path: &Path,
+    allowed_axioms: &[String],
+    allow_root_exe: bool,
+) -> Result<bool> {
     let mut specs = Vec::new();
-    if let Some(root_spec) = resolve_module_in_package(&cfg.root_pkg, true, mod_name) {
+    let root_importable = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name);
+    if let Some(root_spec) = root_importable.clone().or_else(|| {
+        allow_root_exe
+            .then(|| resolve_module_in_package(&cfg.root_pkg, true, mod_name))
+            .flatten()
+    }) {
+        if root_importable.is_none() {
+            let rel = module_name_to_rel_slash(mod_name);
+            let pkg_head = rel.split('/').next().unwrap_or_default();
+            anyhow::ensure!(
+                (cfg.toolchain_lib_lean.as_os_str().is_empty()
+                    || !dir_claims_module_prefix(&cfg.toolchain_lib_lean, pkg_head))
+                    && !other_pkg_shadows_exe_prefix(cfg, &cfg.root_pkg.pkg_root, pkg_head)
+                    && trusted_lean_path_dirs(cfg)
+                        .iter()
+                        .all(|d| !dir_claims_module_prefix(d, pkg_head)),
+                "Non-importable executable root `{mod_name}` in `{}` shadows module prefix `{pkg_head}`: fail-closed",
+                root_spec.pkg_name
+            );
+        }
         specs.push(root_spec);
     }
     for dp in &cfg.dep_pkgs {
-        if let Some(dep_spec) = resolve_module_in_package(dp, false, mod_name) {
+        if let Some(dep_spec) = resolve_importable_module_in_package(dp, false, mod_name) {
             specs.push(dep_spec);
         }
     }
@@ -1885,104 +1925,49 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
             "Ambiguous imported module `{mod_name}` resolved in multiple packages ({pkg_names:?}): fail-closed"
         );
     }
+    let canon_or_self = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let canon_olean = canon_or_self(olean_path.to_path_buf());
+    let belongs_to_pkg = std::iter::once(&cfg.root_pkg)
+        .chain(cfg.dep_pkgs.iter())
+        .any(|pkg| {
+            canon_olean.starts_with(&canon_or_self(pkg_lean_lib_dir(pkg)))
+                || canon_olean.starts_with(&canon_or_self(pkg.pkg_root.clone()))
+        });
+    let check_src_hygiene = |src_path: &Path, is_git_pinned_dep: bool| -> Result<()> {
+        let hygiene = load_source_hygiene_cached(src_path).with_context(|| {
+            format!("Failed to read `.lean` source `{}` for imported module `{mod_name}`: fail-closed", src_path.display())
+        })?;
+        let weak = if is_git_pinned_dep { hygiene.has_checking_weakening_option } else { hygiene.checking_weakening_for_module(mod_name) };
+        anyhow::ensure!(
+            !weak,
+            "Soundness hygiene violation in imported module `{mod_name}` ({}): {:?}",
+            src_path.display(), hygiene.disallowed_items_under(allowed_axioms)
+        );
+        anyhow::ensure!(
+            is_git_pinned_dep || !hygiene.native_violation_under(allowed_axioms),
+            "[TurboLean.KernelGate] native_decide/bv_decide in imported module `{mod_name}` ({}) is not admitted by the project's axiom allowlist",
+            src_path.display()
+        );
+        anyhow::ensure!(
+            !hygiene.has_trust_compiler,
+            "Soundness hygiene violation (trustCompiler) in imported module `{mod_name}` ({})",
+            src_path.display()
+        );
+        Ok(())
+    };
     let Some(spec) = specs.into_iter().next() else {
-        let canon_olean = olean_path
-            .canonicalize()
-            .unwrap_or_else(|_| olean_path.to_path_buf());
-        let belongs_to_pkg = std::iter::once(&cfg.root_pkg)
-            .chain(cfg.dep_pkgs.iter())
-            .any(|pkg| {
-                let pkg_root_canon = pkg
-                    .pkg_root
-                    .canonicalize()
-                    .unwrap_or_else(|_| pkg.pkg_root.clone());
-                let pkg_lib_canon = pkg
-                    .pkg_root
-                    .join(&pkg.build_dir)
-                    .join(&pkg.lean_lib_dir)
-                    .canonicalize()
-                    .unwrap_or_else(|_| pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir));
-                canon_olean.starts_with(&pkg_lib_canon) || canon_olean.starts_with(&pkg_root_canon)
-            });
         if belongs_to_pkg {
             // Standalone root-package `.lean` files outside Lake library/exe globs (e.g.
             // `TurboLean.lean` alongside `TurboLean.+`, or auxiliary scripts compiled by
             // `stock_statement_build`) still resolve unambiguously under a root-package source dir.
-            let canon_root_lib = cfg
-                .root_pkg
-                .pkg_root
-                .join(&cfg.root_pkg.build_dir)
-                .join(&cfg.root_pkg.lean_lib_dir)
-                .canonicalize()
-                .unwrap_or_else(|_| {
-                    cfg.root_pkg
-                        .pkg_root
-                        .join(&cfg.root_pkg.build_dir)
-                        .join(&cfg.root_pkg.lean_lib_dir)
-                });
-            let canon_root_pkg = cfg
-                .root_pkg
-                .pkg_root
-                .canonicalize()
-                .unwrap_or_else(|_| cfg.root_pkg.pkg_root.clone());
-            let canon_packages = cfg
-                .root_pkg
-                .pkg_root
-                .join(&cfg.root_pkg.packages_dir)
-                .canonicalize()
-                .unwrap_or_else(|_| cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
+            let canon_root_lib = canon_or_self(pkg_lean_lib_dir(&cfg.root_pkg));
+            let canon_root_pkg = canon_or_self(cfg.root_pkg.pkg_root.clone());
+            let canon_packages = canon_or_self(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
             if canon_olean.starts_with(&canon_root_lib)
-                || (canon_olean.starts_with(&canon_root_pkg)
-                    && !canon_olean.starts_with(&canon_packages))
+                || (canon_olean.starts_with(&canon_root_pkg) && !canon_olean.starts_with(&canon_packages))
             {
-                let rel_slash = module_name_to_rel_slash(mod_name);
-                let base = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.src_dir);
-                let mut roots = vec![base.clone()];
-                roots.extend(
-                    cfg.root_pkg
-                        .libs
-                        .iter()
-                        .filter_map(|l| l.src_dir.as_ref())
-                        .map(|d| base.join(d)),
-                );
-                roots.extend(
-                    cfg.root_pkg
-                        .exes
-                        .iter()
-                        .filter_map(|e| e.src_dir.as_ref())
-                        .map(|d| base.join(d)),
-                );
-                roots.sort();
-                roots.dedup();
-                let cands: Vec<PathBuf> = roots
-                    .into_iter()
-                    .map(|r| r.join(format!("{rel_slash}.lean")))
-                    .filter(|p| p.is_file())
-                    .collect();
-                if cands.len() == 1 {
-                    let standalone_src = &cands[0];
-                    let hygiene = load_source_hygiene_cached(standalone_src).with_context(|| {
-                        format!(
-                            "Failed to read `.lean` source `{}` for imported module `{mod_name}`: fail-closed",
-                            standalone_src.display()
-                        )
-                    })?;
-                    anyhow::ensure!(
-                        !hygiene.checking_weakening_for_module(mod_name),
-                        "Soundness hygiene violation in imported module `{mod_name}` ({}): {:?}",
-                        standalone_src.display(),
-                        hygiene.disallowed_items_under(allowed_axioms)
-                    );
-                    anyhow::ensure!(
-                        !hygiene.native_violation_under(allowed_axioms),
-                        "[TurboLean.KernelGate] native_decide/bv_decide in imported module `{mod_name}` ({}) is not admitted by the project's axiom allowlist",
-                        standalone_src.display()
-                    );
-                    anyhow::ensure!(
-                        !hygiene.has_trust_compiler,
-                        "Soundness hygiene violation (trustCompiler) in imported module `{mod_name}` ({})",
-                        standalone_src.display()
-                    );
+                if let Some(standalone_src) = resolve_standalone_root_pkg_source(cfg, mod_name) {
+                    check_src_hygiene(&standalone_src, false)?;
                     return Ok(true);
                 }
             }
@@ -1993,34 +1978,42 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
         }
         return Ok(false);
     };
-    let hygiene = load_source_hygiene_cached(&spec.src_path).with_context(|| {
-        format!(
-            "Failed to read `.lean` source `{}` for imported module `{mod_name}`: fail-closed",
-            spec.src_path.display()
-        )
-    })?;
-    let is_git_pinned_dep = !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec);
     anyhow::ensure!(
-        if is_git_pinned_dep {
-            !hygiene.has_checking_weakening_option
-        } else {
-            !hygiene.checking_weakening_for_module(mod_name)
-        },
-        "Soundness hygiene violation in imported module `{mod_name}` ({}): {:?}",
-        spec.src_path.display(),
-        hygiene.disallowed_items_under(allowed_axioms)
+        earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), mod_name).is_none(),
+        "Imported module `{mod_name}` in `{}` is shadowed by earlier package library directory: fail-closed",
+        spec.pkg_name
     );
-    anyhow::ensure!(
-        is_git_pinned_dep || !hygiene.native_violation_under(allowed_axioms),
-        "[TurboLean.KernelGate] native_decide/bv_decide in imported module `{mod_name}` ({}) is not admitted by the project's axiom allowlist",
-        spec.src_path.display()
-    );
-    anyhow::ensure!(
-        !hygiene.has_trust_compiler,
-        "Soundness hygiene violation (trustCompiler) in imported module `{mod_name}` ({})",
-        spec.src_path.display()
-    );
+    if belongs_to_pkg {
+        let canon_expected = canon_or_self(spec_olean_path(&spec));
+        anyhow::ensure!(
+            canon_olean == canon_expected,
+            "Workspace/dependency `.olean` `{}` for imported module `{mod_name}` shadows owning package `{}` (`{}`): fail-closed",
+            olean_path.display(), spec.pkg_name, canon_expected.display()
+        );
+    }
+    check_src_hygiene(&spec.src_path, !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec))?;
     Ok(spec.is_root_pkg || crate::splitter::module_has_allowed_ffi(mod_name))
+}
+
+fn resolve_standalone_root_pkg_source(cfg: &ProjectConfig, mod_name: &str) -> Option<PathBuf> {
+    let rel_slash = module_name_to_rel_slash(mod_name);
+    let pkg_head = rel_slash.split('/').next().unwrap_or_default();
+    if rel_slash.is_empty()
+        || resolve_module_in_package(&cfg.root_pkg, true, mod_name).is_some()
+        || is_builtin_toolchain_module(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), mod_name)
+        || dir_claims_module_prefix(&cfg.toolchain_lib_lean, pkg_head)
+        || cfg.dep_pkgs.iter().any(|dp| pkg_claims_module_prefix(dp, &pkg_lean_lib_dir(dp), pkg_head))
+    {
+        return None;
+    }
+    let canon = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let base = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.src_dir);
+    let mut roots = vec![canon(base.clone()), canon(cfg.root_pkg.pkg_root.clone())];
+    roots.extend(cfg.root_pkg.libs.iter().filter_map(|l| l.src_dir.as_ref()).map(|d| canon(base.join(d))));
+    roots.sort();
+    roots.dedup();
+    let mut cands: Vec<PathBuf> = roots.into_iter().map(|r| r.join(format!("{rel_slash}.lean"))).filter(|p| p.is_file()).collect();
+    (cands.len() == 1).then(|| cands.pop()).flatten()
 }
 
 fn resolve_module_source_for_macro_triggers(
@@ -2032,41 +2025,17 @@ fn resolve_module_source_for_macro_triggers(
     mod_name: &str,
 ) -> Option<(PathBuf, bool)> {
     if let Some(c) = cfg {
-        if let Some(root_spec) = resolve_module_in_package(&c.root_pkg, true, mod_name) {
+        if let Some(root_spec) = resolve_importable_module_in_package(&c.root_pkg, true, mod_name) {
             return Some((root_spec.src_path, false));
         }
         for dp in &c.dep_pkgs {
-            if let Some(dep_spec) = resolve_module_in_package(dp, false, mod_name) {
+            if let Some(dep_spec) = resolve_importable_module_in_package(dp, false, mod_name) {
                 let is_pinned = is_git_pinned_manifest_package(c, &dep_spec);
                 return Some((dep_spec.src_path, is_pinned));
             }
         }
-        let rel_slash = module_name_to_rel_slash(mod_name);
-        let base = c.root_pkg.pkg_root.join(&c.root_pkg.src_dir);
-        let mut roots = vec![base.clone()];
-        roots.extend(
-            c.root_pkg
-                .libs
-                .iter()
-                .filter_map(|l| l.src_dir.as_ref())
-                .map(|d| base.join(d)),
-        );
-        roots.extend(
-            c.root_pkg
-                .exes
-                .iter()
-                .filter_map(|e| e.src_dir.as_ref())
-                .map(|d| base.join(d)),
-        );
-        roots.sort();
-        roots.dedup();
-        let cands: Vec<PathBuf> = roots
-            .into_iter()
-            .map(|r| r.join(format!("{rel_slash}.lean")))
-            .filter(|p| p.is_file())
-            .collect();
-        if cands.len() == 1 {
-            return Some((cands.into_iter().next().unwrap(), false));
+        if let Some(src) = resolve_standalone_root_pkg_source(c, mod_name) {
+            return Some((src, false));
         }
     } else if let Some(proj_dir) = fallback_project_dir {
         let rel_slash = module_name_to_rel_slash(mod_name);
@@ -2261,10 +2230,10 @@ fn verify_target_quoted_macro_cmd_parse(
                 if !c.lean_bin.as_os_str().is_empty() {
                     let (lp, ld) = match lean_path_opt {
                         Some(custom_lp) => {
-                            let (_, def_ld) = build_lean_search_path(c, false);
+                            let (_, def_ld) = try_build_lean_search_path(c, false)?;
                             (custom_lp.to_string(), def_ld)
                         }
-                        None => build_lean_search_path(c, false),
+                        None => try_build_lean_search_path(c, false)?,
                     };
                     return Ok((c.root_pkg.pkg_root.clone(), c.lean_bin.clone(), lp, ld));
                 }
@@ -2281,7 +2250,7 @@ fn verify_target_quoted_macro_cmd_parse(
                     format!("{custom_lp}:{}", tc_lib_lean.display())
                 }
                 _ => {
-                    let remote_lp = lake_build::resolve_remote_lean_path(&work_dir, None);
+                    let remote_lp = lake_build::try_resolve_remote_lean_path(&work_dir, None)?;
                     if remote_lp.is_empty() {
                         tc_lib_lean.display().to_string()
                     } else {
@@ -2803,6 +2772,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         .flatten()
         .chain(root_modules.iter().cloned())
         .collect();
+    ensure_caller_lean_path_utf8()?;
     if worklist.is_empty() {
         return Ok(0);
     }
@@ -2810,8 +2780,8 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     let tc_lib = cfg.as_ref().map(|c| c.toolchain_lib_lean.clone()).ok();
     let tc_gh = cfg.as_ref().map(|c| c.lean_githash.clone()).ok();
     let lean_path = match &cfg {
-        Ok(c) => build_lean_search_path(c, false).0,
-        Err(_) => lake_build::resolve_remote_lean_path(canon_dir, None),
+        Ok(c) => try_build_lean_search_path(c, false)?.0,
+        Err(_) => lake_build::try_resolve_remote_lean_path(canon_dir, None)?,
     };
     reject_imported_macro_trigger_invocations_with_cfg(
         cfg.as_ref().ok(),
@@ -2819,13 +2789,34 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         None,
         Some(&lean_path),
     )?;
-    let dirs = olean_search_dirs(&lean_path, tc_lib.as_deref().unwrap_or(Path::new("")));
+    let mut dirs = olean_search_dirs(&lean_path, tc_lib.as_deref().unwrap_or(Path::new("")));
+    dirs.retain(|d| !d.as_os_str().is_empty());
     let mut seen = HashSet::new();
     let mut imported: Vec<(String, PathBuf)> = Vec::new();
     let mut toolchain_imported: Vec<(String, PathBuf)> = Vec::new();
+    let mut imported_names: HashSet<String> = worklist[..worklist.len().saturating_sub(root_modules.len())]
+        .iter()
+        .cloned()
+        .collect();
+    let root_set: HashSet<&str> = root_modules.iter().map(String::as_str).collect();
     while let Some(m) = worklist.pop() {
         if !seen.insert(m.clone()) {
             continue;
+        }
+        if let Ok(ref c) = cfg {
+            let allow_top_exe = !imported_names.contains(&m)
+                && root_set.contains(m.as_str())
+                && resolve_module_in_package(&c.root_pkg, true, &m).is_some();
+            if !allow_top_exe
+                && resolve_importable_module_in_package(&c.root_pkg, true, &m).is_none()
+                && matches!(resolve_import_site(c, &m), ImportSite::Unresolved)
+                && resolve_standalone_root_pkg_source(c, &m).is_none()
+                && (resolve_module_in_package(&c.root_pkg, true, &m).is_some()
+                    || root_lib_shadows(c, &m).is_some()
+                    || earlier_pkg_lib_shadows(c, None, &m).is_some())
+            {
+                anyhow::bail!("unidentified or shadowed prebuilt module {m}");
+            }
         }
         let Some(path) = resolve_olean_along_search_dirs(&dirs, &m) else {
             continue;
@@ -2842,7 +2833,10 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
                 path.display()
             )
         })?;
-        worklist.extend(imps.into_iter().map(|i| i.module));
+        for imp in imps {
+            imported_names.insert(imp.module.clone());
+            worklist.push(imp.module);
+        }
         imported.push((m, path));
     }
     if imported.is_empty() {
@@ -2853,13 +2847,20 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     )?;
     let mut pending_audit = Vec::new();
     let mut pending_replay = Vec::new();
-    let (replay_lp, _) = build_lean_search_path(&cfg, false);
+    let (replay_lp, _) = try_build_lean_search_path(&cfg, false)?;
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &replay_lp);
     replay_batch.set_batch_read_only(true);
     let mut cone = Vec::with_capacity(imported.len());
     for (m, path) in imported {
+        let allow_top_exe = !imported_names.contains(&m) && root_set.contains(m.as_str());
+        if !allow_top_exe
+            && resolve_importable_module_in_package(&cfg.root_pkg, true, &m).is_none()
+            && resolve_module_in_package(&cfg.root_pkg, true, &m).is_some()
+        {
+            anyhow::bail!("unidentified or shadowed prebuilt module {m}");
+        }
         let needs_audit =
-            verify_imported_package_module_source_hygiene(&cfg, &m, &path, allowed_axioms)?;
+            verify_package_module_source_hygiene(&cfg, &m, &path, allowed_axioms, allow_top_exe)?;
         cone.push((m, path, needs_audit));
     }
     // One row for the whole cone replaces thousands of per-module authority lookups (each

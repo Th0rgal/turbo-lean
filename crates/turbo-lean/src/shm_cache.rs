@@ -771,6 +771,31 @@ pub(crate) fn toml_value(text: &str, section: &str, key: &str) -> Option<String>
     found
 }
 
+/// Top-level tables of `turbo-lean.toml` that some reader consumes.
+const KNOWN_PROJECT_TOML_TABLES: &str = "accelerators audit-spec audit_spec axioms build cache \
+     csimp ffi host_effects hygiene implemented_by kernel project telemetry unsafe verify worktree \
+     zygote";
+
+/// A warning naming the top-level tables (or keys) of a `turbo-lean.toml` that no reader
+/// consumes, so they have no effect (#798 item 3, e.g. `[prebuilt]`). A file that does not
+/// parse gets none: its readers already report it.
+pub(crate) fn unknown_project_toml_warning(text: &str) -> Option<String> {
+    let known: Vec<&str> = KNOWN_PROJECT_TOML_TABLES.split_whitespace().collect();
+    let doc = text.parse::<toml::Table>().ok()?;
+    let unknown: Vec<String> = doc
+        .keys()
+        .filter(|k| !known.contains(&k.as_str()))
+        .map(|k| format!("`[{k}]`"))
+        .collect();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "turbo-lean.toml has unknown top-level table(s) {}; they are ignored (known: {})",
+            unknown.join(", "),
+            known.join(", ")
+        )
+    })
+}
+
 pub(crate) fn toml_string_array(text: &str, section: &str, key: &str) -> Option<Vec<String>> {
     toml_value(text, section, key).map(|v| parse_relaxed_toml_string_array(&v))
 }

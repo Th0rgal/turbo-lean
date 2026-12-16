@@ -2736,7 +2736,7 @@ pub(super) static REPLAY_PERMITS: ReplayPermits = ReplayPermits::new();
 /// Private (anonymous) resident MiB of `pid`: `statm` resident minus file-backed/shared pages, so
 /// mmapped `.olean` imports shared through the page cache do not count. Elsewhere
 /// [`measure_process_rss_mb`].
-pub(super) fn measure_private_rss_mb(pid: u32) -> u64 {
+pub(crate) fn measure_private_rss_mb(pid: u32) -> u64 {
     #[cfg(target_os = "linux")]
     if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm")) {
         let pages: Vec<u64> = statm.split_whitespace().take(3).filter_map(|f| f.parse().ok()).collect();
@@ -3449,6 +3449,19 @@ pub(super) fn build_worker_crash_diagnostics(
     if !stderr_tail.is_empty() {
         message.push_str(": ");
         message.push_str(&stderr_tail);
+    }
+    // #794: a worker under the `--max-memory-mb` cap that died allocating (Lean's `INTERNAL
+    // PANIC: out of memory`, exit 1) or by a signal names the cap and the knobs that raise it.
+    if let Some(mb) = worker.rlimit_mb {
+        message.push_str(&match status {
+            Some(st) => ReplayWorkerBudget::memory_kill_note(&st, &stderr_tail, Some(mb)),
+            None if stderr_tail.to_ascii_lowercase().contains("out of memory") => format!(
+                "\nworker failed to allocate under the per-worker memory cap of {mb} MiB \
+                 (RLIMIT_DATA from --max-memory-mb / TURBO_LEAN_MAX_MEMORY_MB); raise the \
+                 budget or lower the worker count"
+            ),
+            None => String::new(),
+        });
     }
     WorkerCrashDiagnostics {
         message,

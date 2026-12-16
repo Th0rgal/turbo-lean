@@ -9232,6 +9232,7 @@ pub(crate) fn is_unshadowed_toolchain_olean_import(
             .dep_pkgs
             .iter()
             .any(|dp| resolve_module_in_package(dp, false, mod_name).is_some())
+        || earlier_pkg_lib_shadows(cfg, None, mod_name).is_some()
     {
         return false;
     }
@@ -10128,7 +10129,10 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                     );
                 }
                 if let Some(sub_spec) = matches.first().cloned() {
-                    if sub_spec.precompile_modules {
+                    if sub_spec.precompile_modules
+                        || earlier_pkg_lib_shadows(cfg, Some(&sub_spec.build_lib_lean_dir), &imp)
+                            .is_some()
+                    {
                         return Ok(None);
                     }
                     let key = (sub_spec.pkg_root.clone(), sub_spec.module_name.clone());
@@ -11822,8 +11826,42 @@ fn build_module_dag_inner_unchecked(
                     }
                 }
             }
+            let canon_path = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            if spec.is_exe_target {
+                let lib_owner = if spec.is_root_pkg {
+                    dep_closure_memo.resolve_root_pkg_importable(cfg, &spec.module_name)
+                } else {
+                    dep_closure_memo.resolve_dep_pkg_matches(cfg, &spec.module_name).iter().find(|s| s.pkg_root == spec.pkg_root).cloned()
+                };
+                if let Some(ref lib_spec) = lib_owner {
+                    anyhow::ensure!(
+                        canon_path(&spec.src_path) == canon_path(&lib_spec.src_path),
+                        "Non-importable executable root `{}` shadows sibling library module `{}`: fail-closed",
+                        spec.module_name, lib_spec.target_name
+                    );
+                } else {
+                    let exe_rel = module_name_to_rel_slash(&spec.module_name);
+                    let pkg_head = exe_rel.split('/').next().unwrap_or_default();
+                    let sibling_src = package_by_root(cfg, &spec.pkg_root).is_some_and(|p| {
+                        let base = p.pkg_root.join(&p.src_dir);
+                        std::iter::once(base.clone())
+                            .chain(p.libs.iter().filter_map(|l| l.src_dir.as_ref()).map(|d| base.join(d)))
+                            .map(|r| r.join(format!("{exe_rel}.lean")))
+                            .any(|c| c.is_file() && canon_path(&c) != canon_path(&spec.src_path))
+                    });
+                    let shadows = sibling_src
+                        || (!cfg.toolchain_lib_lean.as_os_str().is_empty() && dir_claims_module_prefix(&cfg.toolchain_lib_lean, pkg_head))
+                        || other_pkg_shadows_exe_prefix(cfg, &spec.pkg_root, pkg_head)
+                        || (!is_untrusted && external_lean_path_dirs.iter().any(|d| dir_claims_module_prefix(d, pkg_head)));
+                    anyhow::ensure!(
+                        !shadows,
+                        "Non-importable executable root `{}` in `{}` shadows module prefix `{}`: fail-closed",
+                        spec.module_name, spec.pkg_name, pkg_head
+                    );
+                }
+            }
             if let Some(existing) = nodes.get_mut(&spec.module_name) {
-                if existing.pkg_root != spec.pkg_root || existing.src_path != spec.src_path {
+                if existing.pkg_root != spec.pkg_root || canon_path(&existing.src_path) != canon_path(&spec.src_path) {
                     anyhow::bail!(
                     "Ambiguous module `{}` resolved in multiple packages or paths (`{}` at {} vs `{}` at {})",
                     spec.module_name,
@@ -12112,6 +12150,10 @@ fn build_module_dag_inner_unchecked(
                 );
                 }
                 if let Some(dep_spec) = dep_matches.first().cloned() {
+                    anyhow::ensure!(
+                        earlier_pkg_lib_shadows(cfg, Some(&dep_spec.build_lib_lean_dir), imp).is_none(),
+                        "unidentified or shadowed prebuilt module {imp}"
+                    );
                     let importer_in_shared = !spec.is_exe_target
                         && requested_shared_libs
                             .iter()
@@ -12170,35 +12212,27 @@ fn build_module_dag_inner_unchecked(
                 }
                 // 3. In trusted mode only, check if `imp` exists as a prebuilt `.olean` in `.lake/packages/*/.lake/build/lib/lean` or `LEAN_PATH`
                 // BEFORE checking the toolchain library, matching Lean's actual `LEAN_PATH` search order.
+                let rel_slash = module_name_to_rel_slash(imp);
+                let unowned_pkg_olean = std::iter::once(&cfg.root_pkg)
+                    .chain(cfg.dep_pkgs.iter())
+                    .any(|p| pkg_lean_lib_dir(p).join(format!("{rel_slash}.olean")).is_file());
+                anyhow::ensure!(!unowned_pkg_olean, "unidentified or shadowed prebuilt module {imp}");
                 if !is_untrusted {
-                    let rel_slash = module_name_to_rel_slash(imp);
-                    let mut found_prebuilt: Option<PathBuf> = None;
-                    for dp in &cfg.dep_pkgs {
-                        let cand = dp
-                            .pkg_root
-                            .join(&dp.build_dir)
-                            .join(&dp.lean_lib_dir)
-                            .join(format!("{}.olean", rel_slash));
-                        if cand.is_file() {
-                            found_prebuilt = Some(cand);
-                            break;
-                        }
-                    }
-                    if found_prebuilt.is_none() {
-                        for dir in &external_lean_path_dirs {
-                            let cand = dir.join(format!("{}.olean", rel_slash));
-                            if cand.is_file()
-                                && !is_verified_toolchain_olean_file(
-                                    &cfg.toolchain_lib_lean,
-                                    Some(&cfg.lean_githash),
-                                    &cand,
-                                )
-                            {
-                                found_prebuilt = Some(cand);
-                                break;
-                            }
-                        }
-                    }
+                    let pkg_head = rel_slash.split('/').next().unwrap_or_default();
+                    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+                    let found_prebuilt = external_lean_path_dirs
+                        .iter()
+                        .find(|d| !crate::zygote::is_toolchain_dir_match(d, tc_opt) && dir_claims_module_prefix(d, pkg_head))
+                        .map(|dir| {
+                            anyhow::ensure!(earlier_pkg_lib_shadows(cfg, None, imp).is_none(), "unidentified or shadowed prebuilt module {imp}");
+                            let cand = dir.join(format!("{rel_slash}.olean"));
+                            anyhow::ensure!(
+                                cand.is_file() && !is_verified_toolchain_olean_file(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), &cand),
+                                "unidentified or shadowed prebuilt module {imp} in {}", dir.display()
+                            );
+                            Ok(cand)
+                        })
+                        .transpose()?;
                     if let Some(pb_path) = found_prebuilt {
                         let pb_closure = dep_closure_memo
                             .collect_prebuilt_olean_closure(cfg, imp, &pb_path)
@@ -12223,6 +12257,7 @@ fn build_module_dag_inner_unchecked(
                     Some(&cfg.lean_githash),
                     imp,
                 ) {
+                    anyhow::ensure!(earlier_pkg_lib_shadows(cfg, None, imp).is_none(), "unidentified or shadowed prebuilt module {imp}");
                     continue;
                 }
                 anyhow::bail!(
@@ -12576,7 +12611,16 @@ fn build_module_dag_inner_unchecked(
             break;
         }
     }
-    let dag_mod_names: HashSet<String> = nodes.keys().cloned().collect();
+    let canon_p = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let dag_mod_names: HashSet<String> = nodes
+        .values()
+        .filter(|n| {
+            !n.is_exe_target
+                || dep_closure_memo.resolve_root_pkg_importable(cfg, &n.module_name).is_some_and(|s| canon_p(&s.src_path) == canon_p(&n.src_path))
+                || dep_closure_memo.resolve_dep_pkg_matches(cfg, &n.module_name).iter().any(|s| s.pkg_root == n.pkg_root && canon_p(&s.src_path) == canon_p(&n.src_path))
+        })
+        .map(|n| n.module_name.clone())
+        .collect();
     for node in nodes.values_mut() {
         node.external_olean_deps
             .retain(|(ext_m, _)| !dag_mod_names.contains(ext_m));

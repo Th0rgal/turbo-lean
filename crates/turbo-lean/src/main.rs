@@ -56,7 +56,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use db::TurboStore;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -220,6 +220,9 @@ enum Commands {
         /// Compute backend (`cpu` or `auto`)
         #[arg(long, default_value = "cpu")]
         backend: String,
+        /// Lean project root; a relative `FILE` is resolved against it (like `check`)
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
     },
     /// Show live machine-wide CAS, SQLite WAL, and Singleflight status
     Status,
@@ -258,6 +261,10 @@ enum Commands {
         /// Optional base `.tlpack` archive or manifest JSON; export only actions/blobs absent from the base with a bound `BaseAttestation`
         #[arg(long)]
         delta_from: Option<PathBuf>,
+        /// Write the pack even when it has 0 actions while the store holds `local_unaudited`
+        /// (fast-local build) actions, which are never exported; by default this fails
+        #[arg(long)]
+        allow_empty: bool,
     },
     /// Import and BLAKE3-verify a .tlpack CAS bundle into local SQLite & CAS
     Import {
@@ -384,6 +391,9 @@ enum Commands {
         /// Optional expected project-wide InterfaceHash (BLAKE3 hex)
         #[arg(long)]
         expected_interface_hash: Option<String>,
+        /// Require an exact, independently supplied CI or pr-verify action key (does not authenticate the receipt)
+        #[arg(long)]
+        expected_action_key: Option<String>,
         /// Optional baseline receipt JSON file to diff per-file theorem interfaces against
         #[arg(long)]
         baseline_receipt: Option<PathBuf>,
@@ -491,6 +501,9 @@ enum Commands {
         /// (defaults to `<project_root>/TRUSTED.md` when present)
         #[arg(long)]
         trusted_manifest: Option<PathBuf>,
+        /// Lean project root; relative `FILES` are resolved against it (like `check`)
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
     },
     #[command(
         about = "Source-level human spec card: contract surface, syntactic refs, hygiene, and audit witnesses"
@@ -550,12 +563,13 @@ enum Commands {
         /// Agent to configure (`auto` = every detected agent; `all` = try all three)
         #[arg(long, value_enum, default_value = "auto")]
         agent: onboarding::AgentChoice,
-        /// `user` registers once for every project; `project` writes `.mcp.json` (Claude Code only) in the project root of `--project-dir`
-        #[arg(long, value_enum, default_value = "user")]
-        scope: onboarding::Scope,
-        /// Project directory for `--scope project`
-        #[arg(long, default_value = ".")]
-        project_dir: PathBuf,
+        /// `user` registers once for every project; `project` writes `.mcp.json`, `opencode.json` and
+        /// `.codex/config.toml` in the project root (default: `project` with `--project-dir`, else `user`)
+        #[arg(long, value_enum)]
+        scope: Option<onboarding::Scope>,
+        /// Project directory (defaults to the current one); implies `--scope project`
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
         /// Show what would change without writing anything
         #[arg(long)]
         dry_run: bool,
@@ -633,6 +647,13 @@ enum DaemonCommands {
 fn main() -> Result<()> {
     let process_t0 = std::time::Instant::now();
     let cli = Cli::parse();
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        for k in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {
+            std::env::remove_var(k);
+        }
+    } else if let Some(anchored_lp) = module_builder::caller_lean_path_utf8()? {
+        std::env::set_var("LEAN_PATH", anchored_lp);
+    }
     // Global flags (`--max-memory-mb`, `--no-auto-worktree-link`, `--no-rebuild-upstream` /
     // `--frozen-cone`) must reach the process env before ANY early return (the `daemon`
     // short-circuit below) or lifecycle/one-shot setup, not only inside `run`. Idempotent.
@@ -657,7 +678,11 @@ fn main() -> Result<()> {
             scope,
             project_dir,
             dry_run,
-        } => return onboarding::run_setup(*agent, *scope, project_dir, *dry_run, cli.json),
+        } => {
+            let scope = onboarding::effective_scope(*scope, project_dir.as_deref());
+            let dir = project_dir.as_deref().unwrap_or(Path::new("."));
+            return onboarding::run_setup(*agent, scope, dir, *dry_run, cli.json);
+        }
         Commands::Doctor { project_dir } => return onboarding::run_doctor(project_dir, cli.json),
         _ => {}
     }
@@ -842,6 +867,14 @@ mod invocation_receipt_tests {
     }
 }
 
+/// `file` under `--project-dir` when relative and present there, as `check` resolves it.
+fn under_project_dir(project_dir: Option<&Path>, file: &Path) -> PathBuf {
+    match project_dir {
+        Some(dir) if file.is_relative() && dir.join(file).exists() => dir.join(file),
+        _ => file.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod global_cli_flag_tests {
     use super::*;
@@ -885,6 +918,35 @@ mod global_cli_flag_tests {
             None => std::env::remove_var(env),
         }
     }
+
+    #[test]
+    fn project_dir_is_accepted_by_fast_check_audit_spec_and_setup() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' ')).unwrap().command;
+        let cmd = parse("turbo-lean fast-check A.lean --decl t --project-dir /p");
+        assert!(matches!(cmd, Commands::FastCheck { project_dir: Some(p), .. } if p == Path::new("/p")));
+        let cmd = parse("turbo-lean audit-spec A.lean B.lean --project-dir .");
+        assert!(matches!(cmd, Commands::AuditSpec { files, project_dir: Some(_), .. } if files.len() == 2));
+        let scope = |args: &str| match parse(args) {
+            Commands::Setup { scope, project_dir, .. } => {
+                onboarding::effective_scope(scope, project_dir.as_deref())
+            }
+            _ => unreachable!(),
+        };
+        use onboarding::Scope::{Project, User};
+        assert_eq!(scope("turbo-lean setup"), User);
+        assert_eq!(scope("turbo-lean setup --project-dir ."), Project);
+        assert_eq!(scope("turbo-lean setup --scope project"), Project);
+        assert_eq!(scope("turbo-lean setup --scope user --project-dir ."), User);
+        // Relative files resolve under --project-dir when they exist there; otherwise unchanged.
+        let dir = std::env::temp_dir().join(format!("tl_under_dir_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        std::fs::write(dir.join("Sub/A.lean"), "").unwrap();
+        let under = |dir: Option<&Path>, f: &str| under_project_dir(dir, Path::new(f));
+        assert_eq!(under(Some(&dir), "Sub/A.lean"), dir.join("Sub/A.lean"));
+        assert_eq!(under(Some(&dir), "Missing.lean"), Path::new("Missing.lean"));
+        assert_eq!(under(Some(&dir), "/abs/X.lean"), Path::new("/abs/X.lean"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 fn exit_with_receipt(code: i32, explicit_status: Option<&std::process::ExitStatus>) -> ! {
@@ -908,6 +970,7 @@ pub(crate) fn apply_global_cli_env(cli: &Cli) {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    module_builder::ensure_caller_lean_path_utf8()?;
     let run_setup_started = std::time::Instant::now();
     apply_global_cli_env(&cli);
     if let Some((what, project_dir)) = match &cli.command {
@@ -1116,6 +1179,10 @@ fn run(cli: Cli) -> Result<()> {
             (imp_dir, None)
         }
         Commands::AgentStep { .. } | Commands::Eval { .. } => (eval_project_root.clone(), None),
+        // `--cone` builds the dependency cone, so it reads `[host_effects] trust` like `build`.
+        Commands::Export {
+            cone, project_dir, ..
+        } => (export_config_dir(cone.as_deref(), project_dir.as_deref()), None),
         Commands::Mcp { project_dir } => (
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
             None,
@@ -1283,6 +1350,9 @@ fn run(cli: Cli) -> Result<()> {
     std::env::remove_var(splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
     if let Some(ref dir) = dir {
         let config = splitter::read_project_config(dir, rev)?.unwrap_or_default();
+        if let Some(warning) = shm_cache::unknown_project_toml_warning(&config) {
+            eprintln!("turbo-lean: warning: {warning}");
+        }
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
             .map(|v| shm_cache::unquote_toml_scalar(&v));
         if rev.is_some()
@@ -1493,6 +1563,7 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
+    module_builder::ensure_caller_lean_path_utf8()?;
     // Fast stateless paths that do not need to open SQLite (`state.db`):
     if let Commands::Impact {
         file,
@@ -1534,10 +1605,15 @@ fn run(cli: Cli) -> Result<()> {
         kernel,
         proved_runs,
         ref trusted_manifest,
+        ref project_dir,
     } = cli.command
     {
+        let files: Vec<PathBuf> = files
+            .iter()
+            .map(|f| under_project_dir(project_dir.as_deref(), f))
+            .collect();
         return fast_check::run_audit_spec_command_with_proved_runs(
-            files,
+            &files,
             decl.as_deref(),
             cli.json,
             policy.as_deref(),
@@ -1615,6 +1691,7 @@ fn run(cli: Cli) -> Result<()> {
         receipt,
         receipt_flag,
         expected_interface_hash,
+        expected_action_key,
         baseline_receipt,
         verify_pubkey,
         require_signature,
@@ -1625,6 +1702,7 @@ fn run(cli: Cli) -> Result<()> {
             receipt,
             receipt_flag,
             expected_interface_hash,
+            expected_action_key,
             baseline_receipt,
             verify_pubkey,
             require_signature,
@@ -1695,12 +1773,16 @@ fn run(cli: Cli) -> Result<()> {
         verify_determinism: false,
     } = cli.command
     {
+        let anchored_cli_lp = match lean_path.as_deref() {
+            Some(lp) => Some(module_builder::anchor_lean_path_str(lp, Some(&std::env::current_dir()?))?),
+            None => None,
+        };
         if std::env::var("TURBO_LEAN_VERIFY_DETERMINISM").as_deref() != Ok("1") {
             if let Some((_, reply)) = zygote::try_stateless_eval_shm_cache(
                 &resolved_cache_root,
                 file,
                 project_dir.as_deref(),
-                lean_path.as_deref(),
+                anchored_cli_lp.as_deref(),
             ) {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&reply)?);
@@ -2125,6 +2207,8 @@ fn run(cli: Cli) -> Result<()> {
             // restarts after this process built or waited for the worker. The worker is the one
             // of the project the check runs in, which `.` may only contain (`check proj/A.lean`).
             let _budget_restart = if remote_http.is_none() {
+                // Refuse a bad Lake config or an unknown `--decl` before the worker build (#815).
+                check::check_static_preflight(&file, &project_dir, decl.as_deref())?;
                 let worker_project = check::check_project_dir(&file, &project_dir);
                 let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
                 if splitter::allow_macro_cmd_enabled() {
@@ -2205,7 +2289,9 @@ fn run(cli: Cli) -> Result<()> {
             file,
             decl,
             backend,
+            project_dir,
         } => {
+            let file = under_project_dir(project_dir.as_deref(), &file);
             if !matches!(backend.trim().to_ascii_lowercase().as_str(), "cpu" | "auto") {
                 anyhow::bail!(
                     "Unsupported fast-check backend `{backend}` (only local multi-core `cpu` / `auto` is supported)"
@@ -2289,6 +2375,7 @@ fn run(cli: Cli) -> Result<()> {
             cone,
             project_dir,
             delta_from,
+            allow_empty,
         } => pack::run_export_command_with_delta(
             &store,
             cli.json,
@@ -2298,6 +2385,7 @@ fn run(cli: Cli) -> Result<()> {
             cone,
             project_dir,
             delta_from,
+            allow_empty,
         ),
 
         Commands::Import {
@@ -2401,6 +2489,7 @@ fn run(cli: Cli) -> Result<()> {
             receipt,
             receipt_flag,
             expected_interface_hash,
+            expected_action_key,
             baseline_receipt,
             verify_pubkey,
             require_signature,
@@ -2409,6 +2498,7 @@ fn run(cli: Cli) -> Result<()> {
             receipt,
             receipt_flag,
             expected_interface_hash,
+            expected_action_key,
             baseline_receipt,
             verify_pubkey,
             require_signature,
@@ -2468,6 +2558,7 @@ fn run(cli: Cli) -> Result<()> {
             kernel,
             proved_runs,
             trusted_manifest,
+            ..
         } => fast_check::run_audit_spec_command_with_proved_runs(
             &files,
             decl.as_deref(),
@@ -2518,13 +2609,12 @@ fn run(cli: Cli) -> Result<()> {
             }
             let may_declare_inputs = module_builder::workspace_may_declare_lake_inputs(&proj_dir);
 
-            let (mut env_vars, lean_bin, req_lp) = if let Some(lp) = lean_path {
+            let caller_cwd = std::env::current_dir()?;
+            let caller_cwd_utf8 = module_builder::path_to_utf8_lean_path_entry(&caller_cwd)?;
+            let (mut env_vars, lean_bin, req_lp) = if let Some(raw_lp) = lean_path {
+                let lp = module_builder::anchor_lean_path_str(&raw_lp, Some(&caller_cwd))?;
                 let (mut ev, lb) = pack::resolve_server_lean_env_and_bin(&store, &toolchain, &lp)?;
-                if lp.is_empty() {
-                    ev.remove("LEAN_PATH");
-                } else {
-                    ev.insert("LEAN_PATH".to_string(), lp.clone());
-                }
+                ev.insert("LEAN_PATH".to_string(), lp.clone());
                 (ev, lb, lp)
             } else if !may_declare_inputs
                 && !proj_dir.join(".lake/packages").is_dir()
@@ -2532,7 +2622,7 @@ fn run(cli: Cli) -> Result<()> {
                 && zygote::has_active_local_zygote_daemon(&store)
             {
                 let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
-                let lp = lake_build::resolve_remote_lean_path(&canon_proj, None);
+                let lp = lake_build::try_resolve_remote_lean_path(&canon_proj, None)?;
                 let mut ev = std::collections::HashMap::new();
                 ev.insert("LEAN_PATH".to_string(), lp.clone());
                 (
@@ -2551,14 +2641,14 @@ fn run(cli: Cli) -> Result<()> {
                         proj_dir.display()
                     );
                 } else {
-                    let caller_lp = std::env::var("LEAN_PATH").unwrap_or_default();
+                    let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
                     let (ev, lb) =
                         pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
                     let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
                     (ev, lb, lp)
                 }
             } else {
-                let caller_lp = std::env::var("LEAN_PATH").unwrap_or_default();
+                let caller_lp = module_builder::caller_lean_path_utf8()?.unwrap_or_default();
                 let (ev, lb) =
                     pack::resolve_server_lean_env_and_bin(&store, &toolchain, &caller_lp)?;
                 let lp = ev.get("LEAN_PATH").cloned().unwrap_or_default();
@@ -2577,12 +2667,7 @@ fn run(cli: Cli) -> Result<()> {
                     canon_proj.to_string_lossy().to_string(),
                 );
             }
-            if let Ok(cwd) = std::env::current_dir() {
-                env_vars.insert(
-                    "TURBO_LEAN_CALLER_CWD".to_string(),
-                    cwd.to_string_lossy().to_string(),
-                );
-            }
+            env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), caller_cwd_utf8);
 
             let needs_direct_lean = source.contains("IO.Process.exit")
                 || source.lines().take(20).any(|l| {
@@ -2764,5 +2849,50 @@ fn run(cli: Cli) -> Result<()> {
         Commands::Setup { .. } | Commands::Doctor { .. } => {
             unreachable!("handled before opening SQLite store")
         }
+    }
+}
+
+/// Directory whose `turbo-lean.toml` configures `export`: the `--cone` project (as resolved by
+/// the cone export), none for a whole-store export.
+fn export_config_dir(cone: Option<&str>, project_dir: Option<&std::path::Path>) -> Option<PathBuf> {
+    cone.map(|_| project_dir.unwrap_or(std::path::Path::new(".")).to_path_buf())
+}
+
+#[cfg(test)]
+mod export_cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn export_cone_reads_project_config_and_allow_empty_parses() {
+        let dir = std::env::temp_dir().join(format!("tl_export_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("turbo-lean.toml"),
+            "[host_effects]\ntrust = [\"ProofWidgets.Component.Basic\"]\n",
+        )
+        .unwrap();
+        let p = dir.to_str().unwrap();
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Export {
+                cone,
+                project_dir,
+                allow_empty,
+                ..
+            } => (export_config_dir(cone.as_deref(), project_dir.as_deref()), allow_empty),
+            _ => unreachable!(),
+        };
+        let cone = ["turbo-lean", "export", "-o", "x", "--cone", "Main", "-p", p];
+        let (cfg, allow_empty) = parse(&cone);
+        assert!(!allow_empty);
+        let config = splitter::read_project_config(&cfg.unwrap(), None).unwrap().unwrap();
+        assert_eq!(
+            shm_cache::toml_string_array(&config, "host_effects", "trust").unwrap(),
+            ["ProofWidgets.Component.Basic"]
+        );
+        let (cfg, _) = parse(&["turbo-lean", "export", "-o", "x", "--cone", "Main"]);
+        assert_eq!(cfg.as_deref(), Some(std::path::Path::new(".")));
+        assert_eq!(parse(&["turbo-lean", "export", "-o", "x", "--allow-empty"]), (None, true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

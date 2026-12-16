@@ -58,6 +58,112 @@ pub(crate) fn check_project_dir(file: &Path, project_dir: &Path) -> PathBuf {
     resolve_check_project_and_target(file, project_dir).0
 }
 
+/// Cheap static gates run before the proof worker build, import hydration and replay (#815):
+/// a project with a lakefile whose target imports anything must resolve its Lake config (the
+/// import freshness gate needs it anyway), and `--decl` must name a declaration of the file or
+/// of its workspace imports. Anything the splitter cannot decide (ambiguous scopes) is left to
+/// the full check, so this only rejects what `check` would reject after the replay.
+pub(crate) fn check_static_preflight(
+    file: &Path,
+    project_dir: &Path,
+    decl: Option<&str>,
+) -> Result<()> {
+    let (canon_dir, resolved_file) = resolve_check_project_and_target(file, project_dir);
+    let Ok(src) = fs::read_to_string(&resolved_file) else {
+        return Ok(());
+    };
+    let split = split_lean_source(&src, &[]);
+    let has_lakefile = ["lakefile.lean", "lakefile.toml"]
+        .iter()
+        .any(|name| canon_dir.join(name).is_file());
+    if has_lakefile
+        && !crate::module_builder::parse_header_imports(&split.imports_header).is_empty()
+    {
+        crate::module_builder::resolve_project_config(&canon_dir).with_context(|| {
+            format!(
+                "Failed to resolve Lean options and workspace configuration in {}",
+                canon_dir.display()
+            )
+        })?;
+    }
+    let Some(target) = decl else {
+        return Ok(());
+    };
+    let in_file = splitter::find_decl_shard_index(&split.shards, target);
+    if split.has_ambiguous_scope || !matches!(in_file, Ok(None)) {
+        return Ok(());
+    }
+    let mut needs_lean = false;
+    let imported =
+        resolve_workspace_imported_decl_submodule(&canon_dir, &resolved_file, target, |_, _, _| {
+            needs_lean = true;
+            anyhow::bail!("deferred to the full check")
+        });
+    if needs_lean || !matches!(imported, Ok(None)) {
+        return Ok(());
+    }
+    anyhow::bail!(decl_not_found_message(target, file, &split.shards))
+}
+
+/// The `--decl` miss error, with up to 3 nearby declaration names of the file: a name that
+/// differs by leading namespaces (`Nat.add_comm` / `Chapter2.Nat.add_comm`), then the same last
+/// component, then the smallest edit distance of the last component.
+pub(crate) fn decl_not_found_message(
+    target: &str,
+    file: &Path,
+    shards: &[splitter::TheoremShard],
+) -> String {
+    let last = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
+    let bare = target.trim_start_matches("_root_.");
+    let target_last = last(bare);
+    let max_distance = 2 + (target_last.chars().count() / 3).max(1);
+    let mut ranked: Vec<(usize, &str)> = shards
+        .iter()
+        .map(|shard| shard.decl_name())
+        .filter_map(|name| {
+            let rank = if name.ends_with(&format!(".{bare}")) || bare.ends_with(&format!(".{name}"))
+            {
+                0
+            } else if last(name) == target_last {
+                1
+            } else {
+                2 + edit_distance(&last(name), &target_last)
+            };
+            (rank <= max_distance).then_some((rank, name))
+        })
+        .collect();
+    ranked.sort();
+    ranked.dedup_by(|a, b| a.1 == b.1);
+    ranked.truncate(3);
+    let mut msg = format!(
+        "Declaration `{target}` not found in {} (found {} theorem shards)",
+        file.display(),
+        shards.len()
+    );
+    if !ranked.is_empty() {
+        let names: Vec<String> = ranked.iter().map(|(_, n)| format!("`{n}`")).collect();
+        msg.push_str(&format!("; did you mean {}?", names.join(", ")));
+    }
+    msg
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diag = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (diag + usize::from(ca != *cb))
+                .min(row[j] + 1)
+                .min(row[j + 1] + 1);
+            diag = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
 pub(crate) fn make_shard_receipt_bytes(
     decl: &str,
     prefix_env_hash: &str,
@@ -466,9 +572,11 @@ pub(crate) fn run_check_command_inner(
             "`--emit-olean` cannot be combined with `--decl` (must check a full module file)"
         );
     }
+    crate::module_builder::ensure_caller_lean_path_utf8()?;
     let phase_timer = crate::phase_timing::active_phase_timer().unwrap_or_default();
     let _phase_guard = crate::phase_timing::activate_phase_timer(&phase_timer);
     let setup_started = Instant::now();
+    check_static_preflight(&file, &project_dir, decl.as_deref())?;
     let _lifecycle = crate::zygote::lifecycle_lock(false)?;
     let t0 = phase_timer.started_at();
     let (canon_dir, mut resolved_file) = resolve_check_project_and_target(&file, &project_dir);
@@ -935,7 +1043,7 @@ pub(crate) fn run_check_command_inner(
                     crate::kernel::ResolvedKernelEngine::ConLeche
                         | crate::kernel::ResolvedKernelEngine::Both
                 ) {
-                    let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, false);
+                    let (lp, _ldp) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
                     let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
                         .filter(|p| !p.as_os_str().is_empty())
                         .collect();
@@ -990,7 +1098,7 @@ pub(crate) fn run_check_command_inner(
                     kernel_prov.kernel_engine,
                     crate::kernel::ResolvedKernelEngine::Alien | crate::kernel::ResolvedKernelEngine::BothAlien
                 ) {
-                    let (lp, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+                    let (lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
                     let search_paths: Vec<PathBuf> = std::env::split_paths(&lp).collect();
                     crate::kernel::verify_and_run_alien_olean(
                         &mut kernel_prov, Some(&canon_dir), &search_paths, std::slice::from_ref(&mod_spec.module_name),

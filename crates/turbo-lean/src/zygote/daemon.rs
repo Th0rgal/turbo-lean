@@ -1376,7 +1376,9 @@ pub(super) fn check_existing_daemon_state(
         } else {
             #[cfg(all(target_os = "linux", not(test)))]
             {
-                owned_process_alive(info.pid) && owned_lifecycle_process(info.pid, None, None)
+                owned_process_alive(info.pid)
+                    && ((info.pid == std::process::id() && std::env::var_os("TURBO_LEAN_DAEMON").is_some())
+                        || owned_lifecycle_process(info.pid, None, None))
             }
             #[cfg(all(target_os = "linux", test))]
             {
@@ -1481,7 +1483,10 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
                 cmd.env(k, v);
             }
         }
-        cmd.env_remove("TURBO_LEAN_TIMEOUT_MS");
+        cmd.env_remove("LEAN_PATH")
+            .env_remove("TURBO_LEAN_PROJECT_DIR")
+            .env_remove("TURBO_LEAN_CALLER_CWD")
+            .env_remove("TURBO_LEAN_TIMEOUT_MS");
         cmd.env("TURBO_LEAN_HOME", &store.root)
             .env("TURBO_LEAN_DAEMON", "1")
             .env("TURBO_LEAN_DAEMON_TOKEN", &auth_token)
@@ -1660,11 +1665,14 @@ pub(crate) fn forward_mcp_request(
             std::env::current_dir()?.join(path)
         })
     };
+    let caller_cwd = std::env::current_dir()?;
+    let caller_lean_path = crate::module_builder::caller_lean_path_utf8()?;
     let body = serde_json::to_vec(&serde_json::json!({
         "request": req,
         "project_dir": project_dir.map(absolute).transpose()?,
         "cache_dir": absolute(&cache_root)?,
-        "caller_cwd": std::env::current_dir()?,
+        "caller_cwd": caller_cwd,
+        "lean_path": caller_lean_path,
         "policy_tags": mcp_caller_policy(),
         "timeout_ms": req.get("timeout_ms").and_then(|v| v.as_u64()).or_else(invocation_timeout_ms),
     }))?;

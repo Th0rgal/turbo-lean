@@ -29,6 +29,11 @@ pub(crate) enum Scope {
     Project,
 }
 
+/// `--scope` if given, else `project` when `--project-dir` is given, else `user`.
+pub(crate) fn effective_scope(scope: Option<Scope>, project_dir: Option<&Path>) -> Scope {
+    scope.unwrap_or(project_dir.map_or(Scope::User, |_| Scope::Project))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Agent {
     Claude,
@@ -69,7 +74,25 @@ impl Agent {
         }
     }
 
-    /// File holding the user-scope MCP registrations (`None`: registered by hand, not read).
+    /// Project-scope MCP config file of `self` under `root`.
+    fn project_config(self, root: &Path) -> PathBuf {
+        root.join(match self {
+            Agent::Claude => ".mcp.json",
+            Agent::Codex => ".codex/config.toml",
+            Agent::OpenCode => "opencode.json",
+        })
+    }
+
+    /// Top-level key of the JSON server table (OpenCode: `mcp`).
+    fn servers_key(self) -> &'static str {
+        if self == Agent::OpenCode {
+            "mcp"
+        } else {
+            CLAUDE_SERVERS_KEY
+        }
+    }
+
+    /// File holding the user-scope MCP registrations.
     fn user_config(self) -> Option<PathBuf> {
         match self {
             // Claude Code keeps user-scope servers in `~/.claude.json` (inside `CLAUDE_CONFIG_DIR` when set).
@@ -78,7 +101,7 @@ impl Agent {
                     .map_or_else(|| home().join(".claude.json"), |d| d.join(".claude.json")),
             ),
             Agent::Codex => Some(self.config_dir().join("config.toml")),
-            Agent::OpenCode => None,
+            Agent::OpenCode => Some(self.config_dir().join("opencode.json")),
         }
     }
 
@@ -93,13 +116,20 @@ impl Agent {
         env_hint || find_on_path(self.name()).is_some() || self.config_dir().is_dir()
     }
 
-    fn want_entry_with(self, exe: &str, git: Option<&str>) -> Value {
-        let mut entry = match self {
-            Agent::Codex => json!({"command": exe, "args": ["mcp"]}),
-            _ => json!({"type": "stdio", "command": exe, "args": ["mcp"]}),
+    fn want_entry_with(self, exe: &str, env: Option<&Value>) -> Value {
+        let (mut entry, env_key) = match self {
+            Agent::Codex => (json!({"command": exe, "args": ["mcp"]}), "env"),
+            Agent::Claude => (
+                json!({"type": "stdio", "command": exe, "args": ["mcp"]}),
+                "env",
+            ),
+            Agent::OpenCode => (
+                json!({"type": "local", "command": [exe, "mcp"], "enabled": true}),
+                "environment",
+            ),
         };
-        if let Some(git) = git {
-            entry["env"] = json!({"TURBO_LEAN_GIT": git});
+        if let Some(env) = env {
+            entry[env_key] = env.clone();
         }
         entry
     }
@@ -192,15 +222,36 @@ fn trusted_git_env(project_root: &Path) -> Option<String> {
     }
 }
 
-/// `old` (what the agent stores) updated with `want`; `env` is merged key by key so the user's other variables survive.
+/// Variables the MCP server inherits from `setup`: a vetted `TURBO_LEAN_GIT` and an absolute `TURBO_LEAN_HOME`.
+fn server_env(project_root: &Path) -> Option<Value> {
+    server_env_from(trusted_git_env(project_root), env_path("TURBO_LEAN_HOME"))
+}
+
+fn server_env_from(git: Option<String>, home: Option<PathBuf>) -> Option<Value> {
+    let mut env = serde_json::Map::new();
+    if let Some(git) = git {
+        env.insert("TURBO_LEAN_GIT".into(), git.into());
+    }
+    let home = home.filter(|p| p.is_absolute());
+    if let Some(home) = home.as_deref().and_then(Path::to_str) {
+        env.insert("TURBO_LEAN_HOME".into(), home.into());
+    }
+    (!env.is_empty()).then_some(Value::Object(env))
+}
+
+/// `old` (what the agent stores) updated with `want`; `env` / `environment` are merged key by
+/// key so the user's other variables survive.
 fn merge_entry(old: &Value, want: &Value) -> Value {
     let mut merged = old.clone();
-    let mut env = old["env"].as_object().cloned().unwrap_or_default();
-    env.extend(want["env"].as_object().cloned().unwrap_or_default());
     if let Some(m) = merged.as_object_mut() {
-        m.extend(want.as_object().cloned().unwrap_or_default());
-        if !env.is_empty() {
-            m.insert("env".into(), Value::Object(env));
+        for (k, v) in want.as_object().into_iter().flatten() {
+            let mut value = v.clone();
+            if let (Some(have), Some(new)) = (old[k].as_object(), v.as_object()) {
+                let mut env = have.clone();
+                env.extend(new.clone());
+                value = Value::Object(env);
+            }
+            m.insert(k.clone(), value);
         }
     }
     merged
@@ -214,10 +265,15 @@ fn entry_state(existing: Option<&Value>, want: &Value) -> Entry {
     }
 }
 
-fn read_json_config(path: &Path) -> Result<Option<(Value, u32)>> {
+/// Text and mode of `path`. Only the agents' own user config files may be symlinks; project
+/// files live in possibly untrusted checkouts.
+fn read_text(path: &Path) -> Result<Option<(String, u32)>> {
     let mut options = std::fs::File::options();
     options.read(true);
-    if path.file_name().is_some_and(|n| n == ".mcp.json") {
+    if AGENTS
+        .iter()
+        .all(|a| a.user_config().as_deref() != Some(path))
+    {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = match options.open(path) {
@@ -228,13 +284,20 @@ fn read_json_config(path: &Path) -> Result<Option<(Value, u32)>> {
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file(), "{} is not a regular file", path.display());
     let text = std::io::read_to_string(file)?;
+    Ok(Some((text, meta.permissions().mode() & 0o777)))
+}
+
+fn read_json_config(path: &Path) -> Result<Option<(Value, u32)>> {
+    let Some((text, mode)) = read_text(path)? else {
+        return Ok(None);
+    };
     let value = if text.trim().is_empty() {
         json!({})
     } else {
         serde_json::from_str(&text)
             .with_context(|| format!("{} is not strict JSON", path.display()))?
     };
-    Ok(Some((value, meta.permissions().mode() & 0o777)))
+    Ok(Some((value, mode)))
 }
 
 fn read_json(path: &Path) -> Result<Option<Value>> {
@@ -244,10 +307,8 @@ fn read_json(path: &Path) -> Result<Option<Value>> {
 /// The stored `turbo-lean` server entry of `agent` in its config file `path`, if any.
 fn read_entry(agent: Agent, path: &Path) -> Result<Option<Value>> {
     if agent == Agent::Codex {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        let Some((text, _)) = read_text(path)? else {
+            return Ok(None);
         };
         let doc: toml::Table = text
             .parse()
@@ -256,28 +317,51 @@ fn read_entry(agent: Agent, path: &Path) -> Result<Option<Value>> {
         return Ok(server.map(serde_json::to_value).transpose()?);
     }
     let doc = read_json(path)?;
-    Ok(doc.and_then(|d| d.get(CLAUDE_SERVERS_KEY)?.get(SERVER).cloned()))
+    Ok(doc.and_then(|d| d.get(agent.servers_key())?.get(SERVER).cloned()))
 }
 
-/// Insert or replace the `turbo-lean` entry, keeping every other value. serde_json sorts the
+/// Insert or replace the `turbo-lean` entry under `key`, keeping every other value. serde_json sorts the
 /// keys of an existing file (no `preserve_order`), so the file is rewritten only when it changes.
-fn write_json_entry(path: &Path, entry: &Value) -> Result<()> {
-    let (mut doc, mode) = read_json_config(path)?.unwrap_or_else(|| (json!({}), 0o600));
+fn write_json_entry(path: &Path, key: &str, entry: &Value) -> Result<()> {
+    let fresh = match key {
+        "mcp" => json!({"$schema": "https://opencode.ai/config.json"}),
+        _ => json!({}),
+    };
+    let (mut doc, mode) = read_json_config(path)?.unwrap_or((fresh, 0o600));
     let obj = doc
         .as_object_mut()
         .with_context(|| format!("{} is not a JSON object", path.display()))?;
-    let servers = obj.entry(CLAUDE_SERVERS_KEY).or_insert_with(|| json!({}));
+    let servers = obj.entry(key).or_insert_with(|| json!({}));
     servers
         .as_object_mut()
-        .with_context(|| {
-            format!(
-                "`{CLAUDE_SERVERS_KEY}` in {} is not an object",
-                path.display()
-            )
-        })?
+        .with_context(|| format!("`{key}` in {} is not an object", path.display()))?
         .insert(SERVER.to_string(), entry.clone());
+    let text = serde_json::to_string_pretty(&doc)? + "\n";
+    write_file(path, &text, mode)
+}
+
+/// Append a `[mcp_servers.turbo-lean]` table to a Codex `config.toml`, leaving its existing text
+/// (comments included) untouched; a `.codex` symlink is refused.
+fn append_toml_entry(path: &Path, entry: &Value) -> Result<()> {
+    let dir = path.parent().context("config path has no parent")?;
+    anyhow::ensure!(!dir.is_symlink(), "{} is a symlink", dir.display());
+    std::fs::create_dir_all(dir)?;
+    let (mut text, mode) = read_text(path)?.unwrap_or((String::new(), 0o600));
+    if !text.is_empty() {
+        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    text.push_str(&toml::to_string(&json!({"mcp_servers": {SERVER: entry}}))?);
+    text.parse::<toml::Table>()
+        .with_context(|| format!("{} would not stay valid TOML", path.display()))?;
+    write_file(path, &text, mode)
+}
+
+/// Atomically replace `path` with `text` (mode `mode`) through a private temp file.
+fn write_file(path: &Path, text: &str, mode: u32) -> Result<()> {
+    anyhow::ensure!(!path.is_symlink(), "{} is a symlink", path.display());
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(
-        ".mcp.json.{}.{}",
+        ".{name}.{}.{}",
         std::process::id(),
         crate::pack::next_tmp_id()
     ));
@@ -287,7 +371,7 @@ fn write_json_entry(path: &Path, entry: &Value) -> Result<()> {
         .mode(0o600)
         .open(&tmp)?;
     let result = (|| -> Result<()> {
-        writeln!(file, "{}", serde_json::to_string_pretty(&doc)?)?;
+        file.write_all(text.as_bytes())?;
         file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         std::fs::rename(&tmp, path)?;
         Ok(())
@@ -298,21 +382,12 @@ fn write_json_entry(path: &Path, entry: &Value) -> Result<()> {
     result.with_context(|| format!("cannot write {}", path.display()))
 }
 
-fn opencode_hint(exe: &str, git: Option<&str>) -> String {
-    let environment = git.map_or(String::new(), |g| {
-        format!(", \"environment\": {}", json!({"TURBO_LEAN_GIT": g}))
-    });
-    format!(
-        "add a local server named `{SERVER}` to the `mcp` section of opencode.json: \
-         {{\"type\": \"local\", \"command\": [\"{exe}\", \"mcp\"]{environment}}} (nesting depends on your OpenCode version, see https://opencode.ai/docs/mcp-servers/)"
-    )
-}
-
-fn manual_hint(agent: Agent, exe: &str, git: Option<&str>) -> String {
+fn manual_hint(agent: Agent, exe: &str, env: Option<&Value>) -> String {
+    let entry = agent.want_entry_with(exe, env);
     if agent == Agent::OpenCode {
-        return opencode_hint(exe, git);
+        return format!("add `\"{SERVER}\": {entry}` to the `mcp` object of opencode.json (see https://opencode.ai/docs/mcp-servers/)");
     }
-    let args = agent.cli_add(&agent.want_entry_with(exe, git), false);
+    let args = agent.cli_add(&entry, false);
     format!(
         "run `{} {}`",
         agent.name(),
@@ -339,12 +414,17 @@ fn run_cli(cli: &Path, args: &[String]) -> Result<()> {
 
 /// Register through the agent's own CLI. A stale entry is removed and re-added with its extra
 /// fields kept; if the re-add fails the previous entry is restored.
-fn configure_via_cli(agent: Agent, exe: &str, dry_run: bool, git: Option<&str>) -> Result<Outcome> {
+fn configure_via_cli(
+    agent: Agent,
+    exe: &str,
+    dry_run: bool,
+    env: Option<&Value>,
+) -> Result<Outcome> {
     let path = agent
         .user_config()
         .context("agent has no readable config")?;
     let existing = read_entry(agent, &path)?;
-    let want = agent.want_entry_with(exe, git);
+    let want = agent.want_entry_with(exe, env);
     let state = entry_state(existing.as_ref(), &want);
     let detail = path.display().to_string();
     if state == Entry::Current {
@@ -356,7 +436,7 @@ fn configure_via_cli(agent: Agent, exe: &str, dry_run: bool, git: Option<&str>) 
             format!(
                 "`{}` CLI not on PATH; {}",
                 agent.name(),
-                manual_hint(agent, exe, git)
+                manual_hint(agent, exe, env)
             ),
         ));
     };
@@ -416,35 +496,51 @@ fn configure(
     exe: &str,
     dry_run: bool,
 ) -> Result<Outcome> {
-    let git = trusted_git_env(project_root);
-    let git = git.as_deref();
-    match (agent, scope) {
-        (Agent::Claude, Scope::Project) => {
-            let (path, want) = (
-                project_root.join(".mcp.json"),
-                agent.want_entry_with(exe, git),
-            );
-            let existing = read_entry(agent, &path)?;
-            let status = match entry_state(existing.as_ref(), &want) {
-                Entry::Current => return Ok(("unchanged", path.display().to_string())),
-                Entry::Absent => "configured",
-                Entry::Stale => "updated",
-            };
-            if !dry_run {
-                let entry = existing
-                    .as_ref()
-                    .map_or(want.clone(), |old| merge_entry(old, &want));
-                write_json_entry(&path, &entry)?;
-            }
-            Ok((status, path.display().to_string()))
+    let env = server_env(project_root);
+    let path = match (agent, scope) {
+        (Agent::Claude | Agent::Codex, Scope::User) => {
+            return configure_via_cli(agent, exe, dry_run, env.as_ref())
         }
-        (Agent::Codex, Scope::Project) => Ok((
-            "manual",
-            "Codex has no project-scoped MCP config; rerun with --scope user".into(),
-        )),
-        (Agent::OpenCode, _) => Ok(("manual", manual_hint(agent, exe, git))),
-        (Agent::Claude | Agent::Codex, Scope::User) => configure_via_cli(agent, exe, dry_run, git),
+        (_, Scope::Project) => agent.project_config(project_root),
+        (Agent::OpenCode, Scope::User) => agent.user_config().context("no OpenCode config path")?,
+    };
+    let detail = path.display().to_string();
+    let jsonc = path.with_extension("jsonc");
+    if agent == Agent::OpenCode && jsonc.exists() {
+        let hint = manual_hint(agent, exe, env.as_ref());
+        return Ok(("manual", format!("{} exists; {hint}", jsonc.display())));
     }
+    let want = agent.want_entry_with(exe, env.as_ref());
+    let existing = read_entry(agent, &path)?;
+    let status = match entry_state(existing.as_ref(), &want) {
+        Entry::Current => return Ok(("unchanged", detail)),
+        Entry::Stale if agent == Agent::Codex => {
+            return Ok((
+                "manual",
+                format!("edit `[mcp_servers.{SERVER}]` in {detail}"),
+            ))
+        }
+        Entry::Absent => "configured",
+        Entry::Stale => "updated",
+    };
+    if !dry_run && agent == Agent::Codex {
+        append_toml_entry(&path, &want)?;
+    } else if !dry_run {
+        std::fs::create_dir_all(path.parent().context("config path has no parent")?)?;
+        let entry = existing.map_or(want.clone(), |old| merge_entry(&old, &want));
+        write_json_entry(&path, agent.servers_key(), &entry)?;
+    }
+    Ok((status, detail))
+}
+
+/// Lines for `.git/info/exclude` covering the project-scope files that `reports` registered in.
+fn git_exclude_lines(scope: Scope, reports: &[(Agent, &str, String)]) -> Vec<String> {
+    let registered = |s: &str| ["configured", "updated", "unchanged"].contains(&s);
+    reports
+        .iter()
+        .filter(|(_, s, _)| scope == Scope::Project && registered(s))
+        .map(|(a, ..)| a.project_config(Path::new("")).display().to_string())
+        .collect()
 }
 
 /// The project root `--project-dir` resolves to; the directory must exist.
@@ -484,7 +580,7 @@ pub(crate) fn run_setup(
                     "error",
                     format!(
                         "{e:#}; to do it by hand: {}",
-                        manual_hint(agent, &exe, trusted_git_env(&project_root).as_deref())
+                        manual_hint(agent, &exe, server_env(&project_root).as_ref())
                     ),
                 )
             })
@@ -498,12 +594,13 @@ pub(crate) fn run_setup(
     }
     let failed = reports.iter().any(|(_, s, _)| *s == "error");
     let next = "restart your agent session, then call the `turbo_check_decl` MCP tool (run `turbo-lean doctor` to verify)";
+    let exclude = git_exclude_lines(scope, &reports);
     if json_out {
         let agents: Vec<Value> = reports
             .iter()
             .map(|(a, s, d)| json!({"agent": a.name(), "status": s, "detail": d}))
             .collect();
-        let doc = json!({"ok": !failed, "dry_run": dry_run, "binary": exe, "agents": agents, "next": next});
+        let doc = json!({"ok": !failed, "dry_run": dry_run, "binary": exe, "agents": agents, "git_exclude": exclude, "next": next});
         println!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
         if dry_run {
@@ -518,9 +615,16 @@ pub(crate) fn run_setup(
                 println!(
                     "  {:<9} {}",
                     agent.name(),
-                    manual_hint(agent, &exe, trusted_git_env(&project_root).as_deref())
+                    manual_hint(agent, &exe, server_env(&project_root).as_ref())
                 );
             }
+        }
+        if !exclude.is_empty() {
+            println!(
+                "Keep them out of git (or commit them to share): printf '%s\\n' {} >> {}",
+                exclude.join(" "),
+                project_root.join(".git/info/exclude").display()
+            );
         }
         println!("Next: {next}.");
     }
@@ -636,6 +740,40 @@ fn claude_local_entry(dirs: &[&Path]) -> Option<(PathBuf, Value)> {
     })
 }
 
+/// The static Lake config gate `check` and `build` run first (#815), and `turbo-lean.toml`
+/// tables nothing reads (#798 item 3).
+fn project_config_checks(root: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    if ["lakefile.lean", "lakefile.toml"]
+        .iter()
+        .any(|n| root.join(n).is_file())
+    {
+        checks.push(match crate::module_builder::resolve_project_config(root) {
+            Ok(_) => Check::new("project_config", Status::Ok, "Lake config passes the static gate", None),
+            Err(e) => Check::new(
+                "project_config",
+                Status::Fail,
+                format!("`check` and `build` refuse this project's Lake config: {e:#}"),
+                Some("rewrite the construct the error names in the lakefile, then rerun `turbo-lean doctor`"),
+            ),
+        });
+    }
+    let toml = crate::shm_cache::find_nearest_project_toml(Some(root));
+    if let Some((path, text)) =
+        toml.and_then(|p| Some((p.clone(), std::fs::read_to_string(p).ok()?)))
+    {
+        if let Some(warning) = crate::shm_cache::unknown_project_toml_warning(&text) {
+            checks.push(Check::new(
+                "turbo_lean_toml",
+                Status::Warn,
+                format!("{}: {warning}", path.display()),
+                None,
+            ));
+        }
+    }
+    checks
+}
+
 fn doctor_checks(root: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
     let exe = std::env::current_exe().unwrap_or_default();
@@ -684,9 +822,10 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
             None,
         )
     });
+    checks.extend(project_config_checks(&root));
 
     checks.push(match crate::trusted_tools::git(&root) {
-        Ok(git) => Check::new("git", Status::Ok, format!("trusted git >= 2.46 at {}", Path::new(git.get_program()).display()), None),
+        Ok(git) => Check::new("git", Status::Ok, format!("trusted git at {} (>= 2.46, or >= 2.39 on this provable full clone)", Path::new(git.get_program()).display()), None),
         Err(e) => Check::new(
             "git",
             Status::Warn,
@@ -731,33 +870,18 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
     let exe_str = exe.to_string_lossy();
     let cwd = std::env::current_dir().unwrap_or_default();
     let detected: Vec<Agent> = AGENTS.into_iter().filter(|a| a.detected()).collect();
-    let git = trusted_git_env(&root);
-    let project = match read_entry(Agent::Claude, &root.join(".mcp.json")) {
-        Ok(entry) => entry,
-        Err(e) => {
-            checks.push(Check::new(
-                "project_mcp_config",
-                Status::Fail,
-                format!("{e:#}"),
-                None,
-            ));
-            None
-        }
-    };
+    let env = server_env(&root);
     for agent in &detected {
-        if *agent == Agent::OpenCode {
-            checks.push(Check::new(
-                "mcp_registration:opencode",
-                Status::Skip,
-                "opencode registration is manual; check with `opencode mcp list`",
-                Some(&manual_hint(*agent, &exe_str, git.as_deref())),
-            ));
-            continue;
-        }
-        let want = agent.want_entry_with(&exe_str, git.as_deref());
+        let project_path = agent.project_config(&root);
+        let project = read_entry(*agent, &project_path).unwrap_or_else(|e| {
+            let detail = format!("{e:#}");
+            checks.push(Check::new("project_mcp_config", Status::Fail, detail, None));
+            None
+        });
+        let project = project.as_ref();
+        let want = agent.want_entry_with(&exe_str, env.as_ref());
         let read = |path: Option<PathBuf>| path.map(|p| read_entry(*agent, &p));
         let user = read(agent.user_config()).unwrap_or(Ok(None));
-        let project = project.as_ref().filter(|_| *agent == Agent::Claude);
         let local = (*agent == Agent::Claude)
             .then(|| claude_local_entry(&[&root, &cwd]))
             .flatten();
@@ -772,7 +896,7 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
                 (Status::Ok, "registered (user scope)".to_string(), None)
             }
             (_, Some(have), _) if json_subset(&want, have) => {
-                (Status::Ok, "registered (project .mcp.json)".to_string(), None)
+                (Status::Ok, format!("registered (project {})", project_path.display()), None)
             }
             (Ok(Some(_)), ..) => (
                 Status::Warn,
@@ -877,10 +1001,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(state(&path, &want), Entry::Absent);
-        write_json_entry(&path, &want).unwrap();
+        write_json_entry(&path, CLAUDE_SERVERS_KEY, &want).unwrap();
         let first = std::fs::read(&path).unwrap();
         assert_eq!(state(&path, &want), Entry::Current);
-        write_json_entry(&path, &want).unwrap();
+        write_json_entry(&path, CLAUDE_SERVERS_KEY, &want).unwrap();
         assert_eq!(first, std::fs::read(&path).unwrap());
         let doc: Value = serde_json::from_slice(&first).unwrap();
         assert_eq!(doc["keep"], 1);
@@ -898,7 +1022,7 @@ mod tests {
         assert_eq!(state(&path, &want), Entry::Current);
         let moved = claude_entry("/other/tl");
         assert_eq!(state(&path, &moved), Entry::Stale);
-        write_json_entry(&path, &moved).unwrap();
+        write_json_entry(&path, CLAUDE_SERVERS_KEY, &moved).unwrap();
         assert_eq!(state(&path, &moved), Entry::Current);
     }
 
@@ -908,7 +1032,7 @@ mod tests {
         let path = dir.join(".mcp.json");
         std::fs::write(&path, "{ // comment\n}").unwrap();
         assert!(read_entry(Agent::Claude, &path).is_err());
-        assert!(write_json_entry(&path, &claude_entry("/bin/tl")).is_err());
+        assert!(write_json_entry(&path, CLAUDE_SERVERS_KEY, &claude_entry("/bin/tl")).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ // comment\n}");
     }
 
@@ -929,11 +1053,9 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join(".mcp.json")).unwrap()).unwrap();
         assert_eq!(
             doc,
-            json!({"mcpServers": {SERVER: Agent::Claude.want_entry_with("/new/tl", trusted_git_env(&dir).as_deref())}})
+            json!({"mcpServers": {SERVER: Agent::Claude.want_entry_with("/new/tl", server_env(&dir).as_ref())}})
         );
-        let (status, hint) =
-            configure(Agent::OpenCode, Scope::User, &dir, "/bin/tl", false).unwrap();
-        assert_eq!(status, "manual");
+        let hint = manual_hint(Agent::OpenCode, "/bin/tl", None);
         assert!(hint.contains("opencode.ai/docs/mcp-servers"), "{hint}");
     }
 
@@ -1004,7 +1126,8 @@ mod tests {
     #[test]
     fn git_env_is_registered_merged_with_user_env_and_idempotent() {
         let git = "/opt/g/git";
-        let want = Agent::Claude.want_entry_with("/bin/tl", Some(git));
+        let env = json!({"TURBO_LEAN_GIT": git});
+        let want = Agent::Claude.want_entry_with("/bin/tl", Some(&env));
         assert_eq!(want["env"], json!({"TURBO_LEAN_GIT": git}));
         assert!(Agent::Claude
             .want_entry_with("/bin/tl", None)
@@ -1022,14 +1145,14 @@ mod tests {
         let plain = Agent::Claude.want_entry_with("/new/tl", None);
         assert_eq!(merge_entry(&old, &plain)["env"], old["env"]);
         // The flags the agent CLIs get.
-        let codex = Agent::Codex.want_entry_with("/bin/tl", Some(git));
+        let codex = Agent::Codex.want_entry_with("/bin/tl", Some(&env));
         assert_eq!(
             Agent::Codex.cli_add(&codex, false).unwrap().join(" "),
             format!("mcp add turbo-lean --env TURBO_LEAN_GIT={git} -- /bin/tl mcp")
         );
-        assert!(opencode_hint("/bin/tl", Some(git))
-            .contains("\"environment\": {\"TURBO_LEAN_GIT\":\"/opt/g/git\"}"));
-        assert!(!opencode_hint("/bin/tl", None).contains("environment"));
+        assert!(manual_hint(Agent::OpenCode, "/bin/tl", Some(&env))
+            .contains("\"environment\":{\"TURBO_LEAN_GIT\":\"/opt/g/git\"}"));
+        assert!(!manual_hint(Agent::OpenCode, "/bin/tl", None).contains("environment"));
     }
 
     #[test]
@@ -1115,5 +1238,148 @@ mod tests {
             }
         }
         assert_eq!(found.unwrap().1["command"], "/old/tl");
+    }
+
+    #[test]
+    fn project_scope_registers_every_agent_and_keeps_existing_config() {
+        let dir = temp_dir("project_all");
+        let codex = dir.join(".codex/config.toml");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        let codex_text = "# keep me\nmodel = \"x\"";
+        std::fs::write(&codex, codex_text).unwrap();
+        let opencode = dir.join("opencode.json");
+        std::fs::write(
+            &opencode,
+            r#"{"model":"m","mcp":{"other":{"type":"remote","url":"u"}}}"#,
+        )
+        .unwrap();
+        let run = |agent, exe, dry| configure(agent, Scope::Project, &dir, exe, dry).unwrap().0;
+        for agent in AGENTS {
+            assert_eq!(run(agent, "/bin/tl", true), "configured", "{agent:?}");
+        }
+        assert!(!dir.join(".mcp.json").exists());
+        assert_eq!(std::fs::read_to_string(&codex).unwrap(), codex_text);
+        let mut reports = Vec::new();
+        for agent in AGENTS {
+            assert_eq!(run(agent, "/bin/tl", false), "configured", "{agent:?}");
+            reports.push((agent, run(agent, "/bin/tl", false), String::new()));
+        }
+        assert!(reports.iter().all(|r| r.1 == "unchanged"));
+        let env = server_env(&dir);
+        let doc: Value = serde_json::from_slice(&std::fs::read(&opencode).unwrap()).unwrap();
+        assert_eq!(doc["model"], "m");
+        assert_eq!(doc["mcp"]["other"]["url"], "u");
+        let want = Agent::OpenCode.want_entry_with("/bin/tl", env.as_ref());
+        assert_eq!(doc["mcp"][SERVER], want);
+        let text = std::fs::read_to_string(&codex).unwrap();
+        assert!(text.starts_with(codex_text), "{text}");
+        // A moved binary: JSON entries are updated in place, a Codex table is left to the user.
+        assert_eq!(run(Agent::OpenCode, "/new/tl", false), "updated");
+        let doc: Value = serde_json::from_slice(&std::fs::read(&opencode).unwrap()).unwrap();
+        assert_eq!(doc["mcp"][SERVER]["command"][0], "/new/tl");
+        assert_eq!(doc["model"], "m");
+        assert_eq!(run(Agent::Codex, "/new/tl", false), "manual");
+        assert_eq!(std::fs::read_to_string(&codex).unwrap(), text);
+        reports[1].1 = "manual";
+        let lines = git_exclude_lines(Scope::Project, &reports);
+        assert_eq!(lines, [".mcp.json", "opencode.json"]);
+        assert!(git_exclude_lines(Scope::User, &reports).is_empty());
+    }
+
+    #[test]
+    fn fresh_opencode_config_is_valid_and_symlinks_are_refused() {
+        let dir = temp_dir("opencode_new");
+        configure(Agent::OpenCode, Scope::Project, &dir, "/bin/tl", false).unwrap();
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(doc["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(doc["mcp"][SERVER]["type"], "local");
+        configure(Agent::Codex, Scope::Project, &dir, "/bin/tl", false).unwrap();
+        let codex = std::fs::read_to_string(dir.join(".codex/config.toml")).unwrap();
+        assert!(codex.starts_with("[mcp_servers.turbo-lean]\n"), "{codex}");
+        std::fs::remove_dir_all(dir.join(".codex")).unwrap();
+        // A project-scope `.codex` symlink could point at the user's own config.
+        let elsewhere = temp_dir("codex_target");
+        std::os::unix::fs::symlink(&elsewhere, dir.join(".codex")).unwrap();
+        assert!(configure(Agent::Codex, Scope::Project, &dir, "/bin/tl", false).is_err());
+        assert!(!elsewhere.join("config.toml").exists());
+        let jsonc = temp_dir("opencode_jsonc");
+        std::fs::write(jsonc.join("opencode.jsonc"), "{}").unwrap();
+        let (status, _) =
+            configure(Agent::OpenCode, Scope::Project, &jsonc, "/bin/tl", false).unwrap();
+        assert_eq!(status, "manual");
+        assert!(!jsonc.join("opencode.json").exists());
+    }
+
+    #[test]
+    fn opencode_user_scope_writes_xdg_config_and_keeps_symlinked_files() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let xdg = temp_dir("xdg");
+        let saved = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        let project = temp_dir("xdg_project");
+        let first = configure(Agent::OpenCode, Scope::User, &project, "/bin/tl", false);
+        let path = xdg.join("opencode/opencode.json");
+        let entry = read_entry(Agent::OpenCode, &path);
+        std::fs::rename(&path, xdg.join("real.json")).unwrap();
+        std::os::unix::fs::symlink(xdg.join("real.json"), &path).unwrap();
+        let linked = configure(Agent::OpenCode, Scope::User, &project, "/new/tl", false);
+        match saved {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        assert_eq!(first.unwrap().0, "configured");
+        assert_eq!(entry.unwrap().unwrap()["command"][0], "/bin/tl");
+        assert!(linked.is_err());
+        assert!(path.is_symlink());
+    }
+
+    #[test]
+    fn server_env_forwards_git_and_absolute_home_into_each_agent_shape() {
+        assert_eq!(server_env_from(None, None), None);
+        assert_eq!(server_env_from(None, Some("rel/home".into())), None);
+        let env = server_env_from(Some("/g/git".into()), Some("/h".into())).unwrap();
+        assert_eq!(env["TURBO_LEAN_HOME"], "/h");
+        let oc = Agent::OpenCode.want_entry_with("/bin/tl", Some(&env));
+        assert_eq!((&oc["environment"], oc.get("env")), (&env, None));
+        let old = json!({"command": ["/old"], "environment": {"MINE": "1"}, "timeout": 9});
+        let merged = merge_entry(&old, &oc);
+        assert_eq!(merged["environment"]["MINE"], "1");
+        assert_eq!(merged["timeout"], 9);
+        assert_eq!(entry_state(Some(&merged), &oc), Entry::Current);
+    }
+
+    #[test]
+    fn doctor_probes_lake_config_and_unknown_toml_tables() {
+        let dir = temp_dir("doctor_cfg");
+        assert!(project_config_checks(&dir).is_empty());
+        std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        std::fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage p\nmeta if get_config? env = some \"dev\" then\n  require foo from git \"https://example.invalid/foo\"\nlean_lib P\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("turbo-lean.toml"),
+            "[prebuilt]\ntrust_deps = true\n[host_effects]\ntrust = []\n",
+        )
+        .unwrap();
+        let checks = project_config_checks(&dir);
+        let names: Vec<_> = checks
+            .iter()
+            .map(|c| (c.name.as_str(), c.status == Status::Fail))
+            .collect();
+        assert_eq!(
+            names,
+            [("project_config", true), ("turbo_lean_toml", false)]
+        );
+        assert!(
+            checks[1].detail.contains("`[prebuilt]`")
+                && !checks[1].detail.contains("`[host_effects]`")
+        );
+        assert!(crate::shm_cache::unknown_project_toml_warning("[cache]\n[zygote]\n").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

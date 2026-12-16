@@ -668,6 +668,9 @@ pub fn serve_cas_http_with_auth(
 ) -> Result<()> {
     let is_loopback_bind = is_loopback_listen_addr(listen_addr);
     let is_daemon = std::env::var("TURBO_LEAN_DAEMON").is_ok();
+    for key in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {
+        std::env::remove_var(key);
+    }
     if is_daemon {
         for key in crate::zygote::REQUEST_POLICY_KEYS
             .into_iter()
@@ -1076,23 +1079,27 @@ pub fn serve_cas_http_with_auth(
                         project_dir: Option<std::path::PathBuf>,
                         cache_dir: std::path::PathBuf,
                         caller_cwd: std::path::PathBuf,
+                        #[serde(default)]
+                        lean_path: Option<String>,
                     }
-                    match serde_json::from_slice::<McpRequest>(&body) {
-                        Ok(mut req) => {
-                            let explicit_project_dir = normalize_mcp_workspace(
-                                &mut req.request,
-                                req.project_dir.as_deref(),
-                                &req.caller_cwd,
-                            );
-                            apply_mcp_timeout(&mut req.request, request_timeout_ms);
-                            let reply = crate::mcp::handle_mcp_jsonrpc_request(
-                                &req.request,
-                                explicit_project_dir.as_deref().or(Some(&req.caller_cwd)),
-                                Some(&req.cache_dir),
-                            );
-                            let _ = write_json_response(&mut stream, 200, &reply);
-                        }
-                        Err(error) => { let _ = write_json_response(&mut stream, 400, &serde_json::json!({"error": error.to_string()})); }
+                    let handled = serde_json::from_slice::<McpRequest>(&body).map_err(anyhow::Error::from).and_then(|mut req| {
+                        anyhow::ensure!(req.caller_cwd.is_absolute(), "MCP caller_cwd must be absolute");
+                        crate::module_builder::path_to_utf8_lean_path_entry(&req.caller_cwd)?;
+                        let scoped_lp = req.lean_path.as_deref()
+                            .map(|lp| crate::module_builder::anchor_lean_path_str(lp, Some(&req.caller_cwd)))
+                            .transpose()?;
+                        let _lp_guard = crate::module_builder::ScopedCallerEnvGuard::new(scoped_lp, Some(req.caller_cwd.clone()));
+                        let explicit_project_dir = normalize_mcp_workspace(&mut req.request, req.project_dir.as_deref(), &req.caller_cwd);
+                        apply_mcp_timeout(&mut req.request, request_timeout_ms);
+                        Ok(crate::mcp::handle_mcp_jsonrpc_request(
+                            &req.request,
+                            explicit_project_dir.as_deref().or(Some(&req.caller_cwd)),
+                            Some(&req.cache_dir),
+                        ))
+                    });
+                    match handled {
+                        Ok(reply) => { let _ = write_json_response(&mut stream, 200, &reply); }
+                        Err(error) => { let _ = write_json_response(&mut stream, 400, &serde_json::json!({"error": format!("{error:#}")})); }
                     }
                 }
                 ("GET", "/health") | ("GET", "/status") => {
@@ -1275,8 +1282,14 @@ pub fn serve_cas_http_with_auth(
                     }
                 }
                 ("POST", "/check-shard") => {
-                    let req: CheckShardHttpRequest =
+                    let mut req: CheckShardHttpRequest =
                         serde_json::from_slice(&body).unwrap_or_default();
+                    let req_cwd = serde_json::from_slice::<serde_json::Value>(&body).ok()
+                        .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from));
+                    let Ok(anchored) = crate::module_builder::anchor_lean_path_str(&req.lean_path, req_cwd.as_deref())
+                        .map_err(|e| write_json_response(&mut stream, 400, &serde_json::json!({"status": "error", "error": format!("{e:#}")})))
+                    else { return; };
+                    req.lean_path = anchored;
                     let Ok(mut req_store) = TurboStore::open(store_root_clone.as_deref()) else {
                         return;
                     };
@@ -1324,6 +1337,16 @@ pub fn serve_cas_http_with_auth(
                 ("POST", "/check-shards-batch") => {
                     let mut req: CheckShardsBatchRequest =
                         serde_json::from_slice(&body).unwrap_or_default();
+                    let req_cwd = serde_json::from_slice::<serde_json::Value>(&body).ok()
+                        .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from));
+                    let Ok(anchored) = crate::module_builder::anchor_lean_path_str(&req.lean_path, req_cwd.as_deref()).map_err(|e| {
+                        write_json_response(&mut stream, 400, &CheckShardsBatchResponse {
+                            ok: false, verified_count: 0, cache_hits: 0, elapsed_ms: 0.0, exit_code: -1,
+                            stdout: String::new(), stderr: String::new(), error: Some(format!("{e:#}")),
+                            verified_decl_types: std::collections::BTreeMap::new(),
+                        })
+                    }) else { return; };
+                    req.lean_path = anchored;
                     if !caller_authorized_trusted {
                         req.trust_domain = "untrusted".to_string();
                     }
@@ -1466,10 +1489,28 @@ pub fn serve_cas_http_with_auth(
                         );
                         return;
                     }
+                    let raw_eval_cwd = req.cwd.as_deref().filter(|s| !s.is_empty()).or_else(|| {
+                        req.env_vars.as_ref().and_then(|m| m.get("TURBO_LEAN_CALLER_CWD").map(String::as_str)).filter(|s| !s.is_empty())
+                    });
+                    let Ok((eval_cwd_path, anchored_req_lp)) = (|| -> Result<(Option<std::path::PathBuf>, String)> {
+                        let cwd_pb = match raw_eval_cwd {
+                            Some(c) => {
+                                let pb = std::path::PathBuf::from(c);
+                                anyhow::ensure!(pb.is_absolute(), "eval cwd must be an absolute path");
+                                crate::module_builder::path_to_utf8_lean_path_entry(&pb)?;
+                                Some(pb)
+                            }
+                            None => None,
+                        };
+                        let lp = crate::module_builder::anchor_lean_path_str(&req.lean_path, cwd_pb.as_deref())?;
+                        Ok((cwd_pb, lp))
+                    })().map_err(|error| {
+                        write_json_response(&mut stream, 400, &serde_json::json!({"ok": false, "status": "error", "error": format!("{error:#}")}))
+                    }) else { return; };
                     let (mut env_vars, lean_bin) = match resolve_server_lean_env_and_bin(
                         &req_store,
                         tc,
-                        &req.lean_path,
+                        &anchored_req_lp,
                     ) {
                         Ok(resolved) => resolved,
                         Err(error) => {
@@ -1498,8 +1539,8 @@ pub fn serve_cas_http_with_auth(
                             env_vars.insert(k, v);
                         }
                     }
-                    if let Some(ref c) = req.cwd {
-                        env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), c.clone());
+                    if let Some(ref c) = eval_cwd_path {
+                        env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), c.to_string_lossy().into_owned());
                     }
                     let eval_proj_opt = env_vars
                         .get("TURBO_LEAN_PROJECT_DIR")
@@ -1561,11 +1602,7 @@ pub fn serve_cas_http_with_auth(
                             .entry("TURBO_LEAN_PROJECT_DIR".to_string())
                             .or_insert_with(|| proj_dir.to_string_lossy().to_string());
                     }
-                    if !req.lean_path.is_empty() {
-                        env_vars.insert("LEAN_PATH".to_string(), req.lean_path.clone());
-                    } else {
-                        env_vars.remove("LEAN_PATH");
-                    }
+                    env_vars.insert("LEAN_PATH".to_string(), anchored_req_lp.clone());
                     let eval_trust_domain = if caller_authorized_trusted {
                         "trusted"
                     } else {
@@ -1588,13 +1625,19 @@ pub fn serve_cas_http_with_auth(
                     }
                     let pre_resolved = if let Some(expected) = req.execution_identity.as_deref() {
                         let (imports, _) = crate::zygote::split_shard_for_zygote(src);
-                        let actual = crate::zygote::resolve_zygote_context(
+                        let actual = match crate::zygote::try_resolve_zygote_context(
                             tc,
-                            &req.lean_path,
+                            &anchored_req_lp,
                             &env_vars,
                             &lean_bin,
                             &imports,
-                        );
+                        ) {
+                            Ok(ctx) => ctx,
+                            Err(error) => {
+                                let _ = write_json_response(&mut stream, 400, &serde_json::json!({"ok": false, "status": "error", "error": format!("{error:#}")}));
+                                return;
+                            }
+                        };
                         if expected != actual.identity {
                             let _ = write_json_response(
                                 &mut stream,
@@ -1610,7 +1653,7 @@ pub fn serve_cas_http_with_auth(
                     match crate::zygote::eval_with_resolved_context_opts_with_args(
                         &req_store,
                         tc,
-                        &req.lean_path,
+                        &anchored_req_lp,
                         &env_vars,
                         &lean_bin,
                         src,
@@ -1654,7 +1697,7 @@ pub fn serve_cas_http_with_auth(
                                     &req_store,
                                     &lean_bin,
                                     &env_vars,
-                                    req.cwd.as_deref().map(Path::new),
+                                    eval_cwd_path.as_deref(),
                                     src,
                                     &audit,
                                     &filtered_eval_args,
@@ -1779,10 +1822,8 @@ pub(crate) fn resolve_server_lean_env_and_bin(
 )> {
     let tools =
         crate::module_builder::ToolchainExecutables::resolve(&std::env::current_dir()?, toolchain)?;
-    let mut env_vars = std::collections::HashMap::new();
-    if !lean_path.is_empty() {
-        env_vars.insert("LEAN_PATH".to_string(), lean_path.to_string());
-    }
+    let mut env_vars =
+        std::collections::HashMap::from([("LEAN_PATH".to_string(), lean_path.to_string())]);
     tools.apply_env(&mut env_vars);
     Ok((env_vars, tools.lean))
 }
@@ -1935,8 +1976,10 @@ impl HttpShardReceiptContext {
         std::collections::HashMap<String, String>,
         std::path::PathBuf,
     )> {
+        let anchored_lp = crate::module_builder::anchor_lean_path_str(req_lean_path, None)?;
         let (mut env_vars, lean_bin) =
-            resolve_server_lean_env_and_bin(store, toolchain, req_lean_path)?;
+            resolve_server_lean_env_and_bin(store, toolchain, &anchored_lp)?;
+        env_vars.insert("LEAN_PATH".to_string(), anchored_lp.clone());
         for (key, value) in crate::zygote::request_policy(&env_vars) {
             env_vars.insert(key, if trust_domain == "trusted" { value } else { String::new() });
         }
@@ -1945,13 +1988,13 @@ impl HttpShardReceiptContext {
             allowed_axioms_csv.to_string(),
         );
         let (raw_imports_csv, _) = crate::zygote::split_shard_for_zygote(shard_source);
-        let zctx = crate::zygote::resolve_zygote_context(
+        let zctx = crate::zygote::try_resolve_zygote_context(
             toolchain,
-            req_lean_path,
+            &anchored_lp,
             &env_vars,
             &lean_bin,
             &raw_imports_csv,
-        );
+        )?;
         let mut canon_axioms: Vec<String> = allowed_axioms
             .iter()
             .map(|s| s.trim())
@@ -2786,15 +2829,17 @@ fn execute_check_shards_batch_payload_deferred(
 
     if !zygote_handled {
         if !req.lean_path.is_empty() {
-            let mut full_lean_path = req.lean_path.clone();
+            let mut full_lean_path = crate::module_builder::anchor_lean_path_str(&req.lean_path, None)?;
             if let Some(tc_lib_lean) = lean_bin
                 .parent()
                 .and_then(|b| b.parent())
                 .map(|tc| tc.join("lib").join("lean"))
                 .filter(|p| p.exists())
             {
-                let tc_lib_str = tc_lib_lean.to_string_lossy();
-                if !full_lean_path.split(':').any(|e| e == tc_lib_str) {
+                let tc_lib_str = crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?;
+                if !crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&full_lean_path))
+                    .any(|e| e == tc_lib_lean)
+                {
                     full_lean_path = format!("{}:{}", full_lean_path, tc_lib_str);
                 }
             }

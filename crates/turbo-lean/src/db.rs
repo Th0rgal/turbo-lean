@@ -27,10 +27,63 @@ pub struct BlobEntry {
     pub rel_path: String,
 }
 
+fn trace_module(path: &str) -> Option<(&str, &str)> {
+    if path.starts_with("thm:") {
+        return None;
+    }
+    path.strip_suffix(".trace")?.rsplit_once("/lib/lean/")
+}
+
+fn trace_outputs_null(bytes: &[u8]) -> serde_json::Result<bool> {
+    let trace: serde_json::Value = serde_json::from_slice(bytes)?;
+    Ok(trace.get("outputs") == Some(&serde_json::Value::Null))
+}
+
+// Only an orphan hash paired with a trace needs a content check. Match the
+// cleanup namespace exactly, including nested packages and module directories.
+fn check_trace_companions<'a, T>(
+    rows: impl Iterator<Item = (&'a str, T)> + Clone,
+    read: impl Fn(&str, T) -> Result<Vec<u8>>,
+) -> Result<()> {
+    if !rows.clone().any(|(path, _)| path.ends_with(".c.hash")) {
+        return Ok(());
+    }
+    let paths: std::collections::HashSet<_> = rows.clone().map(|(path, _)| path).collect();
+    for (path, row) in rows {
+        let Some((prefix, module)) = trace_module(path) else { continue };
+        let c = format!("{prefix}/ir/{module}.c");
+        if !paths.contains(c.as_str()) && paths.contains(format!("{c}.hash").as_str()) {
+            let null = trace_outputs_null(&read(path, row)?)
+                .with_context(|| format!("Invalid trace {path} for orphan {c}.hash"))?;
+            anyhow::ensure!(!null, "Refusing orphan {c}.hash without {c}: {path} has null outputs");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_worktree_trace_companions<'a>(
+    root: &Path,
+    paths: impl Iterator<Item = &'a str> + Clone,
+) -> Result<()> {
+    check_trace_companions(paths.map(|path| (path, ())), |path, ()| {
+        let fd = open_dir_fd(&root.canonicalize()?, true)?;
+        read_worktree_trace(&fd, path)
+    })
+}
+
+fn read_worktree_trace(root: &File, path: &str) -> Result<Vec<u8>> {
+    let (parent, leaf) = open_rel_parent_dir_nofollow(root, path, false)?;
+    let (mut file, _) = open_regular_at_nofollow(parent.as_raw_fd(), &leaf)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Reuse verified outputs without touching the worktree or the CAS. Validate the
 /// entire manifest before accepting a cache hit; an opt-out must not hide stale
 /// or missing artifacts behind a successful no-op restoration.
 pub(crate) fn reuse_worktree_outputs(worktree_root: &Path, outputs: &[BlobEntry]) -> Result<usize> {
+    check_worktree_trace_companions(worktree_root, outputs.iter().map(|o| o.rel_path.as_str()))?;
     let mut root_fd: Option<File> = None;
     for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
         anyhow::ensure!(crate::materialize_plan::is_safe_rel_path(&out.rel_path),
@@ -2238,7 +2291,7 @@ impl TurboStore {
                 blob_hash: hash,
                 kind: kind.clone(),
                 size_bytes: actual_size,
-                rel_path: rel_path.clone(),
+                rel_path: normalize_curdir_rel_path(rel_path),
             });
         }
 
@@ -3491,6 +3544,13 @@ impl TurboStore {
         Ok(installed)
     }
 
+    fn check_cas_trace_companions(&self, outputs: &[BlobEntry]) -> Result<()> {
+        check_trace_companions(outputs.iter().map(|o| (o.rel_path.as_str(), o)), |path, o| {
+            read_cas_blob_verified(&self.blob_path(&o.blob_hash), &o.blob_hash, Some(o.size_bytes))
+                .with_context(|| format!("Cannot verify trace {path} for orphan C hash"))
+        })
+    }
+
     /// Single-transaction publication of an ingested worktree build action:
     /// atomically registers `reg_blobs`, publishes `action_key` + `outputs`, records
     /// `worktrees` + `worktree_installations`, optionally caches `lake_env`, and optionally
@@ -3513,6 +3573,7 @@ impl TurboStore {
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
     ) -> Result<(String, usize)> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
+        self.check_cas_trace_companions(outputs)?;
         for (hash, _, size, _) in reg_blobs {
             if !matches!(
                 probe_blob_digest(&self.blob_path(hash), hash, (*size).max(0) as u64),
@@ -3657,11 +3718,9 @@ impl TurboStore {
             )?;
             for out in outputs {
                 if !out.rel_path.starts_with("thm:") {
-                    let link_mode = if is_non_package_lake_build_path(Path::new(&out.rel_path)) {
-                        "copy"
-                    } else {
-                        "hardlink"
-                    };
+                    let rp = Path::new(&out.rel_path);
+                    let is_exe = matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib") || is_lake_build_bin_executable_path(rp);
+                    let link_mode = if is_detached_worktree_rel_path(rp, is_exe) { "copy" } else { "hardlink" };
                     ins_inst.execute(params![wt_id, out.rel_path, out.blob_hash, link_mode])?;
                     linked += 1;
                 }
@@ -3722,6 +3781,7 @@ impl TurboStore {
         if crate::lake_build::worktree_auto_link_disabled(worktree_root) {
             return reuse_worktree_outputs(worktree_root, outputs);
         }
+        self.check_cas_trace_companions(outputs)?;
         let (canon_root, root_fd) = anchor_worktree(worktree_root)?;
         let pinned = root_fd.metadata()?;
         let root_str = canon_root.to_string_lossy().to_string();
@@ -3796,10 +3856,11 @@ impl TurboStore {
             std::collections::HashMap::with_capacity(outputs.len());
         for out in outputs.iter().filter(|o| !o.rel_path.starts_with("thm:")) {
             let safe = is_safe_rel_path(&out.rel_path);
-            let dst = if safe { canon_root.join(&out.rel_path) } else { PathBuf::new() };
+            let rel_p = Path::new(&out.rel_path);
+            let dst = if safe { canon_root.join(rel_p) } else { PathBuf::new() };
             let is_exe_bin = safe && (matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib")
-                || is_lake_build_bin_executable_path(&dst));
-            let dst_in_lake_build = safe && (is_exe_bin || is_non_package_lake_build_path(&dst));
+                || is_lake_build_bin_executable_path(rel_p));
+            let dst_in_lake_build = safe && is_detached_worktree_rel_path(rel_p, is_exe_bin);
             let src = self.blob_path(&out.blob_hash);
             let src_meta = open_regular_nofollow(&src).ok().map(|(_, m)| m);
             let parent_open = if safe {
@@ -3812,7 +3873,7 @@ impl TurboStore {
             reqs.push(ArtifactReq {
                 dest: out.rel_path.clone(), expected_digest: out.blob_hash.clone(), required: true,
                 expected_size: out.size_bytes,
-                require_detached: !safe || is_mutable_sidecar_dest(&dst, is_exe_bin),
+                require_detached: !safe || dst_in_lake_build,
                 same_fs_hardlink_ok: same_fs,
             });
             if !safe { continue; }
@@ -3867,7 +3928,7 @@ impl TurboStore {
             } else { op.mode };
             let (parent_fd, leaf_c) = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, true)
                 .with_context(|| format!("Refusing symlinked or invalid parent for `{}`", out.rel_path))?;
-            let mode = match install_blob_in_dir_checked(&src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin, Some(mode)) {
+            let mode = match install_blob_in_dir_checked(&src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin, dst_in_lake_build, Some(mode)) {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = verify_cas_source_or_evict_torn(&src, &out.blob_hash, out.size_bytes);
@@ -3884,15 +3945,7 @@ impl TurboStore {
             .map(|o| o.rel_path.as_str())
             .collect();
         for out in outputs {
-            if out.rel_path.starts_with("thm:") || !out.rel_path.ends_with(".trace") {
-                continue;
-            }
-            let Some((prefix, rel_no_ext)) = out.rel_path.rfind("/lib/lean/").and_then(|idx| {
-                let rest = out.rel_path[idx + "/lib/lean/".len()..].strip_suffix(".trace")?;
-                Some((&out.rel_path[..idx], rest))
-            }) else {
-                continue;
-            };
+            let Some((prefix, rel_no_ext)) = trace_module(&out.rel_path) else { continue };
             let unlink_rel = |rel: &str| {
                 ignore_missing(open_rel_parent_dir_nofollow(&root_fd, rel, false)
                     .and_then(|(dir, leaf)| unlinkat_in_dir(&dir, &leaf)))
@@ -3903,14 +3956,14 @@ impl TurboStore {
             }
             let c_rel = format!("{prefix}/ir/{rel_no_ext}.c");
             if !output_rel_paths.contains(c_rel.as_str()) {
-                let trace_outputs_null = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false).ok()
-                    .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf).ok())
-                    .and_then(|(mut f, _)| { let mut b = Vec::new(); f.read_to_end(&mut b).ok().map(|_| b) })
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                    .is_some_and(|tv| tv.get("outputs") == Some(&serde_json::Value::Null));
-                if trace_outputs_null {
+                let null = read_worktree_trace(&root_fd, &out.rel_path)
+                    .is_ok_and(|bytes| trace_outputs_null(&bytes).unwrap_or(false));
+                if null {
+                    let hash = format!("{c_rel}.hash");
+                    anyhow::ensure!(!output_rel_paths.contains(hash.as_str()),
+                        "Trace cleanup would remove listed output {hash}");
                     unlink_rel(&c_rel)?;
-                    unlink_rel(&format!("{c_rel}.hash"))?;
+                    unlink_rel(&hash)?;
                 }
             }
         }
@@ -5736,9 +5789,9 @@ fn artifact_parent(path: &Path) -> std::io::Result<ArtifactParent> {
 }
 
 fn module_parent(root: &Path, path: &Path) -> std::io::Result<ArtifactParent> {
-    let rel = path.strip_prefix(root).ok().and_then(Path::to_str)
+    let rel = path.strip_prefix(root).ok().and_then(Path::to_str).map(normalize_curdir_rel_path)
         .ok_or_else(|| std::io::Error::other("artifact outside package root"))?;
-    open_rel_parent_dir_nofollow(&open_dir_fd(&root.canonicalize()?, true)?, rel, false)
+    open_rel_parent_dir_nofollow(&open_dir_fd(&root.canonicalize()?, true)?, &rel, false)
 }
 
 fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
@@ -6765,25 +6818,36 @@ pub fn prestage_theorem_shard_blobs_at(
     Ok(())
 }
 
+fn normalize_curdir_rel_path(rel: &str) -> String {
+    if rel.starts_with("thm:") || rel.contains(['\\', '\0']) { return rel.to_string(); }
+    let mut segs = Vec::new();
+    for c in Path::new(rel).components() {
+        match c { std::path::Component::Normal(s) => segs.push(s.to_string_lossy()), std::path::Component::CurDir => {} _ => return rel.to_string() }
+    }
+    if segs.is_empty() { rel.to_string() } else { segs.join("/") }
+}
+
 pub(crate) fn is_non_package_lake_build_path(p: &Path) -> bool {
-    let mut comps: Vec<&str> = Vec::new();
-    for c in p.components() {
-        if let std::path::Component::Normal(os) = c {
-            if let Some(s) = os.to_str() {
-                comps.push(s);
-            }
+    let comps = p.components().fold(Vec::new(), |mut v, c| {
+        match c {
+            std::path::Component::Normal(os) => v.push(os),
+            std::path::Component::ParentDir if v.last().is_some_and(|&x| x != "..") => { v.pop(); }
+            std::path::Component::ParentDir => v.push(std::ffi::OsStr::new("..")),
+            _ => {}
         }
-    }
-    for i in 0..comps.len().saturating_sub(1) {
-        if comps[i] == ".lake" && comps[i + 1] == "build" {
-            let inside_packages =
-                i >= 2 && comps[..i].windows(2).any(|w| w == [".lake", "packages"]);
-            if !inside_packages {
-                return true;
-            }
-        }
-    }
-    false
+        v
+    });
+    (0..comps.len().saturating_sub(1)).any(|i| comps[i] == ".lake" && comps[i + 1] == "build" && !(i >= 2 && comps[..i].windows(2).any(|w| w[0] == ".lake" && w[1] == "packages")))
+}
+
+fn is_under_root_lake_packages(rel_p: &Path) -> bool {
+    let Ok(comps) = rel_p.components().filter(|c| !matches!(c, std::path::Component::CurDir))
+        .map(|c| match c { std::path::Component::Normal(os) => Ok(os), _ => Err(()) }).collect::<std::result::Result<Vec<_>, _>>() else { return false };
+    comps.len() >= 3 && comps[0] == ".lake" && comps[1] == "packages"
+}
+
+pub(crate) fn is_detached_worktree_rel_path(rel_p: &Path, is_exe_bin: bool) -> bool {
+    is_mutable_sidecar_dest(rel_p, is_exe_bin) || !is_under_root_lake_packages(rel_p)
 }
 
 pub(crate) fn is_lake_build_bin_executable_path(p: &Path) -> bool {
@@ -6832,6 +6896,13 @@ pub(crate) fn try_reflink_or_hardlink(
     install_blob_to_path_checked(src, dst, None, expected_len, false)
 }
 
+fn is_lake_native_object(path: &Path) -> bool {
+    path.file_name().and_then(|s| s.to_str()).is_some_and(|name| {
+        let b = name.strip_suffix(".hash").or_else(|| name.strip_suffix(".trace")).unwrap_or(name);
+        [".c.o.export", ".c.o.noexport", ".c.o", ".o", ".a", ".lib", ".so", ".dylib", ".dll", ".bc", ".ltar"].iter().any(|s| b.ends_with(s))
+    })
+}
+
 fn is_mutable_sidecar_dest(dst: &Path, is_exe_bin: bool) -> bool {
     let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("");
     is_exe_bin
@@ -6841,6 +6912,7 @@ fn is_mutable_sidecar_dest(dst: &Path, is_exe_bin: bool) -> bool {
         || fname.ends_with(".c")
         || fname.ends_with(".rsp")
         || fname.ends_with(".setup.json")
+        || is_lake_native_object(dst)
         || is_non_package_lake_build_path(dst)
 }
 
@@ -6852,7 +6924,7 @@ fn install_blob_to_path_checked(
     force_executable: bool,
 ) -> Result<&'static str> {
     let (parent_fd, leaf_c) = artifact_parent(dst)?;
-    install_blob_in_dir_checked(src, &parent_fd, &leaf_c, dst, expected_hash, expected_len, force_executable, None)
+    install_blob_in_dir_checked(src, &parent_fd, &leaf_c, dst, expected_hash, expected_len, force_executable, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6864,6 +6936,7 @@ fn install_blob_in_dir_checked(
     expected_hash: Option<&str>,
     expected_len: Option<u64>,
     force_executable: bool,
+    force_detached: bool,
     requested: Option<crate::materialize_plan::MaterializeMode>,
 ) -> Result<&'static str> {
     use crate::materialize_plan::MaterializeMode;
@@ -6872,7 +6945,7 @@ fn install_blob_in_dir_checked(
         hook(src, dst);
     }
     let is_exe_bin = force_executable || is_lake_build_bin_executable_path(dst);
-    let detached = is_mutable_sidecar_dest(dst, is_exe_bin);
+    let detached = force_detached || is_mutable_sidecar_dest(dst, is_exe_bin);
     anyhow::ensure!(requested != Some(MaterializeMode::SkipExistingVerified), "skip requires revalidation");
     let parent = parent_fd.as_raw_fd();
     let nanos = next_staging_nanos();
@@ -7074,6 +7147,55 @@ mod tests {
     }
 
     #[test]
+    fn null_trace_orphan_rejected_before_publication_and_restore() -> Result<()> {
+        let (dir, mut store) = tmp_store("trace_orphan")?;
+        let root = dir.join("project");
+        let entry = |path: &str, kind: &str, bytes: &[u8]| -> Result<BlobEntry> {
+            Ok(BlobEntry {
+                rel_path: format!(".lake/build/{path}"),
+                blob_hash: store.store_immutable_blob(bytes, kind, "trusted", 0)?,
+                kind: kind.into(),
+                size_bytes: bytes.len() as u64,
+            })
+        };
+        let trace = entry("lib/lean/Sub/M.trace", "trace", br#"{"outputs":null}"#)?;
+        let other = entry("lib/lean/Sub/M.trace", "trace", b"{}")?;
+        let hash = entry("ir/Sub/M.c.hash", "hash", b"hash")?;
+        let c = entry("ir/Sub/M.c", "c", b"code")?;
+        let pair = [hash.clone(), trace.clone()];
+        let dst = root.join(&hash.rel_path);
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::write(&dst, b"sentinel")?;
+        let restore = store.materialize_into_worktree(&root, "proj", &pair);
+        let publish = store.publish_ingested_worktree_action(
+            None, "orphan", "tc", "module_full", &root, "proj", &[], &pair,
+            1, "trusted", 0, None, None,
+        );
+        assert!(restore.is_err() && publish.is_err(), "{restore:?}, {publish:?}");
+        assert_eq!(fs::read(&dst)?, b"sentinel");
+        assert!(!root.join(&trace.rel_path).exists());
+        for table in ["actions", "worktree_installations", "worktree_file_blobs"] {
+            let count: i64 = store.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0, "{table}");
+        }
+
+        // A missing outputs field does not request cleanup. A listed C protects both files.
+        store.materialize_into_worktree(&root, "proj", &[other, hash.clone()])?;
+        assert_eq!(fs::read(&dst)?, b"hash");
+        store.materialize_into_worktree(&root, "proj", &[trace.clone(), hash, c.clone()])?;
+        assert_eq!(fs::read(root.join(&c.rel_path))?, b"code");
+        assert_eq!(fs::read(&dst)?, b"hash");
+        assert!(reuse_worktree_outputs(&root, &pair).is_err());
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root).is_ok());
+        fs::remove_file(root.join(&c.rel_path))?;
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root).is_err());
+        fs::write(root.join(&c.rel_path), b"stale")?;
+        store.materialize_into_worktree(&root, "proj", &[trace])?;
+        assert!(!dst.exists() && !root.join(&c.rel_path).exists());
+        Ok(())
+    }
+
+    #[test]
     fn materialize_alias_parent_and_root_swap() -> Result<()> {
         use std::os::unix::fs::symlink;
         let (dir, mut store) = tmp_store("alias_swap")?;
@@ -7161,7 +7283,7 @@ mod tests {
         fs::create_dir(&leftover)?;
         STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = Some(0));
         let result = install_blob_in_dir_checked(&src, &parent, &leaf, &dst, Some(&hash), Some(4),
-            false, Some(crate::materialize_plan::MaterializeMode::Copy));
+            false, false, Some(crate::materialize_plan::MaterializeMode::Copy));
         STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = None);
         assert_ne!(result?, "hardlink");
         assert_ne!(dst.metadata()?.ino(), src.metadata()?.ino());
@@ -9421,7 +9543,7 @@ mod tests {
             blob_hash: bh.clone(),
             kind: "olean".to_string(),
             size_bytes: valid_bytes.len() as u64,
-            rel_path: "lib/lean/CrossDev.olean".to_string(),
+            rel_path: ".lake/packages/dep/.lake/build/lib/lean/CrossDev.olean".to_string(),
         };
         let lease = match store.acquire_singleflight("act_xdev", tc, "olean", "trusted")? {
             SingleflightOutcome::Leader(l) => l,

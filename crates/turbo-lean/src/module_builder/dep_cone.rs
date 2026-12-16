@@ -1096,15 +1096,11 @@ pub(crate) fn install_dep_cones(
             report.modules_without_authority += 1;
             continue;
         };
-        let closure_in_cones = replay
-            .node_closures
-            .get(root_id)
-            .and_then(|e| e.as_ref())
-            .is_some_and(|e| {
-                e.non_tc_mods
-                    .iter()
-                    .all(|(_, p, _)| cone_dirs.iter().any(|d| p.starts_with(d)))
-            });
+        let closure_in_cones = replay.replay_closure(root_id).is_some_and(|c| {
+            c.non_tc_mods
+                .iter()
+                .all(|(_, p, _)| cone_dirs.iter().any(|d| p.starts_with(d)))
+        });
         if !closure_in_cones || producer_env.as_deref() != Some(env_dig.as_str()) {
             report.modules_without_authority += 1;
             continue;
