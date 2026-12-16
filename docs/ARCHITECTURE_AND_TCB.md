@@ -24,6 +24,21 @@ By default, a root-package module with `@[extern]` is never cached, and neither 
 
 The CAS key binds those files, the bytes of the Lake config file that compiles them, and the module's own `[ffi] allow` entries identically in both trust domains, so an untrusted PR build can reuse what the trusted producer stored while still recording only `untrusted` actions. `Lean.loadDynlib` counts as a host read (keeping the module uncached), and daemon builds currently keep `cache_sources` modules uncached.
 
+### KernelGate: Nested Inductives and `unsafe` Meta Code
+
+The `.olean` audit (`auditImportedModulesInEnv` in `lean/TurboLean/ZygoteWorker.lean`) accepts these two shapes:
+
+- **Nested inductives** (`nestedInductiveAllowed`): nesting through `List`, `Array`, `Option` and `Prod`, or through a plain container (`plainNestedContainer`). A plain container is safe, non-indexed, non-recursive, not itself nested and not mutual, and its parameters live in `Type`.
+  - A container from the same module may have fields that are bare parameters.
+  - An imported container may be universe-polymorphic, but it must be a wrapper: every field that mentions a parameter is an allowed container applied to parameters (#812).
+  - So `Cedar.Data.Set α := mk (List α)` and `Cedar.Data.Map α β := mk (List (α × β))` admit `Cedar.Spec.Value`.
+  - An imported `structure Box (α) where v : α`, a function-domain field (`α → Bool`), a recursive, unsafe or `Sort u` container, and `Sigma`/`Subtype`/`ULift`/`Thunk`/`Task` stay rejected.
+  - Theorem shards (`KernelAudit`) still reject every nested inductive.
+- **`unsafe` meta code** (#834): an `unsafe` constant listed in `[unsafe] allow` (or exempt as compiler-derived) is admitted whether it is a definition or an `unsafe inductive`, including its nesting and any `lcProof` it contains.
+  - The kernel forbids every safe constant from referring to it, so no theorem can reach it.
+  - Bridges from safe code are still checked on the safe side: `@[implemented_by]` needs `[implemented_by] allow`, and `@[extern]` and `@[csimp]` need their own allowlists.
+  - For Aesop under Mathlib, use `[unsafe] allow = ["Aesop.*"]` plus `[implemented_by] allow = ["Aesop.*"]`. Without an allowlist, every unsafe constant is still rejected, and the `unsafe inductive` message now names its `[unsafe] allow` entry.
+
 ---
 
 ## 2. Build Diagnostics & Toolchain Hygiene
