@@ -332,6 +332,7 @@ pub(crate) fn are_all_project_oleans_replayed_in_store(
         return false;
     };
     let (lean_path, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+    let dirs = crate::module_builder::olean_search_dirs(&lean_path, &cfg.toolchain_lib_lean);
     let mut replay_batch =
         crate::module_builder::ReplayLookupBatchCache::new(store, &cfg, &lean_path);
     let mut worklist = Vec::new();
@@ -342,6 +343,7 @@ pub(crate) fn are_all_project_oleans_replayed_in_store(
         let olean_path = resolve_project_olean_for_rel_path(canon_dir, rel_path);
         if olean_path.is_file() {
             match infer_module_name_from_olean_path(&cfg, &olean_path) {
+                Some((mod_name, _)) if crate::module_builder::resolve_olean_along_search_dirs(&dirs, &mod_name).as_deref() != Some(olean_path.as_path()) => return false,
                 Some((mod_name, is_root))
                     if is_root || crate::splitter::module_has_allowed_ffi(&mod_name) =>
                 {
@@ -384,28 +386,17 @@ pub(crate) fn are_all_project_oleans_replayed_in_store(
         ) {
             continue;
         }
-        if crate::module_builder::is_root_project_olean_path(&cfg, &path) {
+        let Ok(needs_audit) = crate::module_builder::verify_imported_package_module_source_hygiene(
+            &cfg, &m, &path, &allowed_axioms,
+        ) else {
+            return false;
+        };
+        if needs_audit {
             if !replay_batch.is_audited_in_store(store, &cfg, &lean_path, &m, &path) {
                 return false;
             }
-        } else {
-            let Ok(needs_audit) =
-                crate::module_builder::verify_imported_package_module_source_hygiene(
-                    &cfg,
-                    &m,
-                    &path,
-                    &allowed_axioms,
-                )
-            else {
-                return false;
-            };
-            if needs_audit {
-                if !replay_batch.is_audited_in_store(store, &cfg, &lean_path, &m, &path) {
-                    return false;
-                }
-            } else if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &path) {
-                return false;
-            }
+        } else if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &path) {
+            return false;
         }
         let Ok((imps, _)) = crate::module_builder::read_olean_binary_imports_cached(&path) else {
             return false;
@@ -472,7 +463,15 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
     let mut seen: HashSet<String> = HashSet::new();
     let mut worklist = Vec::new();
     for (mod_name, olean_path, is_root_pkg) in seed_oleans {
-        if !olean_path.is_file() || !seen.insert(mod_name.clone()) {
+        if !olean_path.is_file() {
+            continue;
+        }
+        anyhow::ensure!(
+            crate::module_builder::resolve_olean_along_search_dirs(&dirs, &mod_name).as_deref()
+                == Some(olean_path.as_path()),
+            "missing or shadowed replay input {mod_name}"
+        );
+        if !seen.insert(mod_name.clone()) {
             continue;
         }
         let (imps, _) = crate::module_builder::read_olean_binary_imports_cached(&olean_path)
@@ -494,7 +493,7 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
             continue;
         }
         let Some(path) = crate::module_builder::resolve_olean_along_search_dirs(&dirs, &m) else {
-            continue;
+            anyhow::bail!("missing or shadowed replay input {m}");
         };
         if crate::module_builder::is_verified_toolchain_olean_file(
             &cfg.toolchain_lib_lean,
@@ -511,11 +510,7 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
                 )
             })?;
         worklist.extend(imps.into_iter().map(|i| i.module));
-        if crate::module_builder::is_root_project_olean_path(cfg, &path) {
-            root_mods.push((m, path));
-        } else {
-            dep_mods.push((m, path));
-        }
+        dep_mods.push((m, path));
     }
     let allowed_axioms = crate::splitter::allowed_axioms();
     let mut replay_batch =
@@ -1308,7 +1303,7 @@ pub(crate) fn lake_refresh_targets(canon_dir: &Path, modules: &[String]) -> Vec<
         if cfg
             .dep_pkgs
             .iter()
-            .any(|dp| crate::module_builder::resolve_module_in_package(dp, false, m).is_some())
+            .any(|dp| crate::module_builder::resolve_importable_module_in_package(dp, false, m).is_some())
         {
             format!("+{m}")
         } else {
@@ -1522,36 +1517,50 @@ pub(super) fn ensure_project_imports_fresh_inner(
 
     let resolve_root_import = |mod_name: &str,
                                imp_slash: &str|
-     -> Option<DiscoveredRootImportMod> {
+     -> Result<Option<DiscoveredRootImportMod>> {
         if let Some(ref cfg) = root_cfg {
             if let Some(spec) =
-                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, mod_name)
+                crate::module_builder::resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name)
             {
                 let dep_olean = spec.build_lib_lean_dir.join(format!("{imp_slash}.olean"));
-                return Some(DiscoveredRootImportMod {
+                return Ok(Some(DiscoveredRootImportMod {
                     mod_name: mod_name.to_string(),
                     imp_slash: imp_slash.to_string(),
                     dep_src: spec.src_path,
                     dep_olean,
                     is_lake_target: true,
-                });
+                }));
             }
-            if matches!(
-                crate::module_builder::resolve_import_site(cfg, mod_name),
-                crate::module_builder::ImportSite::Toolchain
-            ) || cfg.dep_pkgs.iter().any(|dp| {
-                crate::module_builder::resolve_module_in_package(dp, false, mod_name).is_some()
-            }) {
-                return None;
+            anyhow::ensure!(
+                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, mod_name).is_none(),
+                "Non-importable executable root `{mod_name}` cannot be imported: fail-closed"
+            );
+            let site = crate::module_builder::resolve_import_site(cfg, mod_name);
+            if matches!(site, crate::module_builder::ImportSite::Toolchain | crate::module_builder::ImportSite::Module(_)) {
+                return Ok(None);
+            }
+            if matches!(site, crate::module_builder::ImportSite::Unresolved) {
+                let pkg_head = imp_slash.split('/').next().unwrap_or_default();
+                let dep_claims = cfg.dep_pkgs.iter().any(|dp| {
+                    crate::module_builder::resolve_importable_module_in_package(dp, false, mod_name).is_some()
+                        || crate::module_builder::pkg_claims_module_prefix(dp, &crate::module_builder::pkg_lean_lib_dir(dp), pkg_head)
+                });
+                if dep_claims
+                    || (crate::module_builder::earlier_pkg_lib_shadows(cfg, None, mod_name).is_some()
+                        && (crate::module_builder::dir_claims_module_prefix(&cfg.toolchain_lib_lean, pkg_head)
+                            || resolve_project_lean_source(canon_dir, imp_slash).is_none()))
+                {
+                    anyhow::bail!("unidentified or shadowed prebuilt module {mod_name}");
+                }
             }
         }
-        resolve_project_lean_source(canon_dir, imp_slash).map(|dep_src| DiscoveredRootImportMod {
+        Ok(resolve_project_lean_source(canon_dir, imp_slash).map(|dep_src| DiscoveredRootImportMod {
             mod_name: mod_name.to_string(),
             imp_slash: imp_slash.to_string(),
             dep_src,
             dep_olean: root_lib_lean_dir.join(format!("{imp_slash}.olean")),
             is_lake_target: false,
-        })
+        }))
     };
 
     let mut visited = HashSet::new();
@@ -1570,7 +1579,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
             continue;
         }
         let imp_slash = crate::module_builder::module_name_to_rel_slash(&mod_name);
-        if let Some(info) = resolve_root_import(&mod_name, &imp_slash) {
+        if let Some(info) = resolve_root_import(&mod_name, &imp_slash)? {
             let hdr = if let Ok(an) = crate::module_builder::load_source_analysis_cached(&info.dep_src)
             {
                 if an.header.header_error.is_some() {
@@ -1710,7 +1719,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
             .cloned()
             .or_else(|| compute_cached_source_blake3(&info.dep_src));
         let root_spec_opt = root_cfg.as_ref().and_then(|cfg| {
-            crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &info.mod_name)
+            crate::module_builder::resolve_importable_module_in_package(&cfg.root_pkg, true, &info.mod_name)
                 .map(|spec| (cfg, spec))
         });
         let cached_analysis_opt = analysis_by_path.get(&info.dep_src);
@@ -2096,22 +2105,10 @@ pub(super) fn ensure_project_imports_fresh_inner(
         anyhow::bail!("{}", frozen_cone_stale_upstream_error(&targets));
     }
     if has_lake_config(canon_dir) {
-        let (lake_targets, non_target_stale): (Vec<String>, Vec<String>) = if let Some(ref cfg) =
-            root_cfg
-        {
-            targets.iter().cloned().partition(|m| {
-                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, m).is_some()
-                    || cfg.dep_pkgs.iter().any(|dp| {
-                        crate::module_builder::resolve_module_in_package(dp, false, m).is_some()
-                    })
-            })
-        } else if let Some(pkg) = crate::module_builder::optional_package_config(canon_dir)
-            .ok()
-            .flatten()
-        {
-            targets.iter().cloned().partition(|m| {
-                crate::module_builder::resolve_module_in_package(&pkg, true, m).is_some()
-            })
+        let (lake_targets, non_target_stale): (Vec<String>, Vec<String>) = if let Some(ref cfg) = root_cfg {
+            targets.iter().cloned().partition(|m| is_importable_pkg_module(cfg, m))
+        } else if let Some(pkg) = crate::module_builder::optional_package_config(canon_dir).ok().flatten() {
+            targets.iter().cloned().partition(|m| crate::module_builder::resolve_importable_module_in_package(&pkg, true, m).is_some())
         } else {
             (targets.clone(), Vec::new())
         };
@@ -2653,7 +2650,7 @@ pub(super) fn compute_project_dependent_closure_inner(
             for imp in &spec.imports {
                 if !dag.nodes.contains_key(imp)
                     && !standalone_all.contains_key(imp)
-                    && crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp)
+                    && crate::module_builder::resolve_importable_module_in_package(&cfg.root_pkg, true, imp)
                         .is_some()
                 {
                     let target = format!("+{imp}");
@@ -3253,14 +3250,14 @@ pub(super) fn missing_target_import_oleans(
         .filter_map(|m| {
             let rel = crate::module_builder::module_name_to_rel_slash(m);
             let olean = if let Some(spec) =
-                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, m)
+                crate::module_builder::resolve_importable_module_in_package(&cfg.root_pkg, true, m)
             {
                 spec.build_lib_lean_dir.join(format!("{}.olean", rel))
             } else {
                 let mut found = None;
                 for dp in &cfg.dep_pkgs {
                     if let Some(spec) =
-                        crate::module_builder::resolve_module_in_package(dp, false, m)
+                        crate::module_builder::resolve_importable_module_in_package(dp, false, m)
                     {
                         found = Some(spec.build_lib_lean_dir.join(format!("{}.olean", rel)));
                         break;
@@ -3323,7 +3320,7 @@ pub(super) fn merge_pkg_oleans_into_staging(
                 );
                 if mod_name.is_empty()
                     || standalone_names.contains(mod_name.as_str())
-                    || crate::module_builder::resolve_module_in_package(pkg, is_root, &mod_name)
+                    || crate::module_builder::resolve_importable_module_in_package(pkg, is_root, &mod_name)
                         .is_none()
                     || (is_untrusted
                         && !verified_target_modules
@@ -3341,6 +3338,70 @@ pub(super) fn merge_pkg_oleans_into_staging(
                     fs::copy(&p, &dst_p)?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn is_importable_pkg_module(cfg: &crate::module_builder::ProjectConfig, m: &str) -> bool {
+    crate::module_builder::resolve_importable_module_in_package(&cfg.root_pkg, true, m).is_some()
+        || cfg.dep_pkgs.iter().any(|dp| crate::module_builder::resolve_importable_module_in_package(dp, false, m).is_some())
+}
+
+fn collect_standalone_pkg_imports(
+    cfg: &crate::module_builder::ProjectConfig,
+    standalone_names: &HashSet<&str>,
+    specs: &[StandaloneModuleSpec],
+) -> Vec<String> {
+    let mut out: Vec<String> = specs.iter()
+        .flat_map(|s| s.imports.iter())
+        .filter(|m| !standalone_names.contains(m.as_str()) && is_importable_pkg_module(cfg, m))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn verify_untrusted_standalone_import_site(cfg: &crate::module_builder::ProjectConfig, imp: &str) -> Result<()> {
+    if crate::module_builder::resolve_importable_module_in_package(&cfg.root_pkg, true, imp).is_some() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp).is_none(),
+        "Non-importable executable root `{imp}` cannot be imported: fail-closed"
+    );
+    anyhow::ensure!(
+        matches!(crate::module_builder::resolve_import_site(cfg, imp), crate::module_builder::ImportSite::Toolchain | crate::module_builder::ImportSite::Module(_)),
+        "unidentified or shadowed prebuilt module {imp}"
+    );
+    Ok(())
+}
+
+fn verify_untrusted_standalone_imported_oleans(
+    cfg: &crate::module_builder::ProjectConfig,
+    base_lp: &str,
+    standalone_names: &HashSet<&str>,
+    seed_imports: &[String],
+) -> Result<()> {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(base_lp).collect();
+    if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
+        dirs.push(cfg.toolchain_lib_lean.clone());
+    }
+    let allowed = splitter::allowed_axioms();
+    let (mut seen, mut worklist) = (HashSet::new(), seed_imports.to_vec());
+    while let Some(m) = worklist.pop() {
+        if standalone_names.contains(m.as_str()) || !seen.insert(m.clone()) {
+            continue;
+        }
+        verify_untrusted_standalone_import_site(cfg, &m)?;
+        let Some(path) = crate::module_builder::resolve_olean_along_search_dirs(&dirs, &m) else {
+            anyhow::bail!("missing or shadowed standalone import {m}");
+        };
+        if !crate::module_builder::is_verified_toolchain_olean_file(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), &path) {
+            crate::module_builder::verify_imported_package_module_source_hygiene(cfg, &m, &path, &allowed)?;
+            let (imps, _) = crate::module_builder::read_olean_binary_imports_cached(&path)?;
+            worklist.extend(imps.into_iter().map(|i| i.module));
         }
     }
     Ok(())
@@ -3399,24 +3460,7 @@ pub(super) fn check_and_audit_standalone_modules(
         .collect();
 
     if !is_untrusted {
-        let mut target_imports: Vec<String> = Vec::new();
-        for spec in standalone_modules {
-            for imp in &spec.imports {
-                if standalone_names.contains(imp.as_str()) {
-                    continue;
-                }
-                if crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp)
-                    .is_some()
-                    || cfg.dep_pkgs.iter().any(|dp| {
-                        crate::module_builder::resolve_module_in_package(dp, false, imp).is_some()
-                    })
-                {
-                    target_imports.push(imp.clone());
-                }
-            }
-        }
-        target_imports.sort();
-        target_imports.dedup();
+        let target_imports = collect_standalone_pkg_imports(&cfg, &standalone_names, standalone_modules);
         // #483.2 / #339 (P10): a frozen-cone leaf worker must fail fast (<2s: config resolve +
         // stat only, no hashing, no Lake) naming the missing upstream `.olean`, instead of
         // silently triggering a multi-hour upstream rebuild below.
@@ -3560,6 +3604,19 @@ pub(super) fn check_and_audit_standalone_modules(
     };
 
     if is_untrusted {
+        for spec in standalone_modules {
+            let head = crate::module_builder::module_name_to_rel_slash(&spec.module_name);
+            let head = head.split('/').next().unwrap_or_default();
+            anyhow::ensure!(
+                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &spec.module_name).is_none()
+                    && !crate::module_builder::is_builtin_toolchain_module(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), &spec.module_name)
+                    && !crate::module_builder::dir_claims_module_prefix(&cfg.toolchain_lib_lean, head)
+                    && !cfg.dep_pkgs.iter().any(|dp| crate::module_builder::pkg_libs_claim_module_prefix(dp, head)),
+                "Standalone module `{}` shadows package or toolchain target: fail-closed", spec.module_name
+            );
+        }
+        let seeds: Vec<String> = standalone_modules.iter().flat_map(|s| s.imports.iter().cloned()).collect();
+        verify_untrusted_standalone_imported_oleans(&cfg, &base_lp, &standalone_names, &seeds)?;
         let bwrap_path = crate::module_builder::probe_bwrap_sandbox(canon_dir).ok_or_else(|| {
             anyhow::anyhow!(
                 "Untrusted standalone module verification requires a working bubblewrap (`bwrap`) sandbox: fail-closed sandbox gate"
@@ -6061,28 +6118,8 @@ pub(crate) fn untrusted_recheck_dependents(
             }
         }
 
-        let standalone_names: HashSet<&str> = stage2_standalone
-            .iter()
-            .map(|s| s.module_name.as_str())
-            .collect();
-        let mut standalone_target_imports: Vec<String> = Vec::new();
-        for spec in &stage2_standalone {
-            for imp in &spec.imports {
-                if standalone_names.contains(imp.as_str()) {
-                    continue;
-                }
-                if crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp)
-                    .is_some()
-                    || cfg.dep_pkgs.iter().any(|dp| {
-                        crate::module_builder::resolve_module_in_package(dp, false, imp).is_some()
-                    })
-                {
-                    standalone_target_imports.push(imp.clone());
-                }
-            }
-        }
-        standalone_target_imports.sort();
-        standalone_target_imports.dedup();
+        let standalone_names: HashSet<&str> = stage2_standalone.iter().map(|s| s.module_name.as_str()).collect();
+        let standalone_target_imports = collect_standalone_pkg_imports(&cfg, &standalone_names, &stage2_standalone);
 
         for imp in standalone_target_imports {
             if !stage2_targets.contains(&imp) && !verified_targets.contains(&imp) {
@@ -6124,29 +6161,8 @@ pub(crate) fn untrusted_recheck_dependents(
         }
         (rechecked_mods.len(), false, stage2_standalone)
     } else {
-        let standalone_names: HashSet<&str> = closure
-            .standalone_modules
-            .iter()
-            .map(|s| s.module_name.as_str())
-            .collect();
-        let mut standalone_target_imports: Vec<String> = Vec::new();
-        for spec in &closure.standalone_modules {
-            for imp in &spec.imports {
-                if standalone_names.contains(imp.as_str()) {
-                    continue;
-                }
-                if crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp)
-                    .is_some()
-                    || cfg.dep_pkgs.iter().any(|dp| {
-                        crate::module_builder::resolve_module_in_package(dp, false, imp).is_some()
-                    })
-                {
-                    standalone_target_imports.push(imp.clone());
-                }
-            }
-        }
-        standalone_target_imports.sort();
-        standalone_target_imports.dedup();
+        let standalone_names: HashSet<&str> = closure.standalone_modules.iter().map(|s| s.module_name.as_str()).collect();
+        let standalone_target_imports = collect_standalone_pkg_imports(&cfg, &standalone_names, &closure.standalone_modules);
 
         let (mut targets, dag_count, built_all) = match closure.dag_modules {
             Some(mods) if !mods.is_empty() => {
@@ -6261,6 +6277,17 @@ pub(crate) fn build_imported_standalone_modules_overlay(
         is_untrusted,
         false,
     )?;
+    if is_untrusted {
+        for f in target_files {
+            let imps = read_header_imports_from_file(f)
+                .ok_or_else(|| anyhow::anyhow!("Malformed Lean header in `{}`: fail-closed", f.display()))?;
+            for imp in imps {
+                if !standalone_all.contains_key(&imp) {
+                    verify_untrusted_standalone_import_site(&cfg, &imp)?;
+                }
+            }
+        }
+    }
     if standalone_all.is_empty() {
         return Ok(None);
     }
@@ -6299,36 +6326,16 @@ pub(crate) fn build_imported_standalone_modules_overlay(
     let ordered = topologically_order_standalone_modules(&standalone_all, &needed)?;
     let mut verified_targets_opt: Option<HashSet<String>> = None;
     if is_untrusted {
-        let standalone_names: HashSet<&str> =
-            ordered.iter().map(|s| s.module_name.as_str()).collect();
-        let mut target_imports: Vec<String> = Vec::new();
-        for spec in &ordered {
-            for imp in &spec.imports {
-                if standalone_names.contains(imp.as_str()) {
-                    continue;
-                }
-                if crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp)
-                    .is_some()
-                    || cfg.dep_pkgs.iter().any(|dp| {
-                        crate::module_builder::resolve_module_in_package(dp, false, imp).is_some()
-                    })
-                {
-                    target_imports.push(imp.clone());
-                }
-            }
-        }
+        let standalone_names: HashSet<&str> = ordered.iter().map(|s| s.module_name.as_str()).collect();
+        let mut target_imports = collect_standalone_pkg_imports(&cfg, &standalone_names, &ordered);
+        let mut non_standalone_target_imps: Vec<String> = Vec::new();
         for f in target_files {
             for imp in read_header_imports_from_file(f).unwrap_or_default() {
-                if standalone_names.contains(imp.as_str()) {
-                    continue;
-                }
-                if crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &imp)
-                    .is_some()
-                    || cfg.dep_pkgs.iter().any(|dp| {
-                        crate::module_builder::resolve_module_in_package(dp, false, &imp).is_some()
-                    })
-                {
-                    target_imports.push(imp);
+                if !standalone_names.contains(imp.as_str()) {
+                    non_standalone_target_imps.push(imp.clone());
+                    if is_importable_pkg_module(&cfg, &imp) {
+                        target_imports.push(imp);
+                    }
                 }
             }
         }
@@ -6352,6 +6359,9 @@ pub(crate) fn build_imported_standalone_modules_overlay(
         } else {
             verified_targets_opt = Some(HashSet::new());
         }
+        let all_standalone_names: HashSet<&str> = standalone_all.keys().map(String::as_str).collect();
+        let (base_lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        verify_untrusted_standalone_imported_oleans(&cfg, &base_lp, &all_standalone_names, &non_standalone_target_imps)?;
     }
     let (_files, overlay) = check_and_audit_standalone_modules(
         Some(store),

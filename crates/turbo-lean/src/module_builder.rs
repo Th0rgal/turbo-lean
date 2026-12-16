@@ -14139,7 +14139,8 @@ root = "Main"
         .unwrap_err();
         let missing_check_msg = format!("{missing_src_check:#}");
         assert!(
-            missing_check_msg.contains("no resolvable `.lean` source"),
+            missing_check_msg.contains("no resolvable `.lean` source")
+                || missing_check_msg.contains("unidentified or shadowed prebuilt module Dep.Weak"),
             "check must reject package `.olean` without `.lean` source: {missing_check_msg}"
         );
         let missing_src_pr = crate::pr_verify::run_pr_verify_command(
@@ -14160,7 +14161,8 @@ root = "Main"
         .unwrap_err();
         let missing_pr_msg = format!("{missing_src_pr:#}");
         assert!(
-            missing_pr_msg.contains("no resolvable `.lean` source"),
+            missing_pr_msg.contains("no resolvable `.lean` source")
+                || missing_pr_msg.contains("unidentified or shadowed prebuilt module Dep.Weak"),
             "pr-verify must reject package `.olean` without `.lean` source: {missing_pr_msg}"
         );
         assert!(!receipt_path.exists());
