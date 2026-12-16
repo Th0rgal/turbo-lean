@@ -1762,10 +1762,12 @@ def nestedContainerAllowlist : Array Name := #[``List, ``Array, ``Option, ``Prod
 /-- `Type`, the only sort a plain container's parameters and result may have. -/
 def plainContainerSort : Expr := .sort (.succ .zero)
 
-/-- The first `n` binders of `e` all have type `Type`, and what follows is `Type`. -/
-def plainContainerParamsOk : Nat → Expr → Bool
-  | 0, b => b == plainContainerSort
-  | n + 1, .forallE _ d b _ => d == plainContainerSort && plainContainerParamsOk n b
+/-- The first `n` binders of `e` all have type `Type`, and what follows is `Type`. With `poly`
+(an imported container), any sort that is never `Prop` (`Type u`, `Type (max u v)`), never `Sort u`. -/
+def plainContainerParamsOk (poly : Bool := false) : Nat → Expr → Bool
+  | 0, b => b == plainContainerSort || (poly && b.isSort && b.sortLevel!.isNeverZero)
+  | n + 1, .forallE _ d b _ =>
+    (d == plainContainerSort || (poly && d.isSort && d.sortLevel!.isNeverZero)) && plainContainerParamsOk poly n b
   | _, _ => false
 
 mutual
@@ -1777,39 +1779,46 @@ fields are each closed, a parameter, or an allowlisted or plain container applie
 No field may mention a parameter under a binder (function domains, lambdas) or depend on an earlier
 field, so a plain wrapper can never smuggle in a recursive or indexed container. `fuel` (2: a plain
 container may hold one level of plain containers) bounds the unmemoized walk, so an audit costs at
-most (constructors × fields)² per nested occurrence. The kernel still checks positivity of the auxiliary types. -/
+most (constructors × fields)² per nested occurrence. The kernel still checks positivity of the auxiliary types.
+
+An imported container (#812: `Cedar.Data.Set α := mk (List α)`, `Cedar.Data.Map α β := mk (List
+(α × β))`) may be universe-polymorphic in `Type _`, but it must be a wrapper: every field that
+mentions a parameter is an allowlisted or plain container applied to parameters, never a bare
+parameter, so an imported `structure Box (α) where v : α` stays rejected. -/
 partial def plainNestedContainer (env : Environment) (home : Option ModuleIdx) (c : Name)
     (fuel : Nat := 2) : Bool :=
+  let imported := env.getModuleIdxFor? c != home
   match fuel, env.find? c with
   | fuel + 1, some (.inductInfo cv) =>
-      env.getModuleIdxFor? c == home && !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1 &&
-        cv.levelParams.isEmpty && cv.numParams > 0 && plainContainerParamsOk cv.numParams cv.type &&
+      !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1 &&
+        (imported || cv.levelParams.isEmpty) && cv.numParams > 0 && plainContainerParamsOk imported cv.numParams cv.type &&
         cv.ctors.all fun ctor => match env.find? ctor with
-          | some ci => plainCtorFieldsOk env home cv.numParams fuel 0 ci.type
+          | some ci => plainCtorFieldsOk env home cv.numParams fuel 0 ci.type imported
           | none => false
   | _, _ => false
 
 /-- Constructor telescope of a plain container: binders at positions `≥ numParams` are fields. -/
 partial def plainCtorFieldsOk (env : Environment) (home : Option ModuleIdx) (numParams fuel : Nat)
-    (i : Nat) : Expr → Bool
+    (i : Nat) (e : Expr) (wrapOnly : Bool := false) : Bool :=
+  match e with
   | .forallE _ d b _ =>
-      (i < numParams || plainFieldOk env home numParams fuel i d) &&
-        plainCtorFieldsOk env home numParams fuel (i + 1) b
+      (i < numParams || plainFieldOk env home numParams fuel i d wrapOnly) &&
+        plainCtorFieldsOk env home numParams fuel (i + 1) b wrapOnly
   | _ => true
 
 /-- A field type at binder position `i`: closed, a parameter (`bvar j` with `i - 1 - j <
-numParams`), or an allowlisted/plain container applied to such fields. -/
+numParams`; not with `wrapOnly`), or an allowlisted/plain container applied to such fields. -/
 partial def plainFieldOk (env : Environment) (home : Option ModuleIdx) (numParams fuel : Nat)
-    (i : Nat) (e : Expr) : Bool :=
+    (i : Nat) (e : Expr) (wrapOnly : Bool := false) : Bool :=
   if !e.hasLooseBVars then true else
   match e with
-  | .bvar j => j + numParams ≥ i
-  | .mdata _ b => plainFieldOk env home numParams fuel i b
+  | .bvar j => !wrapOnly && j + numParams ≥ i
+  | .mdata _ b => plainFieldOk env home numParams fuel i b wrapOnly
   | .app .. =>
     match e.getAppFn with
     | .const h _ =>
       (nestedContainerAllowlist.contains h || plainNestedContainer env home h fuel) &&
-        e.getAppArgs.all (plainFieldOk env home numParams fuel i)
+        e.getAppArgs.all fun a => plainFieldOk env home numParams fuel i a
     | _ => false
   | _ => false
 end
@@ -2693,14 +2702,22 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
         let mut csimpCandidates : Array (Name × Name × Name) := #[]
         for cinfo in mdata.constants do
           let declName := cinfo.name
+          -- #834: an exempt (allowlisted or compiler-derived) `unsafe` constant, inductive or not, is
+          -- runtime-only code the kernel forbids every safe constant to reference, so neither its
+          -- nesting nor its axioms (`lcProof`) can reach a theorem. Bridges from safe constants
+          -- (`implemented_by`/`extern`/`csimp`) are still checked on the safe side below.
+          let unsafeExempt := cinfo.isUnsafe && (!auditHelper declName ||
+            isDerivedCtorIdxImplDecl env declName || isWhitelistedInitExecUnsafe env modIdx cinfo ||
+            (safeUnsafeCallWrapperParent? env modIdx cinfo).any (fun pc => unsafeAllowed pc.name) ||
+            unsafeAllowed declName)
           match cinfo with
           | .axiomInfo _ =>
             if !isAllowedAxiom patterns declName then
               violations := violations ++ [s!"[TurboLean.KernelGate] custom axiom `{declName}` in `{rawStr}` is forbidden"]
           | .inductInfo iVal =>
-            if iVal.isUnsafe then
-              violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} inductive `{declName}` in `{rawStr}` is forbidden"]
-            if iVal.isNested && !nestedInductiveAllowed env iVal then
+            if iVal.isUnsafe && !unsafeExempt then
+              violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} inductive `{declName}` in `{rawStr}` is forbidden{kernelPolicyHint unsfTag declName}"]
+            if iVal.isNested && !unsafeExempt && !nestedInductiveAllowed env iVal then
               violations := violations ++ [s!"[TurboLean.KernelGate] nested inductive type `{declName}` (sea-monster risk) through a non-core container in `{rawStr}` is forbidden"]
           | _ => pure ()
           if let some (lhs, rhs) := csimpCandidatePair? cinfo then
@@ -2710,17 +2727,8 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
           -- Lean v4.36 derived-`ctorIdx` exemption, held once in `KernelAudit`: the unsafe
           -- `_impl` half is admitted only with its pair direction (`implemented_by` on the
           -- parent pointing back at it); see `isDerivedCtorIdxImplDecl`.
-          if cinfo.isUnsafe && auditHelper declName && !isDerivedCtorIdxImplDecl env declName &&
-             !isWhitelistedInitExecUnsafe env modIdx cinfo &&
-             !((safeUnsafeCallWrapperParent? env modIdx cinfo).any (fun pc => unsafeAllowed pc.name)) &&
-             !unsafeAllowed declName then
-            let usesUnsafeInd := cinfo.getUsedConstantsAsSet.any fun u =>
-              match env.find? u with
-              | some (.inductInfo iv) => iv.isUnsafe
-              | _ => false
-            let canAllowUnsafe := (cinfo matches .defnInfo _ | .opaqueInfo _) &&
-              (Lean.Compiler.isUnsafeRecName? declName).isNone && !usesUnsafeInd
-            let hint := if canAllowUnsafe then kernelPolicyHint unsfTag declName else ""
+          if cinfo.isUnsafe && !unsafeExempt then
+            let hint := if (Lean.Compiler.isUnsafeRecName? declName).isNone then kernelPolicyHint unsfTag declName else ""
             violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} declaration `{declName}` in `{rawStr}` is forbidden{hint}"]
           if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? declName).isSome) &&
              !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry (if stubs.isEmpty then some importedAxiomMemoRef else none)) then
@@ -2738,6 +2746,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
             let hint := if !Lean.isExtern env declName && (Lean.Compiler.getImplementedBy? env declName).isSome then kernelPolicyHint "implemented_by" declName else ""
             violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{declName}` in `{rawStr}` is forbidden{hint}"]
           let cinfoAxs : Array Name := Id.run do
+            if unsafeExempt then return #[]
             let mut acc := axMap[declName]?.getD #[]
             match cinfo with
             | .thmInfo tv =>
