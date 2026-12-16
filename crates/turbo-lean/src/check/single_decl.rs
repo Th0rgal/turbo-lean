@@ -1600,6 +1600,68 @@ theorem good : Witness.value = 7 := rfl
         Ok(())
     }
 
+    /// A binder hides only its own scope: in `⟨fun x => x, x, keep⟩` the second `x` is `N.x`,
+    /// as is `x` after `⟨fun x => x⟩`, and a constructor's `(x : Nat)` stops at the next `|`.
+    /// Outside an inductive a `|` starts no constructor, so `id <| (x : True)` names `N.x`, and
+    /// `⋃₀ x` takes no comma, so the `,` after it ends the `fun`.
+    #[test]
+    fn test_cone_binder_scopes_end_where_lean_ends_them() -> Result<()> {
+        let file = |dirty: bool, decls: &str| {
+            let dirty = ["trivial", "sorry"][dirty as usize];
+            format!(
+                "theorem x : True := trivial\ntheorem keep : True := x\nnamespace N\n\
+                 theorem x : True := {dirty}\n{decls}end N\n"
+            )
+        };
+        let anon = "theorem target : (True → True) ∧ True ∧ True := ⟨fun x => x, x, keep⟩\n";
+        let close = "theorem target : True :=\n  \
+                     (fun (_ : Nonempty (True → True)) (y : True) => keep) ⟨fun x => x⟩ x\n";
+        let ctor = "inductive K\n  | a (x : Nat) : K\n  | b (h : x = x) : K\n\
+                    theorem target : True := by\n  have := K.b\n  exact keep\n";
+        let have = "theorem target : True ∧ True := ⟨have x := keep; x, x⟩\n";
+        let let_ = "theorem target : True ∧ True := ⟨let x := keep; x, x⟩\n";
+        let by_keep = |tactics: &str| format!("by\n  have := keep\n{tactics}");
+        let pipe = by_keep("  exact id <| (x : True)\n");
+        let pipe = format!("theorem target : True := {pipe}");
+        let first = by_keep("  first | exact (x : True) | trivial\n");
+        let first = format!("theorem target : True := {first}");
+        let or = "theorem target (h : True ∨ True) : True :=";
+        let rcases = by_keep("  rcases h with a | b\n  · exact (x : True)\n  · exact (x : True)\n");
+        let rcases = format!("{or} {rcases}");
+        let arms = "  cases h with\n  | inl a => exact (x : True)\n  | inr b => exact (x : True)\n";
+        let arms = format!("{or} {}", by_keep(arms));
+        let class_ctor = swap(ctor, "inductive K", "class inductive K");
+        let union = "local notation \"⋃₀\" a => a\n\
+                     theorem target : (True → True) ∧ True ∧ True := ⟨fun x => ⋃₀ x, x, keep⟩\n";
+        let mut cases = Vec::new();
+        for dirty in [true, false] {
+            let more = [&pipe, &first, &rcases, &arms, &class_ctor].map(String::as_str);
+            let terms = [anon, close, ctor, have, let_, union];
+            for decls in terms.into_iter().chain(more) {
+                cases.push((file(dirty, decls), "N.target", dirty));
+            }
+        }
+        // Without a namesake: a dropped `bad` would leave `first` its clean branch, and a dropped
+        // `lem` would leave the cone an unknown name.
+        let first_bad = "theorem bad : True := sorry\n\
+                         theorem target : True := by\n  first | exact (bad : True) | trivial\n";
+        cases.push((first_bad.to_string(), "target", true));
+        let pipe_lem = "theorem lem : True := trivial\n\
+                        theorem target : True := id <| (lem : True)\n";
+        cases.push((pipe_lem.to_string(), "target", false));
+        // A `,` inside `⟨⟩` or of a `∀ y,` in a `fun` body does not end the binder's scope, and a
+        // constructor's binders reach its own type.
+        let pair = "theorem target : True → True ∧ True := fun x => ⟨x, x⟩\n";
+        let forall = "theorem target : (fun x => ∀ y : True, x = y) keep := fun _ => rfl\n";
+        let own = "inductive K\n  | a (x : Nat) (h : x = x) : K\n\
+                   theorem target : True := by\n  have := K.a\n  exact keep\n";
+        let class_own = swap(own, "inductive K", "class inductive K");
+        for decls in [pair, forall, own, class_own.as_str()] {
+            cases.push((file(true, decls), "N.target", false));
+        }
+        assert_cone_agrees_with_lean("cone_binder_scopes", &cases)
+    }
+
     /// #790: a dotted declaration's body resolves short names in its implicit namespace first.
     #[test]
     fn test_cone_dotted_decl_implicit_namespace() -> Result<()> {
@@ -3977,28 +4039,72 @@ fn cone_dependency_tokens(text: &str) -> Vec<String> {
             tokens.push((token, pos, pos + token.len(), depth));
         }
         match token {
-            "(" | "[" | "{" | "⦃" => depth += 1,
-            ")" | "]" | "}" | "⦄" => depth = depth.saturating_sub(1),
+            "(" | "[" | "{" | "⦃" | "⟨" => depth += 1,
+            ")" | "]" | "}" | "⦄" | "⟩" => depth = depth.saturating_sub(1),
             _ => {}
         }
         pos += token.len();
     }
     let mut bindings: Vec<(&str, usize, usize, usize)> = Vec::new();
-    let scope_end = |start: usize, depth: usize| {
+    // `⋃₀ s` and `⋂₀ s` take no comma, unlike `⋃ i, s i`.
+    let comma_head = |i: usize| {
+        let (t, _, end, _) = tokens[i];
+        let next = tokens.get(i + 1);
+        let zero = next.is_some_and(|n| n.1 == end && n.0.starts_with('₀'));
+        matches!(t, "∀" | "∃" | "Π" | "Σ" | "∑" | "∏" | "⋃" | "⋂") && !zero
+    };
+    // A binder's scope ends at its own bracket's close, `;` (when asked) or a `,` that is not
+    // the comma of a `∀ y,`-style binder inside it (`⟨fun x => x, x⟩`).
+    let scope_end = |start: usize, depth: usize, semicolon: bool| {
+        let mut owed = 0usize;
         tokens
             .iter()
+            .enumerate()
             .skip(start)
-            .find(|(t, _, _, d)| *d <= depth && matches!(*t, ")" | "]" | "}" | "⦄" | ";"))
-            .map(|t| t.1)
+            .find(|&(i, (t, _, _, d))| {
+                owed += usize::from(*d == depth && comma_head(i));
+                match *t {
+                    _ if *d > depth => false,
+                    "," if owed > 0 => {
+                        owed -= 1;
+                        false
+                    }
+                    ";" => semicolon,
+                    t => matches!(t, ")" | "]" | "}" | "⦄" | "⟩" | ","),
+                }
+            })
+            .map(|(_, t)| t.1)
             .unwrap_or(text.len())
     };
-    let signature_end = tokens
+    // Each constructor of an inductive (`| a (x : Nat) : K`) is a signature of its own, and its
+    // binders end at the next top-level `|`; the declaration's own binders reach the end. The
+    // `|`s of other commands (`<|`, `first |`, `rcases .. with a | b`, match arms) start none.
+    let rest = splitter::strip_decl_prefixes(text);
+    let rest = rest
+        .strip_prefix("class")
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map_or(rest, str::trim_start);
+    let inductive = cone_take_leading_ident(rest)
+        .is_some_and(|(kw, _)| matches!(kw, "inductive" | "coinductive"));
+    let bars: Vec<usize> = tokens
         .iter()
-        .find(|t| t.3 == 0 && matches!(t.0, ":" | ":="))
+        .filter(|t| inductive && t.3 == 0 && t.0 == "|")
         .map(|t| t.1)
-        .unwrap_or(0);
+        .collect();
+    let signature_ends: Vec<usize> = std::iter::once(0)
+        .chain(bars.iter().map(|bar| bar + 1))
+        .map(|from| {
+            tokens[tokens.partition_point(|t| t.1 < from)..]
+                .iter()
+                .find(|t| t.3 == 0 && matches!(t.0, ":" | ":=" | "|"))
+                .map_or(if from == 0 { 0 } else { text.len() }, |t| t.1)
+        })
+        .collect();
     for (idx, &(token, start, _, d)) in tokens.iter().enumerate() {
-        if matches!(token, "(" | "[" | "{" | "⦃") && d == 0 && start < signature_end {
+        let segment = bars.partition_point(|&bar| bar < start);
+        if matches!(token, "(" | "[" | "{" | "⦃") && d == 0 && start < signature_ends[segment] {
+            let limit = bars.get(segment).filter(|_| segment > 0);
+            let limit = limit.copied().unwrap_or(text.len());
             let Some(colon) = tokens
                 .iter()
                 .enumerate()
@@ -4022,7 +4128,7 @@ fn cone_dependency_tokens(text: &str) -> Vec<String> {
             };
             for &(name, at, _, _) in &tokens[idx + 1..colon] {
                 if cone_take_leading_ident(name).is_some_and(|(n, r)| n == name && r.is_empty()) {
-                    bindings.push((name, at, tokens[close].2, text.len()));
+                    bindings.push((name, at, tokens[close].2, limit));
                 }
             }
         }
@@ -4035,7 +4141,7 @@ fn cone_dependency_tokens(text: &str) -> Vec<String> {
                 end += 1;
             }
             if tokens.get(end).is_some_and(|t| t.0 == "=>") {
-                let limit = scope_end(end + 1, d).min(
+                let limit = scope_end(end + 1, d, true).min(
                     text[tokens[end].2..]
                         .find('\n')
                         .map(|n| tokens[end].2 + n)
@@ -4065,7 +4171,7 @@ fn cone_dependency_tokens(text: &str) -> Vec<String> {
             };
             let rhs = tokens[assign].2;
             let semicolon = (tokens.get(assign + 1).is_none_or(|t| t.0 != "by"))
-                .then(|| scope_end(assign + 1, d))
+                .then(|| scope_end(assign + 1, d, true))
                 .filter(|&end| text.as_bytes().get(end) == Some(&b';'));
             let column = start - text[..start].rfind('\n').map(|n| n + 1).unwrap_or(0);
             let newline = text[rhs..].match_indices('\n').find_map(|(offset, _)| {
@@ -4075,18 +4181,13 @@ fn cone_dependency_tokens(text: &str) -> Vec<String> {
                 (!tail.trim().is_empty() && indent <= column).then_some(after)
             });
             if let Some(boundary) = semicolon.into_iter().chain(newline).min() {
-                let limit = tokens
-                    .iter()
-                    .skip(assign + 1)
-                    .find(|t| t.3 <= d && matches!(t.0, ")" | "]" | "}" | "⦄"))
-                    .map(|t| t.1)
-                    .unwrap_or(text.len())
-                    .min(
-                        text[boundary..]
-                            .find('\n')
-                            .map(|n| boundary + n)
-                            .unwrap_or(text.len()),
-                    );
+                // The body after the `;` ends where a `fun`'s would (`⟨have x := a; x, x⟩`).
+                let limit = scope_end(assign + 1, d, false).min(
+                    text[boundary..]
+                        .find('\n')
+                        .map(|n| boundary + n)
+                        .unwrap_or(text.len()),
+                );
                 bindings.push((name, at, boundary, limit));
             }
         }
