@@ -34,6 +34,8 @@ mod publish;
 pub use self::publish::*;
 mod dep_cone;
 pub use self::dep_cone::*;
+mod prefetch;
+pub(crate) use self::prefetch::*;
 #[cfg(test)]
 #[path = "../tests/support/lean_options.rs"]
 pub(crate) mod option_cases;
@@ -20826,6 +20828,915 @@ end Fixture
         );
 
         memo.lock().unwrap().remove(&canon);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// `app` (root module `App.Base`, check target `App/Top.lean`) on the path dependency `dep`
+    /// (`Dep.Leaf`): a check runs the root import walk, the dependency Lake-trace walk and the
+    /// replay walk over it. The target imports both modules, so the first level has two. `App/Extra`
+    /// (unbuilt) imports `Dep`, which no module of `App/Top`'s closure imports.
+    const IMPORT_PREFETCH_FIXTURE: &[(&str, &str)] = &[
+        ("dep/lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+        ("dep/lakefile.toml", "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\n"),
+        ("dep/Dep.lean", "import Dep.Leaf\n"),
+        ("dep/Dep/Leaf.lean", "def Dep.leafVal : Nat := 1\n"),
+        ("app/lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+        (
+            "app/lakefile.toml",
+            "name = \"app\"\n[[require]]\nname = \"dep\"\npath = \"../dep\"\n[[lean_lib]]\nname = \"App\"\nroots = [\"App.Base\"]\n",
+        ),
+        ("app/App/Base.lean", "import Dep.Leaf\ndef App.base : Nat := Dep.leafVal + 1\n"),
+        ("app/App/Top.lean", "import App.Base\nimport Dep.Leaf\ntheorem App.top : App.base = 2 := rfl\n"),
+        ("app/App/Extra.lean", "import Dep\n"),
+    ];
+
+    struct PrefetchFixture {
+        app: PathBuf,
+        dep: PathBuf,
+        targets: [PathBuf; 1],
+        /// The two `.olean`s and their companions present after the build.
+        artifacts: Vec<PathBuf>,
+        sources: [PathBuf; 2],
+    }
+
+    /// Wait out the stat trust window, so the memos may store what was written before (a prefetch
+    /// that stores nothing proves nothing).
+    fn age_past_stat_trust_window() {
+        let ns = crate::zygote::STAT_TRUST_WINDOW_NS as u64 + 100_000_000;
+        std::thread::sleep(std::time::Duration::from_nanos(ns));
+    }
+
+    /// Build [`IMPORT_PREFETCH_FIXTURE`] in `dir` with Lake, aged; `None` (said on stderr) without Lake.
+    fn import_prefetch_fixture(dir: &Path) -> Result<Option<PrefetchFixture>> {
+        if !Command::new("lake").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("skipping {}: no `lake` on PATH", dir.display());
+            return Ok(None);
+        }
+        for (rel, body) in IMPORT_PREFETCH_FIXTURE {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
+        let out = Command::new("lake")
+            .args(["build", "App"])
+            .env("LEAN_NUM_THREADS", "2")
+            .current_dir(dir.join("app"))
+            .output()?;
+        anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
+        let (app, dep) = (fs::canonicalize(dir.join("app"))?, fs::canonicalize(dir.join("dep"))?);
+        let artifacts = [app.join(".lake/build/lib/lean/App/Base.olean"), dep.join(".lake/build/lib/lean/Dep/Leaf.olean")]
+            .iter()
+            .flat_map(|o| olean_artifact_paths(o).map(|(_, p)| p))
+            .filter(|p| p.is_file())
+            .collect();
+        age_past_stat_trust_window();
+        Ok(Some(PrefetchFixture {
+            targets: [app.join("App/Top.lean")],
+            sources: [app.join("App/Base.lean"), dep.join("Dep/Leaf.lean")],
+            artifacts,
+            app,
+            dep,
+        }))
+    }
+
+    /// Reach the fixture's dependency through `app/.lake/packages/dep`, a link to `dep`, the way a
+    /// shared packages cache is linked in. Untrusted verification rejects the `../dep` manifest
+    /// entry whatever the environment; this one it accepts only while
+    /// `TURBO_LEAN_TRUSTED_PACKAGES_DIR` covers `dep`.
+    fn link_dep_through_packages_dir(fx: &PrefetchFixture) -> Result<()> {
+        let packages = fx.app.join(".lake/packages");
+        fs::create_dir_all(&packages)?;
+        std::os::unix::fs::symlink(&fx.dep, packages.join("dep"))?;
+        let path = fx.app.join("lake-manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let one = manifest["packages"].as_array().is_some_and(|p| p.len() == 1 && p[0].is_object());
+        anyhow::ensure!(one, "one manifest package expected: {manifest}");
+        manifest["packages"][0]["dir"] = serde_json::json!(".lake/packages/dep");
+        fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+        Ok(())
+    }
+
+    /// Every memo entry the walks would be served for the fixture's files describes the bytes on
+    /// disk. Returns how many artifacts had a per-file entry.
+    fn assert_memos_match_disk(fx: &PrefetchFixture) -> Result<usize> {
+        let mut entries = 0;
+        for p in &fx.artifacts {
+            let Some(hit) = path_regular_stat_sig_nofollow(p)
+                .and_then(|sig| lookup_cached_artifact_file_hash(p, sig, false, false))
+            else {
+                continue;
+            };
+            let bytes = fs::read(p)?;
+            assert_eq!(hit.blake3, *blake3::hash(&bytes).as_bytes(), "memo entry for `{}`", p.display());
+            if p.extension().is_some_and(|e| e == "olean") {
+                let header = parse_olean_binary_imports(&bytes);
+                assert_eq!(hit.olean_imports, header, "memo imports for `{}`", p.display());
+            }
+            entries += 1;
+        }
+        for src in &fx.sources {
+            let (analysis, text) = (load_source_analysis_cached(src)?, fs::read_to_string(src)?);
+            assert_eq!(analysis.blake3, *blake3::hash(text.as_bytes()).as_bytes(), "{}", src.display());
+            assert_eq!(analysis.header, parse_header_info(&text), "{}", src.display());
+        }
+        Ok(entries)
+    }
+
+    /// Fixture artifacts with a process memo entry (no shm read).
+    fn memo_entries(fx: &PrefetchFixture) -> usize {
+        let hit = |p: &PathBuf| path_regular_stat_sig_nofollow(p).and_then(|s| lookup_cached_artifact_file_hash(p, s, false, false));
+        fx.artifacts.iter().filter(|p| hit(p).is_some()).count()
+    }
+
+    /// `f` in a fresh memo window, again (at most 8 times) while another test thread's reset moves
+    /// the window inside it: a reset clears the process memos and ends the prefetch's window.
+    fn in_one_window<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+        for _ in 0..8 {
+            reset_lake_inputs_tag_memo();
+            let window = current_memo_window();
+            let out = f()?;
+            if current_memo_window() == window {
+                return Ok(out);
+            }
+        }
+        anyhow::bail!("the memo window moved during every attempt")
+    }
+
+    /// Workers follow `--jobs`, then `TURBO_LEAN_JOBS`, then the memory governor, at most 8 and the
+    /// host's CPUs, and concurrent calls share one budget.
+    #[test]
+    fn import_prefetch_workers_follow_jobs_then_turbo_lean_jobs_and_share_one_budget() {
+        let _env_guard = native_build_env_guard();
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "1");
+        let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
+        let cap = cpus.min(8);
+        for (jobs, want) in [("1", 1), ("3", 3.min(cpus)), ("100000", cap), ("", cap), ("0", cap), ("x", cap)] {
+            std::env::set_var("TURBO_LEAN_JOBS", jobs);
+            assert_eq!(import_prefetch_workers(None), want, "TURBO_LEAN_JOBS={jobs:?}");
+            assert_eq!(import_prefetch_workers(Some(1)), 1, "--jobs 1 wins over TURBO_LEAN_JOBS={jobs:?}");
+            assert_eq!(import_prefetch_workers(Some(2)), 2.min(cpus), "TURBO_LEAN_JOBS={jobs:?}");
+            assert_eq!(import_prefetch_workers(Some(100_000)), cap, "--jobs is capped too");
+            assert_eq!(import_prefetch_workers(Some(0)), want, "--jobs 0 is unset");
+        }
+        std::env::remove_var("TURBO_LEAN_JOBS");
+        // Unset, the memory governor sizes it: 512 MiB per worker, so 512 MiB in all is no prefetch.
+        for (mb, want) in [("65536", cap), ("1024", 2.min(cap)), ("512", 1)] {
+            std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", mb);
+            assert_eq!(import_prefetch_workers(None), want, "TURBO_LEAN_MAX_MEMORY_MB={mb}");
+        }
+        // Concurrent calls share one budget; fewer than two free means no prefetch.
+        let leased = std::sync::atomic::AtomicUsize::new(0);
+        let lease = |want| prefetch::lease_from(&leased, 8, want);
+        let (a, b, c) = (lease(6), lease(6), lease(6));
+        assert_eq!((a.workers, b.workers, c.workers), (6, 2, 0));
+        drop(a);
+        assert_eq!(lease(6).workers, 6, "a dropped lease returns its workers");
+        assert_eq!(lease(1).workers, 0, "one worker is no prefetch");
+        drop((b, c));
+        assert_eq!(leased.load(Ordering::SeqCst), 0);
+    }
+
+    /// The prefetch decides nothing. On a passing fixture and on fixtures that fail closed (a
+    /// corrupt dependency `.trace`, a corrupt `.olean` header, a corrupt or missing dependency
+    /// `.ilean`, an edited dependency source), both walks of `prepare_check_imports` return the same counts and
+    /// errors with it (on worker threads) and without it (`TURBO_LEAN_JOBS=1`) and leave the same
+    /// cone rows, and every memo entry it stored describes the bytes on disk. Each side has its own
+    /// store and shm staging directory.
+    #[test]
+    fn import_prefetch_leaves_import_refresh_and_replay_outcomes_unchanged() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _bwrap_guard = BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Opted out of worktree linking, stale imports fail closed by name instead of being
+        // rebuilt, so both sides check the same bytes.
+        let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+        let dir = make_temp_test_dir("import_prefetch_equiv");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let mut sides = Vec::new();
+        for side in ["off", "on"] {
+            let store = TurboStore::open(Some(&dir.join(format!("store_{side}"))))?;
+            sides.push((store, dir.join(format!("shm_{side}"))));
+        }
+        // Both walks, run independently so that a refresh failure does not hide the replay
+        // outcome. Returns the outcome, how many artifact entries the prefetch stored, and what a
+        // second prefetch in its window visited.
+        let run = |side: usize| -> Result<(String, usize, ImportPrefetchReport)> {
+            let (store, staging) = &sides[side];
+            let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+            let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", if side == 0 { "1" } else { "" });
+            // The reset clears the process memos, so the off side never reads what the previous
+            // on side's prefetch stored.
+            let (report, repeat, stored) = in_one_window(|| {
+                assert_eq!(memo_entries(&fx), 0, "side {side} starts on empty process memos");
+                if side == 0 {
+                    return Ok(Default::default());
+                }
+                let report = prefetch_import_closure(&fx.app, &fx.targets, 4);
+                let repeat = prefetch_import_closure(&fx.app, &fx.targets, 4);
+                Ok((report, repeat, assert_memos_match_disk(&fx)?))
+            })?;
+            if side == 1 {
+                assert!(report.workers == 4 && report.widest >= 2, "{report:?}");
+            }
+            let refresh = lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets)
+                .map_err(|e| format!("{e:#}"));
+            let replay = ensure_imported_oleans_replayed(store, &fx.app, &fx.targets)
+                .map_err(|e| format!("{e:#}"));
+            let rows: i64 =
+                store.conn.query_row("SELECT COUNT(*) FROM verified_import_cones", [], |r| r.get(0))?;
+            Ok((format!("refresh={refresh:?} replay={replay:?} cone_rows={rows}"), stored, repeat))
+        };
+        let compare = |label: &str| -> Result<(String, usize, ImportPrefetchReport)> {
+            let (off, (on, stored, repeat)) = (run(0)?.0, run(1)?);
+            assert_eq!(off, on, "{label}: the prefetch changed an outcome");
+            Ok((on, stored, repeat))
+        };
+        let (fresh, _, fresh_repeat) = compare("fresh stores")?;
+        let (warm, stored, warm_repeat) = compare("warm stores")?;
+        assert!(warm.starts_with("refresh=Ok(0) replay=Ok(0)") && fresh != warm, "{fresh}\n{warm}");
+        assert!(stored >= 4, "the prefetch stored the closure's artifacts: {stored}");
+        // On the passing fixture every `.olean` is read, so a second call visits nothing. (A
+        // fail-closed case leaves an unreadable `.olean` unrecorded, and a second call tries it again.)
+        let none = ImportPrefetchReport::default();
+        assert_eq!((fresh_repeat, warm_repeat), (none, none), "each module once per root and window");
+
+        let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
+        // `None` removes the file. The source edit goes last: it leaves the source newer.
+        type ByteEdit = fn(&mut Vec<u8>);
+        let cases: [(&str, PathBuf, Option<ByteEdit>); 5] = [
+            ("corrupt dependency trace", leaf.with_extension("trace"), Some(|b| *b = b"{ x".to_vec())),
+            ("corrupt olean header", fx.artifacts[0].clone(), Some(|b| b[0] ^= 0xff)),
+            ("corrupt dependency ilean", leaf.with_extension("ilean"), Some(|b| b.truncate(b.len() / 2))),
+            ("missing dependency ilean", leaf.with_extension("ilean"), None),
+            ("edited dependency source", fx.sources[1].clone(), Some(|b| b.extend(b"--\n"))),
+        ];
+        for (label, path, edit) in cases {
+            let original = fs::read(&path)?;
+            match edit {
+                Some(edit) => {
+                    let mut bytes = original.clone();
+                    edit(&mut bytes);
+                    fs::write(&path, &bytes)?;
+                }
+                None => fs::remove_file(&path)?,
+            }
+            age_past_stat_trust_window();
+            let (outcome, _, _) = compare(label)?;
+            assert_ne!(outcome, warm, "{label}: the fixture must change an outcome");
+            fs::write(&path, &original)?;
+        }
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A file rewritten after the prefetch stored its entry, inside the same memo window, is read
+    /// again: the source analysis and the replay digest follow the new bytes. With
+    /// `TURBO_LEAN_JOBS=1` the prefetch stores nothing. Under the untrusted shm bypass it rejects the
+    /// dependency linked in from outside the checkout unless `TURBO_LEAN_TRUSTED_PACKAGES_DIR`
+    /// covers it, and its workers store nothing in the shm cache.
+    #[test]
+    fn import_prefetch_entries_are_reread_after_a_rewrite() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_rewrite");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        link_dep_through_packages_dir(&fx)?;
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "1");
+        reset_lake_inputs_tag_memo();
+        let report = prefetch_import_closure(&fx.app, &fx.targets, import_prefetch_workers(None));
+        assert_eq!(report, ImportPrefetchReport::default());
+        assert_eq!(assert_memos_match_disk(&fx)?, 0, "TURBO_LEAN_JOBS=1 must not prefetch");
+        drop(jobs);
+
+        // Under untrusted verification the configuration follows the untrusted rules: the
+        // dependency outside the checkout is rejected until a trusted packages dir covers it. Then
+        // each worker re-enters the bypass: the entries reach the process memos only. Without the
+        // bypass they reach the shm cache too.
+        let in_shm = |fx: &PrefetchFixture| {
+            reset_lake_inputs_tag_memo();
+            let sigs = fx.artifacts.iter().filter_map(|p| Some((p, path_regular_stat_sig_nofollow(p)?)));
+            sigs.filter(|(p, sig)| lookup_cached_artifact_file_hash(p, *sig, false, true).is_some()).count()
+        };
+        for (bypass, trusted) in [(true, None), (true, Some(&dir)), (false, None)] {
+            let _trusted = trusted.map(|d| ScopedEnvVar::set("TURBO_LEAN_TRUSTED_PACKAGES_DIR", &d.to_string_lossy()));
+            let (report, stored) = in_one_window(|| {
+                let _guard = bypass.then(crate::shm_cache::enter_untrusted_shm_bypass);
+                let report = prefetch_import_closure(&fx.app, &fx.targets, 4);
+                Ok((report, memo_entries(&fx)))
+            })?;
+            if bypass && trusted.is_none() {
+                assert_eq!((report, stored), (ImportPrefetchReport::default(), 0), "`dep` is outside the checkout");
+                continue;
+            }
+            assert!(report.workers == 4 && report.widest >= 2, "{report:?}");
+            assert_eq!(stored, fx.artifacts.len(), "all artifacts prefetched");
+            assert_memos_match_disk(&fx)?;
+            let want = if bypass { 0 } else { fx.artifacts.len() };
+            assert_eq!(in_shm(&fx), want, "shm entries with bypass={bypass}");
+        }
+        let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
+        let before = load_source_analysis_cached(&fx.sources[0])?;
+        let before_digest = compute_replayed_olean_ilean_digest(&leaf)?;
+        // Rewrite a source and a companion after the prefetch, in the same memo window.
+        fs::write(&fx.sources[0], "import Dep\nimport Dep.Leaf\ndef App.base : Nat := Dep.leafVal + 1\n")?;
+        let ilean = leaf.with_extension("ilean");
+        let mut bytes = fs::read(&ilean)?;
+        bytes.push(b'\n');
+        fs::write(&ilean, &bytes)?;
+        assert_memos_match_disk(&fx)?;
+        let after = load_source_analysis_cached(&fx.sources[0])?;
+        assert!(after.blake3 != before.blake3 && after.header.imports.iter().any(|m| m == "Dep"));
+        let digest = compute_replayed_olean_ilean_digest(&leaf)?;
+        assert_ne!(digest, before_digest, "the rewritten `.ilean` is read again");
+        reset_lake_inputs_tag_memo();
+        let _bypass = crate::shm_cache::enter_untrusted_shm_bypass();
+        assert_eq!(digest, compute_replayed_olean_ilean_digest(&leaf)?, "no memo, no shm");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A module whose `.olean` a call read is visited once per root and memo window, whatever the
+    /// targets: a directory check after a single-file check visits only the part of the closure the
+    /// first did not (here `Dep`, which has no `.olean`, so every call visits it). A rebuilt
+    /// `.olean` is read again. `--jobs 1` turns the refresh's prefetch off whatever
+    /// `TURBO_LEAN_JOBS` says, and a refresh's prefetch that runs is the `import_prefetch` phase.
+    #[test]
+    fn import_prefetch_visits_each_module_once_per_window_and_follows_jobs() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_visits");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "8");
+        let (top, both) = (&fx.targets[..], [fx.targets[0].clone(), fx.app.join("App/Extra.lean")]);
+        let base = fx.app.join(".lake/build/lib/lean/App/Base.olean");
+        let visits = in_one_window(|| {
+            let calls: [&[PathBuf]; 4] = [top, &both, &both, top];
+            let visits = calls.map(|targets| prefetch_import_closure(&fx.app, targets, 4).modules);
+            // The same bytes, a new stat: as after a rebuild.
+            fs::write(&base, fs::read(&base)?)?;
+            Ok((visits, prefetch_import_closure(&fx.app, top, 4).modules))
+        })?;
+        assert_eq!(visits, ([2, 1, 1, 0], 1), "modules visited by each call, then after the rebuild");
+        let (off, then) = in_one_window(|| {
+            let off = prefetch_import_closure_for_refresh(&fx.app, top, Some(1));
+            Ok((off, prefetch_import_closure(&fx.app, top, 4)))
+        })?;
+        assert_eq!((off, then.modules), (ImportPrefetchReport::default(), 2), "--jobs 1 visits nothing");
+        let timer = crate::phase_timing::PhaseTimer::new();
+        let (on, then) = in_one_window(|| {
+            let _timer = crate::phase_timing::activate_phase_timer(&timer);
+            let on = prefetch_import_closure_for_refresh(&fx.app, top, Some(4));
+            Ok((on, prefetch_import_closure(&fx.app, top, 4)))
+        })?;
+        // Another test's prefetch may hold the process budget, and then this one does not run.
+        if on.workers > 0 {
+            assert_eq!((on.modules, then), (2, ImportPrefetchReport::default()), "{on:?}");
+            assert!(timer.finish().phases_ms.contains_key("import_prefetch"));
+        } else {
+            eprintln!("skipping the --jobs 4 half: the prefetch worker budget was busy");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A panic while prefetching one module, raised while its worker holds the package's flock (no
+    /// companion bytes are known to panic there: a corrupt `.ilean` is hashed like any other), is
+    /// caught on its worker: the call returns with the other module's entries stored, no memo lock
+    /// and not the process-wide publication mutex is poisoned, the flock is free again, the walks'
+    /// own miss path still reads the companions (the corrupt one too), the module is visited again
+    /// by the next call in the same memo window, also when it is reached only through a module
+    /// that call does not read again, the walks answer, and a later request (a new memo window)
+    /// prefetches the whole closure again.
+    #[test]
+    fn import_prefetch_survives_a_panic_in_one_module() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+        let dir = make_temp_test_dir("import_prefetch_panic");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let panic_at = |at: Option<&str>| {
+            *PREFETCH_PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()) = at.map(|m| (fx.app.clone(), m.into()));
+        };
+        let leaf_ilean = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.ilean");
+        let ilean = fs::read(&leaf_ilean)?;
+        fs::write(&leaf_ilean, &ilean[..ilean.len() / 2])?;
+        age_past_stat_trust_window();
+        let first = in_one_window(|| {
+            panic_at(Some("App.Base"));
+            let (report, stored) = (prefetch_import_closure(&fx.app, &fx.targets, 4), memo_entries(&fx));
+            panic_at(None);
+            let retry = prefetch_import_closure(&fx.app, &fx.targets, 4).modules;
+            Ok((report, stored, retry, memo_entries(&fx)))
+        });
+        panic_at(None);
+        let (report, stored, retry, after) = first?;
+        assert!(report.modules == 2 && stored > 0 && stored < fx.artifacts.len(), "{report:?} {stored}");
+        assert_eq!((retry, after), (1, fx.artifacts.len()), "the panicked module is visited again");
+        assert!(!freshness::PER_FILE_ARTIFACT_HASH_MEMO.get().is_some_and(|m| m.is_poisoned()));
+        assert!(!publish::PUBLISH_LOCK.get().is_some_and(|m| m.is_poisoned()), "the publication mutex");
+        let app_dir = fs::File::open(&fx.app)?;
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&app_dir);
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0, "the package flock is free");
+        drop(app_dir);
+        for olean in [fx.app.join(".lake/build/lib/lean/App/Base.olean"), leaf_ilean.with_extension("olean")] {
+            let specs: Vec<_> = olean_artifact_paths(&olean).into_iter().map(|(t, p)| (t, p, t == "olean")).collect();
+            // A fresh window has no memo entry, and `allow_shm = false` reads no shm one: a miss.
+            let miss = in_one_window(|| {
+                let got = resolve_artifact_bundle_hashes(&olean, &specs, false, false, true, None, true, false);
+                Ok(got.map(|_| ()).map_err(|e| format!("{e:#}")))
+            })?;
+            assert_eq!(miss, Ok(()), "the walks' miss path for `{}`", olean.display());
+        }
+        // `App/OnlyBase.lean` reaches `Dep.Leaf` only through `App.Base`: with the panic at
+        // `Dep.Leaf`, `App.Base` is recorded, and the next call passes through it to `Dep.Leaf`.
+        let only_base = [fx.app.join("App/OnlyBase.lean")];
+        fs::write(&only_base[0], "import App.Base\n")?;
+        let transitive = in_one_window(|| {
+            // A new shm staging directory each window: were every companion's entry found there,
+            // `Dep.Leaf`'s worker would take no flock and never reach the panic raised under it.
+            let cold = dir.join(format!("shm_transitive_{}", current_memo_window()));
+            let _cold = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &cold.to_string_lossy());
+            panic_at(Some("Dep.Leaf"));
+            let first = prefetch_import_closure(&fx.app, &only_base, 4).modules;
+            panic_at(None);
+            Ok((first, prefetch_import_closure(&fx.app, &only_base, 4).modules, memo_entries(&fx)))
+        });
+        panic_at(None);
+        assert_eq!(transitive?, (2, 1, fx.artifacts.len()), "`Dep.Leaf` is visited again through `App.Base`");
+        fs::write(&leaf_ilean, &ilean)?;
+        age_past_stat_trust_window();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets)?;
+        ensure_imported_oleans_replayed(&store, &fx.app, &fx.targets)?;
+        let again = in_one_window(|| Ok((prefetch_import_closure(&fx.app, &fx.targets, 4).modules, memo_entries(&fx))))?;
+        assert_eq!(again, (2, fx.artifacts.len()), "the next request prefetches everything");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The per-file hash and source analysis shm entries under `staging`.
+    fn shm_entries(staging: &Path) -> BTreeSet<String> {
+        let names = |ns: &'static str| {
+            let entries = fs::read_dir(staging.join(ns)).into_iter().flatten().flatten();
+            entries.map(move |e| format!("{ns}/{}", e.file_name().to_string_lossy()))
+        };
+        names(SHM_FILE_HASH_NAMESPACE).chain(names(SHM_SRC_ANALYSIS_NAMESPACE)).collect()
+    }
+
+    /// The prefetch stores in the shm cache only entries the walks store, and every one the walks
+    /// store for the closure's artifacts; under the untrusted bypass neither stores any. A drift
+    /// between the two in the search directories, the companions, the shm policy or the carried
+    /// thread-locals shows up here as a difference.
+    #[test]
+    fn import_prefetch_stores_what_the_walks_store() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+        let dir = make_temp_test_dir("import_prefetch_diff");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        // Trusted, so that under the bypass the prefetch runs (and must store nothing in shm).
+        link_dep_through_packages_dir(&fx)?;
+        let _trusted = ScopedEnvVar::set("TURBO_LEAN_TRUSTED_PACKAGES_DIR", &dir.to_string_lossy());
+        let name = |p: &PathBuf| Some(shm_file_hash_cache_file_name(&canon_artifact_path_bytes(p)?));
+        let artifacts: BTreeSet<String> =
+            fx.artifacts.iter().filter_map(name).map(|n| format!("{SHM_FILE_HASH_NAMESPACE}/{n}")).collect();
+        for bypass in [false, true] {
+            let side = |label: &str, run: &dyn Fn(&Path)| {
+                let staging = dir.join(format!("shm_{label}_{bypass}"));
+                let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+                reset_lake_inputs_tag_memo();
+                let _bypass = bypass.then(crate::shm_cache::enter_untrusted_shm_bypass);
+                run(&dir.join(format!("store_{label}_{bypass}")));
+                shm_entries(&staging)
+            };
+            let walks = side("walks", &|store| {
+                let store = TurboStore::open(Some(store)).expect("store");
+                let _ = lake_build::ensure_project_imports_fresh_for_check_with_options(&fx.app, &fx.targets, false, Some(1));
+                let _ = ensure_imported_oleans_replayed(&store, &fx.app, &fx.targets);
+            });
+            let prefetch = side("prefetch", &|_| {
+                prefetch_import_closure(&fx.app, &fx.targets, 4);
+            });
+            let only_prefetch: Vec<_> = prefetch.difference(&walks).collect();
+            let missed: Vec<_> = walks.intersection(&artifacts).filter(|e| !prefetch.contains(*e)).collect();
+            assert!(only_prefetch.is_empty() && missed.is_empty(), "bypass={bypass}: {only_prefetch:?} {missed:?}");
+            assert_eq!(prefetch.is_empty(), bypass, "bypass={bypass}: {prefetch:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Only a regular target is read: a just-written one through a stat-bound read, while a
+    /// symbolic link is not followed and a FIFO or a missing file is not opened (a FIFO open would
+    /// block).
+    #[test]
+    fn import_prefetch_reads_only_regular_targets() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_targets");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let visits = |target: &PathBuf| in_one_window(|| Ok(prefetch_import_closure(&fx.app, std::slice::from_ref(target), 4).modules));
+        let fresh = fx.app.join("App/Fresh.lean");
+        fs::write(&fresh, "import App.Base\n")?;
+        assert_eq!(visits(&fresh)?, 2, "a just-written regular target is read");
+        let link = fx.app.join("App/Link.lean");
+        std::os::unix::fs::symlink(&fx.targets[0], &link)?;
+        let fifo = fx.app.join("App/Fifo.lean");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
+        anyhow::ensure!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) } == 0, "mkfifo");
+        for target in [link, fifo, fx.app.join("App/Missing.lean")] {
+            assert_eq!(visits(&target)?, 0, "`{}` was read", target.display());
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Under untrusted verification the search path leaves out the caller's `LEAN_PATH`: an
+    /// `.olean` found only there is prefetched in a trusted run and not in an untrusted one, and an
+    /// untrusted run does not keep a trusted run later in the same memo window from visiting it.
+    #[test]
+    fn import_prefetch_leaves_out_the_ambient_lean_path_when_untrusted() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_lean_path");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        // `Ambient` is no module of either package: only the caller's `LEAN_PATH` has its `.olean`.
+        let ambient = dir.join("ambient");
+        fs::create_dir_all(&ambient)?;
+        fs::copy(fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean"), ambient.join("Ambient.olean"))?;
+        let target = [fx.app.join("App/UsesAmbient.lean")];
+        fs::write(&target[0], "import Ambient\n")?;
+        age_past_stat_trust_window();
+        let olean = fs::canonicalize(ambient.join("Ambient.olean"))?;
+        link_dep_through_packages_dir(&fx)?;
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let _trusted = ScopedEnvVar::set("TURBO_LEAN_TRUSTED_PACKAGES_DIR", &dir.to_string_lossy());
+        let _lean_path = ScopedEnvVar::set("LEAN_PATH", &ambient.to_string_lossy());
+        let runs = in_one_window(|| {
+            let mut runs = Vec::new();
+            for untrusted in [true, false] {
+                let _bypass = untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+                let report = prefetch_import_closure(&fx.app, &target, 4);
+                let sig = path_regular_stat_sig_nofollow(&olean);
+                let hit = sig.and_then(|s| lookup_cached_artifact_file_hash(&olean, s, false, false)).is_some();
+                runs.push((untrusted, report, hit));
+            }
+            Ok(runs)
+        })?;
+        for (untrusted, report, hit) in runs {
+            assert!(report.modules > 0 && hit != untrusted, "untrusted={untrusted}: {report:?}, prefetched={hit}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A Lake input declaration the static parser cannot hash (here a dependency `input_dir` with
+    /// an unsupported field, which still lets the configuration resolve) fails the check-time
+    /// refresh before the prefetch reads anything. On the same fixture with the same worker count,
+    /// the refresh's prefetch entry does read the closure: the refresh could have prefetched. A
+    /// one-CPU host caps the prefetch at one worker, so the test is skipped there.
+    #[test]
+    fn import_prefetch_runs_after_the_lake_inputs_preflight() -> Result<()> {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skipping: one CPU caps the prefetch at one worker");
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "4");
+        let dir = make_temp_test_dir("import_prefetch_inputs");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        fs::create_dir_all(fx.dep.join("Data"))?;
+        fs::write(fx.dep.join("Data/d.txt"), "data\n")?;
+        fs::remove_file(fx.dep.join("lakefile.toml"))?;
+        fs::write(
+            fx.dep.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage dep\ninput_dir depSources where\n  path := \"Data\"\n  followSymlinks := true\nlean_lib Dep where\n  needs := #[depSources]\n",
+        )?;
+        let path = fx.app.join("lake-manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        anyhow::ensure!(manifest["packages"].as_array().is_some_and(|p| p.len() == 1), "{manifest}");
+        manifest["packages"][0]["configFile"] = serde_json::json!("lakefile.lean");
+        fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+        let (refresh, stored) = in_one_window(|| {
+            anyhow::ensure!(resolve_project_config(&fx.app).is_ok(), "the configuration still resolves");
+            let refresh = lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets);
+            Ok((refresh.map_err(|e| format!("{e:#}")), memo_entries(&fx)))
+        })?;
+        assert!(refresh.as_ref().is_err_and(|e| e.contains("depSources")), "{refresh:?}");
+        assert_eq!(stored, 0, "the prefetch ran before the preflight");
+        // Another test's prefetch may hold the process budget for a moment, so this may need a
+        // few tries.
+        let mut control = 0;
+        for _ in 0..20 {
+            control = in_one_window(|| {
+                prefetch_import_closure_for_refresh(&fx.app, &fx.targets, None);
+                Ok(memo_entries(&fx))
+            })?;
+            if control > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(control > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A package module under a toolchain name prefix is visited: only a module that resolves as a
+    /// toolchain module is skipped.
+    #[test]
+    fn import_prefetch_visits_package_modules_under_toolchain_prefixes() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_prefix");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let lakefile = fx.app.join("lakefile.toml");
+        let mut config = fs::read_to_string(&lakefile)?;
+        config.push_str("[[lean_lib]]\nname = \"Std\"\nroots = [\"Std.Mine\"]\n");
+        fs::write(&lakefile, config)?;
+        fs::create_dir_all(fx.app.join("Std"))?;
+        fs::write(fx.app.join("Std/Mine.lean"), "def Std.mine : Nat := 1\n")?;
+        let target = [fx.app.join("App/UsesStd.lean")];
+        fs::write(&target[0], "import Std.Mine\nimport Init.Prelude\n")?;
+        let modules = in_one_window(|| Ok(prefetch_import_closure(&fx.app, &target, 4).modules))?;
+        assert_eq!(modules, 1, "`Std.Mine` is the app's own module and `Init.Prelude` the toolchain's");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Workers re-enter the caller's `force_non_local_fs_for_test`, under which no per-file hash
+    /// reaches the shm cache; without it they do.
+    #[test]
+    fn import_prefetch_workers_carry_the_non_local_fs_flag() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_non_local");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        for non_local in [true, false] {
+            let staging = dir.join(format!("shm_{non_local}"));
+            let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+            let (modules, in_shm) = in_one_window(|| {
+                let _flag = non_local.then(crate::shm_cache::force_non_local_fs_for_test);
+                let modules = prefetch_import_closure(&fx.app, &fx.targets, 4).modules;
+                Ok((modules, fs::read_dir(staging.join(SHM_FILE_HASH_NAMESPACE)).into_iter().flatten().count()))
+            })?;
+            assert!(modules == 2 && (in_shm == 0) == non_local, "non_local={non_local}: {modules} {in_shm}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Companions are read as the walks' miss path reads them, under the package's shared
+    /// publication flock: while a publisher holds the exclusive flock with the `.ilean` replaced
+    /// (and the `.olean` not yet), the prefetch stores no entry for the new `.ilean`; once it is
+    /// released, the prefetch reads the set.
+    #[test]
+    fn import_prefetch_reads_companions_under_the_publication_flock() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_flock");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
+        let ilean = leaf.with_extension("ilean");
+        let entry = |p: &Path| path_regular_stat_sig_nofollow(p).and_then(|s| lookup_cached_artifact_file_hash(p, s, false, false));
+        let publisher = crate::shm_cache::acquire_publish_flock(&fx.dep, true, true)?;
+        let mut bytes = fs::read(&ilean)?;
+        bytes.push(b'\n');
+        fs::write(&ilean, &bytes)?;
+        age_past_stat_trust_window();
+        reset_lake_inputs_tag_memo();
+        let window = current_memo_window();
+        let (app, targets) = (fx.app.clone(), fx.targets.clone());
+        let prefetch = std::thread::spawn(move || prefetch_import_closure(&app, &targets, 4));
+        // The `.olean` is read lock-free: once its entry is there, the worker is at the companions.
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while entry(&leaf).is_none() && Instant::now() < deadline && current_memo_window() == window {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let during = entry(&ilean).is_some();
+        drop(publisher);
+        let report = prefetch.join().map_err(|_| anyhow::anyhow!("the prefetch thread panicked"))?;
+        assert!(!during, "the `.ilean` was read while the publication was under way");
+        if current_memo_window() == window {
+            assert_eq!(report.modules, 2, "{report:?}");
+            let after = entry(&ilean).map(|e| e.blake3);
+            assert_eq!(after, Some(*blake3::hash(&bytes).as_bytes()), "the set read after the publish");
+        } else {
+            eprintln!("skipping the after-publish half: another test moved the memo window");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Companions are read under each package's own flock, never under the process-wide
+    /// publication mutex the walks' miss path takes: while another thread holds that mutex, the
+    /// prefetch still reads every companion of a cold closure. So no panic on the prefetch's path
+    /// can poison the mutex, and a worker waiting on one package's flock stalls no other miss path.
+    #[test]
+    fn import_prefetch_reads_companions_without_the_process_publication_mutex() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_mutex");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let mut attempt = 0;
+        let (waited, report, stored) = in_one_window(|| {
+            // A new shm staging directory each attempt, so every companion is read cold.
+            attempt += 1;
+            let staging = dir.join(format!("shm_{attempt}"));
+            let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+            let (app, targets, (tx, rx)) = (fx.app.clone(), fx.targets.clone(), std::sync::mpsc::channel());
+            // Nothing between the lock and its release can panic, so this test never poisons it.
+            let held = publish::PUBLISH_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+            let spawned = std::thread::Builder::new().spawn(move || tx.send(prefetch_import_closure(&app, &targets, 4)));
+            let within = if spawned.is_ok() { rx.recv_timeout(std::time::Duration::from_secs(20)).ok() } else { None };
+            drop(held);
+            let _worker = spawned?;
+            let waited = within.is_none();
+            let report = match within {
+                Some(report) => report,
+                None => rx.recv()?,
+            };
+            Ok((waited, report, memo_entries(&fx)))
+        })?;
+        assert!(!waited, "the prefetch waited for the process-wide publication mutex");
+        assert!(report.modules == 2 && stored == fx.artifacts.len(), "{report:?} {stored}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A worker whose companions all have entries for their current stats takes no flock: while a
+    /// publisher holds both packages' exclusive flocks, the prefetch of a closure the walks' miss
+    /// path has already hashed returns without waiting. The control: under the same flocks, the
+    /// prefetch of the same closure on empty memos waits for them, then reads every companion.
+    #[test]
+    fn import_prefetch_takes_no_flock_when_every_companion_is_cached() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_cached");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let oleans = [fx.app.join(".lake/build/lib/lean/App/Base.olean"), fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean")];
+        // Whether the prefetch returned while the flocks were held, its report, and how many
+        // artifacts had a memo entry before and after it.
+        let under_publishers = |cached: bool| {
+            in_one_window(|| {
+                // A new shm staging directory each window, so only what this window hashed is found.
+                let staging = dir.join(format!("shm_{cached}_{}", current_memo_window()));
+                let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+                if cached {
+                    // The walks' own miss path, not a prefetch, so no call has a visited record.
+                    for olean in &oleans {
+                        let specs: Vec<_> = olean_artifact_paths(olean).into_iter().map(|(t, p)| (t, p, t == "olean")).collect();
+                        resolve_artifact_bundle_hashes(olean, &specs, false, false, true, None, true, false)?;
+                    }
+                }
+                let before = memo_entries(&fx);
+                let publishers = [
+                    crate::shm_cache::acquire_publish_flock(&fx.app, true, true)?,
+                    crate::shm_cache::acquire_publish_flock(&fx.dep, true, true)?,
+                ];
+                let (app, targets, (tx, rx)) = (fx.app.clone(), fx.targets.clone(), std::sync::mpsc::channel());
+                let spawned = std::thread::Builder::new().spawn(move || tx.send(prefetch_import_closure(&app, &targets, 4)));
+                let wait = std::time::Duration::from_secs(if cached { 20 } else { 2 });
+                let within = if spawned.is_ok() { rx.recv_timeout(wait).ok() } else { None };
+                drop(publishers);
+                let _worker = spawned?;
+                let returned = within.is_some();
+                let report = match within {
+                    Some(report) => report,
+                    None => rx.recv()?,
+                };
+                Ok((returned, report, before, memo_entries(&fx)))
+            })
+        };
+        let (returned, report, before, after) = under_publishers(true)?;
+        assert_eq!(before, fx.artifacts.len(), "the walks' miss path hashed every artifact first");
+        assert!(returned, "the prefetch of a cached closure waited for a package's flock: {report:?}");
+        assert_eq!((report.modules, after), (2, fx.artifacts.len()), "{report:?}");
+        let (returned, report, before, after) = under_publishers(false)?;
+        assert_eq!(before, 0, "the control starts on empty memos");
+        assert!(!returned, "the prefetch of an uncached closure did not wait for the flocks: {report:?}");
+        assert_eq!((report.modules, after), (2, fx.artifacts.len()), "{report:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A refresh's prefetch whose threads the OS refuses (here `RLIMIT_NPROC`, set in a child
+    /// process so no other test shares the limit) returns instead of failing the refresh, though
+    /// the failed spawn panics outside the per-module catch. Skipped where the limit does not bind
+    /// (a privileged user).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn import_prefetch_survives_a_failed_thread_spawn() -> Result<()> {
+        const CHILD: &str = "TURBO_LEAN_TEST_PREFETCH_SPAWN_CHILD";
+        if let Some(app) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let targets = [app.join("App/Top.lean")];
+            // Resolved before the limit, so the prefetch finds it in the memo window.
+            resolve_project_config(&app)?;
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            anyhow::ensure!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) } == 0, "getrlimit");
+            let one = libc::rlimit { rlim_cur: 1, rlim_max: limit.rlim_max };
+            anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &one) } == 0, "setrlimit");
+            let refused = std::thread::Builder::new().spawn(|| ()).is_err();
+            let run = |f: &dyn Fn() -> ImportPrefetchReport| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let inner = run(&|| prefetch_import_closure(&app, &targets, 4));
+            let outer = run(&|| prefetch_import_closure_for_refresh(&app, &targets, Some(4)));
+            anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) } == 0, "setrlimit back");
+            if !refused {
+                println!("SPAWN-NOT-REFUSED");
+                return Ok(());
+            }
+            assert!(inner.is_err(), "the spawn failure panics the prefetch itself: {inner:?}");
+            assert_eq!(outer.ok(), Some(ImportPrefetchReport::default()), "the refresh's prefetch returns");
+            println!("SPAWN-REFUSED-AND-SURVIVED");
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_spawn");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let out = Command::new(std::env::current_exe()?)
+            .args(["--exact", "module_builder::tests::import_prefetch_survives_a_failed_thread_spawn", "--nocapture"])
+            .env(CHILD, &fx.app)
+            .env("TURBO_LEAN_STAGING_DIR", dir.join("shm"))
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        if stdout.contains("SPAWN-NOT-REFUSED") {
+            eprintln!("skipping: RLIMIT_NPROC does not bind for this user");
+        } else {
+            assert!(stdout.contains("SPAWN-REFUSED-AND-SURVIVED"), "{stdout}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Every import refresh runs the prefetch once its Lake input check passes, here through the
+    /// entry the agent-step evaluators, fastcheck pair extraction and the standalone audit call,
+    /// sized by the memory governor when no `--jobs` reaches it: 512 MiB runs none. A one-CPU host
+    /// caps the prefetch at one worker, so the test is skipped there.
+    #[test]
+    fn import_prefetch_in_every_refresh_follows_the_memory_governor() -> Result<()> {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skipping: one CPU caps the prefetch at one worker");
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "");
+        let dir = make_temp_test_dir("import_prefetch_governor");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        let ran = |mb: &str| -> Result<bool> {
+            let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", mb);
+            let timer = crate::phase_timing::PhaseTimer::new();
+            in_one_window(|| {
+                let _timer = crate::phase_timing::activate_phase_timer(&timer);
+                let _ = lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets);
+                Ok(())
+            })?;
+            Ok(timer.finish().phases_ms.contains_key("import_prefetch"))
+        };
+        assert!(!ran("512")?, "512 MiB is one worker: no prefetch");
+        // Another test's prefetch may hold the process budget for a moment, so this one may need
+        // a few tries.
+        let mut runs = false;
+        for _ in 0..20 {
+            runs = ran("65536")?;
+            if runs {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(runs, "64 GiB: the refresh runs the prefetch");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

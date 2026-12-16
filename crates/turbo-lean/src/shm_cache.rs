@@ -1442,6 +1442,41 @@ pub(crate) fn is_untrusted_shm_bypass_active() -> bool {
     UNTRUSTED_SHM_BYPASS_DEPTH.with(|d| d.get() > 0)
 }
 
+/// The thread-local shm policy of the calling thread, captured to re-enter on a worker thread that
+/// reads or stores the caches on its behalf (a spawned thread starts outside it). A new
+/// thread-local that changes what the caches read or store belongs here too.
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadShmScope {
+    untrusted_bypass: bool,
+    #[cfg(test)]
+    non_local_fs: bool,
+}
+
+/// The scope a worker thread entered; leaving it restores the thread's own.
+pub(crate) struct ThreadShmScopeGuard {
+    _bypass: Option<UntrustedShmBypassGuard>,
+    #[cfg(test)]
+    _non_local_fs: Option<ForceNonLocalFsGuard>,
+}
+
+impl ThreadShmScope {
+    pub(crate) fn capture() -> Self {
+        Self {
+            untrusted_bypass: is_untrusted_shm_bypass_active(),
+            #[cfg(test)]
+            non_local_fs: FORCE_NON_LOCAL_FS_FOR_TEST.with(|f| f.get()),
+        }
+    }
+
+    pub(crate) fn enter(self) -> ThreadShmScopeGuard {
+        ThreadShmScopeGuard {
+            _bypass: self.untrusted_bypass.then(enter_untrusted_shm_bypass),
+            #[cfg(test)]
+            _non_local_fs: self.non_local_fs.then(force_non_local_fs_for_test),
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct ForceNonLocalFsGuard(bool);
 

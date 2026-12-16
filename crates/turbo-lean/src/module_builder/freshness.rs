@@ -6805,7 +6805,7 @@ pub(crate) fn compute_replayed_olean_ilean_digest(olean_path: &Path) -> Result<S
         true,
         None,
         true,
-        !crate::shm_cache::is_untrusted_shm_bypass_active(),
+        artifact_hash_shm_allowed(),
     )?;
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean-replayed-olean-ilean-v1\n");
@@ -6821,14 +6821,15 @@ pub(crate) fn compute_replayed_olean_ilean_digest(olean_path: &Path) -> Result<S
     Ok(h.finalize().to_hex().to_string())
 }
 
+/// Whether the replay walks' per-file artifact hashes may use the shm cache on this thread.
+pub(crate) fn artifact_hash_shm_allowed() -> bool {
+    !crate::shm_cache::is_untrusted_shm_bypass_active()
+}
+
 pub(crate) fn read_olean_binary_imports_cached(
     olean_path: &Path,
 ) -> Result<(Vec<ParsedImport>, bool)> {
-    let entry = hash_single_artifact_file_cached(
-        olean_path,
-        true,
-        !crate::shm_cache::is_untrusted_shm_bypass_active(),
-    )
+    let entry = hash_single_artifact_file_cached(olean_path, true, artifact_hash_shm_allowed())
     .with_context(|| {
         format!(
             "Failed to read `.olean` `{}` for binary import header",
@@ -7162,11 +7163,7 @@ impl ReplayLookupBatchCache {
         lean_path_env: &str,
         extra_root_lib: Option<&Path>,
     ) -> Self {
-        let mut dirs: Vec<PathBuf> = std::env::split_paths(lean_path_env).collect();
-        if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean)
-        {
-            dirs.push(cfg.toolchain_lib_lean.clone());
-        }
+        let dirs = olean_search_dirs(lean_path_env, &cfg.toolchain_lib_lean);
         let disallowed_roots = project_disallowed_replay_store_roots(cfg);
         let store_outside_disallowed = store.is_store_outside_disallowed_roots(&disallowed_roots);
         let replay_hmac_key = if store_outside_disallowed {
@@ -8000,10 +7997,7 @@ pub(crate) fn compute_olean_transitive_env_digest(
             }
         }
     }
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(lean_path_env).collect();
-    if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
-        dirs.push(cfg.toolchain_lib_lean.clone());
-    }
+    let dirs = olean_search_dirs(lean_path_env, &cfg.toolchain_lib_lean);
     let mut path_memo: HashMap<String, PathBuf> = HashMap::new();
     let mut valid_closures: HashSet<PathBuf> = HashSet::new();
     let (tracked_stats, resolved_tc, resolved_non_tc) =

@@ -732,6 +732,16 @@ pub(crate) fn spec_source_has_disallowed_elab_host_effects(
     )
 }
 
+/// The directories of `lean_path`, then `toolchain_lib` when set and not among them: where the
+/// replay walks (and the #791 prefetch) resolve imported `.olean`s.
+pub(crate) fn olean_search_dirs(lean_path: &str, toolchain_lib: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(lean_path).collect();
+    if !toolchain_lib.as_os_str().is_empty() && !dirs.iter().any(|d| d == toolchain_lib) {
+        dirs.push(toolchain_lib.to_path_buf());
+    }
+    dirs
+}
+
 pub(crate) fn build_lean_search_path(cfg: &ProjectConfig, is_untrusted: bool) -> (String, String) {
     let mut lp_parts = Vec::new();
     let mut ld_parts = Vec::new();
@@ -2809,12 +2819,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         None,
         Some(&lean_path),
     )?;
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&lean_path).collect();
-    if let Some(ref t) = tc_lib {
-        if !t.as_os_str().is_empty() && !dirs.contains(t) {
-            dirs.push(t.clone());
-        }
-    }
+    let dirs = olean_search_dirs(&lean_path, tc_lib.as_deref().unwrap_or(Path::new("")));
     let mut seen = HashSet::new();
     let mut imported: Vec<(String, PathBuf)> = Vec::new();
     let mut toolchain_imported: Vec<(String, PathBuf)> = Vec::new();
