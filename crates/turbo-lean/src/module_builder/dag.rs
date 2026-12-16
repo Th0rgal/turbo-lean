@@ -11071,6 +11071,7 @@ pub(super) fn build_module_dag_inner(
         is_untrusted,
         allow_prebuilt_dep_pkgs,
         admit_materialized_recipes,
+        false,
     )?;
     reject_non_test_importers_of_waived_modules(&dag)?;
     Ok(dag)
@@ -11116,12 +11117,21 @@ fn reject_non_test_importers_of_waived_modules(dag: &ModuleDag) -> Result<()> {
     Ok(())
 }
 
+/// Keep trusted native planning, including shared-library scheduling, but
+/// require a source node for every non-toolchain import.
+pub(super) fn build_posture_source_dag(cfg: &ProjectConfig) -> Result<ModuleDag> {
+    let dag = build_module_dag_inner_unchecked(cfg, &[], false, false, false, true)?;
+    reject_non_test_importers_of_waived_modules(&dag)?;
+    Ok(dag)
+}
+
 fn build_module_dag_inner_unchecked(
     cfg: &ProjectConfig,
     targets: &[String],
     is_untrusted: bool,
     allow_prebuilt_dep_pkgs: bool,
     admit_materialized_recipes: bool,
+    source_only: bool,
 ) -> Result<ModuleDag> {
     if is_untrusted && !(admit_materialized_recipes && !cfg.is_untrusted) {
         anyhow::ensure!(
@@ -11775,6 +11785,10 @@ fn build_module_dag_inner_unchecked(
     }
     let mut dep_closure_memo = DepClosureMemo::new(cfg);
     let dep_cones = dep_cone_set_for(cfg, is_untrusted);
+    anyhow::ensure!(
+        !source_only || dep_cones.is_empty(),
+        "Native posture overlay requires source dependencies without cones"
+    );
     loop {
         while let Some((mut spec, requested_c)) = worklist.pop_front() {
             // For a dual-homed non-exe module where another library in the same package declares
@@ -12184,7 +12198,7 @@ fn build_module_dag_inner_unchecked(
                         || explicit_dynlib_mods.contains(&spec.module_name);
                     let importer_needs_dep_c =
                         importer_needs_dep_dynlib || propagate_c_to_deps || global_emit_c;
-                    if !is_untrusted {
+                    if !is_untrusted && !source_only {
                         if let Some(fresh_closure) = collect_fresh_dep_pkg_closure(
                             cfg,
                             &dep_spec,
@@ -12234,7 +12248,7 @@ fn build_module_dag_inner_unchecked(
                     .chain(cfg.dep_pkgs.iter())
                     .any(|p| pkg_lean_lib_dir(p).join(format!("{rel_slash}.olean")).is_file());
                 anyhow::ensure!(!unowned_pkg_olean, "unidentified or shadowed prebuilt module {imp}");
-                if !is_untrusted {
+                if !is_untrusted && !source_only {
                     let pkg_head = rel_slash.split('/').next().unwrap_or_default();
                     let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
                     let found_prebuilt = external_lean_path_dirs
@@ -12757,6 +12771,19 @@ fn build_module_dag_inner_unchecked(
             is_plugin,
             local_modules,
         });
+    }
+    // A missing shared spec silently disappears from both link and load
+    // order. Explicit trusted targets need the same check as default builds.
+    if !is_untrusted {
+        for (root, name) in &requested_shared_libs {
+            anyhow::ensure!(
+                shared_libs
+                    .iter()
+                    .any(|s| &s.pkg_root == root && &s.lib_name == name),
+                "Missing required shared library {name} in {}",
+                root.display()
+            );
+        }
     }
     let mut precompiled_by_lib: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     for other in nodes.values() {

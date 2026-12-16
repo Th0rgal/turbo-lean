@@ -1730,6 +1730,7 @@ pub(super) fn compile_single_module_staged(
         cfg,
         dag,
         node,
+        &node.pkg_root,
         lean_path_env,
         ld_library_path_env,
         is_untrusted,
@@ -1745,6 +1746,7 @@ pub(super) fn compile_single_module_staged_with_priority(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
     node: &ModuleNode,
+    stage_root: &Path,
     lean_path_env: &str,
     ld_library_path_env: &str,
     is_untrusted: bool,
@@ -1760,7 +1762,7 @@ pub(super) fn compile_single_module_staged_with_priority(
     );
     let pid = std::process::id();
     let seq = crate::pack::next_tmp_id();
-    let build_root = node.pkg_root.join(".lake/build");
+    let build_root = stage_root.join(".lake/build");
     fs::create_dir_all(&build_root)?;
     let rel_slash = module_name_to_rel_slash(&node.module_name);
     let tmp_dir = build_root.join(format!(
