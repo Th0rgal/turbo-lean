@@ -21585,6 +21585,57 @@ end Fixture
         Ok(())
     }
 
+    /// A refresh's prefetch whose threads the OS refuses (here `RLIMIT_NPROC`, set in a child
+    /// process so no other test shares the limit) returns instead of failing the refresh, though
+    /// the failed spawn panics outside the per-module catch. Skipped where the limit does not bind
+    /// (a privileged user).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn import_prefetch_survives_a_failed_thread_spawn() -> Result<()> {
+        const CHILD: &str = "TURBO_LEAN_TEST_PREFETCH_SPAWN_CHILD";
+        if let Some(app) = std::env::var_os(CHILD).map(PathBuf::from) {
+            let targets = [app.join("App/Top.lean")];
+            // Resolved before the limit, so the prefetch finds it in the memo window.
+            resolve_project_config(&app)?;
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            anyhow::ensure!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) } == 0, "getrlimit");
+            let one = libc::rlimit { rlim_cur: 1, rlim_max: limit.rlim_max };
+            anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &one) } == 0, "setrlimit");
+            let refused = std::thread::Builder::new().spawn(|| ()).is_err();
+            let run = |f: &dyn Fn() -> ImportPrefetchReport| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+            let inner = run(&|| prefetch_import_closure(&app, &targets, 4));
+            let outer = run(&|| prefetch_import_closure_for_refresh(&app, &targets, Some(4)));
+            anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) } == 0, "setrlimit back");
+            if !refused {
+                println!("SPAWN-NOT-REFUSED");
+                return Ok(());
+            }
+            assert!(inner.is_err(), "the spawn failure panics the prefetch itself: {inner:?}");
+            assert_eq!(outer.ok(), Some(ImportPrefetchReport::default()), "the refresh's prefetch returns");
+            println!("SPAWN-REFUSED-AND-SURVIVED");
+            return Ok(());
+        }
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_spawn");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let out = Command::new(std::env::current_exe()?)
+            .args(["--exact", "module_builder::tests::import_prefetch_survives_a_failed_thread_spawn", "--nocapture"])
+            .env(CHILD, &fx.app)
+            .env("TURBO_LEAN_STAGING_DIR", dir.join("shm"))
+            .output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        if stdout.contains("SPAWN-NOT-REFUSED") {
+            eprintln!("skipping: RLIMIT_NPROC does not bind for this user");
+        } else {
+            assert!(stdout.contains("SPAWN-REFUSED-AND-SURVIVED"), "{stdout}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// Every import refresh runs the prefetch once its Lake input check passes, here through the
     /// entry the agent-step evaluators, fastcheck pair extraction and the standalone audit call,
     /// sized by the memory governor when no `--jobs` reaches it: 512 MiB runs none. A one-CPU host

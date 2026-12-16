@@ -28,7 +28,8 @@
 //! held only around map reads and writes, never while bytes are parsed, the visited record shrugs
 //! off poisoning, and the flock is released when its guard drops on the way out. The walk meets the
 //! same file through its own error path. Without the catch, `par_map_indexed` would re-raise the
-//! panic in a check that might never have read that file.
+//! panic in a check that might never have read that file, and a failed thread spawn, which panics
+//! outside it, is caught once per call.
 
 use super::*;
 use crate::zygote::OleanFileStatSig;
@@ -114,7 +115,9 @@ pub(crate) fn lease_prefetch_workers(want: usize) -> PrefetchWorkerLease<'static
 
 /// The prefetch of an import refresh with `jobs` workers (see [`import_prefetch_workers`]), leased
 /// from the process budget. Its time is the `import_prefetch` phase, and
-/// `TURBO_LEAN_PROFILE_PHASES=1` prints its report.
+/// `TURBO_LEAN_PROFILE_PHASES=1` prints its report. A thread the OS will not create (a pids or
+/// `RLIMIT_NPROC` limit) panics on this thread, outside the per-module catch; the call then stops
+/// and reports nothing, and the refresh, which spawned no thread here before #791, goes on.
 pub(crate) fn prefetch_import_closure_for_refresh(
     project_dir: &Path,
     targets: &[PathBuf],
@@ -122,7 +125,10 @@ pub(crate) fn prefetch_import_closure_for_refresh(
 ) -> ImportPrefetchReport {
     let started = Instant::now();
     let lease = lease_prefetch_workers(import_prefetch_workers(jobs));
-    let report = prefetch_import_closure(project_dir, targets, lease.workers);
+    let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        prefetch_import_closure(project_dir, targets, lease.workers)
+    }))
+    .unwrap_or_default();
     if report.workers > 0 {
         crate::phase_timing::record_active_span_since("import_prefetch", started);
         if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
