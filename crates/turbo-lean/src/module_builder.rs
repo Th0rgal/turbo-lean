@@ -21814,9 +21814,9 @@ end Fixture
 
     /// Prefetch workers of a process hold a package's flock together only within one window:
     /// with six modules of one package on one level, three workers and a 200 ms window, the first
-    /// holder kept under the flock for 2 s and the others for 600 ms, the workers that finish early
+    /// holder kept under the flock for 3 s and the others for 1.2 s, the workers that finish early
     /// join no hold until the first has let go, so no two overlapping holds started more than the
-    /// window (and some scheduling slack) apart; holds started together do overlap, and every
+    /// window (and 600 ms of scheduling slack) apart; holds started together do overlap, and every
     /// module's companions are read. `flock(2)` grants a shared lock while a publisher waits for the
     /// exclusive one, so holds that keep overlapping could keep a publisher out for a whole
     /// prefetch, and one hold at a time would read a package's companions one module at a time.
@@ -21843,7 +21843,7 @@ end Fixture
         let target = [fx.app.join("App/Wide.lean")];
         fs::write(&target[0], (1..=6).map(|i| format!("import Dep.W{i}\n")).collect::<String>())?;
         age_past_stat_trust_window();
-        let (window, long, short) = (200u64, 2000u64, 600u64);
+        let (window, long, short) = (200u64, 3000u64, 1200u64);
         let _window = FlockWindowGuard::set(window);
         // Every hold of `dep`'s flock, as (start, end); the first one to start is the long one.
         let holds = std::sync::Arc::new(Mutex::new(Vec::<(Instant, Instant)>::new()));
@@ -21885,9 +21885,10 @@ end Fixture
             .map(|(a, b)| holds[a].0.max(holds[b].0) - holds[a].0.min(holds[b].0))
             .collect();
         assert!(!overlapping.is_empty(), "no two workers held `dep`'s flock at once");
-        // Holds of one window start within it; a worker that joined the long hold after its
-        // window closed would start a short hold's length (600 ms) after it.
-        let slack = std::time::Duration::from_millis(window + 200);
+        // Holds of one window start within it (a joiner may still be descheduled between its join
+        // and the hook); a worker that joined the long hold after its window closed would start a
+        // short hold's length (1.2 s) after it.
+        let slack = std::time::Duration::from_millis(window + 600);
         assert!(
             overlapping.iter().all(|apart| *apart < slack),
             "a worker joined `dep`'s holders after their window closed: overlapping holds started {overlapping:?} apart"
@@ -21931,9 +21932,9 @@ end Fixture
         reset_lake_inputs_tag_memo();
         let window = current_memo_window();
         let tries_from = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let waits_from = PREFETCH_TURN_WAITS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waits_from = PREFETCH_WINDOW_WAITS.lock().unwrap_or_else(|e| e.into_inner()).len();
         let waited_at_dep = || {
-            let waits = PREFETCH_TURN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            let waits = PREFETCH_WINDOW_WAITS.lock().unwrap_or_else(|e| e.into_inner());
             waits[waits_from..].iter().any(|pkg| fs::canonicalize(pkg).is_ok_and(|p| p == fx.dep))
         };
         let (app, targets) = (fx.app.clone(), fx.targets.clone());

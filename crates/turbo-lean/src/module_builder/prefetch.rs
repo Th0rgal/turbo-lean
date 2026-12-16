@@ -97,7 +97,7 @@ static PREFETCHED: Mutex<Vec<Visited>> = Mutex::new(Vec::new());
 static PREFETCH_WORKERS_LEASED: AtomicUsize = AtomicUsize::new(0);
 
 /// How long after a package's first holder other prefetch workers may still join it (see
-/// [`FlockTurn`]). A publisher that waits for the package's exclusive flock behind them waits about
+/// [`FlockHolder`]). A publisher that waits for the package's exclusive flock behind them waits about
 /// this long and one module's companion read, where overlapping holds could keep it waiting for
 /// the whole prefetch.
 const FLOCK_WINDOW: std::time::Duration = std::time::Duration::from_millis(25);
@@ -110,7 +110,7 @@ struct FlockWindow {
     opened: std::time::Instant,
 }
 
-/// The packages with holders (see [`FlockTurn`]).
+/// The packages with holders (see [`FlockHolder`]).
 static FLOCK_WINDOWS: Mutex<Vec<FlockWindow>> = Mutex::new(Vec::new());
 
 /// Signalled whenever a package's last holder lets go.
@@ -152,7 +152,7 @@ pub(crate) static PREFETCH_REFRESHES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new(
 /// The package root each time a worker found that package's window closed and waited for its
 /// holders to let go.
 #[cfg(test)]
-pub(crate) static PREFETCH_TURN_WAITS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+pub(crate) static PREFETCH_WINDOW_WAITS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn host_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -428,7 +428,7 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
     }
     // Dropped after the flock (declared before it), so a window drains only once its holders'
     // flocks are released.
-    let Some(_turn) = FlockTurn::take(&pkg_root) else {
+    let Some(_holder) = FlockHolder::take(&pkg_root) else {
         return fetched;
     };
     // A worker this one waited for may have just read them (another request's prefetch of the
@@ -463,13 +463,13 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
 /// A worker's place among one package's holders: while any holder of a package remains, a worker
 /// joins them only within [`FLOCK_WINDOW`] of the first. Given back on drop, a panic's unwind
 /// included.
-struct FlockTurn(PackageId);
+struct FlockHolder(PackageId);
 
 /// The package directory the flock is taken on, as `(st_dev, st_ino)`, so that two spellings of
 /// one directory (a `.lake/packages` link, say) share one window.
 type PackageId = (u64, u64);
 
-impl FlockTurn {
+impl FlockHolder {
     /// Joins `pkg_root`'s holders while their window is open, opens a window when it has none, and
     /// otherwise waits until its last holder lets go. A holder lets go after one module's
     /// companions, and never waits while holding. `None` when the directory cannot be stat'ed, and
@@ -492,17 +492,17 @@ impl FlockTurn {
                 Some(_) => {
                     #[cfg(test)]
                     if !std::mem::replace(&mut waited, true) {
-                        PREFETCH_TURN_WAITS.lock().unwrap_or_else(PoisonError::into_inner).push(pkg_root.to_path_buf());
+                        PREFETCH_WINDOW_WAITS.lock().unwrap_or_else(PoisonError::into_inner).push(pkg_root.to_path_buf());
                     }
                     windows = FLOCK_WINDOW_DRAINED.wait(windows).unwrap_or_else(PoisonError::into_inner);
                 }
             }
         }
-        Some(FlockTurn(id))
+        Some(FlockHolder(id))
     }
 }
 
-impl Drop for FlockTurn {
+impl Drop for FlockHolder {
     fn drop(&mut self) {
         let mut windows = FLOCK_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(at) = windows.iter().position(|w| w.package == self.0) else {
