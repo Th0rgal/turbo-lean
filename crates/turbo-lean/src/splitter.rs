@@ -13108,8 +13108,11 @@ fn binder_group_has_complete_explicit_type(inner: &str) -> bool {
                         return false;
                     }
                     if let Some(def_val) = def_opt {
+                        // An autoParam default (`(h : p := by tac)`) is stored as syntax in the
+                        // binder type and only run at call sites: the body cannot fill it in (#792).
+                        let auto_param = def_val.trim_start().strip_prefix("by").is_some_and(|r| r.starts_with(char::is_whitespace));
                         if !lean_expr_has_non_comment_tokens(def_val)
-                            || lean_expr_has_hole_or_incomplete_binder(def_val)
+                            || (!auto_param && lean_expr_has_hole_or_incomplete_binder(def_val))
                         {
                             return false;
                         }
