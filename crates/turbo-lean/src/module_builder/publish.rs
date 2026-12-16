@@ -105,6 +105,16 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_count(
         .map(|(n, _)| n)
 }
 
+pub(crate) const LEAN_OUTPUTS: &[&str] = &[
+    "olean", "olean.hash", "olean.server", "olean.server.hash", "olean.private", "olean.private.hash",
+    "ilean", "ilean.hash", "ir", "ir.hash", "ir.sig", "ir.sig.hash", "trace",
+];
+
+fn root_output_dirs(cfg: &ProjectConfig) -> (PathBuf, PathBuf) {
+    let build = cfg.root_pkg.build_root();
+    (build.join(&cfg.root_pkg.lean_lib_dir), build.join(&cfg.root_pkg.ir_dir))
+}
+
 pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
     src_cfg: &ProjectConfig,
     dst_project: &Path,
@@ -127,10 +137,8 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
     }
     let dst_dag = build_module_dag_for_trusted_statement(&dst_cfg, targets)?;
     let tainted_mods = compute_tainted_elab_host_effect_modules(&dst_cfg, &dst_dag);
-    let src_root_lib = src_cfg.root_pkg.build_root().join(&src_cfg.root_pkg.lean_lib_dir);
-    let src_root_ir = src_cfg.root_pkg.build_root().join(&src_cfg.root_pkg.ir_dir);
-    let dst_root_lib = dst_cfg.root_pkg.build_root().join(&dst_cfg.root_pkg.lean_lib_dir);
-    let dst_root_ir = dst_cfg.root_pkg.build_root().join(&dst_cfg.root_pkg.ir_dir);
+    let (src_root_lib, src_root_ir) = root_output_dirs(src_cfg);
+    let (dst_root_lib, dst_root_ir) = root_output_dirs(&dst_cfg);
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(dst_cfg.lean_githash.as_bytes()));
     let mut exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
     let mut dirty_mods: HashSet<String> = HashSet::new();
@@ -411,24 +419,10 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
             }
             let dst_olean = dst_root_lib.join(format!("{rel_slash}.olean"));
             let newly_seeded = dst_olean.symlink_metadata().is_err();
-            for suffix in [
-                ".olean",
-                ".olean.hash",
-                ".olean.server",
-                ".olean.server.hash",
-                ".olean.private",
-                ".olean.private.hash",
-                ".ilean",
-                ".ilean.hash",
-                ".ir",
-                ".ir.hash",
-                ".ir.sig",
-                ".ir.sig.hash",
-                ".trace",
-            ] {
-                let s = src_root_lib.join(format!("{rel_slash}{suffix}"));
+            for suffix in LEAN_OUTPUTS {
+                let s = src_root_lib.join(format!("{rel_slash}.{suffix}"));
                 if s.is_file() {
-                    let d = dst_root_lib.join(format!("{rel_slash}{suffix}"));
+                    let d = dst_root_lib.join(format!("{rel_slash}.{suffix}"));
                     copy_artifact(&s, &d)?;
                 }
             }
@@ -804,8 +798,7 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
     dag: &ModuleDag,
     dirty_mods: &[String],
 ) -> Result<()> {
-    let root_lib_lean = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
-    let root_ir_dir = cfg.root_pkg.build_root().join(&cfg.root_pkg.ir_dir);
+    let (root_lib_lean, root_ir_dir) = root_output_dirs(cfg);
     fs::create_dir_all(&root_lib_lean)?;
     fs::create_dir_all(&root_ir_dir)?;
     let (lean_lp, ld_lp) = build_lean_search_path(cfg, false);
@@ -815,22 +808,8 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
             .get(mod_name)
             .ok_or_else(|| anyhow::anyhow!("Snapshot module `{}` missing from DAG", mod_name))?;
         let rel_slash = module_name_to_rel_slash(mod_name);
-        for suffix in [
-            ".olean",
-            ".olean.hash",
-            ".olean.server",
-            ".olean.server.hash",
-            ".olean.private",
-            ".olean.private.hash",
-            ".ilean",
-            ".ilean.hash",
-            ".ir",
-            ".ir.hash",
-            ".ir.sig",
-            ".ir.sig.hash",
-            ".trace",
-        ] {
-            let p = root_lib_lean.join(format!("{rel_slash}{suffix}"));
+        for suffix in LEAN_OUTPUTS {
+            let p = root_lib_lean.join(format!("{rel_slash}.{suffix}"));
             if p.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&p);
             }
@@ -844,6 +823,68 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
         let staged =
             compile_single_module_staged(cfg, dag, node, &lean_lp, &ld_lp, false, None, true, 1)?;
         let _ = publish_staged_module_compile_output(node, staged)?;
+    }
+    Ok(())
+}
+
+/// Which planned module outputs to visit. Preflight runs before any write and
+/// includes stale files that cleanup may remove; Stage lists produced files;
+/// Restore lists produced facets that may be absent from a clean checkout.
+pub(crate) enum OutputPass {
+    Preflight,
+    Stage,
+    Restore,
+}
+
+pub(crate) fn visit_module_outputs(
+    dag: &ModuleDag, project: &Path, pass: OutputPass, mut visit: impl FnMut(&Path, PathBuf) -> Result<()>,
+) -> Result<()> {
+    let preflight = matches!(pass, OutputPass::Preflight);
+    let include = |p: &Path| !matches!(pass, OutputPass::Stage) || p.is_file();
+    let mut emit = |root: &Path, path: &Path, suffixes: &[&str]| -> Result<()> {
+        for suffix in suffixes {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            visit(root, file.into())?;
+        }
+        Ok(())
+    };
+    let mut manifests = HashSet::new();
+    let mut shared = Vec::new();
+    for n in dag.nodes.values().filter(|n| n.pkg_root.starts_with(project)) {
+        let root = &n.pkg_root;
+        if manifests.insert(root) {
+            emit(root, &root.join(".lake/build/.turbo_verified_sources.json"), &[""])?;
+        }
+        for ext in LEAN_OUTPUTS {
+            emit(root, &n.olean_path.with_extension(ext), &[""])?;
+        }
+        // A handwritten C file beside the sources is never staged for a module that emits none.
+        if n.needs_c || preflight {
+            emit(root, &n.c_path, &["", ".hash"])?;
+            let obj = module_co_export_path(n);
+            if include(&obj) { emit(root, &obj, &["", ".hash", ".trace"])?; }
+        }
+        if preflight {
+            let rel = module_name_to_rel_slash(&n.module_name);
+            crate::lake_build::visit_refresh_artifacts(&n.build_lib_lean_dir, &n.build_ir_dir, &rel, |p| emit(root, &p, &[""]))?;
+            for (_, file) in olean_artifact_paths(&n.olean_path) { emit(root, &file, &[".trace"])?; }
+            emit(root, &n.c_path, &[".trace"])?;
+            for path in [n.c_path.with_extension("ltar"), n.c_path.with_extension("bc"), module_co_noexport_path(n), n.ilean_path.clone()] {
+                emit(root, &path, &["", ".hash", ".trace"])?;
+            }
+        }
+        let setup = module_setup_json_path(n);
+        if include(&setup) { emit(root, &setup, &[""])?; }
+        if let Some(path) = module_dynlib_so_path(n) { shared.push((root, path)); }
+    }
+    shared.extend(dag.shared_libs.iter().map(|sl| (&sl.pkg_root, sl.path.clone())));
+    for (root, path) in shared {
+        if root.starts_with(project) && include(&path) {
+            emit(root, &path, &["", ".hash"])?;
+            emit(root, &path.with_extension("trace"), &[""])?;
+            if preflight { emit(root, &path, &[".trace", ".rsp"])?; }
+        }
     }
     Ok(())
 }
@@ -5795,6 +5836,7 @@ fn build_project_modules_native_inner(
         );
     }
     validate_build_write_dirs(&cfg, &dag, &canon_dir, is_untrusted)?;
+    crate::lake_build::validate_module_outputs(&cfg, &dag)?;
     let mut report = NativeBuildReport {
         modules_total: dag.nodes.len(),
         modules_compiled: 0,
@@ -8651,62 +8693,10 @@ fn build_project_modules_native_inner(
     let t_staged_paths = std::time::Instant::now();
     if !targets.is_empty() && emit_lake_sidecars {
         let mut staged = Vec::new();
-        let mut seen_manifests = HashSet::new();
-        for node in dag.nodes.values() {
-            if !node.pkg_root.starts_with(&canon_dir) {
-                continue;
-            }
-            let srv_path = PathBuf::from(format!("{}.server", node.olean_path.display()));
-            let priv_path = PathBuf::from(format!("{}.private", node.olean_path.display()));
-            let ir_path = node.olean_path.with_extension("ir");
-            let ir_sig_path = PathBuf::from(format!("{}.sig", ir_path.display()));
-            for p in [
-                &node.olean_path,
-                &node.ilean_path,
-                &srv_path,
-                &priv_path,
-                &ir_path,
-                &ir_sig_path,
-            ] {
-                staged.push(p.clone());
-                staged.push(PathBuf::from(format!("{}.hash", p.display())));
-            }
-            if node.needs_c || node.c_path.is_file() {
-                staged.push(node.c_path.clone());
-                staged.push(PathBuf::from(format!("{}.hash", node.c_path.display())));
-                let c_o_exp = PathBuf::from(format!("{}.o.export", node.c_path.display()));
-                if c_o_exp.is_file() {
-                    staged.push(PathBuf::from(format!("{}.hash", c_o_exp.display())));
-                    staged.push(PathBuf::from(format!("{}.trace", c_o_exp.display())));
-                    staged.push(c_o_exp);
-                }
-            }
-            if let Some(so_p) = module_dynlib_so_path(node) {
-                if so_p.is_file() {
-                    staged.push(PathBuf::from(format!("{}.hash", so_p.display())));
-                    staged.push(so_p.with_extension("trace"));
-                    staged.push(so_p);
-                }
-            }
-            staged.push(node.olean_path.with_extension("trace"));
-            let setup_p = module_setup_json_path(node);
-            if setup_p.is_file() {
-                staged.push(setup_p);
-            }
-            if seen_manifests.insert(node.pkg_root.clone()) {
-                staged.push(
-                    node.pkg_root
-                        .join(".lake/build/.turbo_verified_sources.json"),
-                );
-            }
-        }
-        for sl in &dag.shared_libs {
-            if sl.path.starts_with(&canon_dir) && sl.path.is_file() {
-                staged.push(PathBuf::from(format!("{}.hash", sl.path.display())));
-                staged.push(sl.path.with_extension("trace"));
-                staged.push(sl.path.clone());
-            }
-        }
+        visit_module_outputs(&dag, &canon_dir, OutputPass::Stage, |_, path| {
+            staged.push(path);
+            Ok(())
+        })?;
         report.staged_target_paths = staged;
     }
 

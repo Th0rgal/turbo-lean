@@ -7232,9 +7232,9 @@ mod tests {
         assert_eq!(fs::read(root.join(&c.rel_path))?, b"code");
         assert_eq!(fs::read(&dst)?, b"hash");
         assert!(reuse_worktree_outputs(&root, &pair).is_err());
-        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, true).is_ok());
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, None, None, None, true).is_ok());
         fs::remove_file(root.join(&c.rel_path))?;
-        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, true).is_err());
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, None, None, None, true).is_err());
         fs::write(root.join(&c.rel_path), b"stale")?;
         store.materialize_into_worktree(&root, "proj", &[trace])?;
         assert!(!dst.exists() && !root.join(&c.rel_path).exists());

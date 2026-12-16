@@ -8222,6 +8222,12 @@ pub fn resolve_project_config_with_trust(
     resolve_project_config_impl(project_dir, is_untrusted, false)
 }
 
+/// Validate output ownership statically, before any recipe runs, then resolve.
+pub(crate) fn resolve_output_config(project_dir: &Path, is_untrusted: bool, targets: &[String]) -> Result<ProjectConfig> {
+    lake_build::validate_output_layout(&resolve_project_config_impl(project_dir, is_untrusted, true)?, targets)?;
+    resolve_project_config_with_trust(project_dir, is_untrusted)
+}
+
 /// Static dependency discovery for an incomplete statement snapshot. Do not
 /// execute recipes until all dependencies are present or cache a partial graph.
 pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig> {
