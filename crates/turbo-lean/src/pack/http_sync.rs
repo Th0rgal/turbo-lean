@@ -839,7 +839,39 @@ pub fn run_export_command(
         cone,
         project_dir,
         None,
+        false,
     )
+}
+
+/// Refuse to report success for a pack with nothing in it while the store holds completed
+/// `local_unaudited` (fast-local `turbo-lean build`) actions, which are never exported (#796).
+/// `exported` is `None` before exporting (the whole store is checked) and the exported
+/// `(actions, blobs)` afterwards.
+pub(crate) fn ensure_export_not_silently_empty(
+    store: &TurboStore,
+    exported: Option<(usize, usize)>,
+) -> Result<()> {
+    let (trusted, replayed, unaudited): (i64, i64, i64) = store.conn.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM actions WHERE status = 'completed' AND trust_domain = 'trusted'),
+           (SELECT COUNT(*) FROM kernel_replayed_oleans_auth),
+           (SELECT COUNT(*) FROM actions WHERE status = 'completed' AND trust_domain = 'local_unaudited')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let empty = match exported {
+        None => trusted == 0 && replayed == 0,
+        Some((acts, blobs)) => acts == 0 && blobs == 0,
+    };
+    anyhow::ensure!(
+        !empty || unaudited == 0,
+        "refusing to write an empty pack (0 exportable actions): all {unaudited} completed actions in \
+         this store are `local_unaudited` (fast-local `turbo-lean build`), and only audited actions \
+         are exported, so `import` / `sync` on another machine would receive nothing. Run \
+         `turbo-lean build --audit` to mint exportable actions and export again, or pass \
+         `--allow-empty` to write the empty pack anyway"
+    );
+    Ok(())
 }
 
 /// Execute `turbo-lean export` with optional `--delta-from <base.tlpack | base-manifest-json>`.
@@ -853,7 +885,11 @@ pub fn run_export_command_with_delta(
     cone: Option<String>,
     project_dir: Option<std::path::PathBuf>,
     delta_from: Option<std::path::PathBuf>,
+    allow_empty: bool,
 ) -> Result<()> {
+    if !allow_empty {
+        ensure_export_not_silently_empty(store, None)?;
+    }
     let cone_filter = if let Some(ref cone_target) = cone {
         let proj = match project_dir {
             Some(p) => p,
@@ -926,6 +962,13 @@ pub fn run_export_command_with_delta(
         base_attestation,
         signing_key.as_deref(),
     )?;
+    // A `--cone` can select nothing audited even when other actions are; a delta may be empty.
+    if !allow_empty && delta_from.is_none() {
+        if let Err(e) = ensure_export_not_silently_empty(store, Some((acts, blobs))) {
+            let _ = fs::remove_file(&output);
+            return Err(e);
+        }
+    }
     let archive_bytes = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
     if json {
         let mut obj = serde_json::json!({
