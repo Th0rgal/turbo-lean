@@ -52,9 +52,11 @@ const MAX_IMPORT_PREFETCH_WORKERS: usize = 8;
 /// Memory per worker for the memory governor: a worker holds one artifact file at a time.
 const IMPORT_PREFETCH_WORKER_MB: u64 = 512;
 
-/// For a project root in a memo window, the modules whose `.olean` a call read, with that file's
-/// stat.
-type Visited = (u64, PathBuf, HashMap<String, (PathBuf, OleanFileStatSig)>);
+/// A module whose `.olean` a call read: that file, its stat, and the module's imports.
+type ReadModule = (PathBuf, OleanFileStatSig, Vec<String>);
+
+/// For a project root in a memo window, the modules whose `.olean` a call read.
+type Visited = (u64, PathBuf, HashMap<String, ReadModule>);
 
 /// What every prefetch read; only the current windows are kept.
 static PREFETCHED: Mutex<Vec<Visited>> = Mutex::new(Vec::new());
@@ -156,13 +158,18 @@ pub(crate) fn prefetch_import_closure(
     let mut frontier: Vec<String> = firsts.into_iter().flatten().flatten().collect();
     let (mut seen, mut modules, mut widest) = (HashSet::new(), 0, 0);
     loop {
-        frontier.retain(|m| seen.insert(m.clone()));
-        drop_visited(window, project_dir, &mut frontier);
-        if frontier.is_empty() {
+        // A module an earlier call read is not read again, but what it imported is reached.
+        let mut level = Vec::new();
+        while !frontier.is_empty() {
+            frontier.retain(|m| seen.insert(m.clone()));
+            let through = drop_visited(window, project_dir, &mut frontier);
+            level.append(&mut frontier);
+            frontier = through;
+        }
+        if level.is_empty() {
             break;
         }
-        widest = widest.max(frontier.len());
-        let level = std::mem::take(&mut frontier);
+        widest = widest.max(level.len());
         let fetched = on_workers(workers, scope, level.len(), |i| prefetch_module(&cfg, &dirs, &level[i]));
         let mut read = Vec::new();
         for (module, got) in level.into_iter().zip(fetched) {
@@ -172,8 +179,10 @@ pub(crate) fn prefetch_import_closure(
                 continue;
             };
             modules += usize::from(!got.toolchain);
+            if let Some((olean, sig)) = got.olean {
+                read.push((module, (olean, sig, got.imports.clone())));
+            }
             frontier.extend(got.imports);
-            read.extend(got.olean.map(|olean| (module, olean)));
         }
         record_visited(window, project_dir, read);
     }
@@ -216,11 +225,7 @@ fn target_imports(target: &Path, now: i128) -> Vec<String> {
 
 /// The visited record of `root` in memo window `window` in `done`, created when missing. Records
 /// of windows other than `window` and the current one are dropped first.
-fn visited_of<'a>(
-    done: &'a mut Vec<Visited>,
-    window: u64,
-    root: &Path,
-) -> &'a mut HashMap<String, (PathBuf, OleanFileStatSig)> {
+fn visited_of<'a>(done: &'a mut Vec<Visited>, window: u64, root: &Path) -> &'a mut HashMap<String, ReadModule> {
     let current = current_memo_window();
     done.retain(|(w, _, _)| *w == window || *w == current);
     let at = done.iter().position(|(w, r, _)| *w == window && r == root).unwrap_or_else(|| {
@@ -231,21 +236,29 @@ fn visited_of<'a>(
 }
 
 /// Drop from `modules` those an earlier call in `window` read for `root` whose `.olean` still has
-/// the stat it had then: a rebuilt one is visited again.
-fn drop_visited(window: u64, root: &Path, modules: &mut Vec<String>) {
+/// the stat it had then (a rebuilt one is visited again), and return what they imported then, so
+/// that a module below them that the earlier call could not read is still reached.
+fn drop_visited(window: u64, root: &Path, modules: &mut Vec<String>) -> Vec<String> {
     // Never held while a file is read, so a panic cannot leave it poisoned mid-update.
     let read: Vec<_> = {
         let mut done = PREFETCHED.lock().unwrap_or_else(PoisonError::into_inner);
         let visited = visited_of(&mut done, window, root);
         modules.iter().map(|m| visited.get(m).cloned()).collect()
     };
-    let mut read = read.into_iter();
-    modules.retain(|_| !read.next().flatten().is_some_and(|(olean, sig)| path_regular_stat_sig_nofollow(&olean) == Some(sig)));
+    let (mut read, mut through) = (read.into_iter(), Vec::new());
+    modules.retain(|_| match read.next().flatten() {
+        Some((olean, sig, imports)) if path_regular_stat_sig_nofollow(&olean) == Some(sig) => {
+            through.extend(imports);
+            false
+        }
+        _ => true,
+    });
+    through
 }
 
-/// Record `read` (each module with the `.olean` read for it and that file's stat) for `root` in
-/// `window`.
-fn record_visited(window: u64, root: &Path, read: Vec<(String, (PathBuf, OleanFileStatSig))>) {
+/// Record `read` (each module with the `.olean` read for it, that file's stat and the module's
+/// imports) for `root` in `window`.
+fn record_visited(window: u64, root: &Path, read: Vec<(String, ReadModule)>) {
     if !read.is_empty() {
         let mut done = PREFETCHED.lock().unwrap_or_else(PoisonError::into_inner);
         visited_of(&mut done, window, root).extend(read);

@@ -21212,8 +21212,9 @@ end Fixture
     /// caught on its worker: the call returns with the other module's entries stored, no memo lock
     /// and not the process-wide publication mutex is poisoned, the flock is free again, the walks'
     /// own miss path still reads the companions (the corrupt one too), the module is visited again
-    /// by the next call in the same memo window, the walks answer, and a later request (a new memo
-    /// window) prefetches the whole closure again.
+    /// by the next call in the same memo window, also when it is reached only through a module
+    /// that call does not read again, the walks answer, and a later request (a new memo window)
+    /// prefetches the whole closure again.
     #[test]
     fn import_prefetch_survives_a_panic_in_one_module() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -21256,6 +21257,18 @@ end Fixture
             })?;
             assert_eq!(miss, Ok(()), "the walks' miss path for `{}`", olean.display());
         }
+        // `App/OnlyBase.lean` reaches `Dep.Leaf` only through `App.Base`: with the panic at
+        // `Dep.Leaf`, `App.Base` is recorded, and the next call passes through it to `Dep.Leaf`.
+        let only_base = [fx.app.join("App/OnlyBase.lean")];
+        fs::write(&only_base[0], "import App.Base\n")?;
+        let transitive = in_one_window(|| {
+            panic_at(Some("Dep.Leaf"));
+            let first = prefetch_import_closure(&fx.app, &only_base, 4).modules;
+            panic_at(None);
+            Ok((first, prefetch_import_closure(&fx.app, &only_base, 4).modules, memo_entries(&fx)))
+        });
+        panic_at(None);
+        assert_eq!(transitive?, (2, 1, fx.artifacts.len()), "`Dep.Leaf` is visited again through `App.Base`");
         fs::write(&leaf_ilean, &ilean)?;
         age_past_stat_trust_window();
         let store = TurboStore::open(Some(&dir.join("store")))?;
