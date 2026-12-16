@@ -22,6 +22,8 @@ Then run
 
 ```sh
 turbo-lean setup     # registers the MCP server with every coding agent it finds
+# or, without touching user-wide config (no need to ask the user), then restart the agent:
+turbo-lean setup --scope project
 turbo-lean doctor    # checks toolchain, git, bwrap, MCP handshake, registration
 ```
 
@@ -29,13 +31,13 @@ Both accept `--json`. `doctor` exits non-zero only on blocking failures (warning
 
 ## MCP setup
 
-`turbo-lean setup [--agent auto|claude|codex|opencode|all] [--scope user|project] [--project-dir DIR] [--dry-run]` registers `<abs-path-to-turbo-lean> mcp` as the MCP server `turbo-lean`. It is idempotent: an identical entry is left alone, a different one is replaced (extra fields such as `env` are kept; if the replacement fails the previous entry is restored). `--project-dir` must exist and is resolved to its Lean project root. `setup` exits non-zero if a selected agent's CLI failed; a missing CLI or an agent without an automatic path is a printed manual step and exits 0. When it creates or updates a project `.mcp.json` it rewrites the file atomically with keys sorted alphabetically. New files use mode `0600` and updates preserve existing permissions. Both commands refuse a symlink at `.mcp.json`. One user-scope registration serves every project, because the server resolves the project and toolchain per call (pass `project_dir` in a tool call to target another project).
+`turbo-lean setup [--agent auto|claude|codex|opencode|all] [--scope user|project] [--project-dir DIR] [--dry-run]` registers `<abs-path-to-turbo-lean> mcp` as the MCP server `turbo-lean`. The scope defaults to `user`, or to `project` when `--project-dir` is given. `--scope project` writes only files inside the project root (`.mcp.json`, `opencode.json`, `.codex/config.toml`) and prints the `.git/info/exclude` line that keeps them out of git (`--json`: `git_exclude`). It is idempotent: an identical entry is left alone, a different one is replaced (extra fields such as `env` are kept; if the replacement fails the previous entry is restored). `--project-dir` must exist and is resolved to its Lean project root. `setup` exits non-zero if a selected agent's CLI failed; a missing CLI or an agent without an automatic path is a printed manual step and exits 0. When it creates or updates a project `.mcp.json` it rewrites the file atomically with keys sorted alphabetically. New files use mode `0600` and updates preserve existing permissions. Both commands refuse a symlink at `.mcp.json`, at project `opencode.json` / `.codex/config.toml` or at `.codex`; `setup` never replaces a symlinked config file (such as a dotfile-managed `opencode.json`) and prints the manual step instead. One user-scope registration serves every project, because the server resolves the project and toolchain per call (pass `project_dir` in a tool call to target another project).
 
 | Agent | What `setup` runs | Manual equivalent |
 |---|---|---|
 | Claude Code | `claude mcp add -s user turbo-lean -- <bin> mcp` (user scope), or writes `.mcp.json` (`--scope project`) | `.mcp.json`: `{"mcpServers":{"turbo-lean":{"type":"stdio","command":"<bin>","args":["mcp"]}}}` |
-| Codex | `codex mcp add turbo-lean -- <bin> mcp` (writes `[mcp_servers.turbo-lean]` to `~/.codex/config.toml`). User scope only: Codex has no project-scoped MCP config, so `--scope project` prints this as a manual step | same command |
-| OpenCode | prints the manual step (OpenCode's MCP config layout changed between versions, so `setup` does not write it) | add a local server `turbo-lean` with `{"type":"local","command":["<bin>","mcp"]}` to the `mcp` section of `opencode.json`; the exact nesting depends on your version, see <https://opencode.ai/docs/mcp-servers/> |
+| Codex | `codex mcp add turbo-lean -- <bin> mcp` (writes `[mcp_servers.turbo-lean]` to `~/.codex/config.toml`); `--scope project` appends that table to `.codex/config.toml` (read by Codex for trusted projects), leaving the rest of the file and its comments untouched. A different existing project entry is reported as a manual edit | same command |
+| OpenCode | merges `mcp.turbo-lean` into `opencode.json` (`--scope project`) or `$XDG_CONFIG_HOME/opencode/opencode.json` (user scope, default `~/.config/opencode`), keeping every other key; a new file gets `"$schema": "https://opencode.ai/config.json"`. If an `opencode.jsonc` exists next to it, `setup` prints the manual step instead of writing (it does not parse JSONC) | add `"turbo-lean": {"type":"local","command":["<bin>","mcp"],"enabled":true}` to the `mcp` object of `opencode.json`, see <https://opencode.ai/docs/mcp-servers/> |
 
 After `setup`, **restart the agent session**: MCP servers load at session start. The tools are `turbo_check_decl`, `turbo_agent_step`, `turbo_try_candidates`, `turbo_auto_close`, `turbo_diagnose_file`, `turbo_fast_check`, `turbo_audit_spec`, `turbo_pr_verify`, `turbo_agent_analytics`, and `pool.attach` / `pool.check` / `pool.stats` / `pool.evict`.
 
@@ -131,7 +133,7 @@ Check with `turbo-lean doctor`. Remedies:
   A git built with `NO_CURL=1` cannot fetch over HTTPS. That is enough for `check` and MCP. For `pr-verify` on a project whose dependencies it must fetch, drop `NO_CURL=1`; that build needs the libcurl headers.
 - Any system: install git ≥ 2.46 anywhere **outside** the project checkout and `export TURBO_LEAN_GIT=/abs/path/to/git`.
 
-Set `TURBO_LEAN_GIT` before running `turbo-lean setup` so the MCP server inherits it: `setup` vets the path with the same checks as at runtime and, if it passes, registers it as the server's `env` (OpenCode: `environment`, added by hand). A value that fails the checks is reported and not registered. After changing it, rerun `setup`.
+Set `TURBO_LEAN_GIT` before running `turbo-lean setup` so the MCP server inherits it: `setup` vets the path with the same checks as at runtime and, if it passes, registers it as the server's `env` (OpenCode: `environment`). An absolute `TURBO_LEAN_HOME` is passed through the same way. A value that fails the checks is reported and not registered. After changing it, rerun `setup`.
 
 ## Troubleshooting
 
