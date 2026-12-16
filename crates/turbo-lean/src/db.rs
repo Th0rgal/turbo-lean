@@ -3929,6 +3929,7 @@ impl TurboStore {
                 && dest_policy_ok(dst_in_lake_build, is_exe_bin, &out.blob_hash, src_meta.as_ref(), &dm))
                 .then_some((out, dst_in_lake_build))
         };
+        let mut jobs = Vec::with_capacity(plan.len());
         for op in &plan {
             if let Some((out, dst_in_lake_build)) = unchanged_since_plan(op) {
                 if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
@@ -3941,8 +3942,17 @@ impl TurboStore {
                 .get(op.dest.as_str()).ok_or_else(|| anyhow::anyhow!("Validated op `{}` missing", op.dest))?;
             let src = self.ensure_blob_uncompressed_with_promote(
                 &op.source_digest, op.mode == MaterializeMode::Hardlink)?;
+            jobs.push((op, out, dst, is_exe_bin, dst_in_lake_build, src));
+        }
+        // Parallel pass (#793): the CAS blobs are ready, so verify skips and install blobs on
+        // bounded workers. Each install still stages into a private temp dir, verifies the digest
+        // and renames, exactly as the serial loop did; results are applied in plan order.
+        // I/O-bound: at least 4 workers even on a small or pinned CPU set.
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(4, 8);
+        let results = crate::lake_build::par_map_indexed(jobs.len(), 64, workers, |i| -> Result<Option<&'static str>> {
+            let &(op, out, dst, is_exe_bin, dst_in_lake_build, ref src) = &jobs[i];
             let mode = if op.mode == MaterializeMode::SkipExistingVerified {
-                let src_meta = verify_cas_source_or_evict_torn(&src, &op.source_digest, out.size_bytes)?;
+                let src_meta = verify_cas_source_or_evict_torn(src, &op.source_digest, out.size_bytes)?;
                 let skip_ok = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false)
                         .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
                         .is_ok_and(|(mut dst_f, dm)| {
@@ -3951,25 +3961,26 @@ impl TurboStore {
                                 && verify_fd_digest(&mut dst_f, Some(&out.blob_hash), Some(out.size_bytes)).is_ok()
                         });
                 if skip_ok {
-                    if existing_map.get(&out.rel_path) != Some(&out.blob_hash) {
-                        db_updates.push((&out.rel_path, &out.blob_hash, if dst_in_lake_build { "copy" } else { "hardlink" }));
-                    }
-                    linked += 1;
-                    continue;
+                    return Ok(None);
                 }
                 // The skip witness expired. A detached copy is always admissible.
                 MaterializeMode::Copy
             } else { op.mode };
             let (parent_fd, leaf_c) = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, true)
                 .with_context(|| format!("Refusing symlinked or invalid parent for `{}`", out.rel_path))?;
-            let mode = match install_blob_in_dir_checked(&src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin, dst_in_lake_build, Some(mode)) {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = verify_cas_source_or_evict_torn(&src, &out.blob_hash, out.size_bytes);
-                    return Err(e);
-                }
+            install_blob_in_dir_checked(src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin, dst_in_lake_build, Some(mode))
+                .map(Some)
+                .inspect_err(|_| { let _ = verify_cas_source_or_evict_torn(src, &out.blob_hash, out.size_bytes); })
+        });
+        for (&(_, out, _, _, dst_in_lake_build, _), res) in jobs.iter().zip(results) {
+            let mode = match res? {
+                None if existing_map.get(&out.rel_path) == Some(&out.blob_hash) => None,
+                None => Some(if dst_in_lake_build { "copy" } else { "hardlink" }),
+                installed => installed,
             };
-            db_updates.push((&out.rel_path, &out.blob_hash, mode));
+            if let Some(m) = mode {
+                db_updates.push((&out.rel_path, &out.blob_hash, m));
+            }
             linked += 1;
         }
 
