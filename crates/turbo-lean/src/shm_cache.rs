@@ -459,33 +459,34 @@ where
     .expect("blocking with_shm_flock always returns Some")
 }
 
-/// Strip `# ...` comments from a TOML line while respecting single- and double-quoted literals.
-pub fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let (mut in_double, mut in_single, mut i) = (false, false, 0);
-    while i < bytes.len() {
-        if in_double {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+/// Strip `# ...` comments from a TOML line while tracking 5-state TOML 1.0 quotes (`"..."`, `"""..."""`, `'...'`, `'''...'''`).
+pub fn strip_toml_comment_state<'a>(line: &'a str, q: &mut u8) -> &'a str {
+    let (b, mut i) = (line.as_bytes(), 0);
+    while i < b.len() {
+        match *q {
+            0 if b[i..].starts_with(b"\"\"\"") => { *q = 2; i += 3; continue; }
+            0 if b[i..].starts_with(b"'''") => { *q = 4; i += 3; continue; }
+            0 if b[i] == b'"' => *q = 1,
+            0 if b[i] == b'\'' => *q = 3,
+            0 if b[i] == b'#' => return &line[..i],
+            1 | 2 if b[i] == b'\\' => { i += if i + 1 < b.len() { 2 } else { 1 }; continue; }
+            1 if b[i] == b'"' => *q = 0,
+            3 if b[i] == b'\'' => *q = 0,
+            2 | 4 if b[i] == (if *q == 2 { b'"' } else { b'\'' }) => {
+                let qc = b[i];
+                let k = b[i..].iter().take_while(|&&c| c == qc).count();
+                if k >= 3 { *q = 0; i += k.min(5); } else { i += k; }
                 continue;
             }
-            if bytes[i] == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if bytes[i] == b'\'' {
-                in_single = false;
-            }
-        } else if bytes[i] == b'"' {
-            in_double = true;
-        } else if bytes[i] == b'\'' {
-            in_single = true;
-        } else if bytes[i] == b'#' {
-            return &line[..i];
+            _ => {}
         }
         i += 1;
     }
     line
+}
+
+pub fn strip_toml_comment(line: &str) -> &str {
+    strip_toml_comment_state(line, &mut 0)
 }
 
 /// Unquote a TOML/JSON scalar (`"..."` or `'...'`), falling back to trimmed text.

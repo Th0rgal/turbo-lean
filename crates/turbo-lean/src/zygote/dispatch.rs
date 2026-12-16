@@ -4467,6 +4467,7 @@ fn build_synthetic_project_config(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
