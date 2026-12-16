@@ -6040,3 +6040,96 @@ fn module_proof_only_edit_prunes_impact_and_rewrites_no_dependent_outputs() -> R
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
+
+#[test]
+fn clean_worktree_cache_hit_restores_identical_detached_outputs_with_lake_trace_parity() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "turbo_parallel_restore_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Par"))?;
+    fs::write(proj.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"par\"\ndefaultTargets = [\"Par\"]\n[[lean_lib]]\nname = \"Par\"\nglobs = [\"Par.+\"]\n",
+    )?;
+    // Enough modules that the restore has more than 64 files to install (the parallel path).
+    for i in 0..12 {
+        let import = if i > 0 { format!("import Par.M{}\n", i - 1) } else { String::new() };
+        fs::write(proj.join(format!("Par/M{i}.lean")), format!("{import}def v{i} : Nat := {i}\ntheorem t{i} : v{i} = {i} := rfl\n"))?;
+    }
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let build = |s: &mut TurboStore| {
+        run_build_command_with_diagnostics_and_audit(s, true, vec![], proj.clone(), "trusted".into(), 1, false, None, false)
+    };
+    let snapshot = || -> BTreeMap<PathBuf, Vec<u8>> {
+        WalkDir::new(proj.join(".lake/build"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file() && !e.file_name().to_string_lossy().starts_with(".turbo_"))
+            .map(|e| (e.path().to_path_buf(), fs::read(e.path()).expect("read output")))
+            .collect()
+    };
+    let hits = |s: &TurboStore| -> Result<i64> {
+        Ok(s.conn.query_row("SELECT COALESCE(SUM(hit_count), 0) FROM actions", [], |r| r.get(0))?)
+    };
+    build(&mut store)?;
+    let built = snapshot();
+    assert!(built.len() > 64, "{} outputs", built.len());
+    let hits_before = hits(&store)?;
+
+    fs::remove_dir_all(proj.join(".lake/build"))?;
+    build(&mut store)?;
+    assert_eq!(hits(&store)?, hits_before + 1, "the second build must be a whole-target cache hit");
+    let restored = snapshot();
+    assert_eq!(restored.keys().collect::<Vec<_>>(), built.keys().collect::<Vec<_>>());
+    for (p, bytes) in &restored {
+        assert!(bytes == &built[p], "{} differs after restore", p.display());
+        let m = fs::symlink_metadata(p)?;
+        assert!(m.file_type().is_file() && m.nlink() == 1, "{} is not a detached copy", p.display());
+    }
+    // The CAS stays immutable: read-only blobs whose bytes still hash to their names.
+    for e in WalkDir::new(tmp_dir.join("cache/blobs")).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file() && e.file_name().len() == 64) {
+        let bytes = fs::read(e.path())?;
+        assert_eq!(e.metadata()?.mode() & 0o222, 0, "{} is writable", e.path().display());
+        if !bytes.starts_with(b"TLZ1") {
+            assert_eq!(e.file_name().to_string_lossy(), blake3::hash(&bytes).to_hex().as_str());
+        }
+    }
+    // `.trace` parity with Lake: a real `lake build` of a copy produces the same `depHash`,
+    // `.olean`, `.ilean` and `.hash` bytes. Lake also emits `ir/*.c`, which fast-local builds skip
+    // for modules that need no C; with Lake's `.c` files added, `lake build --no-build` accepts the
+    // restored tree and its `.trace` sidecars as they are.
+    let lake = crate::module_builder::resolve_project_config(&proj)?.lean_bin.with_file_name("lake");
+    if lake.is_file() {
+        let copy = tmp_dir.join("lake_copy");
+        anyhow::ensure!(Command::new("cp").arg("-a").arg(&proj).arg(&copy).status()?.success());
+        fs::remove_dir_all(copy.join(".lake/build"))?;
+        anyhow::ensure!(Command::new(&lake).arg("build").current_dir(&copy).output()?.status.success());
+        let dep_hash = |root: &Path, m: usize| -> Result<serde_json::Value> {
+            let t: serde_json::Value = serde_json::from_slice(&fs::read(root.join(format!(".lake/build/lib/lean/Par/M{m}.trace")))?)?;
+            Ok(t["depHash"].clone())
+        };
+        for m in 0..12 {
+            assert_eq!(dep_hash(&proj, m)?, dep_hash(&copy, m)?, "M{m} depHash");
+            for ext in ["olean", "ilean", "olean.hash", "ilean.hash"] {
+                let rel = format!(".lake/build/lib/lean/Par/M{m}.{ext}");
+                assert!(fs::read(proj.join(&rel))? == fs::read(copy.join(&rel))?, "{rel} differs from Lake's");
+            }
+            for ext in ["c", "c.hash"] {
+                let rel = format!(".lake/build/ir/Par/M{m}.{ext}");
+                fs::copy(copy.join(&rel), proj.join(&rel))?;
+            }
+        }
+        let out = Command::new(&lake).args(["build", "--no-build"]).current_dir(&proj).output()?;
+        assert!(out.status.success(), "lake build --no-build: {}", String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
