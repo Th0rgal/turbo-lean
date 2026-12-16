@@ -2293,6 +2293,21 @@ end Good
                 "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := sorry\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\ntheorem target {t} (_ : @Eq T t t) : True ∧ True := ⟨t.foo, S.foo t⟩\n",
                 "target",
             ),
+            // Inside `namespace C`, the atomic `casesOn` and the field `val` are `C`'s, also for
+            // a field deeper than `deriving` or after the deprecated `:=`; each takes the
+            // sorry'd instance, which the target never names.
+            (
+                "universe u\nclass D where\n  val : Nat\ninstance : D := ⟨0⟩\ndef casesOn {motive : D → Sort u} (t : D) (k : (val : Nat) → motive ⟨val⟩) : motive t :=\n  D.casesOn t k\nclass C where\n  val : Nat\ninstance : C := ⟨sorry⟩\nnamespace C\ntheorem target : True := by\n  have := casesOn (motive := fun _ => Nat) inferInstance fun v => v\n  trivial\nend C\n",
+                "C.target",
+            ),
+            (
+                "class C where\n    val : Nat\n  deriving Repr\ninstance : C := ⟨sorry⟩\ndef val : Nat := 0\nnamespace C\ntheorem target : True := by\n  have := val\n  trivial\nend C\n",
+                "C.target",
+            ),
+            (
+                "class C :=\n  val : Nat\ninstance : C := ⟨sorry⟩\ndef val : Nat := 0\nnamespace C\ntheorem target : True := by\n  have := val\n  trivial\nend C\n",
+                "C.target",
+            ),
         ];
         // Every case runs, and the test reports each one that fails.
         let mut failures = Vec::new();
@@ -2430,6 +2445,20 @@ end Good
             (
                 "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := trivial\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\ntheorem target : (t : T) → t.foo = S.foo t := fun _ => rfl\n",
                 "target",
+            ),
+            // A field `protected` on the line before it is skipped by the atomic `val`; the
+            // parent projection of `extends (P)` is `toP`, and of `extends myProj : P`, `myProj`.
+            (
+                "class C where\n  protected\n  val : Nat\ninstance : C := ⟨0⟩\ndef val : Nat := 1\nnamespace C\ntheorem target : val = 1 := rfl\nend C\n",
+                "C.target",
+            ),
+            (
+                "structure P where\n  q : Nat\nstructure T extends (P)\ndef toP : T → P := fun _ => sorry\nnamespace T\ntheorem target (t : T) : toP t = toP t := rfl\nend T\n",
+                "T.target",
+            ),
+            (
+                "structure P where\n  q : Nat\nstructure T extends myProj : P\ndef myProj : T → P := fun _ => sorry\nnamespace T\ntheorem target (t : T) : myProj t = myProj t := rfl\nend T\n",
+                "T.target",
             ),
         ];
         for &(src, decl) in must_verify {
@@ -3160,7 +3189,24 @@ theorem good : True := by
             assert!(!export.read_all, "{unread}");
         }
 
-        let members = |kw: &str, text: &str| -> Vec<(String, bool)> { cone_decl_members(kw, text) };
+        // The constructors, fields and parent projections; the generated names are checked
+        // below.
+        const GENERATED: &[&str] = &[
+            "rec",
+            "casesOn",
+            "recOn",
+            "noConfusion",
+            "noConfusionType",
+            "ctorIdx",
+            "below",
+            "brecOn",
+        ];
+        let members = |kw: &str, text: &str| -> Vec<(String, bool)> {
+            cone_decl_members(kw, text)
+                .into_iter()
+                .filter(|(name, _)| !GENERATED.contains(&name.as_str()) && !name.contains('.'))
+                .collect()
+        };
         let owned = |list: &[(&str, bool)]| -> Vec<(String, bool)> {
             list.iter().map(|&(n, p)| (n.to_string(), p)).collect()
         };
@@ -3204,6 +3250,84 @@ theorem good : True := by
         );
         assert_eq!(members("structure", "structure E"), owned(&[("mk", false)]));
         assert!(members("theorem", "theorem t : True := trivial").is_empty());
+        // Fields deeper than a `deriving` clause, after the deprecated `:=`, and after a line of
+        // modifiers alone; `name : P` names a parent projection, and `(P Nat)` is `toP`.
+        for (kw, text, expected) in [
+            (
+                "structure",
+                "structure E where\n    v : Nat\n    w : Nat\n  deriving Repr",
+                &[("mk", false), ("v", false), ("w", false)][..],
+            ),
+            (
+                "class",
+                "class F :=\n  val : True",
+                &[("mk", false), ("val", false)],
+            ),
+            (
+                "structure",
+                "structure G := (x : Nat)",
+                &[("mk", false), ("x", false)],
+            ),
+            (
+                "structure",
+                "structure H where\n  protected\n  val : True\n  w : Nat",
+                &[("mk", false), ("val", true), ("w", false)],
+            ),
+            (
+                "structure",
+                "structure H where\n  protected\n    val : True\n  w : Nat",
+                &[("mk", false), ("val", true), ("w", false)],
+            ),
+            (
+                "structure",
+                "structure Q extends myProj : P Nat, (R Nat), Foo.S where\n  x : Nat",
+                &[
+                    ("myProj", false),
+                    ("toR", false),
+                    ("toS", false),
+                    ("mk", false),
+                    ("x", false),
+                ],
+            ),
+            (
+                "structure",
+                "structure Q : Type extends P where",
+                &[("toP", false), ("mk", false)],
+            ),
+        ] {
+            assert_eq!(members(kw, text), owned(expected), "{text}");
+        }
+        // `rec` and `casesOn` are not `protected`; the other generated names are, or are read as
+        // such; each constructor has its own, unless the type is declared in `Prop`.
+        let all = cone_decl_members("inductive", "inductive T | a | b (n : Nat)");
+        for (name, protected) in [
+            ("rec", false),
+            ("casesOn", false),
+            ("recOn", true),
+            ("noConfusion", true),
+            ("noConfusionType", true),
+            ("ctorIdx", true),
+            ("a.sizeOf_spec", false),
+            ("b.inj", false),
+            ("b.injEq", false),
+            ("b.noConfusion", false),
+        ] {
+            assert!(
+                all.contains(&(name.to_string(), protected)),
+                "{name}: {all:?}"
+            );
+        }
+        let all = cone_decl_members("class", "class C where\n  val : Nat");
+        assert!(all.contains(&("casesOn".to_string(), false)), "{all:?}");
+        assert!(all.contains(&("mk.injEq".to_string(), false)), "{all:?}");
+        for (kw, text) in [
+            ("class", "class C : Prop where\n  val : True"),
+            ("inductive", "inductive D : Prop\n  | x\n  | y"),
+        ] {
+            let all = cone_decl_members(kw, text);
+            assert!(all.contains(&("rec".to_string(), false)), "{all:?}");
+            assert!(!all.iter().any(|(n, _)| n.contains('.')), "{all:?}");
+        }
     }
 
     #[test]
@@ -5000,26 +5124,35 @@ fn cone_parse_open(
     })
 }
 
+/// A member's modifiers, read the way a declaration's are: whether they include `protected`,
+/// and the text after them.
+fn cone_member_modifiers(text: &str) -> (bool, &str) {
+    let rest = splitter::strip_decl_prefixes(text);
+    let prefix = &text[..text.len() - rest.len()];
+    (
+        cone_extract_ident_tokens(prefix)
+            .iter()
+            .any(|t| t == "protected"),
+        rest,
+    )
+}
+
+/// A leading atomic (one-component) identifier, canonicalized, and the text after it.
+fn cone_atomic_ident(text: &str) -> Option<(String, &str)> {
+    cone_take_leading_ident(text)
+        .filter(|(name, _)| splitter::split_lean_name_components(name).len() == 1)
+        .map(|(name, rest)| (splitter::canonicalize_lean_name(name), rest))
+}
+
 /// The names an `inductive`, `structure` or `class` declares under its own name, each with
-/// whether it is `protected`: the constructors, the fields, and the `to<Parent>` projection of
-/// each parent in `extends`.
+/// whether it is `protected`, as Lean 4.36 adds them: the constructors; the fields; the
+/// projection of each parent in `extends` (`to<P>` after the parent's head constant, or the
+/// name of `name : P`); `rec` and `casesOn`, which are not `protected`, and `recOn`,
+/// `noConfusion`, `noConfusionType`, `ctorIdx`, `below` and `brecOn`, which are or are
+/// read as such; and under each constructor `inj`, `injEq`, `noConfusion` and `sizeOf_spec`,
+/// unless the type is declared in `Prop`. A name read as `protected` that is not, or one
+/// Lean does not add, only makes an atomic reference keep more declarations or fail.
 fn cone_decl_members(kw: &str, clean_text: &str) -> Vec<(String, bool)> {
-    // A member's modifiers, read the way a declaration's are.
-    fn modifiers(text: &str) -> (bool, &str) {
-        let rest = splitter::strip_decl_prefixes(text);
-        let prefix = &text[..text.len() - rest.len()];
-        (
-            cone_extract_ident_tokens(prefix)
-                .iter()
-                .any(|t| t == "protected"),
-            rest,
-        )
-    }
-    fn atomic_ident(text: &str) -> Option<(String, &str)> {
-        cone_take_leading_ident(text)
-            .filter(|(name, _)| splitter::split_lean_name_components(name).len() == 1)
-            .map(|(name, rest)| (splitter::canonicalize_lean_name(name), rest))
-    }
     let Some(mut after) = splitter::strip_decl_prefixes(clean_text).strip_prefix(kw) else {
         return Vec::new();
     };
@@ -5036,8 +5169,24 @@ fn cone_decl_members(kw: &str, clean_text: &str) -> Vec<(String, bool)> {
     let Some((_, after_name)) = cone_take_leading_ident(after) else {
         return Vec::new();
     };
+    // A `:` (not `:=`) at the top level followed by `Prop` declares the type in `Prop`.
+    fn in_prop(header: &str) -> bool {
+        let mut rest = header;
+        while let Some((_, tail)) = cone_split_top_level(rest, &[":"]) {
+            if cone_take_leading_ident(tail.trim_start()).is_some_and(|(word, _)| word == "Prop") {
+                return true;
+            }
+            rest = tail;
+        }
+        false
+    }
     let mut members = Vec::new();
+    let mut ctors = Vec::new();
+    let prop;
     if inductive {
+        prop = in_prop(
+            cone_split_top_level(after_name, &["|", "where"]).map_or(after_name, |(h, _)| h),
+        );
         // Each `|` outside brackets starts a constructor.
         let bytes = after_name.as_bytes();
         let mut depth = 0usize;
@@ -5055,8 +5204,9 @@ fn cone_decl_members(kw: &str, clean_text: &str) -> Vec<(String, bool)> {
                     && !matches!(bytes.get(at + 1), Some(b'|' | b'>'))
                     && (at == 0 || bytes[at - 1] != b'|') =>
                 {
-                    let (protected, rest) = modifiers(&after_name[at + 1..]);
-                    if let Some((name, _)) = atomic_ident(rest) {
+                    let (protected, rest) = cone_member_modifiers(&after_name[at + 1..]);
+                    if let Some((name, _)) = cone_atomic_ident(rest) {
+                        ctors.push(name.clone());
                         members.push((name, protected));
                     }
                 }
@@ -5064,55 +5214,111 @@ fn cone_decl_members(kw: &str, clean_text: &str) -> Vec<(String, bool)> {
             }
             at += ch.len_utf8();
         }
-        return members;
-    }
-    let (header, body) = cone_split_top_level(after_name, &["where"]).unwrap_or((after_name, ""));
-    if let Some((_, mut parents)) = cone_split_top_level(header, &["extends"]) {
-        if let Some((before_type, _)) = cone_split_top_level(parents, &[":"]) {
-            parents = before_type;
-        }
-        loop {
-            let (parent, rest) = cone_split_top_level(parents, &[","]).unwrap_or((parents, ""));
-            if let Some((name, _)) = cone_take_leading_ident(parent.trim_start()) {
-                let components = splitter::split_lean_name_components(name);
-                if let Some(last) = components.last() {
-                    let projection = format!("to{}", splitter::canonical_lean_name_component(last));
-                    members.push((projection, false));
+    } else {
+        // The fields follow `where`, or the deprecated `:=`.
+        let (header, body) =
+            cone_split_top_level(after_name, &["where", ":="]).unwrap_or((after_name, ""));
+        prop = in_prop(header);
+        if let Some((_, mut parents)) = cone_split_top_level(header, &["extends"]) {
+            loop {
+                let (parent, rest) = cone_split_top_level(parents, &[","]).unwrap_or((parents, ""));
+                let parent = parent.trim_start();
+                // `name : P` names the projection; otherwise it is `to` and the last component
+                // of the parent's head constant, before a `:` that gives the structure's type.
+                let named = cone_atomic_ident(parent).filter(|(_, tail)| {
+                    let tail = tail.trim_start();
+                    tail.starts_with(':') && !tail.starts_with(":=")
+                });
+                if let Some((name, _)) = named {
+                    members.push((name, false));
+                } else {
+                    let term = cone_split_top_level(parent, &[":"]).map_or(parent, |(t, _)| t);
+                    let term = cone_unwrap_parens(term);
+                    let term = term.strip_prefix('@').unwrap_or(term);
+                    if let Some((name, _)) = cone_take_leading_ident(term) {
+                        if let Some(last) = splitter::split_lean_name_components(name).last() {
+                            let component = splitter::canonical_lean_name_component(last);
+                            members.push((format!("to{component}"), false));
+                        }
+                    }
                 }
+                if rest.is_empty() {
+                    break;
+                }
+                parents = rest;
             }
-            if rest.is_empty() {
-                break;
+        }
+        // An optional `ctor ::` first, then one field (or bracketed group of fields) per line
+        // at the fields' indentation (a `deriving` clause aside); deeper lines continue a
+        // field, and a line of modifiers alone (`protected`) applies to the field after it.
+        let mut fields = body;
+        let (ctor_protected, rest) = cone_member_modifiers(body);
+        match cone_atomic_ident(rest).filter(|(_, tail)| tail.trim_start().starts_with("::")) {
+            Some((ctor, tail)) => {
+                ctors.push(ctor.clone());
+                members.push((ctor, ctor_protected));
+                fields = &tail.trim_start()[2..];
             }
-            parents = rest;
+            None => {
+                ctors.push("mk".to_string());
+                members.push(("mk".to_string(), false));
+            }
+        }
+        cone_structure_fields(fields, &mut members);
+    }
+    // `rec` and `casesOn`, and the `protected` auxiliary names.
+    members.push(("rec".to_string(), false));
+    members.push(("casesOn".to_string(), false));
+    for name in [
+        "recOn",
+        "noConfusion",
+        "noConfusionType",
+        "ctorIdx",
+        "below",
+        "brecOn",
+    ] {
+        members.push((name.to_string(), true));
+    }
+    if !prop {
+        for ctor in &ctors {
+            for name in ["inj", "injEq", "noConfusion", "sizeOf_spec"] {
+                members.push((format!("{ctor}.{name}"), false));
+            }
         }
     }
-    // An optional `ctor ::` first, then one field (or bracketed group of fields) per line at
-    // the fields' indentation; deeper lines continue a field.
-    let mut fields = body;
-    let (ctor_protected, rest) = modifiers(body);
-    match atomic_ident(rest).filter(|(_, tail)| tail.trim_start().starts_with("::")) {
-        Some((ctor, tail)) => {
-            members.push((ctor, ctor_protected));
-            fields = &tail.trim_start()[2..];
-        }
-        None => members.push(("mk".to_string(), false)),
-    }
+    members
+}
+
+/// The fields of a `structure` or `class` (the text after `where` and any `ctor ::`), each
+/// with whether it is `protected`, added to `members`.
+fn cone_structure_fields(fields: &str, members: &mut Vec<(String, bool)>) {
+    let is_deriving = |line: &str| {
+        cone_take_leading_ident(cone_member_modifiers(line).1)
+            .is_some_and(|(word, _)| word == "deriving")
+    };
     let mut lines: Vec<&str> = fields.split('\n').collect();
     let first = lines.remove(0);
     let indent = |line: &str| line.len() - line.trim_start().len();
     let field_indent = lines
         .iter()
-        .filter(|line| !line.trim().is_empty())
+        .filter(|line| !line.trim().is_empty() && !is_deriving(line))
         .map(|line| indent(line))
         .min();
-    let items = std::iter::once(first).chain(
-        lines
-            .into_iter()
-            .filter(|line| Some(indent(line)) == field_indent),
-    );
-    for item in items {
-        let (protected, mut rest) = modifiers(item);
-        if cone_take_leading_ident(rest).is_some_and(|(word, _)| word == "deriving") {
+    // `Some(protected)` after a line of modifiers alone.
+    let mut carried: Option<bool> = None;
+    for (index, item) in std::iter::once(first).chain(lines).enumerate() {
+        if item.trim().is_empty()
+            || !(index == 0 || carried.is_some() || Some(indent(item)) == field_indent)
+        {
+            continue;
+        }
+        let (protected, mut rest) = cone_member_modifiers(item);
+        let protected = protected | carried.take().unwrap_or(false);
+        if rest.trim().is_empty() {
+            carried = Some(protected);
+            continue;
+        }
+        if is_deriving(item) {
             continue;
         }
         loop {
@@ -5125,18 +5331,17 @@ fn cone_decl_members(kw: &str, clean_text: &str) -> Vec<(String, bool)> {
                 cone_split_top_level(inner, &[")", "]", "}", "⦄"]).unwrap_or((inner, ""));
             let names = cone_split_top_level(group, &[":"]).map_or(group, |(names, _)| names);
             let mut names = names.trim_start();
-            while let Some((name, tail)) = atomic_ident(names) {
+            while let Some((name, tail)) = cone_atomic_ident(names) {
                 members.push((name, protected));
                 names = tail.trim_start();
             }
             rest = after_group;
         }
-        while let Some((name, tail)) = atomic_ident(rest) {
+        while let Some((name, tail)) = cone_atomic_ident(rest) {
             members.push((name, protected));
             rest = tail.trim_start();
         }
     }
-    members
 }
 
 fn recover_decl_source(src: String, file: &Path) -> Result<String> {
