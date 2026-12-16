@@ -2688,6 +2688,51 @@ theorem good : True := by
     }
 
     #[test]
+    fn test_cone_failure_names_a_declaration_it_dropped() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch =
+            PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_dropped")?;
+        fs::write(
+            scratch.path.join("lean-toolchain"),
+            "leanprover/lean4:v4.36.0\n",
+        )?;
+        // The cone does not read an `open ... in` inside a proof, so it drops `Op.ux`, which the
+        // proof names through it, and the shard fails although Lean accepts the file. `helper`,
+        // which the cone keeps, looks names up in `Op`, so the failure names `Op.ux`.
+        let src = "namespace Op\ntheorem ux : True := trivial\ntheorem uy : True := trivial\nend Op\nsection\nopen Op\ntheorem helper : True := uy\nend\ntheorem target : True ∧ True := by\n  open Op in exact ⟨helper, ux⟩\n";
+        let file = scratch.path.join("OpenIn.lean");
+        fs::write(&file, src)?;
+        let output = Command::new("lean")
+            .arg("OpenIn.lean")
+            .current_dir(&scratch.path)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
+        let error = crate::check::evaluate_check_command_value(
+            &mut store,
+            file,
+            Some("target".into()),
+            scratch.path.clone(),
+        )
+        .expect_err("the cone drops `Op.ux`");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("Shard reconstruction dropped `Op.ux`")
+                && error.contains("OpenIn.lean:10:28"),
+            "{error}"
+        );
+        scratch.remove()?;
+        Ok(())
+    }
+
+    #[test]
     fn test_cone_keeps_and_names_field_notation_targets() {
         for (src, note) in [
             (
