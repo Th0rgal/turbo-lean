@@ -9308,6 +9308,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
     probe_manifest_cache: &mut HashMap<PathBuf, Option<Result<VerifiedDepManifest, ()>>>,
     precomputed_ws_inputs: Option<&str>,
+    fast_local_unaudited: bool,
 ) -> Option<String> {
     if cfg.lean_githash.is_empty()
         || cfg.lean_githash == "lean-not-installed"
@@ -9319,7 +9320,9 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     if blake3::hash(src_raw.as_bytes()).to_hex().as_str() != node.src_blake3 {
         return None;
     }
-    if node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw) {
+    if node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw)
+        || (fast_local_unaudited && splitter::hygiene_test_module(&node.module_name))
+    {
         return None;
     }
     let header = parse_header_info(&src_raw);
@@ -9336,11 +9339,13 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     } else {
         !hygiene.checking_weakening_for_module(&node.module_name)
     };
-    if !sorry_ok
-        || !axiom_ok
-        || (node.is_root_pkg && hygiene.native_violation())
-        || (node.is_root_pkg && hygiene.has_trust_compiler)
-        || !checking_weakening_ok
+    // Fast-local (`local_unaudited`) reuse never reaches a trusted domain or manifest (#769).
+    if !fast_local_unaudited
+        && (!sorry_ok
+            || !axiom_ok
+            || (node.is_root_pkg && hygiene.native_violation())
+            || (node.is_root_pkg && hygiene.has_trust_compiler)
+            || !checking_weakening_ok)
     {
         return None;
     }
@@ -10483,6 +10488,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_some(),
                     "full_trace={full_trace} ({label}): warm probe must accept SolidityImportSmoke trace"
@@ -10531,6 +10537,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): warm probe must REJECT input-blind Compiler trace"
@@ -10807,6 +10814,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs_opts),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): must fail closed in warm probe"
@@ -11132,6 +11140,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo,
                 &mut probe_manifest_cache,
                 Some(&ws_inputs),
+                false,
             )
             .is_some(),
             "freshly written native trace for Smoke.Both must pass probe_warm_on_disk_module_candidate"
@@ -11171,6 +11180,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo2,
                 &mut probe_manifest_cache2,
                 Some(&ws_inputs2),
+                false,
             )
             .is_none(),
             "edited input_dir must invalidate Smoke.Both in probe_warm_on_disk_module_candidate"

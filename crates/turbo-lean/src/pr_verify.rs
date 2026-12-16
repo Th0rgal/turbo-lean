@@ -4828,6 +4828,10 @@ pub fn run_ci_verify_command(
     } else {
         "trusted".to_string()
     };
+    // ci-verify always kernel-audits; only the `trusted` domain may publish or restore the
+    // `.turbo_verified_sources.json` manifest (never `local_unaudited` or a custom domain).
+    crate::module_builder::validate_audit_domain(&trust_domain, true)?;
+    let trusted_manifest = trust_domain == "trusted";
     let toolchain = detect_toolchain(&canon_dir);
     let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
@@ -5157,7 +5161,10 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(outputs) = cached_outputs {
+    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(mut outputs) =
+        cached_outputs
+    {
+        crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
@@ -5193,7 +5200,11 @@ pub fn run_ci_verify_command(
                 "module_full",
                 &trust_domain,
             )? {
-                SingleflightOutcome::CacheHit { outputs, coalesced } => {
+                SingleflightOutcome::CacheHit {
+                    mut outputs,
+                    coalesced,
+                } => {
+                    crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
                     store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
                     if is_untrusted {
                         audit_untrusted_materialized(store)?;
@@ -5278,7 +5289,8 @@ pub fn run_ci_verify_command(
             let dur_ms = t0.elapsed().as_millis() as i64;
             if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir)?;
+                let (outputs, reg_blobs) =
+                    stage_lake_build_outputs(store, &canon_dir, trusted_manifest)?;
                 store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
@@ -16043,7 +16055,17 @@ mod pr_verify_tests {
         hasher.update(blake3::hash(source.as_bytes()).as_bytes());
         hasher.update(b"\n");
         let key = hasher.finalize().to_hex().to_string();
-        let (outputs, blobs) = crate::lake_build::stage_lake_build_outputs(&store, &tree.project)?;
+        let manifest = tree
+            .project
+            .join(".lake/build/.turbo_verified_sources.json");
+        fs::write(&manifest, b"{}")?;
+        let (untrusted, _) =
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, false)?;
+        assert!(untrusted.iter().all(|entry| entry.kind != "manifest"));
+        let (outputs, blobs) =
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, true)?;
+        assert!(outputs.iter().any(|entry| entry.kind == "manifest"));
+        fs::remove_file(manifest)?;
         store.batch_register_linked_blobs(&blobs, "untrusted:ci", 1)?;
         let lease =
             match store.acquire_singleflight(&key, &toolchain, "lake_build", "untrusted:ci")? {
