@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5802,8 +5802,11 @@ lean_lib «PrintAxioms» where
             assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
             assert_eq!(run_flat(&mut fstore, vec!["tool_b".into()], "tool_b")?, "B:40");
             fs::write(froot.join("out/Main.bc"), b"stale")?;
+            fs::write(fdep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            fs::write(fdep.join(".lake/build/FDep.bc"), b"keep")?;
             assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
-            assert!(!froot.join("out/Main.bc").exists());
+            assert!(!froot.join("out/Main.bc").exists() && fdep.join(".lake/build/FDep.bc").exists());
+            for f in ["turbo-lean.toml", ".lake/build/FDep.bc"] { fs::remove_file(fdep.join(f))?; }
             use std::os::unix::fs::PermissionsExt;
             let detached_rels = ["out/FApp.olean", "out/FApp.ilean", "out/bin/tool_a", ".lake/packages/Dep/.lake/build/c/shim.o", ".lake/packages/Dep/.lake/build/lib/libshim.a", ".lake/packages/Dep/.lake/build/FDep.c", ".lake/packages/Dep/.lake/build/FDep.c.hash"];
             for rp in detached_rels {
@@ -5857,8 +5860,103 @@ lean_lib «PrintAxioms» where
             let _ = std::env::set_current_dir(&prev_cwd);
             rel_res?;
 
+            let (droot, ddep) = (base.join("def_app"), base.join("def_app/.lake/packages/Dep"));
+            fs::create_dir_all(&ddep)?;
+            for (p, s) in [(droot.join("lean-toolchain"), format!("{tc}\n")), (droot.join("lakefile.toml"), "name = \"def_app\"\ndefaultTargets = [\"tool\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n".into()), (droot.join("lake-manifest.json"), "{\"name\":\"def_app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}]}\n".into()), (ddep.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"DDep\"]\n[[lean_lib]]\nname = \"DDep\"\n".into()), (ddep.join("DDep.lean"), "def ddepV : Nat := 40\n".into()), (droot.join("Main.lean"), "import DDep\ndef main : IO Unit := IO.println s!\"{ddepV + 2}\"\n".into())] { fs::write(p, s)?; }
+            let mut dstore = TurboStore::open(Some(&base.join("dstore")))?;
+            let run_def = |s: &mut TurboStore| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, vec!["tool".into()], droot.clone(), "trusted".into(), 1, false, None, false)?;
+                Ok(String::from_utf8(Command::new(droot.join(".lake/build/bin/tool")).output()?.stdout)?.trim().to_string())
+            };
+            assert!(Command::new("lake").args(["build", "tool"]).current_dir(&droot).output()?.status.success());
+            fs::remove_dir_all(droot.join(".lake/build"))?;
+            let (d_olean, d_bc, r_bc) = (ddep.join(".lake/build/lib/lean/DDep.olean"), ddep.join(".lake/build/ir/DDep.bc"), droot.join(".lake/build/ir/Main.bc"));
+            assert!(fs::metadata(&d_olean)?.nlink() == 1 && (fs::metadata(&d_olean)?.permissions().mode() & 0o200) != 0);
+            fs::write(ddep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            fs::write(&d_bc, b"keep-ir-bc")?;
+            let set_ddep_ro = |ro: bool| -> Result<()> {
+                let mut dirs: Vec<_> = WalkDir::new(&ddep).into_iter().flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
+                if ro { dirs.reverse(); }
+                for d in dirs { fs::set_permissions(&d, fs::Permissions::from_mode(if ro { 0o555 } else { 0o755 }))?; }
+                Ok(())
+            };
+            set_ddep_ro(true)?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            fs::write(&r_bc, b"prune-root-bc")?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            assert!(!r_bc.exists() && fs::read(&d_bc)? == b"keep-ir-bc" && fs::metadata(&d_olean)?.nlink() == 1 && (fs::metadata(&d_olean)?.permissions().mode() & 0o200) != 0);
+            set_ddep_ro(false)?;
+            fs::remove_file(ddep.join("turbo-lean.toml"))?;
+            assert!(dedup_worktree_packages(&dstore, &droot)?["files_hardlinked"].as_u64().unwrap_or(0) >= 1 && fs::metadata(&d_olean)?.nlink() >= 2);
+            fs::write(ddep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            set_ddep_ro(true)?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            fs::write(droot.join("Main.lean"), "import DDep\ndef main : IO Unit := IO.println s!\"{ddepV + 5}\"\n")?;
+            assert_eq!(run_def(&mut dstore)?, "45");
+            assert!(fs::read(&d_bc)? == b"keep-ir-bc" && fs::metadata(&d_olean)?.nlink() >= 2 && (fs::metadata(&d_olean)?.permissions().mode() & 0o777) == 0o444);
+            set_ddep_ro(false)?;
+
             Ok(())
         })();
+        for e in WalkDir::new(&base).into_iter().flatten().filter(|e| e.file_type().is_dir()) {
+            let _ = fs::set_permissions(e.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755));
+        }
         let _ = fs::remove_dir_all(&base);
         res
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_objects_follow_selected_exes_not_module_attribution() -> Result<()> {
+        use crate::module_builder::{resolve_project_config, resolve_requested_exe_link_targets};
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::symlink;
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("exe-membership-{}-{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(tmp.join("App"))?;
+        let root = tmp.canonicalize()?;
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\", \"alpha\"]\nirDir = \"gen space\"\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n[[lean_exe]]\nname = \"alpha\"\nroot = \"App.Main\"\n[[lean_exe]]\nname = \"beta\"\nroot = \"MainB\"\nsupportInterpreter = true\n"), ("App/Helper.lean", "def answer : Nat := 7\n"), ("App/Main.lean", "import App.Helper\ndef main : IO Unit := IO.println answer\n"), ("MainB.lean", "def main : IO Unit := IO.println 9\n")] {
+            fs::write(root.join(p), s)?;
+        }
+        assert!(Command::new("lake").current_dir(&root).args(["build", "alpha", "beta"]).output()?.status.success());
+        let cfg = resolve_project_config(&root)?;
+        let collect = |raw: &str| -> Result<BTreeSet<PathBuf>> {
+            let targets: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            let mut files = BTreeSet::new();
+            for exe in resolve_requested_exe_link_targets(&cfg, &targets).0 { files.extend(linked_executable_paths(&cfg, &exe)?.context("local only")?); }
+            Ok(files)
+        };
+        let (ir, alpha) = (root.join(".lake/build/gen space"), collect("alpha")?);
+        assert_eq!(alpha.len(), 10);
+        for name in ["App/Main", "App/Helper"] { for sfx in ["", ".hash", ".trace"] { assert!(alpha.contains(&ir.join(format!("{name}.c.o.export{sfx}")))); } }
+        for raw in ["App alpha", "alpha App", "@", "@app", "alpha +MainB", "alpha MainB.lean"] { assert_eq!(collect(raw)?, alpha, "{raw}"); }
+        assert_eq!(collect("alpha beta")?.len(), 17);
+        let (beta_tr, bytes) = (root.join(".lake/build/bin/beta.trace"), fs::read(root.join(".lake/build/bin/beta.trace"))?);
+        let mut beta: serde_json::Value = serde_json::from_slice(&bytes)?;
+        beta["inputs"][1][1] = serde_json::json!("00000000000006bb");
+        fs::write(&beta_tr, serde_json::to_vec(&beta)?)?; assert_eq!(collect("beta").unwrap_err().to_string(), "local only");
+        fs::write(&beta_tr, bytes)?;
+        let (obj, obj_saved, obj_tr) = (ir.join("App/Main.c.o.export"), ir.join("saved.o"), ir.join("App/Main.c.o.export.trace"));
+        fs::rename(&obj, &obj_saved)?;
+        let orig_obj = fs::read(&obj_tr)?;
+        let mut fetched: serde_json::Value = serde_json::from_slice(&orig_obj)?;
+        fetched["synthetic"] = serde_json::json!(true); fetched["inputs"] = serde_json::json!([]);
+        fs::write(&obj_tr, serde_json::to_vec(&fetched)?)?; assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&obj_tr, orig_obj)?; symlink(&obj_saved, &obj)?;
+        assert!(collect("alpha").unwrap_err().to_string().contains("ambiguous"));
+        fs::remove_file(&obj)?; fs::rename(obj_saved, &obj)?;
+        let (hash, saved) = (ir.join("App/Main.c.o.export.hash"), ir.join("saved"));
+        fs::rename(&hash, &saved)?; assert!(collect("alpha").is_err());
+        symlink(&saved, &hash)?; assert!(collect("alpha").is_err());
+        fs::remove_file(&hash)?; fs::rename(saved, &hash)?;
+        let (rsp, trace) = (root.join(".lake/build/bin/alpha.rsp"), root.join(".lake/build/bin/alpha.trace"));
+        let orig = fs::read(&trace)?;
+        let mut meta: serde_json::Value = serde_json::from_slice(&orig)?;
+        meta["inputs"][0][1][1][1] = serde_json::json!([["libextra.so", "abc"]]);
+        fs::write(&trace, serde_json::to_vec(&meta)?)?; assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&trace, orig)?;
+        fs::write(&rsp, fs::read_to_string(&rsp)?.replace("App/Main.c.o.export", "MainB.c.o.export"))?;
+        assert!(collect("alpha").is_err());
+        fs::remove_dir_all(tmp)?;
+        Ok(())
     }

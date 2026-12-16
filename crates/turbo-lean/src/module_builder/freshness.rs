@@ -728,8 +728,28 @@ pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Pat
         path_to_utf8_lean_path_entry(base)?;
         base.join(p)
     };
-    path_to_utf8_lean_path_entry(&anchored)?;
-    Ok(anchored)
+    let raw_s = path_to_utf8_lean_path_entry(&anchored)?;
+    let (mut norm, mut dead) = (PathBuf::new(), false);
+    for c in anchored.components() {
+        if dead { norm.push(c); continue; }
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match fs::symlink_metadata(&norm) {
+                Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(&norm) {
+                    Ok(canon) if fs::metadata(&canon).is_ok_and(|cm| cm.is_dir()) => { norm = canon; norm.pop(); }
+                    _ => { dead = true; norm.push(c); }
+                },
+                Ok(m) if m.file_type().is_dir() => { norm.pop(); }
+                _ => { dead = true; norm.push(c); }
+            },
+            other => norm.push(other),
+        }
+    }
+    if !dead && (raw_s.ends_with('/') || raw_s.ends_with("/.")) && fs::metadata(&norm).is_ok_and(|m| !m.is_dir()) {
+        norm.push(".");
+    }
+    path_to_utf8_lean_path_entry(&norm)?;
+    Ok(norm)
 }
 
 pub(crate) fn anchor_lean_path_entry(p: PathBuf) -> Result<PathBuf> {
@@ -744,6 +764,21 @@ pub(crate) fn anchor_lean_path_str(raw: &str, base_opt: Option<&Path>) -> Result
         .map(|v| v.join(":"))
 }
 
+static INITIAL_CALLER_LEAN_PATH: std::sync::OnceLock<(Option<std::ffi::OsString>, Option<String>)> = std::sync::OnceLock::new();
+
+pub(crate) fn raw_caller_lean_path_os() -> Option<std::ffi::OsString> {
+    if let Some((lp_opt, _)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return lp_opt.map(std::ffi::OsString::from);
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() { return None; }
+    let cur = std::env::var_os("LEAN_PATH");
+    #[cfg(not(test))]
+    if let Some((raw, Some(anchored))) = INITIAL_CALLER_LEAN_PATH.get() {
+        if cur.as_deref() == Some(std::ffi::OsStr::new(anchored)) { return raw.clone(); }
+    }
+    cur
+}
+
 pub(crate) fn caller_lean_path_utf8() -> Result<Option<String>> {
     if let Some((lp_opt, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
         return lp_opt.map(|raw| anchor_lean_path_str(&raw, cwd_opt.as_deref())).transpose();
@@ -751,14 +786,16 @@ pub(crate) fn caller_lean_path_utf8() -> Result<Option<String>> {
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
         return Ok(None);
     }
-    let cwd = std::env::current_dir().ok();
-    std::env::var_os("LEAN_PATH")
+    let (cwd, raw_os) = (std::env::current_dir().ok(), std::env::var_os("LEAN_PATH"));
+    let res = raw_os.clone()
         .map(|os| {
             let raw = os.into_string().ok().filter(|s| !s.contains('\0'))
                 .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
             anchor_lean_path_str(&raw, cwd.as_deref())
         })
-        .transpose()
+        .transpose()?;
+    let _ = INITIAL_CALLER_LEAN_PATH.set((raw_os, res.clone()));
+    Ok(res)
 }
 
 pub(crate) fn ensure_caller_lean_path_utf8() -> Result<()> { caller_lean_path_utf8().map(|_| ()) }
