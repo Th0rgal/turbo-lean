@@ -2274,6 +2274,11 @@ end Good
                 "def T : Type := sorry\nsection\nvariable (n : T)\ntheorem target : n = n := rfl\nend\n",
                 "target",
             ),
+            // `c.succ_ne_zero` on `c : Id Nat` is `Id.succ_ne_zero`; without it Lean unfolds `Id`.
+            (
+                "def c : Id Nat := (0 : Nat)\ntheorem Id.succ_ne_zero (n : Id Nat) : Nat.succ n ≠ 0 := sorry\ntheorem target : Nat.succ c ≠ 0 := c.succ_ne_zero\n",
+                "target",
+            ),
         ];
         // Every case runs, and the test reports each one that fails.
         let mut failures = Vec::new();
@@ -2390,6 +2395,20 @@ end Good
             ),
             (
                 "inductive Col | red | blue\ndef Col.flip : Col → Col\n  | .red => .blue\n  | .blue => .red\ntheorem target (c : Col) : c.flip.flip = c := by cases c <;> rfl\n",
+                "target",
+            ),
+            // Field notation on a constant of an imported type reaches the file's `Nat.my_lem`
+            // and `Nat.bar`, but not `X.my_lem` of the file's `X`, which the cone leaves out.
+            (
+                "def c : Nat := 0\ntheorem Nat.my_lem (n : Nat) : n = n := rfl\ntheorem target : c = c := c.my_lem\n",
+                "target",
+            ),
+            (
+                "structure U where\n  n : Nat\ndef u : U := ⟨0⟩\ntheorem Nat.bar (k : Nat) : k = k := rfl\ntheorem target : u.n = u.n := u.n.bar\n",
+                "target",
+            ),
+            (
+                "structure X where\n  y : Nat\ntheorem X.my_lem (x : X) : x = x := sorry\ndef c : Nat := 0\ntheorem Nat.my_lem (n : Nat) : n = n := rfl\ntheorem target : c = c := c.my_lem\n",
                 "target",
             ),
         ];
@@ -2792,7 +2811,9 @@ theorem good : True := by
                 .collect()
         };
         // 0 target (`t.foo`), 1 `T.foo` (`.bar`), 2 `U.bar`, 3 `V.bar` after the target,
-        // 4 `T` the type, 5 `X.baz` (a `kept_owner` field whose owner is not kept).
+        // 4 `T` the type, 5 `X.baz` (a `constant_owner` field whose owner `X`, 6, the file
+        // declares and the cone leaves out), 7 `Id.baz` (one whose owner `Id` the file does not
+        // declare: `c : Id Nat` may be imported).
         let owned = names(&[
             &["target"],
             &["T.foo"],
@@ -2800,32 +2821,46 @@ theorem good : True := by
             &["V.bar"],
             &["T"],
             &["X.baz"],
+            &["X"],
+            &["Id.baz"],
         ]);
         let views: Vec<&[String]> = owned.iter().map(Vec::as_slice).collect();
-        let tops = [3, 2, 1, 4, 0, 1];
+        let tops = [3, 2, 1, 4, 0, 1, 0, 1];
         let entry = |field: &str, reference: &str| (field.to_string(), reference.to_string());
         let refs = vec![
             ConeFieldRefs {
                 any_owner: vec![entry("foo", "t.foo")],
-                kept_owner: vec![entry("baz", "c.baz")],
+                constant_owner: vec![entry("baz", "c.baz")],
+                kept_owner: Vec::new(),
             },
             ConeFieldRefs {
                 any_owner: vec![entry("bar", ".bar")],
-                kept_owner: Vec::new(),
+                ..ConeFieldRefs::default()
             },
+            ConeFieldRefs::default(),
+            ConeFieldRefs::default(),
             ConeFieldRefs::default(),
             ConeFieldRefs::default(),
             ConeFieldRefs::default(),
             ConeFieldRefs::default(),
         ];
-        let dependencies = vec![vec![4], vec![4], vec![], vec![], vec![], vec![]];
+        let dependencies = vec![
+            vec![4],
+            vec![4],
+            vec![],
+            vec![],
+            vec![],
+            vec![6],
+            vec![],
+            vec![],
+        ];
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (idx, names) in owned.iter().enumerate() {
             for name in names {
                 by_name.entry(name.clone()).or_default().push(idx);
             }
         }
-        let mut needed = vec![true, false, false, false, true, false];
+        let mut needed = vec![true, false, false, false, true, false, false, false];
         let kept = cone_field_notation_targets(
             &views,
             &tops,
@@ -2837,17 +2872,23 @@ theorem good : True := by
         );
         assert_eq!(
             kept,
-            vec![(1, "t.foo".to_string()), (2, ".bar".to_string())]
+            vec![
+                (1, "t.foo".to_string()),
+                (7, "c.baz".to_string()),
+                (2, ".bar".to_string())
+            ]
         );
-        assert_eq!(needed, [true, true, true, false, true, false]);
-        // The same field with its owner kept is reached through `kept_owner`.
-        let owned = names(&[&["target"], &["X.baz"], &["X"]]);
+        assert_eq!(needed, [true, true, true, false, true, false, false, true]);
+        // Through `kept_owner`, the same field is reached when its owner is kept, and not when
+        // the file does not declare its owner (`A.baz` on a namespace `A` is no field notation).
+        let owned = names(&[&["target"], &["X.baz"], &["X"], &["Id.baz"]]);
         let views: Vec<&[String]> = owned.iter().map(Vec::as_slice).collect();
         let refs = vec![
             ConeFieldRefs {
-                any_owner: Vec::new(),
                 kept_owner: vec![entry("baz", "c.baz")],
+                ..ConeFieldRefs::default()
             },
+            ConeFieldRefs::default(),
             ConeFieldRefs::default(),
             ConeFieldRefs::default(),
         ];
@@ -2855,17 +2896,18 @@ theorem good : True := by
         for (idx, names) in owned.iter().enumerate() {
             by_name.entry(names[0].clone()).or_default().push(idx);
         }
-        let mut needed = vec![true, false, true];
+        let mut needed = vec![true, false, true, false];
         let kept = cone_field_notation_targets(
             &views,
-            &[2, 1, 0],
+            &[2, 1, 0, 1],
             &refs,
-            &[vec![2], vec![2], vec![]],
+            &[vec![2], vec![2], vec![], vec![]],
             &by_name,
             2,
             &mut needed,
         );
         assert_eq!(kept, vec![(1, "c.baz".to_string())]);
+        assert_eq!(needed, [true, true, true, false]);
     }
 
     #[test]
@@ -5130,8 +5172,13 @@ struct ConeFieldRefs {
     /// From a reference on a local or a term (`x.foo`, `(e).foo`, `.foo`), whose type may be
     /// imported: they may name any `X.foo`.
     any_owner: Vec<(String, String)>,
-    /// From a dotted name the resolver cannot place (`c.foo` on a constant `c`): they may name
-    /// an `X.foo` whose `X` the cone keeps, as the constant's type keeps it.
+    /// From an unresolved field access on a constant (`c.foo` on the file's `c`): they may
+    /// name any `X.foo` but one whose `X` the file declares and the cone leaves out, since the
+    /// constant's type, imported or the file's, is in the cone.
+    constant_owner: Vec<(String, String)>,
+    /// From a dotted name whose first component the resolver cannot place (`A.b` on a
+    /// namespace `A`, or on a local the binder reader missed): they may name only an `X.foo`
+    /// whose `X` the file declares and the cone keeps.
     kept_owner: Vec<(String, String)>,
 }
 
@@ -5155,10 +5202,12 @@ fn cone_field_notation_targets(
     loop {
         // Field name to the last position that references it, and the first reference.
         let mut any_owner: HashMap<&str, (usize, &str)> = HashMap::new();
+        let mut constant_owner: HashMap<&str, (usize, &str)> = HashMap::new();
         let mut kept_owner: HashMap<&str, (usize, &str)> = HashMap::new();
         for (idx, node_refs) in refs.iter().enumerate().filter(|&(idx, _)| needed[idx]) {
             for (map, entries) in [
                 (&mut any_owner, &node_refs.any_owner),
+                (&mut constant_owner, &node_refs.constant_owner),
                 (&mut kept_owner, &node_refs.kept_owner),
             ] {
                 for (field, reference) in entries {
@@ -5187,13 +5236,20 @@ fn cone_field_notation_targets(
                             .filter(|&&(last, _)| top <= last)
                             .map(|&(_, reference)| reference)
                     }
-                    reaches(&any_owner, field, tops[idx]).or_else(|| {
-                        reaches(&kept_owner, field, tops[idx]).filter(|_| {
-                            name_to_nodes
-                                .get(&owner.join("."))
-                                .is_some_and(|owners| owners.iter().any(|&i| needed[i]))
+                    let owners = name_to_nodes.get(&owner.join("."));
+                    let owner_kept = |owners: &Vec<usize>| owners.iter().any(|&i| needed[i]);
+                    // A constant's type may be imported, or unfold to an imported one
+                    // (`c : Id Nat` reaches `Id.succ_ne_zero`): only an owner the file
+                    // declares and the cone leaves out is no type of a term in the cone.
+                    reaches(&any_owner, field, tops[idx])
+                        .or_else(|| {
+                            reaches(&constant_owner, field, tops[idx])
+                                .filter(|_| owners.is_none_or(owner_kept))
                         })
-                    })
+                        .or_else(|| {
+                            reaches(&kept_owner, field, tops[idx])
+                                .filter(|_| owners.is_some_and(owner_kept))
+                        })
                 })?;
                 Some((idx, reference.to_string()))
             })
@@ -6048,11 +6104,16 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             }
             // Lean reads `x.foo` on a local `x` as field notation before it looks for a
             // declaration `x.foo` (`resolveLocalName`), and an unresolved `c.foo` as field
-            // notation on `c`.
+            // notation on `c`. A name such as `Nat.add_comm` whose first component is not the
+            // file's resolves among the imports; it is field notation only on a local missed.
             let entries = fields.iter().map(|field| (field.to_string(), dep.clone()));
+            let dep_resolves = !resolve(node, dep).is_empty();
+            let head_resolves = !resolve(node, head).is_empty();
             if node.binders.iter().any(|binder| binder == head) {
                 refs.any_owner.extend(entries);
-            } else if resolve(node, dep).is_empty() || resolve(node, head).is_empty() {
+            } else if !dep_resolves && head_resolves {
+                refs.constant_owner.extend(entries);
+            } else if !dep_resolves || !head_resolves {
                 refs.kept_owner.extend(entries);
             }
         }
