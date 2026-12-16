@@ -2323,6 +2323,11 @@ end Good
                 "structure W where\n  n : Nat\ntheorem W.bar (_ : W) : True := trivial\ndef y : W := ⟨0⟩\nopen Std\nopen Format\ndef Std.Format.y : Nat := 0\ntheorem Std.Format.y.bar : True := sorry\ntheorem target : True := y.bar\n",
                 "target",
             ),
+            // `S.A.bar` through `open Op (S)` is `Op.S.A.bar`.
+            (
+                "structure W where\n  n : Nat\ntheorem W.bar (_ : W) : True := trivial\nnamespace Op\ndef S : Nat := 0\ntheorem S.A.bar : True := sorry\nend Op\ndef S.A : W := ⟨0⟩\nopen Op (S)\ntheorem target : True := S.A.bar\n",
+                "target",
+            ),
         ];
         // Every case runs, and the test reports each one that fails.
         let mut failures = Vec::new();
@@ -2474,6 +2479,15 @@ end Good
             (
                 "structure P where\n  q : Nat\nstructure T extends myProj : P\ndef myProj : T → P := fun _ => sorry\nnamespace T\ntheorem target (t : T) : myProj t = myProj t := rfl\nend T\n",
                 "T.target",
+            ),
+            // `S.A.bar` and `R.A.bar` through `open Op (S)` and `open Op renaming S → R`.
+            (
+                "namespace Op\ndef S : Nat := 0\ntheorem S.A.bar : True := trivial\nend Op\nopen Op (S)\ntheorem target : True := S.A.bar\n",
+                "target",
+            ),
+            (
+                "namespace Op\ndef S : Nat := 0\ntheorem S.A.bar : True := trivial\nend Op\nopen Op renaming S → R\ntheorem target : True := R.A.bar\n",
+                "target",
             ),
         ];
         for &(src, decl) in must_verify {
@@ -3477,6 +3491,41 @@ theorem good : True := by
             ..lookup
         };
         assert_eq!(indices(lookup.resolve(&explicit, 10, "A.b")), [5]);
+        // Every name the alias is a prefix of, component by component: `open Op (S)` and
+        // `open Op renaming S → R` make `S.A.bar` and `R.A.bar` name `Op.S.A.bar`, not `S.A`
+        // with a field.
+        let owned = ["Op.S", "Op.S.A.bar", "S.A", "Op.SA.bar"];
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, name) in owned.iter().enumerate() {
+            by_name.entry(name.to_string()).or_default().push(idx);
+        }
+        let lookup = ConeNames {
+            by_name: &by_name,
+            tops: vec![0; owned.len()],
+            protected: vec![Vec::new(); owned.len()],
+            aliases: HashMap::new(),
+        };
+        for name in ["S", "R"] {
+            let aliased = in_scope(
+                "",
+                vec![ConeOpen::Alias {
+                    name: name.to_string(),
+                    namespaces: vec!["Op".to_string()],
+                    id: "S".to_string(),
+                    scope: in_scope("", Vec::new()),
+                }],
+            );
+            assert_eq!(
+                indices(lookup.resolve(&aliased, 10, &format!("{name}.A.bar"))),
+                [1]
+            );
+            assert_eq!(indices(lookup.resolve(&aliased, 10, name)), [0]);
+            // A prefix of the components, not of the text: `SA.bar` is not under `S`.
+            assert_eq!(
+                indices(lookup.resolve(&aliased, 10, &format!("{name}A.bar"))),
+                Vec::<usize>::new()
+            );
+        }
     }
 
     #[test]
@@ -5014,7 +5063,10 @@ impl ConeNames<'_> {
             return found;
         }
         found.extend(self.aliased(dep, before, atomic));
-        let head = components[..components.len().saturating_sub(1)].join(".");
+        let canonical: Vec<String> = components
+            .iter()
+            .map(|c| splitter::canonical_lean_name_component(c))
+            .collect();
         for open in scope.opens.iter() {
             match open {
                 ConeOpen::Namespace { prefix, hiding } if !hiding.iter().any(|h| h == dep) => {
@@ -5025,13 +5077,26 @@ impl ConeNames<'_> {
                     namespaces,
                     id,
                     scope: open_scope,
-                } if name == dep || (!atomic && *name == head) => {
+                } => {
+                    // `open Ns (a)` makes `a` name what `Ns.a` names, and `a.x.y` name
+                    // `<what a names>.x.y` (Lean's `replacePrefix` in `resolveOpenDecls`).
+                    let alias: Vec<String> = splitter::split_lean_name_components(name)
+                        .into_iter()
+                        .map(splitter::canonical_lean_name_component)
+                        .collect();
+                    let exact = name == dep;
+                    let prefix = !exact
+                        && canonical.len() > alias.len()
+                        && canonical[..alias.len()] == alias[..];
+                    if !exact && !prefix {
+                        continue;
+                    }
                     for (i, target) in self.in_namespaces(namespaces, id, open_scope) {
-                        if name == dep {
+                        if exact {
                             found.push((i, target));
-                        } else if let Some(last) = components.last() {
-                            // `open Ns (a)` makes `a.x` name `<what a names>.x`.
-                            found.extend(self.declared(&format!("{target}.{last}"), before, false));
+                        } else {
+                            let rest = canonical[alias.len()..].join(".");
+                            found.extend(self.declared(&format!("{target}.{rest}"), before, false));
                         }
                     }
                 }
