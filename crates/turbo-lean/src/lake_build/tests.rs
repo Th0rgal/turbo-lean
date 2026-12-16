@@ -5960,3 +5960,83 @@ lean_lib «PrintAxioms» where
         fs::remove_dir_all(tmp)?;
         Ok(())
     }
+
+#[test]
+fn module_proof_only_edit_prunes_impact_and_rewrites_no_dependent_outputs() -> Result<()> {
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "turbo_module_cutoff_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Cut"))?;
+    fs::write(proj.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"cut\"\n[[lean_lib]]\nname = \"Cut\"\nglobs = [\"Cut.+\"]\n",
+    )?;
+    // An autoParam binder (`:= by rfl`) made the proof count as part of the public signature.
+    let a_v1 = "module\npublic theorem a_ext (n : Nat) (h : n = n := by rfl) : n + 0 = n := by\n  exact Nat.add_zero n\n@[expose] public def pubVal : Nat := 1\n";
+    fs::write(proj.join("Cut/A.lean"), a_v1)?;
+    fs::write(proj.join("Cut/B.lean"), "module\npublic import Cut.A\npublic theorem b_thm (n : Nat) : n + 0 = n := a_ext n\n")?;
+    fs::write(proj.join("Cut/C.lean"), "module\nimport Cut.B\npublic theorem c_thm (n : Nat) : n + 0 = n := b_thm n\n")?;
+    let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&proj)? else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+        std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+    }
+    for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init"]] {
+        anyhow::ensure!(Command::new(&git_bin).current_dir(&proj).args(args).status()?.success());
+    }
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let mut build = || {
+        crate::module_builder::build_project_modules_native_with_audit(
+            &mut store, &proj, &[], "local_unaudited", 1, false, true, None, false,
+        )
+    };
+    assert_eq!(build()?.modules_compiled, 3);
+    // (inode, mtime) of every `.lake/build` file of the dependents `Cut.B` and `Cut.C`.
+    let dependent_outputs = || -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
+        WalkDir::new(proj.join(".lake/build"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().iter().any(|c| c == "Cut")
+                && e.file_name().to_str().is_some_and(|n| n.starts_with("B.") || n.starts_with("C.")))
+            .map(|e| {
+                let m = e.metadata().expect("stat");
+                (e.path().to_path_buf(), (std::os::unix::fs::MetadataExt::ino(&m), m.modified().expect("mtime")))
+            })
+            .collect()
+    };
+    let before = dependent_outputs();
+    assert!(before.len() >= 4, "{before:?}");
+
+    // The autoParam tactic itself is part of the statement.
+    let pub_sig = |s: &str| crate::splitter::extract_public_signature(s).public_signature_digest;
+    assert_ne!(pub_sig(a_v1), pub_sig(&a_v1.replace("by rfl)", "by simp)")));
+    let proof_edit = a_v1.replace(":= by\n", ":= by\n  have _probe : True := trivial\n");
+    fs::write(proj.join("Cut/A.lean"), &proof_edit)?;
+    let rep = compute_changed_from_impact_report("HEAD".to_string(), Some(proj.clone()))?;
+    assert!(!rep.full_project_invalidated);
+    assert_eq!(rep.affected_modules, vec!["Cut.A".to_string()], "{rep:?}");
+    assert!(rep.transitive_dependents.is_empty(), "{rep:?}");
+    assert!(!rep.file_reports[0].public_signature_changed, "{:?}", rep.file_reports[0]);
+    let rebuilt = build()?;
+    // `Cut.B` / `Cut.C` keep their action keys and are CAS hits whose outputs already match.
+    assert_eq!(rebuilt.compiled_modules, vec!["Cut.A".to_string()], "{rebuilt:?}");
+    assert_eq!(dependent_outputs(), before, "dependents' outputs were rewritten");
+
+    // A public edit (an `@[expose]` body) still invalidates the dependents.
+    fs::write(proj.join("Cut/A.lean"), proof_edit.replace("pubVal : Nat := 1", "pubVal : Nat := 2"))?;
+    let rep = compute_changed_from_impact_report("HEAD".to_string(), Some(proj.clone()))?;
+    assert!(rep.file_reports[0].public_signature_changed, "{:?}", rep.file_reports[0]);
+    assert!(rep.affected_modules.contains(&"Cut.B".to_string()), "{rep:?}");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
