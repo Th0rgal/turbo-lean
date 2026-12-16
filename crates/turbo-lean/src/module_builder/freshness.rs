@@ -10116,12 +10116,14 @@ mod tests {
             custom_target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
+            lib_name: None,
             link_unsupported: None,
         }
     }
 
     fn make_test_input(name: &str, path: &str, lake_hash: &str, unsupported: Option<&str>) -> InputTargetConfig {
         InputTargetConfig {
+            materialized_output: false,
             name: name.to_string(),
             path: PathBuf::from(path),
             is_dir: true,
@@ -10164,6 +10166,7 @@ mod tests {
             inputs,
             config_digest: "cfg_digest_test".to_string(),
             pre_recipe_config_digest: "cfg_digest_test".to_string(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,

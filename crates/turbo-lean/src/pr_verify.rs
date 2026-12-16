@@ -4503,6 +4503,7 @@ fn resolve_untrusted_pr_project_config(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -26387,6 +26388,7 @@ end ParityNs
             custom_targets: Vec::new(),
             config_digest: "folded_post_recipe_digest".to_string(),
             pre_recipe_config_digest: "pre_recipe_digest".to_string(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -30985,6 +30987,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             custom_target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
+            lib_name: None,
             link_unsupported: None,
         }
     }

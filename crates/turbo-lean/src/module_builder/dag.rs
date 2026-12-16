@@ -103,6 +103,8 @@ pub struct LeanLibConfig {
     /// Native C-compilation setting (`buildType`, `moreLeancArgs`, `weakLeancArgs`) turbo-lean does not mirror.
     #[serde(default)]
     pub native_unsupported: Option<String>,
+    #[serde(default)]
+    pub lib_name: Option<String>,
     /// Shared/dynlib linker setting (`moreLinkObjs`, `moreLinkLibs`, `moreLinkArgs`, `weakLinkArgs`, `libName`, `libPrefixOnWindows`).
     #[serde(default)]
     pub link_unsupported: Option<String>,
@@ -110,6 +112,8 @@ pub struct LeanLibConfig {
 /// Static `input_file` / `input_dir` target (Lake's declarative file inputs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputTargetConfig {
+    #[serde(skip)]
+    pub(crate) materialized_output: bool,
     pub name: String,
     pub path: PathBuf,
     pub is_dir: bool,
@@ -236,6 +240,8 @@ pub struct PackageConfig {
     pub config_digest: String,
     #[serde(default)]
     pub(crate) pre_recipe_config_digest: String,
+    #[serde(skip)]
+    pub(crate) output_ownership_known: bool,
     /// Why turbo-lean cannot build this dependency's modules like Lake (a compile-affecting
     /// setting it does not mirror). A root package fails to parse instead; a dependency can
     /// still be used through Lake's own fresh build outputs.
@@ -2502,6 +2508,10 @@ pub(super) fn compute_package_config_digest(pkg: &PackageConfig, raw_config_hash
     h.update(&(pkg.libs.len() as u64).to_le_bytes());
     for lib in &pkg.libs {
         update_hasher_lp(&mut h, lib.name.as_bytes());
+        if let Some(ref ln) = lib.lib_name {
+            h.update(b"lib_name:");
+            update_hasher_lp(&mut h, ln.as_bytes());
+        }
         match lib.src_dir {
             Some(ref sd) => {
                 h.update(&[1]);
@@ -2624,7 +2634,46 @@ pub(super) fn compute_package_config_digest(pkg: &PackageConfig, raw_config_hash
     // every module of the package.
     h.finalize().to_hex().to_string()
 }
-use crate::shm_cache::strip_toml_comment;
+use crate::shm_cache::{strip_toml_comment, strip_toml_comment_state};
+pub(super) fn toml_step_5state(b: &[u8], i: &mut usize, q: &mut u8, brk: &mut i32, brc: &mut i32) -> bool {
+    let c = b[*i];
+    match *q {
+        0 if b[*i..].starts_with(b"\"\"\"") => { *q = 2; *i += 3; return true; }
+        0 if b[*i..].starts_with(b"'''") => { *q = 4; *i += 3; return true; }
+        0 => match c {
+            b'"' => *q = 1, b'\'' => *q = 3, b'[' => *brk += 1, b'{' => *brc += 1,
+            b']' => { *brk -= 1; if *brk < 0 { return false; } }
+            b'}' => { *brc -= 1; if *brc < 0 { return false; } }
+            _ => {}
+        },
+        1 | 2 if c == b'\\' => { *i += if *i + 1 < b.len() { 2 } else { 1 }; return true; }
+        1 => { if matches!(c, b'\n' | b'\r') { return false; } if c == b'"' { *q = 0; } }
+        3 => { if matches!(c, b'\n' | b'\r') { return false; } if c == b'\'' { *q = 0; } }
+        2 | 4 if c == (if *q == 2 { b'"' } else { b'\'' }) => {
+            let k = b[*i..].iter().take_while(|&&x| x == c).count();
+            if k > 5 { return false; } else if k >= 3 { *q = 0; }
+            *i += k; return true;
+        }
+        _ => {}
+    }
+    *i += 1; true
+}
+pub(super) fn split_toml_comma_ml(s: &str) -> Result<Vec<String>> {
+    let (b, mut i, mut start, mut q, mut brk, mut brc, mut items) = (s.as_bytes(), 0, 0, 0u8, 0i32, 0i32, Vec::new());
+    while i < b.len() {
+        if q == 0 && brk == 0 && brc == 0 && b[i] == b',' {
+            let t = s[start..i].trim();
+            if !t.is_empty() { items.push(t.to_string()); }
+            i += 1; start = i;
+        } else if !toml_step_5state(b, &mut i, &mut q, &mut brk, &mut brc) {
+            anyhow::bail!("Malformed or unclosed literal in TOML expression: `{s}`");
+        }
+    }
+    anyhow::ensure!(q == 0 && brk == 0 && brc == 0, "Malformed or unclosed literal in TOML expression: `{s}`");
+    let t = s[start..].trim();
+    if !t.is_empty() { items.push(t.to_string()); }
+    Ok(items)
+}
 pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
     let mut items = Vec::new();
     let mut cur = String::new();
@@ -2636,6 +2685,7 @@ pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        if i == 0 && (s.contains("\"\"\"") || s.contains("'''")) { return split_toml_comma_ml(s); }
         if in_double {
             cur.push(c);
             if c == '\\' && i + 1 < chars.len() {
@@ -2697,56 +2747,42 @@ pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
     Ok(items)
 }
 pub(super) fn parse_toml_string(val: &str) -> Result<String> {
-    let s = val.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        let inner = &s[1..s.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let chars: Vec<char> = inner.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '\\' && i + 1 < chars.len() {
-                i += 1;
-                match chars[i] {
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
-                    'b' => out.push('\u{8}'),
-                    'f' => out.push('\u{c}'),
-                    '\\' => out.push('\\'),
-                    '"' => out.push('"'),
-                    // TOML's `\uXXXX` / `\UXXXXXXXX` (e.g. `"src/\u03b1"`).
-                    u @ ('u' | 'U') => {
-                        let len = if u == 'u' { 4 } else { 8 };
-                        let hex: String = chars
-                            .get(i + 1..i + 1 + len)
-                            .unwrap_or(&[])
-                            .iter()
-                            .collect();
-                        let decoded = (hex.len() == len)
-                            .then(|| u32::from_str_radix(&hex, 16).ok())
-                            .flatten()
-                            .and_then(char::from_u32);
-                        let Some(c) = decoded else {
-                            anyhow::bail!("Invalid `\\{}` escape in string `{}`", u, val);
-                        };
-                        out.push(c);
-                        i += len;
-                    }
-                    other => {
-                        anyhow::bail!("Unsupported escape `\\{}` in string `{}`", other, val);
-                    }
+    let (s, mut i, mut q, mut brk, mut brc) = (val.trim(), 0usize, 0u8, 0i32, 0i32);
+    anyhow::ensure!(s.starts_with(['"', '\'']) && toml_step_5state(s.as_bytes(), &mut i, &mut q, &mut brk, &mut brc), "Expected TOML string literal, found `{val}`");
+    while i < s.len() && q != 0 {
+        anyhow::ensure!(toml_step_5state(s.as_bytes(), &mut i, &mut q, &mut brk, &mut brc), "Malformed TOML string literal `{val}`");
+    }
+    anyhow::ensure!(q == 0 && i == s.len(), "Expected single TOML string literal, found `{val}`");
+    fn strip_nl(r: &str) -> &str { r.strip_prefix("\r\n").or_else(|| r.strip_prefix('\n')).unwrap_or(r) }
+    if let Some(inner) = s.strip_prefix("'''").and_then(|r| r.strip_suffix("'''")) { return Ok(strip_nl(inner).to_string()); }
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) { return Ok(inner.to_string()); }
+    let (inner, ml) = s.strip_prefix("\"\"\"").and_then(|r| r.strip_suffix("\"\"\"")).map_or((&s[1..s.len() - 1], false), |r| (strip_nl(r), true));
+    let (chars, mut idx, mut out) = (inner.chars().collect::<Vec<_>>(), 0usize, String::with_capacity(inner.len()));
+    while idx < chars.len() {
+        if chars[idx] == '\\' && idx + 1 < chars.len() {
+            idx += 1;
+            match chars[idx] {
+                'n' => out.push('\n'), 'r' => out.push('\r'), 't' => out.push('\t'),
+                'b' => out.push('\u{8}'), 'f' => out.push('\u{c}'), '\\' => out.push('\\'), '"' => out.push('"'),
+                u @ ('u' | 'U') => {
+                    let len = if u == 'u' { 4 } else { 8 };
+                    let hex: String = chars.get(idx + 1..idx + 1 + len).unwrap_or(&[]).iter().collect();
+                    let Some(c) = (hex.len() == len).then(|| u32::from_str_radix(&hex, 16).ok()).flatten().and_then(char::from_u32) else {
+                        anyhow::bail!("Invalid `\\{u}` escape in string `{val}`");
+                    };
+                    out.push(c); idx += len;
                 }
-            } else {
-                out.push(chars[i]);
+                c if ml && matches!(c, ' ' | '\t' | '\r' | '\n') => {
+                    let mut saw_nl = matches!(c, '\r' | '\n');
+                    while idx + 1 < chars.len() && chars[idx + 1].is_ascii_whitespace() { idx += 1; saw_nl |= matches!(chars[idx], '\r' | '\n'); }
+                    anyhow::ensure!(saw_nl, "Invalid line-ending backslash in `{val}`");
+                }
+                other => anyhow::bail!("Unsupported escape `\\{other}` in string `{val}`"),
             }
-            i += 1;
-        }
-        return Ok(out);
+        } else { out.push(chars[idx]); }
+        idx += 1;
     }
-    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        return Ok(s[1..s.len() - 1].to_string());
-    }
-    anyhow::bail!("Expected TOML string literal, found `{}`", val)
+    Ok(out)
 }
 pub(super) fn parse_toml_bool(val: &str) -> Result<bool> {
     match val.trim() {
@@ -3108,38 +3144,11 @@ pub(super) fn parse_toml_lean_options_value(val: &str, prefix: &[String]) -> Res
 }
 
 pub(super) fn toml_expr_is_unclosed(s: &str) -> bool {
-    let mut bracket_depth = 0i32;
-    let mut brace_depth = 0i32;
-    let mut in_double = false;
-    let mut in_single = false;
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if in_double {
-            if c == '\\' && i + 1 < chars.len() {
-                i += 1;
-            } else if c == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if c == '\'' {
-                in_single = false;
-            }
-        } else {
-            match c {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '[' => bracket_depth += 1,
-                ']' => bracket_depth -= 1,
-                '{' => brace_depth += 1,
-                '}' => brace_depth -= 1,
-                _ => {}
-            }
-        }
-        i += 1;
+    let (b, mut i, mut q, mut bracket_depth, mut brace_depth) = (s.as_bytes(), 0usize, 0u8, 0i32, 0i32);
+    while i < b.len() {
+        if !toml_step_5state(b, &mut i, &mut q, &mut bracket_depth, &mut brace_depth) { return false; }
     }
-    in_double || in_single || bracket_depth > 0 || brace_depth > 0
+    matches!(q, 1..=4) || bracket_depth > 0 || brace_depth > 0
 }
 
 pub(super) fn parse_toml_glob_item(item: &str) -> Result<GlobSpec> {
@@ -3198,18 +3207,9 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
 /// (`.lake/packages/<dep>`) needs no `..` and passes this check.
 pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
     let p = PathBuf::from(raw);
-    if p.components().any(|c| {
-        !matches!(
-            c,
-            std::path::Component::Normal(_) | std::path::Component::CurDir
-        )
-    }) {
+    if raw.contains('\\') || p.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
-        anyhow::bail!(
-            "Unsupported path `{}` for `{}`: must be relative and free of `..`: fail-closed static Lake config gate",
-            raw,
-            field
-        );
+        anyhow::bail!("Unsupported path `{}` for `{}`: must be relative and free of `..`: fail-closed static Lake config gate", raw, field);
     }
     // Empty and dot buildDir both mean the package root. Git needs a nonempty pathspec.
     if field == "buildDir" && (raw.is_empty() || p == Path::new(".")) {
@@ -3219,6 +3219,21 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
         return Ok(p.components().filter(|c| *c != std::path::Component::CurDir).collect());
     }
     Ok(p)
+}
+pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &str, loc: &dyn Fn() -> String) -> Result<()> {
+    if raw.is_empty() { lib.lib_name = None; return Ok(()); }
+    lake_rel_path("libName", raw)?;
+    if raw == "." || raw.contains(['/', '\\', '\0']) {
+        let _ = c_abi::verify_static_lake_config(true, true, false, false);
+        anyhow::bail!("Unsupported `libName` `{raw}`: must be a single relative file-name stem: fail-closed static Lake config gate");
+    }
+    lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
+    lib.lib_name = Some(raw.to_string());
+    Ok(())
+}
+pub(super) fn reject_pkg_decl(pkg: &mut PackageConfig, is_root: bool, why: String) -> Result<()> {
+    pkg.output_ownership_known = false;
+    unsupported_lake_field(&mut pkg.unsupported, is_root, why)
 }
 /// The lakefile scope a field belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3266,78 +3281,26 @@ pub(super) fn classify_lake_field(scope: LakeScope, key: &str, val: &str) -> Lak
     let compact: String = v.chars().filter(|c| !c.is_whitespace()).collect();
     let empty_array = matches!(compact.as_str(), "[]" | "#[]");
     match (scope, key) {
-        (
-            _,
-            "moreLeancArgs"
-            | "weakLeancArgs"
-            | "moreLinkObjs"
-            | "moreLinkLibs"
-            | "moreLinkArgs"
-            | "weakLinkArgs"
-            | "moreServerOptions"
-            | "requiresModuleSystem"
-            | "allowNonModules",
-        ) => LakeField::Passive,
-        // Only `debug` adds an option (`debugAssertions`) to `lean`; the rest are `leanc` flags.
-        (_, "buildType") => only_if(enum_is(
-            &|t| {
-                // Lake's TOML decoder decapitalizes the string.
-                let mut cs = t.chars();
-                let lower: String = cs
-                    .next()
-                    .map(|c| c.to_ascii_lowercase())
-                    .into_iter()
-                    .chain(cs)
-                    .collect();
-                BUILD_TYPES.contains(&lower.as_str())
-            },
-            &BUILD_TYPES,
-        )),
-        (_, "backend") => only_if(enum_is(
-            &|t| matches!(t, "c" | "default"),
-            &["c", "default"],
-        )),
+        (_, "moreLeancArgs" | "weakLeancArgs" | "moreLinkObjs" | "moreLinkLibs" | "moreLinkArgs"
+            | "weakLinkArgs" | "moreServerOptions" | "requiresModuleSystem" | "allowNonModules") => LakeField::Passive,
+        (_, "buildType") => only_if(enum_is(&|t| {
+            let mut cs = t.chars();
+            let lower: String = cs.next().map(|c| c.to_ascii_lowercase()).into_iter().chain(cs).collect();
+            BUILD_TYPES.contains(&lower.as_str())
+        }, &BUILD_TYPES)),
+        (_, "backend") => only_if(enum_is(&|t| matches!(t, "c" | "default"), &["c", "default"])),
         (_, "precompileImports") => only_if(v == "false"),
-        (_, "dynlibs" | "plugins") => only_if(empty_array),
-        (_, "extraDepTargets") => only_if(empty_array),
+        (_, "dynlibs" | "plugins" | "extraDepTargets") => only_if(empty_array),
         (Lib | Exe, "needs") => only_if(empty_array),
-        (
-            Package,
-            "version"
-            | "versionTags"
-            | "description"
-            | "keywords"
-            | "homepage"
-            | "license"
-            | "licenseFiles"
-            | "readmeFile"
-            | "reservoir"
-            | "testDriver"
-            | "testRunner"
-            | "testDriverArgs"
-            | "lintDriver"
-            | "lintDriverArgs"
-            | "releaseRepo"
-            | "releaseRepo?"
-            | "buildArchive"
-            | "buildArchive?"
-            | "preferReleaseBuild"
-            | "moreServerArgs"
-            | "moreGlobalServerArgs"
-            | "fixedToolchain"
-            | "restoreAllArtifacts"
-            | "restoreAllArtifacts?"
-            | "enableArtifactCache"
-            | "enableArtifactCache?"
-            | "libPrefixOnWindows"
-            | "allowImportAll"
-            | "builtinLint"
-            | "builtinLint?"
-            | "checks",
-        ) => LakeField::Passive,
+        (Package, "version" | "versionTags" | "description" | "keywords" | "homepage" | "license"
+            | "licenseFiles" | "readmeFile" | "reservoir" | "testDriver" | "testRunner" | "testDriverArgs"
+            | "lintDriver" | "lintDriverArgs" | "releaseRepo" | "releaseRepo?" | "buildArchive"
+            | "buildArchive?" | "preferReleaseBuild" | "moreServerArgs" | "moreGlobalServerArgs"
+            | "fixedToolchain" | "restoreAllArtifacts" | "restoreAllArtifacts?" | "enableArtifactCache"
+            | "enableArtifactCache?" | "libPrefixOnWindows" | "allowImportAll" | "builtinLint"
+            | "builtinLint?" | "checks") => LakeField::Passive,
         (Package, "bootstrap") => only_if(v == "false"),
-        (Lib, "libName" | "libPrefixOnWindows" | "allowImportAll") => LakeField::Passive,
-        (Exe, "exeName") => LakeField::Passive,
+        (Lib, "libPrefixOnWindows" | "allowImportAll") => LakeField::Passive,
         _ => LakeField::Unknown,
     }
 }
@@ -3387,6 +3350,7 @@ pub(super) fn toml_needs_names_a_target(val: &str) -> bool {
 /// Handle a field the parser does not read: pass it, or fail closed via
 /// `unsupported_lake_field`.
 pub(super) fn check_lake_field(
+    output_ownership_known: &mut bool,
     slot: &mut Option<String>,
     is_root_pkg: bool,
     scope: LakeScope,
@@ -3397,89 +3361,24 @@ pub(super) fn check_lake_field(
     let (what, passive) = match classify_lake_field(scope, key, val) {
         LakeField::Passive => ("", true),
         LakeField::Unsupported => ("Unsupported value for", false),
-        LakeField::Unknown => ("Unsupported", false),
+        LakeField::Unknown => { *output_ownership_known = false; ("Unsupported", false) }
     };
-    if c_abi::verify_static_lake_config(true, !passive, false, false) {
-        return Ok(());
-    }
-    let scope_name = match scope {
-        LakeScope::Package => "package",
-        LakeScope::Lib => "lean_lib",
-        LakeScope::Exe => "lean_exe",
-    };
-    unsupported_lake_field(
-        slot,
-        is_root_pkg,
-        format!("{} {} field `{}` in {}", what, scope_name, key, location()),
-    )
+    if c_abi::verify_static_lake_config(true, !passive, false, false) { return Ok(()); }
+    let scope_name = match scope { LakeScope::Package => "package", LakeScope::Lib => "lean_lib", LakeScope::Exe => "lean_exe" };
+    unsupported_lake_field(slot, is_root_pkg, format!("{} {} field `{}` in {}", what, scope_name, key, location()))
 }
 /// Check whether a passive field becomes unsupported for C object compilation vs shared/dynlib linking.
-pub(super) fn classify_native_unsupported_field(
-    scope: LakeScope,
-    key: &str,
-    val: &str,
-    location: &dyn Fn() -> String,
-) -> (Option<String>, Option<String>) {
+pub(super) fn classify_native_unsupported_field(scope: LakeScope, key: &str, val: &str, location: &dyn Fn() -> String) -> (Option<String>, Option<String>) {
     let v = val.trim();
-    let compact: String = v.chars().filter(|c| !c.is_whitespace()).collect();
-    let empty_array = matches!(compact.as_str(), "[]" | "#[]");
-    let toml_str = v
-        .starts_with(['"', '\''])
-        .then(|| parse_toml_string(v).ok())
-        .flatten();
-    let dot_ctor = v.strip_prefix('.');
+    let empty_array = matches!(v.chars().filter(|c| !c.is_whitespace()).collect::<String>().as_str(), "[]" | "#[]");
+    let toml_str = v.starts_with(['"', '\'']).then(|| parse_toml_string(v).ok()).flatten();
     match (scope, key) {
-        (_, "moreLeancArgs" | "weakLeancArgs") if !empty_array => (
-            Some(format!(
-                "Non-empty native compiler field `{}` in {}",
-                key,
-                location()
-            )),
-            None,
-        ),
-        (_, "moreLinkObjs" | "moreLinkLibs" | "moreLinkArgs" | "weakLinkArgs") if !empty_array => (
-            None,
-            Some(format!(
-                "Non-empty native linker field `{}` in {}",
-                key,
-                location()
-            )),
-        ),
-        (_, "buildType") => {
-            let is_release = match (&toml_str, dot_ctor) {
-                (Some(t), _) => t.eq_ignore_ascii_case("release"),
-                (None, Some(c)) => c == "release",
-                _ => false,
-            };
-            if is_release {
-                (None, None)
-            } else {
-                (
-                    Some(format!(
-                        "Non-release `buildType` (`{}`) for native precompilation in {}",
-                        v,
-                        location()
-                    )),
-                    None,
-                )
-            }
-        }
-        (LakeScope::Lib, "libName") => (
-            None,
-            Some(format!(
-                "Custom `libName` (`{}`) for native precompilation in {}",
-                v,
-                location()
-            )),
-        ),
-        (_, "libPrefixOnWindows") if v != "false" => (
-            None,
-            Some(format!(
-                "Non-default `libPrefixOnWindows` (`{}`) for native precompilation in {}",
-                v,
-                location()
-            )),
-        ),
+        (_, "moreLeancArgs" | "weakLeancArgs") if !empty_array => (Some(format!("Non-empty native compiler field `{key}` in {}", location())), None),
+        (_, "moreLinkObjs" | "moreLinkLibs" | "moreLinkArgs" | "weakLinkArgs") if !empty_array => (None, Some(format!("Non-empty native linker field `{key}` in {}", location()))),
+        (_, "buildType") => if toml_str.as_ref().is_some_and(|t| t.eq_ignore_ascii_case("release")) || (toml_str.is_none() && v == ".release") { (None, None) }
+            else { (Some(format!("Non-release `buildType` (`{v}`) for native precompilation in {}", location())), None) },
+        (LakeScope::Lib, "libName") => (None, Some(format!("Custom `libName` (`{v}`) for native precompilation in {}", location()))),
+        (_, "libPrefixOnWindows") if v != "false" => (None, Some(format!("Non-default `libPrefixOnWindows` (`{v}`) for native precompilation in {}", location()))),
         _ => (None, None),
     }
 }
@@ -3488,119 +3387,44 @@ pub(super) fn classify_native_unsupported_field(
 pub(super) fn lake_precompile(key: &str, val: &str, location: &dyn Fn() -> String) -> Result<bool> {
     let on = parse_toml_bool(val)?;
     if key == "precompileLibrary" && !c_abi::verify_static_lake_config(true, on, false, false) {
-        anyhow::bail!(
-            "Unsupported `{} = true` in {}: Lake loads precompiled shared libraries turbo-lean does not build: fail-closed static Lake config gate",
-            key,
-            location()
-        );
+        anyhow::bail!("Unsupported `{key} = true` in {}: Lake loads precompiled shared libraries turbo-lean does not build: fail-closed static Lake config gate", location());
     }
     Ok(on)
 }
 /// Parse Lean DSL `platformIndependent : Option Bool` (`true`, `false`, `some true`, `some false`,
 /// `none`, with optional outer parentheses). Anything else fails closed.
 pub(super) fn parse_lean_option_bool(val: &str, location: &dyn Fn() -> String) -> Result<Option<bool>> {
-    let mut s = val.trim();
-    while let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        let t = inner.trim();
-        if matches!(lean_scan(t, ""), Ok((_, 0))) {
-            s = t;
-        } else {
-            break;
-        }
-    }
-    match s {
-        "none" | "Option.none" => Ok(None),
-        "true" => Ok(Some(true)),
-        "false" => Ok(Some(false)),
-        _ => {
-            if let Some(rest) = s
-                .strip_prefix("some")
-                .or_else(|| s.strip_prefix("Option.some"))
-            {
-                if rest.starts_with(char::is_whitespace) || rest.starts_with('(') {
-                    let mut inner = rest.trim();
-                    while let Some(p) = inner.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-                        let t = p.trim();
-                        if matches!(lean_scan(t, ""), Ok((_, 0))) {
-                            inner = t;
-                        } else {
-                            break;
-                        }
-                    }
-                    match inner {
-                        "true" => return Ok(Some(true)),
-                        "false" => return Ok(Some(false)),
-                        _ => {}
-                    }
-                }
-            }
-            let _ = c_abi::verify_static_lake_config(true, true, false, false);
-            anyhow::bail!(
-                "Unsupported `platformIndependent` expression `{}` in {}: fail-closed static Lake config gate",
-                val.trim(),
-                location()
-            )
-        }
+    fn strip_p(mut x: &str) -> &str { while let Some(p) = x.strip_prefix('(').and_then(|r| r.strip_suffix(')')).map(str::trim) { if matches!(lean_scan(p, ""), Ok((_, 0))) { x = p; } else { break; } } x }
+    match strip_p(val.trim()) {
+        "none" | "Option.none" => Ok(None), "true" => Ok(Some(true)), "false" => Ok(Some(false)),
+        s => match s.strip_prefix("some").or_else(|| s.strip_prefix("Option.some")).filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('(')).map(|r| strip_p(r.trim())) {
+            Some("true") => Ok(Some(true)), Some("false") => Ok(Some(false)),
+            _ => { let _ = c_abi::verify_static_lake_config(true, true, false, false); anyhow::bail!("Unsupported `platformIndependent` expression `{}` in {}: fail-closed static Lake config gate", val.trim(), location()) }
+        },
     }
 }
 /// A token that starts a Lean or Lake command (`#eval`, `def`, `package`, ...).
 pub(super) fn is_lean_command_token(t: &str) -> bool {
-    (t.starts_with('#') && t.len() > 1)
-        || matches!(
-            t,
-            "package"
-                | "lean_lib"
-                | "lean_exe"
-                | "target"
-                | "extern_lib"
-                | "require"
-                | "input_file"
-                | "input_dir"
-                | "post_update"
-                | "script"
-                | "lean_script"
-                | "import"
-                | "open"
-                | "def"
-                | "abbrev"
-                | "theorem"
-                | "instance"
-                | "structure"
-                | "inductive"
-                | "class"
-                | "axiom"
-                | "opaque"
-                | "example"
-                | "mutual"
-                | "deriving"
-                | "attribute"
-                | "set_option"
-                | "namespace"
-                | "section"
-                | "end"
-                | "universe"
-                | "variable"
-                | "include"
-                | "omit"
-                | "export"
-                | "notation"
-                | "infix"
-                | "infixl"
-                | "infixr"
-                | "prefix"
-                | "postfix"
-                | "syntax"
-                | "macro"
-                | "macro_rules"
-                | "elab"
-                | "elab_rules"
-                | "initialize"
-                | "builtin_initialize"
-                | "meta"
-                | "run_cmd"
-                | "run_elab"
-                | "run_meta"
-        )
+    (t.starts_with('#') && t.len() > 1) || matches!(t,
+        "@[" | "abbrev" | "add_decl_doc" | "assert_not_exists" | "assert_not_imported" | "attribute" | "aux_def" | "axiom"
+        | "binder_predicate" | "builtin_cbv_simproc" | "builtin_cbv_simproc_decl" | "builtin_cbv_simproc_pattern%" | "builtin_dsimproc" | "builtin_dsimproc_decl" | "builtin_facet" | "builtin_grind_propagator"
+        | "builtin_initialize" | "builtin_simproc" | "builtin_simproc_decl" | "builtin_simproc_pattern%" | "cbv_simproc" | "cbv_simproc_decl" | "cbv_simproc_pattern%" | "class"
+        | "coinductive" | "configuration" | "constant" | "custom_data" | "data_type" | "declare_bitwise_int_theorems" | "declare_bitwise_uint_theorems" | "declare_command_config_elab"
+        | "declare_command_config_elab_legacy" | "declare_config_elab" | "declare_config_elab_legacy" | "declare_core_config_elab" | "declare_decidable_int_quantifiers" | "declare_decidable_uint_quantifiers" | "declare_eval_bin"
+        | "declare_eval_bin_bitwise" | "declare_eval_bin_bool_pred" | "declare_int_theorems" | "declare_simp_like_tactic" | "declare_sint_simprocs" | "declare_syntax_cat" | "declare_term_config_elab" | "declare_uint_simprocs"
+        | "declare_uint_theorems" | "def" | "def_eval_config_item" | "deprecated_module" | "deprecated_syntax" | "derive_eval_expr_instance_using_meta_eval" | "deriving" | "docs_to_verso"
+        | "dsimproc" | "dsimproc_decl" | "elab" | "elab_rules" | "elab_stx_quot" | "end" | "end_local_scope" | "ensure_eval_expr_instance"
+        | "ensure_eval_term_expr_instances" | "ensure_eval_term_instance" | "example" | "export" | "extern_lib" | "facet_data" | "family_def" | "gen_injective_theorems%"
+        | "grind_annotated" | "grind_pattern" | "grind_propagator" | "hydrate_opaque_type" | "import" | "include" | "inductive" | "infix" | "infixl" | "infixr"
+        | "init_grind_norm" | "init_quot" | "initialize" | "input_dir" | "input_file" | "instance" | "lean_exe" | "lean_lib" | "lean_script" | "lemma"
+        | "library_data" | "library_facet" | "macro" | "macro_rules" | "meta" | "module" | "module_data" | "module_facet" | "mutual" | "namespace"
+        | "nonempty_type" | "norm_cast_add_elim" | "notation" | "omit" | "opaque" | "open" | "package" | "package_data" | "package_facet" | "post_update"
+        | "postfix" | "postprocess_traces" | "prefix" | "prelude" | "recall" | "recall?" | "recommended_spelling" | "register_builtin_option" | "register_error_explanation"
+        | "register_grind_attr" | "register_label_attr" | "register_linter_set" | "register_option" | "register_parser_alias" | "register_simp_attr" | "register_sym_dsimp" | "register_sym_simp"
+        | "register_sym_simp_attr" | "register_tactic_tag" | "register_try?_tactic" | "reprove" | "require" | "reset_grind_attrs%" | "run_cmd" | "run_elab" | "run_meta"
+        | "script" | "seal" | "section" | "set_library_suggestions" | "set_option" | "show_panel_widgets" | "simproc" | "simproc_decl" | "simproc_pattern%"
+        | "store_traces_as" | "structure" | "syntax" | "tactic_extension" | "target" | "test_extern" | "theorem" | "unif_hint" | "universe"
+        | "unlock_limits" | "unseal" | "variable" | "wait_for_cancel_once_command" | "with_weak_namespace")
 }
 /// Parse a static `lakefile.toml` file into `PackageConfig`.
 /// Fails closed if unsupported dynamic targets, plugins, or facets are configured.
@@ -3666,6 +3490,7 @@ pub(super) fn parse_lakefile_toml_inner(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: true,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -3682,6 +3507,7 @@ pub(super) fn parse_lakefile_toml_inner(
         ExternLib(usize),
         CacheService,
     }
+    let mut named_package = false;
     let mut section = Section::Top;
     // Lake TOML `KeyTy` state (`Lake/Toml/Elab/Expression.lean`): redefining a key, or using a
     // key as both a value and a table/array/dotted prefix, is an elaboration error.
@@ -3896,6 +3722,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             custom_target_needs: Vec::new(),
                             unsupported: None,
                             native_unsupported: None,
+                            lib_name: None,
                             link_unsupported: None,
                         });
                         section = Section::LeanLib(lib_idx);
@@ -3992,24 +3819,23 @@ pub(super) fn parse_lakefile_toml_inner(
         };
         let key = key_owned.as_str();
         let mut val_accum = raw_val_start.trim().to_string();
-        // Handle multi-line array `[...]` or inline table `{...}`
-        while (val_accum.starts_with('[') || val_accum.starts_with('{'))
-            && toml_expr_is_unclosed(&val_accum)
-        {
+        let mut tq = 0u8;
+        let _ = strip_toml_comment_state(&val_accum, &mut tq);
+        if matches!(tq, 1 | 3) {
+            anyhow::bail!("Unterminated string for key `{}` in {} at line {}", key, toml_path.display(), line_no);
+        }
+        while toml_expr_is_unclosed(&val_accum) {
             if idx >= lines.len() {
-                anyhow::bail!(
-                    "Unclosed multi-line literal for key `{}` in {} starting at line {}",
-                    key,
-                    toml_path.display(),
-                    line_no
-                );
+                anyhow::bail!("Unclosed multi-line literal for key `{}` in {} starting at line {}", key, toml_path.display(), line_no);
             }
-            let next_part = strip_toml_comment(lines[idx]).trim();
+            let was_str = matches!(tq, 2 | 4);
+            let next_part = strip_toml_comment_state(lines[idx], &mut tq);
             idx += 1;
-            if !next_part.is_empty() {
-                val_accum.push(' ');
-                val_accum.push_str(next_part);
+            if matches!(tq, 1 | 3) {
+                anyhow::bail!("Unterminated string for key `{}` in {} at line {}", key, toml_path.display(), idx);
             }
+            if was_str { val_accum.push('\n'); val_accum.push_str(next_part); }
+            else if !next_part.trim().is_empty() { val_accum.push(' '); val_accum.push_str(next_part.trim()); }
         }
         toml_elab
             .elab_keyval(&key_segs)
@@ -4057,6 +3883,7 @@ pub(super) fn parse_lakefile_toml_inner(
                 match key {
                     "name" => {
                         let n = clean_lake_ident(&parse_toml_string(&val_accum)?);
+                        named_package = !n.is_empty();
                         pkg.base_name = n.clone();
                         pkg.name = n;
                     }
@@ -4114,6 +3941,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             pkg.link_unsupported.get_or_insert(lwhy);
                         }
                         check_lake_field(
+                            &mut pkg.output_ownership_known,
                             &mut pkg.unsupported,
                             is_root_pkg,
                             LakeScope::Package,
@@ -4128,7 +3956,20 @@ pub(super) fn parse_lakefile_toml_inner(
                 insert_toml_lean_option_entry(&mut pkg.lean_options, prefix, raw_key, &val_accum)?;
             }
             Section::Require => {
-                // Handled via lake-manifest.json and .lake/packages discovery
+                let (git_k, src_k, v) = (|k: &str| matches!(k, "url" | "subDir"), |k: &str| matches!(k, "type" | "dir" | "copy" | "url" | "rev" | "subDir"), val_accum.trim());
+                let opts_tbl_ok = |s: &str| s.starts_with('{') && s.ends_with('}') && parse_toml_inline_table(s).is_ok()
+                    && split_top_level_comma(&s[1..s.len() - 1]).is_ok_and(|es| es.iter().all(|e| e.split_once('=').is_some_and(|(ek, ev)| split_toml_dotted_key(ek).is_ok_and(|ks| ks.len() == 1) && parse_toml_string(ev.trim()).is_ok())));
+                let known = match key_segs.as_slice() {
+                    [k] if matches!(k.as_str(), "name" | "rev" | "path" | "copy" | "subDir" | "scope" | "version") => true,
+                    [k] if k == "git" => parse_toml_string(v).is_ok() || (v.starts_with('{') && parse_toml_inline_table(v)?.keys().all(|gk| git_k(gk))),
+                    [g, gk] if g == "git" => git_k(gk),
+                    [k] if k == "source" => v.starts_with('{') && parse_toml_inline_table(v)?.keys().all(|sk| src_k(sk)),
+                    [s, sk] if s == "source" => src_k(sk),
+                    [k] if k == "options" => opts_tbl_ok(v),
+                    [k, _] if k == "options" => parse_toml_string(v).is_ok(),
+                    _ => false,
+                };
+                if !known { reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported require field `{key}` in {}", location()))?; }
             }
             Section::LeanLib(i) => {
                 let i = *i;
@@ -4160,6 +4001,9 @@ pub(super) fn parse_lakefile_toml_inner(
                     "precompileLibrary" => {
                         lake_precompile(key, &val_accum, &location)?;
                     }
+                    "libName" => {
+                        set_checked_lib_name(lib, &parse_toml_string(&val_accum)?, val_accum.trim(), &location)?;
+                    }
                     "leanOptions" => {
                         let tbl = parse_toml_lean_options_value(&val_accum, &[])?;
                         lib.lean_options.extend(tbl);
@@ -4182,6 +4026,7 @@ pub(super) fn parse_lakefile_toml_inner(
                                     | "modules"
                             ) {
                                 let _ = c_abi::verify_static_lake_config(true, false, false, true);
+                                pkg.output_ownership_known = false;
                                 unsupported_lake_field(
                                     &mut lib.unsupported,
                                     is_root_pkg,
@@ -4219,6 +4064,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             lib.link_unsupported.get_or_insert(lwhy);
                         }
                         check_lake_field(
+                            &mut pkg.output_ownership_known,
                             &mut lib.unsupported,
                             is_root_pkg,
                             LakeScope::Lib,
@@ -4285,6 +4131,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             exe.link_unsupported.get_or_insert(lwhy);
                         }
                         check_lake_field(
+                            &mut pkg.output_ownership_known,
                             &mut exe.unsupported,
                             is_root_pkg,
                             LakeScope::Exe,
@@ -4317,11 +4164,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             }
                         }
                     }
-                    other => unsupported_lake_field(
-                        &mut pkg.unsupported,
-                        is_root_pkg,
-                        format!("Unsupported extern_lib field `{}` in {}", other, location()),
-                    )?,
+                    other => reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported extern_lib field `{other}` in {}", location()))?,
                 }
             }
             // Lake 4.37+ `[[cache_service]]` (`CacheService.decodeTomlCore`): only declares a
@@ -4330,14 +4173,14 @@ pub(super) fn parse_lakefile_toml_inner(
             Section::CacheService => match key {
                 "name" | "kind" | "type" | "apiEndpoint" | "artifactEndpoint"
                 | "revisionEndpoint" | "hasPackageScopes" => {}
-                other => unsupported_lake_field(
-                    &mut pkg.unsupported,
-                    is_root_pkg,
-                    format!("Unsupported cache_service field `{}` in {}", other, location()),
-                )?,
+                other => reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported cache_service field `{other}` in {}", location()))?,
             },
         }
     }
+    let all_targets_named = pkg.libs.iter().all(|l| !l.name.is_empty())
+        && pkg.exes.iter().all(|e| !e.name.is_empty())
+        && pkg.extern_libs.iter().all(|x| !x.name.is_empty());
+    pkg.output_ownership_known &= named_package && all_targets_named && hash_inputs_from_disk;
     check_empty_roots(&pkg, &empty_roots)?;
     finalize_package_config(
         &mut pkg,
@@ -4799,69 +4642,10 @@ pub(super) const PLAIN_LAKEFILE_COMMANDS: [&str; 13] = [
 
 /// Keywords that can introduce, scope or shadow bindings (declarations, scopes, `where`,
 /// notation, `open`, modifiers, ...); see `lakefile_is_plain` for where they may appear.
-pub(super) const BINDING_COMMANDS: [&str; 61] = [
-    "where",
-    "namespace",
-    "section",
-    "mutual",
-    "end",
-    "macro",
-    "macro_rules",
-    "notation",
-    "infix",
-    "infixl",
-    "infixr",
-    "prefix",
-    "postfix",
-    "syntax",
-    "elab",
-    "elab_rules",
-    "open",
-    "abbrev",
-    "def",
-    "theorem",
-    "lemma",
-    "axiom",
-    "opaque",
-    "constant",
-    "instance",
-    "structure",
-    "inductive",
-    "class",
-    "attribute",
-    "set_option",
-    "export",
-    "universe",
-    "variable",
-    "initialize",
-    "builtin_initialize",
-    "run_cmd",
-    "run_elab",
-    "run_meta",
-    "with_weak_namespace",
-    "private",
-    "protected",
-    "noncomputable",
-    "partial",
-    "unsafe",
-    "nonrec",
-    "public",
-    "meta",
-    "scoped",
-    "local",
-    "package",
-    "lean_lib",
-    "lean_exe",
-    "require",
-    "post_update",
-    "target",
-    "extern_lib",
-    "script",
-    "input_file",
-    "input_dir",
-    "in",
-    ";",
-];
+pub(super) fn is_binding_command_token(tok: &str) -> bool {
+    is_lean_command_token(tok)
+        || matches!(tok, "where" | "private" | "protected" | "noncomputable" | "partial" | "unsafe" | "nonrec" | "public" | "scoped" | "local" | "in" | ";")
+}
 
 /// Keep every lakefile.lean inside a lexical subset of Lean on which the line-based scanners
 /// (`strip_lean_comments`, `lean_tokens_by_line`, `lean_scan`) agree with Lean. This is for
@@ -4874,37 +4658,55 @@ pub(super) const BINDING_COMMANDS: [&str; 61] = [
 /// `FORBIDDEN_IDENTS` (metaprogramming, elaboration-time IO, `buildType`). Returns `src` with
 /// comments blanked byte for byte, as `strip_lean_comments` does, so the caller can check that
 /// both lexers agree (`/--/` opens a doc comment in Lean and fails that check).
+pub(super) fn scan_lean_ident_core(s: &str) -> Option<usize> {
+    let mut e = 0usize;
+    loop {
+        match s[e..].chars().next()? {
+            '«' => { let b = &s[e + '«'.len_utf8()..]; e += '«'.len_utf8() + b.find('»').filter(|&k| !b[..k].contains(['\n', '\r']))? + '»'.len_utf8(); }
+            c if is_lean_id_first(c) => e += c.len_utf8() + s[e + c.len_utf8()..].find(|d: char| !is_lean_id_rest(d)).unwrap_or(s.len() - e - c.len_utf8()),
+            _ => return None,
+        }
+        if s[e..].starts_with('.') && s[e + 1..].chars().next().is_some_and(|d| is_lean_id_first(d) || d == '«') { e += 1; } else { return Some(e); }
+    }
+}
+pub(super) fn scan_lean_name_lit(s: &str) -> Option<usize> {
+    let p = if s.starts_with("``") { 2 } else if s.starts_with('`') { 1 } else { return None };
+    scan_lean_ident_core(&s[p..]).map(|n| p + n)
+}
+pub(super) fn char_col(s: &str) -> usize { s.chars().count() }
+pub(super) fn lead_ws_cols(s: &str) -> usize { char_col(&s[..s.len() - s.trim_start().len()]) }
+pub(super) fn scan_lean_number(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if !b.first().is_some_and(u8::is_ascii_digit) { return None; }
+    let take = |mut i: usize, mut need: bool, ok: fn(u8) -> bool| -> Option<usize> {
+        while i < b.len() { if b[i] == b'_' { need = true; i += 1; } else if ok(b[i]) { need = false; i += 1; } else { break; } }
+        (!need).then_some(i)
+    };
+    if b.len() >= 2 && b[0] == b'0' && matches!(b[1], b'b' | b'B' | b'o' | b'O' | b'x' | b'X') {
+        return take(2, true, match b[1] { b'b' | b'B' => |c| matches!(c, b'0' | b'1'), b'o' | b'O' => |c| matches!(c, b'0'..=b'7'), _ => |c| c.is_ascii_hexdigit() });
+    }
+    let (mut i, mut bare_dot) = (take(1, false, |c| c.is_ascii_digit())?, false);
+    if b.get(i) == Some(&b'.') && b.get(i + 1) != Some(&b'.') {
+        i += 1;
+        if b.get(i).is_some_and(u8::is_ascii_digit) { i = take(i + 1, false, |c| c.is_ascii_digit())?; } else { bare_dot = true; }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1 + usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+        if !b.get(i).is_some_and(u8::is_ascii_digit) { return None; }
+        i = take(i + 1, false, |c| c.is_ascii_digit())?;
+    } else if bare_dot && s[i..].chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«') { return None; }
+    Some(i)
+}
 pub(super) fn lakefile_lexical_guard(
     src: &str,
     is_root_pkg: bool,
 ) -> std::result::Result<(String, String, BTreeSet<usize>), String> {
-    const FORBIDDEN_IDENTS: [&str; 26] = [
-        "run_io",
-        "run_cmd",
-        "run_elab",
-        "run_meta",
-        "run_tac",
-        "buildType",
-        "elab",
-        "elab_rules",
-        "macro",
-        "macro_rules",
-        "notation",
-        "syntax",
-        "declare_syntax_cat",
-        "infix",
-        "infixl",
-        "infixr",
-        "prefix",
-        "postfix",
-        "initialize",
-        "builtin_initialize",
-        "set_option",
-        "local",
-        "scoped",
-        "attribute",
-        "instance",
-        "unsafe",
+    const FORBIDDEN_IDENTS: [&str; 41] = [
+        "run_io", "run_cmd", "run_elab", "run_meta", "run_tac", "buildType", "elab", "elab_rules", "elab_stx_quot", "macro", "macro_rules",
+        "notation", "syntax", "declare_syntax_cat", "infix", "infixl", "infixr", "prefix", "postfix", "initialize", "builtin_initialize",
+        "set_option", "local", "scoped", "attribute", "instance", "unsafe", "html%", "register_option", "register_builtin_option",
+        "register_linter_set", "register_simp_attr", "register_label_attr", "register_grind_attr", "register_sym_simp_attr",
+        "register_sym_simp", "register_sym_dsimp", "register_tactic_tag", "register_try?_tactic", "register_error_explanation", "register_parser_alias",
     ];
     let forbidden_word = |word: &str| -> std::result::Result<(), String> {
         match word.split('.').find(|s| FORBIDDEN_IDENTS.contains(s)) {
@@ -4927,6 +4729,7 @@ pub(super) fn lakefile_lexical_guard(
     let mut multiline_strings: Vec<(usize, usize)> = Vec::new();
     // 0-based lines a multi-line string starts, ends or runs through.
     let mut multiline_lines: BTreeSet<usize> = BTreeSet::new();
+    let mut docs: Vec<(char, usize, usize, usize)> = Vec::new();
     while let Some((i, c)) = chars.next() {
         let next = chars.peek().map(|&(_, d)| d);
         if c == '-' && next == Some('-') {
@@ -4950,35 +4753,26 @@ pub(super) fn lakefile_lexical_guard(
         }
         if c == '/' && next == Some('-') {
             // Lean lexes `\/-` as `\/` `-` and `//-` as `//` `-` (operator tokens).
-            if matches!(prev, Some('\\' | '/')) {
-                return Err(format!("`/-` right after `{}`", prev.unwrap_or(' ')));
+            if matches!(prev, Some('\\' | '/')) { return Err(format!("`/-` right after `{}`", prev.unwrap_or(' '))); }
+            chars.next(); out.push_str("  ");
+            let doc_k = chars.peek().map(|&(_, k)| k).filter(|&k| matches!(k, '-' | '!'));
+            if doc_k.is_some() {
+                if i != line_start { return Err("non-column-0 doc comment".into()); }
+                chars.next(); out.push(' ');
             }
-            chars.next();
-            out.push_str("  ");
-            // Like Lean, `/--` and `/-!` open the comment as one token, so `/--/` stays open.
-            if let Some(&(_, '-' | '!')) = chars.peek() {
-                chars.next();
-                out.push(' ');
-            }
-            let mut depth = 1usize;
+            let (s_ln, mut depth) = (out[..i].matches('\n').count(), 1usize);
             while depth > 0 {
-                let Some((_, d)) = chars.next() else {
-                    return Err("unterminated block comment".into());
-                };
+                let Some((_, d)) = chars.next() else { return Err("unterminated block comment".into()); };
                 let e = chars.peek().map(|&(_, e)| e);
                 if (d == '/' && e == Some('-')) || (d == '-' && e == Some('/')) {
-                    chars.next();
-                    out.push_str("  ");
-                    depth = if d == '/' { depth + 1 } else { depth - 1 };
+                    chars.next(); out.push_str("  "); depth = if d == '/' { depth + 1 } else { depth - 1 };
                 } else {
-                    if d == '\n' {
-                        line_start = out.len() + 1;
-                    }
+                    if d == '\n' { line_start = out.len() + 1; }
                     blank(&mut out, d);
                 }
             }
-            prev = None;
-            continue;
+            if let Some(k) = doc_k { docs.push((k, i, s_ln, out.len())); }
+            prev = None; continue;
         }
         if c == '"' {
             out.push('"');
@@ -5053,11 +4847,27 @@ pub(super) fn lakefile_lexical_guard(
             return Err("`#` command".into());
         }
         if c == '@' && next == Some('[') {
-            let line_end = src[i..]
-                .find(['\n', '\r'])
-                .map_or(src.len(), |off| i + off);
-            if strip_lake_target_attr_block(&src[i..line_end]).is_none() {
+            let mut pre = &out[line_start..];
+            if pre.starts_with(char::is_whitespace) { return Err("indented attribute".into()); }
+            while let Some((r, _, _)) = strip_lake_target_attr_block(pre) { pre = r.trim_start(); }
+            let line_end = src[i..].find(['\n', '\r']).map_or(src.len(), |off| i + off);
+            if !pre.is_empty() || strip_lake_target_attr_block(&src[i..line_end]).is_none() {
                 return Err("attribute other than a Lake target attribute".into());
+            }
+        }
+        if c == '«' {
+            let p_out = &out[line_start..];
+            if prev == Some('`') && p_out.ends_with("```") { return Err("invalid backtick name literal".into()); }
+            if prev == Some('.') {
+                let bt_ok = p_out.rfind('`').is_some_and(|lb| {
+                    let b0 = p_out[..lb].rfind(|ch| ch != '`').map_or(0, |p| p + p_out[p..].chars().next().unwrap().len_utf8());
+                    scan_lean_name_lit(&src[line_start + b0..]).is_some_and(|n| line_start + b0 + n > i)
+                });
+                let mut h = p_out;
+                while !p_out.starts_with(char::is_whitespace) { let Some((r, _, _)) = strip_lake_target_attr_block(h) else { break }; h = r.trim_start(); }
+                let hdr_ok = !p_out.starts_with(char::is_whitespace) && ["package ", "lean_lib ", "lean_exe ", "input_file ", "input_dir ", "require ", "target ", "extern_lib "]
+                    .iter().find_map(|kw| h.strip_prefix(kw)).is_some_and(|r| { let ns = p_out.len() - r.trim_start().len(); scan_lean_ident_core(&src[line_start + ns..]).is_some_and(|n| line_start + ns + n > i) });
+                if !(bt_ok || hdr_ok) { return Err("`«»` after `.` outside backtick name literal".into()); }
             }
         }
         if c == '«' {
@@ -5108,6 +4918,14 @@ pub(super) fn lakefile_lexical_guard(
             ));
         }
         if is_lean_id_first(c) {
+            if matches!(prev, Some('"' | ')' | ']' | '}' | '⟩' | '⦄' | '›' | '⌝' | '⟧' | '»')) { return Err("identifier glued after closing token".into()); }
+            if c == 's' && src[i..].starts_with("scoped") && !src[i + 6..].chars().next().is_some_and(|d| is_lean_id_rest(d) || d == '.') {
+                let pl = &out[line_start..];
+                if pl.ends_with(char::is_whitespace) && (matches!(pl.trim(), "open" | "in open") || pl.trim_end().ends_with(" in open")) {
+                    for _ in 0..5 { chars.next(); }
+                    out.push_str("scoped"); prev = Some('d'); continue;
+                }
+            }
             let mut end = i + c.len_utf8();
             while let Some(&(j, d)) = chars.peek() {
                 // Like Lean, a `.` continues the name only when an identifier starts after it.
@@ -5136,8 +4954,20 @@ pub(super) fn lakefile_lexical_guard(
         }
         prev = Some(c);
     }
-    // Line-based declaration scanning must not read the lines inside a multi-line string
-    // (a `lean_lib` there would become a phantom target).
+    if !docs.is_empty() {
+        let ol: Vec<&str> = out.split('\n').collect();
+        for &(k, open_b, s_ln, close_b) in &docs {
+            let (e_ln, close_col) = (out[..close_b].matches('\n').count(), close_b - out[..close_b].rfind('\n').map_or(0, |p| p + 1));
+            if !ol[e_ln][close_col..].trim().is_empty() || expr_state(&out[..open_b]) != Some((0, false)) || has_trailing_op(&out[..open_b]) { return Err("invalid doc comment context".into()); }
+            if ol[..s_ln].iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|p| { let (mut s, mut a) = (p.trim(), false); while let Some((r, _, _)) = strip_lake_target_attr_block(s) { a = true; s = r.trim(); } a && s.is_empty() }) { return Err("doc comment after standalone target attribute".into()); }
+            let (next_doc, next_code) = (docs.iter().find(|&&(_, _, ds, _)| ds > e_ln).map(|&(_, _, ds, _)| ds), ol.iter().enumerate().skip(e_ln + 1).find(|(_, l)| !l.trim().is_empty()));
+            if k == '-' && (next_code.is_none() || next_doc.is_some_and(|ds| next_code.is_none_or(|(cl, _)| ds <= cl))) { return Err("dangling `/--` doc comment".into()); }
+            if let Some((cl, l)) = next_code.filter(|&(cl, _)| next_doc.is_none_or(|ds| cl < ds)) {
+                let t = l.trim();
+                if l.starts_with(char::is_whitespace) || starts_with_cont_op(t) || t.starts_with([']', ')', '}', '⟩', '"']) || (k == '-' && matches!(t.split_whitespace().next(), Some("import" | "open"))) { return Err(format!("invalid line {} after doc comment", cl + 1)); }
+            }
+        }
+    }
     let mut flat = out.clone().into_bytes();
     for (a, b) in multiline_strings {
         for byte in &mut flat[a..b] {
@@ -5222,14 +5052,13 @@ pub(super) fn lean_tokens_by_line(src: &str) -> Vec<Vec<&str>> {
                 }
             }
         } else if c == '`' {
-            while chars
-                .peek()
-                .is_some_and(|(_, d)| ident_char(*d) || matches!(d, '«' | '»'))
-            {
-                chars.next();
-            }
+            let end = scan_lean_name_lit(&src[i..]).map(|n| i + n);
+            while chars.peek().is_some_and(|&(j, d)| end.map_or(d == '`', |e| j < e)) { chars.next(); }
         } else if c == ';' {
             line.push(";");
+        } else if c.is_ascii_digit() {
+            if i > 0 && src.as_bytes()[i - 1] == b'.' { while chars.peek().is_some_and(|(_, d)| d.is_ascii_digit()) { chars.next(); } }
+            else if let Some(n) = scan_lean_number(&src[i..]) { while chars.peek().is_some_and(|&(j, _)| j < i + n) { chars.next(); } }
         } else if c == '«' {
             // `«...»` is one identifier, whatever words it spells.
             let mut end = i + c.len_utf8();
@@ -5252,12 +5081,14 @@ pub(super) fn lean_tokens_by_line(src: &str) -> Vec<Vec<&str>> {
         {
             let mut end = i + c.len_utf8();
             while let Some(&(j, d)) = chars.peek() {
-                if !ident_char(d) {
+                let dot_ok = d == '.' && src[j + 1..].chars().next().is_some_and(is_lean_id_first);
+                if !(d != '.' && ident_char(d) || dot_ok) {
                     break;
                 }
                 end = j + d.len_utf8();
                 chars.next();
             }
+            if chars.peek().is_some_and(|(_, d)| *d == '%') && is_lean_command_token(&src[i..end + 1]) { end += 1; chars.next(); }
             line.push(&src[i..end]);
             prev_ident = true;
             continue;
@@ -5285,12 +5116,12 @@ pub(super) fn lakefile_is_plain_with_policy(clean: &str, is_root_pkg: bool) -> b
         // Inline `@[default_target] lean_lib X where` (Lake 4.x `lake new` style, root or
         // dependency) or a dependency's `... {` structure-instance form: the attribute names are
         // not part of the header, so the header's trailing `where` stays allowed.
-        let inline_attr = strip_lake_target_attr_block(t).and_then(|(rest, _, n)| {
-            let rest = rest.trim();
-            ((rest.starts_with("lean_lib ") || rest.starts_with("lean_exe "))
-                && (is_root_pkg || rest.ends_with('{') || rest.ends_with(" where")))
-            .then_some(n)
-        });
+        let (mut attr_rest, mut attr_n) = (t, 0usize);
+        while let Some((r, _, n)) = strip_lake_target_attr_block(attr_rest) { attr_rest = r.trim(); attr_n += n; }
+        let inline_attr = (attr_n > 0
+            && (attr_rest.starts_with("lean_lib ") || attr_rest.starts_with("lean_exe "))
+            && (is_root_pkg || attr_rest.ends_with('{') || attr_rest.ends_with(" where")))
+            .then_some(attr_n);
         let tokens = match inline_attr {
             Some(n) if tokens.len() >= n => &tokens[n..],
             _ => &tokens[..],
@@ -5325,12 +5156,13 @@ pub(super) fn lakefile_is_plain_with_policy(clean: &str, is_root_pkg: bool) -> b
                 | "open Lake"
         );
         let keywords_ok = tokens.iter().enumerate().all(|(i, tok)| {
-            !(BINDING_COMMANDS.contains(tok) || tok.starts_with('#'))
+            !is_binding_command_token(tok)
                 || (i == 0
                     && !indented
                     && matches!(
                         *tok,
-                        "abbrev"
+                        "import"
+                            | "abbrev"
                             | "def"
                             | "nonrec"
                             | "package"
@@ -5529,24 +5361,18 @@ pub(super) fn collect_lakefile_abbrevs_with_policy(clean: &str, is_root_pkg: boo
 }
 
 pub(super) fn is_lake_ident(s: &str) -> bool {
-    s.chars()
-        .next()
-        .is_some_and(|c| c.is_alphabetic() || c == '_')
-        && s.chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '\'')
+    s.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\''))
 }
 
 /// Recognise `IDENT.map fun s ↦ { s with name := `weak ++ s.name }` (also `=>`), Mathlib's
 /// idiom for passing options as `weak.`-prefixed, and return `IDENT`.
 pub(super) fn parse_weak_prefix_map(expr: &str) -> Option<String> {
-    let norm: String = expr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = expr.split_whitespace().collect::<Vec<_>>().join(" ");
     let (ident, rest) = norm.split_once(".map fun ")?;
     let (var, rest) = rest.split_once(' ')?;
-    let rest = rest
-        .strip_prefix("↦ ")
-        .or_else(|| rest.strip_prefix("=> "))?;
-    let expected = format!("{{ {var} with name := `weak ++ {var}.name }}");
-    (rest == expected && is_lake_ident(ident) && is_lake_ident(var)).then(|| ident.to_string())
+    let rest = rest.strip_prefix("↦ ").or_else(|| rest.strip_prefix("=> "))?;
+    (rest == format!("{{ {var} with name := `weak ++ {var}.name }}") && is_lake_ident(ident) && is_lake_ident(var)).then(|| ident.to_string())
 }
 
 /// Statically resolve a `leanOptions` expression: literal arrays, top-level `++`,
@@ -5554,17 +5380,8 @@ pub(super) fn parse_weak_prefix_map(expr: &str) -> Option<String> {
 /// subexpressions and the `weak.`-prefix `map`. Anything else fails closed; nothing is evaluated.
 /// `line` is the (1-based) line of the expression: Lean elaborates declarations in order, so
 /// only bindings that end before it are in scope.
-pub(super) fn resolve_lean_options_expr(
-    expr: &str,
-    bindings: &LakefileBindings,
-    line: usize,
-) -> Result<LeanOptionsMap> {
-    if bindings.scoped {
-        anyhow::bail!(
-            "Unsupported `leanOptions` expression `{}`: lakefile.lean is not plain (scopes, where, open, notation or metaprogramming)",
-            expr.trim()
-        );
-    }
+pub(super) fn resolve_lean_options_expr(expr: &str, bindings: &LakefileBindings, line: usize) -> Result<LeanOptionsMap> {
+    anyhow::ensure!(!bindings.scoped, "Unsupported `leanOptions` expression `{}`: lakefile.lean is not plain (scopes, where, open, notation or metaprogramming)", expr.trim());
     resolve_lean_options_in(expr, bindings, line, 0, &mut BindingCache::default())
 }
 
@@ -5576,123 +5393,51 @@ pub(super) struct BindingCache {
     pub(super) visiting: std::collections::BTreeSet<String>,
 }
 
-pub(super) fn resolve_lean_options_in(
-    expr: &str,
-    bindings: &LakefileBindings,
-    line: usize,
-    depth: usize,
-    cache: &mut BindingCache,
-) -> Result<LeanOptionsMap> {
-    if depth > LEAN_OPTIONS_MAX_DEPTH {
-        anyhow::bail!(
-            "`leanOptions` expression `{}` nests deeper than {} in lakefile.lean",
-            expr,
-            LEAN_OPTIONS_MAX_DEPTH
-        );
-    }
+pub(super) fn resolve_lean_options_in(expr: &str, bindings: &LakefileBindings, line: usize, depth: usize, cache: &mut BindingCache) -> Result<LeanOptionsMap> {
+    anyhow::ensure!(depth <= LEAN_OPTIONS_MAX_DEPTH, "`leanOptions` expression `{expr}` nests deeper than {LEAN_OPTIONS_MAX_DEPTH} in lakefile.lean");
     let (parts, _) = lean_scan(expr, "++")?;
     if parts.len() > 1 {
         let mut map = LeanOptionsMap::new();
-        for part in &parts {
-            // Pieces are strictly smaller, so `++` does not count towards the depth bound.
-            map.extend(resolve_lean_options_in(part, bindings, line, depth, cache)?);
-        }
+        for part in &parts { map.extend(resolve_lean_options_in(part, bindings, line, depth, cache)?); }
         return Ok(map);
     }
-    let s = expr.trim();
-    let (pipes, _) = lean_scan(s, "|>")?;
-    let (pushes, _) = lean_scan(s, ".push")?;
+    let (s, (pipes, _), (pushes, _)) = (expr.trim(), lean_scan(expr.trim(), "|>")?, lean_scan(expr.trim(), ".push")?);
     let push = if pipes.len() > 1 {
-        pipes
-            .last()
-            .and_then(|p| p.strip_prefix(".push"))
-            .map(|elem| (pipes[..pipes.len() - 1].join(" |> "), elem.to_string()))
-    } else if let Some(rest) = s
-        .strip_prefix("Array.push")
-        .filter(|r| r.starts_with(char::is_whitespace))
-        .map(str::trim_start)
-    {
-        rest.char_indices().find_map(|(i, c)| {
-            (c.is_whitespace() && lean_scan(&rest[..i], "").is_ok_and(|(_, d)| d == 0))
-                .then(|| (rest[..i].to_string(), rest[i..].to_string()))
-        })
+        pipes.last().and_then(|p| p.strip_prefix(".push")).map(|elem| (pipes[..pipes.len() - 1].join(" |> "), elem.to_string()))
+    } else if let Some(rest) = s.strip_prefix("Array.push").filter(|r| r.starts_with(char::is_whitespace)).map(str::trim_start) {
+        rest.char_indices().find_map(|(i, c)| (c.is_whitespace() && lean_scan(&rest[..i], "").is_ok_and(|(_, d)| d == 0)).then(|| (rest[..i].to_string(), rest[i..].to_string())))
     } else if pushes.len() > 1 {
-        Some((
-            pushes[..pushes.len() - 1].join(".push"),
-            pushes.last().unwrap().clone(),
-        ))
-    } else {
-        None
-    };
+        Some((pushes[..pushes.len() - 1].join(".push"), pushes.last().unwrap().clone()))
+    } else { None };
     if let Some((base, elem)) = push {
-        let mut elem = elem.trim();
-        let mut nesting = depth + 1;
+        let (mut elem, mut nesting) = (elem.trim(), depth + 1);
         while let Some(inner) = elem.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-            if !lean_scan(inner, "").is_ok_and(|(_, d)| d == 0) {
-                break;
-            }
-            nesting += 1;
-            anyhow::ensure!(
-                nesting <= LEAN_OPTIONS_MAX_DEPTH,
-                "`leanOptions` push nests too deeply"
-            );
+            if !lean_scan(inner, "").is_ok_and(|(_, d)| d == 0) { break; }
+            nesting += 1; anyhow::ensure!(nesting <= LEAN_OPTIONS_MAX_DEPTH, "`leanOptions` push nests too deeply");
             elem = inner.trim();
         }
-        anyhow::ensure!(
-            !elem.is_empty() && lean_scan(elem, ",")?.0.len() == 1,
-            "Expected one `leanOptions` push element"
-        );
+        anyhow::ensure!(!elem.is_empty() && lean_scan(elem, ",")?.0.len() == 1, "Expected one `leanOptions` push element");
         let mut map = resolve_lean_options_in(&base, bindings, line, depth + 1, cache)?;
         map.extend(parse_lean_options_expr(&format!("#[{elem}]"))?);
         return Ok(map);
     }
-    if s.starts_with('[') || s.starts_with("#[") {
-        return parse_lean_options_expr(s);
+    if s.starts_with('[') || s.starts_with("#[") { return parse_lean_options_expr(s); }
+    if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')).filter(|i| lean_scan(i, "").is_ok_and(|(_, d)| d == 0)) {
+        return resolve_lean_options_in(inner, bindings, line, depth + 1, cache);
     }
-    if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        if lean_scan(inner, "").is_ok_and(|(_, d)| d == 0) {
-            return resolve_lean_options_in(inner, bindings, line, depth + 1, cache);
-        }
-    }
-    let ident = if is_lake_ident(s) {
-        Some((s.to_string(), false))
-    } else {
-        parse_weak_prefix_map(s).map(|i| (i, true))
-    };
-    if let Some((ident, weak)) = ident {
-        if bindings.rejected.contains(&ident) {
-            anyhow::bail!(
-                "Unsupported `leanOptions` binding `{}` (scoped, duplicated, parameterised or in a non-plain lakefile) in lakefile.lean",
-                ident
-            );
-        }
+    if let Some((ident, weak)) = is_lake_ident(s).then(|| (s.to_string(), false)).or_else(|| parse_weak_prefix_map(s).map(|i| (i, true))) {
+        anyhow::ensure!(!bindings.rejected.contains(&ident), "Unsupported `leanOptions` binding `{ident}` (scoped, duplicated, parameterised or in a non-plain lakefile) in lakefile.lean");
         if let Some((body, first, last)) = bindings.defs.get(&ident) {
-            if *last >= line {
-                anyhow::bail!(
-                    "`leanOptions` binding `{}` is used before its declaration ends (line {}) in lakefile.lean",
-                    ident,
-                    last
-                );
-            }
+            anyhow::ensure!(*last < line, "`leanOptions` binding `{ident}` is used before its declaration ends (line {last}) in lakefile.lean");
             let map = match cache.done.get(&ident) {
-                Some(map) => map.clone(),
+                Some(m) => m.clone(),
                 None => {
-                    if !cache.visiting.insert(ident.clone()) {
-                        anyhow::bail!("Cyclic `leanOptions` binding `{}` in lakefile.lean", ident);
-                    }
-                    let map = resolve_lean_options_in(body, bindings, *first, depth + 1, cache)?;
-                    cache.visiting.remove(&ident);
-                    cache.done.insert(ident.clone(), map.clone());
-                    map
+                    anyhow::ensure!(cache.visiting.insert(ident.clone()), "Cyclic `leanOptions` binding `{ident}` in lakefile.lean");
+                    let m = resolve_lean_options_in(body, bindings, *first, depth + 1, cache)?;
+                    cache.visiting.remove(&ident); cache.done.insert(ident, m.clone()); m
                 }
             };
-            return Ok(if weak {
-                map.into_iter()
-                    .map(|(k, v)| (k.with_weak_prefix(), v))
-                    .collect()
-            } else {
-                map
-            });
+            return Ok(if weak { map.into_iter().map(|(k, v)| (k.with_weak_prefix(), v)).collect() } else { map });
         }
     }
     parse_lean_options_expr(s)
@@ -5700,328 +5445,105 @@ pub(super) fn resolve_lean_options_in(
 /// `filter := .extension "<ext>"` or `.extension <| .mem #[...]` / `.extension (.mem #[...])`.
 pub(super) fn lean_extension_filter(expr: &str) -> Option<(Option<String>, Option<Vec<String>>)> {
     let rest = expr.trim().strip_prefix(".extension")?.trim();
-    if let Ok(single) = plain_string_literal(rest) {
-        return Some((Some(single), None));
-    }
-    let mem_arg = if let Some(after_pipe) = rest.strip_prefix("<|") {
-        after_pipe.trim().strip_prefix(".mem")?.trim()
-    } else {
-        let inner = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')'))?;
-        if !lean_scan(inner, "").is_ok_and(|(_, d)| d == 0) {
-            return None;
-        }
+    if let Ok(single) = plain_string_literal(rest) { return Some((Some(single), None)); }
+    let mem_arg = if let Some(after_pipe) = rest.strip_prefix("<|") { after_pipe.trim().strip_prefix(".mem")?.trim() } else {
+        let inner = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')).filter(|i| lean_scan(i, "").is_ok_and(|(_, d)| d == 0))?;
         inner.trim().strip_prefix(".mem")?.trim()
     };
-    let arr = mem_arg.strip_prefix("#[")?.strip_suffix(']')?;
-    if !lean_scan(arr, "").is_ok_and(|(_, d)| d == 0) {
-        return None;
-    }
-    let items = split_top_level_comma(arr).ok()?;
-    let mut exts = Vec::with_capacity(items.len());
-    for item in items {
-        let t = item.trim();
-        if !t.starts_with('"') {
-            return None;
-        }
-        exts.push(plain_string_literal(t).ok()?);
-    }
+    let arr = mem_arg.strip_prefix("#[")?.strip_suffix(']').filter(|a| lean_scan(a, "").is_ok_and(|(_, d)| d == 0))?;
+    let exts = split_top_level_comma(arr).ok()?.into_iter().map(|it| { let t = it.trim(); t.starts_with('"').then(|| plain_string_literal(t).ok()).flatten() }).collect::<Option<Vec<_>>>()?;
     Some((None, Some(exts)))
 }
 
-pub(super) fn parse_lean_path_literal_with_bindings(
-    field: &str,
-    expr: &str,
-    bindings: Option<(&LakefileBindings, usize)>,
-) -> Result<PathBuf> {
+pub(super) fn parse_lean_path_literal_with_bindings(field: &str, expr: &str, bindings: Option<(&LakefileBindings, usize)>) -> Result<PathBuf> {
     let s = expr.trim();
-    if s.starts_with('"') {
-        return lake_rel_path(field, &plain_string_literal(s)?);
-    }
+    if s.starts_with('"') { return lake_rel_path(field, &plain_string_literal(s)?); }
     if let Some((b, line)) = bindings {
-        let resolve_seg = |seg: &str| -> Result<String> {
-            let seg = seg.trim();
-            if seg.starts_with('"') {
-                return plain_string_literal(seg);
-            }
-            if is_lake_ident(seg) && !b.rejected.contains(seg) {
-                if let Some((body, _, last)) = b.defs.get(seg) {
-                    if *last < line {
-                        let bt = body.trim();
-                        if bt.starts_with('"') {
-                            return plain_string_literal(bt);
-                        }
-                    }
-                }
-            }
-            anyhow::bail!(
-                "Unsupported non-literal path segment `{}` in `{}` in lakefile.lean",
-                seg,
-                expr
-            )
-        };
         if let Ok((parts, 0)) = lean_scan(s, "/") {
             if !parts.is_empty() && (parts.len() > 1 || is_lake_ident(s)) {
                 let mut rel = String::new();
                 for (idx, p) in parts.iter().enumerate() {
-                    let seg = resolve_seg(p)?;
-                    if idx > 0 && !rel.ends_with('/') && !seg.is_empty() {
-                        rel.push('/');
-                    }
+                    let seg_t = p.trim();
+                    let seg = if seg_t.starts_with('"') { plain_string_literal(seg_t)? }
+                        else if let Some((body, _, _)) = (is_lake_ident(seg_t) && !b.rejected.contains(seg_t)).then(|| b.defs.get(seg_t)).flatten().filter(|(_, _, last)| *last < line) {
+                            let bt = body.trim(); anyhow::ensure!(bt.starts_with('"'), "Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean"); plain_string_literal(bt)?
+                        } else { anyhow::bail!("Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean") };
+                    if idx > 0 && !rel.ends_with('/') && !seg.is_empty() { rel.push('/'); }
                     rel.push_str(&seg);
                 }
                 return lake_rel_path(field, &rel);
             }
         }
     }
-    anyhow::bail!(
-        "Unsupported non-literal path expression `{}` in lakefile.lean",
-        expr
-    )
+    anyhow::bail!("Unsupported non-literal path expression `{expr}` in lakefile.lean")
 }
 
-pub(super) fn parse_lean_path_literal(field: &str, expr: &str) -> Result<PathBuf> {
-    parse_lean_path_literal_with_bindings(field, expr, None)
-}
+pub(super) fn parse_lean_path_literal(field: &str, expr: &str) -> Result<PathBuf> { parse_lean_path_literal_with_bindings(field, expr, None) }
 /// Parse a static declarative `lakefile.lean` into `PackageConfig`.
-pub fn parse_lakefile_lean(
-    pkg_root: &Path,
-    lean_path: &Path,
-    is_root_pkg: bool,
-) -> Result<PackageConfig> {
+pub fn parse_lakefile_lean(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool) -> Result<PackageConfig> {
     parse_lakefile_lean_inner(pkg_root, lean_path, is_root_pkg, true)
 }
 
-pub(crate) fn parse_lakefile_lean_without_disk_inputs(
-    pkg_root: &Path,
-    lean_path: &Path,
-    is_root_pkg: bool,
-) -> Result<PackageConfig> {
+pub(crate) fn parse_lakefile_lean_without_disk_inputs(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool) -> Result<PackageConfig> {
     parse_lakefile_lean_inner(pkg_root, lean_path, is_root_pkg, false)
 }
 
-pub(super) fn parse_lakefile_lean_inner(
-    pkg_root: &Path,
-    lean_path: &Path,
-    is_root_pkg: bool,
-    hash_inputs_from_disk: bool,
-) -> Result<PackageConfig> {
-    let raw = fs::read_to_string(lean_path)
-        .with_context(|| format!("Failed to read {}", lean_path.display()))?;
+pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
+    let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
     let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
-    let (guarded, flat, multiline_lines) =
-        lakefile_lexical_guard(&raw, is_root_pkg).map_err(|e| {
-            anyhow::anyhow!(
-                "Unsupported Lean syntax in {}: {}: fail-closed static Lake config gate",
-                lean_path.display(),
-                e
-            )
-        })?;
-    let clean = splitter::strip_lean_comments(&raw);
-    if guarded != clean {
-        anyhow::bail!(
-            "Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate",
-            lean_path.display()
-        );
+    let (guarded, flat, multiline_lines) = lakefile_lexical_guard(&raw, is_root_pkg)
+        .map_err(|e| anyhow::anyhow!("Unsupported Lean syntax in {}: {}: fail-closed static Lake config gate", lean_path.display(), e))?;
+    if guarded != splitter::strip_lean_comments(&raw) {
+        anyhow::bail!("Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate", lean_path.display());
     }
-    let clean = flat;
+    let clean: String = raw.char_indices().map(|(b, c)| if flat.as_bytes()[b] == raw.as_bytes()[b] { c } else { ' ' }).collect();
     let lean_option_bindings = collect_lakefile_abbrevs_with_policy(&clean, is_root_pkg);
-    // In a non-plain lakefile a `leanOptions` field or `needs` target reference can hide behind
-    // `;`, `where`, `namespace` or notation, so its mere presence fails closed (rather than
-    // parsing to fewer options or a shadowed input target). In a dependency lakefile whose only
-    // non-plain trigger is a dotted helper (`def Lake.Package.foo ...`), `needs` may still name a
-    // custom `target` (which marks that target's library `unsupported` below).
     let tokens_per_line = lean_tokens_by_line(&clean);
     if lean_option_bindings.scoped {
-        let has_opt_tok = tokens_per_line.iter().any(|l| {
-            l.iter()
-                .any(|t| matches!(*t, "leanOptions" | "moreLeanArgs" | "weakLeanArgs"))
-        });
-        let has_needs_tok = tokens_per_line.iter().any(|l| l.contains(&"needs"));
-        if has_opt_tok
-            || (has_needs_tok
-                && (is_root_pkg || !lakefile_is_plain_with_policy(&clean, is_root_pkg)))
-        {
-            anyhow::bail!(
-                "Unsupported `leanOptions` / `needs` in {}: lakefile.lean is not plain (scopes, where, open, `;`, notation or metaprogramming)",
-                lean_path.display()
-            );
+        let has_opt_tok = tokens_per_line.iter().any(|l| l.iter().any(|t| matches!(*t, "leanOptions" | "moreLeanArgs" | "weakLeanArgs")));
+        if has_opt_tok || (tokens_per_line.iter().any(|l| l.contains(&"needs")) && (is_root_pkg || !lakefile_is_plain_with_policy(&clean, is_root_pkg))) {
+            anyhow::bail!("Unsupported `leanOptions` / `needs` in {}: lakefile.lean is not plain (scopes, where, open, `;`, notation or metaprogramming)", lean_path.display());
         }
     }
-    // 1. Fail-closed scan for dynamic metaprogramming or script hooks. A dependency's
-    //    `post_update`/`script` hooks and `def`/`target`/`extern_lib` recipe bodies never run when
-    //    reusing or checking declarative Lean modules, so processes their bodies spawn only matter
-    //    for the root (`extern_lib` static archives and `needs` on custom `target`s are gated
-    //    separately); anything else marks the dependency unbuildable.
-    let mut pkg_unsupported: Option<String> = None;
-    let mut in_hook_body = false;
+    let (mut pkg_unsupported, mut in_hook_body) = (None, false);
     for (idx, line) in clean.lines().enumerate() {
-        let ln = idx + 1;
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        let is_hook = |w: &str| matches!(w, "script " | "lean_script " | "post_update");
+        let (ln, t) = (idx + 1, line.trim());
+        if t.is_empty() { continue; }
         if !line.starts_with(char::is_whitespace) {
-            in_hook_body = [
-                "script ",
-                "lean_script ",
-                "post_update",
-                "extern_lib ",
-                "target ",
-                "def ",
-                "nonrec def ",
-            ]
-            .iter()
-            .any(|h| t.starts_with(h));
+            in_hook_body = ["script ", "lean_script ", "post_update", "extern_lib ", "target ", "def ", "nonrec def "].iter().any(|h| t.starts_with(h));
         }
-        for forbidden in [
-            "meta if ",
-            "meta if(",
-            "run_cmd",
-            "run_elab",
-            "run_meta",
-            "#eval",
-            "elab ",
-            "elab_rules",
-            "macro ",
-            "macro_rules",
-            "script ",
-            "lean_script ",
-            "post_update",
-            "IO.Process",
-            "System.Process",
-        ] {
-            // `input_file` / `input_dir` / `needs :=` are declarative file inputs this parser
-            // reads (into `pkg.inputs` / `lib.needs`) and folds into every cache key, so they are
-            // no longer refused here; a `needs` naming no such target still fails closed below.
-            let in_hook_ok = is_hook(forbidden)
-                || (in_hook_body && matches!(forbidden, "IO.Process" | "System.Process"));
-            if !is_root_pkg && in_hook_ok {
-                continue;
-            }
-            if t.starts_with(forbidden) || t.contains(&format!(" {}", forbidden)) {
-                unsupported_lake_field(
-                    &mut pkg_unsupported,
-                    is_root_pkg,
-                    format!(
-                        "Unsupported dynamic Lake construct `{}` in {} at line {}",
-                        forbidden.trim(),
-                        lean_path.display(),
-                        ln
-                    ),
-                )?;
+        for forbidden in ["meta if ", "meta if(", "run_cmd", "run_elab", "run_meta", "#eval", "elab ", "elab_rules", "macro ", "macro_rules", "script ", "lean_script ", "post_update", "IO.Process", "System.Process"] {
+            if !is_root_pkg && (matches!(forbidden, "script " | "lean_script " | "post_update") || (in_hook_body && matches!(forbidden, "IO.Process" | "System.Process"))) { continue; }
+            if t.starts_with(forbidden) || t.contains(&format!(" {forbidden}")) {
+                unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, format!("Unsupported dynamic Lake construct `{}` in {} at line {ln}", forbidden.trim(), lean_path.display()))?;
             }
         }
     }
-    // 2. Lean commands may share a line or start at any column, so a command hidden after a
-    //    declaration's keyword or inside a body the reader skips (helpers, hooks, `require`,
-    //    field values) would configure Lake behind the parser's back.
-    for (idx, (line, toks)) in clean.lines().zip(lean_tokens_by_line(&clean)).enumerate() {
-        let mut cmds = toks.iter().filter(|t| is_lean_command_token(t));
-        let hidden = if line.starts_with(char::is_whitespace) {
-            cmds.next()
-        } else {
-            // A column-0 line may start one command (after an attribute and modifiers); a
-            // command anywhere else on it (e.g. after a helper term's closing `]`) is hidden.
-            let lead = line.trim_start();
-            let lead = match lead.strip_prefix("@[") {
-                Some(rest) => rest.find(']').map_or("", |e| rest[e + 1..].trim_start()),
-                None => lead,
-            };
-            let lead_word = lead
-                .split_whitespace()
-                .find(|w| {
-                    !matches!(
-                        *w,
-                        "private" | "protected" | "noncomputable" | "partial" | "unsafe" | "nonrec"
-                    )
-                })
-                .unwrap_or("");
-            let first = cmds.next();
-            cmds.next().or(first.filter(|c| **c != lead_word))
-        };
-        if let Some(cmd) = hidden {
-            unsupported_lake_field(
-                &mut pkg_unsupported,
-                is_root_pkg,
-                format!(
-                    "Unsupported embedded command `{}` in {} at line {}",
-                    cmd,
-                    lean_path.display(),
-                    idx + 1
-                ),
-            )?;
-        }
-    }
-    let default_pkg_name = pkg_root
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "lean-pkg".to_string());
+    let default_pkg_name = pkg_root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-pkg".to_string());
     let mut pkg = PackageConfig {
-        base_name: default_pkg_name.clone(),
-        name: default_pkg_name,
-        pkg_root: pkg_root.to_path_buf(),
-        config_file_kind: "lean".to_string(),
-        src_dir: PathBuf::new(),
-        build_dir: PathBuf::from(".lake/build"),
-        bin_dir: PathBuf::from("bin"),
-        lean_lib_dir: PathBuf::from("lib/lean"),
-        native_lib_dir: PathBuf::from("lib"),
-        ir_dir: PathBuf::from("ir"),
-        packages_dir: PathBuf::from(".lake/packages"),
-        more_lean_args: Vec::new(),
-        weak_lean_args: Vec::new(),
-        lean_options: BTreeMap::new(),
-        precompile_modules: false,
-        platform_independent: None,
-        default_targets: Vec::new(),
-        libs: Vec::new(),
-        exes: Vec::new(),
-        extern_libs: Vec::new(),
-        custom_targets: Vec::new(),
-        inputs: Vec::new(),
-        config_digest: String::new(),
-        pre_recipe_config_digest: String::new(),
-        unsupported: pkg_unsupported,
-        native_unsupported: None,
-        link_unsupported: None,
+        base_name: default_pkg_name.clone(), name: default_pkg_name, pkg_root: pkg_root.to_path_buf(), config_file_kind: "lean".to_string(),
+        src_dir: PathBuf::new(), build_dir: PathBuf::from(".lake/build"), bin_dir: PathBuf::from("bin"), lean_lib_dir: PathBuf::from("lib/lean"),
+        native_lib_dir: PathBuf::from("lib"), ir_dir: PathBuf::from("ir"), packages_dir: PathBuf::from(".lake/packages"),
+        more_lean_args: Vec::new(), weak_lean_args: Vec::new(), lean_options: BTreeMap::new(), precompile_modules: false, platform_independent: None,
+        default_targets: Vec::new(), libs: Vec::new(), exes: Vec::new(), extern_libs: Vec::new(), custom_targets: Vec::new(), inputs: Vec::new(),
+        config_digest: String::new(), pre_recipe_config_digest: String::new(),
+        output_ownership_known: pkg_unsupported.is_none() && !tokens_per_line.iter().any(|l| l.contains(&";")),
+        unsupported: pkg_unsupported, native_unsupported: None, link_unsupported: None,
     };
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum DeclBlock {
-        None,
-        Package { braced: bool },
-        Require,
-        LeanLib { idx: usize, braced: bool },
-        LeanExe { idx: usize, braced: bool },
-        Input(usize),
-        CustomDoBlock,
-    }
-    impl FromDeclBlock for DeclBlock {
-        fn none() -> Self {
-            Self::None
-        }
-        fn package(braced: bool) -> Self {
-            Self::Package { braced }
-        }
-        fn require() -> Self {
-            Self::Require
-        }
-        fn lean_lib(idx: usize, braced: bool) -> Self {
-            Self::LeanLib { idx, braced }
-        }
-        fn lean_exe(idx: usize, braced: bool) -> Self {
-            Self::LeanExe { idx, braced }
-        }
-        fn input(idx: usize) -> Self {
-            Self::Input(idx)
-        }
-        fn custom_do() -> Self {
-            Self::CustomDoBlock
-        }
-    }
-    let mut current_block = DeclBlock::None;
-    let mut pending_default_target = false;
-    let mut empty_roots: BTreeSet<usize> = BTreeSet::new();
+    let check_embedded_cmd = |raw_l: &str, l_idx: usize, dsl: bool, pkg: &mut PackageConfig| -> Result<()> {
+        let Some(toks) = tokens_per_line.get(l_idx).map(Vec::as_slice) else { return Ok(()) };
+        let hidden = if raw_l.starts_with(char::is_whitespace) { toks.iter().copied().find(|t| is_active_lean_cmd(t, dsl)) } else {
+            let mut lead = raw_l.trim_start();
+            while let Some((r, _, _)) = strip_lake_target_attr_block(lead) { lead = r.trim_start(); }
+            let lw = lead.split_whitespace().find(|w| !matches!(*w, "private" | "protected" | "public" | "noncomputable" | "partial" | "unsafe" | "nonrec")).unwrap_or("");
+            let mut cmds = toks.iter().copied().filter(|t| is_active_lean_cmd(t, dsl));
+            let first = cmds.next(); cmds.next().or(first.filter(|c| *c != lw))
+        };
+        if let Some(cmd) = hidden { reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported embedded command `{cmd}` in {} at line {}", lean_path.display(), l_idx + 1))?; }
+        Ok(())
+    };
+    let (mut package_count, mut named_package, mut block_col, mut in_attr_prefix) = (0usize, false, 0usize, false);
+    let (mut scope, mut current_block, mut pending_default_target, mut empty_roots) = (ScopeTracker::new(), DeclBlock::None, false, BTreeSet::new());
     // Lake keeps only the last assignment of a repeated field; fail closed instead.
     let mut block_keys: BTreeSet<String> = BTreeSet::new();
     let lines: Vec<&str> = clean.lines().collect();
@@ -6029,9 +5551,52 @@ pub(super) fn parse_lakefile_lean_inner(
     while i < lines.len() {
         let line_no = i + 1;
         let raw_line = lines[i];
-        let trimmed = raw_line.trim();
-        let indent = raw_line.len() - raw_line.trim_start().len();
+        let (mut trimmed, indent) = (raw_line.trim(), raw_line.len() - raw_line.trim_start().len());
         i += 1;
+        if !trimmed.is_empty() && indent == 0 {
+            let has_semi = tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";"));
+            if !has_semi { if let DeclBlock::Custom(ref mut body) = current_block { if body.advance_col0_continuation(trimmed) { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; continue; } } }
+            if matches!(&current_block, DeclBlock::Require(r) if !r.is_complete()) || matches!(&current_block, DeclBlock::Custom(b) if !b.is_complete()) {
+                reject_pkg_decl(&mut pkg, is_root_pkg, format!("Incomplete Lake declaration in {} before line {line_no}", lean_path.display()))?;
+            }
+            let is_braced = matches!(current_block, DeclBlock::Package { braced: true } | DeclBlock::LeanLib { braced: true, .. } | DeclBlock::LeanExe { braced: true, .. });
+            if is_braced && trimmed == "}" { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; current_block = DeclBlock::None; block_keys.clear(); continue; }
+            anyhow::ensure!(!is_braced, "Unclosed braced Lake declaration before `{trimmed}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
+            if matches!(current_block, DeclBlock::Package { .. } | DeclBlock::LeanLib { .. } | DeclBlock::LeanExe { .. } | DeclBlock::Input(_)) && (trimmed.starts_with("++") || trimmed.starts_with("|>") || trimmed.starts_with([']', ')', '}', '⟩'])) {
+                anyhow::bail!("Unsupported column-0 continuation `{trimmed}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
+            }
+            let lead_in = trimmed == "in" || trimmed.starts_with("in ") || trimmed.starts_with("in\t");
+            if !in_attr_prefix && !lead_in { scope.on_new_top_cmd(); }
+            let prev_dsl = scope.dsl_open();
+            if has_semi {
+                check_embedded_cmd(raw_line, line_no - 1, prev_dsl, &mut pkg)?;
+                (in_attr_prefix, pending_default_target) = (false, false); scope.on_semicolon_line(trimmed);
+                reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported `;` in `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+                current_block = DeclBlock::Unknown; continue;
+            }
+            let mut peek = trimmed;
+            if lead_in {
+                if in_attr_prefix || !scope.on_leading_in() { pending_default_target = false; reject_pkg_decl(&mut pkg, is_root_pkg, format!("Invalid `in` `{trimmed}` in {} at line {line_no}", lean_path.display()))?; }
+                in_attr_prefix = false;
+                check_embedded_cmd(raw_line, line_no - 1, prev_dsl || scope.dsl_open(), &mut pkg)?;
+                peek = peek[2..].trim_start(); if peek.is_empty() { current_block = DeclBlock::None; continue; }
+            }
+            while let Some((decl, rem)) = split_open_in(peek) {
+                in_attr_prefix = false;
+                if !scope.on_open_in(decl) { reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported lakefile open `{trimmed}` in {} at line {line_no}", lean_path.display()))?; }
+                peek = rem;
+            }
+            if peek != trimmed && peek.is_empty() { check_embedded_cmd(raw_line, line_no - 1, prev_dsl || scope.dsl_open(), &mut pkg)?; current_block = DeclBlock::None; continue; }
+            let mut after_attr = peek;
+            while let Some((r, _, _)) = strip_lake_target_attr_block(after_attr) { after_attr = r.trim(); }
+            if !scope.dsl_open() && ((after_attr != peek && after_attr.is_empty()) || is_lake_dsl_scoped_cmd(first_kw_token(after_attr))) {
+                check_embedded_cmd(raw_line, line_no - 1, false, &mut pkg)?;
+                reject_pkg_decl(&mut pkg, is_root_pkg, format!("Out-of-scope Lake DSL command `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+                (in_attr_prefix, pending_default_target, current_block) = (false, false, DeclBlock::Unknown); continue;
+            }
+            check_embedded_cmd(raw_line, line_no - 1, prev_dsl || scope.dsl_open(), &mut pkg)?;
+            if peek != trimmed { trimmed = peek; }
+        }
         if trimmed.is_empty() {
             continue;
         }
@@ -6041,567 +5606,193 @@ pub(super) fn parse_lakefile_lean_inner(
                 | DeclBlock::LeanLib { braced: true, .. }
                 | DeclBlock::LeanExe { braced: true, .. }
         );
-        if braced && trimmed == "}" {
-            current_block = DeclBlock::None;
-            block_keys.clear();
-            continue;
-        }
-        // A target declared on an indented line would be skipped below; Lake reads it.
-        if indent > 0
-            && trimmed.split_whitespace().next().is_some_and(|w| {
-                matches!(
-                    w,
-                    "package"
-                        | "lean_lib"
-                        | "lean_exe"
-                        | "input_file"
-                        | "input_dir"
-                        | "target"
-                        | "extern_lib"
-                        | "require"
-                )
-            })
-        {
-            anyhow::bail!(
-                "Unsupported indented declaration `{}` in {} at line {}: fail-closed static Lake config gate",
-                trimmed,
-                lean_path.display(),
-                line_no
-            );
-        }
-        if indent == 0 && braced {
-            anyhow::bail!(
-                "Unclosed braced Lake declaration before `{}` in {} at line {}: fail-closed static Lake config gate",
-                trimmed,
-                lean_path.display(),
-                line_no
-            );
-        }
-        // Lake continues a field's expression on a column-0 `++` or closing-bracket line; the
-        // field reader above stops at column 0, so such a line fails closed.
-        if indent == 0
-            && matches!(
-                current_block,
-                DeclBlock::Package { .. }
-                    | DeclBlock::LeanLib { .. }
-                    | DeclBlock::LeanExe { .. }
-                    | DeclBlock::Input(_)
-            )
-            && (trimmed.starts_with("++")
-                || trimmed.starts_with("|>")
-                || trimmed.starts_with([']', ')', '}', '⟩']))
-        {
-            anyhow::bail!(
-                "Unsupported column-0 continuation `{}` in {} at line {}: fail-closed static Lake config gate",
-                trimmed,
-                lean_path.display(),
-                line_no
-            );
+        if braced && trimmed == "}" { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; current_block = DeclBlock::None; block_keys.clear(); continue; }
+        if indent > 0 { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; }
+        if indent > 0 && tokens_per_line.get(line_no - 1).and_then(|l| l.first().copied()).or_else(|| trimmed.split_whitespace().next()).is_some_and(|w| (scope.dsl_open() && is_lake_dsl_scoped_cmd(w) && !matches!(w, "post_update" | "module_facet" | "package_facet" | "library_facet" | "script" | "lean_script")) || matches!(w, "private" | "protected" | "public" | "noncomputable" | "partial" | "nonrec")) {
+            anyhow::bail!("Unsupported indented declaration `{trimmed}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
         }
         if indent == 0 {
             block_keys.clear();
-            // A helper's term (e.g. Mathlib's `abbrev ... := #[` ... `]`) continues on a
-            // column-0 closing-bracket or `++` line; no command starts that way.
-            if current_block == DeclBlock::CustomDoBlock
-                && (trimmed.starts_with("++")
-                    || trimmed.starts_with("|>")
-                    || trimmed.starts_with([']', ')', '}', '⟩']))
-            {
-                continue;
-            }
-            // `@[test_driver]` / `@[lint_driver]` mark a target like `@[default_target]` does,
-            // without making it a default target.
             let mut after = trimmed;
-            while let Some((rest, is_default, _)) = strip_lake_target_attr_block(after) {
-                pending_default_target |= is_default;
-                after = rest.trim();
-            }
-            if after != trimmed {
-                if after.is_empty() {
-                    continue;
-                }
-                // Handle inline `@[default_target] lean_lib ...`
-                process_top_level_lake_decl(
-                    after,
-                    line_no,
-                    lean_path,
-                    is_root_pkg,
-                    &mut pkg,
-                    &mut current_block,
-                    &mut pending_default_target,
-                )?;
-                continue;
-            }
-            process_top_level_lake_decl(
-                trimmed,
-                line_no,
-                lean_path,
-                is_root_pkg,
-                &mut pkg,
-                &mut current_block,
-                &mut pending_default_target,
-            )?;
+            while let Some((rest, is_default, _)) = strip_lake_target_attr_block(after) { pending_default_target |= is_default; after = rest.trim(); }
+            if after.is_empty() { in_attr_prefix = true; current_block = DeclBlock::None; continue; }
+            in_attr_prefix = false; scope.begin_cmd(after); let dsl = scope.dsl_open();
+            process_top_level_lake_decl(after, char_col(raw_line.trim_end()) - char_col(after), line_no, lean_path, is_root_pkg, dsl, &mut scope, &mut pkg, &mut current_block, &mut pending_default_target, &mut package_count, &mut named_package)?;
             continue;
         }
-        // Indented line inside a declaration block
+        let indent = lead_ws_cols(raw_line);
         match current_block {
-            DeclBlock::None | DeclBlock::Require | DeclBlock::CustomDoBlock => continue,
-            DeclBlock::Package { .. }
-            | DeclBlock::LeanLib { .. }
-            | DeclBlock::LeanExe { .. }
-            | DeclBlock::Input(_) => {
-                if tokens_per_line
-                    .get(line_no - 1)
-                    .is_some_and(|l| l.contains(&";"))
-                {
-                    anyhow::bail!(
-                        "Unsupported Lean syntax in {}: `;` inside declaration block at line {}: fail-closed static Lake config gate",
-                        lean_path.display(),
-                        line_no
-                    );
+            DeclBlock::Unknown => { pkg.output_ownership_known = false; let _ = scope.on_scope_cmd(trimmed); continue; }
+            DeclBlock::None => {
+                if trimmed == "in" || trimmed.starts_with("in ") || trimmed.starts_with("in\t") { let _ = scope.on_leading_in(); } else { scope.on_new_top_cmd(); let _ = scope.on_scope_cmd(trimmed); }
+                reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported indented declaration `{trimmed}` in {} at line {line_no}", lean_path.display()))?; continue;
+            }
+            DeclBlock::Require(ref mut phase) => {
+                if tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";")) || !phase.advance(trimmed, indent, indent) {
+                    let _ = scope.on_scope_cmd(trimmed);
+                    reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported indented statement `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+                    current_block = DeclBlock::Unknown;
                 }
+                continue;
+            }
+            DeclBlock::Custom(ref mut body) => {
+                if tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";")) || !body.advance_indented(trimmed, indent) {
+                    let _ = scope.on_scope_cmd(trimmed);
+                    reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported indented declaration `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+                    current_block = DeclBlock::Unknown;
+                }
+                continue;
+            }
+            DeclBlock::Package { .. } | DeclBlock::LeanLib { .. } | DeclBlock::LeanExe { .. } | DeclBlock::Input(_) => {
+                let dsl = scope.dsl_open();
+                if block_keys.is_empty() { block_col = indent; } else if indent != block_col {
+                    let _ = scope.on_scope_cmd(trimmed);
+                    reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
+                    current_block = DeclBlock::Unknown; continue;
+                }
+                anyhow::ensure!(!tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";")), "Unsupported Lean syntax in {}: `;` inside declaration block at line {line_no}: fail-closed static Lake config gate", lean_path.display());
                 let Some((k_raw, v_start)) = trimmed.split_once(":=") else {
-                    let slot = match current_block {
-                        DeclBlock::LeanLib { idx, .. } => &mut pkg.libs[idx].unsupported,
-                        DeclBlock::LeanExe { idx, .. } => &mut pkg.exes[idx].unsupported,
-                        _ => &mut pkg.unsupported,
-                    };
-                    unsupported_lake_field(
-                        slot,
-                        is_root_pkg,
-                        format!(
-                            "Unsupported statement `{}` inside declaration block in {} at line {}",
-                            trimmed,
-                            lean_path.display(),
-                            line_no
-                        ),
-                    )?;
+                    let _ = scope.on_scope_cmd(trimmed);
+                    let slot = match &current_block { &DeclBlock::LeanLib { idx, .. } => &mut pkg.libs[idx].unsupported, &DeclBlock::LeanExe { idx, .. } => &mut pkg.exes[idx].unsupported, _ => &mut pkg.unsupported };
+                    pkg.output_ownership_known = false;
+                    unsupported_lake_field(slot, is_root_pkg, format!("Unsupported statement `{trimmed}` inside declaration block in {} at line {line_no}", lean_path.display()))?;
                     continue;
                 };
                 let key = k_raw.trim();
-                // `toLeanConfig := { ... }` / `toLeanConfig.leanOptions := ...` set the same
-                // options through the parent structure; never skip them silently.
-                if key.starts_with("to") && key[2..].starts_with(|c: char| c.is_ascii_uppercase())
-                    || key.contains('.')
-                {
-                    anyhow::bail!(
-                        "Unsupported field `{}` in {} at line {}: fail-closed static Lake config gate",
-                        key,
-                        lean_path.display(),
-                        line_no
-                    );
-                }
-                if !block_keys.insert(key.to_string()) {
-                    anyhow::bail!(
-                        "Duplicate field `{}` in {} at line {}: fail-closed static Lake config gate",
-                        key,
-                        lean_path.display(),
-                        line_no
-                    );
-                }
+                anyhow::ensure!(!((key.starts_with("to") && key[2..].starts_with(|c: char| c.is_ascii_uppercase())) || key.contains('.')), "Unsupported field `{key}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
+                anyhow::ensure!(block_keys.insert(key.to_string()), "Duplicate field `{key}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
                 let mut val_accum = v_start.trim().to_string();
-                // A field's expression continues while it is empty or has open brackets, on
-                // deeper-indented lines (fields of a `where` block share one column), and on
-                // same-column lines that start with `++` or a closing bracket.
-                let open_depth = |v: &str| lean_scan(v, "").map_or(1, |(_, d)| d);
+                let Some(mut field_es) = ExprState::from_rhs(v_start, indent + char_col(k_raw) + 2, indent, indent, false, dsl) else {
+                    reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported field value `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+                    continue;
+                };
                 loop {
-                    let needs_more = val_accum.is_empty() || open_depth(&val_accum) > 0;
-                    let next = lines[i..].iter().position(|l| !l.trim().is_empty());
-                    let Some(off) = next else {
-                        if needs_more {
-                            anyhow::bail!(
-                                "Unclosed array expression for `{}` in {} starting at line {}",
-                                key,
-                                lean_path.display(),
-                                line_no
-                            );
-                        }
+                    let complete = field_es.as_ref().is_some_and(|e| e.is_complete());
+                    let open_delim = field_es.as_ref().is_some_and(|e| expr_state(&e.acc).is_none_or(|(d, s)| d > 0 || s));
+                    let Some(off) = lines[i..].iter().position(|l| !l.trim().is_empty()) else {
+                        anyhow::ensure!(complete, "Unclosed array expression for `{}` in {} starting at line {}", key, lean_path.display(), line_no);
                         break;
                     };
-                    let next = lines[i + off];
-                    let next_indent = next.len() - next.trim_start().len();
-                    let next_t = next.trim();
-                    if braced && next_t == "}" && !needs_more {
-                        break;
-                    }
-                    let continues = next_indent > indent
-                        || (next_indent == indent
-                            && (next_t.starts_with("++")
-                                || next_t.starts_with("|>")
-                                || next_t.starts_with([']', ')', '}', '⟩'])));
-                    if !needs_more && !continues {
-                        break;
-                    }
-                    val_accum.push(' ');
-                    val_accum.push_str(next_t);
-                    i += off + 1;
+                    let (next_indent, next_t) = (lead_ws_cols(lines[i + off]), lines[i + off].trim());
+                    if (braced && next_t == "}" && complete) || next_indent == 0 || (next_indent < indent && complete) || (next_indent == indent && complete && !starts_with_cont_op(next_t)) { break; }
+                    check_embedded_cmd(lines[i + off], i + off, dsl, &mut pkg)?;
+                    anyhow::ensure!(!tokens_per_line.get(i + off).is_some_and(|l| l.contains(&";")), "Unsupported Lean syntax in {}: `;` inside declaration block at line {}: fail-closed static Lake config gate", lean_path.display(), i + off + 1);
+                    let ok = match field_es {
+                        None => next_indent > indent && ExprState::from_rhs(next_t, next_indent, indent, indent, false, dsl).flatten().map(|es| field_es = Some(es)).is_some(),
+                        Some(ref mut es) => (if open_delim || starts_with_cont_op(next_t) { next_indent >= indent } else { next_indent > indent }) && es.advance_indented(next_t, next_indent),
+                    };
+                    if !ok { reject_pkg_decl(&mut pkg, is_root_pkg, format!("Unsupported indented statement `{next_t}` in {} at line {}", lean_path.display(), i + off + 1))?; i += off + 1; break; }
+                    if !val_accum.is_empty() { val_accum.push(' '); }
+                    val_accum.push_str(next_t); i += off + 1;
                 }
-                // The declaration scanner reads multi-line string interiors as blanks, so a
-                // field whose value uses one (e.g. a string gap) cannot be read faithfully.
+                if !field_es.as_ref().is_some_and(|e| e.is_complete()) && !lines[i..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| lead_ws_cols(l) == 0 && (starts_with_cont_op(l.trim()) || l.trim().starts_with([']', ')', '}', '⟩']))) {
+                    anyhow::bail!("Unclosed array expression for `{}` in {} starting at line {}", key, lean_path.display(), line_no);
+                }
                 if (line_no - 1..i).any(|l| multiline_lines.contains(&l)) {
-                    anyhow::bail!(
-                        "Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate",
-                        key,
-                        lean_path.display(),
-                        line_no
-                    );
+                    anyhow::bail!("Unsupported multi-line string in field `{}` in {} at line {}: fail-closed static Lake config gate", key, lean_path.display(), line_no);
                 }
                 let location = || format!("{} at line {}", lean_path.display(), line_no);
-                match current_block {
+                let check_other = |own: &mut bool, u: &mut Option<String>, nu: &mut Option<String>, lu: &mut Option<String>, sc: LakeScope, k: &str, v: &str| -> Result<()> {
+                    let (cw, lw) = classify_native_unsupported_field(sc, k, v, &location);
+                    if let Some(w) = cw { nu.get_or_insert(w); }
+                    if let Some(w) = lw { lu.get_or_insert(w); }
+                    check_lake_field(own, u, is_root_pkg, sc, k, v, &location)
+                };
+                let resolve_needs = |kind_lbl: &str, t_name: &str, u: &mut Option<String>, inputs: &[InputTargetConfig], custom_tgts: &[String], decl_tgts: &[String], v: &str| -> Result<(Vec<String>, Vec<String>)> {
+                    let needs = parse_lean_bare_name_array_expr(v, key)?;
+                    let (mut in_needs, mut cust_needs) = (Vec::with_capacity(needs.len()), Vec::new());
+                    for n in needs {
+                        if inputs.iter().any(|inp| inp.name == n) {
+                            in_needs.push(n);
+                        } else if !is_root_pkg && decl_tgts.iter().any(|t| *t == n) {
+                            let kind = if custom_tgts.contains(&n) { "custom target" } else { "sibling target" };
+                            cust_needs.push(n.clone());
+                            unsupported_lake_field(u, is_root_pkg, format!("Unsupported `needs` {kind} `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}", lean_path.display()))?;
+                        } else {
+                            if is_root_pkg { let _ = c_abi::verify_static_lake_config(true, true, false, false); }
+                            anyhow::bail!("Unsupported `needs` entry `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no} (not a previously declared `input_file` / `input_dir` of the package): fail-closed static Lake config gate", lean_path.display());
+                        }
+                    }
+                    Ok((in_needs, cust_needs))
+                };
+                match &current_block {
                     DeclBlock::Package { .. } => match key {
                         "binDir" => pkg.bin_dir = parse_lean_path_literal(key, &val_accum)?,
-                        "nativeLibDir" => {
-                            pkg.native_lib_dir = parse_lean_path_literal(key, &val_accum)?
-                        }
+                        "nativeLibDir" => pkg.native_lib_dir = parse_lean_path_literal(key, &val_accum)?,
                         "srcDir" => pkg.src_dir = parse_lean_path_literal(key, &val_accum)?,
                         "buildDir" => pkg.build_dir = parse_lean_path_literal(key, &val_accum)?,
-                        "leanLibDir" => {
-                            pkg.lean_lib_dir = parse_lean_path_literal(key, &val_accum)?
-                        }
+                        "leanLibDir" => pkg.lean_lib_dir = parse_lean_path_literal(key, &val_accum)?,
                         "irDir" => pkg.ir_dir = parse_lean_path_literal(key, &val_accum)?,
-                        "packagesDir" => {
-                            pkg.packages_dir = parse_lean_path_literal(key, &val_accum)?
-                        }
-                        "defaultTargets" => {
-                            pkg.default_targets = parse_lean_ident_array_expr(&val_accum)?;
-                        }
-                        "moreLeanArgs" => {
-                            pkg.more_lean_args = parse_lean_string_array_expr(&val_accum)?;
-                        }
-                        "weakLeanArgs" => {
-                            pkg.weak_lean_args = parse_lean_string_array_expr(&val_accum)?;
-                        }
-                        "precompileModules" => {
-                            pkg.precompile_modules = lake_precompile(key, &val_accum, &location)?;
-                        }
-                        "platformIndependent" => {
-                            pkg.platform_independent =
-                                parse_lean_option_bool(&val_accum, &location)?;
-                        }
-                        "leanOptions" => {
-                            pkg.lean_options.extend(resolve_lean_options_expr(
-                                &val_accum,
-                                &lean_option_bindings,
-                                line_no,
-                            )?);
-                        }
-                        other => {
-                            let (c_why, l_why) = classify_native_unsupported_field(
-                                LakeScope::Package,
-                                other,
-                                &val_accum,
-                                &location,
-                            );
-                            if let Some(nwhy) = c_why {
-                                pkg.native_unsupported.get_or_insert(nwhy);
-                            }
-                            if let Some(lwhy) = l_why {
-                                pkg.link_unsupported.get_or_insert(lwhy);
-                            }
-                            check_lake_field(
-                                &mut pkg.unsupported,
-                                is_root_pkg,
-                                LakeScope::Package,
-                                other,
-                                &val_accum,
-                                location,
-                            )?;
-                        }
+                        "packagesDir" => pkg.packages_dir = parse_lean_path_literal(key, &val_accum)?,
+                        "defaultTargets" => pkg.default_targets = parse_lean_ident_array_expr(&val_accum)?,
+                        "moreLeanArgs" => pkg.more_lean_args = parse_lean_string_array_expr(&val_accum)?,
+                        "weakLeanArgs" => pkg.weak_lean_args = parse_lean_string_array_expr(&val_accum)?,
+                        "precompileModules" => pkg.precompile_modules = lake_precompile(key, &val_accum, &location)?,
+                        "platformIndependent" => pkg.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
+                        "leanOptions" => pkg.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
+                        other => check_other(&mut pkg.output_ownership_known, &mut pkg.unsupported, &mut pkg.native_unsupported, &mut pkg.link_unsupported, LakeScope::Package, other, &val_accum)?,
                     },
-                    DeclBlock::LeanLib { idx: lib_idx, .. } => {
-                        let declared_targets = if !is_root_pkg && key == "needs" {
-                            dep_declared_target_names(&pkg)
-                        } else {
-                            Vec::new()
-                        };
+                    &DeclBlock::LeanLib { idx: lib_idx, .. } => {
+                        let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
-                            "srcDir" => {
-                                lib.src_dir = Some(parse_lean_path_literal(key, &val_accum)?)
-                            }
+                            "srcDir" => lib.src_dir = Some(parse_lean_path_literal(key, &val_accum)?),
                             "roots" => {
                                 lib.roots = parse_lean_ident_array_expr(&val_accum)?;
-                                if lib.roots.is_empty() {
-                                    empty_roots.insert(lib_idx);
-                                }
+                                if lib.roots.is_empty() { empty_roots.insert(lib_idx); }
                             }
-                            "globs" => {
-                                lib.globs = nonempty(parse_lean_globs_expr(&val_accum)?, "globs")?
-                            }
-                            "moreLeanArgs" => {
-                                lib.more_lean_args = parse_lean_string_array_expr(&val_accum)?;
-                            }
-                            "weakLeanArgs" => {
-                                lib.weak_lean_args = parse_lean_string_array_expr(&val_accum)?;
-                            }
-                            "precompileModules" => {
-                                lib.precompile_modules =
-                                    Some(lake_precompile(key, &val_accum, &location)?);
-                            }
-                            "platformIndependent" => {
-                                lib.platform_independent =
-                                    parse_lean_option_bool(&val_accum, &location)?;
-                            }
-                            "precompileLibrary" => {
-                                lake_precompile(key, &val_accum, &location)?;
-                            }
-                            "leanOptions" => {
-                                lib.lean_options.extend(resolve_lean_options_expr(
-                                    &val_accum,
-                                    &lean_option_bindings,
-                                    line_no,
-                                )?);
-                            }
-                            "needs" => {
-                                let needs = parse_lean_bare_name_array_expr(&val_accum, key)?;
-                                let mut input_needs = Vec::with_capacity(needs.len());
-                                let mut custom_needs = Vec::new();
-                                for n in needs {
-                                    if pkg.inputs.iter().any(|i| i.name == n) {
-                                        input_needs.push(n);
-                                    } else if !is_root_pkg
-                                        && declared_targets.iter().any(|t| *t == n)
-                                    {
-                                        custom_needs.push(n.clone());
-                                        unsupported_lake_field(
-                                            &mut lib.unsupported,
-                                            is_root_pkg,
-                                            format!(
-                                                "Unsupported `needs` {} `{}` on library `{}` in {} at line {}",
-                                                if pkg.custom_targets.contains(&n) {
-                                                    "custom target"
-                                                } else {
-                                                    "sibling target"
-                                                },
-                                                n,
-                                                lib.name,
-                                                lean_path.display(),
-                                                line_no
-                                            ),
-                                        )?;
-                                    } else {
-                                        if is_root_pkg {
-                                            let _ = c_abi::verify_static_lake_config(
-                                                true, true, false, false,
-                                            );
-                                        }
-                                        anyhow::bail!(
-                                            "Unsupported `needs` entry `{}` on library `{}` in {} at line {} (not a previously declared `input_file` / `input_dir` of the package): fail-closed static Lake config gate",
-                                            n,
-                                            lib.name,
-                                            lean_path.display(),
-                                            line_no
-                                        );
-                                    }
-                                }
-                                lib.needs = input_needs;
-                                lib.custom_target_needs = custom_needs;
-                            }
+                            "globs" => lib.globs = nonempty(parse_lean_globs_expr(&val_accum)?, "globs")?,
+                            "moreLeanArgs" => lib.more_lean_args = parse_lean_string_array_expr(&val_accum)?,
+                            "weakLeanArgs" => lib.weak_lean_args = parse_lean_string_array_expr(&val_accum)?,
+                            "precompileModules" => lib.precompile_modules = Some(lake_precompile(key, &val_accum, &location)?),
+                            "platformIndependent" => lib.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
+                            "precompileLibrary" => { lake_precompile(key, &val_accum, &location)?; }
+                            "libName" => set_checked_lib_name(lib, &plain_string_literal(val_accum.trim())?, val_accum.trim(), &location)?,
+                            "leanOptions" => lib.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
+                            "needs" => (lib.needs, lib.custom_target_needs) = resolve_needs("library", &lib.name, &mut lib.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?,
                             "defaultFacets" => {
                                 let facets = parse_lean_bare_name_array_expr(&val_accum, key)?;
                                 for f in &facets {
-                                    if !matches!(
-                                        f.as_str(),
-                                        "leanArts"
-                                            | "LeanLib.leanArtsFacet"
-                                            | "olean"
-                                            | "ilean"
-                                            | "c"
-                                            | "static"
-                                            | "LeanLib.staticFacet"
-                                            | "shared"
-                                            | "LeanLib.sharedFacet"
-                                            | "default"
-                                            | "modules"
-                                    ) {
-                                        let _ = c_abi::verify_static_lake_config(
-                                            true, false, false, true,
-                                        );
-                                        unsupported_lake_field(
-                                            &mut lib.unsupported,
-                                            is_root_pkg,
-                                            format!(
-                                                "Unsupported defaultFacet `{}` on library `{}` in {}",
-                                                f,
-                                                lib.name,
-                                                lean_path.display()
-                                            ),
-                                        )?;
+                                    if !matches!(f.as_str(), "leanArts" | "LeanLib.leanArtsFacet" | "olean" | "ilean" | "c" | "static" | "LeanLib.staticFacet" | "shared" | "LeanLib.sharedFacet" | "default" | "modules") {
+                                        let _ = c_abi::verify_static_lake_config(true, false, false, true);
+                                        pkg.output_ownership_known = false;
+                                        unsupported_lake_field(&mut lib.unsupported, is_root_pkg, format!("Unsupported defaultFacet `{f}` on library `{}` in {}", lib.name, lean_path.display()))?;
                                     }
                                 }
                                 lib.default_facets = facets;
                             }
-                            other => {
-                                let (c_why, l_why) = classify_native_unsupported_field(
-                                    LakeScope::Lib,
-                                    other,
-                                    &val_accum,
-                                    &location,
-                                );
-                                if let Some(nwhy) = c_why {
-                                    lib.native_unsupported.get_or_insert(nwhy);
-                                }
-                                if let Some(lwhy) = l_why {
-                                    lib.link_unsupported.get_or_insert(lwhy);
-                                }
-                                check_lake_field(
-                                    &mut lib.unsupported,
-                                    is_root_pkg,
-                                    LakeScope::Lib,
-                                    other,
-                                    &val_accum,
-                                    location,
-                                )?;
-                            }
+                            other => check_other(&mut pkg.output_ownership_known, &mut lib.unsupported, &mut lib.native_unsupported, &mut lib.link_unsupported, LakeScope::Lib, other, &val_accum)?,
                         }
                     }
-                    DeclBlock::LeanExe { idx: exe_idx, .. } => {
-                        let declared_targets = if !is_root_pkg && key == "needs" {
-                            dep_declared_target_names(&pkg)
-                        } else {
-                            Vec::new()
-                        };
+                    &DeclBlock::LeanExe { idx: exe_idx, .. } => {
+                        let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
                         let exe = &mut pkg.exes[exe_idx];
                         match key {
-                            "exeName" => {
-                                let p = parse_lean_path_literal(key, &val_accum)?;
-                                exe.exe_name = Some(p.to_string_lossy().replace('\\', "/"));
-                            }
-                            "srcDir" => {
-                                exe.src_dir = Some(parse_lean_path_literal(key, &val_accum)?)
-                            }
+                            "exeName" => exe.exe_name = Some(parse_lean_path_literal(key, &val_accum)?.to_string_lossy().replace('\\', "/")),
+                            "srcDir" => exe.src_dir = Some(parse_lean_path_literal(key, &val_accum)?),
                             "root" => exe.root = lake_name_literal(&val_accum, "root")?,
-                            "supportInterpreter" => {
-                                exe.support_interpreter = parse_toml_bool(&val_accum)?;
-                            }
-                            "platformIndependent" => {
-                                exe.platform_independent =
-                                    parse_lean_option_bool(&val_accum, &location)?;
-                            }
-                            "moreLeanArgs" => {
-                                exe.more_lean_args = parse_lean_string_array_expr(&val_accum)?;
-                            }
-                            "weakLeanArgs" => {
-                                exe.weak_lean_args = parse_lean_string_array_expr(&val_accum)?;
-                            }
-                            "leanOptions" => {
-                                exe.lean_options.extend(resolve_lean_options_expr(
-                                    &val_accum,
-                                    &lean_option_bindings,
-                                    line_no,
-                                )?);
-                            }
-                            "needs" => {
-                                let needs = parse_lean_bare_name_array_expr(&val_accum, key)?;
-                                let mut input_needs = Vec::with_capacity(needs.len());
-                                let mut custom_needs = Vec::new();
-                                for n in needs {
-                                    if pkg.inputs.iter().any(|i| i.name == n) {
-                                        input_needs.push(n);
-                                    } else if !is_root_pkg
-                                        && declared_targets.iter().any(|t| *t == n)
-                                    {
-                                        custom_needs.push(n.clone());
-                                        unsupported_lake_field(
-                                            &mut exe.unsupported,
-                                            is_root_pkg,
-                                            format!(
-                                                "Unsupported `needs` {} `{}` on executable `{}` in {} at line {}",
-                                                if pkg.custom_targets.contains(&n) {
-                                                    "custom target"
-                                                } else {
-                                                    "sibling target"
-                                                },
-                                                n,
-                                                exe.name,
-                                                lean_path.display(),
-                                                line_no
-                                            ),
-                                        )?;
-                                    } else {
-                                        if is_root_pkg {
-                                            let _ = c_abi::verify_static_lake_config(
-                                                true, true, false, false,
-                                            );
-                                        }
-                                        anyhow::bail!(
-                                            "Unsupported `needs` entry `{}` on executable `{}` in {} at line {} (not a previously declared `input_file` / `input_dir` of the package): fail-closed static Lake config gate",
-                                            n,
-                                            exe.name,
-                                            lean_path.display(),
-                                            line_no
-                                        );
-                                    }
-                                }
-                                exe.needs = input_needs;
-                                exe.custom_target_needs = custom_needs;
-                            }
-                            other => {
-                                let (c_why, l_why) = classify_native_unsupported_field(
-                                    LakeScope::Exe,
-                                    other,
-                                    &val_accum,
-                                    &location,
-                                );
-                                if let Some(nwhy) = c_why {
-                                    exe.native_unsupported.get_or_insert(nwhy);
-                                }
-                                if let Some(lwhy) = l_why {
-                                    exe.link_unsupported.get_or_insert(lwhy);
-                                }
-                                check_lake_field(
-                                    &mut exe.unsupported,
-                                    is_root_pkg,
-                                    LakeScope::Exe,
-                                    other,
-                                    &val_accum,
-                                    location,
-                                )?;
-                            }
+                            "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
+                            "platformIndependent" => exe.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
+                            "moreLeanArgs" => exe.more_lean_args = parse_lean_string_array_expr(&val_accum)?,
+                            "weakLeanArgs" => exe.weak_lean_args = parse_lean_string_array_expr(&val_accum)?,
+                            "leanOptions" => exe.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
+                            "needs" => (exe.needs, exe.custom_target_needs) = resolve_needs("executable", &exe.name, &mut exe.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?,
+                            other => check_other(&mut pkg.output_ownership_known, &mut exe.unsupported, &mut exe.native_unsupported, &mut exe.link_unsupported, LakeScope::Exe, other, &val_accum)?,
                         }
                     }
-                    DeclBlock::Input(input_idx) => {
+                    &DeclBlock::Input(input_idx) => {
                         let input = &mut pkg.inputs[input_idx];
-                        // A `filter` that is not `.extension "<ext>"` keeps every file of the
-                        // directory, so the digest an unrecognised filter produces is always a
-                        // superset -- but a superset is not the same set Lake hashes, and the
-                        // field could equally be one that makes Lake read files this parser never
-                        // selects. So an unknown field and an unrecognised filter take the same
-                        // route as every other dependency field: the root package fails closed
-                        // here, a dependency records `why` and fails closed once its inputs are
-                        // what a key depends on (see `InputTargetConfig::unsupported`).
-                        let ext = (key == "filter" && input.is_dir)
-                            .then(|| lean_extension_filter(&val_accum))
-                            .flatten();
+                        let ext = (key == "filter" && input.is_dir).then(|| lean_extension_filter(&val_accum)).flatten();
                         match key {
                             "path" => {
-                                let bindings_opt = (!is_root_pkg
-                                    && !lean_option_bindings.scoped
-                                    && lakefile_is_plain_with_policy(&clean, false))
-                                .then_some((&lean_option_bindings, line_no));
-                                input.path =
-                                    checked_input_path(&parse_lean_path_literal_with_bindings(
-                                        key,
-                                        &val_accum,
-                                        bindings_opt,
-                                    )?)?
+                                let b_opt = (!is_root_pkg && !lean_option_bindings.scoped && lakefile_is_plain_with_policy(&clean, false)).then_some((&lean_option_bindings, line_no));
+                                input.path = checked_input_path(&parse_lean_path_literal_with_bindings(key, &val_accum, b_opt)?)?;
                             }
                             "text" => input.text = parse_toml_bool(&val_accum)?,
-                            "filter" if ext.is_some() => {
-                                let (single, multi) = ext.unwrap();
-                                input.extension = single;
-                                input.extensions = multi;
-                            }
+                            "filter" if ext.is_some() => (input.extension, input.extensions) = ext.unwrap(),
                             other => {
-                                let why = format!(
-                                    "Unsupported `{}` field `{} := {}` in {} at line {} (only `path`, `text` and `filter := .extension \"<ext>\"`)",
-                                    if input.is_dir { "input_dir" } else { "input_file" },
-                                    other,
-                                    val_accum,
-                                    lean_path.display(),
-                                    line_no
-                                );
-                                unsupported_lake_field(&mut input.unsupported, is_root_pkg, why)?;
+                                pkg.output_ownership_known = false;
+                                unsupported_lake_field(&mut input.unsupported, is_root_pkg, format!("Unsupported `{}` field `{} := {}` in {} at line {} (only `path`, `text` and `filter := .extension \"<ext>\"`)", if input.is_dir { "input_dir" } else { "input_file" }, other, val_accum, lean_path.display(), line_no))?;
                             }
                         }
                     }
@@ -6616,86 +5807,60 @@ pub(super) fn parse_lakefile_lean_inner(
             | DeclBlock::LeanLib { braced: true, .. }
             | DeclBlock::LeanExe { braced: true, .. }
     ) {
-        anyhow::bail!(
-            "Unclosed braced Lake declaration in {}: fail-closed static Lake config gate",
-            lean_path.display()
-        );
+        anyhow::bail!("Unclosed braced Lake declaration in {}: fail-closed static Lake config gate", lean_path.display());
     }
+    if in_attr_prefix || scope.in_pending || pending_default_target || matches!(&current_block, DeclBlock::Require(r) if !r.is_complete()) || matches!(&current_block, DeclBlock::Custom(b) if !b.is_complete()) {
+        reject_pkg_decl(&mut pkg, is_root_pkg, format!("Incomplete Lake declaration in {}", lean_path.display()))?;
+    }
+    let valid_id = |s: &str| !s.is_empty() && s != "where";
+    let all_targets_named = pkg.libs.iter().all(|l| valid_id(&l.name)) && pkg.exes.iter().all(|e| valid_id(&e.name))
+        && pkg.inputs.iter().all(|i| valid_id(&i.name)) && pkg.extern_libs.iter().all(|x| valid_id(&x.name)) && pkg.custom_targets.iter().all(|t| valid_id(t));
+    pkg.output_ownership_known &= package_count == 1 && named_package && all_targets_named && hash_inputs_from_disk;
     check_empty_roots(&pkg, &empty_roots)?;
-    if let Some(inp) = pkg
-        .inputs
-        .iter()
-        .find(|i| lean_option_bindings.value_decls.contains(&i.name))
-    {
-        if is_root_pkg {
-            let _ = c_abi::verify_static_lake_config(true, true, false, false);
-        }
-        anyhow::bail!(
-            "Conflicting `abbrev`/`def` and Lake input target `{}` in {}: fail-closed static Lake config gate",
-            inp.name,
-            lean_path.display()
-        );
+    if let Some(inp) = pkg.inputs.iter().find(|i| lean_option_bindings.value_decls.contains(&i.name)) {
+        if is_root_pkg { let _ = c_abi::verify_static_lake_config(true, true, false, false); }
+        anyhow::bail!("Conflicting `abbrev`/`def` and Lake input target `{}` in {}: fail-closed static Lake config gate", inp.name, lean_path.display());
     }
-    finalize_package_config(
-        &mut pkg,
-        is_root_pkg,
-        lean_path,
-        &raw_hash,
-        &empty_roots,
-        hash_inputs_from_disk,
-    )?;
+    finalize_package_config(&mut pkg, is_root_pkg, lean_path, &raw_hash, &empty_roots, hash_inputs_from_disk)?;
     Ok(pkg)
 }
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum DeclBlock {
+    None, Package { braced: bool }, Require(RequirePhase), LeanLib { idx: usize, braced: bool },
+    LeanExe { idx: usize, braced: bool }, Input(usize), Custom(CustomBody), Unknown,
+}
 #[allow(clippy::too_many_arguments)]
-pub(super) fn process_top_level_lake_decl<T>(
-    trimmed: &str,
-    line_no: usize,
-    lean_path: &Path,
-    is_root_pkg: bool,
-    pkg: &mut PackageConfig,
-    current_block: &mut T,
-    pending_default_target: &mut bool,
-) -> Result<()>
-where
-    T: FromDeclBlock,
-{
-    let is_def = *pending_default_target;
+pub(super) fn process_top_level_lake_decl(
+    trimmed: &str, hdr_col: usize, line_no: usize, lean_path: &Path, is_root_pkg: bool, lake_dsl_open: bool, scope: &mut ScopeTracker,
+    pkg: &mut PackageConfig, current_block: &mut DeclBlock, pending_default_target: &mut bool, package_count: &mut usize, named_package: &mut bool,
+) -> Result<()> {
+    let (is_def, has_block) = (*pending_default_target, |s: &str| s.ends_with('{') || s.split_whitespace().last() == Some("where"));
     *pending_default_target = false;
     if let Some(mods) = trimmed.strip_prefix("import ") {
-        // Another import could bring syntax or elaborators that change what the declarations
-        // read here mean to Lake.
-        if mods.split_whitespace().any(|m| m != "Lake") {
-            unsupported_lake_field(
-                &mut pkg.unsupported,
-                is_root_pkg,
-                format!(
-                    "Unsupported lakefile import `{}` in {} at line {}",
-                    trimmed,
-                    lean_path.display(),
-                    line_no
-                ),
-            )?;
-        }
-        *current_block = T::none();
-        return Ok(());
+        if mods.trim().is_empty() || mods.split_whitespace().any(|m| m != "Lake") { reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported lakefile import `{trimmed}` in {} at line {line_no}", lean_path.display()))?; }
+        *current_block = DeclBlock::None; return Ok(());
     }
-    if trimmed.starts_with("open ") {
-        *current_block = T::none();
-        return Ok(());
+    if let Some(rest) = trimmed.strip_prefix("open ") {
+        if !scope.apply_open_cmd(rest) { reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported lakefile open `{trimmed}` in {} at line {line_no}", lean_path.display()))?; }
+        *current_block = DeclBlock::None; return Ok(());
     }
-    // Lake also accepts `{ field := ... }` and `:=` after a target name; only `where` blocks are
-    // parsed here, so anything else after the name fails closed.
+    if scope.on_scope_cmd(trimmed).is_some() {
+        reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported top-level declaration `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+        *current_block = DeclBlock::None; return Ok(());
+    }
+    if !lake_dsl_open && is_lake_dsl_scoped_cmd(first_kw_token(trimmed)) {
+        reject_pkg_decl(pkg, is_root_pkg, format!("Out-of-scope Lake DSL command `{trimmed}` in {} at line {line_no}", lean_path.display()))?;
+        *current_block = DeclBlock::Unknown; return Ok(());
+    }
     for kw in ["package", "lean_lib", "lean_exe", "input_file", "input_dir"] {
-        let Some(rest) = trimmed.strip_prefix(kw) else {
-            continue;
-        };
-        if rest.starts_with(|c: char| is_lean_id_rest(c) || c == '.') {
-            continue; // a longer word such as `packageFoo`
-        }
+        let Some(rest) = trimmed.strip_prefix(kw) else { continue };
+        if rest.starts_with(|c: char| is_lean_id_rest(c) || c == '.') { continue; }
+        if rest.starts_with(char::is_whitespace) && rest.split_whitespace().eq(["where"]) { break; }
         {
             let mut words = rest.split_whitespace();
             let name_ok = rest.starts_with(char::is_whitespace)
                 && words.next().is_some_and(|n| {
+                    if n == "where" { return false; }
                     // `«name»` or Lake's `"name"` (`lake init` emits `package "demo" where`).
                     let n = n
                         .strip_prefix('"')
@@ -6717,27 +5882,22 @@ where
                 || (!is_root_pkg
                     && matches!(kw, "package" | "lean_lib" | "lean_exe")
                     && tail == (Some("{"), None));
-            if !name_ok || !tail_ok {
-                anyhow::bail!(
-                    "Unsupported `{}` header `{}` in {} at line {}: fail-closed static Lake config gate",
-                    kw.trim(),
-                    trimmed,
-                    lean_path.display(),
-                    line_no
-                );
-            }
+            anyhow::ensure!(name_ok && tail_ok, "Unsupported `{}` header `{}` in {} at line {}: fail-closed static Lake config gate", kw.trim(), trimmed, lean_path.display(), line_no);
         }
     }
     if let Some(rest) = trimmed.strip_prefix("package ") {
-        let name_part = rest.split_whitespace().next().unwrap_or("");
-        let n = clean_lake_ident(name_part);
-        pkg.base_name = n.clone();
-        pkg.name = n;
-        *current_block = T::package(trimmed.ends_with('{'));
+        *package_count += 1;
+        if rest.split_whitespace().eq(["where"]) { pkg.output_ownership_known = false; } else {
+            let n = clean_lake_ident(rest.split_whitespace().next().unwrap_or(""));
+            *named_package = !n.is_empty() && n != "where"; pkg.base_name = n.clone(); pkg.name = n;
+        }
+        *current_block = if has_block(trimmed) { DeclBlock::Package { braced: trimmed.ends_with('{') } } else { DeclBlock::None };
         return Ok(());
     }
-    if trimmed.starts_with("require ") {
-        *current_block = T::require();
+    if let Some(rest) = trimmed.strip_prefix("require ") {
+        let mut phase = RequirePhase::State(0);
+        if !phase.advance(rest, hdr_col + 8, 0) { reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported `require` `{trimmed}` in {} at line {line_no}", lean_path.display()))?; *current_block = DeclBlock::Unknown; }
+        else { *current_block = DeclBlock::Require(phase); }
         return Ok(());
     }
     if let Some(rest) = trimmed.strip_prefix("lean_lib ") {
@@ -6746,23 +5906,12 @@ where
         let idx = pkg.libs.len();
         pkg.libs.push(LeanLibConfig {
             name: lib_name,
-            src_dir: None,
-            roots: Vec::new(),
-            globs: Vec::new(),
-            more_lean_args: Vec::new(),
-            weak_lean_args: Vec::new(),
-            lean_options: BTreeMap::new(),
-            precompile_modules: None,
-            platform_independent: None,
-            default_facets: Vec::new(),
-            is_default_target: is_def,
-            needs: Vec::new(),
-            custom_target_needs: Vec::new(),
-            unsupported: None,
-            native_unsupported: None,
-            link_unsupported: None,
+            src_dir: None, roots: Vec::new(), globs: Vec::new(), more_lean_args: Vec::new(), weak_lean_args: Vec::new(),
+            lean_options: BTreeMap::new(), precompile_modules: None, platform_independent: None, default_facets: Vec::new(),
+            is_default_target: is_def, needs: Vec::new(), custom_target_needs: Vec::new(), unsupported: None, native_unsupported: None, lib_name: None, link_unsupported: None,
         });
-        *current_block = T::lean_lib(idx, trimmed.ends_with('{'));
+        if trimmed.split_whitespace().eq(["lean_lib", "where"]) { pkg.libs[idx].name.clear(); }
+        *current_block = if has_block(trimmed) { DeclBlock::LeanLib { idx, braced: trimmed.ends_with('{') } } else { DeclBlock::None };
         return Ok(());
     }
     if let Some(rest) = trimmed.strip_prefix("lean_exe ") {
@@ -6771,102 +5920,1064 @@ where
         let idx = pkg.exes.len();
         pkg.exes.push(LeanExeConfig {
             name: exe_name.clone(),
-            exe_name: None,
-            src_dir: None,
-            root: exe_name,
-            support_interpreter: false,
-            more_lean_args: Vec::new(),
-            weak_lean_args: Vec::new(),
-            lean_options: BTreeMap::new(),
-            platform_independent: None,
-            is_default_target: is_def,
-            needs: Vec::new(),
-            custom_target_needs: Vec::new(),
-            unsupported: None,
-            native_unsupported: None,
-            link_unsupported: None,
+            exe_name: None, src_dir: None, root: exe_name, support_interpreter: false, more_lean_args: Vec::new(), weak_lean_args: Vec::new(),
+            lean_options: BTreeMap::new(), platform_independent: None, is_default_target: is_def, needs: Vec::new(), custom_target_needs: Vec::new(), unsupported: None, native_unsupported: None, link_unsupported: None,
         });
-        *current_block = T::lean_exe(idx, trimmed.ends_with('{'));
+        if trimmed.split_whitespace().eq(["lean_exe", "where"]) { pkg.exes[idx].name.clear(); pkg.exes[idx].root.clear(); }
+        *current_block = if has_block(trimmed) { DeclBlock::LeanExe { idx, braced: trimmed.ends_with('{') } } else { DeclBlock::None };
         return Ok(());
     }
     for (kw, is_dir) in [("input_file ", false), ("input_dir ", true)] {
         if let Some(rest) = trimmed.strip_prefix(kw) {
-            let name = clean_lake_ident(rest.split_whitespace().next().unwrap_or(""));
-            pkg.inputs.push(InputTargetConfig {
-                // Lake's default `path` is the target name.
-                path: PathBuf::from(&name),
-                name,
-                is_dir,
-                extension: None,
-                extensions: None,
-                text: false,
-                blake3: String::new(),
-                lake_hash: String::new(),
-                unsupported: None,
-            });
-            *current_block = T::input(pkg.inputs.len() - 1);
+            let (name, path) = if rest.split_whitespace().eq(["where"]) { (String::new(), PathBuf::from("[anonymous]")) } else { let n = clean_lake_ident(rest.split_whitespace().next().unwrap_or("")); (n.clone(), PathBuf::from(&n)) };
+            pkg.inputs.push(InputTargetConfig { materialized_output: false, path, name, is_dir, extension: None, extensions: None, text: false, blake3: String::new(), lake_hash: String::new(), unsupported: None });
+            *current_block = if has_block(trimmed) { DeclBlock::Input(pkg.inputs.len() - 1) } else { DeclBlock::None };
             return Ok(());
         }
     }
+    let set_custom_block = |sig_tail: &str, tail_col: usize, hook: bool, allow_ty: bool, root: bool, pkg: &mut PackageConfig, blk: &mut DeclBlock| -> Result<()> {
+        if let Some(body) = CustomBody::from_sig_tail(sig_tail, tail_col, hook, allow_ty, lake_dsl_open) { *blk = DeclBlock::Custom(body); }
+        else { reject_pkg_decl(pkg, root, format!("Unsupported signature `{trimmed}` in {} at line {line_no}", lean_path.display()))?; *blk = DeclBlock::Unknown; }
+        Ok(())
+    };
+    let valid_hdr_sig = |s: &str| find_depth0(s.split_once(":=").map_or(s, |(h, _)| h), &["=>", "↦"]).is_none();
     if let Some(rest) = trimmed.strip_prefix("extern_lib ") {
-        let name_part = rest.split_whitespace().next().unwrap_or("");
+        let Some(name_part) = scan_lake_hdr_name(rest, true).filter(|_| valid_hdr_sig(trimmed)) else {
+            reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported `extern_lib` `{trimmed}` in {} at line {line_no}", lean_path.display()))?; *current_block = DeclBlock::Unknown; return Ok(());
+        };
         let ext_name = clean_lake_ident(name_part);
         let (art_path, art_hash) = check_extern_lib_artifact(&pkg.build_root(), &ext_name);
-        pkg.extern_libs.push(ExternLibConfig {
-            name: ext_name,
-            is_dynamic_recipe: trimmed.contains(":="),
-            static_artifact_path: art_path,
-            static_artifact_blake3: art_hash,
-        });
-        *current_block = T::custom_do();
-        return Ok(());
+        pkg.extern_libs.push(ExternLibConfig { name: ext_name, is_dynamic_recipe: trimmed.contains(":="), static_artifact_path: art_path, static_artifact_blake3: art_hash });
+        let off = 11 + (rest.len() - rest.trim_start().len()) + name_part.len();
+        return set_custom_block(&trimmed[off..], hdr_col + char_col(&trimmed[..off]), false, false, is_root_pkg, pkg, current_block);
     }
     if let Some(rest) = trimmed.strip_prefix("target ") {
-        let name_part = rest.split_whitespace().next().unwrap_or("");
+        let Some(name_part) = scan_lake_hdr_name(rest, false).filter(|_| valid_hdr_sig(trimmed)) else {
+            reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported `target` `{trimmed}` in {} at line {line_no}", lean_path.display()))?; *current_block = DeclBlock::Unknown; return Ok(());
+        };
         let tgt_name = clean_lake_ident(name_part);
-        pkg.custom_targets.push(tgt_name.clone());
-        if is_def {
-            pkg.default_targets.push(tgt_name);
-        }
-        *current_block = T::custom_do();
-        return Ok(());
+        pkg.custom_targets.push(tgt_name.clone()); if is_def { pkg.default_targets.push(tgt_name); }
+        let off = 7 + (rest.len() - rest.trim_start().len()) + name_part.len();
+        return set_custom_block(&trimmed[off..], hdr_col + char_col(&trimmed[..off]), false, true, is_root_pkg, pkg, current_block);
     }
-    // A dependency may define helpers (only literal field values are read, so a helper cannot
-    // reach the config) and update/script hooks; any other command could change what Lake builds.
-    let inert_dep_decl = ["abbrev ", "def ", "nonrec def ", "post_update ", "script "]
-        .iter()
-        .any(|kw| trimmed.starts_with(kw));
-    if !inert_dep_decl {
-        unsupported_lake_field(
-            &mut pkg.unsupported,
-            is_root_pkg,
-            format!(
-                "Unsupported top-level declaration `{}` in {} at line {}",
-                trimmed,
-                lean_path.display(),
-                line_no
-            ),
-        )?;
+    let is_post = trimmed == "post_update do" || trimmed.starts_with("post_update\t") || trimmed.starts_with("post_update ");
+    let (is_script, def_kw) = (trimmed.starts_with("script "), ["abbrev ", "def ", "nonrec def "].into_iter().find(|kw| trimmed.starts_with(kw)));
+    if !(is_post || is_script || def_kw.is_some()) {
+        reject_pkg_decl(pkg, is_root_pkg, format!("Unsupported top-level declaration `{trimmed}` in {} at line {line_no}", lean_path.display()))?; *current_block = DeclBlock::Unknown; return Ok(());
     } else if is_root_pkg {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
-        anyhow::bail!(
-            "Unsupported top-level declaration `{}` in {} at line {}: fail-closed static Lake config gate",
-            trimmed,
-            lean_path.display(),
-            line_no
-        );
+        anyhow::bail!("Unsupported top-level declaration `{trimmed}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
     }
-    *current_block = T::custom_do();
-    Ok(())
+    if is_post { return set_custom_block(&trimmed[11..], hdr_col + 11, true, false, false, pkg, current_block); }
+    if is_script {
+        let rest = &trimmed[7..];
+        let Some(name_part) = scan_lake_hdr_name(rest, true) else { reject_pkg_decl(pkg, false, format!("Unsupported signature `{trimmed}` in {} at line {line_no}", lean_path.display()))?; *current_block = DeclBlock::Unknown; return Ok(()); };
+        let off = 7 + (rest.len() - rest.trim_start().len()) + name_part.len();
+        return set_custom_block(&trimmed[off..], hdr_col + char_col(&trimmed[..off]), true, false, false, pkg, current_block);
+    }
+    let rest = trimmed[def_kw.unwrap().len()..].trim_start();
+    let Some(nlen) = scan_lean_ident_core(rest) else { reject_pkg_decl(pkg, false, format!("Unsupported signature `{trimmed}` in {} at line {line_no}", lean_path.display()))?; *current_block = DeclBlock::Unknown; return Ok(()); };
+    let off = trimmed.len() - rest.len() + nlen;
+    set_custom_block(&trimmed[off..], hdr_col + char_col(&trimmed[..off]), false, true, false, pkg, current_block)
 }
-pub(super) trait FromDeclBlock {
-    fn none() -> Self;
-    fn package(braced: bool) -> Self;
-    fn require() -> Self;
-    fn lean_lib(idx: usize, braced: bool) -> Self;
-    fn lean_exe(idx: usize, braced: bool) -> Self;
-    fn input(idx: usize) -> Self;
-    fn custom_do() -> Self;
+pub(super) fn split_open_in(s: &str) -> Option<(&str, &str)> {
+    let (rest, mut idx) = (s.strip_prefix("open ")?, 0usize);
+    for tok in rest.split_whitespace() {
+        let off = rest[idx..].find(tok)? + idx;
+        if tok == "in" { return Some((rest[..off].trim(), rest[off + 2..].trim())); }
+        idx = off + tok.len();
+    }
+    None
+}
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct ScopeEntry { pub(super) header: String, pub(super) ns: String, pub(super) lake_ns: bool, pub(super) dsl_scoped: bool }
+pub(super) struct ScopeTracker { pub(super) scopes: Vec<ScopeEntry>, pub(super) in_active: bool, pub(super) in_pending: bool, pub(super) last_cmd_pre: Option<(ScopeEntry, Option<String>)> }
+impl ScopeTracker {
+    pub(super) fn new() -> Self { Self { scopes: vec![ScopeEntry::default()], in_active: false, in_pending: false, last_cmd_pre: None } }
+    pub(super) fn dsl_open(&self) -> bool { self.scopes.last().is_some_and(|s| s.dsl_scoped) }
+    fn cur_mut(&mut self) -> &mut ScopeEntry { self.scopes.last_mut().unwrap() }
+    pub(super) fn on_new_top_cmd(&mut self) {
+        if self.in_active && !self.in_pending {
+            self.in_active = false;
+            if self.scopes.len() > 1 && self.scopes.last().is_some_and(|s| s.header.is_empty()) { self.scopes.pop(); } else { for s in &mut self.scopes { s.dsl_scoped = false; } }
+        }
+    }
+    pub(super) fn begin_cmd(&mut self, cmd: &str) { self.in_pending = false; if !cmd.starts_with("open ") { self.last_cmd_pre = Some((self.scopes.last().unwrap().clone(), None)); } }
+    pub(super) fn apply_open_cmd(&mut self, rest: &str) -> bool {
+        let pre = self.scopes.last().unwrap().clone(); let ok = apply_lakefile_open_decl(rest, self.cur_mut(), false);
+        self.last_cmd_pre = Some((pre, ok.then(|| rest.trim().to_string()))); ok
+    }
+    pub(super) fn on_open_in(&mut self, decl: &str) -> bool {
+        if !self.in_active { let mut cur = self.scopes.last().unwrap().clone(); cur.header.clear(); self.scopes.push(cur); self.in_active = true; }
+        self.in_pending = true; self.last_cmd_pre = None; apply_lakefile_open_decl(decl, self.cur_mut(), true)
+    }
+    pub(super) fn on_leading_in(&mut self) -> bool {
+        if self.in_pending { return false; }
+        let Some((pre, opt_open)) = self.last_cmd_pre.take() else { self.cur_mut().dsl_scoped = false; return false; };
+        if !self.in_active { let mut cur = self.scopes.last().unwrap().clone(); cur.header.clear(); *self.cur_mut() = pre.clone(); self.scopes.push(cur); self.in_active = true; }
+        if let Some(decl) = opt_open { *self.cur_mut() = pre; self.cur_mut().header.clear(); if !apply_lakefile_open_decl(&decl, self.cur_mut(), true) { return false; } }
+        self.in_pending = true; true
+    }
+    pub(super) fn on_scope_cmd(&mut self, s: &str) -> Option<bool> {
+        let mut t = s.trim();
+        while let Some(r) = ["public ", "noncomputable ", "meta "].into_iter().find_map(|p| t.strip_prefix(p)) { t = r.trim_start(); }
+        if t == "mutual" || t == "section" { let mut c = self.scopes.last().unwrap().clone(); c.header.clear(); self.scopes.push(c); return Some(true); }
+        if let Some((is_ns, rest)) = t.strip_prefix("namespace ").map(|r| (true, r.trim())).or_else(|| t.strip_prefix("section ").map(|r| (false, r.trim()))) {
+            if !rest.is_empty() && scan_lean_ident_core(rest) == Some(rest.len()) {
+                for seg in module_name_to_rel_slash(rest).split('/').filter(|p| !p.is_empty()) {
+                    let mut c = self.scopes.last().unwrap().clone(); c.header = seg.to_string();
+                    if is_ns { c.ns = if c.ns.is_empty() { seg.to_string() } else { format!("{}/{seg}", c.ns) }; if c.ns == "Lake/DSL" { c.dsl_scoped = true; } }
+                    self.scopes.push(c);
+                }
+                return Some(true);
+            }
+            self.cur_mut().dsl_scoped = false; return Some(false);
+        }
+        if s.trim() == "end" { return if self.scopes.len() > 1 && self.scopes.last().unwrap().header.is_empty() { self.scopes.pop(); Some(true) } else { self.cur_mut().dsl_scoped = false; Some(false) }; }
+        if let Some(rest) = s.trim().strip_prefix("end ") {
+            let id = rest.trim().strip_suffix('.').unwrap_or(rest.trim());
+            if !id.is_empty() && scan_lean_ident_core(id) == Some(id.len()) {
+                let rel = module_name_to_rel_slash(id);
+                let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+                let n = parts.len();
+                if n > 0 && self.scopes.len() > n && self.scopes[self.scopes.len() - n..].iter().map(|e| e.header.as_str()).eq(parts) { self.scopes.truncate(self.scopes.len() - n); return Some(true); }
+            }
+            if self.scopes.len() > 1 { self.scopes.pop(); }
+            self.cur_mut().dsl_scoped = false; return Some(false);
+        }
+        None
+    }
+    pub(super) fn on_semicolon_line(&mut self, trimmed: &str) {
+        for mut seg in trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            self.on_new_top_cmd();
+            while let Some((decl, rem)) = split_open_in(seg) { let _ = self.on_open_in(decl); seg = rem; }
+            if !seg.is_empty() { self.begin_cmd(seg); if let Some(r) = seg.strip_prefix("open ") { let _ = self.apply_open_cmd(r); } else { let _ = self.on_scope_cmd(seg); } }
+        }
+    }
+}
+pub(super) fn apply_lakefile_open_decl(rest: &str, sc: &mut ScopeEntry, is_cmd_in: bool) -> bool {
+    let s = rest.trim();
+    if s.is_empty() || s.contains(';') { return false; }
+    let mut tmp = sc.clone();
+    let valid_id = |w: &str, dot: bool, dsl: bool| !w.is_empty() && scan_lean_ident_core(w) == Some(w.len()) && (dot || !w.contains('.')) && (w.contains('«') || (!matches!(w, "in" | "hiding" | "renaming" | "scoped" | "local" | "where" | "section" | "namespace" | "mutual" | "end" | "open" | "import") && !is_active_lean_cmd(w, dsl)));
+    let ns_info = |w: &str, cur: &ScopeEntry| -> Option<(bool, bool)> {
+        let raw_p = module_name_to_rel_slash(w); let p = raw_p.strip_prefix("_root_/").unwrap_or(&raw_p);
+        let in_lake = cur.lake_ns || cur.ns == "Lake" || cur.ns.starts_with("Lake/");
+        (!((p == "DSL" || p.starts_with("DSL/")) && !in_lake)).then_some((p == "Lake", p == "Lake/DSL" || (p == "DSL" && in_lake)))
+    };
+    if let Some(r) = s.strip_prefix("scoped").filter(|r| r.starts_with(char::is_whitespace)) {
+        let mut any = false;
+        for w in r.split_whitespace() {
+            let Some((_, is_dsl)) = valid_id(w, true, tmp.dsl_scoped).then(|| ns_info(w, &tmp)).flatten() else { return false };
+            tmp.dsl_scoped |= is_dsl; any = true;
+        }
+        return any && { *sc = tmp; true };
+    }
+    if let Some((ns_part, after_lp)) = s.split_once('(') {
+        let (ns, inner) = (ns_part.trim(), after_lp.strip_suffix(')').map(str::trim).unwrap_or(""));
+        return ns_part.ends_with(char::is_whitespace) && valid_id(ns, true, tmp.dsl_scoped) && !inner.is_empty() && !inner.contains(['(', ')']) && ns_info(ns, &tmp).is_some() && inner.split_whitespace().all(|w| valid_id(w, false, tmp.dsl_scoped));
+    }
+    if s.contains(')') { return false; }
+    let mut ws_it = s.split_whitespace();
+    let first = ws_it.next().unwrap_or("");
+    if let Some(kw2) = ws_it.next() {
+        if kw2 == "hiding" {
+            let Some((is_lake, is_dsl)) = valid_id(first, true, tmp.dsl_scoped).then(|| ns_info(first, &tmp)).flatten() else { return false };
+            let ids: Vec<&str> = ws_it.collect();
+            if ids.is_empty() || !ids.iter().all(|w| valid_id(w, false, tmp.dsl_scoped)) { return false; }
+            if !is_cmd_in { tmp.lake_ns |= is_lake; tmp.dsl_scoped |= is_dsl; }
+            *sc = tmp; return true;
+        }
+        if kw2 == "renaming" {
+            if !valid_id(first, true, tmp.dsl_scoped) || ns_info(first, &tmp).is_none() { return false; }
+            let tail = s.split_once("renaming").unwrap().1.trim();
+            return !tail.is_empty() && tail.split(',').all(|it| it.split_once("->").or_else(|| it.split_once('→')).is_some_and(|(a, b)| valid_id(a.trim(), false, tmp.dsl_scoped) && valid_id(b.trim(), false, tmp.dsl_scoped)));
+        }
+    }
+    for w in s.split_whitespace() {
+        let Some((is_lake, is_dsl)) = valid_id(w, true, tmp.dsl_scoped).then(|| ns_info(w, &tmp)).flatten() else { return false };
+        tmp.dsl_scoped |= is_dsl; tmp.lake_ns |= is_lake;
+    }
+    *sc = tmp; true
+}
+pub(super) fn scan_lean_step(stack: &mut Vec<char>, in_str: &mut bool, s: &str) -> Option<Option<usize>> {
+    let (entered_open, mut first_zero, mut chars) = (*in_str || !stack.is_empty(), None, s.char_indices());
+    while let Some((i, c)) = chars.next() {
+        if *in_str { if c == '\\' { chars.next(); } else if c == '"' { *in_str = false; if entered_open && first_zero.is_none() && stack.is_empty() { first_zero = Some(i + 1); } } }
+        else if c == '"' { *in_str = true; }
+        else if matches!(c, '(' | '[' | '{' | '⟨' | '⦃' | '‹' | '⌜' | '⟦') { stack.push(c); }
+        else if matches!(c, ')' | ']' | '}' | '⟩' | '⦄' | '›' | '⌝' | '⟧') {
+            if stack.pop() != Some(match c { ')' => '(', ']' => '[', '}' => '{', '⟩' => '⟨', '⦄' => '⦃', '›' => '‹', '⌝' => '⌜', _ => '⟦' }) { return None; }
+            if entered_open && first_zero.is_none() && stack.is_empty() { first_zero = Some(i + c.len_utf8()); }
+        }
+    }
+    Some(first_zero)
+}
+pub(super) fn expr_state(s: &str) -> Option<(usize, bool)> { let (mut st, mut in_str) = (Vec::new(), false); scan_lean_step(&mut st, &mut in_str, s).map(|_| (st.len(), in_str)) }
+pub(super) fn find_depth0(s: &str, ops: &[&'static str]) -> Option<(usize, &'static str)> {
+    ops.iter().filter_map(|&op| s.match_indices(op).find(|&(i, _)| expr_state(&s[..i]) == Some((0, false))).map(|(i, _)| (i, op))).min_by_key(|&(i, _)| i)
+}
+const LEAN_POST_OPS: [&str; 3] = ["<...*", "...*", "⁻¹"];
+const LEAN_BIN_OPS: [&str; 68] = [
+    "<...=", "<...<", "<...", "...=", "...<", "...", "<:+:", "<:+", "<+:", "<&&>", "<||>", "<$>", "<*>", "<|>", "<&>", "<=<", ">=>", "<<<", ">>>",
+    "&&&", "|||", "^^^", ">>=", "=<<", "<->", "=/=", "=?=", ":=~", "⊣⊢ₛ", "⊕'", "×'", "*>", "<*", "<+", "++", "|>", "<|", "&&", "||", "==", "!=", "<=", ">=", "->", ">>", "::",
+    "/.", "/\\", "\\/", "^^", "=~", "~m", "#'", "→ₑ", "∧ₑ", "→ₚ", "∧ₚ", "⊢ₑ", "⊢ₚ", "⊢ₛ", "→", "↔", "≠", "≤", "≥", "∧", "∨", "×",
+];
+const LEAN_1C_OPS: [char; 13] = ['+', '-', '*', '/', '%', '<', '>', '=', '$', '^', ':', '\\', '~'];
+pub(super) fn is_lean_1c_op(c: char) -> bool {
+    LEAN_1C_OPS.contains(&c) || matches!(c, '∘' | '▸' | '∈' | '∉' | '⊆' | '⊇' | '⊂' | '⊃' | '∩' | '∪' | '≈' | '≋' | '≍' | '≼' | '∣' | '⊕' | '•' | '⊑' | '⇨' | '⊓' | '⊔')
+}
+pub(super) fn is_lake_dsl_scoped_cmd(t: &str) -> bool {
+    matches!(t, "package" | "post_update" | "require" | "module_facet" | "package_facet" | "library_facet" | "target" | "lean_lib" | "lean_exe" | "input_file" | "input_dir" | "extern_lib" | "script" | "lean_script")
+}
+pub(super) fn is_active_lean_cmd(t: &str, lake_dsl_open: bool) -> bool { is_lean_command_token(t) && (lake_dsl_open || !is_lake_dsl_scoped_cmd(t)) }
+pub(super) fn scan_lake_hdr_name(rest: &str, allow_str: bool) -> Option<&str> {
+    let r = rest.trim_start();
+    if allow_str && r.starts_with('"') {
+        let mut cs = r[1..].char_indices();
+        while let Some((i, c)) = cs.next() {
+            if c == '\\' { cs.next(); } else if c == '"' {
+                let (tok, tail) = (&r[..i + 2], &r[i + 2..]);
+                return (!clean_lake_ident(tok).is_empty() && (tail.is_empty() || tail.starts_with(|d: char| d.is_whitespace() || matches!(d, '(' | ':')))).then_some(tok);
+            }
+        }
+        return None;
+    }
+    let n = scan_lean_ident_core(r)?;
+    let (tok, tail) = (&r[..n], &r[n..]);
+    let kw = matches!(tok, "where" | "do" | "fun" | "let" | "have" | "if" | "then" | "else" | "match" | "with" | "by" | "in" | "for" | "return" | "try" | "catch" | "finally") || is_active_lean_cmd(tok, false);
+    (!kw && !clean_lake_ident(tok).is_empty() && (tail.is_empty() || tail.starts_with(|d: char| d.is_whitespace() || matches!(d, '(' | ':')))).then_some(tok)
+}
+pub(super) fn strip_bin_op(s: &str) -> Option<&str> {
+    if ["|>.", "--", "/-", "=>", "↦", ":=", "<-", "<...*", "...*", "*...", "~~~"].iter().any(|p| s.starts_with(p)) { return None; }
+    if let Some(op) = LEAN_BIN_OPS.iter().find(|&&op| s.starts_with(op)) { return Some(&s[op.len()..]); }
+    let mut cs = s.chars();
+    is_lean_1c_op(cs.next()?).then(|| cs.as_str())
+}
+pub(super) fn starts_with_cont_op(s: &str) -> bool { s.starts_with("|>.") || LEAN_POST_OPS.iter().any(|p| s.starts_with(p)) || strip_bin_op(s).is_some() }
+pub(super) fn scan_lean_backtick_atom(s: &str) -> Option<usize> {
+    let end = if let Some(r) = s.strip_prefix("`+").or_else(|| s.strip_prefix("`@")) {
+        let mut t = r;
+        if s.starts_with("`+") { t = &t[scan_lean_ident_core(t)?..]; } else if let Some(n) = scan_lean_ident_core(t) { t = &t[n..]; }
+        if s.starts_with("`@") && t.starts_with('/') { t = t[1..].strip_prefix('+').unwrap_or(&t[1..]); t = &t[scan_lean_ident_core(t)?..]; }
+        while let Some((u, n)) = t.strip_prefix(':').and_then(|u| scan_lean_ident_core(u).map(|n| (u, n))) { t = &u[n..]; }
+        s.len() - t.len()
+    } else {
+        let mut n = scan_lean_name_lit(s)?;
+        if !s.starts_with("``") { if let Some(g) = s[n..].strip_prefix(".+").or_else(|| s[n..].strip_prefix(".*")) { n = s.len() - g.len(); } }
+        n
+    };
+    (!s[end..].chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«')).then_some(end)
+}
+pub(super) fn has_trailing_op(s: &str) -> bool {
+    let t = s.trim_end();
+    let bt_glob = (t.ends_with(".+") || t.ends_with(".*")) && t.rfind('`').is_some_and(|b| (b == 0 || t.as_bytes()[b - 1] != b'`') && expr_state(&t[..b]).is_some_and(|(_, in_s)| !in_s) && scan_lean_backtick_atom(&t[b..]) == Some(t.len() - b));
+    let pct_atom = ["decl_name%", "struct_inst_default%", "exact?%", "default_or_ofNonempty%"].iter().any(|k| {
+        t.strip_suffix(k).is_some_and(|p| !p.chars().last().is_some_and(|c| is_lean_id_rest(c) || matches!(c, '`' | '»') || (c == '.' && !p.ends_with(".."))))
+    });
+    if t.ends_with("...*") || bt_glob || pct_atom || expr_state(t).is_some_and(|(_, in_s)| in_s) { return false; }
+    LEAN_BIN_OPS.iter().any(|&op| t.strip_suffix(op).is_some_and(|pre| if op.chars().any(is_lean_id_rest) { pre.ends_with(char::is_whitespace) } else { !pre.ends_with('~') }))
+        || t.ends_with(":=") || t.ends_with("=>") || t.ends_with('↦') || t.ends_with('←') || t.ends_with("<-") || t.chars().last().is_some_and(|c| matches!(c, ',' | '|') || is_lean_1c_op(c))
+}
+pub(super) fn open_block_word(s: &str) -> Option<&str> {
+    let t = s.trim_end();
+    if t.ends_with("=>") || t.ends_with('↦') { return Some("=>"); }
+    let (pre, w) = t.rsplit_once(|c: char| !is_lean_id_rest(c)).map_or(("", t), |(p, w)| (&t[..p.len() + t[p.len()..].chars().next().unwrap().len_utf8()], w));
+    let in_bt = pre.rfind('`').is_some_and(|lb| {
+        let b = if lb > 0 && t.as_bytes()[lb - 1] == b'`' { lb - 1 } else { lb };
+        (b == 0 || t.as_bytes()[b - 1] != b'`') && expr_state(&t[..b]).is_some_and(|(_, in_s)| !in_s) && scan_lean_backtick_atom(&t[b..]) == Some(t.len() - b)
+    });
+    (!in_bt && !pre.ends_with('»') && !(pre.ends_with('.') && !pre.ends_with("..")) && matches!(w, "do" | "then" | "else" | "try" | "finally" | "repeat" | "with" | "where" | "matches" | "in" | "from" | "until")).then_some(w)
+}
+pub(super) fn has_open_block(s: &str) -> bool { open_block_word(s).is_some() }
+pub(super) fn consume_proj_chain(mut s: &str) -> Option<&str> {
+    loop {
+        if let Some(r) = s.strip_prefix(".{") { let (mut st, mut in_str) = (vec!['{'], false); s = &r[scan_lean_step(&mut st, &mut in_str, r)??..]; }
+        else if s.starts_with('.') && !s.starts_with("..") {
+            let r = &s[1..];
+            let n = if let Some(g) = r.strip_prefix('«') { let k = '«'.len_utf8() + g.find('»')? + '»'.len_utf8(); if r[k..].chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«') { return None; } k }
+                else if r.bytes().next().is_some_and(|b| b.is_ascii_digit()) { let k = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len()); if r[k..].chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«') { return None; } k }
+                else if r.chars().next().is_some_and(is_lean_id_first) { r.find(|c: char| !is_lean_id_rest(c)).unwrap_or(r.len()) }
+                else { return None; };
+            if n == 0 { return None; }
+            s = &r[n..];
+        } else { return Some(s); }
+    }
+}
+pub(super) fn is_pct_kw(w: &str) -> bool {
+    is_lean_command_token(w) || matches!(w, "let_mvar%" | "clear%" | "json%" | "value_of%" | "elabToSyntax%" | "html%" | "eval_ver%" | "include_str%" | "satisfies_binder_pred%" | "wait_for_expected_type%" | "no_error_if_unused%" | "contract_eposts%" | "decl_name%" | "struct_inst_default%" | "exact?%" | "default_or_ofNonempty%")
+}
+pub(super) fn valid_binder_slice(s: &str, lake_dsl_open: bool) -> bool {
+    let (mut rem, mut prev_close) = (s, false);
+    while !rem.is_empty() {
+        let c = rem.chars().next().unwrap();
+        if c.is_whitespace() { prev_close = false; rem = rem.trim_start(); continue; }
+        if c == ';' { return false; }
+        if let Some(p) = ["s!\"", "f!\"", "m!\"", "v!\"", "\""].into_iter().find(|p| rem.starts_with(p)) {
+            let Some(opt_z) = (!prev_close).then(|| scan_lean_step(&mut Vec::new(), &mut true, &rem[p.len()..])).flatten() else { return false };
+            let Some(z) = opt_z else { return true }; rem = &rem[p.len() + z..]; prev_close = true; continue;
+        }
+        if rem.starts_with("@[") || (c == '#' && rem[1..].chars().next().is_some_and(|d| d.is_alphabetic() || d == '_')) { return false; }
+        if c == '`' {
+            if prev_close { return false; }
+            if let Some(q) = rem.strip_prefix("``(").or_else(|| rem.strip_prefix("`(")) {
+                let Some(opt_z) = scan_lean_step(&mut vec!['('], &mut false, q) else { return false };
+                let Some(z) = opt_z else { return true }; rem = &q[z..]; prev_close = true; continue;
+            }
+            let Some(n) = scan_lean_name_lit(rem).filter(|&n| !rem[n..].chars().next().is_some_and(|d| is_lean_id_first(d) || d == '«')) else { return false };
+            rem = &rem[n..]; prev_close = false; continue;
+        }
+        if c.is_ascii_digit() {
+            let Some(n) = (!prev_close).then(|| scan_lean_number(rem)).flatten().filter(|&n| !rem[n..].chars().next().is_some_and(|d| is_lean_id_first(d) || d == '«')) else { return false };
+            rem = &rem[n..]; prev_close = false; continue;
+        }
+        if c == '«' {
+            let Some(k) = (!prev_close).then(|| rem['«'.len_utf8()..].find('»')).flatten() else { return false };
+            rem = &rem['«'.len_utf8() + k + '»'.len_utf8()..]; if rem.chars().next().is_some_and(|d| is_lean_id_first(d) || d == '«') { return false; }
+            prev_close = true; continue;
+        }
+        if matches!(c, '(' | '[' | '{' | '⟨' | '⦃' | '‹' | '⌜' | '⟦') {
+            let Some(opt_z) = scan_lean_step(&mut vec![c], &mut false, &rem[c.len_utf8()..]) else { return false };
+            let Some(z) = opt_z else { return true }; rem = &rem[c.len_utf8() + z..]; prev_close = true; continue;
+        }
+        if is_lean_id_first(c) || matches!(c, '∀' | '∃' | 'λ') {
+            if prev_close { return false; }
+            let mut k = if matches!(c, '∀' | '∃' | 'λ') { c.len_utf8() } else { rem.find(|d: char| !is_lean_id_rest(d)).unwrap_or(rem.len()) };
+            if rem[k..].starts_with('%') && is_pct_kw(&rem[..k + 1]) { k += 1; }
+            let w = &rem[..k];
+            if matches!(w, "html%" | "let" | "letI" | "let_fun" | "let_λ" | "let_delayed" | "let_tmp" | "let_expr" | "let_mvar%" | "have" | "haveI" | "do" | "by" | "by?" | "by_elab" | "fun" | "λ" | "match" | "match_expr" | "if" | "bif" | "forall" | "∀" | "show" | "suffices" | "return") || is_active_lean_cmd(w, lake_dsl_open) { return false; }
+            rem = &rem[k..]; if rem.starts_with('.') && rem[1..].chars().next().is_some_and(|d| is_lean_id_first(d) || d == '«' || d.is_ascii_digit()) { rem = &rem[1..]; prev_close = false; }
+            continue;
+        }
+        if matches!(c, ')' | ']' | '}' | '⟩' | '⦄' | '›' | '⌝' | '⟧') { return false; }
+        prev_close = false; rem = &rem[c.len_utf8()..];
+    }
+    true
+}
+pub(super) fn step_until_closed(stack: &mut Vec<char>, in_str: &mut bool, s: &str) -> Option<Option<usize>> {
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if *in_str { if c == '\\' { chars.next(); } else if c == '"' { *in_str = false; if stack.is_empty() { return Some(Some(i + 1)); } } }
+        else if c == '"' { *in_str = true; }
+        else if matches!(c, '(' | '[' | '{' | '⟨' | '⦃' | '‹' | '⌜' | '⟦') { stack.push(c); }
+        else if matches!(c, ')' | ']' | '}' | '⟩' | '⦄' | '›' | '⌝' | '⟧') {
+            if stack.pop() != Some(match c { ')' => '(', ']' => '[', '}' => '{', '⟩' => '⟨', '⦄' => '⦃', '›' => '‹', '⌝' => '⌜', _ => '⟦' }) { return None; }
+            if stack.is_empty() { return Some(Some(i + c.len_utf8())); }
+        }
+    }
+    Some(None)
+}
+pub(super) fn find_let_sep(s: &str, allow_arrow: bool, allow_eqns: bool) -> Option<(usize, &'static str)> {
+    let mut in_guil = false;
+    for (i, c) in s.char_indices() {
+        if c == '«' { in_guil = true; continue; } else if c == '»' { in_guil = false; continue; }
+        if in_guil || expr_state(&s[..i]) != Some((0, false)) { continue; }
+        let r = &s[i..];
+        if r.starts_with(":=") && !r.starts_with(":=~") { return Some((i, ":=")); }
+        if allow_arrow && (r.starts_with('←') || (r.starts_with("<-") && !r.starts_with("<--"))) { return Some((i, if r.starts_with('←') { "←" } else { "<-" })); }
+        if c == ':' && !r.starts_with("::") && (i == 0 || s.as_bytes()[i - 1] != b':') { return Some((i, ":")); }
+        if allow_eqns && c == '|' && is_arm_lead(r) && (i == 0 || !matches!(s.as_bytes()[i - 1], b'|' | b'<')) { return Some((i, "|")); }
+    }
+    None
+}
+pub(super) fn is_do_let_ident(s: &str) -> bool {
+    let mut t = s.trim();
+    if let Some(r) = t.strip_prefix("mut").filter(|r| r.starts_with(char::is_whitespace)) { t = r.trim_start(); }
+    if let Some(r) = ["(nondep)", "(+nondep)", "(-nondep)"].into_iter().find_map(|p| t.strip_prefix(p)) { t = r.trim_start(); }
+    !t.is_empty() && t != "_" && scan_lean_ident_core(t) == Some(t.len())
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Frame {
+    DoSeq { col: Option<usize>, bar_col: Option<usize> }, TermIf { has_then: bool }, DoIf { col: usize, has_then: bool },
+    Match { is_do: bool, with_seen: bool, arm_col: Option<usize>, has_arm: bool }, OptSemi { col: usize },
+    AwaitingAssign { is_decl: bool, allow_arrow: bool, do_arrow: bool, allow_eqns: bool, bar_col: Option<usize> },
+    ExactTerm, LetRec, LetExprBar { is_do: bool }, Forall { seen_colon: bool }, ShowRhs, For { has_in: bool }, LoopDo, Try { in_finally: bool }, Repeat,
+}
+impl Frame {
+    fn auto_close(self) -> bool { matches!(self, Self::DoSeq { col: Some(_), .. } | Self::DoIf { has_then: true, .. } | Self::Match { with_seen: true, has_arm: true, .. } | Self::LetRec | Self::Try { .. } | Self::Repeat) }
+}
+#[derive(Clone, Copy, PartialEq, Eq)] pub(super) enum ExprMode { Need, CanArg, NoArg }
+#[derive(Clone, Copy, PartialEq, Eq)] pub(super) enum DelimKind { Atom, IdxSfx, DoBrace { top_decl_do: bool }, Hdr }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Hdr {
+    Fun { saw_tok: bool }, Arm { saw_tok: bool }, Catch { saw_tok: bool }, By,
+    Let { allow_arrow: bool, req_lhs: bool, do_arrow: bool, allow_eqns: bool, bar_col: Option<usize>, saw_tok: bool, non_id: bool },
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ExprState {
+    pub(super) decl_val_do: bool, pub(super) pending_do: bool, pub(super) lake_dsl_open: bool, pub(super) min_col: usize, pub(super) stmt_col: usize, pub(super) mode: ExprMode, pub(super) can_end: bool,
+    pub(super) bare_return: bool, pub(super) capped: bool, pub(super) do_lead: bool, pub(super) can_reassign_arrow: bool, pub(super) reassign_pat: bool, pub(super) after_if: bool, pub(super) pre_args: u8,
+    pub(super) one_atom: bool, pub(super) hdr: Option<Hdr>, pub(super) delim_stack: Vec<char>, pub(super) in_str: bool, pub(super) delim_kind: DelimKind, pub(super) frames: Vec<Frame>, pub(super) acc: String,
+}
+pub(super) fn is_arm_lead(x: &str) -> bool { x == "|" || x.starts_with("| ") || x.starts_with("|\t") }
+pub(super) fn first_kw_token(s: &str) -> &str { s.split(|c: char| !is_lean_id_rest(c)).next().unwrap_or("") }
+#[cfg(test)]
+pub(super) fn scan_top_expr(s: &str, decl_val_do: bool, allow_lead_op: bool) -> Option<bool> {
+    let rem = s.trim(); if rem.is_empty() { return Some(false); }
+    let mut es = ExprState::empty(0, 0, decl_val_do, true);
+    if let Some(r) = rem.strip_prefix("do").filter(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == '{')) {
+        let b = r.trim_start(); if b.is_empty() { return Some(false); }
+        es.frames.push(Frame::DoSeq { col: None, bar_col: None }); es.do_lead = true; es.can_reassign_arrow = true;
+        return es.scan_tokens(b, 0, b, false, true).then_some(false);
+    }
+    (!decl_val_do && es.scan_tokens(rem, 0, rem, allow_lead_op, true)).then(|| es.can_app())
+}
+impl ExprState {
+    fn empty(min_col: usize, stmt_col: usize, decl_val_do: bool, lake_dsl_open: bool) -> Self {
+        Self { decl_val_do, pending_do: false, lake_dsl_open, min_col, stmt_col, mode: ExprMode::Need, can_end: false, bare_return: false, capped: false, do_lead: false, can_reassign_arrow: false, reassign_pat: false, after_if: false, pre_args: 0, one_atom: false, hdr: None, delim_stack: Vec::new(), in_str: false, delim_kind: DelimKind::Atom, frames: Vec::new(), acc: String::new() }
+    }
+    fn can_app(&self) -> bool { !self.capped && self.mode == ExprMode::CanArg }
+    fn in_do_scope(&self) -> bool { self.frames.iter().any(|f| matches!(f, Frame::DoSeq { .. })) }
+    fn innermost_do_col(&self) -> Option<usize> { self.frames.iter().rev().find_map(|f| if let Frame::DoSeq { col: Some(c), .. } = *f { Some(c) } else { None }) }
+    fn set_enclosing_do_bar(&mut self, bc: Option<usize>) {
+        if let Some(Frame::DoSeq { bar_col, .. }) = self.frames.iter_mut().rev().find(|f| matches!(f, Frame::DoSeq { .. })) { *bar_col = bc; }
+    }
+    fn finish_atom(&mut self, can_call: bool) {
+        if matches!(self.frames.last(), Some(Frame::ExactTerm)) { self.frames.pop(); }
+        if self.pre_args > 0 { self.pre_args -= 1; self.mode = ExprMode::Need; self.can_end = false; }
+        else if self.one_atom { self.one_atom = false; self.mode = ExprMode::NoArg; }
+        else if self.mode == ExprMode::Need { self.mode = if can_call { ExprMode::CanArg } else { ExprMode::NoArg }; }
+    }
+    fn pop_auto_to(&mut self, mut pred: impl FnMut(Frame) -> bool) -> bool {
+        self.frames.iter().rposition(|&f| pred(f) || !f.auto_close()).is_some_and(|p| pred(self.frames[p]) && { self.frames.truncate(p + 1); true })
+    }
+    fn peek_auto_to(&self, mut pred: impl FnMut(Frame) -> bool) -> bool { self.frames.iter().rposition(|&f| pred(f) || !f.auto_close()).is_some_and(|p| pred(self.frames[p])) }
+    fn is_op_cont_expected(&self, rem: &str, tok_col: usize) -> bool {
+        if rem.starts_with(',') { return self.peek_auto_to(|f| matches!(f, Frame::Match { with_seen: false, .. } | Frame::For { has_in: true } | Frame::LetRec | Frame::Forall { .. })); }
+        if rem.starts_with(":=") { return (self.can_reassign_arrow && matches!(self.frames.last(), Some(Frame::DoSeq { col: Some(_), .. }))) || self.peek_auto_to(|f| matches!(f, Frame::AwaitingAssign { .. })); }
+        if rem.starts_with('←') || (rem.starts_with("<-") && !rem.starts_with("<--")) { return (self.can_reassign_arrow && matches!(self.frames.last(), Some(Frame::DoSeq { col: Some(_), .. }))) || self.peek_auto_to(|f| matches!(f, Frame::AwaitingAssign { allow_arrow: true, .. })); }
+        is_arm_lead(rem) && self.peek_auto_to(|f| matches!(f, Frame::AwaitingAssign { allow_eqns: true, .. } | Frame::LetExprBar { .. }) || matches!(f, Frame::DoSeq { col: Some(_), bar_col: Some(bc) } if tok_col >= bc))
+    }
+    fn frame_expects_kw(&self, rem: &str, tok_col: usize) -> bool {
+        if self.is_op_cont_expected(rem, tok_col) { return true; }
+        let kw = first_kw_token(rem);
+        self.peek_auto_to(|f| match kw {
+            "then" => matches!(f, Frame::TermIf { has_then: false } | Frame::DoIf { has_then: false, .. }),
+            "else" => matches!(f, Frame::TermIf { has_then: true }) || matches!(f, Frame::DoIf { col, has_then: true } if tok_col >= col),
+            "with" => matches!(f, Frame::Match { with_seen: false, .. }), "in" => matches!(f, Frame::For { has_in: false } | Frame::OptSemi { .. }),
+            "do" => matches!(f, Frame::For { has_in: true } | Frame::LoopDo), "from" | "by" => matches!(f, Frame::ShowRhs),
+            "until" => matches!(f, Frame::Repeat), "catch" | "finally" => matches!(f, Frame::Try { in_finally: false }), _ => false,
+        })
+    }
+    fn open_delim(&mut self, ch: Option<char>, kind: DelimKind, s: &str) -> Option<Option<usize>> {
+        if matches!(self.frames.last(), Some(Frame::ExactTerm)) && matches!(kind, DelimKind::Atom) { self.frames.pop(); }
+        self.delim_stack.clear(); if let Some(c) = ch { self.delim_stack.push(c); }
+        self.in_str = ch.is_none(); self.delim_kind = kind; step_until_closed(&mut self.delim_stack, &mut self.in_str, s)
+    }
+    fn enter_let_rhs(&mut self, is_decl: bool, do_arrow: bool, op_is_assign: bool, bar_col: Option<usize>) {
+        self.mode = ExprMode::Need; self.can_end = true; self.bare_return = false; self.after_if = false; self.can_reassign_arrow = false;
+        if let Some(bc) = bar_col { self.set_enclosing_do_bar(Some(bc)); }
+        if is_decl { self.do_lead = false; self.capped = false; }
+        else if do_arrow && !op_is_assign { self.do_lead = true; self.capped = true; }
+        else {
+            self.do_lead = false; let n = self.frames.len();
+            self.capped = !(matches!(self.frames.last(), Some(Frame::OptSemi { .. })) || (n >= 2 && matches!(self.frames[n - 1], Frame::LetRec) && matches!(self.frames[n - 2], Frame::OptSemi { .. })));
+        }
+    }
+    fn scan_hdr(&mut self, rem: &str, base_col: usize, orig: &str) -> bool {
+        let Some(mut h) = self.hdr.take() else { return false };
+        if matches!(h, Hdr::By) {
+            let t = rem.trim_start();
+            if t.is_empty() { self.hdr = Some(Hdr::By); return true; }
+            let kw = first_kw_token(t); let after = &t[kw.len()..];
+            if matches!(kw, "trivial" | "rfl" | "omega" | "decide" | "assumption" | "contradiction" | "exfalso" | "constructor" | "left" | "right" | "done" | "skip" | "sorry" | "admit" | "simp" | "dsimp" | "aesop" | "grind") && after.trim().is_empty() {
+                self.capped = true; self.mode = ExprMode::NoArg; self.can_end = false; return true;
+            }
+            if matches!(kw, "exact" | "apply" | "refine" | "refine'") && (after.is_empty() || after.starts_with(char::is_whitespace)) {
+                self.frames.push(Frame::ExactTerm); self.capped = true; self.mode = ExprMode::Need; self.can_end = true; self.do_lead = false; self.can_reassign_arrow = false;
+                return self.scan_tokens(after, base_col, orig, false, false);
+            }
+            return false;
+        }
+        if let Hdr::Let { allow_arrow, req_lhs, do_arrow, allow_eqns, bar_col, saw_tok, non_id } = h {
+            if let Some((p, op)) = find_let_sep(rem, allow_arrow, allow_eqns) {
+                let pre = &rem[..p];
+                if !valid_binder_slice(pre, self.lake_dsl_open) || ((req_lhs || op == "|") && !saw_tok && pre.trim().is_empty()) { return false; }
+                let is_id = !non_id && (if saw_tok { pre.trim().is_empty() } else { is_do_let_ident(pre) });
+                return match op {
+                    ":" => { self.frames.push(Frame::AwaitingAssign { is_decl: false, allow_arrow, do_arrow, allow_eqns, bar_col: bar_col.filter(|_| !is_id) }); self.mode = ExprMode::Need; self.can_end = true; self.bare_return = false; self.capped = true; self.do_lead = false; self.can_reassign_arrow = false; self.scan_tokens(&rem[p + 1..], base_col, orig, false, false) }
+                    "|" => { self.frames.push(Frame::Match { is_do: false, with_seen: true, arm_col: None, has_arm: false }); self.mode = ExprMode::Need; self.can_end = false; self.bare_return = false; self.capped = true; self.do_lead = false; self.can_reassign_arrow = false; self.scan_tokens(&rem[p..], base_col, orig, false, false) }
+                    _ => { self.enter_let_rhs(false, do_arrow, op == ":=", if op == ":=" { bar_col } else { bar_col.filter(|_| !is_id) }); self.scan_tokens(&rem[p + op.len()..], base_col, orig, false, false) }
+                };
+            }
+            if !valid_binder_slice(rem, self.lake_dsl_open) { return false; }
+            let (mut st, mut in_s) = (Vec::new(), false); if scan_lean_step(&mut st, &mut in_s, rem).is_none() { return false; }
+            let rt = rem.trim();
+            let (next_saw, next_non_id) = if rt.is_empty() || (!saw_tok && rt == "mut") { (saw_tok, non_id) } else { (true, non_id || saw_tok || !is_do_let_ident(rt)) };
+            self.delim_stack = st; self.in_str = in_s; if !self.delim_stack.is_empty() || self.in_str { self.delim_kind = DelimKind::Hdr; }
+            self.hdr = Some(Hdr::Let { allow_arrow, req_lhs, do_arrow, allow_eqns, bar_col, saw_tok: next_saw, non_id: next_non_id }); return true;
+        }
+        if let Some((p, op)) = find_depth0(rem, &["=>", "↦"]) {
+            let pre = &rem[..p];
+            if !valid_binder_slice(pre, self.lake_dsl_open) || (matches!(h, Hdr::Fun { saw_tok: false } | Hdr::Arm { saw_tok: false } | Hdr::Catch { saw_tok: false }) && pre.trim().is_empty()) { return false; }
+            self.mode = ExprMode::Need; self.can_end = true; self.bare_return = false; self.capped = true; self.after_if = false; self.can_reassign_arrow = false;
+            match h {
+                Hdr::Fun { .. } => { self.do_lead = false; }
+                Hdr::Arm { .. } => { let d = matches!(self.frames.last(), Some(Frame::Match { is_do: true, .. })); if d { self.frames.push(Frame::DoSeq { col: None, bar_col: None }); } self.do_lead = d; self.can_reassign_arrow = d; }
+                Hdr::Catch { .. } => { self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; }
+                _ => unreachable!(),
+            }
+            return self.scan_tokens(&rem[p + op.len()..], base_col, orig, false, false);
+        }
+        if !valid_binder_slice(rem, self.lake_dsl_open) { return false; }
+        let (mut st, mut in_s) = (Vec::new(), false); if scan_lean_step(&mut st, &mut in_s, rem).is_none() { return false; }
+        match &mut h { Hdr::Fun { saw_tok } | Hdr::Arm { saw_tok } | Hdr::Catch { saw_tok } => *saw_tok |= !rem.trim().is_empty(), _ => {} }
+        self.delim_stack = st; self.in_str = in_s; if !self.delim_stack.is_empty() || self.in_str { self.delim_kind = DelimKind::Hdr; }
+        self.hdr = Some(h); true
+    }
+    fn scan_tokens(&mut self, mut rem: &str, base_col: usize, orig: &str, mut allow_lead_op: bool, mut at_line_start: bool) -> bool {
+        if self.hdr.is_some() { return self.scan_hdr(rem, base_col, orig); }
+        while !rem.is_empty() {
+            let ws_len = rem.len() - rem.trim_start().len(); rem = &rem[ws_len..]; if rem.is_empty() { break; }
+            let (tok_col, had_ws) = (base_col + char_col(&orig[..orig.len() - rem.len()]), ws_len > 0 || at_line_start);
+            if matches!(self.frames.last(), Some(Frame::DoSeq { col: None, .. })) {
+                if rem.starts_with('{') {
+                    self.frames.pop(); let top_decl = self.decl_val_do && self.frames.is_empty();
+                    self.do_lead = false; self.can_reassign_arrow = false; self.capped = true; self.bare_return = false; at_line_start = false; allow_lead_op = false;
+                    let Some(opt_z) = self.open_delim(Some('{'), DelimKind::DoBrace { top_decl_do: top_decl }, &rem[1..]) else { return false };
+                    let Some(z) = opt_z else { return true };
+                    rem = &rem[1 + z..]; if top_decl && !rem.trim().is_empty() { return false; }
+                    self.finish_atom(false); continue;
+                }
+                if rem.starts_with(';') || is_arm_lead(rem) { return false; }
+                if let Some(Frame::DoSeq { col, bar_col }) = self.frames.last_mut() { *col = Some(tok_col); *bar_col = None; }
+                self.stmt_col = tok_col;
+            }
+            if is_arm_lead(rem) {
+                if self.mode == ExprMode::Need && matches!(self.frames.last(), Some(Frame::Match { with_seen: true, has_arm: false, .. })) {
+                    if let Some(Frame::Match { arm_col, has_arm, .. }) = self.frames.last_mut() { if arm_col.is_none() { *arm_col = Some(tok_col); } *has_arm = true; }
+                    self.capped = true; self.bare_return = false; self.hdr = Some(Hdr::Arm { saw_tok: false }); return self.scan_hdr(&rem[1..], base_col, orig);
+                }
+                let ls = at_line_start;
+                if self.mode != ExprMode::Need && !self.one_atom && self.pre_args == 0 && self.pop_auto_to(|f| match f {
+                    Frame::AwaitingAssign { allow_eqns: true, .. } | Frame::LetExprBar { .. } => true,
+                    Frame::DoSeq { col: Some(_), bar_col: Some(bc) } => tok_col >= bc,
+                    Frame::Match { with_seen: true, has_arm: true, arm_col, .. } => arm_col.is_none_or(|ac| !ls || tok_col == ac),
+                    _ => false,
+                }) {
+                    match *self.frames.last().unwrap() {
+                        Frame::AwaitingAssign { .. } => { self.frames.pop(); self.frames.push(Frame::Match { is_do: false, with_seen: true, arm_col: Some(tok_col), has_arm: true }); self.capped = true; self.bare_return = false; self.hdr = Some(Hdr::Arm { saw_tok: false }); return self.scan_hdr(&rem[1..], base_col, orig); }
+                        Frame::Match { .. } => { self.capped = true; self.bare_return = false; self.hdr = Some(Hdr::Arm { saw_tok: false }); return self.scan_hdr(&rem[1..], base_col, orig); }
+                        Frame::LetExprBar { is_do } => { self.frames.pop(); if is_do { self.frames.push(Frame::DoSeq { col: None, bar_col: None }); } self.do_lead = is_do; self.can_reassign_arrow = is_do; }
+                        Frame::DoSeq { .. } => { if let Some(Frame::DoSeq { bar_col, .. }) = self.frames.last_mut() { *bar_col = None; } self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; }
+                        _ => unreachable!(),
+                    }
+                    self.capped = true; self.mode = ExprMode::Need; self.can_end = true; self.bare_return = false; at_line_start = false; allow_lead_op = false; rem = &rem[1..]; continue;
+                }
+                return false;
+            }
+            if rem.starts_with(';') {
+                if self.mode == ExprMode::Need || self.one_atom || self.pre_args > 0 || !self.pop_auto_to(|f| matches!(f, Frame::OptSemi { .. } | Frame::DoSeq { col: Some(_), .. })) { return false; }
+                let is_opt = matches!(self.frames.last(), Some(Frame::OptSemi { .. }));
+                if is_opt { self.frames.pop(); } else if let Some(Frame::DoSeq { bar_col, .. }) = self.frames.last_mut() { *bar_col = None; }
+                self.do_lead = !is_opt; self.can_reassign_arrow = !is_opt; self.can_end = !is_opt;
+                self.capped = true; self.mode = ExprMode::Need; self.bare_return = false; self.after_if = false; at_line_start = false; allow_lead_op = false; rem = &rem[1..]; continue;
+            }
+            if self.mode == ExprMode::Need && at_line_start && allow_lead_op {
+                if rem.starts_with("|>.") { let Some(r) = consume_proj_chain(&rem[2..]) else { return false }; rem = r; self.capped = true; self.mode = ExprMode::CanArg; at_line_start = false; self.do_lead = false; continue; }
+                if let Some(op) = LEAN_POST_OPS.iter().find(|&&op| rem.starts_with(op)) { rem = &rem[op.len()..]; self.capped |= *op != "⁻¹"; self.mode = ExprMode::NoArg; at_line_start = false; self.do_lead = false; continue; }
+                if let Some(r) = rem.strip_prefix(',').or_else(|| strip_bin_op(rem)) { rem = r; self.capped = true; self.mode = ExprMode::Need; self.can_end = true; at_line_start = false; self.do_lead = false; continue; }
+            }
+            let arg_ok = self.mode == ExprMode::Need || (self.mode == ExprMode::CanArg && had_ws);
+            let (was_start, was_if, was_do_lead) = (std::mem::replace(&mut at_line_start, false), std::mem::replace(&mut self.after_if, false), std::mem::replace(&mut self.do_lead, false));
+            self.bare_return = false;
+            if rem.starts_with("..") && !rem.starts_with("...") {
+                if !((self.mode == ExprMode::CanArg && had_ws) || (was_start && allow_lead_op)) { return false; }
+                self.can_reassign_arrow = false; rem = &rem[2..]; self.mode = ExprMode::CanArg; continue;
+            }
+            if let Some(p) = ["s!\"", "f!\"", "m!\"", "v!\"", "\""].into_iter().find(|p| rem.starts_with(p)) {
+                let Some(opt_z) = arg_ok.then(|| { self.can_reassign_arrow = false; self.open_delim(None, DelimKind::Atom, &rem[p.len()..]) }).flatten() else { return false };
+                let Some(z) = opt_z else { return true };
+                let Some(r) = consume_proj_chain(&rem[p.len() + z..]) else { return false }; rem = r; self.finish_atom(false); continue;
+            }
+            if let Some(sym) = ["()", "*...*", "∅", "∎", "◾", "⊤", "⊥", "✓", "⋯"].into_iter().find(|p| rem.starts_with(p)) {
+                let Some(r) = arg_ok.then(|| consume_proj_chain(&rem[sym.len()..])).flatten() else { return false };
+                self.can_reassign_arrow = false; rem = r; self.finish_atom(false); continue;
+            }
+            if let Some((q, ch)) = [("#[", '['), ("#v[", '['), ("%[", '['), ("-[", '['), ("(", '('), ("[", '['), ("{", '{'), ("⟨", '⟨'), ("⦃", '⦃'), ("‹", '‹'), ("⌜", '⌜'), ("⟦", '⟦')].into_iter().find_map(|(p, ch)| rem.starts_with(p).then_some((p.len(), ch))) {
+                let idx_sfx = q == 1 && ch == '[' && !had_ws && self.mode != ExprMode::Need;
+                if !idx_sfx && !arg_ok { return false; }
+                if q == 1 && ch == '(' && self.mode == ExprMode::Need { if self.can_reassign_arrow { self.reassign_pat = true; } }
+                else if !idx_sfx { self.can_reassign_arrow = false; self.reassign_pat = false; }
+                let can_call = ch == '(' || (matches!(self.frames.last(), Some(Frame::Forall { seen_colon: false })) && matches!(ch, '{' | '[' | '⦃'));
+                let Some(opt_z) = self.open_delim(Some(ch), if idx_sfx { DelimKind::IdxSfx } else { DelimKind::Atom }, &rem[q..]) else { return false };
+                let Some(z) = opt_z else { return true };
+                rem = &rem[q + z..]; if idx_sfx && (rem.starts_with('?') || (rem.starts_with('!') && !rem.starts_with("!="))) { rem = &rem[1..]; }
+                let Some(r) = consume_proj_chain(rem) else { return false }; rem = r; if !idx_sfx { self.finish_atom(can_call); } continue;
+            }
+            if rem.starts_with('`') {
+                if !arg_ok { return false; }
+                self.can_reassign_arrow = false;
+                if let Some(q) = rem.strip_prefix("``(").or_else(|| rem.strip_prefix("`(")) {
+                    let Some(opt_z) = self.open_delim(Some('('), DelimKind::Atom, q) else { return false };
+                    let Some(z) = opt_z else { return true }; let Some(r) = consume_proj_chain(&q[z..]) else { return false }; rem = r;
+                } else { let Some(n) = scan_lean_backtick_atom(rem) else { return false }; rem = if rem[..n].ends_with(['+', '*']) { &rem[n..] } else { let Some(r) = consume_proj_chain(&rem[n..]) else { return false }; r }; }
+                self.finish_atom(false); continue;
+            }
+            if rem.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                let Some(n) = arg_ok.then(|| scan_lean_number(rem)).flatten().filter(|&n| !rem[n..].chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«')) else { return false };
+                self.can_reassign_arrow = false; rem = &rem[n..]; self.finish_atom(false); continue;
+            }
+            if rem.starts_with('.') && !rem.starts_with("..") {
+                if !arg_ok { return false; }
+                self.can_reassign_arrow = false;
+                if rem.starts_with(".(") { let Some(opt_z) = self.open_delim(Some('('), DelimKind::Atom, &rem[2..]) else { return false }; let Some(z) = opt_z else { return true }; let Some(r) = consume_proj_chain(&rem[2 + z..]) else { return false }; rem = r; self.finish_atom(false); }
+                else { let Some(r) = consume_proj_chain(rem) else { return false }; rem = r; self.finish_atom(true); }
+                continue;
+            }
+            let first_c = rem.chars().next().unwrap();
+            if first_c == '«' || matches!(first_c, '∀' | '∃' | '⨅' | '⨆' | 'λ' | 'Σ') || is_lean_id_first(first_c) {
+                let mut end = if first_c == '«' { let Some(k) = rem['«'.len_utf8()..].find('»') else { return false }; '«'.len_utf8() + k + '»'.len_utf8() }
+                    else if matches!(first_c, '∀' | '∃' | '⨅' | '⨆' | 'λ' | 'Σ') { first_c.len_utf8() + usize::from(first_c == 'Σ' && rem['Σ'.len_utf8()..].starts_with('\'')) }
+                    else { let mut k = rem.find(|c: char| !is_lean_id_rest(c)).unwrap_or(rem.len()); if rem[k..].starts_with('%') && is_pct_kw(&rem[..k + 1]) { k += 1; } k };
+                if matches!(self.frames.last(), Some(Frame::ExactTerm)) { self.frames.pop(); }
+                if &rem[..end] == "Macro" && rem[end..].starts_with(".trace[") {
+                    if self.mode != ExprMode::Need || self.one_atom { return false; }
+                    self.can_reassign_arrow = false; self.capped = true; self.pre_args = 1; self.one_atom = true; self.mode = ExprMode::Need; self.can_end = false; rem = &rem["Macro.trace".len()..]; continue;
+                }
+                let kw = &rem[..end];
+                if matches!(kw, "trace" | "trace_goal") && rem[end..].starts_with('[') {
+                    if self.mode != ExprMode::Need || self.one_atom { return false; }
+                    self.can_reassign_arrow = false; self.capped = true; self.pre_args = 1; self.mode = ExprMode::Need; self.can_end = false; rem = &rem[end..]; continue;
+                }
+                let is_kw = !kw.starts_with('«') && matches!(kw, "then" | "else" | "with" | "in" | "do" | "catch" | "finally" | "until" | "matches" | "from" | "fun" | "λ" | "let" | "letI" | "let_fun" | "let_λ" | "let_delayed" | "let_tmp" | "let_expr" | "let_mvar%" | "have" | "haveI" | "clear%" | "if" | "bif" | "match" | "match_expr" | "for" | "while" | "unless" | "try" | "repeat" | "return" | "get_config?" | "nat_lit" | "eval_prec" | "eval_prio" | "json%" | "value_of%" | "elabToSyntax%" | "html%" | "println!" | "throwError" | "throwErrorAt" | "reportIssue!" | "reportDbgIssue!" | "reportEMatchIssue!" | "throwNamedError" | "logNamedError" | "logNamedWarning" | "throwNamedErrorAt" | "logNamedErrorAt" | "logNamedWarningAt" | "with_annotate_term" | "panic!" | "dbg_trace" | "idbg" | "assert!" | "debug_assert!" | "assert" | "nomatch" | "show" | "show_term" | "show_term_elab" | "suffices" | "leading_parser" | "trailing_parser" | "eval_ver%" | "include_str" | "include_str%" | "mod_cast" | "without_expected_type" | "calc" | "satisfies_binder_pred%" | "wait_for_expected_type%" | "no_error_if_unused%" | "contract_eposts%" | "no_index" | "unsafe" | "run_io" | "by" | "by?" | "by_elab" | "forall" | "∀" | "exists" | "∃" | "Σ" | "Σ'" | "⨅" | "⨆" | "unreachable!" | "break" | "continue" | "skip" | "sorry" | "nofun" | "decl_name%" | "struct_inst_default%" | "exact?%" | "default_or_ofNonempty%");
+                if !is_kw { let Some(r) = consume_proj_chain(&rem[end..]) else { return false }; end = rem.len() - r.len(); }
+                let after = &rem[end..];
+                if was_start && allow_lead_op && self.frames.is_empty() && matches!(kw, "then" | "else" | "with" | "from" | "by" | "do" | "in" | "catch" | "finally" | "until") {
+                    if kw == "with" { self.frames.push(Frame::Match { is_do: false, with_seen: true, arm_col: None, has_arm: false }); }
+                    else if kw == "do" { self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; }
+                    else if kw == "by" { self.capped = true; self.hdr = Some(Hdr::By); return self.scan_hdr(after, base_col, orig); }
+                    else if matches!(kw, "catch" | "finally") {
+                        self.frames.push(Frame::Try { in_finally: kw == "finally" });
+                        if kw == "catch" { self.hdr = Some(Hdr::Catch { saw_tok: false }); return self.scan_hdr(after, base_col, orig); }
+                        self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true;
+                    }
+                    self.capped = true; rem = after; self.mode = ExprMode::Need; self.can_end = true; continue;
+                }
+                if self.mode != ExprMode::Need {
+                    match kw {
+                        "then" if self.pop_auto_to(|f| matches!(f, Frame::TermIf { has_then: false } | Frame::DoIf { has_then: false, .. })) => {
+                            self.can_reassign_arrow = false;
+                            if let Some(Frame::DoIf { has_then, .. }) = self.frames.last_mut() { *has_then = true; self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; }
+                            else if let Some(Frame::TermIf { has_then }) = self.frames.last_mut() { *has_then = true; self.do_lead = false; }
+                            rem = after; self.mode = ExprMode::Need; self.can_end = true; continue;
+                        }
+                        "else" if self.pop_auto_to(|f| matches!(f, Frame::TermIf { has_then: true }) || matches!(f, Frame::DoIf { col, has_then: true } if tok_col >= col)) => {
+                            self.can_reassign_arrow = false;
+                            if let Frame::DoIf { col: ic, .. } = *self.frames.last().unwrap() {
+                                if let Some(a_if) = after.trim_start().strip_prefix("if").filter(|r| r.is_empty() || !r.chars().next().is_some_and(is_lean_id_rest)) {
+                                    *self.frames.last_mut().unwrap() = Frame::DoIf { col: ic, has_then: false }; self.do_lead = false; self.after_if = true; rem = a_if; self.mode = ExprMode::Need; self.can_end = false; continue;
+                                }
+                                self.frames.pop(); self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true;
+                            } else { self.frames.pop(); self.do_lead = false; }
+                            rem = after; self.mode = ExprMode::Need; self.can_end = true; continue;
+                        }
+                        "with" if self.pop_auto_to(|f| matches!(f, Frame::Match { with_seen: false, .. })) => {
+                            if !after.trim_start().is_empty() && !is_arm_lead(after.trim_start()) { return false; }
+                            if let Some(Frame::Match { with_seen, .. }) = self.frames.last_mut() { *with_seen = true; }
+                            self.can_reassign_arrow = false; rem = after; self.mode = ExprMode::Need; self.can_end = true; continue;
+                        }
+                        "in" if self.pop_auto_to(|f| matches!(f, Frame::For { has_in: false } | Frame::OptSemi { .. })) => {
+                            if let Some(Frame::For { has_in }) = self.frames.last_mut() { *has_in = true; } else { self.frames.pop(); }
+                            self.capped = true; self.do_lead = false; self.can_reassign_arrow = false; rem = after; self.mode = ExprMode::Need; self.can_end = true; continue;
+                        }
+                        "do" if self.pop_auto_to(|f| matches!(f, Frame::For { has_in: true } | Frame::LoopDo)) => {
+                            self.frames.pop(); self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; self.capped = true; rem = after; self.mode = ExprMode::Need; self.can_end = true; continue;
+                        }
+                        "from" | "by" if self.pop_auto_to(|f| matches!(f, Frame::ShowRhs)) => {
+                            self.frames.pop(); self.capped = true; self.do_lead = false; self.can_reassign_arrow = false;
+                            if kw == "by" { self.hdr = Some(Hdr::By); return self.scan_hdr(after, base_col, orig); }
+                            rem = after; self.mode = ExprMode::Need; self.can_end = true; continue;
+                        }
+                        "until" if self.pop_auto_to(|f| matches!(f, Frame::Repeat)) => { self.frames.pop(); self.capped = true; self.do_lead = false; self.can_reassign_arrow = false; rem = after; self.mode = ExprMode::Need; self.can_end = true; continue; }
+                        "catch" | "finally" if self.pop_auto_to(|f| matches!(f, Frame::Try { in_finally: false })) => {
+                            self.capped = true; self.can_reassign_arrow = false;
+                            if kw == "finally" { if let Some(Frame::Try { in_finally }) = self.frames.last_mut() { *in_finally = true; } self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; rem = after; self.mode = ExprMode::Need; self.can_end = true; continue; }
+                            if is_arm_lead(after.trim_start()) { self.frames.push(Frame::Match { is_do: true, with_seen: true, arm_col: None, has_arm: false }); rem = after; self.mode = ExprMode::Need; self.can_end = false; continue; }
+                            self.hdr = Some(Hdr::Catch { saw_tok: false }); return self.scan_hdr(after, base_col, orig);
+                        }
+                        "matches" => { self.capped = true; self.can_reassign_arrow = false; rem = after; self.mode = ExprMode::Need; self.can_end = true; continue; }
+                        _ if !arg_ok => return false,
+                        _ => {}
+                    }
+                }
+                if is_kw { self.can_reassign_arrow = false; }
+                match kw {
+                    "html%" | "then" | "else" | "with" | "in" | "catch" | "finally" | "until" | "matches" | "from" => return false,
+                    "by" | "by?" | "by_elab" => {
+                        if self.mode != ExprMode::Need || self.one_atom { return false; }
+                        self.capped = true; self.hdr = Some(Hdr::By); return self.scan_hdr(after, base_col, orig);
+                    }
+                    "do" => {
+                        if self.one_atom { return false; }
+                        let b = after.trim_start(); rem = b.strip_prefix("<-").or_else(|| b.strip_prefix('←')).map_or(b, str::trim_start);
+                        self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; self.capped = true; self.mode = ExprMode::Need; self.can_end = true;
+                    }
+                    "fun" | "λ" => {
+                        if self.one_atom { return false; }
+                        self.capped = true; let at = after.trim_start();
+                        if is_arm_lead(at) { self.frames.push(Frame::Match { is_do: false, with_seen: true, arm_col: None, has_arm: false }); rem = at; self.mode = ExprMode::Need; self.can_end = false; continue; }
+                        self.hdr = Some(Hdr::Fun { saw_tok: false }); return self.scan_hdr(after, base_col, orig);
+                    }
+                    "let" | "letI" | "let_fun" | "let_λ" | "let_delayed" | "let_tmp" | "let_expr" | "let_mvar%" | "have" | "haveI" => {
+                        if self.mode != ExprMode::Need || self.one_atom { return false; }
+                        self.capped = true; let (is_if_let, at) = (kw == "let" && was_if, after.trim_start());
+                        if !is_if_let && !was_do_lead && kw == "let" && at.strip_prefix("mut").is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace)) { return false; }
+                        if !is_if_let && kw == "let" {
+                            if let Some(a_rec) = at.strip_prefix("rec").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+                                if !was_do_lead { self.frames.push(Frame::OptSemi { col: tok_col }); }
+                                self.frames.push(Frame::LetRec); self.hdr = Some(Hdr::Let { allow_arrow: false, req_lhs: true, do_arrow: false, allow_eqns: true, bar_col: None, saw_tok: false, non_id: false }); return self.scan_hdr(a_rec, base_col, orig);
+                            }
+                        }
+                        if !is_if_let && !(was_do_lead && matches!(kw, "let" | "have" | "let_expr")) { self.frames.push(Frame::OptSemi { col: tok_col }); }
+                        if kw == "let_expr" { self.frames.push(Frame::LetExprBar { is_do: was_do_lead }); }
+                        let bar_col = (!is_if_let && was_do_lead && kw == "let").then_some(tok_col);
+                        let allow_eqns = !is_if_let && !matches!(kw, "let_expr" | "let_mvar%");
+                        self.hdr = Some(Hdr::Let { allow_arrow: is_if_let || matches!(kw, "let" | "let_expr"), req_lhs: is_if_let || !matches!(kw, "let" | "have"), do_arrow: !is_if_let && was_do_lead && kw == "let", allow_eqns, bar_col, saw_tok: false, non_id: false });
+                        return self.scan_hdr(after, base_col, orig);
+                    }
+                    "get_config?" | "nat_lit" | "eval_prec" | "eval_prio" | "json%" | "value_of%" | "elabToSyntax%" | "println!" | "include_str" | "include_str%" | "clear%" => {
+                        if self.mode != ExprMode::Need || self.one_atom { return false; }
+                        if kw == "clear%" { self.frames.push(Frame::OptSemi { col: tok_col }); }
+                        self.capped = true; self.one_atom = true; rem = after; self.mode = ExprMode::Need; self.can_end = false;
+                    }
+                    "throwErrorAt" | "with_annotate_term" | "throwNamedError" | "logNamedError" | "logNamedWarning" | "throwNamedErrorAt" | "logNamedErrorAt" | "logNamedWarningAt" => {
+                        if self.mode != ExprMode::Need || self.one_atom { return false; }
+                        self.capped = true; self.pre_args = if matches!(kw, "throwNamedErrorAt" | "logNamedErrorAt" | "logNamedWarningAt") { 2 } else { 1 }; rem = after; self.mode = ExprMode::Need; self.can_end = false;
+                    }
+                    "sorry" | "nofun" | "decl_name%" | "struct_inst_default%" | "exact?%" | "default_or_ofNonempty%" => {
+                        let rest = if kw == "default_or_ofNonempty%" { after.trim_start().strip_prefix("unsafe").filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).unwrap_or(after) } else { after };
+                        if self.mode == ExprMode::Need && !self.one_atom && self.pre_args == 0 { self.capped = true; }
+                        let Some(r) = consume_proj_chain(rest) else { return false }; rem = r; self.finish_atom(false);
+                    }
+                    _ if is_kw => {
+                        if (self.mode != ExprMode::Need && !matches!(kw, "run_io" | "no_index")) || self.one_atom { return false; }
+                        match kw {
+                            "if" => { self.frames.push(if was_do_lead { Frame::DoIf { col: tok_col, has_then: false } } else { Frame::TermIf { has_then: false } }); self.after_if = true; }
+                            "bif" => self.frames.push(Frame::TermIf { has_then: false }), "match" | "match_expr" => self.frames.push(Frame::Match { is_do: was_do_lead, with_seen: false, arm_col: None, has_arm: false }),
+                            "for" => self.frames.push(Frame::For { has_in: false }),
+                            "while" => { self.frames.push(Frame::LoopDo); self.after_if = true; }
+                            "unless" => self.frames.push(Frame::LoopDo),
+                            "forall" | "∀" | "exists" | "∃" | "Σ" | "Σ'" | "⨅" | "⨆" => self.frames.push(Frame::Forall { seen_colon: false }),
+                            "dbg_trace" | "idbg" | "assert!" | "debug_assert!" if !was_do_lead => self.frames.push(Frame::OptSemi { col: tok_col }),
+                            "suffices" => { self.frames.push(Frame::OptSemi { col: tok_col }); self.frames.push(Frame::ShowRhs); } "show" => self.frames.push(Frame::ShowRhs),
+                            "try" | "repeat" => { self.frames.push(if kw == "try" { Frame::Try { in_finally: false } } else { Frame::Repeat }); self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; }
+                            "return" => self.bare_return = true, _ => {}
+                        }
+                        self.capped = true; rem = after;
+                        if matches!(kw, "unreachable!" | "break" | "continue" | "skip") { self.mode = ExprMode::NoArg; }
+                        else { self.mode = ExprMode::Need; self.can_end = matches!(kw, "return" | "try" | "repeat" | "forall" | "∀" | "exists" | "∃" | "Σ" | "Σ'" | "⨅" | "⨆" | "suffices" | "show"); }
+                    }
+                    _ if end == kw.len() && is_active_lean_cmd(kw, self.lake_dsl_open) => return false,
+                    _ => {
+                        if rem[..end].ends_with('»') && after.chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«') { return false; }
+                        if self.mode == ExprMode::Need && self.can_reassign_arrow { self.reassign_pat = kw == "_"; }
+                        else { self.can_reassign_arrow = false; self.reassign_pat = false; }
+                        rem = after; self.finish_atom(!matches!(kw, "true" | "false" | "__dir__" | "__name__" | "max_prec" | "Prop"));
+                    }
+                }
+                continue;
+            }
+            if matches!(first_c, '?' | '·') {
+                if !arg_ok { return false; }
+                self.can_reassign_arrow = false; rem = &rem[first_c.len_utf8() + rem[first_c.len_utf8()..].find(|c: char| !is_lean_id_rest(c)).unwrap_or(rem.len() - first_c.len_utf8())..];
+                self.finish_atom(false); continue;
+            }
+            if arg_ok && !self.one_atom {
+                if let Some(p) = ["*...<", "*...=", "*..."].into_iter().find(|p| rem.starts_with(p)) { if self.mode == ExprMode::Need { self.capped = true; } self.can_reassign_arrow = false; rem = &rem[p.len()..]; self.mode = ExprMode::Need; self.can_end = false; continue; }
+                if !rem.starts_with("!=") {
+                    if let Some(p) = ["!", "↑", "⇑", "↥"].into_iter().find(|p| rem.starts_with(p)) { self.can_reassign_arrow = false; rem = &rem[p.len()..]; self.mode = ExprMode::Need; self.can_end = false; continue; }
+                    if self.mode == ExprMode::Need { if let Some(p) = ["~~~", "@&"].into_iter().find(|p| rem.starts_with(p)) { self.can_reassign_arrow = false; self.capped = true; rem = &rem[p.len()..]; self.mode = ExprMode::Need; self.can_end = false; continue; } }
+                }
+                if rem.starts_with('@') && !rem.starts_with("@[") && !rem.starts_with("@&") { self.can_reassign_arrow = false; rem = &rem[1..]; self.mode = ExprMode::Need; self.can_end = false; continue; }
+            }
+            if self.mode == ExprMode::Need {
+                let Some(p) = (!self.one_atom).then(|| ["←", "<-", "¬", "-", "⊢ₛ"].into_iter().find(|p| rem.starts_with(p) && !(*p == "-" && rem.starts_with("->")))).flatten() else { return false };
+                if matches!(self.frames.last(), Some(Frame::ExactTerm)) { self.frames.pop(); }
+                if self.in_do_scope() && matches!(p, "←" | "<-") { self.do_lead = true; }
+                self.can_reassign_arrow = false; self.capped = true; rem = &rem[p.len()..]; self.can_end = false; continue;
+            }
+            if rem.starts_with("|>.") { let Some(r) = consume_proj_chain(&rem[2..]) else { return false }; self.can_reassign_arrow = false; rem = r; self.capped = true; self.mode = ExprMode::CanArg; continue; }
+            if let Some(op) = LEAN_POST_OPS.iter().find(|&&op| rem.starts_with(op)) { self.can_reassign_arrow = false; rem = &rem[op.len()..]; self.capped |= *op != "⁻¹"; self.mode = ExprMode::NoArg; continue; }
+            if rem.starts_with(',') {
+                if !self.pop_auto_to(|f| matches!(f, Frame::Match { with_seen: false, .. } | Frame::For { has_in: true } | Frame::LetRec | Frame::Forall { .. })) { return false; }
+                self.can_reassign_arrow = false;
+                match *self.frames.last().unwrap() {
+                    Frame::Match { .. } => { rem = &rem[1..]; self.mode = ExprMode::Need; self.can_end = true; continue; }
+                    Frame::For { .. } => { if let Some(Frame::For { has_in }) = self.frames.last_mut() { *has_in = false; } rem = &rem[1..]; self.mode = ExprMode::Need; self.can_end = true; continue; }
+                    Frame::LetRec => { self.hdr = Some(Hdr::Let { allow_arrow: false, req_lhs: true, do_arrow: false, allow_eqns: true, bar_col: None, saw_tok: false, non_id: false }); return self.scan_hdr(&rem[1..], base_col, orig); }
+                    Frame::Forall { .. } => { self.frames.pop(); self.capped = true; rem = &rem[1..]; self.mode = ExprMode::Need; self.can_end = true; continue; }
+                    _ => unreachable!(),
+                }
+            }
+            if rem.starts_with(":=") {
+                if self.one_atom || self.pre_args > 0 { return false; }
+                if self.pop_auto_to(|f| matches!(f, Frame::AwaitingAssign { .. })) {
+                    let Some(Frame::AwaitingAssign { is_decl, do_arrow, .. }) = self.frames.pop() else { unreachable!() };
+                    if is_decl && self.stmt_col == 0 && !rem[2..].trim().is_empty() { self.stmt_col = tok_col + 2 + lead_ws_cols(&rem[2..]); }
+                    self.enter_let_rhs(is_decl, do_arrow, true, None);
+                    rem = &rem[2..]; continue;
+                }
+                if self.can_reassign_arrow && matches!(self.frames.last(), Some(Frame::DoSeq { col: Some(_), .. })) {
+                    self.can_reassign_arrow = false; self.reassign_pat = false; self.do_lead = false; self.capped = true; rem = &rem[2..]; self.mode = ExprMode::Need; self.can_end = true; continue;
+                }
+                return false;
+            }
+            if let Some(r) = rem.strip_prefix("<-").filter(|r| !r.starts_with('-')).or_else(|| rem.strip_prefix('←')) {
+                if self.one_atom || self.pre_args > 0 { return false; }
+                if self.pop_auto_to(|f| matches!(f, Frame::AwaitingAssign { allow_arrow: true, .. })) {
+                    let Some(Frame::AwaitingAssign { is_decl, do_arrow, bar_col, .. }) = self.frames.pop() else { unreachable!() };
+                    self.enter_let_rhs(is_decl, do_arrow, false, bar_col);
+                    rem = r; continue;
+                }
+                let Some(&Frame::DoSeq { col: Some(sc), .. }) = self.frames.last().filter(|_| self.can_reassign_arrow) else { return false };
+                let pat = std::mem::replace(&mut self.reassign_pat, false);
+                self.can_reassign_arrow = false; if pat { self.set_enclosing_do_bar(Some(sc)); } self.do_lead = true; self.capped = true; rem = r; self.mode = ExprMode::Need; self.can_end = true; continue;
+            }
+            if let Some(r) = strip_bin_op(rem).filter(|_| !rem.starts_with("~m") || had_ws) {
+                if rem.starts_with(':') && !rem.starts_with("::") {
+                    if let Some(Frame::Forall { seen_colon }) = self.frames.last_mut() { *seen_colon = true; }
+                } else {
+                    self.can_reassign_arrow = false;
+                }
+                self.capped = true; rem = r; self.mode = ExprMode::Need; self.can_end = true; continue;
+            }
+            return false;
+        }
+        !(self.pre_args > 0 || self.one_atom || (self.mode == ExprMode::Need && !self.can_end)) && { if self.mode == ExprMode::Need && self.bare_return { self.mode = ExprMode::NoArg; self.bare_return = false; } true }
+    }
+    pub(super) fn is_complete(&self) -> bool {
+        !self.pending_do && !self.acc.is_empty() && self.delim_stack.is_empty() && !self.in_str && self.hdr.is_none() && self.pre_args == 0 && !self.one_atom && self.mode != ExprMode::Need && self.frames.iter().all(|f| f.auto_close()) && !has_open_block(&self.acc) && !has_trailing_op(&self.acc)
+    }
+    pub(super) fn from_rhs(rhs_raw: &str, lead_col: usize, line_indent: usize, min_col: usize, decl_val_do: bool, lake_dsl_open: bool) -> Option<Option<Self>> {
+        let (ws, rhs) = (lead_ws_cols(rhs_raw), rhs_raw.trim()); if rhs.is_empty() { return (!decl_val_do).then_some(None); }
+        let (tok_col, scol) = (lead_col + ws, if line_indent > 0 { line_indent } else { lead_col + ws });
+        let mut es = Self::empty(min_col, scol, decl_val_do, lake_dsl_open);
+        if rhs == "do" { es.pending_do = true; es.stmt_col = tok_col; return Some(Some(es)); }
+        if let Some(rest) = rhs.strip_prefix("do").filter(|r| r.starts_with(|c: char| c.is_whitespace() || c == '{')) {
+            let (r_ws, body) = (lead_ws_cols(rest), rest.trim_start());
+            es.frames.push(Frame::DoSeq { col: None, bar_col: None }); es.do_lead = true; es.can_reassign_arrow = true; es.capped = true;
+            return es.scan_tokens(body, tok_col + 2 + r_ws, body, false, true).then(|| { es.acc = body.to_string(); Some(es) });
+        }
+        (!decl_val_do && es.scan_tokens(rhs, tok_col, rhs, false, true)).then(|| { es.acc = rhs.to_string(); Some(es) })
+    }
+    fn push_acc(&mut self, chunk: &str) {
+        if !self.acc.is_empty() { self.acc.push(' '); }
+        self.acc.push_str(chunk);
+    }
+    fn step_open_delim_line(&mut self, chunk: &str, indent: usize) -> bool {
+        if self.in_str && !chunk.starts_with('"') { return false; }
+        let Some(opt_z) = step_until_closed(&mut self.delim_stack, &mut self.in_str, chunk) else { return false };
+        let Some(z) = opt_z else { self.push_acc(chunk); return true; };
+        let (rest, mut tail) = (&chunk[z..], &chunk[z..]);
+        match self.delim_kind {
+            DelimKind::Hdr => return self.scan_hdr(rest, indent + char_col(&chunk[..z]), rest) && { self.push_acc(chunk); true },
+            DelimKind::DoBrace { top_decl_do } => { if top_decl_do && !rest.trim().is_empty() { return false; } self.finish_atom(false); if top_decl_do { self.push_acc(chunk); return true; } }
+            DelimKind::IdxSfx => { let r = if rest.starts_with('?') || (rest.starts_with('!') && !rest.starts_with("!=")) { &rest[1..] } else { rest }; let Some(rp) = consume_proj_chain(r) else { return false }; tail = rp; }
+            DelimKind::Atom => { let Some(rp) = consume_proj_chain(rest) else { return false }; if !self.in_do_scope() { self.stmt_col = indent; } self.finish_atom(false); tail = rp; }
+        }
+        let rem = tail.trim_start(); if rem.is_empty() { self.push_acc(chunk); return true; }
+        let tcol = indent + (char_col(chunk) - char_col(rem));
+        !self.decl_val_do && (starts_with_cont_op(rem) || self.frame_expects_kw(rem, tcol))
+            && self.scan_tokens(rem, tcol, rem, false, false) && { self.push_acc(chunk); true }
+    }
+    pub(super) fn advance_col0(&mut self, trimmed: &str) -> bool { self.try_advance(trimmed, 0) }
+    pub(super) fn advance_indented(&mut self, chunk: &str, indent: usize) -> bool { indent > 0 && self.try_advance(chunk, indent) }
+    fn try_advance(&mut self, chunk: &str, indent: usize) -> bool { let mut next = self.clone(); next.advance_line(chunk, indent) && { *self = next; true } }
+    fn advance_line(&mut self, chunk: &str, indent: usize) -> bool {
+        if self.pending_do {
+            if indent == 0 || indent <= self.min_col { return false; }
+            self.pending_do = false; self.frames.push(Frame::DoSeq { col: None, bar_col: None }); self.do_lead = true; self.can_reassign_arrow = true; self.capped = true; self.stmt_col = indent;
+            return self.scan_tokens(chunk, indent, chunk, false, true) && { self.acc = chunk.to_string(); true };
+        }
+        if !self.delim_stack.is_empty() || self.in_str { return (indent == 0 || indent >= self.min_col) && self.step_open_delim_line(chunk, indent); }
+        if if indent == 0 { self.acc.is_empty() || self.decl_val_do || chunk.starts_with([']', ')', '}', '⟩']) } else { indent < self.min_col || (indent == self.min_col && !starts_with_cont_op(chunk)) } { return false; }
+        let (is_bar, first_w) = (is_arm_lead(chunk), first_kw_token(chunk));
+        if self.hdr.is_some() {
+            if matches!(self.hdr, Some(Hdr::By)) && indent == 0 { return false; }
+            if indent > 0 {
+                if !matches!(self.hdr, Some(Hdr::By)) && self.innermost_do_col().is_some_and(|sc| indent < sc) { return false; }
+                if matches!(self.hdr, Some(Hdr::Fun { saw_tok: false })) && is_bar {
+                    self.hdr = None; self.frames.push(Frame::Match { is_do: false, with_seen: true, arm_col: Some(indent), has_arm: false });
+                    self.mode = ExprMode::Need; self.can_end = false; self.stmt_col = indent;
+                    return self.scan_tokens(chunk, indent, chunk, false, true) && { self.push_acc(chunk); true };
+                }
+            }
+            return self.scan_hdr(chunk, indent, chunk) && { self.push_acc(chunk); true };
+        }
+        if indent == 0 && !matches!(self.frames.last(), Some(Frame::ExactTerm)) && (has_trailing_op(&self.acc) || has_open_block(&self.acc)) { return false; }
+        if self.mode == ExprMode::Need {
+            if indent == 0 { if !matches!(self.frames.last(), Some(Frame::Forall { seen_colon: false } | Frame::ShowRhs | Frame::ExactTerm)) { return false; } }
+            else {
+                if !matches!(self.frames.last(), Some(Frame::DoSeq { col: None, .. })) && self.innermost_do_col().is_some_and(|sc| indent < sc) { return false; }
+                let n = self.frames.len();
+                if let Some(&Frame::Match { with_seen: true, has_arm, arm_col, .. }) = self.frames.last() { if (!has_arm && !is_bar) || (has_arm && arm_col.is_some_and(|ac| indent < ac)) { return false; } }
+                else if n >= 2 && matches!(self.frames[n - 1], Frame::DoSeq { col: None, .. }) && matches!(self.frames[n - 2], Frame::Match { arm_col: Some(ac), has_arm: true, .. } if indent < ac) { return false; }
+                if !self.in_do_scope() { self.stmt_col = indent; }
+            }
+            return self.scan_tokens(chunk, indent, chunk, false, true) && { self.push_acc(chunk); true };
+        }
+        let assign_or_arrow_cont = (chunk.starts_with(":=") || chunk.starts_with('←') || (chunk.starts_with("<-") && !chunk.starts_with("<--")))
+            && self.is_op_cont_expected(chunk, indent)
+            && (!matches!(self.frames.last(), Some(Frame::DoSeq { col: Some(_), .. })) || (indent > 0 && indent > self.stmt_col));
+        if starts_with_cont_op(chunk) || assign_or_arrow_cont || (chunk.starts_with(',') && self.is_op_cont_expected(chunk, indent)) || (indent > 0 && is_bar && self.is_op_cont_expected(chunk, indent)) {
+            while matches!(self.frames.last(), Some(Frame::DoSeq { col: Some(sc), .. }) if indent < *sc || indent == 0) { self.frames.pop(); }
+            return self.scan_tokens(chunk, indent, chunk, false, true) && { self.push_acc(chunk); true };
+        }
+        if matches!(self.frames.last(), Some(Frame::Forall { seen_colon: false })) && !chunk.starts_with(',') {
+            return (indent == 0 || !self.innermost_do_col().is_some_and(|sc| indent < sc)) && self.scan_tokens(chunk, indent, chunk, false, true) && { self.push_acc(chunk); true };
+        }
+        if indent > 0 && self.can_app() && !is_bar && !self.frame_expects_kw(chunk, indent) && indent > self.stmt_col && !matches!(self.frames.last(), Some(Frame::OptSemi { col: oc }) if indent <= *oc) && self.innermost_do_col().is_none_or(|sc| indent > sc) {
+            return self.scan_tokens(chunk, indent, chunk, false, true) && { self.push_acc(chunk); true };
+        }
+        loop {
+            let Some(&top) = self.frames.last() else { return false };
+            match top {
+                Frame::LetRec => { self.frames.pop(); }
+                Frame::DoSeq { col: Some(sc), .. } => {
+                    if indent == 0 || indent < sc { self.frames.pop(); continue; }
+                    if indent > sc { return false; }
+                    let n = self.frames.len();
+                    if n >= 2 && (match self.frames[n - 2] { Frame::DoIf { col: ic, has_then: true } => first_w == "else" && indent >= ic, Frame::Try { in_finally: false } => matches!(first_w, "catch" | "finally"), Frame::Repeat => first_w == "until", Frame::Match { with_seen: true, arm_col: Some(ac), .. } => is_bar && indent == ac, _ => false } || (first_w == "in" && self.peek_auto_to(|f| matches!(f, Frame::OptSemi { .. })))) { self.frames.pop(); continue; }
+                    if let Some(Frame::DoSeq { bar_col, .. }) = self.frames.last_mut() { *bar_col = None; }
+                    self.stmt_col = indent; self.mode = ExprMode::Need; self.can_end = false; self.capped = false; self.do_lead = true; self.can_reassign_arrow = true; self.reassign_pat = false; break;
+                }
+                Frame::DoIf { col: ic, has_then } => if !has_then { if indent > 0 && first_w == "then" { break; } return false; } else if indent > 0 && first_w == "else" && indent >= ic { break; } else { self.frames.pop(); },
+                Frame::TermIf { has_then } => if first_w == (if has_then { "else" } else { "then" }) { break; } else { return false; },
+                Frame::Match { with_seen, arm_col, has_arm, .. } => {
+                    if !with_seen { if first_w == "with" { break; } return false; }
+                    if indent > 0 && is_bar {
+                        match arm_col {
+                            None => { if let Some(Frame::Match { arm_col: s, .. }) = self.frames.last_mut() { *s = Some(indent); } self.mode = ExprMode::Need; self.can_end = false; self.stmt_col = indent; break; }
+                            Some(ac) if indent == ac => { self.stmt_col = indent; break; }
+                            Some(ac) if indent < ac && has_arm => { self.frames.pop(); continue; }
+                            _ => return false,
+                        }
+                    }
+                    if !is_bar && has_arm { self.frames.pop(); continue; } else { return false; }
+                }
+                Frame::Try { in_finally } => if !in_finally && matches!(first_w, "catch" | "finally") { break; } else { self.frames.pop(); },
+                Frame::Repeat => if first_w == "until" { break; } else { self.frames.pop(); },
+                Frame::OptSemi { col: oc } => {
+                    if first_w == "in" {
+                        self.frames.pop(); self.capped = true; self.do_lead = false; self.can_reassign_arrow = false;
+                        if chunk == "in" { self.mode = ExprMode::Need; self.can_end = true; self.push_acc("in"); return true; }
+                        let (body, bcol) = (chunk[2..].trim_start(), indent + 2 + lead_ws_cols(&chunk[2..])); self.stmt_col = indent; self.mode = ExprMode::Need; self.can_end = false;
+                        return self.scan_tokens(body, bcol, body, false, true) && { self.push_acc(chunk); true };
+                    }
+                    if indent <= oc && !is_bar && !matches!(first_w, "then" | "else" | "with" | "catch" | "finally" | "until" | "from") {
+                        self.frames.pop(); self.capped = true; self.mode = ExprMode::Need; self.can_end = false; self.do_lead = false; self.can_reassign_arrow = false; self.stmt_col = indent; break;
+                    }
+                    return false;
+                }
+                Frame::ShowRhs if matches!(first_w, "from" | "by") => break, Frame::For { has_in: false } if first_w == "in" => break, Frame::For { has_in: true } | Frame::LoopDo if first_w == "do" => break, _ => return false,
+            }
+        }
+        self.scan_tokens(chunk, indent, chunk, false, true) && { self.push_acc(chunk); true }
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum RequirePhase { State(u8), InWith(Option<ExprState>) }
+impl RequirePhase {
+    pub(super) fn is_complete(&self) -> bool { match self { Self::State(s) => matches!(*s, 1 | 2 | 4 | 7 | 11 | 13 | 15), Self::InWith(Some(e)) => e.is_complete(), Self::InWith(None) => false } }
+    pub(super) fn advance(&mut self, chunk: &str, base_col: usize, indent: usize) -> bool {
+        let Self::State(mut st) = (match self { Self::InWith(Some(es)) => return es.advance_indented(chunk, indent), Self::InWith(slot @ None) => return indent > 0 && ExprState::from_rhs(chunk, indent, indent, 0, false, true).flatten().map(|es| *slot = Some(es)).is_some(), Self::State(s) => Self::State(*s) }) else { unreachable!() };
+        let (bytes, mut pos) = (chunk.as_bytes(), 0usize);
+        while pos < bytes.len() {
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() { pos += 1; }
+            if pos >= bytes.len() { break; }
+            let b = bytes[pos];
+            if b == b'/' { pos += 1; st = match st { 1 => 3, 11 | 13 | 15 => 14, _ => return false }; }
+            else if b == b'@' { pos += 1; st = match st { 1 | 2 | 4 => 5, 11 => 12, _ => return false }; }
+            else if b == b'"' || chunk[pos..].starts_with("v!\"") || chunk[pos..].starts_with('«') || matches!(b, b'(' | b'[' | b'{') || chunk[pos..].starts_with("#[") {
+                let kind = if b == b'"' { 0 } else if chunk[pos..].starts_with("v!\"") { 1 } else if chunk[pos..].starts_with('«') { 2 } else { 3 };
+                let end = match kind {
+                    0 | 1 => { let mut p = pos + if kind == 1 { 3 } else { 1 }; while p < bytes.len() && bytes[p] != b'"' { p += if bytes[p] == b'\\' { 2 } else { 1 }; } (p < bytes.len()).then(|| p + 1) }
+                    2 => chunk[pos + '«'.len_utf8()..].find('»').map(|e| pos + '«'.len_utf8() + e + '»'.len_utf8()),
+                    _ => chunk[pos..].char_indices().find_map(|(o, ch)| (matches!(ch, ')' | ']' | '}' | '⟩') && expr_state(&chunk[pos..pos + o + ch.len_utf8()]) == Some((0, false))).then_some(pos + o + ch.len_utf8())),
+                };
+                let Some(e) = end else { return false };
+                pos = e;
+                st = match (st, kind) { (0, 0) => 1, (0, 2) => 2, (3, 0 | 2) => 4, (5 | 6, _) => 7, (9, _) if kind != 1 => 11, (8 | 10 | 14, _) if kind != 1 => 15, (12, _) if kind != 1 => 13, _ => return false };
+            } else if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'\'' | b'.' | b'`') {
+                let start = pos;
+                while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'-' | b'\'' | b'.' | b'`')) { pos += 1; }
+                let w = &chunk[start..pos];
+                if w == "where" { return false; }
+                if w == "with" && matches!(st, 1 | 2 | 4 | 7 | 11 | 13 | 15) {
+                    let Some(opt_es) = ExprState::from_rhs(&chunk[pos..], base_col + char_col(&chunk[..pos]), indent, 0, false, true) else { return false };
+                    *self = Self::InWith(opt_es); return true;
+                }
+                st = match (st, w) { (1 | 2 | 4 | 7, "from") => 8, (5, "git") => 6, (8, "git") => 9, (8, "copy") => 10, (0, _) => 2, (3, _) => 4, (5 | 6, _) => 7, (9, _) => 11, (8 | 10 | 14, _) => 15, (12, _) => 13, _ => return false };
+            } else { return false; }
+        }
+        *self = Self::State(st); true
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CustomBody { Sig { delim: Vec<char>, in_str: bool, is_hook: bool, allow_type: bool, dsl: bool }, Expr(Option<ExprState>, bool) }
+impl CustomBody {
+    pub(super) fn is_complete(&self) -> bool { matches!(self, Self::Expr(Some(e), _) if e.is_complete()) }
+    fn scan_sig_step(chunk: &str, base_col: usize, line_indent: usize, delim: &mut Vec<char>, in_str: &mut bool, is_hook: bool, allow_type: bool, dsl: bool, allow_univ: bool) -> Option<Option<Self>> {
+        let mut rem = chunk;
+        if !delim.is_empty() || *in_str {
+            if *in_str && !chunk.starts_with('"') { return None; }
+            let Some(z) = step_until_closed(delim, in_str, chunk)? else { return Some(None) };
+            rem = &chunk[z..];
+        }
+        let mut first_tok = allow_univ;
+        while !rem.is_empty() {
+            rem = rem.trim_start(); if rem.is_empty() { break; }
+            let tok_col = base_col + char_col(&chunk[..chunk.len() - rem.len()]);
+            if first_tok && rem.starts_with(".{") {
+                first_tok = false; delim.push('{');
+                let Some(z) = step_until_closed(delim, in_str, &rem[2..])? else { return Some(None) };
+                rem = &rem[2 + z..]; continue;
+            }
+            first_tok = false;
+            if rem.starts_with(":=") { return ExprState::from_rhs(&rem[2..], tok_col + 2, line_indent, 0, false, dsl).map(|e| Some(Self::Expr(e, dsl))); }
+            if allow_type && rem.starts_with(':') && !rem.starts_with("::") {
+                let mut es = ExprState::empty(0, line_indent, false, dsl);
+                es.frames.push(Frame::AwaitingAssign { is_decl: true, allow_arrow: false, do_arrow: false, allow_eqns: false, bar_col: None });
+                es.can_end = true; let (r_ws, rt) = (lead_ws_cols(&rem[1..]), rem[1..].trim_start());
+                if !rt.is_empty() { if !es.scan_tokens(rt, tok_col + 1 + r_ws, rt, false, true) { return None; } es.acc = rt.to_string(); }
+                return Some(Some(Self::Expr(Some(es), dsl)));
+            }
+            if is_hook && rem.strip_prefix("do").is_some_and(|r| r.is_empty() || r.starts_with(|c: char| c.is_whitespace() || c == '{')) {
+                return ExprState::from_rhs(rem, tok_col, line_indent, 0, true, dsl).map(|e| Some(Self::Expr(e, dsl)));
+            }
+            let c = rem.chars().next().unwrap();
+            if matches!(c, '(' | '[' | '{' | '⦃') {
+                delim.push(c); let Some(z) = step_until_closed(delim, in_str, &rem[c.len_utf8()..])? else { return Some(None) };
+                rem = &rem[c.len_utf8() + z..]; continue;
+            }
+            if c == '?' { rem = &rem[1 + rem[1..].find(|d: char| !is_lean_id_rest(d)).unwrap_or(rem.len() - 1)..]; continue; }
+            let n = scan_lean_ident_core(rem)?; let tok = &rem[..n];
+            if tok.contains('.') || (!tok.contains('«') && (matches!(tok, "where" | "let" | "have" | "fun" | "if" | "then" | "else" | "match" | "with" | "by" | "do" | "in" | "for" | "return" | "try" | "catch" | "finally") || is_active_lean_cmd(tok, dsl))) { return None; }
+            rem = &rem[n..];
+        }
+        Some(None)
+    }
+    pub(super) fn from_sig_tail(sig_tail: &str, tail_col: usize, is_hook: bool, allow_type: bool, dsl: bool) -> Option<Self> {
+        let (mut delim, mut in_str) = (Vec::new(), false);
+        Some(Self::scan_sig_step(sig_tail, tail_col, 0, &mut delim, &mut in_str, is_hook, allow_type, dsl, true)?.unwrap_or(Self::Sig { delim, in_str, is_hook, allow_type, dsl }))
+    }
+    pub(super) fn advance_col0_continuation(&mut self, trimmed: &str) -> bool { if let Self::Expr(Some(e), _) = self { e.advance_col0(trimmed) } else { false } }
+    pub(super) fn advance_indented(&mut self, trimmed: &str, indent: usize) -> bool {
+        match self {
+            Self::Sig { delim, in_str, is_hook, allow_type, dsl } => {
+                let (hook, allow_ty, d, mut nd, mut ns) = (*is_hook, *allow_type, *dsl, delim.clone(), *in_str);
+                let sig_ok = |s: &str| { let r = s.trim_start(); r.is_empty() || r.starts_with(['(', '[', '{', '⦃', ':']) || (hook && r.strip_prefix("do").is_some_and(|x| x.is_empty() || x.starts_with(|c: char| c.is_whitespace() || c == '{'))) };
+                if nd.is_empty() && !ns && !sig_ok(trimmed) { return false; }
+                if (!nd.is_empty() || ns) && ((ns && !trimmed.starts_with('"')) || step_until_closed(&mut nd.clone(), &mut { ns }, trimmed).is_none_or(|fz| fz.is_some_and(|z| !sig_ok(&trimmed[z..])))) { return false; }
+                let Some(res) = Self::scan_sig_step(trimmed, indent, indent, &mut nd, &mut ns, hook, allow_ty, d, false) else { return false };
+                if let Some(done) = res { *self = done; } else { *delim = nd; *in_str = ns; }
+                true
+            }
+            Self::Expr(slot @ None, dsl) => { let d = *dsl; indent > 0 && ExprState::from_rhs(trimmed, indent, indent, 0, false, d).flatten().map(|es| *slot = Some(es)).is_some() }
+            Self::Expr(Some(es), _) => es.advance_indented(trimmed, indent),
+        }
+    }
 }
 /// Option keys a package may set (with or without the `weak.` prefix), via `leanOptions` or
 /// `-D` flags. An allowlist, so no lakefile, however it is parsed, can reach options that weaken
@@ -7450,6 +7561,7 @@ pub(super) fn finalize_package_config(
     // closed at parse time; this is the dependency half of the same gate, routed through the slot
     // `build_module_dag` already checks before it publishes a Lake trace for any module.
     if let Some(why) = pkg.inputs.iter().find_map(|i| i.unsupported.clone()) {
+        pkg.output_ownership_known = false;
         pkg.unsupported.get_or_insert(why);
     }
     let pkg_root = pkg.pkg_root.clone();
@@ -10983,6 +11095,7 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
         for (name, canonical, hash) in artifacts {
             let target = format!("@{}/{}", pkg.base_name, name);
             let mut input = InputTargetConfig {
+                materialized_output: true,
                 name: name.clone(),
                 path: canonical.strip_prefix(&root)?.to_path_buf(),
                 is_dir: false,
@@ -13489,6 +13602,7 @@ mod tests {
             inputs: Vec::new(),
             config_digest: String::new(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -13517,6 +13631,7 @@ mod tests {
             custom_target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
+            lib_name: None,
             link_unsupported: None,
         }
     }
