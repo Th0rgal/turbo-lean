@@ -22268,24 +22268,30 @@ lean_exe «sub-exe» where
                 format!("lib={},shared={}", v1.len(), v1.len())
             );
 
-            // Case 1 & 2a: Edit `Data/a.sol` (`v1` -> `v2`) and run `turbo-lean check Other.lean`.
-            // Even though `Other.lean` does not import `Smoke.A` or `DriverMain`, the workspace
-            // Lake input changed since `.turbo_verified_sources.json`, so
-            // `recheck_dependents_if_nonlocal` must rebuild AND relink both `custom-driver`
-            // (direct `needs` on `lean_exe`) and `sub-exe` (downstream of `Smoke.A` + shared root
-            // with `SharedMainLib` ordered before `@my-pkg/sub-exe:exe`).
+            // Case 1 & 2a: Edit `Data/a.sol` (`v1` -> `v2`). `check Other.lean` (#813) defers the
+            // input-bearing targets outside its import cone: nothing is relinked and the inputs
+            // stay recorded as stale. `check DriverMain.lean` must then relink `custom-driver`
+            // (direct `needs` on its root), and `check Smoke/A.lean` must relink `sub-exe`
+            // (reverse dependent `SubMain`, with `SharedMainLib` ordered before
+            // `@my-pkg/sub-exe:exe`).
             fs::write(canon_repo.join("Data/a.sol"), v2)?;
-            crate::check::run_check_command(
-                &mut store,
-                false,
-                true,
-                canon_repo.join("Other.lean"),
-                None,
-                canon_repo.clone(),
-                None,
-                false,
-                None,
-            )?;
+            for f in ["Other.lean", "DriverMain.lean", "Smoke/A.lean"] {
+                crate::check::run_check_command(
+                    &mut store,
+                    false,
+                    true,
+                    canon_repo.join(f),
+                    None,
+                    canon_repo.clone(),
+                    None,
+                    false,
+                    None,
+                )?;
+                if f == "Other.lean" {
+                    assert_eq!(run_bin(&driver_bin)?, format!("direct={}", v1.len()), "check Other.lean must not relink out-of-cone custom-driver");
+                    assert!(crate::lake_build::lake_inputs_changed_since_manifest(&canon_repo), "deferred targets must stay stale");
+                }
+            }
             assert_eq!(
                 run_bin(&driver_bin)?,
                 format!("direct={}", v2.len()),
@@ -22376,22 +22382,23 @@ lean_exe «sub-exe» where
             )?;
 
             // Mutate `Data/a.sol` back to `v1`, breaking `DriverMain.lean`'s `pinDriverLen`.
-            // Both `check Other.lean` and `pr-verify --base HEAD` must fail closed!
+            // `check Other.lean` defers `DriverMain` (#813) and leaves the inputs stale, so
+            // `pr-verify --base HEAD` must still fail closed!
             fs::write(canon_repo.join("Data/a.sol"), v1)?;
+            crate::check::run_check_command(
+                &mut store,
+                false,
+                true,
+                canon_repo.join("Other.lean"),
+                None,
+                canon_repo.clone(),
+                None,
+                false,
+                None,
+            )?;
             assert!(
-                crate::check::run_check_command(
-                    &mut store,
-                    false,
-                    true,
-                    canon_repo.join("Other.lean"),
-                    None,
-                    canon_repo.clone(),
-                    None,
-                    false,
-                    None,
-                )
-                .is_err(),
-                "check Other.lean must fail closed when input_dir edit breaks direct-needs lean_exe DriverMain"
+                crate::lake_build::lake_inputs_changed_since_manifest(&canon_repo),
+                "check Other.lean must leave the out-of-cone DriverMain stale, not record it fresh"
             );
             assert!(
                 run_pr_verify_command(

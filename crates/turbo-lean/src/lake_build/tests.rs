@@ -937,6 +937,67 @@ use super::*;
         Ok(())
     }
 
+    /// #813: after a single-file `check`, changed Lake inputs refresh only input-bearing targets
+    /// in the checked file's import cone (its imports, its reverse dependents and their imports).
+    /// `Other` is unrelated to `Smoke`, so `Smoke` is deferred,
+    /// stays stale on disk, and the inputs digest is not recorded over it. A file that is itself
+    /// input-bearing still refreshes `Smoke`.
+    #[test]
+    fn single_file_check_refreshes_only_input_bearing_targets_in_its_import_cone() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = input_bearing_tree("cone")?;
+        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
+            && Command::new("lake").arg("build").arg("Smoke").arg("Other").current_dir(&proj).output().is_ok_and(|o| o.status.success());
+        let res = (|| -> Result<()> {
+            if !built {
+                return Ok(());
+            }
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            let olean = proj.join(".lake/build/lib/lean/Smoke/A.olean");
+            let before = fs::metadata(&olean)?.modified()?;
+            fs::write(proj.join("Data/a.sol"), "contract A { uint x; }")?;
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("Other.lean"), false, true, false, true)?;
+            assert_eq!(fs::metadata(&olean)?.modified()?, before, "unrelated input-bearing `Smoke` must not be rebuilt");
+            assert!(lake_inputs_changed_since_manifest(&proj), "deferred targets must stay recorded as stale");
+            assert_eq!(crate::phase_timing::check_activity(), "hydrating traces");
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("Smoke/A.lean"), false, true, false, true)?;
+            assert_ne!(fs::metadata(&olean)?.modified()?, before, "an input-bearing target in the cone is refreshed");
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
+    /// #797: `--disallow-statement-changes` refuses a statement change against `HEAD` before any
+    /// Lean or Lake run, and lets a proof-only edit through.
+    #[test]
+    fn disallow_statement_changes_refuses_statement_edits_only() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("turbo_stmt_gate_{}_{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let Some(git) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&dir)? else {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        };
+        let res = (|| -> Result<()> {
+            fs::write(dir.join("T.lean"), "theorem t : 1 = 1 := rfl\n")?;
+            for args in [&["init", "-q"][..], &["add", "T.lean"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+                anyhow::ensure!(Command::new(&git).args(args).current_dir(&dir).env("GIT_CONFIG_GLOBAL", "/dev/null").status()?.success());
+            }
+            fs::write(dir.join("T.lean"), "theorem t : 2 = 2 := rfl\n")?;
+            ensure_no_statement_changes_for_check(&dir, Path::new("T.lean"))?;
+            std::env::set_var(DISALLOW_STATEMENT_CHANGES_ENV, "1");
+            let err = ensure_no_statement_changes_for_check(&dir, Path::new("T.lean")).expect_err("statement edit must be refused");
+            assert!(format!("{err:#}").contains("STATEMENT CHANGED"), "{err:#}");
+            fs::write(dir.join("T.lean"), "theorem t : 1 = 1 := by rfl\n")?;
+            ensure_no_statement_changes_for_check(&dir, Path::new("T.lean"))
+        })();
+        std::env::remove_var(DISALLOW_STATEMENT_CHANGES_ENV);
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// A manifest entry has to name the input bytes it was recorded against, and a *missing* entry
     /// has to read as stale once the package declares inputs.
     ///

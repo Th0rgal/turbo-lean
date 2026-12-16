@@ -75,6 +75,7 @@ TurboLean never lowers the kernel check. Some projects (typically those dependin
 | `[axioms] allow`, `[csimp] allow`, `[ffi] allow` (also `[unsafe] allow`, `[implemented_by] allow`) | **The user only** | They change what "verified" means (extra axioms, `@[csimp]` replacements, native FFI). |
 | `--allow-sorry`, `--allow-macro-cmd`, `[hygiene] allow_macro_cmd`, `[hygiene] test_modules` | **The user only** | They relax hygiene or accept unfinished proofs. |
 | `pr-verify --disallow-statement-changes` (MCP `turbo_pr_verify` `disallow_statement_changes`) | The user decides | Statement pinning is **opt-in** (default off): it fails closed when a theorem statement or definition signature changed relative to `--base`. Do not turn it off to get a PR through. |
+| `check --disallow-statement-changes` | The agent, for proof-only edits | Before any Lean run, refuses the file if its statements differ from `HEAD`, and reports the dependent closure size. Without it, a statement edit makes `check` re-check every dependent with Lake. |
 | Always enforced, no knob | n/a | Kernel check of every declaration; no `sorryAx`; only `propext`, `Quot.sound`, `Classical.choice` unless the user allowed more above. |
 
 In `pr-verify` the policy tables in `turbo-lean.toml` are read from the trusted base revision (`--base`), never from the PR head, so editing them in a PR does not weaken that gate. `ci-verify` does the same when given `--base`; without `--base` it ignores project allowlists and uses restrictive defaults (see [TRUSTED_BASE.md](TRUSTED_BASE.md), section 4).

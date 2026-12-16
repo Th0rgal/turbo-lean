@@ -653,6 +653,9 @@ pub(crate) fn run_check_command_inner(
         .canonicalize()
         .unwrap_or_else(|_| resolved_file.clone());
     phase_timer.record_span_since("setup", setup_started);
+    if canon_resolved_initial.is_file() && !emit_olean {
+        crate::lake_build::ensure_no_statement_changes_for_check(&canon_dir, &resolved_file)?;
+    }
     if canon_resolved_initial.is_file() {
         let hygiene_started = Instant::now();
         if !allow_sorry {
@@ -699,7 +702,9 @@ pub(crate) fn run_check_command_inner(
         }
         phase_timer.record_span_since("split_and_hygiene", hygiene_started);
         let import_started = Instant::now();
+        crate::phase_timing::set_check_activity("refreshing upstream imports");
         prepare_check_imports(store, &canon_dir, &canon_resolved_initial, allow_sorry, jobs)?;
+        crate::phase_timing::set_check_activity("");
         phase_timer.record_span_since("import_refresh", import_started);
     }
     let _lean_phase = crate::zygote::LeanPhaseGuard::start();
@@ -1160,6 +1165,7 @@ pub(crate) fn run_check_command_inner(
             allow_sorry,
             decl_mode,
             decl_with_sorry_siblings,
+            true,
         );
         if recheck_res.is_err() && (allow_sorry || decl_with_sorry_siblings) {
             crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(
