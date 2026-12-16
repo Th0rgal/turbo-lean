@@ -2319,8 +2319,7 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
         return overlaps(&rel, &base);
     }
     let module_prefix = |root: &Path, module: &str| {
-        let first = module.split('.').next().unwrap_or(module);
-        norm(&root.join(first))
+        norm(&root.join(module_first_rel_segment(module)))
     };
     for lib in &pkg.libs {
         let root = match &lib.src_dir {
@@ -2585,11 +2584,7 @@ pub(crate) fn resolve_source_spec_for_prebuilt_olean(
         if let Ok(rel) = canon.strip_prefix(&lib_canon) {
             if rel.extension().and_then(|e| e.to_str()) == Some("olean") {
                 let stem = rel.with_extension("");
-                let mod_name = stem
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_matches('/')
-                    .replace('/', ".");
+                let mod_name = rel_slash_to_module_name(&stem.to_string_lossy());
                 if !mod_name.is_empty() {
                     if let Some(spec) = resolve_importable_module_in_package(pkg, is_root, &mod_name) {
                         return Some(spec);

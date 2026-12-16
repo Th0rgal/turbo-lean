@@ -764,6 +764,15 @@ pub fn module_name_to_rel_slash(mod_name: &str) -> String {
     segs.join("/")
 }
 
+pub(crate) fn module_first_rel_segment(mod_name: &str) -> String {
+    let rel = module_name_to_rel_slash(mod_name);
+    rel.split('/').next().unwrap_or(mod_name).to_string()
+}
+
+pub(crate) fn rel_slash_to_module_name(rel_slash: &str) -> String {
+    format_lean_module_name_from_parts(rel_slash.replace('\\', "/").trim_matches('/').split('/'))
+}
+
 /// Resolve `mod_name` along `search_dirs` matching Lean's `findOLean` (`findWithExt`):
 /// the first directory containing the module's root package (`<pkg>/` or `<pkg>.olean`) wins,
 /// and `<rel>.olean` is looked up only inside that winning directory.
@@ -2224,14 +2233,24 @@ impl PackageConfig {
         }
     }
 
+    pub(crate) fn pkg_src_dir(&self) -> PathBuf {
+        if self.src_dir == Path::new(".") || self.src_dir.as_os_str().is_empty() { self.pkg_root.clone() } else { self.pkg_root.join(&self.src_dir) }
+    }
+    pub(crate) fn lib_src_dir(&self, lib: &LeanLibConfig) -> PathBuf {
+        match &lib.src_dir { Some(sd) if sd != Path::new(".") && !sd.as_os_str().is_empty() => self.pkg_src_dir().join(sd), _ => self.pkg_src_dir() }
+    }
+    pub(crate) fn exe_src_dir(&self, exe: &LeanExeConfig) -> PathBuf {
+        match &exe.src_dir { Some(sd) if sd != Path::new(".") && !sd.as_os_str().is_empty() => self.pkg_src_dir().join(sd), _ => self.pkg_src_dir() }
+    }
+
     /// Expected linked executable path for `exe` (`<pkg_root>/<build_dir>/<bin_dir>/<exe_name>`).
     pub fn exe_binary_path(&self, exe: &LeanExeConfig) -> PathBuf {
         let stem = exe
             .exe_name
-            .as_deref()
+            .clone()
             .filter(|s| !s.is_empty())
-            .unwrap_or(&exe.name);
-        let mut rel = PathBuf::from(stem);
+            .unwrap_or_else(|| module_name_to_rel_slash(&exe.name).replace('/', "-"));
+        let mut rel = PathBuf::from(&stem);
         let suffix = std::env::consts::EXE_SUFFIX;
         if !suffix.is_empty() && !stem.ends_with(suffix) {
             let mut os = rel.into_os_string();
@@ -2335,18 +2354,26 @@ pub(crate) fn parse_lake_manifest_str(
     if let Some(pkgs) = val.get("packages").and_then(|v| v.as_array()) {
         for pkg in pkgs {
             let raw_name = pkg.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let name = clean_lake_ident(raw_name);
-            if name.is_empty() {
+            let dir_name = module_name_to_rel_slash(raw_name).replace('/', ".");
+            let dir_name = if dir_name.is_empty() {
+                clean_lake_ident(raw_name)
+            } else {
+                dir_name
+            };
+            if dir_name.is_empty() {
                 continue;
             }
             // The name is a directory under `packagesDir`.
-            if name.contains('/') || name == "." || name == ".." {
+            if dir_name.contains('/') || dir_name == "." || dir_name == ".." || raw_name.contains('/') {
                 anyhow::bail!(
                     "Unsupported package name `{}` in {}: fail-closed static Lake config gate",
-                    name,
+                    dir_name,
                     manifest_path.display()
                 );
             }
+            let name = lake_module_ident(raw_name)
+                .map(|c| pkg_base_from_canon(&c))
+                .unwrap_or_else(|_| dir_name.clone());
             let pkg_type = pkg
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -2365,10 +2392,10 @@ pub(crate) fn parse_lake_manifest_str(
                     }
                     project_dir.join(d)
                 } else {
-                    project_dir.join(&packages_dir).join(&name)
+                    project_dir.join(&packages_dir).join(&dir_name)
                 }
             } else {
-                project_dir.join(&packages_dir).join(&name)
+                project_dir.join(&packages_dir).join(&dir_name)
             };
             let dir = match sub_dir {
                 Some(sd) => base_dir.join(sd),
@@ -2630,6 +2657,7 @@ pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
     let mut cur = String::new();
     let mut in_double = false;
     let mut in_single = false;
+    let mut in_guillemet = false;
     let mut bracket_depth = 0i32;
     let mut brace_depth = 0i32;
     let chars: Vec<char> = s.chars().collect();
@@ -2651,11 +2679,23 @@ pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
             }
         } else {
             match c {
+                '«' => {
+                    in_guillemet = true;
+                    cur.push(c);
+                }
+                '»' => {
+                    in_guillemet = false;
+                    cur.push(c);
+                }
                 '"' => {
                     in_double = true;
                     cur.push(c);
                 }
-                '\'' => {
+                '\'' if !in_guillemet
+                    && !(i > 0
+                        && (chars[i - 1].is_alphanumeric()
+                            || matches!(chars[i - 1], '_' | '\'' | '»'))) =>
+                {
                     in_single = true;
                     cur.push(c);
                 }
@@ -2813,6 +2853,7 @@ pub(super) fn validate_toml_value_keys(val: &str) -> Result<()> {
     }
     Ok(())
 }
+#[allow(dead_code)]
 pub(super) fn parse_toml_inline_table(val: &str) -> Result<BTreeMap<String, String>> {
     validate_toml_value_keys(val)?;
     let s = val.trim();
@@ -3143,37 +3184,18 @@ pub(super) fn toml_expr_is_unclosed(s: &str) -> bool {
 }
 
 pub(super) fn parse_toml_glob_item(item: &str) -> Result<GlobSpec> {
-    let s = item.trim();
-    if s.starts_with('{') && s.ends_with('}') {
-        let tbl = parse_toml_inline_table(s)?;
-        if let Some(m) = tbl.get("submodules") {
-            return Ok(GlobSpec::Submodules(clean_lake_ident(m)));
-        }
-        if let Some(m) = tbl.get("andSubmodules") {
-            return Ok(GlobSpec::AndSubmodules(clean_lake_ident(m)));
-        }
-        if let Some(m) = tbl.get("one") {
-            return Ok(GlobSpec::One(clean_lake_ident(m)));
-        }
-        if let Some(m) = tbl.get("mod").or_else(|| tbl.get("root")) {
-            let kind = tbl.get("kind").map(|k| k.as_str()).unwrap_or("one");
-            return match kind {
-                "submodules" | "sub" => Ok(GlobSpec::Submodules(clean_lake_ident(m))),
-                "andSubmodules" | "all" => Ok(GlobSpec::AndSubmodules(clean_lake_ident(m))),
-                "one" => Ok(GlobSpec::One(clean_lake_ident(m))),
-                other => anyhow::bail!("Unsupported glob kind `{}` in `{}`", other, s),
-            };
-        }
-        anyhow::bail!("Unsupported glob inline table `{}`", s);
+    let str_val = parse_toml_string(item.trim())?;
+    if str_val.contains(['«', '»']) {
+        anyhow::bail!("Unsupported escaped TOML glob `{item}`");
     }
-    let str_val = parse_toml_string(s)?;
-    if let Some(prefix) = str_val.strip_suffix(".+") {
-        Ok(GlobSpec::Submodules(clean_lake_ident(prefix)))
-    } else if let Some(prefix) = str_val.strip_suffix(".*") {
-        Ok(GlobSpec::AndSubmodules(clean_lake_ident(prefix)))
+    let (base, mk): (&str, fn(String) -> GlobSpec) = if let Some(p) = str_val.strip_suffix(".+") {
+        (p, GlobSpec::Submodules)
+    } else if let Some(p) = str_val.strip_suffix(".*") {
+        (p, GlobSpec::AndSubmodules)
     } else {
-        Ok(GlobSpec::One(clean_lake_ident(&str_val)))
-    }
+        (&str_val, GlobSpec::One)
+    };
+    Ok(mk(LeanName::from_str_to_name(base)?.to_lean_string()))
 }
 pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
     let s = val.trim();
@@ -3369,6 +3391,7 @@ pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
         .cloned()
         .chain(pkg.libs.iter().map(|l| l.name.clone()))
         .chain(pkg.exes.iter().map(|e| e.name.clone()))
+        .chain(pkg.extern_libs.iter().filter(|e| !e.name.is_empty()).flat_map(|e| [e.name.clone(), format!("{}.static", e.name)]))
         .collect()
 }
 /// A `needs := [...]` in a `lakefile.toml` that actually names a target.
@@ -3849,6 +3872,7 @@ pub(super) fn parse_lakefile_toml_inner(
         }
     }
     let mut toml_elab = TomlElabState::new();
+    let mut toml_base_name: Option<String> = None;
     let key_err = |line_no: usize, msg: String| -> anyhow::Error {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
         anyhow::anyhow!(
@@ -4048,6 +4072,12 @@ pub(super) fn parse_lakefile_toml_inner(
             };
         let toml_path_field =
             || -> Result<PathBuf> { lake_rel_path(key, &parse_toml_string(&val_accum)?) };
+        if matches!(section, Section::Top) && key == "name" {
+            let raw_n = parse_toml_string(&val_accum)?;
+            if !raw_n.is_empty() {
+                toml_base_name = Some(pkg_base_from_canon(&lake_module_ident(&raw_n)?));
+            }
+        }
         let location = || format!("{} at line {}", toml_path.display(), line_no);
         match &section {
             Section::Top => {
@@ -4079,7 +4109,7 @@ pub(super) fn parse_lakefile_toml_inner(
                                     location()
                                 );
                             }
-                            validated.push(clean_lake_ident(t));
+                            validated.push(lake_module_ident(t)?);
                         }
                         pkg.default_targets = validated;
                     }
@@ -4137,13 +4167,13 @@ pub(super) fn parse_lakefile_toml_inner(
                     continue;
                 }
                 match key {
-                    "name" => lib.name = clean_lake_ident(&parse_toml_string(&val_accum)?),
+                    "name" => lib.name = lake_module_ident(&parse_toml_string(&val_accum)?)?,
                     "srcDir" => lib.src_dir = Some(toml_path_field()?),
                     "roots" => {
                         lib.roots = parse_toml_string_array(&val_accum)?
                             .into_iter()
-                            .map(|s| clean_lake_ident(&s))
-                            .collect();
+                            .map(|s| lake_module_name(&s))
+                            .collect::<Result<_>>()?;
                         if lib.roots.is_empty() {
                             empty_roots.insert(i);
                         }
@@ -4243,13 +4273,13 @@ pub(super) fn parse_lakefile_toml_inner(
                     continue;
                 }
                 match key {
-                    "name" => exe.name = clean_lake_ident(&parse_toml_string(&val_accum)?),
+                    "name" => exe.name = lake_module_ident(&parse_toml_string(&val_accum)?)?,
                     "exeName" => {
                         let p = toml_path_field()?;
                         exe.exe_name = Some(p.to_string_lossy().replace('\\', "/"));
                     }
                     "srcDir" => exe.src_dir = Some(toml_path_field()?),
-                    "root" => exe.root = clean_lake_ident(&parse_toml_string(&val_accum)?),
+                    "root" => exe.root = lake_module_name(&parse_toml_string(&val_accum)?)?,
                     "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                     "platformIndependent" => {
                         exe.platform_independent = Some(parse_toml_bool(&val_accum)?)
@@ -4306,7 +4336,7 @@ pub(super) fn parse_lakefile_toml_inner(
             Section::ExternLib(i) => {
                 let ext = &mut pkg.extern_libs[*i];
                 match key {
-                    "name" => ext.name = clean_lake_ident(&parse_toml_string(&val_accum)?),
+                    "name" => ext.name = lake_module_ident(&parse_toml_string(&val_accum)?)?,
                     "path" => {
                         let p = pkg_root.join(toml_path_field()?);
                         if p.is_file() {
@@ -4347,6 +4377,9 @@ pub(super) fn parse_lakefile_toml_inner(
         &empty_roots,
         hash_inputs_from_disk,
     )?;
+    if let Some(bn) = toml_base_name {
+        assign_manifest_dep_base_name(&mut pkg, &bn, raw.as_bytes());
+    }
     Ok(pkg)
 }
 pub(super) fn parse_lean_string_array_expr(expr: &str) -> Result<Vec<String>> {
@@ -4431,6 +4464,19 @@ pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result
     }
     let mut out = Vec::new();
     for item in split_top_level_comma(&s[1..s.len() - 1])? {
+        if field == "needs" {
+            let t = item.trim();
+            let Ok(n) = lake_module_name(t.strip_prefix('`').unwrap_or(t)) else {
+                anyhow::bail!(
+                    "Unsupported `{}` entry `{}` in `{}`: fail-closed static Lake config gate",
+                    field,
+                    item,
+                    expr
+                );
+            };
+            out.push(n);
+            continue;
+        }
         let cleaned = clean_lake_ident(&item);
         if cleaned.is_empty()
             || !cleaned
@@ -4449,22 +4495,61 @@ pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result
     Ok(out)
 }
 
-/// Plain dotted Lake target/module name (matching `lake_name_literal` without the leading `` ` ``).
-/// Rejects CLI flags (`-K...`), `@pkg/...`, `+Mod`, `:facet`, path separators, and empty segments.
+pub(crate) fn lake_module_name(raw: &str) -> Result<String> {
+    let name = LeanName::from_str_to_name(raw)?;
+    let mut parts = Vec::new();
+    for part in name.0 {
+        let LeanNamePart::Str(s) = part else {
+            anyhow::bail!("Unsupported numeric component in Lake name `{raw}`");
+        };
+        anyhow::ensure!(valid_lake_segment(&s), "Unsupported Lake name `{raw}`");
+        parts.push(format_lean_name_part(&s));
+    }
+    Ok(parts.join("."))
+}
+
+pub(crate) fn lake_module_ident(raw: &str) -> Result<String> {
+    if LeanName::from_str_to_name(raw).is_err() && valid_lake_segment(raw) {
+        return Ok(format_lean_name_part(raw));
+    }
+    lake_module_name(raw)
+}
+
+fn pkg_base_from_canon(canon: &str) -> String {
+    if let Some(inner) = canon.strip_prefix('«').and_then(|s| s.strip_suffix('»')) {
+        if !inner.contains(['«', '»']) && LeanName::from_str_to_name(inner).is_err() {
+            return inner.to_string();
+        }
+    }
+    canon.to_string()
+}
+
+fn pkg_matches_cli_spec(pkg: &PackageConfig, spec: &str) -> bool {
+    lake_module_ident(spec).is_ok_and(|id| {
+        lake_module_ident(pkg_target_base_name(pkg)).ok().as_ref() == Some(&id)
+    })
+}
+
+fn lean_target_header(token: &str) -> Result<String> {
+    if let Some(s) = token.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        anyhow::ensure!(valid_lake_segment(s), "Unsupported Lake target `{s}`");
+        return Ok(format_lean_name_part(s));
+    }
+    lake_module_name(token)
+}
+
 pub(super) fn is_valid_lake_target_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.split('.').all(|c| {
-            let c = c
-                .strip_prefix('«')
-                .and_then(|c| c.strip_suffix('»'))
-                .unwrap_or(c);
-            c.chars()
-                .next()
-                .is_some_and(|f| f.is_alphanumeric() || f == '_')
-                && c.chars().all(|ch| {
-                    ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?' | '-')
-                })
-        })
+    lake_module_ident(name).is_ok()
+}
+
+fn valid_lake_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains("..")
+        && s.chars()
+            .next()
+            .is_some_and(|f| f.is_alphanumeric() || f == '_')
+        && s.chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '\'' | '!' | '?' | '.'))
 }
 
 /// A backtick name literal of plain dotted identifiers (or a `«...»` component of the
@@ -4473,7 +4558,7 @@ pub(super) fn lake_name_literal(item: &str, context: &str) -> Result<String> {
     let t = item.trim();
     let ok = t
         .strip_prefix('`')
-        .is_some_and(|name| !name.starts_with('`') && is_valid_lake_target_name(name));
+        .is_some_and(|name| !name.starts_with('`') && lake_module_name(name).is_ok());
     if !ok {
         anyhow::bail!(
             "Unsupported non-literal name `{}` in `{}` in lakefile.lean",
@@ -4481,7 +4566,7 @@ pub(super) fn lake_name_literal(item: &str, context: &str) -> Result<String> {
             context
         );
     }
-    Ok(clean_lake_ident(t))
+    lake_module_name(&t[1..])
 }
 pub(super) fn parse_lean_globs_expr(expr: &str) -> Result<Vec<GlobSpec>> {
     let mut s = expr.trim();
@@ -4707,7 +4792,7 @@ pub(super) fn lean_scan(s: &str, sep: &str) -> Result<(Vec<String>, usize)> {
     while let Some((i, c)) = chars.next() {
         let after_ident = std::mem::replace(
             &mut prev_ident,
-            c.is_alphanumeric() || matches!(c, '_' | '\'' | '»' | '.'),
+            c.is_alphanumeric() || matches!(c, '_' | '\'' | '«' | '»' | '.' | '!' | '?'),
         );
         if !in_str && c == '\'' && !after_ident {
             // A char literal such as '[' or '"' is opaque; a prime after a name is not one.
@@ -4923,6 +5008,9 @@ pub(super) fn lakefile_lexical_guard(
     let mut chars = src.char_indices().peekable();
     let mut line_start = 0usize;
     let mut prev: Option<char> = None;
+    let mut prev_non_ws: Option<char> = None;
+    let mut needs_depth = 0usize;
+    let mut needs_state = 0u8;
     // Byte spans of string interiors that cross a line break.
     let mut multiline_strings: Vec<(usize, usize)> = Vec::new();
     // 0-based lines a multi-line string starts, ends or runs through.
@@ -5037,6 +5125,8 @@ pub(super) fn lakefile_lexical_guard(
                 multiline_lines.extend(first..=last);
             }
             prev = Some('"');
+            prev_non_ws = Some('"');
+            needs_state = 0;
             continue;
         }
         // Words are consumed whole below, so a `'` or `r"`/`r#` seen here is never inside one.
@@ -5063,14 +5153,22 @@ pub(super) fn lakefile_lexical_guard(
         if c == '«' {
             let pre = &src[line_start..i];
             let mut head = pre.trim_end();
-            if let Some((rest, _, _)) = strip_lake_target_attr_block(head) {
+            while let Some((rest, _, _)) = strip_lake_target_attr_block(head) {
                 head = rest.trim_start();
             }
-            let in_name_literal = matches!(prev, Some('`' | '.'));
+            let in_name_literal = matches!(prev, Some('`' | '.'))
+                || (needs_depth > 0 && matches!(prev_non_ws, Some('[' | ',')));
             if !in_name_literal
                 && (!matches!(
                     head,
-                    "package" | "lean_lib" | "lean_exe" | "input_file" | "input_dir" | "require"
+                    "package"
+                        | "lean_lib"
+                        | "lean_exe"
+                        | "input_file"
+                        | "input_dir"
+                        | "require"
+                        | "target"
+                        | "extern_lib"
                 ) || !pre.ends_with(char::is_whitespace))
             {
                 return Err("`«»` outside a target name".into());
@@ -5086,8 +5184,7 @@ pub(super) fn lakefile_lexical_guard(
                     break;
                 }
                 if !(d.is_ascii_alphanumeric()
-                    || matches!(d, '_' | '-')
-                    || (in_name_literal && d == '.'))
+                    || matches!(d, '_' | '-' | '.' | '\'' | '!' | '?'))
                 {
                     return Err(format!("unsupported `{d}` inside `«»`"));
                 }
@@ -5097,6 +5194,8 @@ pub(super) fn lakefile_lexical_guard(
                 return Err("unsupported `«»` name".into());
             }
             prev = Some('»');
+            prev_non_ws = Some('»');
+            needs_state = 0;
             continue;
         }
         if c == '»' {
@@ -5126,9 +5225,35 @@ pub(super) fn lakefile_lexical_guard(
             }
             let word = &src[i..end];
             forbidden_word(word)?;
+            needs_state = if needs_depth == 0
+                && word == "needs"
+                && ((!out[line_start..].is_empty()
+                    && out[line_start..].chars().all(char::is_whitespace))
+                    || prev_non_ws == Some('{'))
+            {
+                1
+            } else {
+                0
+            };
             out.push_str(word);
             prev = word.chars().last();
+            prev_non_ws = prev;
             continue;
+        }
+        if !c.is_whitespace() {
+            if needs_depth > 0 {
+                if c == '[' { needs_depth += 1; } else if c == ']' { needs_depth -= 1; }
+            } else {
+                needs_state = match (needs_state, c) {
+                    (1, ':') => 2,
+                    (2, '=') if prev == Some(':') => 3,
+                    (3, '#') => 4,
+                    (3, '[') => { needs_depth = 1; 0 }
+                    (4, '[') if prev == Some('#') => { needs_depth = 1; 0 }
+                    _ => 0,
+                };
+            }
+            prev_non_ws = Some(c);
         }
         out.push(c);
         if c == '\n' {
@@ -5148,6 +5273,24 @@ pub(super) fn lakefile_lexical_guard(
     }
     let flat = String::from_utf8(flat).expect("only ASCII spaces were written over whole chars");
     Ok((out, flat, multiline_lines))
+}
+
+fn take_lake_decl_name_token(rest: &str) -> &str {
+    let (s, mut in_guil, mut in_str, mut esc) = (rest.trim_start(), false, false, false);
+    for (i, c) in s.char_indices() {
+        if in_str {
+            if esc { esc = false; } else if c == '\\' { esc = true; } else if c == '"' { in_str = false; }
+        } else if in_guil {
+            if c == '»' { in_guil = false; }
+        } else if c == '"' && i == 0 {
+            in_str = true;
+        } else if c == '«' {
+            in_guil = true;
+        } else if c.is_whitespace() || matches!(c, ':' | '(' | '{' | '[') {
+            return &s[..i];
+        }
+    }
+    s
 }
 
 /// Lake's target attributes (`Lake.DSL` registers exactly these three tags for targets).
@@ -5421,7 +5564,7 @@ pub(super) fn collect_lakefile_abbrevs_with_policy(clean: &str, is_root_pkg: boo
         .iter()
         .find_map(|kw| decl.strip_prefix(kw))
         {
-            let target_raw = target_rest.split_whitespace().next().unwrap_or("");
+            let target_raw = take_lake_decl_name_token(target_rest);
             let target_name = clean_lake_ident(target_raw.trim_end_matches('.'));
             if !target_name.is_empty() {
                 out.defs.remove(&target_name);
@@ -5442,11 +5585,9 @@ pub(super) fn collect_lakefile_abbrevs_with_policy(clean: &str, is_root_pkg: boo
         else {
             continue;
         };
-        let raw_name: String = rest
-            .chars()
-            .take_while(|c| !c.is_whitespace() && !matches!(c, ':' | '(' | '{' | '['))
-            .collect();
-        let name = clean_lake_ident(raw_name.trim_end_matches('.'));
+        let raw_name = take_lake_decl_name_token(rest);
+        let name = lean_target_header(raw_name.trim_end_matches('.'))
+            .unwrap_or_else(|_| clean_lake_ident(raw_name.trim_end_matches('.')));
         if name.is_empty() {
             continue;
         }
@@ -6025,6 +6166,34 @@ pub(super) fn parse_lakefile_lean_inner(
     // Lake keeps only the last assignment of a repeated field; fail closed instead.
     let mut block_keys: BTreeSet<String> = BTreeSet::new();
     let lines: Vec<&str> = clean.lines().collect();
+    let mut pending_hdr: Option<(u8, usize, String, bool)> = None;
+    let apply_pending_hdr = |pkg: &mut PackageConfig, hdr: &mut Option<(u8, usize, String, bool)>| {
+        if let Some((kind, idx, canon, was_def)) = hdr.take() {
+            match kind {
+                0 => if let Some(inp) = pkg.inputs.get_mut(idx).filter(|x| !x.name.is_empty()) {
+                    inp.name = canon.clone();
+                    if was_def && !pkg.default_targets.contains(&canon) { pkg.default_targets.push(canon); }
+                },
+                1 => {
+                    let br = pkg.build_root();
+                    if let Some(ext) = pkg.extern_libs.get_mut(idx).filter(|x| !x.name.is_empty()) {
+                        (ext.static_artifact_path, ext.static_artifact_blake3) = check_extern_lib_artifact(&br, &canon);
+                        ext.name = canon.clone();
+                        if was_def && !pkg.default_targets.contains(&canon) { pkg.default_targets.push(canon); }
+                    }
+                }
+                2 => if let Some(ct) = pkg.custom_targets.get_mut(idx).filter(|x| !x.is_empty()) {
+                    *ct = canon.clone();
+                    if was_def {
+                        let n = pkg.default_targets.len();
+                        if n > 0 && pkg.default_targets[..n - 1].contains(&canon) { pkg.default_targets.pop(); }
+                        else if let Some(dt) = pkg.default_targets.last_mut() { *dt = canon; }
+                    }
+                },
+                _ => if !pkg.base_name.is_empty() && pkg.base_name != "where" { pkg.base_name = pkg_base_from_canon(&canon); },
+            }
+        }
+    };
     let mut i = 0usize;
     while i < lines.len() {
         let line_no = i + 1;
@@ -6034,6 +6203,27 @@ pub(super) fn parse_lakefile_lean_inner(
         i += 1;
         if trimmed.is_empty() {
             continue;
+        }
+        apply_pending_hdr(&mut pkg, &mut pending_hdr);
+        if indent == 0 {
+            let (mut peek, mut is_def_peek) = (trimmed, pending_default_target);
+            while let Some((rest, is_d, _)) = strip_lake_target_attr_block(peek) {
+                is_def_peek |= is_d;
+                peek = rest.trim();
+            }
+            for (kw, kind, idx) in [
+                ("input_file ", 0u8, pkg.inputs.len()),
+                ("input_dir ", 0, pkg.inputs.len()),
+                ("extern_lib ", 1, pkg.extern_libs.len()),
+                ("target ", 2, pkg.custom_targets.len()),
+                ("package ", 3, 0),
+            ] {
+                if let Some(rest) = peek.strip_prefix(kw).filter(|r| r.split_whitespace().next() != Some("where")) {
+                    let np = take_lake_decl_name_token(rest);
+                    let canon = if kind == 2 { lake_module_name(np)? } else { lean_target_header(np)? };
+                    pending_hdr = Some((kind, idx, canon, is_def_peek));
+                }
+            }
         }
         let braced = matches!(
             current_block,
@@ -6610,6 +6800,7 @@ pub(super) fn parse_lakefile_lean_inner(
             }
         }
     }
+    apply_pending_hdr(&mut pkg, &mut pending_hdr);
     if matches!(
         current_block,
         DeclBlock::Package { braced: true }
@@ -6701,16 +6892,10 @@ where
                         .strip_prefix('"')
                         .and_then(|n| n.strip_suffix('"'))
                         .unwrap_or(n);
-                    n.split('.').all(|seg| {
-                        let seg = seg
-                            .strip_prefix('«')
-                            .and_then(|s| s.strip_suffix('»'))
-                            .unwrap_or(seg);
-                        !seg.is_empty()
-                            && seg
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\''))
-                    })
+                    n.chars().all(|c| {
+                        c.is_ascii_alphanumeric()
+                            || matches!(c, '_' | '-' | '\'' | '!' | '?' | '.' | '«' | '»')
+                    }) && lake_module_ident(n).is_ok()
                 });
             let tail = (words.next(), words.next());
             let tail_ok = matches!(tail, (None | Some("where"), None))
@@ -6742,7 +6927,7 @@ where
     }
     if let Some(rest) = trimmed.strip_prefix("lean_lib ") {
         let name_part = rest.split_whitespace().next().unwrap_or("");
-        let lib_name = clean_lake_ident(name_part);
+        let lib_name = lean_target_header(name_part)?;
         let idx = pkg.libs.len();
         pkg.libs.push(LeanLibConfig {
             name: lib_name,
@@ -6767,7 +6952,7 @@ where
     }
     if let Some(rest) = trimmed.strip_prefix("lean_exe ") {
         let name_part = rest.split_whitespace().next().unwrap_or("");
-        let exe_name = clean_lake_ident(name_part);
+        let exe_name = lean_target_header(name_part)?;
         let idx = pkg.exes.len();
         pkg.exes.push(LeanExeConfig {
             name: exe_name.clone(),
@@ -7375,6 +7560,25 @@ pub(super) fn finalize_package_config(
     explicit_empty_roots: &BTreeSet<usize>,
     hash_inputs_from_disk: bool,
 ) -> Result<()> {
+    let mut names = BTreeSet::new();
+    for name in pkg.libs.iter().map(|l| l.name.clone())
+        .chain(pkg.exes.iter().map(|e| e.name.clone()))
+        .chain(pkg.extern_libs.iter().filter(|e| !e.name.is_empty()).flat_map(|e| [e.name.clone(), format!("{}.static", e.name)]))
+        .chain(pkg.custom_targets.iter().cloned())
+    {
+        anyhow::ensure!(name.is_empty() || names.insert(name.clone()), "Duplicate Lake target `{name}` in {}", config_path.display());
+    }
+    for input in &pkg.inputs {
+        if !input.name.is_empty() && !names.insert(input.name.clone()) {
+            if is_root_pkg { let _ = c_abi::verify_static_lake_config(true, true, false, false); }
+            anyhow::bail!("Duplicate Lake input target `{}` in {}: fail-closed static Lake config gate", input.name, config_path.display());
+        }
+    }
+    let mut exe_roots = BTreeSet::new();
+    for exe in &pkg.exes {
+        let root = if exe.root.is_empty() { &exe.name } else { &exe.root };
+        anyhow::ensure!(root.is_empty() || exe_roots.insert(root), "Duplicate Lake executable root `{root}` in {}", config_path.display());
+    }
     for (i, lib) in pkg.libs.iter_mut().enumerate() {
         // Lake's default `roots` is `#[name]`; an explicit `roots = []` stays empty.
         if lib.roots.is_empty() && !lib.name.is_empty() && !explicit_empty_roots.contains(&i) {
@@ -7424,22 +7628,6 @@ pub(super) fn finalize_package_config(
             need,
             kind,
             target_name,
-            config_path.display()
-        );
-    }
-    // `needs` is resolved by name, so two inputs sharing one name would silently pick the first.
-    let dup_input = pkg
-        .inputs
-        .iter()
-        .enumerate()
-        .find(|(i, inp)| pkg.inputs[..*i].iter().any(|p| p.name == inp.name));
-    if let Some((_, dup)) = dup_input {
-        if is_root_pkg {
-            let _ = c_abi::verify_static_lake_config(true, true, false, false);
-        }
-        anyhow::bail!(
-            "Duplicate Lake input target `{}` in {}: fail-closed static Lake config gate",
-            dup.name,
             config_path.display()
         );
     }
@@ -7788,7 +7976,9 @@ pub(crate) fn assign_manifest_dep_base_name(
     manifest_name: &str,
     raw_cfg_bytes: &[u8],
 ) {
-    let assigned = clean_lake_ident(manifest_name);
+    let assigned = lake_module_ident(manifest_name)
+        .map(|c| pkg_base_from_canon(&c))
+        .unwrap_or_else(|_| clean_lake_ident(manifest_name));
     if !assigned.is_empty() && assigned != dep_cfg.base_name {
         dep_cfg.base_name = assigned;
         let raw_hash = blake3::hash(raw_cfg_bytes).to_hex().to_string();
@@ -8037,14 +8227,8 @@ fn resolve_project_config_impl(
         if let Some(cfg_path) = package_config_path(&dep_dir, config_file)? {
             let mut dep_cfg = resolve_package_config_file(&dep_dir, false, config_file)?;
             if let Some(mn) = manifest_name {
-                let assigned = clean_lake_ident(mn);
-                if !assigned.is_empty() && assigned != dep_cfg.base_name {
-                    dep_cfg.base_name = assigned;
-                    let raw_hash = fs::read(&cfg_path)
-                        .map(|b| blake3::hash(&b).to_hex().to_string())
-                        .unwrap_or_default();
-                    dep_cfg.config_digest = compute_package_config_digest(&dep_cfg, &raw_hash);
-                    dep_cfg.pre_recipe_config_digest = dep_cfg.config_digest.clone();
+                if let Ok(raw_bytes) = fs::read(&cfg_path) {
+                    assign_manifest_dep_base_name(&mut dep_cfg, mn, &raw_bytes);
                 }
             }
             dep_pkgs.push(dep_cfg);
@@ -8238,7 +8422,8 @@ pub(crate) fn lib_all_roots_missing(pkg: &PackageConfig, lib: &LeanLibConfig) ->
     };
     !globs_cow.is_empty()
         && globs_cow.iter().all(|g| {
-            matches!(g, GlobSpec::One(_)) && expand_glob_in_dir(&lib_src, g, true).is_err()
+            matches!(g, GlobSpec::One(m) if lake_module_name(m).is_ok())
+                && expand_glob_in_dir(&lib_src, g, true).is_err()
         })
         && lib
             .roots
@@ -8251,6 +8436,12 @@ pub(super) fn expand_glob_in_dir(
     glob: &GlobSpec,
     require_exists: bool,
 ) -> Result<Vec<(String, PathBuf)>> {
+    let target = match glob {
+        GlobSpec::One(m) | GlobSpec::Submodules(m) | GlobSpec::AndSubmodules(m) => m.as_str(),
+    };
+    if lake_module_name(target).is_err() {
+        anyhow::bail!("Non-module Lake glob `{target}` cannot map to a file path");
+    }
     let mut out = Vec::new();
     match glob {
         GlobSpec::One(mod_name) => {
@@ -8354,14 +8545,14 @@ pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec
     let root_base = pkg_target_base_name(&cfg.root_pkg);
     for exe in &cfg.root_pkg.exes {
         if exe.root == mod_name {
-            out.push(format!("@{}/{}:exe", root_base, exe.name));
+            out.push(format!("@{}/{}:exe", root_base, pkg_base_from_canon(&exe.name)));
         }
     }
     for dp in &cfg.dep_pkgs {
         let dp_base = pkg_target_base_name(dp);
         for exe in &dp.exes {
             if exe.root == mod_name {
-                out.push(format!("@{}/{}:exe", dp_base, exe.name));
+                out.push(format!("@{}/{}:exe", dp_base, pkg_base_from_canon(&exe.name)));
             }
         }
     }
@@ -8376,7 +8567,7 @@ pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str)
     if !cfg.root_pkg.inputs.is_empty() {
         for exe in &cfg.root_pkg.exes {
             if !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(format!("@{}/{}:exe", root_base, exe.name));
+                out.push(format!("@{}/{}:exe", root_base, pkg_base_from_canon(&exe.name)));
             }
         }
     }
@@ -8387,7 +8578,7 @@ pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str)
         let dp_base = pkg_target_base_name(dp);
         for exe in &dp.exes {
             if !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(format!("@{}/{}:exe", dp_base, exe.name));
+                out.push(format!("@{}/{}:exe", dp_base, pkg_base_from_canon(&exe.name)));
             }
         }
     }
@@ -8730,12 +8921,7 @@ pub(crate) fn default_target_entry_excluded_by_cli(pkg: &PackageConfig, dt: &str
         let Some((pkg_part, rest)) = after_at.split_once('/') else {
             return false;
         };
-        let clean_pkg = clean_lake_ident(pkg_part);
-        let pkg_base = pkg_target_base_name(pkg);
-        if clean_pkg != pkg.name
-            && clean_pkg != pkg_base
-            && clean_pkg != clean_lake_ident(&pkg.name)
-        {
+        if !pkg_matches_cli_spec(pkg, pkg_part) {
             return false;
         }
         s = rest.trim();
@@ -8747,7 +8933,13 @@ pub(crate) fn default_target_entry_excluded_by_cli(pkg: &PackageConfig, dt: &str
     if let Some((base, _facet)) = s.split_once(':') {
         s = base.trim();
     }
-    let bare = clean_lake_ident(s);
+    let Ok(bare) = (if had_plus {
+        lake_module_name(s)
+    } else {
+        lake_module_ident(s)
+    }) else {
+        return false;
+    };
     if bare.is_empty() {
         return false;
     }
@@ -9348,13 +9540,7 @@ pub fn lean_name_mangle(name: &LeanName, pre: &str) -> String {
 
 pub fn lean_mk_module_initialization_stem(mod_or_lib_name: &str, pkg_name: Option<&str>) -> String {
     let parsed = LeanName::from_str_to_name(mod_or_lib_name).unwrap_or_else(|_| {
-        LeanName(
-            mod_or_lib_name
-                .split('.')
-                .filter(|p| !p.is_empty())
-                .map(|p| LeanNamePart::Str(clean_lake_ident(p)))
-                .collect(),
-        )
+        LeanName::from_strs(module_name_to_rel_slash(mod_or_lib_name).split('/'))
     });
     let pre = match pkg_name {
         Some(pkg) if !pkg.is_empty() => format!("{}_", lean_string_mangle(pkg)),
@@ -9650,12 +9836,7 @@ pub(crate) fn resolve_lean_file_to_workspace_target(
         }
         for sr in src_roots {
             if let Ok(rel) = resolved_file.strip_prefix(&sr) {
-                let mod_name = rel
-                    .with_extension("")
-                    .components()
-                    .filter_map(|c| c.as_os_str().to_str())
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let mod_name = rel_slash_to_module_name(&rel.with_extension("").to_string_lossy());
                 if mod_name.is_empty() {
                     continue;
                 }
@@ -9720,6 +9901,16 @@ pub(crate) struct ResolvedExeLinkTarget {
     pub binary_path: PathBuf,
 }
 
+fn pkg_declares_target(p: &PackageConfig, name: &str) -> bool {
+    p.libs.iter().any(|l| l.name == name)
+        || p.exes.iter().any(|e| e.name == name)
+        || p.inputs.iter().any(|i| i.name == name)
+        || p.custom_targets.iter().any(|c| c == name)
+        || p.extern_libs
+            .iter()
+            .any(|e| e.name == name || (!e.name.is_empty() && format!("{}.static", e.name) == name))
+}
+
 /// Resolve all `lean_exe` binary targets selected by `targets` (or by root package `defaultTargets`
 /// when `targets.is_empty()`), returning `(exe_targets, module_prep_targets)` where any `:exe` facet
 /// on a matched `lean_exe` is normalized to `:default` for `build_project_modules_native`.
@@ -9733,7 +9924,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
     let mut exe_targets: Vec<ResolvedExeLinkTarget> = Vec::new();
     let mut seen_specs: BTreeSet<String> = BTreeSet::new();
     let mut push_exe = |pkg: &PackageConfig, exe: &LeanExeConfig| {
-        let lake_spec = format!("@{}/{}:exe", pkg.base_name, exe.name);
+        let lake_spec = format!("@{}/{}:exe", pkg_target_base_name(pkg), exe.name);
         if seen_specs.insert(lake_spec.clone()) {
             exe_targets.push(ResolvedExeLinkTarget {
                 pkg_root: pkg.pkg_root.clone(),
@@ -9746,8 +9937,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
         |pkg: &PackageConfig, push: &mut dyn FnMut(&PackageConfig, &LeanExeConfig)| {
             if !pkg.default_targets.is_empty() {
                 for dt in &pkg.default_targets {
-                    let clean_dt = clean_lake_ident(dt);
-                    if let Some(exe) = pkg.exes.iter().find(|e| e.name == clean_dt) {
+                    if let Some(exe) = pkg.exes.iter().find(|e| e.name == *dt) {
                         push(pkg, exe);
                     }
                 }
@@ -9801,17 +9991,25 @@ pub(crate) fn resolve_requested_exe_link_targets(
             module_prep_targets.push(raw_target.clone());
             continue;
         }
-        let item_body = item_raw.strip_prefix('+').unwrap_or(item_raw);
-        let item_name = clean_lake_ident(item_body);
-        let mut matched_exe_with_exe_facet = false;
-        if let Some(pf) = pkg_filter {
-            let base = clean_lake_ident(pf.strip_prefix('@').unwrap_or(pf));
-            let pkg_opt = if base.is_empty() {
+        let find_pkg = |spec: &str| -> Option<&PackageConfig> {
+            if spec.is_empty() {
                 Some(root_pkg)
             } else {
-                ws_pkgs().find(|p| p.base_name == base)
-            };
-            if let Some(pkg) = pkg_opt {
+                ws_pkgs().find(|p| pkg_matches_cli_spec(p, spec))
+            }
+        };
+        let item_body = item_raw.strip_prefix('+').unwrap_or(item_raw);
+        let item_name = if item_raw.is_empty() || (explicit_pkg && pkg_filter.is_none()) {
+            String::new()
+        } else if let Ok(name) = lake_module_ident(item_body) {
+            name
+        } else {
+            module_prep_targets.push(raw_target.clone());
+            continue;
+        };
+        let mut matched_exe_with_exe_facet = false;
+        if let Some(pf) = pkg_filter {
+            if let Some(pkg) = find_pkg(pf.strip_prefix('@').unwrap_or(pf)) {
                 if item_raw.is_empty() && facet_opt.is_none() {
                     push_default_pkg_exes(pkg, &mut push_exe);
                 } else if !item_raw.is_empty() {
@@ -9828,25 +10026,15 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         } else if explicit_pkg {
             if facet_opt.is_none() {
-                let pkg_opt = if item_name.is_empty() {
-                    Some(root_pkg)
-                } else {
-                    ws_pkgs().find(|p| p.base_name == item_name)
-                };
-                if let Some(pkg) = pkg_opt {
+                if let Some(pkg) = find_pkg(item_raw) {
                     push_default_pkg_exes(pkg, &mut push_exe);
                 }
             }
-        } else if item_name.is_empty() {
+        } else if item_raw.is_empty() {
             if facet_opt.is_none() {
                 push_default_pkg_exes(root_pkg, &mut push_exe);
             }
-        } else if let Some(pkg) = ws_pkgs().find(|p| {
-            p.libs.iter().any(|l| l.name == item_name)
-                || p.exes.iter().any(|e| e.name == item_name)
-                || p.custom_targets.iter().any(|c| c == &item_name)
-                || p.extern_libs.iter().any(|e| e.name == item_name)
-        }) {
+        } else if let Some(pkg) = ws_pkgs().find(|p| pkg_declares_target(p, &item_name)) {
             let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
             if !lib_shadows {
                 if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
@@ -9857,7 +10045,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                 }
             }
         } else if facet_opt.is_none() {
-            if let Some(pkg) = ws_pkgs().find(|p| p.base_name == item_name) {
+            if let Some(pkg) = find_pkg(item_body) {
                 push_default_pkg_exes(pkg, &mut push_exe);
             }
         }
@@ -10503,13 +10691,18 @@ fn manifest_pinned_rev_for_pkg(
                 cand.canonicalize().ok()
             })
             .is_some_and(|c| c == pkg_canon);
-        let default_dir_matches = !name.is_empty()
+        let dir_name = module_name_to_rel_slash(name).replace('/', ".");
+        let default_dir_matches = !dir_name.is_empty()
             && packages_dir_abs
-                .join(name)
+                .join(&dir_name)
                 .canonicalize()
                 .ok()
                 .is_some_and(|c| c == pkg_canon);
-        if dir_matches || default_dir_matches || (!name.is_empty() && (name == pkg.base_name || name == pkg.name)) {
+        if dir_matches
+            || default_dir_matches
+            || (!name.is_empty()
+                && (name == pkg.base_name || dir_name == pkg.base_name || dir_name == pkg.name))
+        {
             if let Some(rev) = entry.get("rev").and_then(|v| v.as_str()) {
                 if !rev.is_empty() {
                     return Some(Some(rev.to_ascii_lowercase()));
@@ -11396,21 +11589,22 @@ fn build_module_dag_inner_unchecked(
             }
         };
         let item_body = item_raw.strip_prefix('+').unwrap_or(item_raw);
-        let item_name = clean_lake_ident(item_body);
+        let item_name = if item_raw.is_empty() || (explicit_pkg && pkg_filter.is_none()) {
+            String::new()
+        } else if explicit_workspace_module || explicit_pkg_item_mod {
+            lake_module_name(item_body)?
+        } else {
+            lake_module_ident(item_body)?
+        };
         let ws_pkgs = || std::iter::once(root_pkg).chain(cfg.dep_pkgs.iter());
-        let find_pkg_by_base = |base: &str| -> Option<&PackageConfig> {
-            if base.is_empty() {
+        let find_pkg_by_base = |spec: &str| -> Option<&PackageConfig> {
+            if spec.is_empty() {
                 return Some(root_pkg);
             }
-            ws_pkgs().find(|p| p.base_name == base)
+            ws_pkgs().find(|p| pkg_matches_cli_spec(p, spec))
         };
         let ws_target_decl_pkg = |name: &str| -> Option<&PackageConfig> {
-            ws_pkgs().find(|p| {
-                p.libs.iter().any(|l| l.name == name)
-                    || p.exes.iter().any(|e| e.name == name)
-                    || p.custom_targets.iter().any(|c| c == name)
-                    || p.extern_libs.iter().any(|e| e.name == name)
-            })
+            ws_pkgs().find(|p| pkg_declares_target(p, name))
         };
         let ws_target_module_pkg = |name: &str| -> Option<&PackageConfig> {
             ws_pkgs().find(|p| {
@@ -11419,8 +11613,7 @@ fn build_module_dag_inner_unchecked(
         };
         let mut target_pkg = if let Some(pf) = pkg_filter {
             let pf_clean = pf.strip_prefix('@').unwrap_or(pf);
-            let base = clean_lake_ident(pf_clean);
-            match find_pkg_by_base(&base) {
+            match find_pkg_by_base(pf_clean) {
                 Some(p) => p,
                 None => anyhow::bail!("Unknown package `{}` in target `{}`", pf, raw_target),
             }
@@ -11435,7 +11628,7 @@ fn build_module_dag_inner_unchecked(
             if item_raw.starts_with('+') {
                 anyhow::bail!("Unknown package `{}` in target `{}`", item_raw, raw_target);
             }
-            match find_pkg_by_base(&item_name) {
+            match find_pkg_by_base(item_raw) {
                 Some(p) => p,
                 None => anyhow::bail!("Unknown package `{}` in target `{}`", item_raw, raw_target),
             }
@@ -11446,11 +11639,11 @@ fn build_module_dag_inner_unchecked(
         if pkg_filter.is_none()
             && !explicit_pkg
             && !explicit_workspace_module
-            && !item_name.is_empty()
+            && !item_raw.is_empty()
         {
             if let Some(p) = ws_target_decl_pkg(&item_name) {
                 target_pkg = p;
-            } else if let Some(p) = find_pkg_by_base(&item_name) {
+            } else if let Some(p) = find_pkg_by_base(item_body) {
                 target_pkg = p;
                 bare_as_package = true;
             } else if let Some(p) = ws_target_module_pkg(&item_name) {
@@ -11469,16 +11662,16 @@ fn build_module_dag_inner_unchecked(
                 raw_target
             );
         }
-        if !package_defaults
-            && !explicit_module
-            && (target_pkg.custom_targets.iter().any(|ct| ct == &item_name)
-                || target_pkg.extern_libs.iter().any(|el| el.name == item_name))
-        {
-            anyhow::ensure!(
-                facet_opt.is_none(),
-                "Unsupported facet on materialized Lake target `{raw_target}`"
-            );
-            continue;
+        if !package_defaults && !explicit_module {
+            let is_custom = target_pkg.custom_targets.iter().any(|ct| ct == &item_name)
+                || target_pkg.extern_libs.iter().any(|el| !el.name.is_empty() && format!("{}.static", el.name) == item_name);
+            let is_ext = target_pkg.extern_libs.iter().any(|el| el.name == item_name);
+            let is_inp = target_pkg.inputs.iter().any(|inp| inp.name == item_name);
+            if is_custom || is_ext || is_inp {
+                let ok = if is_custom { facet_opt.is_none() } else if is_ext { facet_opt.is_none() || matches!(facet_opt, Some("default" | "static")) } else { facet_opt.is_none() || facet_opt == Some("default") };
+                anyhow::ensure!(ok, "Unsupported facet on materialized Lake target `{raw_target}`");
+                continue;
+            }
         }
         let mut matched = false;
         let mut default_entries: Vec<String> = Vec::new();
@@ -11487,12 +11680,13 @@ fn build_module_dag_inner_unchecked(
             default_entries = target_pkg.default_targets.clone();
         }
         for entry in &default_entries {
-            let entry_name = clean_lake_ident(entry);
-            if target_pkg.custom_targets.iter().any(|ct| ct == &entry_name)
-                || target_pkg
-                    .extern_libs
-                    .iter()
-                    .any(|el| el.name == entry_name)
+            let entry_name = entry.as_str();
+            if target_pkg.custom_targets.iter().any(|ct| ct == entry_name)
+                || target_pkg.inputs.iter().any(|i| i.name == entry_name)
+                || target_pkg.extern_libs.iter().any(|el| {
+                    el.name == entry_name
+                        || (!el.name.is_empty() && format!("{}.static", el.name) == entry_name)
+                })
             {
                 continue;
             }
@@ -11528,7 +11722,7 @@ fn build_module_dag_inner_unchecked(
                     );
                 }
             } else if let Some(spec) =
-                resolve_module_in_package(target_pkg, target_is_root, &entry_name)
+                resolve_module_in_package(target_pkg, target_is_root, entry_name)
             {
                 let emit_c = force_c_for_target || spec.emit_c_default || spec.is_exe_target;
                 if spec.is_exe_target && emit_c && !is_untrusted {
@@ -11658,6 +11852,7 @@ fn build_module_dag_inner_unchecked(
     // (e.g. bare lakefile.lean `package foo`), discover all `.lean` files under `root_pkg.src_dir`
     if targets.is_empty()
         && initial_specs.is_empty()
+        && root_pkg.default_targets.is_empty()
         && root_pkg.libs.is_empty()
         && root_pkg.exes.is_empty()
     {
@@ -11677,12 +11872,7 @@ fn build_module_dag_inner_unchecked(
             .collect();
         for f in files {
             if let Ok(rel) = f.strip_prefix(&src_root) {
-                let mod_name = rel
-                    .with_extension("")
-                    .components()
-                    .filter_map(|c| c.as_os_str().to_str())
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let mod_name = rel_slash_to_module_name(&rel.with_extension("").to_string_lossy());
                 if !mod_name.is_empty() {
                     initial_specs.push((
                         DiscoveredModuleSpec {

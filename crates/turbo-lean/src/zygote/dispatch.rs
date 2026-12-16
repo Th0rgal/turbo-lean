@@ -4082,7 +4082,7 @@ fn lean_path_to_module_name(lean_path: &Path, src_roots: &[PathBuf]) -> Option<S
             if let Some(stem) = rel_str.strip_suffix(".lean") {
                 let trimmed = stem.trim_start_matches('/');
                 if !trimmed.is_empty() {
-                    return Some(trimmed.replace('/', "."));
+                    return Some(crate::module_builder::rel_slash_to_module_name(trimmed));
                 }
             }
         }
@@ -4223,7 +4223,7 @@ fn scan_worktree_modules_and_sources(
             let Some(stem) = rel_str.strip_suffix(".olean") else {
                 continue;
             };
-            let mod_name = stem.replace('/', ".");
+            let mod_name = crate::module_builder::rel_slash_to_module_name(stem);
             if modules.contains_key(&mod_name) {
                 continue;
             }
