@@ -3926,15 +3926,8 @@ pub(super) fn check_single_decl(
     let active_file = resolved_file.to_path_buf();
     let mut active_src = recover_decl_source(src, &active_file)?;
 
-    let shard_idx =
-        splitter::find_decl_shard_index(&split.shards, target_decl)?.with_context(|| {
-            format!(
-                "Declaration `{}` not found in {} (found {} theorem shards)",
-                target_decl,
-                file.display(),
-                split.shards.len()
-            )
-        })?;
+    let shard_idx = splitter::find_decl_shard_index(&split.shards, target_decl)?
+        .with_context(|| super::decl_not_found_message(target_decl, file, &split.shards))?;
     if split.shards[shard_idx].signature_text.is_empty()
         || split.shards[shard_idx].proof_text.is_empty()
     {

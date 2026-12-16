@@ -740,6 +740,40 @@ fn claude_local_entry(dirs: &[&Path]) -> Option<(PathBuf, Value)> {
     })
 }
 
+/// The static Lake config gate `check` and `build` run first (#815), and `turbo-lean.toml`
+/// tables nothing reads (#798 item 3).
+fn project_config_checks(root: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    if ["lakefile.lean", "lakefile.toml"]
+        .iter()
+        .any(|n| root.join(n).is_file())
+    {
+        checks.push(match crate::module_builder::resolve_project_config(root) {
+            Ok(_) => Check::new("project_config", Status::Ok, "Lake config passes the static gate", None),
+            Err(e) => Check::new(
+                "project_config",
+                Status::Fail,
+                format!("`check` and `build` refuse this project's Lake config: {e:#}"),
+                Some("rewrite the construct the error names in the lakefile, then rerun `turbo-lean doctor`"),
+            ),
+        });
+    }
+    let toml = crate::shm_cache::find_nearest_project_toml(Some(root));
+    if let Some((path, text)) =
+        toml.and_then(|p| Some((p.clone(), std::fs::read_to_string(p).ok()?)))
+    {
+        if let Some(warning) = crate::shm_cache::unknown_project_toml_warning(&text) {
+            checks.push(Check::new(
+                "turbo_lean_toml",
+                Status::Warn,
+                format!("{}: {warning}", path.display()),
+                None,
+            ));
+        }
+    }
+    checks
+}
+
 fn doctor_checks(root: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
     let exe = std::env::current_exe().unwrap_or_default();
@@ -788,6 +822,7 @@ fn doctor_checks(root: &Path) -> Vec<Check> {
             None,
         )
     });
+    checks.extend(project_config_checks(&root));
 
     checks.push(match crate::trusted_tools::git(&root) {
         Ok(git) => Check::new("git", Status::Ok, format!("trusted git >= 2.46 at {}", Path::new(git.get_program()).display()), None),
@@ -1314,5 +1349,37 @@ mod tests {
         assert_eq!(merged["environment"]["MINE"], "1");
         assert_eq!(merged["timeout"], 9);
         assert_eq!(entry_state(Some(&merged), &oc), Entry::Current);
+    }
+
+    #[test]
+    fn doctor_probes_lake_config_and_unknown_toml_tables() {
+        let dir = temp_dir("doctor_cfg");
+        assert!(project_config_checks(&dir).is_empty());
+        std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        std::fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage p\nmeta if get_config? env = some \"dev\" then\n  require foo from git \"https://example.invalid/foo\"\nlean_lib P\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("turbo-lean.toml"),
+            "[prebuilt]\ntrust_deps = true\n[host_effects]\ntrust = []\n",
+        )
+        .unwrap();
+        let checks = project_config_checks(&dir);
+        let names: Vec<_> = checks
+            .iter()
+            .map(|c| (c.name.as_str(), c.status == Status::Fail))
+            .collect();
+        assert_eq!(
+            names,
+            [("project_config", true), ("turbo_lean_toml", false)]
+        );
+        assert!(
+            checks[1].detail.contains("`[prebuilt]`")
+                && !checks[1].detail.contains("`[host_effects]`")
+        );
+        assert!(crate::shm_cache::unknown_project_toml_warning("[cache]\n[zygote]\n").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
