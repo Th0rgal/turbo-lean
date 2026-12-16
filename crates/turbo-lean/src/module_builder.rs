@@ -21718,8 +21718,8 @@ end Fixture
         Ok(())
     }
 
-    /// Every import refresh runs the prefetch once its Lake input check passes, here through the
-    /// entry the agent-step evaluators, fastcheck pair extraction and the standalone audit call,
+    /// Every check-entry import refresh runs the prefetch once its Lake input check passes, here
+    /// through the entry the agent-step evaluators, fastcheck pair extraction and the standalone audit call,
     /// sized by the memory governor when no `--jobs` reaches it: 512 MiB runs none. A one-CPU host
     /// caps the prefetch at one worker, so the test is skipped there.
     #[test]
@@ -21860,6 +21860,73 @@ end Fixture
         assert_eq!(held.load(Ordering::SeqCst), 6, "every module's companions were read under the flock");
         assert_eq!(most.load(Ordering::SeqCst), 1, "two workers held `dep`'s flock at once");
         assert_eq!(stored, copies.len(), "every copied artifact has an entry");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A worker that waited for a package's turn looks the companions up again: two prefetches of
+    /// one cold closure in the same window (two requests at once, say), the first held under
+    /// `dep`'s flock until the second waits for the turn at `Dep.Leaf`, try that flock once, and the
+    /// second serves the entries the first stored.
+    #[test]
+    fn import_prefetch_takes_no_flock_after_a_turn_that_read_the_companions() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_recheck");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm_recheck").to_string_lossy());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, go_rx) = (Mutex::new(Some(entered_tx)), Mutex::new(go_rx));
+        let hook: UnderFlockHook = {
+            let dep = fx.dep.clone();
+            std::sync::Arc::new(move |pkg: &Path| {
+                if fs::canonicalize(pkg).ok().as_deref() != Some(dep.as_path()) {
+                    return;
+                }
+                // Only the first holder of `dep`'s flock stops here, until the test lets it go.
+                if let Some(tx) = entered_tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(());
+                    let _ = go_rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(std::time::Duration::from_secs(30));
+                }
+            })
+        };
+        let _clear = UnderFlockHookGuard;
+        *PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+        reset_lake_inputs_tag_memo();
+        let window = current_memo_window();
+        let tries_from = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waits_from = PREFETCH_TURN_WAITS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let waited_at_dep = || {
+            let waits = PREFETCH_TURN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+            waits[waits_from..].iter().any(|pkg| fs::canonicalize(pkg).is_ok_and(|p| p == fx.dep))
+        };
+        let (app, targets) = (fx.app.clone(), fx.targets.clone());
+        let first = std::thread::spawn(move || prefetch_import_closure(&app, &targets, 4));
+        entered_rx.recv_timeout(std::time::Duration::from_secs(30))?;
+        let (app, targets) = (fx.app.clone(), fx.targets.clone());
+        let second = std::thread::spawn(move || prefetch_import_closure(&app, &targets, 4));
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while !waited_at_dep() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let waited = waited_at_dep();
+        go_tx.send(())?;
+        let first = first.join().map_err(|_| anyhow::anyhow!("the first prefetch panicked"))?;
+        let second = second.join().map_err(|_| anyhow::anyhow!("the second prefetch panicked"))?;
+        let leaf_tries = PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(|e| e.into_inner())[tries_from..]
+            .iter()
+            .filter(|(pkg, module)| module == "Dep.Leaf" && fs::canonicalize(pkg).is_ok_and(|p| p == fx.dep))
+            .count();
+        if current_memo_window() != window {
+            eprintln!("skipping: another test moved the memo window");
+            return Ok(());
+        }
+        assert!(waited, "the second prefetch never waited for `dep`'s turn");
+        assert_eq!((first.modules, second.modules), (2, 2), "{first:?} {second:?}");
+        assert_eq!(leaf_tries, 1, "the worker that waited for the turn took the flock too");
+        assert_eq!(memo_entries(&fx), fx.artifacts.len(), "every artifact has an entry");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

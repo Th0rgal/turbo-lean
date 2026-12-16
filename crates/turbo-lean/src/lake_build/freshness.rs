@@ -1428,8 +1428,8 @@ pub(super) fn ensure_project_imports_fresh_inner(
     let _ = crate::module_builder::try_project_lake_inputs_tag(canon_dir)?;
     // The target headers are read before the preflights, so that a refresh with nothing to walk
     // starts no prefetch. An unreadable header still fails after the preflights, as before.
-    let targets = read_target_worklist(canon_dir, target_files);
-    if let (false, ImportPrefetch::Workers(jobs), Ok((worklist, _))) = (verify_only, prefetch, &targets) {
+    let target_headers = read_target_worklist(canon_dir, target_files);
+    if let (false, ImportPrefetch::Workers(jobs), Ok((worklist, _))) = (verify_only, prefetch, &target_headers) {
         if !worklist.is_empty() {
             crate::module_builder::prefetch_import_closure_for_refresh(canon_dir, target_files, jobs);
         }
@@ -1467,7 +1467,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
         Err(_) => (None, true),
     };
 
-    let (mut worklist, target_rel_slashes) = targets?;
+    let (mut worklist, target_rel_slashes) = target_headers?;
     if worklist.is_empty() {
         return Ok(0);
     }

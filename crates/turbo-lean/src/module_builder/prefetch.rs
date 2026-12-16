@@ -46,7 +46,8 @@
 //! while one hold at a time leaves it a chance at every release, as the walk's own reads, one at a
 //! time under the publication mutex, do. That is no fairness guarantee. A worker waiting for its
 //! turn at a package waits only on another worker reading one module's companions, and holds
-//! nothing anyone waits on.
+//! nothing anyone waits on. Once it has the turn it looks the companions up again, so it takes no
+//! flock for companions the worker before it (another request's, say) has just read.
 //!
 //! A panic in one module is caught on its worker, and leaves no lock poisoned: the memo locks are
 //! held only around map reads and writes, never while bytes are parsed, the visited record and the
@@ -114,6 +115,10 @@ pub(crate) static PREFETCH_UNDER_FLOCK: Mutex<Option<UnderFlockHook>> = Mutex::n
 /// The project roots of every refresh that started a prefetch.
 #[cfg(test)]
 pub(crate) static PREFETCH_REFRESHES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The package root each time a worker found that package's turn taken and waited for it.
+#[cfg(test)]
+pub(crate) static PREFETCH_TURN_WAITS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn host_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -391,6 +396,12 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
     let Some(_turn) = FlockTurn::take(&pkg_root) else {
         return fetched;
     };
+    // The worker the turn waited for may have just read them (another request's prefetch of the
+    // same closure, say): then this one takes no flock either.
+    if companions_cached(&specs, allow_shm) {
+        fetched.olean = Some((olean, entry.stat));
+        return fetched;
+    }
     #[cfg(test)]
     PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(PoisonError::into_inner).push((pkg_root.clone(), module.to_string()));
     // Never waiting: while a publisher holds the flock, the companions are left to the walk.
@@ -429,6 +440,10 @@ impl FlockTurn {
     fn take(pkg_root: &Path) -> Option<Self> {
         let id = package_id(pkg_root)?;
         let mut held = FLOCK_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if held.contains(&id) {
+            PREFETCH_TURN_WAITS.lock().unwrap_or_else(PoisonError::into_inner).push(pkg_root.to_path_buf());
+        }
         while held.contains(&id) {
             held = FLOCK_TURN_FREED.wait(held).unwrap_or_else(PoisonError::into_inner);
         }

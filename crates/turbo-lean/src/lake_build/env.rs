@@ -833,6 +833,9 @@ pub(crate) fn compute_shard_key_with_args(
     key_hasher.finalize().to_hex().to_string()
 }
 
+/// Whether [`par_map_indexed`] has logged a refused thread spawn in this process.
+static SPAWN_REFUSAL_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// `f(0..len)` in order, on up to `max_workers` threads (on the calling thread when `len` is under
 /// `min_parallel`). A thread the OS will not create (a pids or `RLIMIT_NPROC` limit) is no error:
 /// the calling thread runs the items no spawned thread takes, so no panic, and so no `panic =
@@ -865,7 +868,12 @@ pub(crate) fn par_map_indexed<T: Send, F: Fn(usize) -> T + Sync>(
         for _ in 0..workers {
             match std::thread::Builder::new().spawn_scoped(s, take_items) {
                 Ok(handle) => handles.push(handle),
-                Err(_) => {
+                Err(e) => {
+                    // Once per process, so a pids limit shows under `TURBO_LEAN_DEBUG=1`.
+                    if !SPAWN_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let what = "par_map_indexed: a thread spawn was refused; the calling thread runs the rest";
+                        crate::shm_cache::debug_log_cache_err(what, &e);
+                    }
                     spawn_failed = true;
                     break;
                 }

@@ -5642,7 +5642,8 @@ lean_lib «PrintAxioms» where
     /// With every thread spawn refused (here `RLIMIT_NPROC`, set in a child process so no other
     /// test shares the limit), `par_map_indexed` still returns every item in order, all computed on
     /// the calling thread, and no panic is raised (none is caught, none reaches the default hook's
-    /// stderr). Skipped where the limit does not bind (a privileged user).
+    /// stderr). Under `TURBO_LEAN_DEBUG=1` the refusal is logged once per process, over two calls.
+    /// Skipped where the limit does not bind (a privileged user).
     #[test]
     #[cfg(target_os = "linux")]
     fn par_map_indexed_runs_every_item_when_no_thread_spawns() -> Result<()> {
@@ -5653,15 +5654,16 @@ lean_lib «PrintAxioms» where
             let one = libc::rlimit { rlim_cur: 1, rlim_max: limit.rlim_max };
             anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &one) } == 0, "setrlimit");
             let refused = std::thread::Builder::new().spawn(|| ()).is_err();
-            let mapped = std::panic::catch_unwind(|| par_map_indexed(100, 2, 8, |i| (i * i, std::thread::current().id())));
+            let map = || par_map_indexed(100, 2, 8, |i| (i * i, std::thread::current().id()));
+            let mapped = std::panic::catch_unwind(|| (map(), map()));
             anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) } == 0, "setrlimit back");
             if !refused {
                 println!("SPAWN-NOT-REFUSED");
                 return Ok(());
             }
-            let mapped = mapped.map_err(|_| anyhow::anyhow!("par_map_indexed panicked"))?;
+            let (mapped, again) = mapped.map_err(|_| anyhow::anyhow!("par_map_indexed panicked"))?;
             let here = std::thread::current().id();
-            assert_eq!(mapped.len(), 100);
+            assert_eq!((mapped.len(), &mapped), (100, &again));
             assert!(mapped.iter().enumerate().all(|(i, (sq, id))| *sq == i * i && *id == here), "{mapped:?}");
             println!("SPAWN-REFUSED-AND-MAPPED");
             return Ok(());
@@ -5669,6 +5671,7 @@ lean_lib «PrintAxioms» where
         let out = Command::new(std::env::current_exe()?)
             .args(["--exact", "lake_build::tests::par_map_indexed_runs_every_item_when_no_thread_spawns", "--nocapture"])
             .env(CHILD, "1")
+            .env("TURBO_LEAN_DEBUG", "1")
             .output()?;
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success(), "{stdout}\n{stderr}");
@@ -5677,6 +5680,8 @@ lean_lib «PrintAxioms» where
         } else {
             assert!(stdout.contains("SPAWN-REFUSED-AND-MAPPED"), "{stdout}");
             assert!(!stderr.contains("panicked"), "a panic reached the hook: {stderr}");
+            let logged = stderr.matches("par_map_indexed: a thread spawn was refused").count();
+            assert_eq!(logged, 1, "the refusal is logged once per process: {stderr}");
         }
         Ok(())
     }
