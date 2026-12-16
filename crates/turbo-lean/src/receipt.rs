@@ -1493,12 +1493,50 @@ pub fn verify_receipt_file_with_policy(
     })
 }
 
+// Check only caller-supplied expectations. Older receipts can have opaque keys.
+fn check_expected_action_key(actual: &str, expected: &str) -> Result<()> {
+    use crate::kernel::ResolvedKernelEngine;
+    let hex = |s: &str, n| {
+        s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    // build_pr_verification_receipt includes the leading colon of ci_action_kernel_tag.
+    let valid_pr = || {
+        let (base, tag) = expected.strip_prefix("pr-verify:")?.split_once("::kernel:")?;
+        let mut fields = tag.split(':');
+        let raw = fields.next()?;
+        let engine = ResolvedKernelEngine::parse_resolved(raw).ok()?;
+        let (rev, digest, prefix) = (fields.next()?, fields.next()?, fields.next()?);
+        Some(
+            !base.is_empty()
+                && !base.starts_with('-')
+                && !base.contains(':')
+                && !base.contains(char::is_whitespace)
+                && !base.contains(char::is_control)
+                && raw == engine.as_str()
+                && match engine {
+                    ResolvedKernelEngine::Standard => rev == "none" && digest == "none",
+                    _ => hex(rev, 40) && hex(digest, 64),
+                }
+                && hex(prefix, 16)
+                && fields.next().is_none(),
+        )
+    };
+    anyhow::ensure!(
+        hex(expected, 64) || valid_pr() == Some(true),
+        "Invalid --expected-action-key: expected a CI digest or pr-verify action key"
+    );
+    anyhow::ensure!(actual == expected, "Receipt action key mismatch");
+    Ok(())
+}
+
 /// Execute `turbo-lean verify-receipt` without opening SQLite.
+#[allow(clippy::too_many_arguments)]
 pub fn run_verify_receipt_command(
     json: bool,
     receipt: Option<PathBuf>,
     receipt_flag: Option<PathBuf>,
     expected_interface_hash: Option<String>,
+    expected_action_key: Option<String>,
     baseline_receipt: Option<PathBuf>,
     verify_pubkey: Option<String>,
     require_signature: bool,
@@ -1514,6 +1552,10 @@ pub fn run_verify_receipt_command(
         verify_pubkey.as_deref(),
         require_signature,
     )?;
+
+    if let Some(expected) = expected_action_key {
+        check_expected_action_key(&report.action_key, &expected)?;
+    }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if json {
@@ -1963,6 +2005,31 @@ open Lean TurboLean.ZygoteWorker
         verify_receipt_data(&parsed, None, None).unwrap();
         parsed.partition_count = Some(1);
         assert!(verify_receipt_data(&parsed, None, None).is_err());
+    }
+
+    #[test]
+    fn expected_action_key_is_exact_and_requires_a_producer_format() {
+        let ci = "ab".repeat(32);
+        let pr = "pr-verify:origin/main::kernel:standard:none:none:0123456789abcdef";
+        assert!(check_expected_action_key(&ci, &ci).is_ok());
+        assert!(check_expected_action_key(pr, pr).is_ok());
+        assert!(check_expected_action_key(pr, &pr.replace("origin/main", "HEAD")).is_err());
+        assert!(check_expected_action_key(&ci, &"cd".repeat(32)).is_err());
+        for engine in ["con-leche", "both", "alien", "both-alien"] {
+            let tag = format!("{engine}:{}:{ci}", "a".repeat(40));
+            let key = pr.replace("standard:none:none", &tag);
+            assert!(check_expected_action_key(&key, &key).is_ok());
+        }
+        // Even a receipt carrying the same malformed string cannot satisfy a pin.
+        for bad in [
+            String::new(), " ".into(), ci.to_uppercase(), format!("{ci} "),
+            "x".repeat(64), "0".repeat(63), pr.replace("origin/main", ""),
+            pr.replace("::", ":"), pr.replace("standard", "auto"),
+            pr.replace("standard", "both"), pr.replace("none:none", "none:bad"),
+            pr.replace("0123", "123"), format!("{pr}:trailing"),
+        ] {
+            assert!(check_expected_action_key(&bad, &bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
