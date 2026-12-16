@@ -20969,6 +20969,7 @@ end Fixture
     fn import_prefetch_workers_follow_jobs_then_turbo_lean_jobs_and_share_one_budget() {
         let _env_guard = native_build_env_guard();
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let _own = ScopedEnvVar::set("TURBO_LEAN_IMPORT_PREFETCH", "");
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "1");
         let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
         let cap = cpus.min(8);
@@ -20996,6 +20997,63 @@ end Fixture
         assert_eq!(lease(1).workers, 0, "one worker is no prefetch");
         drop((b, c));
         assert_eq!(leased.load(Ordering::SeqCst), 0);
+    }
+
+    /// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch over `--jobs` and
+    /// `TURBO_LEAN_JOBS`: `0` turns the prefetch off whatever they say, `N` caps it at `N` workers,
+    /// and unset or not a number it changes nothing. A refresh's prefetch with it at `0` starts no
+    /// workers, and with it unset it does (skipped on one CPU, where it never would).
+    #[test]
+    fn import_prefetch_workers_follow_turbo_lean_import_prefetch() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let cap = cpus.min(8);
+        let _own = ScopedEnvVar::set("TURBO_LEAN_IMPORT_PREFETCH", "");
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "");
+        let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
+        for unset in ["", "x", "-1"] {
+            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", unset);
+            assert_eq!(import_prefetch_workers(None), cap, "TURBO_LEAN_IMPORT_PREFETCH={unset:?}");
+            assert_eq!(import_prefetch_workers(Some(3)), 3.min(cpus), "TURBO_LEAN_IMPORT_PREFETCH={unset:?}");
+        }
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "0");
+        assert_eq!(import_prefetch_workers(None), 1, "0 turns the prefetch off");
+        assert_eq!(import_prefetch_workers(Some(8)), 1, "0 wins over --jobs");
+        std::env::set_var("TURBO_LEAN_JOBS", "8");
+        assert_eq!(import_prefetch_workers(None), 1, "0 wins over TURBO_LEAN_JOBS");
+        std::env::set_var("TURBO_LEAN_JOBS", "");
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "2");
+        assert_eq!(import_prefetch_workers(None), 2.min(cpus), "2 caps the governor's number");
+        assert_eq!(import_prefetch_workers(Some(6)), 2.min(cpus), "2 caps --jobs");
+        assert_eq!(import_prefetch_workers(Some(1)), 1, "a cap never raises --jobs 1");
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "100000");
+        assert_eq!(import_prefetch_workers(None), cap, "a large cap leaves the other caps");
+        if cpus < 2 {
+            eprintln!("skipping the refresh half: one CPU caps the prefetch at one worker");
+            return Ok(());
+        }
+        let dir = make_temp_test_dir("import_prefetch_own_switch");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "0");
+        let off = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, Some(4));
+        assert_eq!(off.workers, 0, "TURBO_LEAN_IMPORT_PREFETCH=0: {off:?}");
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "");
+        // Another test's prefetch may hold the process budget for a moment, so this one may need
+        // a few tries.
+        let mut on = ImportPrefetchReport::default();
+        for _ in 0..20 {
+            on = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, Some(4));
+            if on.workers > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(on.workers >= 2, "unset, the refresh's prefetch runs: {on:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// The prefetch decides nothing. On a passing fixture and on fixtures that fail closed (a

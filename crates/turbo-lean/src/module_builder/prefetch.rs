@@ -161,12 +161,18 @@ fn host_cpus() -> usize {
 /// `jobs` (`--jobs`), else `TURBO_LEAN_JOBS` (which `check --jobs` also exports), else what the
 /// memory governor recommends; at most [`MAX_IMPORT_PREFETCH_WORKERS`] and the host's CPUs. `1`
 /// turns the prefetch off.
+///
+/// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch, and caps all of that: `0` turns it
+/// off (whatever `--jobs` and `TURBO_LEAN_JOBS` say) and `N` caps it at `N` workers, while those
+/// two go on sizing the replay and audit pools as before. Unset, or not a number, it changes
+/// nothing.
 pub(crate) fn import_prefetch_workers(jobs: Option<usize>) -> usize {
+    let own = std::env::var("TURBO_LEAN_IMPORT_PREFETCH").ok().and_then(|v| v.trim().parse::<usize>().ok());
     let env = std::env::var("TURBO_LEAN_JOBS").ok().and_then(|v| v.trim().parse::<usize>().ok());
     let wanted = jobs.filter(|&n| n > 0).or(env.filter(|&n| n > 0)).unwrap_or_else(|| {
         crate::shm_cache::MemoryBudgetGovernor::detect().recommended_parallel_workers(IMPORT_PREFETCH_WORKER_MB)
     });
-    wanted.min(MAX_IMPORT_PREFETCH_WORKERS).min(host_cpus()).max(1)
+    wanted.min(own.unwrap_or(usize::MAX)).min(MAX_IMPORT_PREFETCH_WORKERS).min(host_cpus()).max(1)
 }
 
 /// Prefetch workers held by one call, returned on drop.
@@ -192,9 +198,14 @@ pub(super) fn lease_from(leased: &AtomicUsize, cap: usize, want: usize) -> Prefe
 }
 
 /// Up to `want` prefetch workers from one budget per process, the host's CPUs. A daemon serves up
-/// to 64 requests at once, each with its own memo window; drawing from one budget keeps their
-/// prefetches together at the host's CPUs, and a request that finds fewer than two free runs its
-/// walk without one, as before #791.
+/// to 64 requests at once; drawing from one budget keeps their prefetches together at the host's
+/// CPUs, and a request that finds fewer than two free runs its walk without one, as before #791.
+///
+/// Those requests share one memo window: it is a single process-wide counter, and the reset each
+/// request starts with (`reset_lake_inputs_tag_memo`) clears the memos for every request. So a
+/// request that starts while another one's prefetch or walk runs drops the entries that one has
+/// stored so far, and its walk reads those files again. That costs reads, not correctness: every
+/// entry is used only while its stat still matches.
 pub(crate) fn lease_prefetch_workers(want: usize) -> PrefetchWorkerLease<'static> {
     lease_from(&PREFETCH_WORKERS_LEASED, host_cpus(), want)
 }
