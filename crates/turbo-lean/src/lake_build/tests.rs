@@ -11,6 +11,174 @@ use crate::splitter::split_lean_source;
 
 use super::*;
 
+mod output_ownership {
+    use super::*;
+    use crate::module_builder::{build_module_dag, snapshot_import_config as snapshot};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    pub(crate) fn put(path: &Path, text: &str) -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        Ok(fs::write(path, text)?)
+    }
+    /// A canonical project with a `lakefile.toml` (or `lakefile.lean` when `config` starts with `import`).
+    pub(crate) fn project(tmp: &Path, case: &str, config: &str, files: &[(&str, &str)]) -> Result<PathBuf> {
+        let root = tmp.join(case);
+        let (name, text) = match config.strip_prefix("import") {
+            Some(_) => ("lakefile.lean", config.to_string()),
+            None => ("lakefile.toml", format!("name = \"app\"\n{config}")),
+        };
+        put(&root.join(name), &text)?;
+        put(&root.join("lean-toolchain"), "leanprover/lean4:v4.36.0")?;
+        for (rel, text) in files { put(&root.join(rel), text)?; }
+        Ok(root.canonicalize()?)
+    }
+    pub(crate) fn fixture(run: impl FnOnce(&Path, &TurboStore) -> Result<()>) -> Result<()> {
+        let _guard = pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("ownership-{}-{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(&tmp)?;
+        let tmp = tmp.canonicalize()?;
+        run(&tmp, &TurboStore::open(Some(&tmp.join("store")))?)?;
+        Ok(fs::remove_dir_all(tmp)?)
+    }
+    pub(crate) fn refused<T>(result: Result<T>) -> bool {
+        result.is_err_and(|e| format!("{e:#}").contains("ownership"))
+    }
+    pub(crate) fn read_only(path: &Path) -> Result<()> {
+        Ok(fs::set_permissions(path, fs::Permissions::from_mode(0o444))?)
+    }
+
+    /// `c-rootguard-829` F1–F3, `director-rootguard829` F1–F4, `e760cb35` B3 at the layout level.
+    #[test]
+    fn layout_refuses_overlaps_aliases_markers_and_unknown_packages() -> Result<()> { fixture(|tmp, store| {
+        let lib = "srcDir = \"src\"\n[[lean_lib]]\nname = \"App\"\n";
+        let dep = "[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n";
+        let manifest = r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#;
+        let input = |path: &str| format!("import Lake\nopen Lake DSL\npackage app where\n  buildDir := \"out\"\n\
+            input_file hand where\n  path := \"{path}\"\nlean_lib App where\n  needs := #[hand]\n");
+        for (case, config, files, ok) in [
+            ("safe", format!("buildDir = \"out\"\n{lib}"), vec![], true),
+            ("source", format!("buildDir = \"src/out\"\n{lib}"), vec![], false),
+            ("module", "buildDir = \".\"\nirDir = \"App\"\n[[lean_lib]]\nname = \"App\"".into(), vec![], false),
+            ("marker", format!("buildDir = \"out\"\n{lib}"), vec![("out/lakefile.toml", "name = \"old\"")], false),
+            ("ancestor", format!("buildDir = \"gen/out\"\n{lib}"), vec![("gen/lake-manifest.json", "{}")], false),
+            ("dep-root", format!("buildDir = \"vendor/dep/out\"\n{lib}{dep}"), vec![("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", manifest)], false),
+            ("dep-unknown", format!("{lib}{dep}"), vec![("vendor/dep/lakefile.toml", "name = \"dep\"\nfutureField = 1"), ("lake-manifest.json", manifest)], false),
+            ("input", input("data/x.c"), vec![("data/x.c", "keep")], true),
+            ("fallback", input(".lake/build/ir/App/Dep.c"), vec![(".lake/build/ir/App/Dep.c", "keep")], false),
+        ] {
+            let root = project(tmp, case, &config, &files)?;
+            put(&root.join("src/App.lean"), "def x := 1")?;
+            put(&root.join("App.lean"), "def x := 1")?;
+            let cfg = snapshot(&root);
+            let outcome = cfg.and_then(|cfg| {
+                validate_output_layout(&cfg, &["App".into()])?;
+                validate_module_outputs(&cfg, &build_module_dag(&cfg, &["App".into()])?)?;
+                stage_lake_build_outputs(store, &root, Some(&cfg), None, Some(&[]), true)
+            });
+            assert_eq!(outcome.is_ok(), ok, "{case}: {outcome:?}");
+            if !ok { assert!(refused(outcome), "{case}"); }
+        }
+        // `c-rootguard-829` F3 / `director-rootguard829` F3–F4: manifestless `require`, nested
+        // `lakefile.lean` markers, a `binDir` inside a dependency, and an ancestor build root walk.
+        let exe = "[[lean_exe]]\nname = \"run\"\nroot = \"App\"\n";
+        for (case, config, files, targets) in [
+            ("manifestless", format!("buildDir = \"vendor\"\nirDir = \".\"\n{lib}roots = [\"dep.Sub\"]\n{dep}"),
+                vec![("vendor/dep/lakefile.lean", "import Lake\npackage dep\n"), ("src/dep/Sub.lean", "def s := 1")], vec!["App"]),
+            ("bin-dep", format!("buildDir = \".\"\nbinDir = \"vendor/dep/.lake/build/bin\"\n{lib}{exe}{dep}"),
+                vec![("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", manifest)], vec!["run"]),
+            ("ancestor-walk", format!("buildDir = \"vendor\"\n{lib}{dep}"), vec![("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", manifest)], vec![]),
+        ] {
+            let root = project(tmp, case, &config, &files)?;
+            put(&root.join("src/App.lean"), "def main : IO Unit := pure ()")?;
+            let targets: Vec<String> = targets.into_iter().map(Into::into).collect();
+            let outcome = snapshot(&root).and_then(|cfg| {
+                validate_output_layout(&cfg, &targets)?;
+                validate_module_outputs(&cfg, &build_module_dag(&cfg, &targets)?)
+            });
+            assert!(refused(outcome), "{case}");
+        }
+        // An internal symlink cannot redirect a build root, even onto another owned directory.
+        let root = project(tmp, "alias", &format!("buildDir = \"alias/out\"\n{lib}"), &[])?;
+        fs::create_dir_all(root.join("real"))?;
+        symlink("real", root.join("alias"))?;
+        assert!(refused(validate_output_layout(&snapshot(&root)?, &[])));
+        Ok(())
+    }) }
+
+    /// `cf34e260` F1.1 (custom buildDir walk), F1.3 (Lakeless lexical binaries), F1.2 (clean
+    /// checkout with `.`-facets restores planned module outputs), and normalized `./` spellings.
+    #[test]
+    fn cached_outputs_restore_into_clean_checkouts() -> Result<()> { fixture(|tmp, store| {
+        for (case, config, rel, kind) in [
+            ("custom", Some("buildDir = \"out\""), "out/ffi/libnative.a", "staticlib"),
+            ("dotted", Some("buildDir = \"out/./sub\""), "out/sub/ffi/libnative.a", "staticlib"),
+            ("bare", None, ".lake/build/bin/tool", "exe"),
+        ] {
+            let root = match config {
+                Some(config) => project(tmp, case, config, &[(rel, "payload")])?,
+                None => { put(&tmp.join(case).join(rel), "payload")?; tmp.join(case) }
+            };
+            let cfg = config.map(|_| snapshot(&root)).transpose()?;
+            let rows = stage_lake_build_outputs(store, &root, cfg.as_ref(), None, None, true)?.0;
+            assert_eq!(rows.iter().map(|r| (r.rel_path.as_str(), r.kind.as_str())).collect::<Vec<_>>(), [(rel, kind)]);
+            fs::remove_dir_all(root.join(rel).parent().unwrap())?;
+            validate_cached_outputs(&root, cfg.as_ref(), None, true, &rows)?;
+            if cfg.is_some() { assert!(validate_cached_outputs(&root, cfg.as_ref(), None, false, &rows).is_err()); }
+            // A new package marker above the missing file ends ownership.
+            put(&root.join(rel).parent().unwrap().join("lakefile.toml"), "name = \"inactive\"")?;
+            assert!(validate_cached_outputs(&root, cfg.as_ref(), None, true, &rows).is_err());
+        }
+        for (case, ir) in [("dot", "."), ("vendor", "./.")] {
+            let build = if case == "dot" { "." } else { "vendor" };
+            let root = project(tmp, case, &format!("srcDir = \"src\"\nbuildDir = \"{build}\"\nirDir = \"{ir}\"\n\
+                nativeLibDir = \".\"\n[[lean_lib]]\nname = \"App\""), &[("src/App.lean", "def val := 2")])?;
+            let cfg = snapshot(&root)?;
+            let dag = build_module_dag(&cfg, &["App:shared".into()])?;
+            let node = &dag.nodes["App"];
+            let files = [crate::module_builder::module_setup_json_path(node), crate::module_builder::module_co_export_path(node), dag.shared_libs[0].path.clone()];
+            for file in &files { put(file, "generated")?; }
+            let rows = stage_lake_build_outputs(store, &root, Some(&cfg), Some(&dag), Some(&files), true)?.0;
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|r| crate::materialize_plan::is_safe_rel_path(&r.rel_path)), "{rows:?}");
+            for file in &files { fs::remove_file(file)?; }
+            validate_cached_outputs(&root, Some(&cfg), Some(&dag), false, &rows)?;
+            // A package root by itself owns no arbitrary files.
+            assert_eq!(validate_cached_outputs(&root, Some(&cfg), None, false, &rows).is_err(), case == "dot");
+            assert_eq!(validate_cached_outputs(&root, Some(&cfg), Some(&dag), true, &rows).is_err(), case == "dot");
+        }
+        Ok(())
+    }) }
+
+    /// `cf34e260` F3 and `e760cb35` B1 Repro 2: a quoted name is one path segment.
+    #[test]
+    fn quoted_and_dotted_module_stems_own_their_paths() -> Result<()> { fixture(|tmp, store| {
+        let root = project(tmp, "stem", "srcDir = \".\"\nbuildDir = \".\"\nirDir = \".\"\n[[lean_lib]]\nname = \"«Helper.Sub»\"",
+            &[("Helper.Sub.lean", "def x := 1"), ("Helper.Sub.c", "hand")])?;
+        read_only(&root.join("Helper.Sub.c"))?;
+        let cfg = snapshot(&root)?;
+        assert_eq!(cfg.root_pkg.libs[0].roots, ["«Helper.Sub»"]);
+        let err = validate_module_outputs(&cfg, &build_module_dag(&cfg, &["«Helper.Sub»".into()])?).unwrap_err();
+        assert!(err.to_string().contains("Helper.Sub.c"), "{err}");
+        assert_eq!(fs::read(root.join("Helper.Sub.c"))?, b"hand");
+        let lib = "[[lean_lib]]\nname = \"«A.B.C»\"";
+        for (case, layout, ok) in [("broad", "buildDir = \"A/out\"", true), ("ir", "buildDir = \".\"\nirDir = \"A/gen\"", true),
+                                   ("unsafe", "buildDir = \"A.B.C\"", false)] {
+            let root = project(tmp, case, &format!("srcDir = \".\"\n{layout}\n{lib}"), &[("A.B.C.lean", "def x := 1"), ("A.B.C/hand.c", "hand")])?;
+            let cfg = snapshot(&root)?;
+            let target = ["«A.B.C»".to_string()];
+            let checked = validate_output_layout(&cfg, &target).and_then(|_| validate_module_outputs(&cfg, &build_module_dag(&cfg, &target)?));
+            assert_eq!(checked.is_ok(), ok, "{case}: {checked:?}");
+            // A full walk of a build root that is the package itself is refused by design.
+            if case != "ir" { assert_eq!(stage_lake_build_outputs(store, &root, Some(&cfg), None, None, true).is_ok(), ok, "{case}"); }
+        }
+        // The refresh namespace is `A.B.C`, not `A/B/C`: its IR beside the source is refused by name.
+        let root = project(tmp, "refresh", &format!("srcDir = \".\"\nbuildDir = \".\"\nirDir = \".\"\n{lib}"), &[("A.B.C.lean", "def x := 1")])?;
+        let err = validate_refresh_outputs(&snapshot(&root)?, &[]).unwrap_err();
+        assert!(err.to_string().contains(&format!("{}", root.join("A.B.C.").display())), "{err}");
+        Ok(())
+    }) }
+}
+
     #[test]
     fn configured_lean_path_preserves_base_and_search_order() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1274,7 +1442,7 @@ use super::*;
             }
             assert_eq!(auto_hardlink_worktree_oleans_from_main_repo(&project), 0);
             // Same staging function used by build and pr-verify. It still ingests CAS bytes.
-            let (outputs, blobs) = stage_lake_build_outputs(&store, &project, true)?;
+            let (outputs, blobs) = stage_lake_build_outputs(&store, &project, None, None, None, true)?;
             assert_eq!(outputs.len(), 2);
             assert_eq!(blobs.len(), 1);
             // Shared CAS restore used by build, ci-verify and module builds.
@@ -1318,7 +1486,7 @@ use super::*;
             "[worktree]\nauto_link = true\n",
         )?;
         std::env::remove_var("TURBO_LEAN_NO_WORKTREE_LINK");
-        stage_lake_build_outputs(&store, &project, true)?;
+        stage_lake_build_outputs(&store, &project, None, None, None, true)?;
         for rel in ["Readonly.olean", "Linked.ilean"] {
             let m = fs::metadata(project.join(".lake/build/lib/lean").join(rel))?;
             assert_eq!(m.nlink(), 1);

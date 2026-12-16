@@ -98,6 +98,9 @@ fn purge_in_project_or_fail_closed(
     if !external.is_empty() {
         return Err(external_host_effect_dependency_error(cfg, &external, inherits));
     }
+    if !to_purge.is_empty() {
+        crate::lake_build::validate_refresh_outputs(cfg, to_purge)?;
+    }
     for spec in to_purge {
         crate::lake_build::remove_spec_build_artifacts_checked(spec)?;
     }
@@ -1244,7 +1247,7 @@ pub(super) fn unusable_system_sandbox_never_falls_back_to_project_bwrap() -> Res
     Ok(())
 }
 
-pub(super) fn canonicalize_path_with_missing_tail(p: &Path) -> Result<PathBuf> {
+pub(crate) fn canonicalize_path_with_missing_tail(p: &Path) -> Result<PathBuf> {
     if !p.is_absolute()
         || p.components()
             .any(|c| matches!(c, std::path::Component::ParentDir))

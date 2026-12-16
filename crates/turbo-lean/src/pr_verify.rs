@@ -4852,10 +4852,11 @@ pub fn run_ci_verify_command(
     }
     // Validate every package before any action lookup. The canonical digest binds
     // effective options and lakefile contents, including dependency configuration.
-    let cfg = crate::module_builder::resolve_project_config_with_trust(&canon_dir, is_untrusted)
+    let cfg = crate::module_builder::resolve_output_config(&canon_dir, is_untrusted, &[])
         .context("CI static Lake config validation failed")?;
     let ci_dag = crate::module_builder::build_module_dag_with_trust(&cfg, &[], is_untrusted)
         .context("CI static module DAG validation failed")?;
+    crate::lake_build::validate_module_outputs(&cfg, &ci_dag)?;
     let dag_root_rel_paths: BTreeSet<String> = ci_dag
         .nodes
         .values()
@@ -5166,10 +5167,9 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(mut outputs) =
-        cached_outputs
-    {
+    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(mut outputs) = cached_outputs {
         crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
+        crate::lake_build::validate_cached_outputs(&canon_dir, Some(&cfg), Some(&ci_dag), true, &outputs)?;
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
@@ -5205,11 +5205,9 @@ pub fn run_ci_verify_command(
                 "module_full",
                 &trust_domain,
             )? {
-                SingleflightOutcome::CacheHit {
-                    mut outputs,
-                    coalesced,
-                } => {
+                SingleflightOutcome::CacheHit { mut outputs, coalesced } => {
                     crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
+                    crate::lake_build::validate_cached_outputs(&canon_dir, Some(&cfg), Some(&ci_dag), true, &outputs)?;
                     store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
                     if is_untrusted {
                         audit_untrusted_materialized(store)?;
@@ -5294,8 +5292,7 @@ pub fn run_ci_verify_command(
             let dur_ms = t0.elapsed().as_millis() as i64;
             if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) =
-                    stage_lake_build_outputs(store, &canon_dir, trusted_manifest)?;
+                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(&cfg), None, None, trusted_manifest)?;
                 store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
@@ -16054,10 +16051,10 @@ mod pr_verify_tests {
             .join(".lake/build/.turbo_verified_sources.json");
         fs::write(&manifest, b"{}")?;
         let (untrusted, _) =
-            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, false)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, false)?;
         assert!(untrusted.iter().all(|entry| entry.kind != "manifest"));
         let (outputs, blobs) =
-            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, true)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, true)?;
         assert!(outputs.iter().any(|entry| entry.kind == "manifest"));
         fs::remove_file(manifest)?;
         store.batch_register_linked_blobs(&blobs, "untrusted:ci", 1)?;
