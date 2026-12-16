@@ -13270,7 +13270,7 @@ fn pub_qualified_name(name: &str, stack: &[PubScopeFrame]) -> String {
         .join(".")
 }
 
-fn strip_leading_in_command_prefixes(s: &str) -> &str {
+pub(crate) fn strip_leading_in_command_prefixes(s: &str) -> &str {
     strip_leading_in_command_prefixes_with_list(s).0
 }
 

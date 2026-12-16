@@ -2248,6 +2248,11 @@ end Good
                 "theorem Nat.bar (n : Nat) : True := sorry\nstructure U where\n  n : Nat\ntheorem target (u : U) : True := (u).n.bar\n",
                 "target",
             ),
+            // `open Op in export Op (ux)` adds the alias `Outer.ux` for good.
+            (
+                "namespace Op\ntheorem ux : True := sorry\nend Op\ntheorem ux : True := trivial\nnamespace Outer\nsection S\nopen Op in export Op (ux)\nend S\ntheorem target : True := ux\nend Outer\n",
+                "Outer.target",
+            ),
             // `vx` is `Op.ux` through `open ... renaming`.
             (
                 "namespace Op\ntheorem ux : True := sorry\nend Op\nopen Op renaming ux → vx\ntheorem target : True := vx\n",
@@ -5714,7 +5719,11 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 command_tokens = Some(deps.clone());
                 variable_deps.push((scope_stack.len(), deps));
             }
-            if let Some(rest) = command.strip_prefix("export ") {
+            // `open Ns in export ...` adds the aliases for good, as a bare `export` does; the
+            // `open` before `in` is already in `opens` (an `open ... in` is read as lasting).
+            if let Some(rest) =
+                splitter::strip_leading_in_command_prefixes(command).strip_prefix("export ")
+            {
                 let export =
                     cone_parse_export(rest, scope_here(&opens_now), &scope_stack, |name| {
                         resolve_namespace(name, &scope_stack, &namespaces, &opens)
