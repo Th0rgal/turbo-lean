@@ -6218,11 +6218,36 @@ fn has_non_local_attribute(clean_cmd: &str) -> bool {
 }
 
 /// Returns true for a scope-level command whose effect outlives the `end` of its section:
-/// `export`, and an `attribute [...]` command with any item that is not `local`.
+/// `export`; a `scoped` command (`scoped instance`, `scoped notation`, `scoped[N] ...`),
+/// which stays in force in its namespace; and an `attribute [...]` command with any item
+/// that is not `local`.
 fn persists_past_section_end(clean_cmd: &str) -> bool {
     let cmd = clean_cmd.trim_start();
     if cmd.starts_with("export ") {
         return true;
+    }
+    let mut rest = cmd;
+    while let Some(next) = strip_leading_attr_block(rest) {
+        rest = next.trim_start();
+    }
+    loop {
+        if rest.starts_with("scoped ") || rest.starts_with("scoped[") {
+            return true;
+        }
+        const MODS: &[&str] = &[
+            "noncomputable ",
+            "private ",
+            "protected ",
+            "unsafe ",
+            "partial ",
+            "nonrec ",
+            "public ",
+            "meta ",
+        ];
+        let Some(next) = MODS.iter().find_map(|m| rest.strip_prefix(m)) else {
+            break;
+        };
+        rest = next.trim_start();
     }
     let Some(rest) = cmd.strip_prefix("attribute") else {
         return false;
@@ -16472,6 +16497,39 @@ end MathlibEdgeCases
         let local = target_of(&src_with("attribute [local simp] Op.ux"));
         assert!(
             !local.shard_source.contains("attribute"),
+            "{}",
+            local.shard_source
+        );
+        // A `scoped` instance or notation stays in force in `Outer` after `end S`.
+        for (with_ux, with_vx) in [
+            (
+                "scoped instance instUx : Inhabited Nat := ⟨0⟩",
+                "scoped instance instVx : Inhabited Nat := ⟨0⟩",
+            ),
+            (
+                "@[simp] scoped instance instUx : Inhabited Nat := ⟨0⟩",
+                "@[simp] scoped instance instVx : Inhabited Nat := ⟨0⟩",
+            ),
+            (
+                "scoped notation \"UX\" => Op.ux",
+                "scoped notation \"VX\" => Op.vx",
+            ),
+            (
+                "noncomputable scoped instance instUx : Inhabited Nat := ⟨0⟩",
+                "noncomputable scoped instance instVx : Inhabited Nat := ⟨0⟩",
+            ),
+        ] {
+            let kept = target_of(&src_with(with_ux));
+            assert!(kept.shard_source.contains(with_ux), "{}", kept.shard_source);
+            assert_ne!(
+                kept.prefix_env_hash,
+                target_of(&src_with(with_vx)).prefix_env_hash,
+                "{with_ux}"
+            );
+        }
+        let local = target_of(&src_with("local instance instUx : Inhabited Nat := ⟨0⟩"));
+        assert!(
+            !local.shard_source.contains("instUx"),
             "{}",
             local.shard_source
         );
