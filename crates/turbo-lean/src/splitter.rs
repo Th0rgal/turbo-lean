@@ -16412,7 +16412,10 @@ end MathlibEdgeCases
             "{}",
             ux.shard_source
         );
-        assert_ne!(ux.prefix_env_hash, target_of(&src_with("vx")).prefix_env_hash);
+        assert_ne!(
+            ux.prefix_env_hash,
+            target_of(&src_with("vx")).prefix_env_hash
+        );
     }
 
     #[test]
@@ -16920,7 +16923,10 @@ end MathlibEdgeCases
         let uncached: HashSet<String> = ["ChC.Nat.user".to_string()].into_iter().collect();
         let fast_src = build_fast_olean_shard_source(src, "Pkg.Demo", &uncached)
             .expect("expected fast olean shard");
-        assert!(fast_src.contains("theorem Nat._turbo_verify_"), "{fast_src}");
+        assert!(
+            fast_src.contains("theorem Nat._turbo_verify_"),
+            "{fast_src}"
+        );
         let fast_shards = split_lean_source(&fast_src, &[]).shards;
         let (resolved, map) =
             resolve_shard_rooted_targets(&fast_src, &fast_shards, &["ChC.Nat.user".to_string()])
@@ -16935,7 +16941,10 @@ end MathlibEdgeCases
             "{generated}"
         );
         let generated = generated.strip_prefix("_root_.").unwrap();
-        assert!(matches_attested_decl_or_fast_verify(generated, "ChC.Nat.user"));
+        assert!(matches_attested_decl_or_fast_verify(
+            generated,
+            "ChC.Nat.user"
+        ));
         assert!(!matches_attested_decl_or_fast_verify(generated, "ChC.user"));
         assert!(!matches_attested_decl_or_fast_verify(generated, "Nat.user"));
     }
