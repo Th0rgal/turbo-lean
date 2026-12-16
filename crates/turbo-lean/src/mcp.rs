@@ -2169,7 +2169,7 @@ pub fn execute_mcp_agent_step_with_prior_goals(
             );
         }
     }
-    let compact_out = if compact {
+    let mut compact_out = if compact {
         let mut out = verdict.to_compact_json();
         if let Some(obj) = out.as_object_mut() {
             for k in [
@@ -2187,6 +2187,14 @@ pub fn execute_mcp_agent_step_with_prior_goals(
     } else {
         verdict.to_compact_json()
     };
+    // The call's wall time up to its verdict (policy checks, import refresh, hint extraction and
+    // the goal diff included, the telemetry record below not); `ms` stays the inner check's own
+    // `elapsed_ms`. Sampled once and written at the resolution of the field beside it: 0.1 ms here,
+    // like `ms`. Inserted before `compact_bytes` is measured, so the count includes it.
+    let wall_secs = t0.elapsed().as_secs_f64();
+    if let Some(obj) = compact_out.as_object_mut() {
+        obj.insert("wall_ms".to_string(), serde_json::json!((wall_secs * 10_000.0).round() / 10.0));
+    }
     let compact_bytes = serde_json::to_vec(&compact_out)
         .map(|b| b.len() as u64)
         .unwrap_or(96);
@@ -2290,10 +2298,20 @@ pub fn execute_mcp_agent_step_with_prior_goals(
     });
 
     if compact {
-        compact_out
-    } else {
-        verdict.to_full_json()
+        return compact_out;
     }
+    let mut out = verdict.to_full_json();
+    if let Some(obj) = out.as_object_mut() {
+        let inner_ms = obj.get("elapsed_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        obj.insert("wall_ms".to_string(), serde_json::json!(full_payload_wall_ms(wall_secs, inner_ms)));
+    }
+    out
+}
+
+/// The full payload's `wall_ms`: `wall_secs` at the 0.001 ms resolution of the `elapsed_ms` it sits
+/// beside, and never below it.
+fn full_payload_wall_ms(wall_secs: f64, elapsed_ms: f64) -> f64 {
+    ((wall_secs * 1_000_000.0).round() / 1000.0).max(elapsed_ms)
 }
 
 /// Execute `turbo_audit_spec` MCP tool in `< 1 ms` in-process via unified `fast_check::audit_spec_file_or_source`.
@@ -6731,6 +6749,42 @@ theorem target (f : Nat → Nat) (h : ∀ x, f x = x) : ∀ y, f y = y := by
         }
         let after: Vec<_> = watched.iter().zip(&before).map(|(k, _)| std::env::var_os(k)).collect();
         assert_eq!(before, after, "in-process agent step must not leak process env");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_agent_step_reports_tool_wall_time_beside_inner_ms() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("wall");
+        crate::zygote::clear_inbound_policy();
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_wall_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Wall.lean");
+        fs::write(&file, "theorem t : 1 = 1 := rfl\n").unwrap();
+        for (compact, inner) in [(true, "ms"), (false, "elapsed_ms")] {
+            let cache = dir.join(".cache");
+            let started = std::time::Instant::now();
+            let out = execute_mcp_agent_step(&file, Some("t"), compact, true, Some(&dir), Some(&cache));
+            let outer = started.elapsed().as_secs_f64() * 1000.0;
+            let wall = out["wall_ms"].as_f64().unwrap_or_else(|| panic!("no `wall_ms`: {out}"));
+            assert!(wall > 0.0 && wall <= outer + 0.1, "`wall_ms` {wall} outside the call's {outer} ms: {out}");
+            // A call that fails early (no Lean, say) reports a placeholder `ms`.
+            if out["ok"] == true {
+                let ms = out[inner].as_f64().unwrap_or_else(|| panic!("no `{inner}`: {out}"));
+                assert!(wall >= ms, "`wall_ms` {wall} under `{inner}` {ms}: {out}");
+            } else {
+                eprintln!("skipping the `{inner}` comparison: the call did not succeed: {out}");
+            }
+        }
+        // 2.6249 ms beside an `elapsed_ms` of 2.6245: rounded to 0.1 ms it read 2.6, under it.
+        assert_eq!(full_payload_wall_ms(0.002_624_9, 2.6245), 2.625);
+        assert_eq!(full_payload_wall_ms(0.002_624_4, 2.6245), 2.6245);
         let _ = fs::remove_dir_all(&dir);
     }
 
