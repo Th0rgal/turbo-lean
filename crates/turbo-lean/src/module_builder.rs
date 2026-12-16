@@ -20864,6 +20864,8 @@ end Fixture
         /// The two `.olean`s and their companions present after the build.
         artifacts: Vec<PathBuf>,
         sources: [PathBuf; 2],
+        /// A file beside the packages that no walk and no prefetch reads (see [`plant_memo_marker`]).
+        marker: PathBuf,
     }
 
     /// Wait out the stat trust window, so the memos may store what was written before (a prefetch
@@ -20940,6 +20942,7 @@ end Fixture
             let out = Command::new("cp").arg("-a").arg(template.join(part)).arg(dir.join(part)).output()?;
             anyhow::ensure!(out.status.success(), "cp -a {part}: {}", String::from_utf8_lossy(&out.stderr));
         }
+        fs::write(dir.join("memo-marker"), "marker\n")?;
         age_past_stat_trust_window();
         prefetch_fixture_at(dir).map(Some)
     }
@@ -20955,10 +20958,26 @@ end Fixture
         Ok(PrefetchFixture {
             targets: [app.join("App/Top.lean")],
             sources: [app.join("App/Base.lean"), dep.join("Dep/Leaf.lean")],
+            marker: fs::canonicalize(dir)?.join("memo-marker"),
             artifacts,
             app,
             dep,
         })
+    }
+
+    /// Put an entry for the fixture's marker file in the process memo. A reset (another test
+    /// thread's included) clears the memos and the entry with them, while the walks only advance the
+    /// memo window, which a lookup of an aged file outlives: so [`memos_kept`] tells afterwards
+    /// whether the prefetch's entries were still there for the walks.
+    fn plant_memo_marker(fx: &PrefetchFixture) -> Result<()> {
+        hash_single_artifact_file_cached(&fx.marker, false, false)?;
+        anyhow::ensure!(memos_kept(fx), "the memo marker was not stored");
+        Ok(())
+    }
+
+    fn memos_kept(fx: &PrefetchFixture) -> bool {
+        let hit = |sig| lookup_cached_artifact_file_hash(&fx.marker, sig, false, false);
+        path_regular_stat_sig_nofollow(&fx.marker).and_then(hit).is_some()
     }
 
     /// Reach the fixture's dependency through `app/.lake/packages/dep`, a link to `dep`, the way a
@@ -21064,8 +21083,9 @@ end Fixture
     /// `.ilean`, an edited dependency source), both walks of `prepare_check_imports` return the same counts and
     /// errors with it (on worker threads) and without it (the refresh's `--jobs 1`) and leave the
     /// same cone rows, and every memo entry it stored describes the bytes on disk. Each side has its
-    /// own store and shm staging directory. `TURBO_LEAN_JOBS` sizes other pools too (the replay and
-    /// audit workers), so it is `1` on both sides, and the prefetch is the only difference.
+    /// own store and shm staging directory, and the two take turns running first on the shared
+    /// tree. `TURBO_LEAN_JOBS` sizes other pools too (the replay and audit workers), so it is `1` on
+    /// both sides, and the prefetch is the only difference.
     #[test]
     fn import_prefetch_leaves_import_refresh_and_replay_outcomes_unchanged() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -21077,15 +21097,25 @@ end Fixture
         let Some(fx) = import_prefetch_fixture(&dir)? else {
             return Ok(());
         };
-        let mut sides = Vec::new();
-        for side in ["off", "on"] {
-            let store = TurboStore::open(Some(&dir.join(format!("store_{side}"))))?;
-            sides.push((store, dir.join(format!("shm_{side}"))));
-        }
+        // Each side's store and shm staging directory, of generation `n`: a pair on fresh stores
+        // that runs again (see `compare`) runs on new ones.
+        let sides = std::cell::RefCell::new(Vec::new());
+        let open = |n: usize| -> Result<()> {
+            let mut sides = sides.borrow_mut();
+            sides.clear();
+            for side in ["off", "on"] {
+                let store = TurboStore::open(Some(&dir.join(format!("store_{side}_{n}"))))?;
+                sides.push((store, dir.join(format!("shm_{side}_{n}"))));
+            }
+            Ok(())
+        };
+        open(0)?;
         // Both walks, run independently so that a refresh failure does not hide the replay
-        // outcome. Returns the outcome, how many artifact entries the prefetch stored, and what a
-        // second prefetch in its window visited.
-        let run = |side: usize| -> Result<(String, usize, ImportPrefetchReport)> {
+        // outcome. Returns the outcome, how many artifact entries the prefetch stored, what a
+        // second prefetch in its window visited, and whether the process memos were kept from the
+        // prefetch to the end of the walks (a reset in between turns the on side into an off side).
+        let run = |side: usize| -> Result<(String, usize, ImportPrefetchReport, bool)> {
+            let sides = sides.borrow();
             let (store, staging) = &sides[side];
             let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
             let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "1");
@@ -21093,6 +21123,7 @@ end Fixture
             // on side's prefetch stored.
             let (report, repeat, stored) = in_one_window(|| {
                 assert_eq!(memo_entries(&fx), 0, "side {side} starts on empty process memos");
+                plant_memo_marker(&fx)?;
                 if side == 0 {
                     return Ok(Default::default());
                 }
@@ -21110,15 +21141,37 @@ end Fixture
                 .map_err(|e| format!("{e:#}"));
             let rows: i64 =
                 store.conn.query_row("SELECT COUNT(*) FROM verified_import_cones", [], |r| r.get(0))?;
-            Ok((format!("refresh={refresh:?} replay={replay:?} cone_rows={rows}"), stored, repeat))
+            let kept = memos_kept(&fx);
+            Ok((format!("refresh={refresh:?} replay={replay:?} cone_rows={rows}"), stored, repeat, kept))
         };
-        let compare = |label: &str| -> Result<(String, usize, ImportPrefetchReport)> {
-            let (off, (on, stored, repeat)) = (run(0)?.0, run(1)?);
-            assert_eq!(off, on, "{label}: the prefetch changed an outcome");
-            Ok((on, stored, repeat))
+        // The sides share the project tree, so each pair runs in the other order than the one
+        // before. A pair whose on side lost the prefetch's entries before its walks ended runs
+        // again, so that both sides keep the same history; one on fresh stores runs again on new
+        // ones.
+        let mut on_first = false;
+        let mut compare = |label: &str, fresh: bool| -> Result<(String, usize, ImportPrefetchReport)> {
+            on_first = !on_first;
+            for generation in 1..=8 {
+                let ((off, ..), (on, stored, repeat, kept)) = if on_first {
+                    let on = run(1)?;
+                    (run(0)?, on)
+                } else {
+                    (run(0)?, run(1)?)
+                };
+                if kept {
+                    assert_eq!(off, on, "{label}: the prefetch changed an outcome");
+                    return Ok((on, stored, repeat));
+                }
+                if fresh {
+                    open(generation)?;
+                }
+            }
+            // On a filesystem that is not local no entry outlives the memo window, and the walks
+            // never run on the prefetch's entries.
+            anyhow::bail!("{label}: in every attempt the prefetch's entries were gone before the walks ended")
         };
-        let (fresh, _, fresh_repeat) = compare("fresh stores")?;
-        let (warm, stored, warm_repeat) = compare("warm stores")?;
+        let (fresh, _, fresh_repeat) = compare("fresh stores", true)?;
+        let (warm, stored, warm_repeat) = compare("warm stores", false)?;
         assert!(warm.starts_with("refresh=Ok(0) replay=Ok(0)") && fresh != warm, "{fresh}\n{warm}");
         assert!(stored >= 4, "the prefetch stored the closure's artifacts: {stored}");
         // On the passing fixture every `.olean` is read, so a second call visits nothing. (A
@@ -21147,7 +21200,7 @@ end Fixture
                 None => fs::remove_file(&path)?,
             }
             age_past_stat_trust_window();
-            let (outcome, _, _) = compare(label)?;
+            let (outcome, _, _) = compare(label, false)?;
             assert_ne!(outcome, warm, "{label}: the fixture must change an outcome");
             fs::write(&path, &original)?;
         }
@@ -21156,11 +21209,11 @@ end Fixture
         Ok(())
     }
 
-    /// A file rewritten after the prefetch stored its entry, inside the same memo window, is read
-    /// again: the source analysis and the replay digest follow the new bytes. With
-    /// `TURBO_LEAN_JOBS=1` the prefetch stores nothing. Under the untrusted shm bypass it rejects the
-    /// dependency linked in from outside the checkout unless `TURBO_LEAN_TRUSTED_PACKAGES_DIR`
-    /// covers it, and its workers store nothing in the shm cache.
+    /// A file rewritten after the prefetch stored its entry, inside the prefetch's memo window and
+    /// with that entry in the process memo only, is read again: the source analysis and the replay
+    /// digest follow the new bytes. With `TURBO_LEAN_JOBS=1` the prefetch stores nothing. Under the
+    /// untrusted shm bypass it rejects the dependency linked in from outside the checkout unless
+    /// `TURBO_LEAN_TRUSTED_PACKAGES_DIR` covers it, and its workers store nothing in the shm cache.
     #[test]
     fn import_prefetch_entries_are_reread_after_a_rewrite() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -21186,16 +21239,31 @@ end Fixture
             let sigs = fx.artifacts.iter().filter_map(|p| Some((p, path_regular_stat_sig_nofollow(p)?)));
             sigs.filter(|(p, sig)| lookup_cached_artifact_file_hash(p, *sig, false, true).is_some()).count()
         };
-        for (bypass, trusted) in [(true, None), (true, Some(&dir)), (false, None)] {
+        // The last pass is under the bypass with `dep` trusted, so the prefetch's entries are in the
+        // process memo only: there files are rewritten and read again in the prefetch's memo window.
+        // Each pass has its own shm staging directory.
+        let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
+        for (bypass, trusted) in [(true, None), (false, None), (true, Some(&dir))] {
+            let staging = dir.join(format!("shm_{bypass}_{}", trusted.is_some()));
+            let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
             // `None` is no trusted packages dir, whatever the caller's environment says.
             let _trusted = match trusted {
                 Some(d) => ScopedEnvVar::set("TURBO_LEAN_TRUSTED_PACKAGES_DIR", &d.to_string_lossy()),
                 None => ScopedEnvVar::unset("TURBO_LEAN_TRUSTED_PACKAGES_DIR"),
             };
-            let (report, stored) = in_one_window(|| {
+            let (rewrite, mut attempt) = (trusted.is_some(), 0);
+            let (report, stored, digest) = in_one_window(|| {
+                attempt += 1;
+                if rewrite && attempt > 1 {
+                    // The previous attempt's rewrites are inside the stat trust window, where no
+                    // entry is stored.
+                    age_past_stat_trust_window();
+                }
                 let _guard = bypass.then(crate::shm_cache::enter_untrusted_shm_bypass);
                 let report = prefetch_import_closure(&fx.app, &fx.targets, 4);
-                Ok((report, memo_entries(&fx)))
+                let stored = memo_entries(&fx);
+                let reread = rewrite && stored == fx.artifacts.len();
+                Ok((report, stored, if reread { Some(reread_after_a_rewrite(&fx)?) } else { None }))
             })?;
             if bypass && trusted.is_none() {
                 assert_eq!((report, stored), (ImportPrefetchReport::default(), 0), "`dep` is outside the checkout");
@@ -21206,23 +21274,35 @@ end Fixture
             assert_memos_match_disk(&fx)?;
             let want = if bypass { 0 } else { fx.artifacts.len() };
             assert_eq!(in_shm(&fx), want, "shm entries with bypass={bypass}");
+            if let Some(digest) = digest {
+                // `in_shm` reset the memos, and under the bypass nothing is read from shm.
+                let _bypass = crate::shm_cache::enter_untrusted_shm_bypass();
+                assert_eq!(digest, compute_replayed_olean_ilean_digest(&leaf)?, "no memo, no shm");
+            }
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Rewrite, once the prefetch stored their entries, a source and a companion so that each
+    /// grows, and the other source and companion at the same size (one digit changes, so only the
+    /// stat's times tell the new bytes from the old), and read each again. A rewrite repeated by a
+    /// later attempt changes the bytes again. Returns the replay digest of the rewritten `Dep.Leaf`.
+    fn reread_after_a_rewrite(fx: &PrefetchFixture) -> Result<String> {
         let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
         let before = load_source_analysis_cached(&fx.sources[0])?;
         let before_digest = compute_replayed_olean_ilean_digest(&leaf)?;
-        // Rewrite a source and a companion after the prefetch, in the same memo window.
-        fs::write(&fx.sources[0], "import Dep\nimport Dep.Leaf\ndef App.base : Nat := Dep.leafVal + 1\n")?;
+        let text = fs::read_to_string(&fx.sources[0])?;
+        fs::write(&fx.sources[0], format!("import Dep\n{text}"))?;
         let ilean = leaf.with_extension("ilean");
         let mut bytes = fs::read(&ilean)?;
         bytes.push(b'\n');
         fs::write(&ilean, &bytes)?;
-        assert_memos_match_disk(&fx)?;
+        assert_memos_match_disk(fx)?;
         let after = load_source_analysis_cached(&fx.sources[0])?;
         assert!(after.blake3 != before.blake3 && after.header.imports.iter().any(|m| m == "Dep"));
         let digest = compute_replayed_olean_ilean_digest(&leaf)?;
         assert_ne!(digest, before_digest, "the rewritten `.ilean` is read again");
-        // Same-size rewrites of the other source and `.ilean`, still in the same window: one digit
-        // changes, so only the stat's times tell the new bytes from the old.
         let base = fx.app.join(".lake/build/lib/lean/App/Base.olean");
         let (src_before, base_before) = (load_source_analysis_cached(&fx.sources[1])?, compute_replayed_olean_ilean_digest(&base)?);
         for path in [&fx.sources[1], &base.with_extension("ilean")] {
@@ -21233,11 +21313,7 @@ end Fixture
         }
         assert_ne!(load_source_analysis_cached(&fx.sources[1])?.blake3, src_before.blake3, "a same-size source rewrite is read again");
         assert_ne!(compute_replayed_olean_ilean_digest(&base)?, base_before, "a same-size `.ilean` rewrite is read again");
-        reset_lake_inputs_tag_memo();
-        let _bypass = crate::shm_cache::enter_untrusted_shm_bypass();
-        assert_eq!(digest, compute_replayed_olean_ilean_digest(&leaf)?, "no memo, no shm");
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
+        Ok(digest)
     }
 
     /// A module whose `.olean` a call read is visited once per root and memo window, whatever the
@@ -21377,13 +21453,33 @@ end Fixture
         Ok(())
     }
 
-    /// The per-file hash and source analysis shm entries under `staging`.
-    fn shm_entries(staging: &Path) -> BTreeSet<String> {
+    /// The per-file hash and source analysis shm entries under `staging` for the files of the
+    /// fixture's packages. `TURBO_LEAN_STAGING_DIR` is set for the whole process, so another test
+    /// thread's entries can land under `staging` too; those are left out.
+    fn shm_entries(staging: &Path, fx: &PrefetchFixture) -> BTreeSet<String> {
+        let mut fixture = BTreeSet::new();
+        let mut dirs = vec![fx.app.clone(), fx.dep.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                match entry.file_type() {
+                    Ok(t) if t.is_dir() => dirs.push(entry.path()),
+                    Ok(t) if t.is_file() => {
+                        let Some(canon) = canon_artifact_path_bytes(&entry.path()) else {
+                            continue;
+                        };
+                        let key = blake3::hash(&canon).to_hex().to_string();
+                        fixture.insert(format!("{SHM_FILE_HASH_NAMESPACE}/{}", shm_file_hash_cache_file_name(&canon)));
+                        fixture.insert(format!("{SHM_SRC_ANALYSIS_NAMESPACE}/sa_{}.json", &key[..28]));
+                    }
+                    _ => {}
+                }
+            }
+        }
         let names = |ns: &'static str| {
             let entries = fs::read_dir(staging.join(ns)).into_iter().flatten().flatten();
             entries.map(move |e| format!("{ns}/{}", e.file_name().to_string_lossy()))
         };
-        names(SHM_FILE_HASH_NAMESPACE).chain(names(SHM_SRC_ANALYSIS_NAMESPACE)).collect()
+        names(SHM_FILE_HASH_NAMESPACE).chain(names(SHM_SRC_ANALYSIS_NAMESPACE)).filter(|e| fixture.contains(e)).collect()
     }
 
     /// The prefetch stores in the shm cache only entries the walks store, and every one the walks
@@ -21410,7 +21506,7 @@ end Fixture
                 let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
                 let _bypass = bypass.then(crate::shm_cache::enter_untrusted_shm_bypass);
                 run(&dir.join(format!("store_{label}_{bypass}")));
-                shm_entries(&staging)
+                shm_entries(&staging, &fx)
             };
             // The walks move the memo window themselves (an exclusive publication flock and a
             // publication each advance it), so their side runs once, after one reset.
@@ -21430,6 +21526,10 @@ end Fixture
                     prefetch_import_closure(&fx.app, &fx.targets, 4);
                 }))
             })?;
+            // The names the fixture's files are listed under are still the ones the walks store.
+            let named = |ns: &str| walks.iter().any(|e| e.starts_with(ns));
+            let both = named(SHM_FILE_HASH_NAMESPACE) && named(SHM_SRC_ANALYSIS_NAMESPACE);
+            assert!(bypass || both, "the walks stored no entry named for the fixture: {walks:?}");
             let only_prefetch: Vec<_> = prefetch.difference(&walks).collect();
             let missed: Vec<_> = walks.intersection(&artifacts).filter(|e| !prefetch.contains(*e)).collect();
             assert!(only_prefetch.is_empty() && missed.is_empty(), "bypass={bypass}: {only_prefetch:?} {missed:?}");
@@ -21624,7 +21724,8 @@ end Fixture
             let (modules, in_shm) = in_one_window(|| {
                 let _flag = non_local.then(crate::shm_cache::force_non_local_fs_for_test);
                 let modules = prefetch_import_closure(&fx.app, &fx.targets, 4).modules;
-                Ok((modules, fs::read_dir(staging.join(SHM_FILE_HASH_NAMESPACE)).into_iter().flatten().count()))
+                let entries = shm_entries(&staging, &fx);
+                Ok((modules, entries.iter().filter(|e| e.starts_with(SHM_FILE_HASH_NAMESPACE)).count()))
             })?;
             assert!(modules == 2 && (in_shm == 0) == non_local, "non_local={non_local}: {modules} {in_shm}");
         }
