@@ -127,26 +127,10 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
     }
     let dst_dag = build_module_dag_for_trusted_statement(&dst_cfg, targets)?;
     let tainted_mods = compute_tainted_elab_host_effect_modules(&dst_cfg, &dst_dag);
-    let src_root_lib = src_cfg
-        .root_pkg
-        .pkg_root
-        .join(&src_cfg.root_pkg.build_dir)
-        .join(&src_cfg.root_pkg.lean_lib_dir);
-    let src_root_ir = src_cfg
-        .root_pkg
-        .pkg_root
-        .join(&src_cfg.root_pkg.build_dir)
-        .join(&src_cfg.root_pkg.ir_dir);
-    let dst_root_lib = dst_cfg
-        .root_pkg
-        .pkg_root
-        .join(&dst_cfg.root_pkg.build_dir)
-        .join(&dst_cfg.root_pkg.lean_lib_dir);
-    let dst_root_ir = dst_cfg
-        .root_pkg
-        .pkg_root
-        .join(&dst_cfg.root_pkg.build_dir)
-        .join(&dst_cfg.root_pkg.ir_dir);
+    let src_root_lib = src_cfg.root_pkg.build_root().join(&src_cfg.root_pkg.lean_lib_dir);
+    let src_root_ir = src_cfg.root_pkg.build_root().join(&src_cfg.root_pkg.ir_dir);
+    let dst_root_lib = dst_cfg.root_pkg.build_root().join(&dst_cfg.root_pkg.lean_lib_dir);
+    let dst_root_ir = dst_cfg.root_pkg.build_root().join(&dst_cfg.root_pkg.ir_dir);
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(dst_cfg.lean_githash.as_bytes()));
     let mut exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
     let mut dirty_mods: HashSet<String> = HashSet::new();
@@ -573,16 +557,8 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
     dag: &ModuleDag,
     dirty_mods: &[String],
 ) -> Result<()> {
-    let root_lib_lean = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.lean_lib_dir);
-    let root_ir_dir = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.ir_dir);
+    let root_lib_lean = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
+    let root_ir_dir = cfg.root_pkg.build_root().join(&cfg.root_pkg.ir_dir);
     fs::create_dir_all(&root_lib_lean)?;
     fs::create_dir_all(&root_ir_dir)?;
     let (lean_lp, ld_lp) = build_lean_search_path(cfg, false);
@@ -5587,9 +5563,9 @@ fn build_project_modules_native_inner(
     // Opted-out packages must not acquire new build directories either.
     for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
         if !preserve_project && !package_is_read_only(&canon_dir, &pkg.pkg_root) {
-            fs::create_dir_all(pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir))?;
-            fs::create_dir_all(pkg.pkg_root.join(&pkg.build_dir).join(&pkg.native_lib_dir))?;
-            fs::create_dir_all(pkg.pkg_root.join(&pkg.build_dir).join(&pkg.ir_dir))?;
+            fs::create_dir_all(pkg.build_root().join(&pkg.lean_lib_dir))?;
+            fs::create_dir_all(pkg.build_root().join(&pkg.native_lib_dir))?;
+            fs::create_dir_all(pkg.build_root().join(&pkg.ir_dir))?;
         }
     }
     let (lean_path_env, ld_library_path_env) = build_lean_search_path(&cfg, is_untrusted);

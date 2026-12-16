@@ -619,7 +619,7 @@ fn load_dep_cone_set(
 
 /// The build directory a dependency package's `.olean`s live in.
 fn package_lib_dir(cfg: &ProjectConfig, pkg_root: &Path) -> Option<PathBuf> {
-    package_by_root(cfg, pkg_root).map(|p| p.pkg_root.join(&p.build_dir).join(&p.lean_lib_dir))
+    package_by_root(cfg, pkg_root).map(|p| p.build_root().join(&p.lean_lib_dir))
 }
 
 /// Whether turbo-lean may write `rel` under the dependency package `pkg_root`: a package of this
@@ -711,7 +711,7 @@ fn materialize_cone_module(
     // Native outputs Lake compiled from the replaced `.olean` no longer describe it.
     if changed {
         if let Some(pkg) = package_by_root(cfg, &cone.pkg_root) {
-            let ir_dir = pkg.pkg_root.join(&pkg.build_dir).join(&pkg.ir_dir);
+            let ir_dir = pkg.build_root().join(&pkg.ir_dir);
             for suffix in ["c", "c.hash"] {
                 let p = dep_cone_file_path(&ir_dir, module, suffix);
                 if fs::symlink_metadata(&p).is_ok() && may_materialize_into(cfg, &cone.pkg_root, &p)
@@ -1216,7 +1216,7 @@ pub(crate) fn collect_dep_cone_publications(
         let owner = cfg
             .dep_pkgs
             .iter()
-            .find(|p| olean.starts_with(p.pkg_root.join(&p.build_dir).join(&p.lean_lib_dir)));
+            .find(|p| olean.starts_with(p.build_root().join(&p.lean_lib_dir)));
         let key = match owner {
             Some(p) => {
                 if p.precompile_modules
@@ -1529,6 +1529,39 @@ pub(crate) fn decode_dep_cone_pack_shard(
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+
+    #[test]
+    fn package_library_paths_match_search_paths() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("cone-paths-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        let dep = root.join("vendor/dep");
+        fs::create_dir_all(&dep)?;
+        for (r, d, r_out, d_out) in [
+            ("", "././", "", ""), (".", "./out/.", "", "out"), ("out", "", "out", ""),
+        ] {
+            fs::write(root.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{r}\"\n"))?;
+            fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{d}\"\n"))?;
+            let cfg = ProjectConfig {
+                root_pkg: resolve_package_config(&root, true)?,
+                dep_pkgs: vec![resolve_package_config(&dep, false)?],
+                toolchain: String::new(),
+                lean_bin: PathBuf::new(),
+                lean_githash: String::new(),
+                toolchain_lib_lean: PathBuf::new(),
+                toolchain_lib: PathBuf::new(),
+                manifest_packages: vec![],
+                canonical_config_digest: String::new(),
+                is_untrusted: false,
+            };
+            let (search, _) = build_lean_search_path(&cfg, true);
+            for (i, (pkg, out)) in [(&root, r_out), (&dep, d_out)].into_iter().enumerate() {
+                let lib = package_lib_dir(&cfg, pkg).unwrap();
+                assert_eq!(lib.as_os_str(), pkg.join(out).join("lib/lean").as_os_str());
+                assert_eq!(search.split(':').nth(i), lib.to_str());
+            }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn dep_cone_pack_shards_roundtrip_multi_shard_and_reject_tamper() -> Result<()> {

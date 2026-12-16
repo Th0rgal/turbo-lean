@@ -2666,6 +2666,58 @@ fn repo_tracks_lake_build_artifacts(
     }
 }
 
+#[test]
+fn tracked_files_in_dot_build_dirs() -> Result<()> {
+    check_tracked_build_dirs(".", "././")
+}
+
+#[test]
+fn tracked_files_in_empty_build_dirs() -> Result<()> {
+    check_tracked_build_dirs("", "")
+}
+
+#[cfg(test)]
+fn check_tracked_build_dirs(root_dir: &str, dep_dir: &str) -> Result<()> {
+    use crate::module_builder::{resolve_package_config, ProjectConfig};
+
+    let dir = std::env::temp_dir().join(format!("tracked-build-{}", next_tmp_id()));
+    let dep = dir.join("vendor/dep");
+    fs::create_dir_all(&dep)?;
+    let git = |args: &[&str]| -> Result<()> {
+        let mut cmd = crate::trusted_tools::git(&dir)?;
+        anyhow::ensure!(cmd.arg("-C").arg(&dir).args(args).output()?.status.success());
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    fs::write(dir.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{root_dir}\"\n"))?;
+    fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{dep_dir}\"\n"))?;
+    let mut cfg = ProjectConfig {
+        root_pkg: resolve_package_config(&dir, true)?,
+        dep_pkgs: vec![resolve_package_config(&dep, false)?],
+        toolchain: String::new(),
+        lean_bin: PathBuf::new(),
+        lean_githash: String::new(),
+        toolchain_lib_lean: PathBuf::new(),
+        toolchain_lib: PathBuf::new(),
+        manifest_packages: vec![],
+        canonical_config_digest: String::new(),
+        is_untrusted: false,
+    };
+    assert_eq!(cfg.root_pkg.build_dir.as_os_str(), ".");
+    assert_eq!(cfg.dep_pkgs[0].build_dir.as_os_str(), ".");
+    assert!(!repo_tracks_lake_build_artifacts(&cfg, &dir));
+    fs::write(dir.join("README.md"), "root")?;
+    git(&["add", "README.md"])?;
+    assert!(repo_tracks_lake_build_artifacts(&cfg, &dir));
+    cfg.root_pkg.build_dir = ".lake/build".into();
+    assert!(!repo_tracks_lake_build_artifacts(&cfg, &dir));
+    fs::write(dep.join("README.md"), "dependency")?;
+    git(&["add", "vendor/dep/README.md"])?;
+    assert!(repo_tracks_lake_build_artifacts(&cfg, &dir));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
 /// Return `true` only if `olean_path`'s sibling `.trace` file is a real (non-synthetic) Lake trace
 /// containing an `"inputs"` field. Path-independent synthetic traces (`"synthetic": true` or
 /// missing `"inputs"`) are rejected for posture freshness unless both `.turbo_verified_sources.json`

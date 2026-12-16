@@ -818,7 +818,7 @@ pub(super) fn trusted_lean_path_dirs(cfg: &ProjectConfig) -> Vec<PathBuf> {
 }
 
 pub(crate) fn pkg_lean_lib_dir(pkg: &PackageConfig) -> PathBuf {
-    pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir)
+    pkg.build_root().join(&pkg.lean_lib_dir)
 }
 
 pub(crate) fn dir_claims_module_prefix(dir: &Path, pkg_head: &str) -> bool {
@@ -2580,7 +2580,7 @@ pub(crate) fn resolve_source_spec_for_prebuilt_olean(
     for (pkg, is_root) in
         std::iter::once((&cfg.root_pkg, true)).chain(cfg.dep_pkgs.iter().map(|dp| (dp, false)))
     {
-        let lib_dir = pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
+        let lib_dir = pkg.build_root().join(&pkg.lean_lib_dir);
         let lib_canon = canonicalize_dir_cached(&lib_dir).unwrap_or(lib_dir);
         if let Ok(rel) = canon.strip_prefix(&lib_canon) {
             if rel.extension().and_then(|e| e.to_str()) == Some("olean") {
@@ -4463,13 +4463,9 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                 ));
             }
             let rel_slash = module_name_to_rel_slash(mod_name);
-            let ir_dir = node
-                .pkg_root
-                .join(&cfg.root_pkg.build_dir)
-                .join(&cfg.root_pkg.ir_dir);
             let sidecars_ok = verify_module_lake_sidecars_dep_hash_recomputed_ext(
                 &node.olean_path,
-                node.needs_c.then_some(ir_dir.as_path()),
+                node.needs_c.then_some(node.build_ir_dir.as_path()),
                 &rel_slash,
                 &src_raw,
                 node.is_module,
@@ -7161,11 +7157,7 @@ pub(crate) fn is_root_project_olean_path(cfg: &ProjectConfig, olean_path: &Path)
         .canonicalize()
         .unwrap_or_else(|_| olean_path.to_path_buf());
     let canon_root_lib = {
-        let p = cfg
-            .root_pkg
-            .pkg_root
-            .join(&cfg.root_pkg.build_dir)
-            .join(&cfg.root_pkg.lean_lib_dir);
+        let p = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
         canonicalize_dir_cached(&p).unwrap_or(p)
     };
     let canon_root_pkg = canonicalize_dir_cached(&cfg.root_pkg.pkg_root)
@@ -7761,11 +7753,7 @@ impl ReplayLookupBatchCache {
         };
         let policy_dig = crate::splitter::current_kernel_policy_digest();
         let canon_root_lib = {
-            let p = cfg
-                .root_pkg
-                .pkg_root
-                .join(&cfg.root_pkg.build_dir)
-                .join(&cfg.root_pkg.lean_lib_dir);
+            let p = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
             canonicalize_dir_cached(&p).unwrap_or(p)
         };
         let canon_root_pkg = canonicalize_dir_cached(&cfg.root_pkg.pkg_root)

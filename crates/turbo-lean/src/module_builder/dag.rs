@@ -2215,6 +2215,15 @@ impl ToolchainExecutables {
 }
 
 impl PackageConfig {
+    // Keep "." as a Git pathspec, but never embed it in an artifact name.
+    pub(crate) fn build_root(&self) -> PathBuf {
+        if self.build_dir == Path::new(".") {
+            self.pkg_root.clone()
+        } else {
+            self.pkg_root.join(&self.build_dir)
+        }
+    }
+
     /// Expected linked executable path for `exe` (`<pkg_root>/<build_dir>/<bin_dir>/<exe_name>`).
     pub fn exe_binary_path(&self, exe: &LeanExeConfig) -> PathBuf {
         let stem = exe
@@ -2229,10 +2238,7 @@ impl PackageConfig {
             os.push(suffix);
             rel = PathBuf::from(os);
         }
-        self.pkg_root
-            .join(&self.build_dir)
-            .join(&self.bin_dir)
-            .join(rel)
+        self.build_root().join(&self.bin_dir).join(rel)
     }
 }
 
@@ -2388,13 +2394,12 @@ pub(crate) fn parse_lake_manifest_str(
     Ok((packages_dir, entries, Some(manifest_hash)))
 }
 pub(super) fn check_extern_lib_artifact(
-    pkg_root: &Path,
-    build_dir: &Path,
+    build_root: &Path,
     raw_name: &str,
 ) -> (Option<PathBuf>, Option<String>) {
     let clean = clean_lake_ident(raw_name);
     let base_name = clean.strip_prefix("lib").unwrap_or(&clean);
-    let lib_dir = pkg_root.join(build_dir).join("lib");
+    let lib_dir = build_root.join("lib");
     let candidates = [
         lib_dir.join(format!("lib{}.a", base_name)),
         lib_dir.join(format!("{}.a", clean)),
@@ -2456,7 +2461,14 @@ pub(super) fn compute_package_config_digest(pkg: &PackageConfig, raw_config_hash
     update_hasher_lp(&mut h, pkg.base_name.as_bytes());
     update_hasher_lp(&mut h, pkg.config_file_kind.as_bytes());
     update_hasher_lp(&mut h, raw_config_hash.as_bytes());
-    update_hasher_lp(&mut h, pkg.src_dir.to_string_lossy().as_bytes());
+    // Keep the v5 default spelling in the digest, without adding "/./" to source paths.
+    // The raw configuration hash above still binds explicit directory declarations.
+    let src_dir = if pkg.src_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        &pkg.src_dir
+    };
+    update_hasher_lp(&mut h, src_dir.to_string_lossy().as_bytes());
     update_hasher_lp(&mut h, pkg.build_dir.to_string_lossy().as_bytes());
     if pkg.bin_dir != Path::new("bin") {
         h.update(b"bin_dir:");
@@ -3199,6 +3211,13 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
             field
         );
     }
+    // Empty and dot buildDir both mean the package root. Git needs a nonempty pathspec.
+    if field == "buildDir" && (raw.is_empty() || p == Path::new(".")) {
+        return Ok(PathBuf::from("."));
+    }
+    if matches!(field, "binDir" | "srcDir" | "buildDir" | "irDir" | "leanLibDir" | "nativeLibDir") {
+        return Ok(p.components().filter(|c| *c != std::path::Component::CurDir).collect());
+    }
     Ok(p)
 }
 /// The lakefile scope a field belongs to.
@@ -3627,7 +3646,7 @@ pub(super) fn parse_lakefile_toml_inner(
         name: default_pkg_name,
         pkg_root: pkg_root.to_path_buf(),
         config_file_kind: "toml".to_string(),
-        src_dir: PathBuf::from("."),
+        src_dir: PathBuf::new(),
         build_dir: PathBuf::from(".lake/build"),
         bin_dir: PathBuf::from("bin"),
         lean_lib_dir: PathBuf::from("lib/lean"),
@@ -5943,7 +5962,7 @@ pub(super) fn parse_lakefile_lean_inner(
         name: default_pkg_name,
         pkg_root: pkg_root.to_path_buf(),
         config_file_kind: "lean".to_string(),
-        src_dir: PathBuf::from("."),
+        src_dir: PathBuf::new(),
         build_dir: PathBuf::from(".lake/build"),
         bin_dir: PathBuf::from("bin"),
         lean_lib_dir: PathBuf::from("lib/lean"),
@@ -6106,7 +6125,6 @@ pub(super) fn parse_lakefile_lean_inner(
                     after,
                     line_no,
                     lean_path,
-                    pkg_root,
                     is_root_pkg,
                     &mut pkg,
                     &mut current_block,
@@ -6118,7 +6136,6 @@ pub(super) fn parse_lakefile_lean_inner(
                 trimmed,
                 line_no,
                 lean_path,
-                pkg_root,
                 is_root_pkg,
                 &mut pkg,
                 &mut current_block,
@@ -6634,7 +6651,6 @@ pub(super) fn process_top_level_lake_decl<T>(
     trimmed: &str,
     line_no: usize,
     lean_path: &Path,
-    pkg_root: &Path,
     is_root_pkg: bool,
     pkg: &mut PackageConfig,
     current_block: &mut T,
@@ -6795,7 +6811,7 @@ where
     if let Some(rest) = trimmed.strip_prefix("extern_lib ") {
         let name_part = rest.split_whitespace().next().unwrap_or("");
         let ext_name = clean_lake_ident(name_part);
-        let (art_path, art_hash) = check_extern_lib_artifact(pkg_root, &pkg.build_dir, &ext_name);
+        let (art_path, art_hash) = check_extern_lib_artifact(&pkg.build_root(), &ext_name);
         pkg.extern_libs.push(ExternLibConfig {
             name: ext_name,
             is_dynamic_recipe: trimmed.contains(":="),
@@ -7478,9 +7494,10 @@ pub(super) fn finalize_package_config(
             pkg.default_targets.push(exe.name.clone());
         }
     }
+    let build_root = pkg.build_root();
     for ext in &mut pkg.extern_libs {
         if ext.static_artifact_path.is_none() {
-            let (p, h) = check_extern_lib_artifact(&pkg.pkg_root, &pkg.build_dir, &ext.name);
+            let (p, h) = check_extern_lib_artifact(&build_root, &ext.name);
             ext.static_artifact_path = p;
             ext.static_artifact_blake3 = h;
         }
@@ -7564,7 +7581,7 @@ pub(crate) fn package_config_path(
 }
 pub(crate) fn resolve_package_lean_lib_dir(pkg_root: &Path, config_file: Option<&str>) -> PathBuf {
     resolve_package_config_file(pkg_root, false, config_file)
-        .map(|cfg| pkg_root.join(cfg.build_dir).join(cfg.lean_lib_dir))
+        .map(|cfg| cfg.build_root().join(cfg.lean_lib_dir))
         .unwrap_or_else(|_| pkg_root.join(".lake/build/lib/lean"))
 }
 pub(super) fn resolve_package_config_file(
@@ -8853,7 +8870,7 @@ pub(super) fn resolve_module_in_package_mode(
 ) -> Option<DiscoveredModuleSpec> {
     let rel_slash = module_name_to_rel_slash(mod_name);
     let pkg_src_base = pkg.pkg_root.join(&pkg.src_dir);
-    let build_base = pkg.pkg_root.join(&pkg.build_dir);
+    let build_base = pkg.build_root();
     let build_lib_lean_dir = build_base.join(&pkg.lean_lib_dir);
     let build_native_lib_dir = build_base.join(&pkg.native_lib_dir);
     let build_ir_dir = build_base.join(&pkg.ir_dir);
@@ -11157,7 +11174,7 @@ fn build_module_dag_inner_unchecked(
             Some(sd) => pkg_src_base.join(sd),
             None => pkg_src_base,
         };
-        let build_base = target_pkg.pkg_root.join(&target_pkg.build_dir);
+        let build_base = target_pkg.build_root();
         let build_lib_lean_dir = build_base.join(&target_pkg.lean_lib_dir);
         let build_native_lib_dir = build_base.join(&target_pkg.native_lib_dir);
         let build_ir_dir = build_base.join(&target_pkg.ir_dir);
@@ -11646,7 +11663,7 @@ fn build_module_dag_inner_unchecked(
     {
         let src_root = root_pkg.pkg_root.join(&root_pkg.src_dir);
         let files = lake_build::collect_lean_files(&src_root);
-        let build_base = root_pkg.pkg_root.join(&root_pkg.build_dir);
+        let build_base = root_pkg.build_root();
         let (lean_options, strong_args, weak_args) =
             compose_effective_args(root_pkg, &LeanOptionsMap::new(), &[], &[]);
         let extern_lib_digests: Vec<String> = root_pkg
@@ -12726,9 +12743,7 @@ fn build_module_dag_inner_unchecked(
         }
         let stem = lean_mk_module_initialization_stem(lib_name, Some(&pkg.name));
         let so_path = pkg
-            .pkg_root
-            .join(&pkg.build_dir)
-            .join(&pkg.native_lib_dir)
+            .build_root().join(&pkg.native_lib_dir)
             .join(format!("{sh_lib_prefix}{stem}.{sh_ext}"));
         let is_plugin = lib.roots.len() == 1
             && stem == lean_mk_module_initialization_stem(&lib.roots[0], Some(&pkg.name));
