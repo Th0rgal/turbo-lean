@@ -2,7 +2,7 @@
 set -euo pipefail
 
 src=$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)
-repo=Th0rgal/turbo-lean
+repo=lfglabs-dev/turbo-lean
 tmp=$(mktemp -d "$RUNNER_TEMP/install-cache-client.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$OUTPUT_DIR"
