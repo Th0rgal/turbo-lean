@@ -1662,6 +1662,91 @@ theorem good : Witness.value = 7 := rfl
         assert_cone_agrees_with_lean("cone_binder_scopes", &cases)
     }
 
+    /// An `... in` prefix applies to the next command only: with `sib` dropped, `open Op in`,
+    /// `set_option autoImplicit true in` and `attribute [local simp] helper in` must not reach
+    /// `target`, where Lean never applies them.
+    #[test]
+    fn test_cone_in_prefix_goes_with_its_command() -> Result<()> {
+        let ops = "def ux : Nat := 0\nnamespace Op\ntheorem ux : True := trivial\nend Op\n";
+        let sib = "theorem sib : True := trivial\n";
+        let no_auto = "set_option autoImplicit false\n";
+        let auto_in = "set_option autoImplicit true in\n";
+        // `ux` is the root `Nat` one in `target`; `Op.ux` only where `Op` is open.
+        let both = "theorem target : True ∧ True := ⟨Op.ux, ux⟩\n";
+        let op_ux = swap(both, ", ux⟩", ", Op.ux⟩");
+        let unbound = "theorem target (h : P) : True := trivial\n";
+        let bound = "theorem target (h : True) : True := trivial\n";
+        let op_in = "open Op in\n";
+        let chain = format!("{no_auto}{ops}{auto_in}{op_in}{sib}");
+        let attr = "def f (n : Nat) : Nat := n\ntheorem helper : f 0 = 0 := rfl\n\
+                    attribute [local simp] helper in\n";
+        let simp = "theorem target : f 0 = 0 := by simp\n";
+        let cases = [
+            (format!("{attr}{sib}{simp}"), true),
+            (format!("{attr}{simp}"), false),
+            (format!("{ops}{op_in}{sib}{both}"), true),
+            (format!("{ops}{op_in}{sib}{op_ux}"), false),
+            (format!("{no_auto}{auto_in}{sib}{unbound}"), true),
+            (format!("{no_auto}{auto_in}{sib}{bound}"), false),
+            (format!("{chain}{unbound}"), true),
+            // `set_option .. in` joins the next line's span; two `open .. in` lines are two.
+            (format!("{ops}{op_in}open Nat in\n{sib}{both}"), true),
+            (format!("{ops}{op_in}theorem target : True := ux\n"), false),
+        ];
+        let mut cases = Vec::from(cases.map(|(src, lean)| (src, "target", lean)));
+        // A global `attribute [simp] helper in` is an error (Lean adds `simp` anyway); a scoped
+        // one outlives `sib`, in its namespace and where that is opened again.
+        let global = swap(attr, "local simp", "simp");
+        cases.push((format!("{global}{sib}{simp}"), "target", true));
+        let scoped = format!("namespace N\n{}{sib}", swap(attr, "local", "scoped"));
+        cases.push((format!("{scoped}{simp}end N\n"), "N.target", false));
+        let reopened = "end N\nopen N\ntheorem target : N.f 0 = 0 := by simp\n";
+        cases.push((format!("{scoped}{reopened}"), "target", false));
+        // So it does behind an `open .. in` on its line.
+        let scoped_open = swap(&scoped, "attribute", "open Nat in attribute");
+        cases.push((format!("{scoped_open}{simp}end N\n"), "N.target", false));
+        cases.push((format!("{scoped_open}{reopened}"), "target", false));
+        // A list that is not all `local` may outlive `sib` (a global entry, or a scoped one
+        // beside a local one), so with `sib` dropped the cone is the whole file. Else the cone
+        // keeps a sorry'd `helper` without the attribute that makes `simp` use it, and verifies
+        // the target with only the hygiene refusal in the way.
+        let sorried = |list: &str| {
+            format!(
+                "namespace N\ndef f (n : Nat) : Nat := n\ntheorem helper : f 0 = 0 := sorry\n\
+                 attribute [{list}] helper in\n{sib}\
+                 theorem target : f 0 = 0 := by first | simp | rfl\nend N\n"
+            )
+        };
+        for list in ["simp", "local simp, scoped simp", "scoped simp, local simp"] {
+            cases.push((sorried(list), "N.target", true));
+        }
+        // On one line, each `open .. in` applies to the command after it, read under those
+        // before it (`Inner` is `A.Inner`), with a `set_option .. in` before or between them.
+        let use_ux = "theorem target : True := by first | exact ux | trivial\n";
+        for dirty in [true, false] {
+            let ux = ["trivial", "sorry"][usize::from(dirty)];
+            let ux = format!("theorem ux : True := {ux}\n");
+            let in_a = format!("namespace A\n{ux}end A\nopen A in open Nat in\n{use_ux}");
+            cases.push((in_a, "target", dirty));
+            for line in [
+                "open A in open Inner in",
+                "open A in set_option autoImplicit true in open Inner in",
+                "set_option autoImplicit true in open A in open Inner in",
+            ] {
+                let src = format!("namespace A.Inner\n{ux}end A.Inner\n{line}\n{use_ux}");
+                cases.push((src, "target", dirty));
+            }
+        }
+        assert_cone_agrees_with_lean("cone_in_prefix", &cases)?;
+        // The cost: with a sorry anywhere, the whole file refuses a clean target there.
+        let clean = swap(&sorried("local simp, scoped simp"), ":= sorry", ":= rfl");
+        let costly = format!("theorem stray : False := sorry\n{clean}");
+        let split = split_lean_source(&costly, &[]);
+        let idx = splitter::find_decl_shard_index(&split.shards, "N.target")?.context("target")?;
+        assert!(audited_cone_source(&costly, &split.shards[idx]).is_err());
+        Ok(())
+    }
+
     /// #790: a dotted declaration's body resolves short names in its implicit namespace first.
     #[test]
     fn test_cone_dotted_decl_implicit_namespace() -> Result<()> {
@@ -3822,6 +3907,18 @@ fn cone_in_prefix_kind(words: &[&str], at: usize) -> ConeInPrefix {
     }
 }
 
+/// Whether `clean_text` is `attribute [..] h in` with every entry `kind`: `scoped` ones outlive
+/// the command after `in`, in their namespace and wherever that is opened again; `local` ones
+/// end with that command.
+fn cone_attribute_entries_are(clean_text: &str, kind: &str) -> bool {
+    let rest = splitter::strip_decl_prefixes(clean_text).strip_prefix("attribute");
+    let list = rest.and_then(|r| r.trim_start().strip_prefix('[')?.split_once(']'));
+    list.is_some_and(|(list, _)| {
+        list.split(',')
+            .all(|entry| entry.split_whitespace().next() == Some(kind))
+    })
+}
+
 /// Identifiers (dotted, `«...»` kept whole) and symbol characters of `clean_text`, sans literals.
 /// Interpolations (`s!"{e}"`, nested too) are scanned as segments, each starting with `;`.
 fn cone_words(clean_text: &str) -> Vec<&str> {
@@ -5137,20 +5234,35 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         return src.to_string();
     }
 
+    let keep_sub = |top: usize, s_idx: usize, sub: &ConeTopSpan<'_>| {
+        let sorry = || splitter::audit_hygiene(sub.clean_text).has_sorry;
+        let node = mutual_decls_by_top.get(&top).and_then(|m| m.get(&s_idx));
+        node.map_or_else(|| !sorry(), |&n| needed[n])
+    };
+    let kept = |top: usize| match (mutual_map.get(&top), single_decl_by_top.get(&top)) {
+        (Some((_, inner, _)), _) => (0..inner.len()).any(|s| keep_sub(top, s, &inner[s])),
+        (None, Some(&n_idx)) => needed[n_idx],
+        (None, None) => !splitter::audit_hygiene(spans[top].clean_text).has_sorry,
+    };
+    // An `... in` prefix (`open Op in`, `set_option .. in`, `attribute [local simp] h in`)
+    // applies to the next command that is not one, and goes with it: emitted alone, it would
+    // apply to the next kept command. A scoped attribute outlives that command, so alone it is
+    // emitted without its `in`.
+    let carries = |top: usize| cone_ends_with_word(spans[top].clean_text, "in");
+    let prefix_kept = |top: usize| {
+        let command = (top + 1..=max_top_idx).find(|&j| !carries(j));
+        command.is_some_and(kept)
+    };
+
     let mut out = String::with_capacity(src.len());
     let mut open_scopes: Vec<splitter::ScopeFrame> = Vec::new();
     let mut prev_end_line: Option<usize> = None;
 
     for (top_idx, span) in spans[..=max_top_idx].iter().enumerate() {
         if let Some((hdr, inner, ftr)) = mutual_map.get(&top_idx) {
-            let sub_map = mutual_decls_by_top.get(&top_idx);
             let mut kept_subs: Vec<&ConeTopSpan<'_>> = Vec::new();
             for (s_idx, sub) in inner.iter().enumerate() {
-                let keep_sub = match sub_map.and_then(|m| m.get(&s_idx)) {
-                    Some(&n_idx) => needed[n_idx],
-                    None => !splitter::audit_hygiene(sub.clean_text).has_sorry,
-                };
-                if keep_sub {
+                if keep_sub(top_idx, s_idx, sub) {
                     kept_subs.push(sub);
                 }
             }
@@ -5180,16 +5292,33 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             out.push_str(ftr);
             prev_end_line = Some(span.end_line);
         } else if let Some(&n_idx) = single_decl_by_top.get(&top_idx) {
-            if needed[n_idx] {
+            let clean = cone_skip_open_in_prefixes(span.clean_text);
+            let attribute = |kind| cone_attribute_entries_are(clean, kind);
+            let text = if !carries(top_idx) || prefix_kept(top_idx) {
+                Some(span.orig_text)
+            } else if attribute("scoped") {
+                span.orig_text
+                    .trim_end()
+                    .strip_suffix("in")
+                    .map(str::trim_end)
+            } else {
+                None
+            };
+            // A needed prefix goes with its command only where Lean ends it there (`local`); a
+            // global, mixed or erasing list may outlive it, and the cone is then the whole file.
+            if needed[n_idx] && text.is_none() && !attribute("local") {
+                return src.to_string();
+            }
+            if let (true, Some(text)) = (needed[n_idx], text) {
                 if let Some(pe) = prev_end_line {
                     out.push(if pe == span.start_line { ' ' } else { '\n' });
                 }
-                out.push_str(span.orig_text);
+                out.push_str(text);
                 prev_end_line = Some(span.end_line);
             }
         } else {
             splitter::update_scope_stack_with_idx(&mut open_scopes, span.orig_text, top_idx);
-            if !splitter::audit_hygiene(span.clean_text).has_sorry {
+            if kept(top_idx) && (!carries(top_idx) || prefix_kept(top_idx)) {
                 if let Some(pe) = prev_end_line {
                     out.push(if pe == span.start_line { ' ' } else { '\n' });
                 }
