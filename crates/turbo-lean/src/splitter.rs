@@ -7849,6 +7849,29 @@ fn extract_local_ref_tokens_into<'a>(
 /// at which each closed section `(sec_open, sec_close)` becomes needed (`usize::MAX` if never needed,
 /// `sec_close + 1` if unconditionally needed).
 /// Matches `TurboLean.Spec.isClosedSectionNeededFast` and `closed_section_mask_linear_complexity`.
+/// Whether a command inside a closed section outlives its `end`: `export`, any `scoped` command
+/// (`scoped instance`, `scoped[N] notation`, ...), and `attribute [...]` with a non-`local` item
+/// (an unreadable list counts as lasting).
+fn persists_past_section_end(clean_cmd: &str) -> bool {
+    let cmd = strip_leading_in_command_prefixes(clean_cmd.trim()).trim_start();
+    let mut rest = cmd;
+    while let Some(next) = strip_leading_attr_block(rest) {
+        rest = next.trim_start();
+    }
+    let mods = ["private", "protected", "noncomputable", "unsafe", "partial", "public", "meta"];
+    let head = rest.split_whitespace().find(|w| !mods.contains(w)).unwrap_or("");
+    if cmd.starts_with("export ") || head == "scoped" || head.starts_with("scoped[") {
+        return true;
+    }
+    match cmd.strip_prefix("attribute").map(str::trim_start) {
+        Some(list) if list.starts_with('[') => {
+            let as_attr = format!("@{list}");
+            extract_leading_attributes(&as_attr).is_empty() || has_non_local_attribute(&as_attr)
+        }
+        _ => false,
+    }
+}
+
 fn precompute_closed_section_min_needed_idx(
     spans: &[CmdSpan<'_>],
     closed_sections: &[(usize, usize)],
@@ -7874,6 +7897,10 @@ fn precompute_closed_section_min_needed_idx(
                     break;
                 }
                 continue;
+            }
+            if persists_past_section_end(trimmed) {
+                unconditional = true;
+                break;
             }
             if is_scope_or_context_command(trimmed) {
                 continue;
@@ -15520,6 +15547,39 @@ mod tests {
                 && !s1.shard_source.contains("section InnerSec")
                 && s1.shard_source.ends_with("end A.B")
         );
+    }
+
+    /// `export`, `scoped` commands and non-`local` attributes outlive `end S`, so the closed
+    /// section stays in later prefixes and in `prefix_env_hash`; `local` commands do not.
+    #[test]
+    fn test_closed_section_lasting_commands_stay_in_later_prefixes() {
+        let target_of = |command: &str| {
+            let src = format!(
+                "namespace Op\ntheorem ux : True := sorry\ntheorem vx : True := trivial\nend Op\n\
+                 namespace Outer\nsection S\n{command}\nend S\ntheorem target : True := trivial\n\
+                 end Outer\n"
+            );
+            let shards = split_lean_source(&src, &[]).shards;
+            shards.into_iter().find(|s| s.name == "target").unwrap()
+        };
+        for (with_ux, lasting) in [
+            ("export Op (ux)", true),
+            ("open Op in export Op (ux)", true),
+            ("attribute [simp] Op.ux", true),
+            ("attribute [local simp, simp] Op.ux", true),
+            ("open Op in attribute [simp] ux", true),
+            ("scoped instance instUx : Inhabited Nat := ⟨0⟩", true),
+            ("@[simp] noncomputable scoped instance instUx : Inhabited Nat := ⟨0⟩", true),
+            ("scoped[Op] notation \"UX\" => Op.ux", true),
+            ("attribute [local simp] Op.ux", false),
+            ("local notation \"UX\" => Op.ux", false),
+        ] {
+            let with_vx = with_ux.replace("ux", "vx").replace("Ux", "Vx").replace("UX", "VX");
+            let (kept, other) = (target_of(with_ux), target_of(&with_vx));
+            assert_eq!(kept.shard_source.contains(with_ux), lasting, "{}", kept.shard_source);
+            assert_eq!(kept.prefix_env_hash != other.prefix_env_hash, lasting, "{with_ux}");
+            assert!(persists_past_section_end(with_ux) == lasting, "{with_ux}");
+        }
     }
 
     #[test]
