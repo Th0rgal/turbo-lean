@@ -10,14 +10,23 @@
 //! entry is what the walk would compute from the same bytes, so no freshness decision changes.
 //!
 //! The `.olean` is read lock-free, as the walks read it for its imports. Its companions are read
-//! only through the walks' own miss path (`resolve_artifact_bundle_hashes` with the package's
-//! shared publication flock and its stamp check). Without the prefetch, a companion with no entry
-//! sends the walk to that locked path; with it, every companion entry the walk finds was read on
-//! that same path. The prefetch adds no companion read the serial walk would not have made under
-//! the flock, and no other consistency guarantee.
+//! only through the walks' own miss path (`resolve_artifact_bundle_hashes`, with its stamp check)
+//! under the package's shared publication flock. Without the prefetch, a companion with no entry
+//! sends the walk to that path under that flock; with it, every companion entry the walk finds was
+//! read the same way. The prefetch adds no companion read the serial walk would not have made
+//! under the flock, and no other consistency guarantee.
 //!
-//! A panic in one module is caught on its worker: the memo locks are held only around map reads
-//! and writes, never while bytes are parsed, so it leaves no lock poisoned, and the walk meets the
+//! Each worker takes that flock itself and hands it to the miss path, so the process-wide
+//! publication mutex the walk takes there is never taken here. The flock alone keeps this
+//! process's publishers out: each takes the package's exclusive flock on its own open of the
+//! package directory before it writes, and `flock(2)` keeps separate opens apart even within one
+//! process. A worker that waits on one package's flock holds nothing another worker or request
+//! waits on. An `.olean` outside a `.lake/build` tree has no package flock, so its companions are
+//! left to the walk.
+//!
+//! A panic in one module is caught on its worker, and leaves no lock poisoned: the memo locks are
+//! held only around map reads and writes, never while bytes are parsed, the visited record shrugs
+//! off poisoning, and the flock is released when its guard drops on the way out. The walk meets the
 //! same file through its own error path. Without the catch, `par_map_indexed` would re-raise the
 //! panic in a check that might never have read that file.
 
@@ -281,13 +290,6 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         fetched.toolchain = true;
         return fetched;
     }
-    #[cfg(test)]
-    {
-        let at = PREFETCH_PANIC_AT.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        if at.is_some_and(|(root, m)| root == cfg.root_pkg.pkg_root && m == module) {
-            panic!("injected prefetch panic at `{module}`");
-        }
-    }
     let allow_shm = artifact_hash_shm_allowed();
     let Ok(entry) = hash_single_artifact_file_cached(&olean, true, allow_shm) else {
         return fetched;
@@ -296,9 +298,23 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         return fetched;
     };
     fetched.imports.extend(imports.into_iter().map(|i| i.module));
-    // The companions only through the walks' locked miss path (see the module doc).
+    // The companions only through the walks' miss path, under the package's shared flock taken
+    // here and not the process-wide mutex (see the module doc).
+    let Some(pkg_root) = infer_pkg_root_from_artifact_path(&olean) else {
+        return fetched;
+    };
+    let Ok(flock) = acquire_publish_flock_mode(&pkg_root, false, true) else {
+        return fetched;
+    };
+    #[cfg(test)]
+    {
+        let at = PREFETCH_PANIC_AT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if at.is_some_and(|(root, m)| root == cfg.root_pkg.pkg_root && m == module) {
+            panic!("injected prefetch panic at `{module}` under its package's flock");
+        }
+    }
     let specs: Vec<_> = olean_artifact_paths(&olean).into_iter().map(|(tag, p)| (tag, p, tag == "olean")).collect();
-    if resolve_artifact_bundle_hashes(&olean, &specs, false, false, true, None, true, allow_shm).is_ok() {
+    if resolve_artifact_bundle_hashes(&olean, &specs, false, false, true, Some(&flock), false, allow_shm).is_ok() {
         fetched.olean = Some((olean, entry.stat));
     }
     fetched

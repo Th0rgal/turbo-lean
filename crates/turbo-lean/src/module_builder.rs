@@ -21207,10 +21207,13 @@ end Fixture
         Ok(())
     }
 
-    /// A panic while prefetching one module is caught on its worker: the call returns with the
-    /// other module's entries stored, no memo lock is poisoned, the module is visited again by the
-    /// next call in the same memo window, the walks answer, and a later request (a new memo window)
-    /// prefetches the whole closure again.
+    /// A panic while prefetching one module, raised while its worker holds the package's flock (no
+    /// companion bytes are known to panic there: a corrupt `.ilean` is hashed like any other), is
+    /// caught on its worker: the call returns with the other module's entries stored, no memo lock
+    /// and not the process-wide publication mutex is poisoned, the flock is free again, the walks'
+    /// own miss path still reads the companions (the corrupt one too), the module is visited again
+    /// by the next call in the same memo window, the walks answer, and a later request (a new memo
+    /// window) prefetches the whole closure again.
     #[test]
     fn import_prefetch_survives_a_panic_in_one_module() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -21223,6 +21226,10 @@ end Fixture
         let panic_at = |at: Option<&str>| {
             *PREFETCH_PANIC_AT.lock().unwrap_or_else(|e| e.into_inner()) = at.map(|m| (fx.app.clone(), m.into()));
         };
+        let leaf_ilean = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.ilean");
+        let ilean = fs::read(&leaf_ilean)?;
+        fs::write(&leaf_ilean, &ilean[..ilean.len() / 2])?;
+        age_past_stat_trust_window();
         let first = in_one_window(|| {
             panic_at(Some("App.Base"));
             let (report, stored) = (prefetch_import_closure(&fx.app, &fx.targets, 4), memo_entries(&fx));
@@ -21235,6 +21242,22 @@ end Fixture
         assert!(report.modules == 2 && stored > 0 && stored < fx.artifacts.len(), "{report:?} {stored}");
         assert_eq!((retry, after), (1, fx.artifacts.len()), "the panicked module is visited again");
         assert!(!freshness::PER_FILE_ARTIFACT_HASH_MEMO.get().is_some_and(|m| m.is_poisoned()));
+        assert!(!publish::PUBLISH_LOCK.get().is_some_and(|m| m.is_poisoned()), "the publication mutex");
+        let app_dir = fs::File::open(&fx.app)?;
+        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&app_dir);
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0, "the package flock is free");
+        drop(app_dir);
+        for olean in [fx.app.join(".lake/build/lib/lean/App/Base.olean"), leaf_ilean.with_extension("olean")] {
+            let specs: Vec<_> = olean_artifact_paths(&olean).into_iter().map(|(t, p)| (t, p, t == "olean")).collect();
+            // A fresh window has no memo entry, and `allow_shm = false` reads no shm one: a miss.
+            let miss = in_one_window(|| {
+                let got = resolve_artifact_bundle_hashes(&olean, &specs, false, false, true, None, true, false);
+                Ok(got.map(|_| ()).map_err(|e| format!("{e:#}")))
+            })?;
+            assert_eq!(miss, Ok(()), "the walks' miss path for `{}`", olean.display());
+        }
+        fs::write(&leaf_ilean, &ilean)?;
+        age_past_stat_trust_window();
         let store = TurboStore::open(Some(&dir.join("store")))?;
         lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets)?;
         ensure_imported_oleans_replayed(&store, &fx.app, &fx.targets)?;
@@ -21508,6 +21531,43 @@ end Fixture
         } else {
             eprintln!("skipping the after-publish half: another test moved the memo window");
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Companions are read under each package's own flock, never under the process-wide
+    /// publication mutex the walks' miss path takes: while another thread holds that mutex, the
+    /// prefetch still reads every companion of a cold closure. So no panic on the prefetch's path
+    /// can poison the mutex, and a worker waiting on one package's flock stalls no other miss path.
+    #[test]
+    fn import_prefetch_reads_companions_without_the_process_publication_mutex() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_mutex");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let mut attempt = 0;
+        let (waited, report, stored) = in_one_window(|| {
+            // A new shm staging directory each attempt, so every companion is read cold.
+            attempt += 1;
+            let staging = dir.join(format!("shm_{attempt}"));
+            let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+            let (app, targets, (tx, rx)) = (fx.app.clone(), fx.targets.clone(), std::sync::mpsc::channel());
+            // Nothing between the lock and its release can panic, so this test never poisons it.
+            let held = publish::PUBLISH_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+            let spawned = std::thread::Builder::new().spawn(move || tx.send(prefetch_import_closure(&app, &targets, 4)));
+            let within = if spawned.is_ok() { rx.recv_timeout(std::time::Duration::from_secs(20)).ok() } else { None };
+            drop(held);
+            let _worker = spawned?;
+            let waited = within.is_none();
+            let report = match within {
+                Some(report) => report,
+                None => rx.recv()?,
+            };
+            Ok((waited, report, memo_entries(&fx)))
+        })?;
+        assert!(!waited, "the prefetch waited for the process-wide publication mutex");
+        assert!(report.modules == 2 && stored == fx.artifacts.len(), "{report:?} {stored}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
