@@ -327,11 +327,8 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                 } else {
                     &node.pkg_base_name
                 };
-                let pkg_base_ident = if base_pkg_name.contains('-') {
-                    format!("«{}»", base_pkg_name)
-                } else {
-                    base_pkg_name.clone()
-                };
+                let pkg_base_ident =
+                    lake_module_ident(base_pkg_name).unwrap_or_else(|_| base_pkg_name.clone());
                 let actual_extra_ptr = if nested {
                     "/inputs/0/1/0/1/0/1"
                 } else {
@@ -727,10 +724,10 @@ fn compile_overlay_modules(
     fs::create_dir_all(&overlay_lib_dir)?;
     fs::create_dir_all(&overlay_ir_dir)?;
     let dirty_set: HashSet<&str> = dirty_mods.iter().map(String::as_str).collect();
-    let dag_top_roots: HashSet<&str> = dag
+    let dag_top_roots: HashSet<String> = dag
         .nodes
         .keys()
-        .filter_map(|m| m.split('.').next())
+        .map(|m| module_first_rel_segment(m))
         .collect();
     let mut overlay_dag = dag.clone();
     let seed_olean_into_overlay = |mod_name: &str, src_olean: &Path| -> Result<PathBuf> {
@@ -760,10 +757,7 @@ fn compile_overlay_modules(
         // (e.g. `DepPkg.Z` when `DepPkg.A` is in `dag.nodes`) so creating `overlay_lib_dir/DepPkg/`
         // never shadows those sibling `.olean`s under Lean's package-root `findOLean` rule.
         for (ext_mod, ext_path) in &orig_node.external_olean_deps {
-            if ext_mod
-                .split('.')
-                .next()
-                .is_some_and(|root| dag_top_roots.contains(root))
+            if dag_top_roots.contains(&module_first_rel_segment(ext_mod))
                 && !dag.nodes.contains_key(ext_mod)
                 && ext_path.is_file()
             {
@@ -1073,11 +1067,9 @@ pub fn lake_hash_text(s: &str) -> u64 {
 }
 
 pub fn lake_hash_name(mod_name: &str) -> u64 {
-    let mut h = LAKE_NIL_HASH;
-    for part in mod_name.split('.').filter(|p| !p.is_empty()) {
-        h = lake_mix_hash(h, lake_murmur64a(part.as_bytes(), 11));
-    }
-    lake_mix_hash(LAKE_NIL_HASH, h)
+    let name = LeanName::from_str_to_name(mod_name)
+        .unwrap_or_else(|_| LeanName::from_strs(module_name_to_rel_slash(mod_name).split('/')));
+    lake_mix_hash(LAKE_NIL_HASH, name.lean_hash())
 }
 
 pub fn lake_hash_pkg_id(pkg_name: &str) -> u64 {

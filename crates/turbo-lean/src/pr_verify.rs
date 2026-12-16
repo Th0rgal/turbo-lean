@@ -2063,6 +2063,7 @@ fn parse_staged_base_package_config(
 fn pkg_matches_manifest_name(pkg: &crate::module_builder::PackageConfig, mp_name: &str) -> bool {
     let clean_mp = crate::module_builder::clean_lake_ident(mp_name);
     pkg.name == mp_name
+        || pkg.base_name == mp_name
         || (!clean_mp.is_empty()
             && (pkg.base_name == clean_mp
                 || crate::module_builder::clean_lake_ident(&pkg.name) == clean_mp))
@@ -2073,8 +2074,11 @@ fn find_cur_dep_for_manifest_name<'a>(
     mp_name: &str,
 ) -> Option<&'a crate::module_builder::PackageConfig> {
     let clean_mp = crate::module_builder::clean_lake_ident(mp_name);
-    if !clean_mp.is_empty() {
-        if let Some(exact) = cur_dep_pkgs.iter().find(|d| d.base_name == clean_mp) {
+    if !mp_name.is_empty() {
+        if let Some(exact) = cur_dep_pkgs
+            .iter()
+            .find(|d| d.base_name == mp_name || (!clean_mp.is_empty() && d.base_name == clean_mp))
+        {
             return Some(exact);
         }
     }
@@ -6854,7 +6858,10 @@ fn seed_base_statement_dependencies(
             "Base dependency {} requires a pinned Git commit", mp.name
         );
         anyhow::ensure!(
-            *target == base_project.join(&packages_dir).join(&mp.name),
+            *target
+                == base_project.join(&packages_dir).join(
+                    crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
+                ),
             "Unsupported base Git dependency subDir for {}", mp.name
         );
         anyhow::ensure!(!target.exists(), "Pre-existing base Git dependency {}", mp.name);
@@ -8561,7 +8568,7 @@ fn seed_trusted_statement_from_cone(
 }
 
 // Share source-root resolution between stock compilation and digest reporting.
-fn statement_source_modules_with_trust(
+pub(crate) fn statement_source_modules_with_trust(
     project: &Path,
     pkg: &crate::module_builder::PackageConfig,
     scope: Option<&Path>,
@@ -8612,11 +8619,7 @@ fn statement_source_modules_with_trust(
             .iter()
             .find(|root| source.starts_with(root))
             .with_context(|| format!("No source root for {}", source.display()))?;
-        let name = source
-            .strip_prefix(root)?
-            .with_extension("")
-            .to_string_lossy()
-            .replace('/', ".");
+        let name = crate::module_builder::rel_slash_to_module_name(&source.strip_prefix(root)?.with_extension("").to_string_lossy());
         if assurance_mods.contains(&name) {
             continue;
         }
@@ -8649,7 +8652,7 @@ fn stock_statement_build(project: &Path) -> Result<()> {
 ///
 /// `with_defaults == false` (#711, the trusted native-build fallback) skips step 1: never the
 /// package's default libraries/executables (every `.c.o` and binary).
-fn compute_stock_statement_lake_targets(
+pub(crate) fn compute_stock_statement_lake_targets(
     project: &Path,
     pkg: &crate::module_builder::PackageConfig,
     modules: BTreeMap<String, (PathBuf, PathBuf)>,
@@ -8673,7 +8676,7 @@ fn compute_stock_statement_lake_targets(
             if crate::module_builder::default_target_entry_excluded_by_cli(pkg, dt) {
                 continue;
             }
-            let dt_clean = crate::module_builder::clean_lake_ident(dt);
+            let dt_clean = dt.as_str();
             if let Some(lib) = pkg.libs.iter().find(|l| l.name == dt_clean) {
                 if !assurance_libs.contains(&lib.name) {
                     push_unique(&mut input_targets, lib.name.clone());
@@ -10527,7 +10530,7 @@ fn certify_head_statement_modules_and_replay(
     }
 }
 
-fn ensure_statement_lake_project(project: &Path) -> Result<()> {
+pub(crate) fn ensure_statement_lake_project(project: &Path) -> Result<()> {
     if crate::lake_build::has_lake_config(project) {
         return Ok(());
     }
@@ -10535,13 +10538,13 @@ fn ensure_statement_lake_project(project: &Path) -> Result<()> {
         .iter()
         .map(|file| {
             file.strip_prefix(project)
-                .map(|rel| rel.with_extension("").to_string_lossy().replace('/', "."))
+                .map(|rel| crate::module_builder::rel_slash_to_module_name(&rel.with_extension("").to_string_lossy()))
         })
         .collect::<std::result::Result<_, _>>()?;
     let mut config = "name = \"turbo-statement-snapshot\"\n".to_string();
     if !roots.is_empty() {
         let modules = serde_json::to_string(&roots)?;
-        config.push_str(&format!("defaultTargets = [\"TurboStatementSnapshot\"]\n[[lean_lib]]\nname = \"TurboStatementSnapshot\"\nroots = {modules}\nglobs = {modules}\n"));
+        config.push_str(&format!("defaultTargets = [\"TurboStatementSnapshot\"]\n[[lean_lib]]\nname = \"TurboStatementSnapshot\"\nroots = {modules}\n"));
     }
     fs::write(project.join("lakefile.toml"), config)?;
     Ok(())
@@ -11762,13 +11765,7 @@ fn derive_module_names_across_roots(path: &Path, roots: &[PathBuf]) -> std::coll
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
             {
-                let mod_name = rel
-                    .with_extension("")
-                    .components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .map(|c| c.as_os_str().to_string_lossy().to_string())
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let mod_name = crate::module_builder::rel_slash_to_module_name(&rel.with_extension("").to_string_lossy());
                 if !mod_name.is_empty() {
                     out.insert(mod_name);
                 }
@@ -11934,11 +11931,7 @@ fn verify_untracked_lean_files_safely_base_excluded(
                 let lib_root_canon = fs::canonicalize(&lib_root).unwrap_or_else(|_| lib_root.clone());
                 for lr in [&lib_root, &lib_root_canon] {
                     if let Ok(rel_m) = abs.strip_prefix(lr).or_else(|_| canon_abs.strip_prefix(lr)) {
-                        let m = rel_m
-                            .with_extension("")
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                            .replace('/', ".");
+                        let m = crate::module_builder::rel_slash_to_module_name(&rel_m.with_extension("").to_string_lossy());
                         if crate::module_builder::lib_can_build_module(lib, &m) {
                             return Err(format!(
                                 "excluded_lean_overlaps_lake_glob(first_offending_file={rel_path})"

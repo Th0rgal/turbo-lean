@@ -5363,7 +5363,7 @@ lean_lib «PrintAxioms» where
                 "@demo/Assurance",
                 "@demo/VerityUnionAxioms",
                 "@demo/PrintAxioms",
-                "@demo/audit-controls:default",
+                "@demo/«audit-controls»:default",
             ] {
                 assert!(
                     closure_cfg_only.dag_seeds.iter().any(|s| s == must_seed),
@@ -5883,12 +5883,16 @@ lean_lib «PrintAxioms» where
                 (fdep.join(".lake/build/c/shim.o"), "fake_obj_bytes".into()),
                 (fdep.join(".lake/build/lib/libshim.a"), "fake_archive_bytes".into()),
             ] { fs::write(p, s)?; }
+            // Lake keys module jobs by name, so two executables sharing root `Main` fail closed.
+            let dup = crate::module_builder::resolve_project_config(&froot).expect_err("duplicate executable root");
+            assert!(format!("{dup:#}").contains("Duplicate Lake executable root `Main`"), "{dup:#}");
+            fs::write(froot.join("lakefile.toml"), flat_toml("MainB"))?;
+            crate::module_builder::clear_project_config_memo();
             let dup_cfg = crate::module_builder::resolve_project_config(&froot)?;
             let (et_a, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_a".into()]);
             let (et_b, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_b".into()]);
             assert!(super::build::collect_workspace_target_cone(&dup_cfg, &[], &et_a)?.1.iter().any(|s| s.src_path == froot.join("cmd_a/Main.lean")));
-            assert!(super::build::collect_workspace_target_cone(&dup_cfg, &["FDep".into()], &et_b)?.1.iter().any(|s| s.src_path == froot.join("cmd_b/Main.lean")));
-            fs::write(froot.join("lakefile.toml"), flat_toml("MainB"))?;
+            assert!(super::build::collect_workspace_target_cone(&dup_cfg, &["FDep".into()], &et_b)?.1.iter().any(|s| s.src_path == froot.join("cmd_b/MainB.lean")));
             let mut fstore = TurboStore::open(Some(&base.join("fstore")))?;
             let run_flat = |s: &mut TurboStore, tgts: Vec<String>, bin: &str| -> Result<String> {
                 run_build_command_with_diagnostics_and_audit(s, true, tgts, froot.clone(), "trusted".into(), 1, false, None, false)?;

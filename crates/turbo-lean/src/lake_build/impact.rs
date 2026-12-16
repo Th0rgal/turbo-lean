@@ -743,7 +743,7 @@ fn collect_changed_project_files_since_rev(
                 .filter_map(|root| {
                     abs.strip_prefix(root)
                         .ok()
-                        .map(|r| r.with_extension("").to_string_lossy().replace('/', "."))
+                        .map(|r| crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy()))
                         .filter(|m| !m.is_empty())
                 })
                 .collect();
@@ -967,7 +967,7 @@ pub fn compute_changed_from_impact_report(
                 affected_files_set.insert(rel_s);
                 for root in &fallback_roots {
                     if let Ok(r) = cp.strip_prefix(root) {
-                        let m = r.with_extension("").to_string_lossy().replace('/', ".");
+                        let m = crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy());
                         if !m.is_empty() {
                             affected_modules_set.insert(m);
                             break;
@@ -983,7 +983,7 @@ pub fn compute_changed_from_impact_report(
             }
             for root in &fallback_roots {
                 if let Ok(r) = abs.strip_prefix(root) {
-                    let m = r.with_extension("").to_string_lossy().replace('/', ".");
+                    let m = crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy());
                     if !m.is_empty() {
                         affected_modules_set.insert(m);
                         break;

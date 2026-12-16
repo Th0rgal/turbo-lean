@@ -1882,6 +1882,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         hasher.update(b"\n");
     }
     let effective_targets: Vec<String>;
+    let mut resolved_cfg = None;
     let targets_for_hash: &[String] = if has_lake_config(project_dir) {
         let cfg = crate::module_builder::resolve_project_config_with_trust(
             project_dir,
@@ -1924,6 +1925,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
                 }
             }
         }
+        resolved_cfg = Some(cfg);
         &effective_targets
     } else {
         targets
@@ -2017,22 +2019,11 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         }
     }
 
-    if has_lake_config(project_dir) {
-        let cfg = crate::module_builder::resolve_project_config_with_trust(project_dir, trust_domain.starts_with("untrusted"))?;
+    if let Some(cfg) = resolved_cfg {
         hash_workspace_dep_packages(store, project_dir, &cfg, &mut hasher, &mut interface_hasher)?;
     }
 
     Ok((hasher.finalize().to_hex().to_string(), interface_hasher.finalize().to_hex().to_string(), summary.file_hashes))
-}
-
-impl crate::module_builder::PackageConfig {
-    pub(crate) fn pkg_src_dir(&self) -> PathBuf { self.pkg_root.join(&self.src_dir) }
-    pub(crate) fn lib_src_dir(&self, lib: &crate::module_builder::LeanLibConfig) -> PathBuf {
-        lib.src_dir.as_ref().map_or_else(|| self.pkg_src_dir(), |sd| self.pkg_src_dir().join(sd))
-    }
-    pub(crate) fn exe_src_dir(&self, exe: &crate::module_builder::LeanExeConfig) -> PathBuf {
-        exe.src_dir.as_ref().map_or_else(|| self.pkg_src_dir(), |sd| self.pkg_src_dir().join(sd))
-    }
 }
 
 fn hash_workspace_dep_packages(
@@ -2052,7 +2043,7 @@ fn hash_workspace_dep_packages(
             if !roots.contains(&d) { roots.push(d); }
         }
         let canon_dp = dp.pkg_root.canonicalize().unwrap_or_else(|_| dp.pkg_root.clone());
-        let (dp_build, dp_pkgs) = (dp.pkg_root.join(&dp.build_dir), dp.pkg_root.join(&dp.packages_dir));
+        let (dp_build, dp_pkgs) = (dp.build_root(), dp.pkg_root.join(&dp.packages_dir));
         let (dp_build_c, dp_pkgs_c) = (dp_build.canonicalize().ok(), dp_pkgs.canonicalize().ok());
         let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
         for (r_idx, walk_root) in roots.iter().enumerate() {

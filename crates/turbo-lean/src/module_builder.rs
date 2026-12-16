@@ -2048,14 +2048,198 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// `#299` (header and name syntax): "`lean_lib \"Foo.Bar\"` is an atomic name in Lake
-    /// (`Name.mkSimple`); turbo-lean splits it into `Foo/Bar.lean`. No template emits this."
-    ///
-    /// Documented divergence, pinned: with both spellings on disk, Lake's atomic name selects
-    /// `Foo.Bar.lean`, while turbo-lean reads the quoted header as the dotted name and resolves
-    /// `Foo/Bar.lean`.
     #[test]
-    fn test_l299_quoted_dotted_name_splits_unlike_lake_atomic() {
+    fn quoted_findings_1_to_5_and_b1_to_b5_lake_436_parity() -> Result<()> {
+        let _guard = native_build_env_guard();
+        for (raw, canonical, hash) in [
+            ("Tree.Ring", "Tree.Ring", 0x2846f807b5c37ea2),
+            ("«Tree.Ring»", "«Tree.Ring»", 0x2ca0dc39ec842431),
+            ("Sub.«A.B»", "Sub.«A.B»", 0x08fd9fc39bb2871c),
+            ("Foo-Bar", "«Foo-Bar»", 0xe6e93e73be0d279f),
+            ("0Foo", "«0Foo»", 0xe380ee592308f1eb),
+            ("«123»", "«123»", 0x12db83b2a7129588),
+        ] {
+            assert_eq!(lake_module_ident(raw)?, canonical);
+            assert_eq!(lake_hash_name(canonical), hash);
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(canonical)), canonical);
+        }
+        for ok_seg in ["«Foo.'Bar»", "«Foo.-Bar»", "Sub.«Foo.-Bar»"] {
+            assert_eq!(lake_module_name(ok_seg)?, ok_seg);
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(ok_seg)), ok_seg);
+        }
+        assert!(lake_module_name("Foo.-Bar").is_err() && lake_module_name("Sub.Foo.-Bar").is_err());
+        assert_eq!(lake_module_ident("Foo-Bar.X")?, "«Foo-Bar.X»");
+        assert_ne!(lake_module_ident("Foo-Bar.X")?, lake_module_ident("«Foo-Bar».X")?);
+        assert_ne!(lean_mk_module_initialization_stem("«123»", None), lean_mk_module_initialization_stem("123", None));
+        for bad in ["123", "A.123", "«»", "«..»", "«A/B»", "«X:exe»", "X«Y»", "«A.B", "«A».«B»C", "X..Y"] {
+            assert!(lake_module_ident(bad).is_err(), "{bad}");
+        }
+        for bad_glob in ["[{ submodules = \"Lib\" }]", "[\"Foo-Bar\"]", "[\"Foo-Bar.+\"]", "[\"0Foo\"]", "[\"\"]", "[\"../X\"]", "[\"«Foo-Bar»\"]", "[\"«123»\"]"] {
+            assert!(parse_toml_globs(bad_glob).is_err(), "{bad_glob}");
+        }
+        assert_eq!(parse_toml_globs("[\"123\", \"123.+\", \"A.123.*\"]")?, vec![GlobSpec::One("123".into()), GlobSpec::Submodules("123".into()), GlobSpec::AndSubmodules("A.123".into())]);
+
+        let dir = make_temp_test_dir("quoted_b2345");
+        let (lf, tf, tc) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"), include_str!("../../../lean/lean-toolchain"));
+        let parse_lean = |body: &str| -> Result<_> {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{body}\n"))?;
+            parse_lakefile_lean(&dir, &lf, true)
+        };
+        for (name, stem) in [("Tree.Ring", "Tree-Ring"), ("«Tree.Ring»", "Tree.Ring"), ("Sub.«A.B»", "Sub-A.B"), ("«Foo-Bar»", "Foo-Bar")] {
+            let pkg = parse_lean(&format!("package grove\nlean_exe {name}"))?;
+            assert_eq!(pkg.exe_binary_path(&pkg.exes[0]), dir.join(".lake/build/bin").join(format!("{stem}{}", std::env::consts::EXE_SUFFIX)));
+        }
+        for decl in [
+            "input_file «Tree.Ring»\nlean_lib «Tree.Ring»",
+            "input_dir «Tree.Ring»\nlean_lib «Tree.Ring»",
+            "extern_lib «Tree.Ring»(pkg) := pure (Job.pure pkg.dir)\nlean_lib «Tree.Ring»",
+            "extern_lib «Tree.Ring»(pkg) := pure (Job.pure pkg.dir)\nlean_lib «Tree.Ring».static",
+            "target «Tree.Ring»: Unit := pure (Job.pure ())\nlean_lib «Tree.Ring»",
+            "lean_exe \"Tree.Ring\"\nlean_lib «Tree.Ring»",
+        ] {
+            assert!(parse_lean(&format!("package grove\n{decl}")).unwrap_err().to_string().contains("Duplicate Lake"), "{decl}");
+        }
+        for bad_hdr in ["target \"Tree.Ring\": Unit := pure ()", "lean_lib Foo.-Bar", "def needs :=\n  #[«Tree.Ring»]"] {
+            assert!(parse_lean(&format!("package grove\n{bad_hdr}")).is_err(), "{bad_hdr}");
+        }
+        let pkg_hdr = parse_lean("package grove\ntarget «Tree.Ring»: Unit := pure (Job.pure ())\nextern_lib «Ext.One»(pkg) := pure (Job.pure pkg.dir)")?;
+        assert_eq!((pkg_hdr.custom_targets.as_slice(), pkg_hdr.extern_libs[0].name.as_str()), (&["«Tree.Ring»".to_string()][..], "«Ext.One»"));
+        assert!(parse_lean("package grove\nlean_exe «Tree.Ring»\nlean_exe Pine where\n  root := `«Tree.Ring»").unwrap_err().to_string().contains("Duplicate Lake executable root"));
+        fs::write(&tf, "name = \"g\"\n[[extern_lib]]\nname = \"«Tree.Ring»\"\n[[lean_lib]]\nname = \"«Tree.Ring».static\"\n")?;
+        assert!(parse_lakefile_toml(&dir, &tf, true).unwrap_err().to_string().contains("Duplicate Lake target"));
+        fs::write(dir.join("spec"), "s")?;
+        fs::write(dir.join("Tree.In"), "d")?;
+        fs::write(dir.join("Foo.'Bar.lean"), "def x := 1\n")?;
+        fs::write(dir.join("Foo.-Bar.lean"), "def y := 2\n")?;
+        let pkg_b4 = parse_lean("package \"Tree.Ring\"\ninput_file spec\ninput_file «Tree.In»\n@[default_target] lean_lib «Foo.'Bar» where\n  needs :=\n    -- multi-line needs\n    #[spec, «Tree.In»]\nlean_lib «Foo.-Bar» where\n  needs :=\n    #[spec]\n@[default_target] lean_exe «Tree.Ring»")?;
+        assert_eq!((pkg_b4.base_name.as_str(), pkg_b4.name.as_str()), ("«Tree.Ring»", "Tree.Ring"));
+        assert_eq!((pkg_b4.inputs[1].name.as_str(), pkg_b4.inputs[1].path.as_path()), ("«Tree.In»", Path::new("Tree.In")));
+        assert_eq!(pkg_b4.libs[0].needs, vec!["spec", "«Tree.In»"]);
+        let _ = fs::remove_file(&tf);
+        fs::write(dir.join("lean-toolchain"), tc)?;
+        fs::write(dir.join("Tree.Ring.lean"), "def main : IO Unit := pure ()\n")?;
+        let cfg_b3a = resolve_project_config(&dir)?;
+        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[]).0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
+        assert!(build_module_dag(&cfg_b3a, &["«Tree.In»".into()]).is_ok() && build_module_dag(&cfg_b3a, &["«Tree.In»:olean".into()]).is_err());
+        assert!(freshness::package_gitlink_touches_lean(Path::new("Tree.Ring"), &pkg_b4) && !freshness::package_gitlink_touches_lean(Path::new("«Tree"), &pkg_b4));
+        let st_mods = crate::pr_verify::statement_source_modules_with_trust(&dir, &pkg_b4, None, false)?;
+        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, true, &HashSet::new(), true);
+        assert!(st_alone.is_empty() && lake_tgts.contains(&"«Foo.-Bar»".to_string()) && lake_tgts.contains(&"+«Foo.-Bar»:olean".to_string()), "{lake_tgts:?}");
+        fs::remove_file(&lf)?;
+        fs::write(dir.join("123.lean"), "def n := 1\n")?;
+        fs::create_dir_all(dir.join("Sub"))?;
+        fs::write(dir.join("Sub/Foo.-Bar.lean"), "def s := 3\n")?;
+        fs::write(&tf, "name = \"«Tree.Ring»\"\n[[lean_lib]]\nname = \"Lib\"\nroots = []\nglobs = [\"123\"]\n[[lean_lib]]\nname = \"Sub\"\nroots = []\nglobs = [\"Sub.+\"]\n")?;
+        let cfg_b2b = resolve_project_config(&dir)?;
+        assert!(!lib_can_build_module(&cfg_b2b.root_pkg.libs[0], "«123»"));
+        assert!(build_module_dag(&cfg_b2b, &["Lib".into()]).is_err() && build_module_dag(&cfg_b2b, &["+«123»".into()]).is_err());
+        assert!(build_module_dag(&cfg_b2b, &["+Sub.«Foo.-Bar»".into()]).is_ok() && build_module_dag(&cfg_b2b, &["+Sub.Foo.-Bar".into()]).is_err());
+        fs::remove_dir_all(dir)?;
+
+        // Defects 1, 2(a/c) & 4(b): custom pruned/symlinked/excluded dep srcDirs, prebuilt olean taint + exe C sidecar, input_file «dep.alias» precedence.
+        let ws = make_temp_test_dir("quoted_d124");
+        let (dep_a, dep_b, ext_src, vendor_dep) = (ws.join(".lake/packages/dep.alias"), ws.join(".lake/packages/dep-b"), ws.join("ext_src"), ws.join("vendor/dep"));
+        for p in [&dep_a, &dep_b.join("target"), &ext_src, &vendor_dep.join(".src")] { fs::create_dir_all(p)?; }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../../ext_src", dep_a.join("src"))?;
+        fs::write(ws.join("lean-toolchain"), tc)?;
+        fs::write(ws.join("dep.alias"), "in-root")?;
+        fs::write(ws.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage grove\ninput_file «dep.alias»\n@[default_target] lean_exe «Foo-Bar»\n")?;
+        let fb_src = "import «DepA.Mod»\ndef main : IO Unit := pure ()\n";
+        fs::write(ws.join("Foo-Bar.lean"), fb_src)?;
+        fs::write(dep_b.join("lakefile.toml"), "name = \"orig-b\"\nsrcDir = \"target\"\ndefaultTargets = [\"«DepB.Mod»\"]\n[[lean_lib]]\nname = \"«DepB.Mod»\"\n")?;
+        fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v1\"\n")?;
+        fs::write(dep_a.join("lakefile.toml"), "name = \"orig-a\"\nsrcDir = \"src\"\ndefaultTargets = [\"«DepA.Mod»\", \"«DepA.Exe»\"]\n[[lean_lib]]\nname = \"«DepA.Mod»\"\n[[lean_exe]]\nname = \"«DepA.Exe»\"\nroot = \"«DepA.Main»\"\n")?;
+        fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg\n")?;
+        fs::write(ext_src.join("DepA.Main.lean"), "import «DepA.Mod»\ndef main : IO Unit := IO.println depWrap\n")?;
+        fs::write(vendor_dep.join("lakefile.toml"), "name = \"vdep\"\nsrcDir = \".src\"\n[[lean_lib]]\nname = \"Vendor-Bar\"\n")?;
+        fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "#eval IO.FS.readFile \"/etc/hostname\"\ndef v := 1\n")?;
+        fs::write(ws.join("lake-manifest.json"), "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"«dep.alias»\",\"inherited\":false,\"dir\":\".lake/packages/dep.alias\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep-b\",\"inherited\":true,\"dir\":\".lake/packages/dep-b\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"vdep\",\"inherited\":false,\"dir\":\"vendor/dep\",\"configFile\":\"lakefile.toml\"}]}")?;
+        let cfg = resolve_project_config(&ws)?;
+        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()]).0.is_empty());
+        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()]).0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
+        assert!(build_module_dag(&cfg, &["«dep.alias»".into()])?.nodes.is_empty());
+        for bad_sel in ["@dep.alias", "dep.alias", "@dep.alias/«DepA.Mod»"] {
+            assert!(build_module_dag(&cfg, &[bad_sel.into()]).is_err(), "{bad_sel}");
+        }
+        let prebuilt_olean = vendor_dep.join(".lake/build/lib/lean/Vendor-Bar.olean");
+        fs::create_dir_all(prebuilt_olean.parent().unwrap())?;
+        fs::write(&prebuilt_olean, b"stub")?;
+        let vspec = resolve_source_spec_for_prebuilt_olean(&cfg, &prebuilt_olean).expect("prebuilt Vendor-Bar.olean must resolve");
+        assert!(spec_source_has_disallowed_elab_host_effects(&cfg, &vspec, &fs::read_to_string(&vspec.src_path)?));
+        let mut store = crate::TurboStore::open(Some(&make_temp_test_dir("quoted_store")))?;
+        build_project_modules_native(&mut store, &ws, &["«Foo-Bar»".into()], "trusted", 0, false, true, None)?;
+        let canon_ws = ws.canonicalize()?;
+        let fb_hash = blake3::hash(fb_src.as_bytes()).to_hex().to_string();
+        let man = crate::lake_build::load_verified_project_manifest(&canon_ws).expect("manifest");
+        assert!(crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
+        fs::remove_file(canon_ws.join(".lake/build/ir/Foo-Bar.c"))?;
+        assert!(!crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
+        std::env::set_var(crate::splitter::EXCLUDE_ENV, "vendor/**");
+        std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_ws);
+        let key_for = |s: &crate::TurboStore| crate::lake_build::compute_project_interface_key_fast_summary(s, &canon_ws, tc.trim(), &["«Foo-Bar»".into()], "trusted").map(|r| r.0);
+        let k0 = key_for(&store)?;
+        fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v2\"\n")?;
+        let k1 = key_for(&store)?;
+        fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg ++ \"!\"\n")?;
+        let k2 = key_for(&store)?;
+        fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "def v := 2\n")?;
+        let k3 = key_for(&store)?;
+        std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+        std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV);
+        assert!(k0 != k1 && k1 != k2 && k2 != k3, "Defect 1 stale key: {k0} {k1} {k2} {k3}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".", vendor_dep.join(".src/loop"))?;
+            clear_project_config_memo();
+            assert!(key_for(&store).is_err(), "symlink cycle must fail closed");
+        }
+        let _ = fs::remove_dir_all(&store.root);
+        fs::remove_dir_all(ws)?;
+
+        // quotefull4 Repros 1–3: cas_module_name non-regression, lakeless ensure_statement_lake_project TOML roots without globs, and @[default_target] on input_file/input_dir/extern_lib.
+        assert_eq!(crate::cache_sync::cas_module_name(&[crate::db::BlobEntry { blob_hash: "0".into(), kind: "olean".into(), size_bytes: 1, rel_path: ".lake/build/lib/lean/Foo-Bar.olean".into() }]), "Foo-Bar");
+        let lk = make_temp_test_dir("quoted_lakeless");
+        fs::create_dir_all(lk.join("Sub"))?;
+        fs::write(lk.join("lean-toolchain"), tc)?;
+        for (rel, body) in [("Foo-Bar.lean", "theorem ok1 : True := trivial\n"), ("Tree.Ring.lean", "theorem ok2 : True := trivial\n"), ("123.lean", "theorem ok3 : True := trivial\n"), ("Sub/A.B.lean", "theorem ok4 : True := trivial\n")] {
+            fs::write(lk.join(rel), body)?;
+        }
+        crate::pr_verify::ensure_statement_lake_project(&lk)?;
+        assert!(!fs::read_to_string(lk.join("lakefile.toml"))?.contains("globs ="));
+        let lk_cfg = resolve_project_config(&lk)?;
+        let lk_dag = build_module_dag(&lk_cfg, &[])?;
+        for m in ["«Foo-Bar»", "«Tree.Ring»", "«123»", "Sub.«A.B»"] { assert!(lk_dag.nodes.contains_key(m), "{m}"); }
+        fs::remove_dir_all(lk)?;
+
+        let dt_dir = make_temp_test_dir("quoted_dt_inputs_ext");
+        fs::create_dir_all(dt_dir.join("Tree.Dir"))?;
+        fs::write(dt_dir.join("lean-toolchain"), tc)?;
+        fs::write(dt_dir.join("Tree.In"), "in")?;
+        fs::write(dt_dir.join("Tree.Dir/a.txt"), "dir")?;
+        fs::write(dt_dir.join("libtr.a"), "!<arch>\n")?;
+        for (hdr, exp_dt) in [
+            ("@[default_target] input_file «Tree.In»\nlean_exe UnusedExe", "«Tree.In»"),
+            ("@[test_driver, default_target] input_file «Tree.In»\nlean_exe UnusedExe", "«Tree.In»"),
+            ("@[test_driver]\n@[default_target]\ninput_dir «Tree.Dir»\nlean_exe UnusedExe", "«Tree.Dir»"),
+            ("@[default_target] extern_lib «Tree.Ring»(pkg) := pure (Job.pure (pkg.dir / \"libtr.a\"))\nlean_exe UnusedExe", "«Tree.Ring»"),
+            ("@[default_target] input_file «Tree.In»", "«Tree.In»"),
+        ] {
+            fs::write(dt_dir.join("UnusedExe.lean"), "def main : Nat := \"broken\"\n")?;
+            fs::write(dt_dir.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage grove\n{hdr}\n"))?;
+            clear_project_config_memo();
+            let dt_cfg = resolve_project_config(&dt_dir)?;
+            assert_eq!(dt_cfg.root_pkg.default_targets, vec![exp_dt.to_string()], "{hdr}");
+            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[]).0.is_empty(), "{hdr}");
+            assert!(build_module_dag(&dt_cfg, &[])?.nodes.is_empty(), "{hdr}");
+        }
+        fs::remove_dir_all(dt_dir)?;
+        Ok(())
+    }
+
+    /// #299: a Lean string header names one segment, unlike an unquoted dotted identifier.
+    #[test]
+    fn test_l299_quoted_dotted_name_is_atomic() {
         let dir = make_temp_test_dir("l299_quoted_dot");
         fs::create_dir_all(dir.join("Foo")).unwrap();
         fs::write(dir.join("Foo/Bar.lean"), "def split := 1\n").unwrap();
@@ -2068,13 +2252,10 @@ lean_exe paretoTests where
         .unwrap();
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
         assert_eq!(pkg.unsupported, None);
-        assert_eq!(pkg.libs[0].name, "Foo.Bar");
-        let spec = resolve_module_in_package(&pkg, true, "Foo.Bar").unwrap();
-        assert!(
-            spec.src_path.ends_with("Foo/Bar.lean"),
-            "{:?}",
-            spec.src_path
-        );
+        assert_eq!(pkg.libs[0].name, "«Foo.Bar»");
+        assert!(resolve_module_in_package(&pkg, true, "Foo.Bar").is_none());
+        let spec = resolve_module_in_package(&pkg, true, "«Foo.Bar»").unwrap();
+        assert_eq!(spec.src_path, dir.join("Foo.Bar.lean"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2167,14 +2348,9 @@ lean_exe paretoTests where
         );
     }
 
-    /// `#299` (accepted-but-invalid forms): "duplicate `lean_lib` names are accepted" — a
-    /// duplicate declaration does not elaborate under Lake, which rejects the file.
-    ///
-    /// Documented divergence, pinned: both declarations are recorded and the
-    /// `findSomeRev?`-style resolution makes the last declaration win, so the module takes the
-    /// later declaration's options.
+    /// #299: distinct libraries may share a module, but cannot share a target name.
     #[test]
-    fn test_l299_duplicate_lib_names_last_declaration_wins() {
+    fn test_l299_duplicate_lib_names_rejected() {
         let dir = make_temp_test_dir("l299_dup_libs");
         fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
         let lf = dir.join("lakefile.lean");
@@ -2183,6 +2359,10 @@ lean_exe paretoTests where
             "import Lake\nopen Lake DSL\npackage demo\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 1111⟩]\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 2222⟩]\n",
         )
         .unwrap();
+        let err = parse_lakefile_lean(&dir, &lf, true).unwrap_err();
+        assert!(err.to_string().contains("Duplicate Lake target"));
+        let distinct = fs::read_to_string(&lf).unwrap().replacen("lean_lib Dup", "lean_lib First", 1);
+        fs::write(&lf, distinct).unwrap();
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
         assert_eq!(pkg.libs.len(), 2);
         let spec = resolve_module_in_package(&pkg, true, "M").unwrap();
@@ -2467,7 +2647,7 @@ lean_lib Later where
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
         assert_eq!(pkg.inputs[0].path, PathBuf::from("spec.json"));
         assert!(!pkg.inputs[0].is_dir && pkg.libs[0].needs == vec!["spec"]);
-        assert_eq!(pkg.exes[0].name, "my-driver");
+        assert_eq!(pkg.exes[0].name, "«my-driver»");
         assert_eq!(pkg.exes[0].needs, vec!["spec"]);
         fs::write(dir.join("spec.json"), "{\"v\":1}").unwrap();
         let edited = parse_lakefile_lean(&dir, &lf, true).unwrap();
@@ -2582,7 +2762,7 @@ lean_lib Later where
                     "  root := `Main\n  needs := #[spec]\n",
                     "  root := `Main\n  needs := #[spec, missingExeInput]\n",
                 ),
-                "executable `my-driver`",
+                "executable `«my-driver»`",
             ),
         ] {
             fs::write(&lf, &bad).unwrap();
@@ -4053,7 +4233,7 @@ lean_exe «demo-exe» where
         )
         .unwrap();
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
-        assert_eq!(pkg.default_targets, vec!["demo-exe".to_string()]);
+        assert_eq!(pkg.default_targets, vec!["«demo-exe»".to_string()]);
         let _ = fs::remove_dir_all(&dir);
 
         // Module-to-target resolution follows Lake's `findTargetModule?`.

@@ -122,7 +122,7 @@ pub(crate) fn lake_inputs_changed_since_manifest(canon_dir: &Path) -> bool {
     recorded.as_deref() != Some(expected.as_str())
 }
 
-pub(super) fn verify_project_module_entry_and_sidecars(
+pub(crate) fn verify_project_module_entry_and_sidecars(
     canon_dir: &Path,
     rel_src: &str,
     expected_src_blake3: &str,
@@ -164,7 +164,7 @@ pub(super) fn verify_project_module_entry_and_sidecars(
         .with_extension("")
         .to_string_lossy()
         .replace('\\', "/");
-    let mod_name = rel_slash.replace('/', ".");
+    let mod_name = crate::module_builder::rel_slash_to_module_name(&rel_slash);
     let has_disallowed_effects = match manifest.cfg.as_ref().and_then(|cfg| {
         crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &mod_name)
             .map(|spec| (cfg, spec))
@@ -2599,7 +2599,7 @@ pub(super) fn compute_project_dependent_closure_inner(
     for e in edited.iter().filter(|e| !e.exists()) {
         for r in &roots {
             if let Ok(rel) = e.strip_prefix(r) {
-                let m = rel.with_extension("").to_string_lossy().replace('/', ".");
+                let m = crate::module_builder::rel_slash_to_module_name(&rel.with_extension("").to_string_lossy());
                 if !m.is_empty() && !deleted.contains(&m) {
                     deleted.push(m);
                 }
@@ -4672,7 +4672,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                     closure_mods = closure_files
                         .iter()
                         .filter_map(|f| f.strip_prefix(&dir).ok())
-                        .map(|r| r.with_extension("").to_string_lossy().replace('/', "."))
+                        .map(|r| crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy()))
                         .collect();
                 }
 
@@ -6029,7 +6029,7 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
             let fallback_mods: Vec<String> = all_files
                 .iter()
                 .filter_map(|f| f.strip_prefix(canon_dir).ok())
-                .map(|r| r.with_extension("").to_string_lossy().replace('/', "."))
+                .map(|r| crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy()))
                 .collect();
             (0, all_files, fallback_mods)
         }
