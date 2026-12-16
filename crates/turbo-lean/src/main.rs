@@ -1575,6 +1575,14 @@ fn run(cli: Cli) -> Result<()> {
         if rev.is_some() && changed_from.is_some() {
             anyhow::bail!("Cannot combine `--rev` with `--changed-from`");
         }
+        if file.is_some() != changed_from.is_some() {
+            // #791: put the persisted dependency-closure memo back; prefetch the closure when cold.
+            let near = file.as_deref().unwrap_or(Path::new(".")).canonicalize();
+            let root = project_dir
+                .clone()
+                .unwrap_or_else(|| lake_build::find_project_root(&near.unwrap_or_default()));
+            module_builder::warm_import_closure_when_cold(&root);
+        }
         return match (file, changed_from) {
             (Some(_), Some(_)) => {
                 anyhow::bail!("Cannot combine positional `<file>` with `--changed-from`")
@@ -2448,16 +2456,22 @@ fn run(cli: Cli) -> Result<()> {
             seed_shards,
             scope,
             ..
-        } => pr_verify::run_ci_verify_command(
-            &mut store,
-            cli.json,
-            mode,
-            project_dir,
-            receipt,
-            signing_key,
-            seed_shards,
-            scope,
-        ),
+        } => {
+            if mode != "untrusted" {
+                // #791: put the persisted dependency-closure memo back; prefetch it when cold.
+                module_builder::warm_import_closure_when_cold(&project_dir);
+            }
+            pr_verify::run_ci_verify_command(
+                &mut store,
+                cli.json,
+                mode,
+                project_dir,
+                receipt,
+                signing_key,
+                seed_shards,
+                scope,
+            )
+        }
 
         Commands::SeedShards {
             project_dir,

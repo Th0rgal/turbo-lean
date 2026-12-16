@@ -63,6 +63,7 @@ BIN_SERIAL_FILTERS: tuple[str, ...] = (
     "matryoshka::",
     "mcp::",
     "module_builder::freshness::",
+    "module_builder::prefetch::",
     "module_builder::tests::",
     "pack::",
     "pr_verify::",
