@@ -7875,6 +7875,12 @@ fn precompute_closed_section_min_needed_idx(
                 }
                 continue;
             }
+            // `export` adds its aliases to the enclosing namespace for good; `end` of the
+            // section does not take them back.
+            if trimmed.starts_with("export ") {
+                unconditional = true;
+                break;
+            }
             if is_scope_or_context_command(trimmed) {
                 continue;
             }
@@ -16381,6 +16387,32 @@ end MathlibEdgeCases
                 .nth(target_shard.start_line - 1)
                 .map(|l| l.trim())
         );
+    }
+
+    #[test]
+    fn test_closed_section_with_export_stays_in_later_prefixes() {
+        // The alias `Outer.ux` outlives `end S`, and inside `Outer` it wins over the root `ux`.
+        let src_with = |exported: &str| {
+            format!(
+                "namespace Op\ntheorem ux : True := sorry\ntheorem vx : True := trivial\nend Op\n\
+                 theorem ux : True := trivial\nnamespace Outer\nsection S\nexport Op ({exported})\n\
+                 end S\ntheorem target : True := ux\nend Outer\n"
+            )
+        };
+        let target_of = |src: &str| {
+            split_lean_source(src, &[])
+                .shards
+                .into_iter()
+                .find(|s| s.name == "target")
+                .expect("target shard")
+        };
+        let ux = target_of(&src_with("ux"));
+        assert!(
+            ux.shard_source.contains("export Op (ux)"),
+            "{}",
+            ux.shard_source
+        );
+        assert_ne!(ux.prefix_env_hash, target_of(&src_with("vx")).prefix_env_hash);
     }
 
     #[test]
