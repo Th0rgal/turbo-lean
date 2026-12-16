@@ -68,6 +68,8 @@
 
 use super::*;
 use crate::zygote::OleanFileStatSig;
+
+mod memo;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, PoisonError};
 
@@ -169,8 +171,9 @@ fn host_cpus() -> usize {
 ///
 /// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch, over `--jobs` and `TURBO_LEAN_JOBS`,
 /// which go on sizing the replay and audit pools as before. `0` or an off word (`off`, `false`,
-/// `no`, `none`, `disable`, `disabled`) turns it off before anything is sized; `1` or an on word
-/// (`on`, `true`, `yes`) leaves it on, as unset does; a larger number caps it at that many workers.
+/// `no`, `none`, `disable`, `disabled`) turns it off: no worker is sized or started, though a
+/// refresh still puts the persisted pinned-dependency memo back; `1` or an on word (`on`, `true`,
+/// `yes`) leaves it on, as unset does; a larger number caps it at that many workers.
 /// Anything else changes nothing.
 pub(crate) fn import_prefetch_workers(jobs: Option<usize>) -> usize {
     let own = std::env::var("TURBO_LEAN_IMPORT_PREFETCH").unwrap_or_default();
@@ -227,7 +230,8 @@ pub(crate) fn lease_prefetch_workers(want: usize) -> PrefetchWorkerLease<'static
 /// from the process budget. Its time is the `import_prefetch` phase, and
 /// `TURBO_LEAN_PROFILE_PHASES=1` prints its report. A thread the OS will not create (a pids or
 /// `RLIMIT_NPROC` limit) costs only parallelism. A panic outside the per-module catch stops the
-/// call, which then reports nothing, and the refresh goes on.
+/// call, which then reports nothing, and the refresh goes on. The pinned-dependency memo (`memo`)
+/// is put back first and what this call read is recorded after.
 pub(crate) fn prefetch_import_closure_for_refresh(
     project_dir: &Path,
     targets: &[PathBuf],
@@ -235,16 +239,45 @@ pub(crate) fn prefetch_import_closure_for_refresh(
 ) -> ImportPrefetchReport {
     #[cfg(test)]
     PREFETCH_REFRESHES.lock().unwrap_or_else(PoisonError::into_inner).push(project_dir.to_path_buf());
+    prefetch_with_memo(project_dir, targets, jobs, false)
+}
+
+/// For `impact` and `ci-verify`: put the memo back, and prefetch from every project source only
+/// when the memo is cold (missing, discarded, or holding a changed `.olean`).
+pub(crate) fn warm_import_closure_when_cold(project_dir: &Path) -> ImportPrefetchReport {
+    let root = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let targets = crate::lake_build::collect_lean_files(&root);
+    prefetch_with_memo(&root, &targets, None, true)
+}
+
+fn prefetch_with_memo(
+    project_dir: &Path,
+    targets: &[PathBuf],
+    jobs: Option<usize>,
+    only_cold: bool,
+) -> ImportPrefetchReport {
     let started = Instant::now();
-    let lease = lease_prefetch_workers(import_prefetch_workers(jobs));
-    let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        prefetch_import_closure(project_dir, targets, lease.workers)
-    }))
-    .unwrap_or_default();
+    let seeded = std::panic::catch_unwind(|| memo::seed(project_dir)).unwrap_or_default();
+    let warm = seeded.seeded > 0 && seeded.stale == 0 && !seeded.invalidated;
+    let report = if only_cold && warm {
+        ImportPrefetchReport::default()
+    } else {
+        let lease = lease_prefetch_workers(import_prefetch_workers(jobs));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prefetch_import_closure(project_dir, targets, lease.workers)
+        }))
+        .unwrap_or_default()
+    };
     if report.workers > 0 {
+        let _ =
+            std::panic::catch_unwind(|| memo::save(project_dir, memo::read_for_root(project_dir)));
+    }
+    if report.workers > 0 || seeded.seeded > 0 {
         crate::phase_timing::record_active_span_since("import_prefetch", started);
         if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
-            eprintln!("[turbo-lean][profile] import_prefetch: {report:?} ms={}", started.elapsed().as_millis());
+            eprintln!("[turbo-lean][profile] import_prefetch: {report:?} memo={seeded:?} ms={}", started.elapsed().as_millis());
         }
     }
     report
