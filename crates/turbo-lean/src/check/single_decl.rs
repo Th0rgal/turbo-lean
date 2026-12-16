@@ -2242,6 +2242,11 @@ end Good
                 "structure S\ntheorem S.bar (s : S) : True := trivial\nstructure T extends S\ntheorem T.bar (t : T) : True := sorry\nstructure U where\n  t : T\ntheorem u.t.bar : True := trivial\ntheorem target (u : U) : True := u.t.bar\n",
                 "target",
             ),
+            // The same when the owner is imported: `.bar` in `(u).n.bar` is `Nat.bar`.
+            (
+                "theorem Nat.bar (n : Nat) : True := sorry\nstructure U where\n  n : Nat\ntheorem target (u : U) : True := (u).n.bar\n",
+                "target",
+            ),
             // `vx` is `Op.ux` through `open ... renaming`.
             (
                 "namespace Op\ntheorem ux : True := sorry\nend Op\nopen Op renaming ux → vx\ntheorem target : True := vx\n",
@@ -2343,6 +2348,10 @@ end Good
             // `open scoped` opens no names, and `ext` is a tactic.
             (
                 "open scoped Classical\n\nstructure Pt where\n  x : Nat\n\ntheorem Pt.ext (p q : Pt) (h : p.x = q.x) : p = q := sorry\n\ntheorem good (f g : Nat → Nat) (h : ∀ x, f x = g x) : f = g := by\n  ext x\n  exact h x\n",
+                "good",
+            ),
+            (
+                "theorem ux : True := trivial\nnamespace Sc\ntheorem ux : True := sorry\nend Sc\nopen scoped Sc\ntheorem good : True := ux\n",
                 "good",
             ),
             // `open Nat` does not reach `Draft.helper`; `hiding ux` hides `Op.ux`, which the
@@ -2751,7 +2760,9 @@ end Op
     }
 
     #[test]
-    fn test_cone_reads_the_names_a_declaration_binds() {
+    fn test_cone_reads_binders_and_field_names() {
+        // Every component after a dot that does not join a qualified name is a field name.
+        assert_eq!(cone_dot_field_names("(u).n.bar"), ["n", "bar"]);
         let binders = |text: &str| cone_dependency_tokens(text).1;
         // A pattern after `let` or `have` binds its names, up to `:=`.
         for introducer in ["let", "have"] {
@@ -2779,7 +2790,6 @@ end Op
 
     #[test]
     fn test_cone_reads_open_export_and_members() {
-        let none = |_: &str| -> Vec<String> { Vec::new() };
         let as_written = |name: &str| vec![splitter::canonicalize_lean_name(name)];
         let scope = ConeScope::default();
         let namespace = |prefix: &str, hiding: &[&str]| ConeOpen::Namespace {
@@ -2793,7 +2803,7 @@ end Op
             scope: ConeScope::default(),
         };
         assert_eq!(
-            cone_parse_open("scoped Classical", &scope, none),
+            cone_parse_open("scoped Classical", &scope, as_written),
             Some(vec![])
         );
         assert_eq!(
