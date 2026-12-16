@@ -4079,17 +4079,34 @@ pub(crate) fn recheck_dependents_if_nonlocal_with_options(
     target: &Path,
     allow_sorry: bool,
 ) -> Result<()> {
-    recheck_dependents_if_nonlocal_for_check(store, canon_dir, target, allow_sorry, false, false)
+    recheck_dependents_if_nonlocal_for_check(store, canon_dir, target, allow_sorry, false, false, false)
 }
 
-pub(crate) fn recheck_dependents_if_nonlocal_for_check(
-    store: &TurboStore,
-    canon_dir: &Path,
-    target: &Path,
-    allow_sorry: bool,
-    decl_mode: bool,
-    decl_with_sorry_siblings: bool,
-) -> Result<()> {
+/// `check --disallow-statement-changes` (#797): set by the CLI, read by [`ensure_no_statement_changes_for_check`].
+pub const DISALLOW_STATEMENT_CHANGES_ENV: &str = "TURBO_LEAN_DISALLOW_STATEMENT_CHANGES";
+
+/// With `--disallow-statement-changes`, refuse a file whose statements (interface) differ from
+/// `HEAD` before any Lean run, instead of re-checking every dependent with Lake afterwards.
+pub(crate) fn ensure_no_statement_changes_for_check(canon_dir: &Path, target: &Path) -> Result<()> {
+    if std::env::var_os(DISALLOW_STATEMENT_CHANGES_ENV).is_none() {
+        return Ok(());
+    }
+    let (dir, file) = check_project_dir_and_file(canon_dir, target)?;
+    let edits = nonlocal_edits(&collect_project_lean_files(&dir, false, Some(&file)), "HEAD");
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let closure = has_lake_config(&dir).then(|| compute_project_dependent_closure(&dir, &edits, false).ok()).flatten();
+    let affected = closure.and_then(|c| c.dag_files.map(|f| (f.len() + c.standalone_modules.len()).to_string()));
+    anyhow::bail!(
+        "STATEMENT CHANGED vs HEAD in {} ({} module(s) in the dependent closure): refused by \
+         `--disallow-statement-changes` without re-checking dependents",
+        edits.join(", "),
+        affected.as_deref().unwrap_or("unknown")
+    )
+}
+
+fn check_project_dir_and_file(canon_dir: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
     let lake_root = target.canonicalize().ok().and_then(|f| {
         f.ancestors()
             .find(|a| has_lake_config(a) || a.join("lake-manifest.json").is_file())
@@ -4107,6 +4124,21 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
     let file = Some(dir.join(target))
         .filter(|f| f.exists())
         .unwrap_or_else(|| target.to_path_buf());
+    Ok((dir, file))
+}
+
+/// `scope_to_target_cone` (single-file `check`, #813): when Lake file inputs changed, refresh only
+/// the input-bearing modules `target` imports; the rest are named, deferred, and left unrecorded.
+pub(crate) fn recheck_dependents_if_nonlocal_for_check(
+    store: &TurboStore,
+    canon_dir: &Path,
+    target: &Path,
+    allow_sorry: bool,
+    decl_mode: bool,
+    decl_with_sorry_siblings: bool,
+    scope_to_target_cone: bool,
+) -> Result<()> {
+    let (dir, file) = check_project_dir_and_file(canon_dir, target)?;
     let files = collect_project_lean_files(&dir, false, Some(&file));
     let edits = nonlocal_edits(&files, "HEAD");
     if !edits.is_empty() {
@@ -4139,9 +4171,11 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
             }
         }
         eprintln!(
-            "[turbo-lean] non-local edit in {}: re-checking dependents with Lake",
+            "[turbo-lean] non-local edit in {}: re-checking dependents with Lake \
+             (`--disallow-statement-changes` gives an immediate verdict instead)",
             edits.join(", ")
         );
+        crate::phase_timing::set_check_activity("re-checking dependents with Lake");
         let recheck_allow_sorry = allow_sorry || decl_with_sorry_siblings;
         let recheck_res = if recheck_allow_sorry {
             lake_recheck_dependents_with_store_and_options(
@@ -4163,6 +4197,9 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
             purge_sorry_artifacts_after_allow_sorry_failure(&dir, &fail_seeds);
         }
         let (n, rechecked_files, rechecked_mods, _overlay) = recheck_res?;
+        // The Lake re-check above is not Lean elaboration: replays get a fresh Lean-phase budget.
+        let _lean_phase = crate::zygote::LeanPhaseGuard::start();
+        crate::phase_timing::set_check_activity("replaying re-checked dependents");
         if recheck_allow_sorry {
             // Replay only clean modules; purge Lake `.olean` / `.ir` / `.c` artifacts and manifest
             // entries for any module whose source contains `sorry` (or transitively imports a
@@ -4436,6 +4473,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 lake_exe_seeds.dedup();
 
                 let mut ordered_targets = input_libs.clone();
+                let mut cone_deferred = false;
                 let mut bypass_lake_cache = false;
                 let closure_files: Vec<PathBuf>;
                 let closure_mods: Vec<String>;
@@ -4494,6 +4532,53 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                                 closure.insert(m.clone());
                                 changed = true;
                             }
+                        }
+                    }
+                    if scope_to_target_cone {
+                        // The cone: the target's module, its reverse dependents (they must see the
+                        // refreshed inputs through it), and everything those import.
+                        let mut up: std::collections::BTreeSet<String> = dag.nodes.iter()
+                            .filter(|(_, n)| n.src_path.canonicalize().ok().as_ref() == Some(&target_canon))
+                            .map(|(m, _)| m.clone())
+                            .collect();
+                        let mut grew = !up.is_empty();
+                        while grew {
+                            let more: Vec<String> = dag.nodes.iter()
+                                .filter(|(m, n)| !up.contains(*m) && n.direct_dag_deps.iter().any(|d| up.contains(d)))
+                                .map(|(m, _)| m.clone())
+                                .collect();
+                            grew = !more.is_empty();
+                            up.extend(more);
+                        }
+                        let header = fs::read_to_string(&file).map(|s| splitter::split_lean_source(&s, &[]).imports_header).unwrap_or_default();
+                        let mut stack = crate::module_builder::parse_header_imports(&header);
+                        stack.extend(up);
+                        let mut cone = std::collections::BTreeSet::new();
+                        while let Some(m) = stack.pop() {
+                            if let Some(n) = dag.nodes.get(&m).filter(|_| cone.insert(m.clone())) {
+                                stack.extend(n.direct_dag_deps.iter().cloned());
+                            }
+                        }
+                        // Input-bearing libraries and `needs` executables that build a cone module.
+                        let in_cone: std::collections::BTreeSet<String> = cone.iter()
+                            .flat_map(|m| crate::module_builder::input_bearing_libs_for_module(&cfg, m)
+                                .into_iter()
+                                .chain(crate::module_builder::input_bearing_exes_for_module(&cfg, m)))
+                            .collect();
+                        let deferred: Vec<String> = closure.iter().filter(|m| !cone.contains(*m))
+                            .chain(input_libs.iter().chain(&input_exes).filter(|t| !in_cone.contains(*t)))
+                            .cloned()
+                            .collect();
+                        if !deferred.is_empty() {
+                            eprintln!(
+                                "[turbo-lean] Lake file inputs changed: deferring {} input-bearing target(s) outside the import cone of {} ({}{}); `turbo-lean build` refreshes them",
+                                deferred.len(), file.display(), deferred.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+                                if deferred.len() > 8 { ", ..." } else { "" }
+                            );
+                            closure.retain(|m| cone.contains(m));
+                            ordered_targets.retain(|t| in_cone.contains(t));
+                            input_exes.retain(|t| in_cone.contains(t));
+                            cone_deferred = true;
                         }
                     }
                     closure_files = closure
@@ -4614,8 +4699,12 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                         "[turbo-lean] Lake file inputs changed: re-checking input-bearing targets and dependents ({}) with Lake",
                         ordered_targets.join(", ")
                     );
+                    crate::phase_timing::set_check_activity("refreshing input-bearing targets with Lake");
                     lake_build_modules_opts(&dir, &ordered_targets, None, bypass_lake_cache)?;
                 }
+                // Lake time above is not Lean elaboration: the replays below get a fresh budget.
+                let _lean_phase = crate::zygote::LeanPhaseGuard::start();
+                crate::phase_timing::set_check_activity("replaying modules that use Lake file inputs");
                 if allow_sorry {
                     let sorry_mod_set = purge_workspace_sorry_artifacts_and_manifest(
                         &dir,
@@ -4646,7 +4735,10 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                         &closure_mods,
                     )?;
                 }
+                crate::phase_timing::set_check_activity("hydrating traces");
+                // Deferred targets are still stale: never record the new inputs digest over them.
                 if allow_sorry
+                    || cone_deferred
                     || worktree_auto_link_disabled(&dir)
                     || crate::module_builder::hydrate_project_traces_with_store(&dir, Some(store))
                         .is_err()

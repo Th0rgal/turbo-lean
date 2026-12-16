@@ -71,6 +71,18 @@ pub fn record_active_phase<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// What `check` is doing right now, for its progress heartbeat (#813). Empty means the default,
+/// "checking <decl>"; the phases around it (refresh, replay, dependents) name themselves.
+static CHECK_ACTIVITY: Mutex<&'static str> = Mutex::new("");
+
+pub fn set_check_activity(activity: &'static str) {
+    *CHECK_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()) = activity;
+}
+
+pub fn check_activity() -> &'static str {
+    *CHECK_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn record_active_span_since(name: &'static str, phase_start: Instant) {
     if let Some(timer) = active_phase_timer() {
         let start_ns = phase_start

@@ -195,6 +195,10 @@ enum Commands {
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// Fail at once if the file's statements (interface) differ from `HEAD`, before any Lean
+        /// run, instead of re-checking every dependent with Lake (for proof-only edits)
+        #[arg(long, default_value_t = false)]
+        disallow_statement_changes: bool,
     },
     /// Read-only public-signature & dependent blast-radius analyzer (`turbo-lean impact <file>` or `turbo-lean impact --changed-from <git-rev>`)
     Impact {
@@ -2173,6 +2177,7 @@ fn run(cli: Cli) -> Result<()> {
             allow_sorry,
             mode,
             untrusted,
+            disallow_statement_changes,
             ..
         } => {
             let env_trust_untrusted = std::env::var("TURBO_LEAN_TRUST_DOMAIN")
@@ -2209,6 +2214,9 @@ fn run(cli: Cli) -> Result<()> {
                 let sel = kernel::KernelEngineSelection::parse_selection(k)?;
                 std::env::set_var(kernel::KERNEL_ENGINE_ENV, sel.as_str());
                 std::env::remove_var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV);
+            }
+            if disallow_statement_changes {
+                std::env::set_var(lake_build::DISALLOW_STATEMENT_CHANGES_ENV, "1");
             }
             // Build the proof worker (and the `--allow-macro-cmd` plugins) before `--timeout`
             // or any request budget starts: the check's clock runs from process start, so it
@@ -2260,15 +2268,13 @@ fn run(cli: Cli) -> Result<()> {
                             break;
                         }
                         let elapsed_s = t_start.elapsed().as_secs();
-                        match decl_disp {
-                            Some(ref d) => eprintln!(
-                                "[turbo-lean] still checking `{}` in {} ({}s elapsed)...",
-                                d, file_disp, elapsed_s
-                            ),
-                            None => eprintln!(
-                                "[turbo-lean] still checking {} ({}s elapsed)...",
-                                file_disp, elapsed_s
-                            ),
+                        let what = match decl_disp {
+                            Some(ref d) => format!("`{d}` in {file_disp}"),
+                            None => file_disp.clone(),
+                        };
+                        match phase_timing::check_activity() {
+                            "" => eprintln!("[turbo-lean] still checking {what} ({elapsed_s}s elapsed)..."),
+                            phase => eprintln!("[turbo-lean] {phase} for {what} ({elapsed_s}s elapsed)..."),
                         }
                     }
                 });
