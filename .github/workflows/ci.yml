@@ -9,6 +9,14 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR branch (including force-pushes) cancels that PR's superseded run.
+# `push` / `workflow_dispatch` runs get a per-run group, so `main` runs never cancel
+# each other (GitHub also drops a pending run when a newer one queues in the same
+# group, even with `cancel-in-progress: false`). Job-level release groups below are unaffected.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # lean.ci guests boot at 4 vCPU and hot-plug more afterwards (`live_resize`); `cargo`
