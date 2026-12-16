@@ -6217,6 +6217,46 @@ fn has_non_local_attribute(clean_cmd: &str) -> bool {
     false
 }
 
+/// Returns true for a scope-level command whose effect outlives the `end` of its section:
+/// `export`, and an `attribute [...]` command with any item that is not `local`.
+fn persists_past_section_end(clean_cmd: &str) -> bool {
+    let cmd = clean_cmd.trim_start();
+    if cmd.starts_with("export ") {
+        return true;
+    }
+    let Some(rest) = cmd.strip_prefix("attribute") else {
+        return false;
+    };
+    let Some(list) = rest.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let end = list.char_indices().find_map(|(i, c)| match c {
+        '[' | '(' => {
+            depth += 1;
+            None
+        }
+        ')' => {
+            depth = depth.saturating_sub(1);
+            None
+        }
+        ']' if depth == 0 => Some(i),
+        ']' => {
+            depth -= 1;
+            None
+        }
+        _ => None,
+    });
+    // A list it cannot read keeps the section.
+    let Some(end) = end else {
+        return true;
+    };
+    list[..end].split(',').any(|part| {
+        let p = part.trim();
+        !p.is_empty() && !p.starts_with("local ") && p != "local"
+    })
+}
+
 /// Returns any `local ...` attribute items on `clean_cmd` (e.g. `local simp` from `@[local simp]`).
 fn extract_local_attributes(clean_cmd: &str) -> Vec<String> {
     let mut local_attrs = Vec::new();
@@ -7875,9 +7915,13 @@ fn precompute_closed_section_min_needed_idx(
                 }
                 continue;
             }
-            // `export` adds its aliases to the enclosing namespace for good; `end` of the
-            // section does not take them back.
-            if trimmed.starts_with("export ") {
+            // A command behind `open ... in` or `set_option ... in` acts as it does alone (Lean
+            // expands `cmd₁ in cmd₂` to `section cmd₁ cmd₂ end`).
+            let trimmed = strip_leading_in_command_prefixes(trimmed).trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if persists_past_section_end(trimmed) {
                 unconditional = true;
                 break;
             }
@@ -16390,12 +16434,13 @@ end MathlibEdgeCases
     }
 
     #[test]
-    fn test_closed_section_with_export_stays_in_later_prefixes() {
-        // The alias `Outer.ux` outlives `end S`, and inside `Outer` it wins over the root `ux`.
-        let src_with = |exported: &str| {
+    fn test_closed_section_with_lasting_command_stays_in_later_prefixes() {
+        // An `export` alias and a global attribute outlive `end S`, also behind `open ... in`;
+        // inside `Outer` the alias `Outer.ux` wins over the root `ux`.
+        let src_with = |command: &str| {
             format!(
                 "namespace Op\ntheorem ux : True := sorry\ntheorem vx : True := trivial\nend Op\n\
-                 theorem ux : True := trivial\nnamespace Outer\nsection S\nexport Op ({exported})\n\
+                 theorem ux : True := trivial\nnamespace Outer\nsection S\n{command}\n\
                  end S\ntheorem target : True := ux\nend Outer\n"
             )
         };
@@ -16406,15 +16451,29 @@ end MathlibEdgeCases
                 .find(|s| s.name == "target")
                 .expect("target shard")
         };
-        let ux = target_of(&src_with("ux"));
+        for (with_ux, with_vx) in [
+            ("export Op (ux)", "export Op (vx)"),
+            ("open Op in export Op (ux)", "open Op in export Op (vx)"),
+            ("attribute [simp] Op.ux", "attribute [simp] Op.vx"),
+            (
+                "open Op in attribute [simp] ux",
+                "open Op in attribute [simp] vx",
+            ),
+        ] {
+            let kept = target_of(&src_with(with_ux));
+            assert!(kept.shard_source.contains(with_ux), "{}", kept.shard_source);
+            assert_ne!(
+                kept.prefix_env_hash,
+                target_of(&src_with(with_vx)).prefix_env_hash,
+                "{with_ux}"
+            );
+        }
+        // A `local` attribute ends with the section, which is left out.
+        let local = target_of(&src_with("attribute [local simp] Op.ux"));
         assert!(
-            ux.shard_source.contains("export Op (ux)"),
+            !local.shard_source.contains("attribute"),
             "{}",
-            ux.shard_source
-        );
-        assert_ne!(
-            ux.prefix_env_hash,
-            target_of(&src_with("vx")).prefix_env_hash
+            local.shard_source
         );
     }
 
