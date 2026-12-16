@@ -2593,6 +2593,21 @@ end Good
                 "theorem Nat.bad : True := sorry\nopen Nat in\ntheorem target : True := trivial\n",
                 "target",
             ),
+            // A maker is kept only if the cone grown from it is clean: `List.myLen` would bring
+            // its sorry'd `simp` lemma (and `List` is imported), and `Foo.ax` is an axiom; a
+            // `#check` behind `open Col in` is left out.
+            (
+                "def List.myLen {α : Type} (l : List α) : Nat := l.length\n@[simp] theorem List.myLen_nil {α : Type} : List.myLen ([] : List α) = 0 := sorry\nopen List in\ntheorem target : True := trivial\n",
+                "target",
+            ),
+            (
+                "axiom Foo.ax : True\ndef Foo.ok : Nat := 0\nopen Foo in\ntheorem target : True := trivial\n",
+                "target",
+            ),
+            (
+                "inductive Col | red | blue\ninstance : Inhabited Col := ⟨sorry⟩\nopen Col in #check (0 : Nat)\ntheorem target : True := trivial\n",
+                "target",
+            ),
             // A block the target does not use is left out, prefixes and all.
             (
                 "namespace Op\ntheorem ux : True := trivial\nend Op\nopen Op hiding ux in\nmutual\nset_option maxHeartbeats 400000\ntheorem a : True := trivial\nend\ntheorem target : True := trivial\n",
@@ -2934,6 +2949,36 @@ theorem good : True := by
                 && error.contains("OpenIn.lean:10:28"),
             "{error}"
         );
+        // The cone keeps no maker for `open Col in` when only the sorry'd `Col.bad` makes `Col`,
+        // or when each maker keeps the type and so its sorry'd instance; the shard then fails on
+        // the namespace, and the failure names a declaration that makes it.
+        for (src, named) in [
+            (
+                "theorem Col.bad : True := sorry\nopen Col in\ntheorem target : True := trivial\n",
+                "Shard reconstruction dropped `Col.bad`",
+            ),
+            (
+                "inductive Col | red | blue\ninstance : Inhabited Col := ⟨sorry⟩\ndef Col.zero : Nat := 0\nopen Col in\ntheorem target : True := trivial\n",
+                "Shard reconstruction dropped `Col.red`",
+            ),
+        ] {
+            let file = scratch.path.join("OpenNs.lean");
+            fs::write(&file, src)?;
+            let output = Command::new("lean")
+                .arg("OpenNs.lean")
+                .current_dir(&scratch.path)
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            let error = crate::check::evaluate_check_command_value(
+                &mut store,
+                file,
+                Some("target".into()),
+                scratch.path.clone(),
+            )
+            .expect_err("the cone keeps no declaration that makes `Col`");
+            let error = format!("{error:#}");
+            assert!(error.contains(named), "{error}");
+        }
         scratch.remove()?;
         Ok(())
     }
@@ -3343,6 +3388,13 @@ theorem good : True := by
                 "target",
                 "def Foo.bar",
             ),
+            // The maker kept is one the cone grown from it keeps clean, not a declaration the
+            // audit rejects for an axiom.
+            (
+                "axiom Foo.ax : True\ndef Foo.ok : Nat := 0\nopen Foo in\ntheorem target : True := trivial\n".to_string(),
+                "target",
+                "def Foo.ok",
+            ),
             // A block's own `open ... hiding ux` needs `Op.ux` while the block is kept.
             (
                 "namespace Op\ntheorem ux : True := trivial\nend Op\nmutual\nopen Op hiding ux\ntheorem a : True := trivial\ntheorem b : True := trivial\nend\ntheorem target : True := a\n".to_string(),
@@ -3397,10 +3449,33 @@ theorem good : True := by
                 "theorem Col.ok : True := trivial\ninductive Col | red | blue\nopen Col in\ntheorem target : True := trivial\n",
                 "theorem Col.ok",
             ),
-            // An `open ... in` of a declaration the cone drops needs nothing.
+            // An `open ... in` of a declaration the cone drops needs nothing, nor one of a
+            // `#check`, which the cone leaves out.
             (
                 "inductive Col | red | blue\nopen Col in\ntheorem unused : True := trivial\ntheorem target : True := trivial\n",
                 "inductive Col",
+            ),
+            (
+                "inductive Col | red | blue\nopen Col in #check (0 : Nat)\ntheorem target : True := trivial\n",
+                "inductive Col",
+            ),
+            (
+                "inductive Col | red | blue\nnamespace Foo\ndef x : Nat := 0\nend Foo\nopen Col in export Foo (x)\ntheorem target : True := trivial\n",
+                "inductive Col",
+            ),
+            // `List` is imported: its maker would bring a sorry'd `simp` lemma, so none is kept;
+            // nor for `Col`, whose makers each keep the type and so its sorry'd instance.
+            (
+                "def List.myLen {α : Type} (l : List α) : Nat := l.length\n@[simp] theorem List.myLen_nil {α : Type} : List.myLen ([] : List α) = 0 := sorry\nopen List in\ntheorem target : True := trivial\n",
+                "sorry",
+            ),
+            (
+                "inductive Col | red | blue\ninstance : Inhabited Col := ⟨sorry⟩\ndef Col.zero : Nat := 0\nopen Col in\ntheorem target : True := trivial\n",
+                "sorry",
+            ),
+            (
+                "axiom Foo.ax : True\ndef Foo.ok : Nat := 0\nopen Foo in\ntheorem target : True := trivial\n",
+                "axiom",
             ),
         ] {
             let cone = cone_of(src, "target");
@@ -3517,6 +3592,35 @@ theorem good : True := by
         opened.sort();
         expected.sort();
         assert_eq!(opened, expected);
+    }
+
+    #[test]
+    fn test_cone_namespace_makers_tried_are_bounded() {
+        // Twenty `open List`s, and twenty declarations in `List`, each of which brings a sorry'd
+        // `simp` lemma: the namespace gets its few tries, not one per `open` or per maker. A
+        // maker whose own dependencies hold a `sorry` is not tried at all.
+        let target = "theorem target : True := trivial\n";
+        let mut poisoned = String::new();
+        let mut dirty = String::new();
+        for i in 0..20 {
+            poisoned.push_str(&format!(
+                "def List.len{i} {{α : Type}} (l : List α) : Nat := l.length\n@[simp] theorem List.len{i}_nil {{α : Type}} : List.len{i} ([] : List α) = 0 := sorry\n"
+            ));
+            dirty.push_str(&format!(
+                "def List.bad{i} : Nat := sorry\ndef List.uses{i} : Nat := List.bad{i}\n"
+            ));
+        }
+        let opens = "open List\n".repeat(20);
+        for (body, trials) in [(poisoned, CONE_NAMESPACE_MAKER_TRIALS), (dirty, 0)] {
+            let src = format!("{body}{opens}{target}");
+            let split = split_lean_source(&src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")
+                .unwrap()
+                .unwrap();
+            let cone = build_decl_cone(&src, &split.shards[idx]);
+            assert!(!cone.source.contains("sorry"), "{}", cone.source);
+            assert_eq!(cone.namespace_trials, trials);
+        }
     }
 
     #[test]
@@ -3905,6 +4009,21 @@ theorem good : True := by
             ["ChA.Nat.add"]
         );
         assert_eq!(names("unknown identifier 'helper'"), ["helper"]);
+        // An unknown namespace names the first dropped declarations in it.
+        let makers = dropped_with(
+            &[
+                ("Col.a", false),
+                ("Colx.b", false),
+                ("Col.c", false),
+                ("Col.d.e", false),
+                ("Col.f", false),
+            ],
+            &[""],
+        );
+        assert_eq!(
+            cone_dropped_names_in_error("error: unknown namespace 'Col'", &makers),
+            ["Col.a", "Col.c", "Col.d.e"]
+        );
         assert_eq!(
             names("unknown constant `ChC.Nat.succ_add`\nUnknown identifier `Nat.add`"),
             ["ChC.Nat.succ_add", "ChA.Nat.add"]
@@ -6161,6 +6280,10 @@ struct ConeDropped {
     prefixes: Vec<String>,
 }
 
+/// How many of the declarations that make a namespace the cone tries, for an `open` of it, before
+/// it keeps none.
+const CONE_NAMESPACE_MAKER_TRIALS: usize = 4;
+
 /// A declaration's cone source and the declarations it left out.
 struct DeclCone {
     source: String,
@@ -6170,6 +6293,9 @@ struct DeclCone {
     /// The declarations the cone keeps for field notation, with the reference that may name
     /// each, for a failure's message.
     field_note: Option<String>,
+    /// How many declarations the cone tried for `open`s of namespaces only declarations make.
+    #[cfg(test)]
+    namespace_trials: usize,
 }
 
 impl DeclCone {
@@ -6179,6 +6305,8 @@ impl DeclCone {
             lines: ConeLines::default(),
             dropped: ConeDropped::default(),
             field_note: None,
+            #[cfg(test)]
+            namespace_trials: 0,
         }
     }
 }
@@ -6228,19 +6356,26 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
 
 /// Declarations the cone dropped that a failed shard's `Unknown identifier` or `Unknown
 /// constant` error names: the reported name under a lookup prefix of a kept declaration, so
-/// only a dropped declaration Lean could have reached from the shard counts.
+/// only a dropped declaration Lean could have reached from the shard counts. For an `unknown
+/// namespace` error, the first few dropped declarations in that namespace, any of which would
+/// have made it.
 fn cone_dropped_names_in_error(err_text: &str, dropped: &ConeDropped) -> Vec<String> {
-    let mut starts: Vec<usize> = ["nknown identifier ", "nknown constant "]
-        .iter()
-        .flat_map(|marker| {
-            err_text
-                .match_indices(marker)
-                .map(move |(at, _)| at + marker.len())
-        })
-        .collect();
+    const NAMESPACE_MAKERS_NAMED: usize = 3;
+    let mut starts: Vec<(usize, bool)> = [
+        ("nknown identifier ", false),
+        ("nknown constant ", false),
+        ("nknown namespace ", true),
+    ]
+    .iter()
+    .flat_map(|&(marker, namespace)| {
+        err_text
+            .match_indices(marker)
+            .map(move |(at, _)| (at + marker.len(), namespace))
+    })
+    .collect();
     starts.sort_unstable();
     let mut names: Vec<String> = Vec::new();
-    for start in starts {
+    for (start, namespace) in starts {
         let rest = &err_text[start..];
         let Some(quote) = rest.chars().next().filter(|c| matches!(c, '`' | '\'')) else {
             continue;
@@ -6260,6 +6395,20 @@ fn cone_dropped_names_in_error(err_text: &str, dropped: &ConeDropped) -> Vec<Str
         };
         for prefix in prefixes {
             let key = format!("{prefix}{reported}");
+            if namespace {
+                let members = format!("{key}.");
+                let makers = dropped
+                    .names
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(&members))
+                    .take(NAMESPACE_MAKERS_NAMED);
+                for (name, _) in makers {
+                    if !names.contains(name) {
+                        names.push(name.clone());
+                    }
+                }
+                continue;
+            }
             for (name, protected) in &dropped.names {
                 if *name == key
                     && !(atomic && !prefix.is_empty() && *protected)
@@ -6336,7 +6485,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         /// The declaration's own name first, then the names Lean adds under it
         /// (`cone_decl_members`).
         names: Vec<String>,
-        /// Whether the command holds a `sorry`.
+        /// Whether the audit of a cone rejects the command (a `sorry`, an axiom, ...).
         dirty: bool,
         deps: Vec<String>,
         /// What the `open`s in the command's `... in` prefixes require to exist (where, the
@@ -6368,15 +6517,23 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
     let mut open_names: Vec<(ConeScope, Vec<String>, Vec<String>)> = Vec::new();
     // An `open` of a namespace that only the file's declarations make (`inductive Col`, then
     // `open Col in ...`): where the `open` is, the namespace's candidates, the declarations
-    // before it that make one of them, and the declarations of the command the `open` is a
-    // prefix of (`None` for an `open` the cone writes whatever it keeps). While the `open` is
-    // written, the cone keeps one of the makers, as Lean rejects an `open` of a namespace that
-    // does not exist.
+    // before it that make one of them, and when the cone writes the `open`. While it does, the
+    // cone keeps one of the makers, as Lean rejects an `open` of a namespace that does not
+    // exist.
     struct NamespaceNeed {
         at: usize,
         namespaces: Vec<String>,
         makers: Vec<usize>,
-        owners: Option<std::ops::Range<usize>>,
+        owners: NeedOwners,
+    }
+    #[derive(Clone)]
+    enum NeedOwners {
+        /// A command the cone writes whatever it keeps (an `open`, a `variable`).
+        Always,
+        /// The declarations of the command or block the `open` is a prefix of.
+        Declarations(std::ops::Range<usize>),
+        /// An `export`, which the cone writes unless it leaves out all its targets.
+        Export,
     }
     let mut namespace_needs: Vec<NamespaceNeed> = Vec::new();
     // The namespaces `namespace` commands opened so far, which exist whatever the cone keeps,
@@ -6721,7 +6878,8 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             scope,
             binders,
             names,
-            dirty: splitter::audit_hygiene(sub_span.clean_text).has_sorry,
+            dirty: !splitter::audit_hygiene(sub_span.clean_text)
+                .is_clean_or_deferred_to_kernel_gate(),
             deps: tokens,
             open_requires: open_requires.to_vec(),
             dot_fields: cone_dot_field_names(sub_span.clean_text),
@@ -6828,13 +6986,12 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         }
         (local, requires, made)
     };
-    // The namespaces of `made` (from `read_open`) for the commands at `at`, needed while one
-    // of `owners` (the declarations the `open`s are prefixes of) is kept, or always when there
-    // are none.
+    // The namespaces of `made` (from `read_open`) for the command at `at`, needed while the
+    // cone writes the `open`s, as `owners` says.
     let push_needs = |needs: &mut Vec<NamespaceNeed>,
                       made: Vec<(Vec<String>, Vec<usize>)>,
                       at: usize,
-                      owners: Option<std::ops::Range<usize>>| {
+                      owners: &NeedOwners| {
         needs.extend(made.into_iter().map(|(namespaces, makers)| NamespaceNeed {
             at,
             namespaces,
@@ -6926,7 +7083,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                     &mut namespace_needs,
                     made,
                     top_idx,
-                    Some(registered..nodes.len()),
+                    &NeedOwners::Declarations(registered..nodes.len()),
                 );
             }
             mutual_map.insert(top_idx, (hdr, inner, ftr));
@@ -6987,8 +7144,21 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             if nodes.len() == registered {
                 open_names.extend(prefix_requires);
             }
-            let owners = (nodes.len() > registered).then(|| registered..nodes.len());
-            push_needs(&mut namespace_needs, prefix_made, top_idx, owners);
+            // With no declaration, the prefixes are written with the command, as below.
+            let written = !splitter::audit_hygiene(span.clean_text).has_sorry
+                && !cone_query_command(span.clean_text);
+            let owners = if nodes.len() > registered {
+                Some(NeedOwners::Declarations(registered..nodes.len()))
+            } else if !written {
+                None
+            } else if inner_clean.trim_start().starts_with("export ") {
+                Some(NeedOwners::Export)
+            } else {
+                Some(NeedOwners::Always)
+            };
+            if let Some(owners) = &owners {
+                push_needs(&mut namespace_needs, prefix_made, top_idx, owners);
+            }
             splitter::update_scope_stack_with_idx(&mut scope_stack, span.orig_text, top_idx);
             let open_count = opens.len();
             opens.retain(|(depth, _)| *depth <= scope_stack.len());
@@ -7024,7 +7194,9 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 match parsed {
                     Some((parsed, open_requires, open_made)) => {
                         open_names.extend(open_requires);
-                        push_needs(&mut namespace_needs, open_made, top_idx, None);
+                        if let Some(owners) = &owners {
+                            push_needs(&mut namespace_needs, open_made, top_idx, owners);
+                        }
                         if prefixed.is_none() {
                             cone_add_opens(&mut opens, parsed, depth);
                             opens_now = snapshot(&opens);
@@ -7345,6 +7517,56 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         .collect();
     let mut needed = closure([vec![t_node_idx], open_named, command_named].concat());
     let mut field_kept = Vec::new();
+    // Whether a declaration's dependencies reach one the audit rejects; this does not change as
+    // the cone grows.
+    let reaches_dirty: Vec<bool> = {
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for (idx, deps) in dependencies.iter().enumerate() {
+            for &dep in deps {
+                dependents[dep].push(idx);
+            }
+        }
+        let mut reaches: Vec<bool> = nodes.iter().map(|node| node.dirty).collect();
+        let mut pending: Vec<usize> = (0..nodes.len()).filter(|&i| reaches[i]).collect();
+        while let Some(idx) = pending.pop() {
+            for &dependent in &dependents[idx] {
+                if !reaches[dependent] {
+                    reaches[dependent] = true;
+                    pending.push(dependent);
+                }
+            }
+        }
+        reaches
+    };
+    // An `open` the cone writes of a namespace that only the file's declarations make needs one
+    // of them, as Lean rejects an `open` of a namespace that does not exist. Each maker is tried
+    // once the cone has grown as far as it does without it, the type of that name first, and
+    // passed over when its dependencies reach a declaration the audit rejects: the cone grows
+    // from it, and it is kept only if the cone then keeps no such declaration beside those it
+    // kept before; else the cone goes back to where it was. A namespace gets at most
+    // `CONE_NAMESPACE_MAKER_TRIALS` such tries. With no maker kept, the namespace may come from
+    // an import, and if it does not, the failure names the makers the cone left out.
+    let need_active = |need: &NamespaceNeed, needed: &[bool]| {
+        need.at <= max_top_idx
+            && match &need.owners {
+                NeedOwners::Always => true,
+                NeedOwners::Declarations(owners) => owners.clone().any(|i| needed[i]),
+                NeedOwners::Export => {
+                    export_targets
+                        .get(&need.at)
+                        .is_none_or(|(targets, all_known)| {
+                            !*all_known || targets.is_empty() || targets.iter().any(|&i| needed[i])
+                        })
+                }
+            }
+    };
+    let mut settled = vec![false; namespace_needs.len()];
+    let mut tried = vec![false; nodes.len()];
+    let mut namespace_tries: HashMap<&[String], usize> = HashMap::new();
+    // The maker being tried: the need, and the cone as it was before it.
+    let mut trial: Option<(usize, Vec<bool>, usize)> = None;
+    #[cfg(test)]
+    let mut namespace_trials = 0usize;
     // Each pass can keep a declaration whose own references keep more: run them all until none
     // keeps anything new.
     loop {
@@ -7431,6 +7653,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         // (`expandMutualNamespace`), so the elements the cone keeps must give the namespace all
         // of them give: keep the clean siblings, and if that is not enough, every one.
         let mut siblings = Vec::new();
+        let mut whole_file = false;
         for (&top, (_, inner, _)) in &mutual_map {
             let Some(sub_map) = mutual_decls_by_top.get(&top) else {
                 continue;
@@ -7469,24 +7692,56 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             } else if kept_with(&|_| true) == full {
                 siblings.extend(sub_map.values().copied().filter(|&n| !needed[n]));
             } else {
-                return DeclCone::whole_file(src);
+                whole_file = true;
+                break;
             }
         }
-        // A written `open` of a namespace only declarations make needs one of them. Keep the
-        // first whose cone holds no `sorry`, the type of that name first; with none, keep
-        // nothing: the namespace may come from an import, and if it does not, Lean rejects
-        // the cone.
-        let namespace_makers_kept: Vec<usize> = namespace_needs
-            .iter()
-            .filter(|need| {
-                need.at <= max_top_idx
-                    && need
-                        .owners
-                        .as_ref()
-                        .is_none_or(|owners| owners.clone().any(|i| needed[i]))
-                    && !need.makers.iter().any(|&i| needed[i])
-            })
-            .filter_map(|need| {
+        if whole_file {
+            // A maker that would make the cone the whole file is passed over.
+            let Some((_, before, kept_len)) = trial.take() else {
+                return DeclCone::whole_file(src);
+            };
+            needed = before;
+            field_kept.truncate(kept_len);
+            continue;
+        }
+        let more = [attachments, exported, siblings].concat();
+        if !more.is_empty() {
+            grew = true;
+            for (idx, seen) in closure(more).into_iter().enumerate() {
+                needed[idx] |= seen;
+            }
+        }
+        if grew {
+            continue;
+        }
+        // The cone grew as far as it does: settle the maker being tried, then start the next.
+        if let Some((n_idx, before, kept_len)) = trial.take() {
+            let adds_rejected = needed
+                .iter()
+                .zip(&before)
+                .enumerate()
+                .any(|(i, (&now, &was))| now && !was && nodes[i].dirty);
+            if adds_rejected {
+                needed = before;
+                field_kept.truncate(kept_len);
+            } else {
+                settled[n_idx] = true;
+            }
+        }
+        let mut next = None;
+        for (n_idx, need) in namespace_needs.iter().enumerate() {
+            if settled[n_idx] || !need_active(need, &needed) {
+                continue;
+            }
+            let tries = namespace_tries
+                .entry(need.namespaces.as_slice())
+                .or_default();
+            let maker = if need.makers.iter().any(|&i| needed[i])
+                || *tries >= CONE_NAMESPACE_MAKER_TRIALS
+            {
+                None
+            } else {
                 let is_type = |i: usize| {
                     nodes[i]
                         .names
@@ -7498,23 +7753,28 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                     .filter(|&&i| is_type(i))
                     .chain(need.makers.iter().filter(|&&i| !is_type(i)))
                     .copied()
-                    .find(|&i| {
-                        closure(vec![i])
-                            .iter()
-                            .enumerate()
-                            .all(|(j, &seen)| !seen || !nodes[j].dirty)
-                    })
-            })
-            .collect();
-        let more = [attachments, exported, siblings, namespace_makers_kept].concat();
-        if !more.is_empty() {
-            grew = true;
-            for (idx, seen) in closure(more).into_iter().enumerate() {
-                needed[idx] |= seen;
+                    .find(|&i| !tried[i] && !reaches_dirty[i])
+            };
+            match maker {
+                Some(maker) => {
+                    *tries += 1;
+                    next = Some((n_idx, maker));
+                    break;
+                }
+                None => settled[n_idx] = true,
             }
         }
-        if !grew {
+        let Some((n_idx, maker)) = next else {
             break;
+        };
+        tried[maker] = true;
+        #[cfg(test)]
+        {
+            namespace_trials += 1;
+        }
+        trial = Some((n_idx, needed.clone(), field_kept.len()));
+        for (idx, seen) in closure(vec![maker]).into_iter().enumerate() {
+            needed[idx] |= seen;
         }
     }
     for (idx, node) in nodes.iter().enumerate() {
@@ -7635,6 +7895,8 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         lines: out.lines,
         dropped,
         field_note,
+        #[cfg(test)]
+        namespace_trials,
     }
 }
 
