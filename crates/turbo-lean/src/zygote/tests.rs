@@ -3422,6 +3422,59 @@ use super::*;
     }
 
     #[test]
+    fn test_closure_bind_failure_names_module_and_retries_changed_once() {
+        // #711: the bind error names the cause instead of "mutation or incomplete closure".
+        let tmp_dir =
+            std::env::temp_dir().join(format!("turbo_zygote_bind_detail_{}", next_tmp_id()));
+        fs::create_dir_all(tmp_dir.join("Foo")).unwrap();
+        let olean = tmp_dir.join("Foo/Bar.olean");
+        fs::write(&olean, b"bind-detail-olean-v1").unwrap();
+        let lp = tmp_dir.to_string_lossy().to_string();
+        let changed = || {
+            let mut snap = ClosureSnapshot::take("", &lp, None);
+            snap.complete = true;
+            let entry = Some((olean.clone(), digest_olean_path_entry(&olean)));
+            snap.entries.insert("Foo.Bar".into(), entry);
+            snap
+        };
+        let snap = changed();
+        fs::write(&olean, b"bind-detail-olean-v2-longer").unwrap();
+        assert_eq!(snap.binding(), ClosureBinding::Changed);
+        let detail = snap.bind_failure_detail(ClosureBinding::Changed);
+        assert!(detail.contains("`Foo.Bar`") && detail.contains("Bar.olean"), "{detail}");
+        let stats = detail.contains("expected stat Some(") && detail.contains("actual stat Some(");
+        assert!(stats, "{detail}");
+        assert!(detail.contains("size: 20") && detail.contains("size: 27"), "{detail}");
+
+        // `Changed` is retried exactly once, then fails closed with the detail.
+        let mut attempts = 0;
+        let err = super::audit::bind_audit_closure(|| {
+            attempts += 1;
+            let snap = changed();
+            fs::write(&olean, format!("bind-detail-olean-v{}", attempts + 2)).unwrap();
+            snap
+        })
+        .err()
+        .expect("a changed closure must not bind");
+        assert_eq!(attempts, 2);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("after 2 attempt(s): module `Foo.Bar` changed"), "{msg}");
+
+        // An unresolvable module is reported by name and never retried.
+        let mut attempts = 0;
+        let err = super::audit::bind_audit_closure(|| {
+            attempts += 1;
+            ClosureSnapshot::take("Missing.Mod", &lp, None)
+        })
+        .err()
+        .expect("an incomplete closure must not bind");
+        assert_eq!(attempts, 1);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("no `.olean` found for [\"Missing.Mod\"]"), "{msg}");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_coarse_timestamp_granularity_same_length_rewrite_rehashes() {
         let tmp_dir = std::env::temp_dir().join(format!("turbo_zygote_coarse_{}", next_tmp_id()));
         fs::create_dir_all(tmp_dir.join("Foo")).unwrap();
