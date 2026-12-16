@@ -56,7 +56,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use db::TurboStore;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -220,6 +220,9 @@ enum Commands {
         /// Compute backend (`cpu` or `auto`)
         #[arg(long, default_value = "cpu")]
         backend: String,
+        /// Lean project root; a relative `FILE` is resolved against it (like `check`)
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
     },
     /// Show live machine-wide CAS, SQLite WAL, and Singleflight status
     Status,
@@ -494,6 +497,9 @@ enum Commands {
         /// (defaults to `<project_root>/TRUSTED.md` when present)
         #[arg(long)]
         trusted_manifest: Option<PathBuf>,
+        /// Lean project root; relative `FILES` are resolved against it (like `check`)
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
     },
     #[command(
         about = "Source-level human spec card: contract surface, syntactic refs, hygiene, and audit witnesses"
@@ -553,12 +559,13 @@ enum Commands {
         /// Agent to configure (`auto` = every detected agent; `all` = try all three)
         #[arg(long, value_enum, default_value = "auto")]
         agent: onboarding::AgentChoice,
-        /// `user` registers once for every project; `project` writes `.mcp.json` (Claude Code only) in the project root of `--project-dir`
-        #[arg(long, value_enum, default_value = "user")]
-        scope: onboarding::Scope,
-        /// Project directory for `--scope project`
-        #[arg(long, default_value = ".")]
-        project_dir: PathBuf,
+        /// `user` registers once for every project; `project` writes `.mcp.json`, `opencode.json` and
+        /// `.codex/config.toml` in the project root (default: `project` with `--project-dir`, else `user`)
+        #[arg(long, value_enum)]
+        scope: Option<onboarding::Scope>,
+        /// Project directory (defaults to the current one); implies `--scope project`
+        #[arg(long)]
+        project_dir: Option<PathBuf>,
         /// Show what would change without writing anything
         #[arg(long)]
         dry_run: bool,
@@ -660,7 +667,11 @@ fn main() -> Result<()> {
             scope,
             project_dir,
             dry_run,
-        } => return onboarding::run_setup(*agent, *scope, project_dir, *dry_run, cli.json),
+        } => {
+            let scope = onboarding::effective_scope(*scope, project_dir.as_deref());
+            let dir = project_dir.as_deref().unwrap_or(Path::new("."));
+            return onboarding::run_setup(*agent, scope, dir, *dry_run, cli.json);
+        }
         Commands::Doctor { project_dir } => return onboarding::run_doctor(project_dir, cli.json),
         _ => {}
     }
@@ -845,6 +856,14 @@ mod invocation_receipt_tests {
     }
 }
 
+/// `file` under `--project-dir` when relative and present there, as `check` resolves it.
+fn under_project_dir(project_dir: Option<&Path>, file: &Path) -> PathBuf {
+    match project_dir {
+        Some(dir) if file.is_relative() && dir.join(file).exists() => dir.join(file),
+        _ => file.to_path_buf(),
+    }
+}
+
 #[cfg(test)]
 mod global_cli_flag_tests {
     use super::*;
@@ -887,6 +906,35 @@ mod global_cli_flag_tests {
             Some(v) => std::env::set_var(env, v),
             None => std::env::remove_var(env),
         }
+    }
+
+    #[test]
+    fn project_dir_is_accepted_by_fast_check_audit_spec_and_setup() {
+        let parse = |args: &str| Cli::try_parse_from(args.split(' ')).unwrap().command;
+        let cmd = parse("turbo-lean fast-check A.lean --decl t --project-dir /p");
+        assert!(matches!(cmd, Commands::FastCheck { project_dir: Some(p), .. } if p == Path::new("/p")));
+        let cmd = parse("turbo-lean audit-spec A.lean B.lean --project-dir .");
+        assert!(matches!(cmd, Commands::AuditSpec { files, project_dir: Some(_), .. } if files.len() == 2));
+        let scope = |args: &str| match parse(args) {
+            Commands::Setup { scope, project_dir, .. } => {
+                onboarding::effective_scope(scope, project_dir.as_deref())
+            }
+            _ => unreachable!(),
+        };
+        use onboarding::Scope::{Project, User};
+        assert_eq!(scope("turbo-lean setup"), User);
+        assert_eq!(scope("turbo-lean setup --project-dir ."), Project);
+        assert_eq!(scope("turbo-lean setup --scope project"), Project);
+        assert_eq!(scope("turbo-lean setup --scope user --project-dir ."), User);
+        // Relative files resolve under --project-dir when they exist there; otherwise unchanged.
+        let dir = std::env::temp_dir().join(format!("tl_under_dir_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Sub")).unwrap();
+        std::fs::write(dir.join("Sub/A.lean"), "").unwrap();
+        let under = |dir: Option<&Path>, f: &str| under_project_dir(dir, Path::new(f));
+        assert_eq!(under(Some(&dir), "Sub/A.lean"), dir.join("Sub/A.lean"));
+        assert_eq!(under(Some(&dir), "Missing.lean"), Path::new("Missing.lean"));
+        assert_eq!(under(Some(&dir), "/abs/X.lean"), Path::new("/abs/X.lean"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -1537,10 +1585,15 @@ fn run(cli: Cli) -> Result<()> {
         kernel,
         proved_runs,
         ref trusted_manifest,
+        ref project_dir,
     } = cli.command
     {
+        let files: Vec<PathBuf> = files
+            .iter()
+            .map(|f| under_project_dir(project_dir.as_deref(), f))
+            .collect();
         return fast_check::run_audit_spec_command_with_proved_runs(
-            files,
+            &files,
             decl.as_deref(),
             cli.json,
             policy.as_deref(),
@@ -2210,7 +2263,9 @@ fn run(cli: Cli) -> Result<()> {
             file,
             decl,
             backend,
+            project_dir,
         } => {
+            let file = under_project_dir(project_dir.as_deref(), &file);
             if !matches!(backend.trim().to_ascii_lowercase().as_str(), "cpu" | "auto") {
                 anyhow::bail!(
                     "Unsupported fast-check backend `{backend}` (only local multi-core `cpu` / `auto` is supported)"
@@ -2475,6 +2530,7 @@ fn run(cli: Cli) -> Result<()> {
             kernel,
             proved_runs,
             trusted_manifest,
+            ..
         } => fast_check::run_audit_spec_command_with_proved_runs(
             &files,
             decl.as_deref(),

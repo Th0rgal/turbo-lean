@@ -57,6 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/Th0rgal/turbo-lean/main/install.sh 
 # Require signed build provenance (`gh attestation verify`) from a reviewed checkout:
 #   TURBO_LEAN_REQUIRE_ATTESTATION=1 sh ./install.sh
 turbo-lean setup     # register the `turbo-lean mcp` server with detected coding agents
+# (or `turbo-lean setup --scope project` to write only project files, then restart the agent)
 turbo-lean doctor    # check toolchain, git >= 2.46, bwrap, MCP handshake and registration
 ```
 
