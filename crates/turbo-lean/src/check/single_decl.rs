@@ -2308,6 +2308,21 @@ end Good
                 "class C :=\n  val : Nat\ninstance : C := ⟨sorry⟩\ndef val : Nat := 0\nnamespace C\ntheorem target : True := by\n  have := val\n  trivial\nend C\n",
                 "C.target",
             ),
+            // `open List` opens the imported root `List` as well as `Outer.List`, and inside
+            // `String`, `open Pos` is the imported `String.Pos`; without `List.y.bar` or
+            // `String.Pos.y.bar`, `y.bar` is field notation on the root `y`.
+            (
+                "structure W where\n  n : Nat\ntheorem W.bar (_ : W) : True := trivial\ndef y : W := ⟨0⟩\nnamespace Outer.List\ntheorem other : True := trivial\nend Outer.List\nopen Outer\nopen List\ndef List.y : Nat := 0\ntheorem List.y.bar : True := sorry\ntheorem target : True := y.bar\n",
+                "target",
+            ),
+            (
+                "namespace Pos\ntheorem other : True := trivial\nend Pos\nstructure W where\n  n : Nat\ntheorem W.bar (_ : W) : True := trivial\ndef y : W := ⟨0⟩\nnamespace String\nopen Pos\ndef Pos.y : Nat := 0\ntheorem Pos.y.bar : True := sorry\ntheorem target : True := y.bar\nend String\n",
+                "String.target",
+            ),
+            (
+                "structure W where\n  n : Nat\ntheorem W.bar (_ : W) : True := trivial\ndef y : W := ⟨0⟩\nopen Std\nopen Format\ndef Std.Format.y : Nat := 0\ntheorem Std.Format.y.bar : True := sorry\ntheorem target : True := y.bar\n",
+                "target",
+            ),
         ];
         // Every case runs, and the test reports each one that fails.
         let mut failures = Vec::new();
@@ -3074,6 +3089,50 @@ theorem good : True := by
             bound.iter().any(|n| n == "x") && !bound.iter().any(|n| n == "g"),
             "{bound:?}"
         );
+    }
+
+    #[test]
+    fn test_cone_reads_open_scopes_like_lean() {
+        let cone_of = |src: &str, decl: &str| {
+            let split = split_lean_source(src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, decl)
+                .unwrap()
+                .unwrap_or_else(|| panic!("no shard for {decl}"));
+            build_decl_cone(src, &split.shards[idx]).source
+        };
+        // In each, the target's `y.bar` (or `x.foo`, `helper`) is a sorry'd declaration Lean
+        // reaches through an `open` or a namespace, which the cone has to keep; without it the
+        // reference falls back to field notation on the root constant, or the root namesake.
+        let fallback = "structure W where\n  n : Nat\ntheorem W.bar (w : W) : True := trivial\ndef y : W := ⟨0⟩\n";
+        for (src, decl, kept) in [
+            // `open List` opens the imported root `List` as well as `Outer.List`.
+            (
+                format!("{fallback}namespace Outer.List\ntheorem other : True := trivial\nend Outer.List\nopen Outer\nopen List\ndef List.y : Nat := 0\ntheorem List.y.bar : True := sorry\ntheorem target : True := y.bar\n"),
+                "target",
+                "theorem List.y.bar : True := sorry",
+            ),
+            // Inside `String`, `open Pos` is the imported `String.Pos`, not the root `Pos`.
+            (
+                format!("namespace Pos\ntheorem other : True := trivial\nend Pos\n{fallback}namespace String\nopen Pos\ndef Pos.y : Nat := 0\ntheorem Pos.y.bar : True := sorry\ntheorem target : True := y.bar\nend String\n"),
+                "String.target",
+                "theorem Pos.y.bar : True := sorry",
+            ),
+            // Inside `Outer`, which has no `Op`, `open Op` is the root `Op`; after the imported
+            // `Std` is opened, `open Format` is the imported `Std.Format`.
+            (
+                format!("namespace Op\ndef y : Nat := 0\ntheorem y.bar : True := sorry\nend Op\n{fallback}namespace Outer\nopen Op\ntheorem target : True := y.bar\nend Outer\n"),
+                "Outer.target",
+                "theorem y.bar : True := sorry",
+            ),
+            (
+                format!("{fallback}open Std\nopen Format\ndef Std.Format.y : Nat := 0\ntheorem Std.Format.y.bar : True := sorry\ntheorem target : True := y.bar\n"),
+                "target",
+                "theorem Std.Format.y.bar : True := sorry",
+            ),
+        ] {
+            let cone = cone_of(&src, decl);
+            assert!(cone.contains(kept), "{decl} keeps `{kept}`:\n{src}---\n{cone}");
+        }
     }
 
     #[test]
@@ -5817,9 +5876,12 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
     let mut command_refs: Vec<(ConeScope, Vec<String>)> = Vec::new();
     let mut target_node_idx: Option<usize> = None;
     let mut target_top_idx: Option<usize> = None;
-    // Lean's `resolveNamespace`: `name` in the innermost enclosing namespace where it names a
-    // namespace, and under each `open`ed namespace where it names one; else at the root, which
-    // may be an imported namespace. `_root_.` names the root.
+    // Lean's `resolveNamespace`: `name` in the innermost enclosing namespace (the root last)
+    // where it names a namespace, and under each `open`ed namespace where it names one. A
+    // namespace that exists only in imports is unknown here, so every candidate that may be
+    // one counts: each enclosing level from the innermost out, up to the first the file makes
+    // a namespace, and each `open`ed one. Opening more namespaces than Lean does only keeps
+    // more declarations. `_root_.` names the root.
     let resolve_namespace = |name: &str,
                              stack: &[splitter::ScopeFrame],
                              namespaces: &HashSet<String>,
@@ -5828,7 +5890,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             return vec![splitter::canonicalize_lean_name(rooted)];
         }
         let name = splitter::canonicalize_lean_name(name);
-        let mut found = Vec::new();
+        let mut found: Vec<String> = Vec::new();
         let namespace = splitter::qualified_decl_name("", stack);
         let mut prefix = namespace.as_str();
         loop {
@@ -5837,11 +5899,11 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             } else {
                 format!("{prefix}.{name}")
             };
-            if namespaces.contains(&candidate) {
+            let known = namespaces.contains(&candidate);
+            if !found.contains(&candidate) {
                 found.push(candidate);
-                break;
             }
-            if prefix.is_empty() {
+            if known || prefix.is_empty() {
                 break;
             }
             prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
@@ -5849,16 +5911,10 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
         for (_, open) in opens {
             if let ConeOpen::Namespace { prefix, hiding } = open {
                 let candidate = format!("{prefix}{name}");
-                if hiding.is_empty()
-                    && namespaces.contains(&candidate)
-                    && !found.contains(&candidate)
-                {
+                if hiding.is_empty() && !found.contains(&candidate) {
                     found.push(candidate);
                 }
             }
-        }
-        if found.is_empty() {
-            found.push(name);
         }
         found
     };
