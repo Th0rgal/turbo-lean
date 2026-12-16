@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::db::{self, SingleflightOutcome, TurboStore};
@@ -2354,6 +2355,11 @@ end Good
                 "theorem ux : True := trivial\nnamespace Sc\ntheorem ux : True := sorry\nend Sc\nopen scoped Sc\ntheorem good : True := ux\n",
                 "good",
             ),
+            // `h` from `by_cases` is a local, so `h.my_trans` is field notation on `a ≤ b`.
+            (
+                "theorem LE.le.my_trans {a b c : Nat} (h₁ : a ≤ b) (h₂ : b ≤ c) : a ≤ c :=\n  Nat.le_trans h₁ h₂\ntheorem good (a b : Nat) (hab : a ≤ b) : a ≤ b := by\n  by_cases h : a ≤ b\n  · exact h.my_trans (Nat.le_refl b)\n  · exact absurd hab h\n",
+                "good",
+            ),
             // `open Nat` does not reach `Draft.helper`; `hiding ux` hides `Op.ux`, which the
             // `open` still needs; the root `A.b` is final for a dotted name.
             (
@@ -2559,6 +2565,18 @@ theorem good : True := by
             cone_source_positions("A/B.lean:", &lines, "A/B.lean"),
             "A/B.lean:"
         );
+        // Zygote messages are mapped before the placeholder becomes a name with a space in it.
+        assert_eq!(
+            cone_zygote_errors("<zygote-decl>:3:7: error: x", &lines, "/w/Jo Smith/A.lean"),
+            "/w/Jo Smith/A.lean:9:7: error: x"
+        );
+        // A remote failure carries them in the server's JSON body.
+        let remote = "HTTP request POST http://h/check-shard failed (HTTP 500): {\"error\":\"Remote shard verification failed for `target`:\\n<zygote-decl>:3:7: error: x\",\"status\":\"error\"}";
+        let mapped = cone_remote_error(remote, &lines, "A/B.lean");
+        assert!(
+            mapped.starts_with("HTTP request POST") && mapped.contains("A/B.lean:9:7: error: x"),
+            "{mapped}"
+        );
         // The cone's hygiene report names the source line too: `helper` is line 1 of the cone.
         let src = "theorem unrelated : True := trivial\n\ntheorem helper : True := sorry\n\ntheorem target : True := helper\n";
         let split = split_lean_source(src, &[]);
@@ -2573,52 +2591,57 @@ theorem good : True := by
     }
 
     #[test]
-    fn test_cone_failure_names_dropped_declaration() -> Result<()> {
+    fn test_cone_handles_commands_that_are_no_declaration() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let scratch =
-            PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_dropped")?;
+            PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_commands")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
             "leanprover/lean4:v4.36.0\n",
         )?;
-        // The cone keeps the `#check`, which is no declaration, and drops `Op.ux`, which the
-        // target does not use, so its shard fails although Lean accepts the file.
-        let src = "namespace Op
-
-theorem ux : True := trivial
-
-#check ux
-
-theorem target : True := trivial
-
-end Op
-";
-        let file = scratch.path.join("Check.lean");
-        fs::write(&file, src)?;
-        let output = Command::new("lean")
-            .arg("Check.lean")
-            .current_dir(&scratch.path)
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
         let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
-        let error = crate::check::evaluate_check_command_value(
-            &mut store,
-            file,
-            Some("Op.target".into()),
-            scratch.path.clone(),
-        )
-        .expect_err("the cone drops `Op.ux`");
-        assert!(
-            format!("{error:#}").contains("Shard reconstruction dropped `Op.ux`"),
-            "{error:#}"
-        );
+        // The cone leaves out the `#check`, which nothing depends on, with the `Op.ux` it
+        // names; it keeps the `variable` of a closed section with the `MyType` it names,
+        // which Lean needs with `autoImplicit` off.
+        for (name, src, decl) in [
+            (
+                "Check.lean",
+                "namespace Op\n\ntheorem ux : True := trivial\n\n#check ux\n\ntheorem target : True := trivial\n\nend Op\n",
+                "Op.target",
+            ),
+            (
+                "Variable.lean",
+                "set_option autoImplicit false\n\ndef MyType : Type := Nat\n\nsection\nvariable (x : MyType)\nend\n\ntheorem target : True := trivial\n",
+                "target",
+            ),
+        ] {
+            let file = scratch.path.join(name);
+            fs::write(&file, src)?;
+            let output = Command::new("lean")
+                .arg(name)
+                .current_dir(&scratch.path)
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let split = split_lean_source(src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, decl)?
+                .with_context(|| format!("no shard for {decl}"))?;
+            let cone = build_decl_cone(src, &split.shards[idx]);
+            assert!(!cone.source.contains("#check"), "{}", cone.source);
+            let result = crate::check::evaluate_check_command_value(
+                &mut store,
+                file,
+                Some(decl.into()),
+                scratch.path.clone(),
+            )?;
+            assert_eq!(result["status"], "theorem_verified", "{name}: {result}");
+        }
         scratch.remove()?;
         Ok(())
     }
@@ -2775,6 +2798,23 @@ end Op
                 "{introducer}: {bound:?}"
             );
         }
+        // Tactics that introduce locals.
+        for (line, names) in [
+            ("by_cases h : a ≤ b", &["h"][..]),
+            ("by_contra h", &["h"]),
+            ("choose g hg using hex", &["g", "hg"]),
+            ("set y := f a with hy", &["y", "hy"]),
+            ("generalize hx : f a = x", &["hx", "x"]),
+            ("wlog h : a ≤ b", &["h"]),
+            ("suffices h : a ≤ b by exact h", &["h"]),
+            ("cases h : f a", &["h"]),
+        ] {
+            let bound = binders(&format!("theorem target : True := by\n  {line}\n  trivial"));
+            assert!(
+                names.iter().all(|name| bound.iter().any(|n| n == name)),
+                "{line}: {bound:?}"
+            );
+        }
         // A type after `:` binds nothing, and the body after `↦` binds nothing.
         let bound = binders("theorem target : True := by\n  have h : g = g := rfl\n  exact h.foo");
         assert!(
@@ -2785,6 +2825,35 @@ end Op
         assert!(
             bound.iter().any(|n| n == "a") && !bound.iter().any(|n| n == "g"),
             "{bound:?}"
+        );
+    }
+
+    #[test]
+    fn test_cone_shares_the_scope_of_explicit_opens() {
+        // Each alias of `open Op (a b)` resolves where the `open` is, so its scope holds every
+        // `open` before it. Copied, 40 such commands would give 3^40 nested entries per
+        // declaration; shared, the cone builds at once.
+        let mut src = String::from(
+            "namespace Op\ntheorem a : True := trivial\ntheorem b : True := trivial\nend Op\n",
+        );
+        for _ in 0..40 {
+            src.push_str("open Op (a b)\n");
+        }
+        for i in 0..100 {
+            src.push_str(&format!("theorem t{i} : True := a\n"));
+        }
+        src.push_str("theorem target : True := b\n");
+        let split = split_lean_source(&src, &[]);
+        let idx = splitter::find_decl_shard_index(&split.shards, "target")
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        let cone = build_decl_cone(&src, &split.shards[idx]);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        assert!(
+            cone.source.contains("theorem b : True := trivial") && !cone.source.contains("t0"),
+            "{}",
+            cone.source
         );
     }
 
@@ -2934,7 +3003,7 @@ end Op
         let in_scope = |namespace: &str, opens: Vec<ConeOpen>| ConeScope {
             at: 9,
             prefixes: cone_scope_prefixes(namespace, &[]),
-            opens,
+            opens: Rc::new(opens),
         };
         let indices = |found: Vec<(usize, String)>| -> Vec<usize> {
             found.into_iter().map(|(i, _)| i).collect()
@@ -4065,6 +4134,20 @@ fn cone_command_header(text: &str) -> &str {
         .unwrap_or(text)
 }
 
+/// A command that only reports on the environment (`#check`, `#print`, ...): no declaration
+/// depends on it, so the cone leaves it out instead of keeping what it names.
+fn cone_query_command(text: &str) -> bool {
+    let word = text
+        .trim_start()
+        .split(|c: char| c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    matches!(
+        word,
+        "#check" | "#check_failure" | "#print" | "#reduce" | "#synth" | "#eval"
+    )
+}
+
 /// The names a declaration references, and the names it binds as locals.
 fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
     let masked = splitter::mask_lean_lexemes(text, true);
@@ -4232,6 +4315,14 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
                 | "case"
                 | "let"
                 | "have"
+                | "by_cases"
+                | "by_contra"
+                | "choose"
+                | "set"
+                | "generalize"
+                | "wlog"
+                | "suffices"
+                | "cases"
                 | "∀"
                 | "∃"
                 | "λ"
@@ -4243,9 +4334,12 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         // Binder notation reads the names of every group up to its `,`, `=>` or `↦`, skipping
-        // each group's type (`fun (a b : T) ⟨c, d⟩ =>`). The other forms (`let ⟨a, b⟩ :=`,
-        // `have h :`, `intro a b`) stop at their first `:`.
+        // each group's type (`fun (a b : T) ⟨c, d⟩ =>`). `generalize h : e = x` binds after its
+        // `:` too, so it reads the whole line. The other forms (`let ⟨a, b⟩ :=`, `have h :`,
+        // `by_cases h :`, `intro a b`) stop at their first `:`. Reading too many names as
+        // locals only keeps more declarations.
         let binder_notation = matches!(token, "∀" | "∃" | "λ" | "fun" | "∑" | "∏");
+        let whole_line = token == "generalize";
         let depth = tokens[idx].3;
         let mut angle = 0usize;
         let mut in_type = false;
@@ -4253,14 +4347,14 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
             if text[start..at].contains('\n')
                 || matches!(next, ":=" | "=>" | "↦" | ";" | "<;>")
                 || (binder_notation && next == "," && next_depth == depth && angle == 0)
-                || (!binder_notation && next == ":")
+                || (!binder_notation && !whole_line && next == ":")
             {
                 break;
             }
             match next {
                 "⟨" => angle += 1,
                 "⟩" => angle = angle.saturating_sub(1),
-                ":" => in_type = true,
+                ":" => in_type = !whole_line,
                 ")" | "]" | "}" | "⦄" => in_type = false,
                 _ if !in_type && is_atomic(next) => bind(next),
                 _ => {}
@@ -4325,12 +4419,13 @@ enum ConeOpen {
 
 /// Where a command resolves names: its top-level position, its namespaces as lookup prefixes
 /// (innermost first, each ending in `.`, then the root `""`), and the `open`s in scope, latest
-/// first.
+/// first. The `open`s are shared, not copied: an alias's scope holds the `open`s before it, so
+/// copies would grow with every `open Ns (a)` in the file.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ConeScope {
     at: usize,
     prefixes: Vec<String>,
-    opens: Vec<ConeOpen>,
+    opens: Rc<Vec<ConeOpen>>,
 }
 
 /// The lookup prefixes of `namespace` followed by the components Lean adds for a dotted
@@ -4443,7 +4538,7 @@ impl ConeNames<'_> {
         }
         found.extend(self.aliased(dep, before, atomic));
         let head = components[..components.len().saturating_sub(1)].join(".");
-        for open in &scope.opens {
+        for open in scope.opens.iter() {
             match open {
                 ConeOpen::Namespace { prefix, hiding } if !hiding.iter().any(|h| h == dep) => {
                     found.extend(self.qualified(&format!("{prefix}{dep}"), before, atomic));
@@ -4887,6 +4982,32 @@ fn cone_source_positions(text: &str, lines: &ConeLines, file_display: &str) -> S
     out
 }
 
+/// Zygote diagnostics, which name the cone `<zygote-decl>` or `<zygote-shard>`, at source lines
+/// and with the file's name. The lines are mapped first: a file name with a space or a bracket in
+/// it cannot be read back out of the message.
+fn cone_zygote_errors(errors: &str, lines: &ConeLines, file_display: &str) -> String {
+    cone_source_positions(errors, lines, file_display)
+        .replace("<zygote-decl>", file_display)
+        .replace("<zygote-shard>", file_display)
+}
+
+/// A remote `check-shard` failure for the cone at source lines. The server returns the zygote's
+/// diagnostics in the `error` field of a JSON body, which may follow a prefix such as the HTTP
+/// status, so the positions are mapped in that field's decoded text.
+fn cone_remote_error(text: &str, lines: &ConeLines, file_display: &str) -> String {
+    let Some(start) = text.find('{') else {
+        return cone_zygote_errors(text, lines, file_display);
+    };
+    let Ok(mut body) = serde_json::from_str::<serde_json::Value>(&text[start..]) else {
+        return cone_zygote_errors(text, lines, file_display);
+    };
+    let Some(error) = body.get("error").and_then(|error| error.as_str()) else {
+        return text.to_string();
+    };
+    body["error"] = cone_zygote_errors(error, lines, file_display).into();
+    format!("{}{}", &text[..start], body)
+}
+
 /// The field names a declaration's references may look up, each with the reference.
 #[derive(Default)]
 struct ConeFieldRefs {
@@ -5167,6 +5288,11 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
     let mut mutual_map: HashMap<usize, (&str, Vec<ConeTopSpan<'_>>, &str)> = HashMap::new();
     let mut scope_stack: Vec<splitter::ScopeFrame> = Vec::new();
     let mut opens: Vec<(usize, ConeOpen)> = Vec::new();
+    // `opens`, latest first, as every scope shares it; rebuilt only when `opens` changes.
+    let mut opens_now: Rc<Vec<ConeOpen>> = Rc::default();
+    let snapshot = |opens: &[(usize, ConeOpen)]| -> Rc<Vec<ConeOpen>> {
+        Rc::new(opens.iter().rev().map(|(_, open)| open.clone()).collect())
+    };
     let mut variables: Vec<(usize, String)> = Vec::new();
     let mut variable_deps: Vec<(usize, Vec<String>)> = Vec::new();
     // `export` commands by position: the namespaces it names, each alias name with the name it
@@ -5179,6 +5305,9 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
     // The declarations an `open ... hiding`, `renaming` or `(...)` names, which Lean requires to
     // exist: where the `open` is, the namespaces, and the names.
     let mut open_names: Vec<(ConeScope, Vec<String>, Vec<String>)> = Vec::new();
+    // What each command that is no declaration names (`variable (x : T)`, `add_decl_doc d`),
+    // where it is; the cone writes such a command, so it needs those declarations.
+    let mut command_refs: Vec<(ConeScope, Vec<String>)> = Vec::new();
     let mut target_node_idx: Option<usize> = None;
     let mut target_top_idx: Option<usize> = None;
     // Lean's `resolveNamespace`: `name` in the innermost enclosing namespace where it names a
@@ -5232,7 +5361,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                               sub_idx: Option<usize>,
                               stack: &[splitter::ScopeFrame],
                               implicit_namespace: &[String],
-                              opens: &[(usize, ConeOpen)],
+                              opens: &Rc<Vec<ConeOpen>>,
                               variables: &[(usize, String)],
                               variable_deps: &[(usize, Vec<String>)],
                               nodes: &mut Vec<DeclNode>,
@@ -5430,7 +5559,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 &splitter::qualified_decl_name("", stack),
                 implicit_namespace,
             ),
-            opens: opens.iter().rev().map(|(_, open)| open.clone()).collect(),
+            opens: Rc::clone(opens),
         };
         let idx = nodes.len();
         if is_target {
@@ -5490,7 +5619,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                     Some(s_idx),
                     &scope_stack,
                     &implicit_namespace,
-                    &opens,
+                    &opens_now,
                     &variables,
                     &variable_deps,
                     &mut nodes,
@@ -5506,7 +5635,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 None,
                 &scope_stack,
                 &cone_decl_implicit_namespace(span.clean_text),
-                &opens,
+                &opens_now,
                 &variables,
                 &variable_deps,
                 &mut nodes,
@@ -5514,27 +5643,32 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 &mut target_top_idx,
             );
             splitter::update_scope_stack_with_idx(&mut scope_stack, span.orig_text, top_idx);
+            let open_count = opens.len();
             opens.retain(|(depth, _)| *depth <= scope_stack.len());
+            if opens.len() != open_count {
+                opens_now = snapshot(&opens);
+            }
             variables.retain(|(depth, _)| *depth <= scope_stack.len());
             variable_deps.retain(|(depth, _)| *depth <= scope_stack.len());
             let command = span.clean_text.trim_start();
+            let mut command_tokens: Option<Vec<String>> = None;
             if command.starts_with("namespace ") {
                 add_namespaces(
                     &format!("{}.", splitter::qualified_decl_name("", &scope_stack)),
                     &mut namespaces,
                 );
             }
-            let scope_here = |opens: &[(usize, ConeOpen)]| ConeScope {
+            let scope_here = |opens: &Rc<Vec<ConeOpen>>| ConeScope {
                 at: top_idx,
                 prefixes: cone_scope_prefixes(
                     &splitter::qualified_decl_name("", &scope_stack),
                     &[],
                 ),
-                opens: opens.iter().rev().map(|(_, open)| open.clone()).collect(),
+                opens: Rc::clone(opens),
             };
             if let Some(rest) = command.strip_prefix("open ") {
                 let depth = scope_stack.len();
-                let scope = scope_here(&opens);
+                let scope = scope_here(&opens_now);
                 let parsed = cone_parse_open(rest, &scope, |name| {
                     resolve_namespace(name, &scope_stack, &namespaces, &opens)
                 });
@@ -5561,6 +5695,7 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                             }
                         }
                         opens.extend(parsed.into_iter().map(|open| (depth, open)));
+                        opens_now = snapshot(&opens);
                     }
                     None => {
                         unreadable_open.get_or_insert(top_idx);
@@ -5576,13 +5711,36 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 for name in names {
                     variables.push((scope_stack.len(), name));
                 }
+                command_tokens = Some(deps.clone());
                 variable_deps.push((scope_stack.len(), deps));
             }
             if let Some(rest) = command.strip_prefix("export ") {
-                let export = cone_parse_export(rest, scope_here(&opens), &scope_stack, |name| {
-                    resolve_namespace(name, &scope_stack, &namespaces, &opens)
-                });
+                let export =
+                    cone_parse_export(rest, scope_here(&opens_now), &scope_stack, |name| {
+                        resolve_namespace(name, &scope_stack, &namespaces, &opens)
+                    });
                 exports.push(export);
+            }
+            let first_word = command.split(char::is_whitespace).next().unwrap_or("");
+            let scope_command = matches!(
+                first_word,
+                "namespace"
+                    | "section"
+                    | "noncomputable"
+                    | "end"
+                    | "open"
+                    | "export"
+                    | "set_option"
+                    | "universe"
+                    | "universes"
+            );
+            if nodes.len() == registered
+                && !scope_command
+                && !cone_query_command(command)
+                && !splitter::audit_hygiene(span.clean_text).has_sorry
+            {
+                let tokens = command_tokens.unwrap_or_else(|| cone_extract_ident_tokens(command));
+                command_refs.push((scope_here(&opens_now), tokens));
             }
         }
         for node in &nodes[registered..] {
@@ -5800,7 +5958,20 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                 .collect::<Vec<_>>()
         })
         .collect();
-    let mut needed = closure([vec![t_node_idx], open_named].concat());
+    // Likewise for every other command it writes that is no declaration, such as a `variable`
+    // whose section closed before the target.
+    let command_named: Vec<usize> = command_refs
+        .iter()
+        .filter(|(scope, _)| scope.at <= max_top_idx)
+        .flat_map(|(scope, tokens)| {
+            tokens
+                .iter()
+                .flat_map(|token| lookup.resolve(scope, scope.at, token))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut needed = closure([vec![t_node_idx], open_named, command_named].concat());
     let mut field_kept = Vec::new();
     // Each pass can keep a declaration whose own references keep more: run them all until none
     // keeps anything new.
@@ -6022,7 +6193,10 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
             }
         } else {
             splitter::update_scope_stack_with_idx(&mut open_scopes, span.orig_text, top_idx);
-            if !splitter::audit_hygiene(span.clean_text).has_sorry && !unused_export(top_idx) {
+            if !splitter::audit_hygiene(span.clean_text).has_sorry
+                && !unused_export(top_idx)
+                && !cone_query_command(span.clean_text)
+            {
                 out.push_span(prev_end_line, span.start_line, span.orig_text);
                 prev_end_line = Some(span.end_line);
             }
@@ -6212,6 +6386,8 @@ pub(super) fn check_single_decl(
     let cone_file_display = file.display().to_string();
     // Shard diagnostics report cone lines; the user reads source lines.
     let at_source_lines = |text: &str| cone_source_positions(text, &cone_lines, &cone_file_display);
+    let zygote_errors = |text: &str| cone_zygote_errors(text, &cone_lines, &cone_file_display);
+    let remote_error = |text: &str| cone_remote_error(text, &cone_lines, &cone_file_display);
     let cone_clean_for_certification =
         splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src))
             .is_clean_for_certification();
@@ -6528,14 +6704,7 @@ pub(super) fn check_single_decl(
             used_sorry |= reply.used_sorry || !reply.sorry_decls.is_empty();
             sorry_decls = reply.sorry_decls;
         } else if reply.crashed || reply.timed_out || reply.import_ok {
-            let orig_display = file.display().to_string();
-            let raw_err = at_source_lines(
-                &reply
-                    .errors
-                    .join("\n")
-                    .replace("<zygote-decl>", &orig_display)
-                    .replace("<zygote-shard>", &orig_display),
-            );
+            let raw_err = zygote_errors(&reply.errors.join("\n"));
             let m_diags = extract_mismatch_diagnostics(&raw_err);
             let m_suffix = format_mismatch_diagnostics_summary(&m_diags);
             let h_fmt = crate::zygote::format_hotspot_diagnostics(
@@ -6904,10 +7073,16 @@ pub(super) fn check_single_decl(
                                         "Remote shard check for `{target_decl}` on {endpoint} missed or mismatched `kernel_type_hash`"
                                     ));
                                 } else {
+                                    // The server's positions are the cone's, which it cannot map.
+                                    let reported = if is_fast {
+                                        rj.to_string()
+                                    } else {
+                                        remote_error(&rj.to_string())
+                                    };
                                     last_err = Some(anyhow::anyhow!(
                                         "Remote shard check failed on {}: {}",
                                         endpoint,
-                                        rj
+                                        reported
                                     ));
                                 }
                             }
@@ -6917,6 +7092,9 @@ pub(super) fn check_single_decl(
                                 ));
                             }
                         }
+                    }
+                    Err(e) if !is_fast => {
+                        last_err = Some(anyhow::anyhow!(remote_error(&format!("{e:#}"))));
                     }
                     Err(e) => {
                         last_err = Some(e);
@@ -7748,11 +7926,7 @@ pub(super) fn check_single_decl(
                 if !verified_via_zygote {
                     if let Some(daemon_err) = last_daemon_verify_err.take() {
                         let orig_display = file.display().to_string();
-                        let raw_err = at_source_lines(
-                            &daemon_err
-                                .replace("<zygote-decl>", &orig_display)
-                                .replace("<zygote-shard>", &orig_display),
-                        );
+                        let raw_err = zygote_errors(&daemon_err);
                         let m_diags = extract_mismatch_diagnostics(&raw_err);
                         let m_suffix = format_mismatch_diagnostics_summary(&m_diags);
                         let h_suffix =
@@ -7827,14 +8001,7 @@ pub(super) fn check_single_decl(
                         )?;
                         apply_zygote_reply!(reply);
                     } else if reply.crashed || reply.timed_out || reply.import_ok {
-                        let orig_display = file.display().to_string();
-                        let raw_err = at_source_lines(
-                            &reply
-                                .errors
-                                .join("\n")
-                                .replace("<zygote-decl>", &orig_display)
-                                .replace("<zygote-shard>", &orig_display),
-                        );
+                        let raw_err = zygote_errors(&reply.errors.join("\n"));
                         let m_diags = extract_mismatch_diagnostics(&raw_err);
                         let m_suffix = format_mismatch_diagnostics_summary(&m_diags);
                         let h_fmt = crate::zygote::format_hotspot_diagnostics(
