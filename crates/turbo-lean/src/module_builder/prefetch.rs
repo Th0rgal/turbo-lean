@@ -3,11 +3,13 @@
 //! The walks (`ensure_project_imports_fresh` with its dependency Lake-trace walk, then
 //! `ensure_imported_oleans_replayed`) visit the closure one module at a time, reading source
 //! analyses and per-file artifact hashes through stat-keyed memos of the current memo window. This
-//! fills those memos first, on worker threads, once the refresh's Lake input check has passed. It
-//! reads each file the way the walks read it, within the trust domain of the call, and drops every
-//! result and error: an entry is used only while a fresh stat still matches, so a rewritten file
-//! is read again, and an unreadable one is left to the walk, which fails as it does today. Each
-//! entry is what the walk would compute from the same bytes, so no freshness decision changes.
+//! fills those memos first, on worker threads, once the refresh's Lake input check has passed, for
+//! the refreshes that ask for it (the check entries, see `lake_build::ImportPrefetch`) whose
+//! targets import anything. It reads each file the way the walks read it, within the trust domain
+//! of the call, and drops every result and error: an entry is used only while a fresh stat still
+//! matches, so a rewritten file is read again, and an unreadable one is left to the walk, which
+//! fails as it does today. Each entry is what the walk would compute from the same bytes, so no
+//! freshness decision changes.
 //!
 //! The `.olean` is read lock-free, as the walks read it for its imports. Its companions are read
 //! only through the walks' own miss path (`resolve_artifact_bundle_hashes`, with its stamp check)
@@ -24,25 +26,40 @@
 //! ever to disagree with the walks' own, the cost would be a flock taken for nothing, or a
 //! companion left cold that the walk then reads under its own locks.
 //!
+//! An `.olean` written inside the stat trust window gets no entry, and neither does a companion
+//! written with it, so a worker reads no companion of one: reading would store nothing, and the
+//! walk reads them as it does without the prefetch. The `.olean` itself is still read, for its
+//! imports.
+//!
 //! A worker that needs the flock takes it itself and hands it to the miss path, so the process-wide
 //! publication mutex the walk takes there is never taken here. The flock alone keeps this
 //! process's publishers out: each takes the package's exclusive flock on its own open of the
 //! package directory before it writes, and `flock(2)` keeps separate opens apart even within one
-//! process. A worker that waits on one package's flock holds nothing another worker or request
-//! waits on. An `.olean` outside a `.lake/build` tree has no package flock, so its companions are
+//! process. An `.olean` outside a `.lake/build` tree has no package flock, so its companions are
 //! left to the walk.
 //!
+//! A best-effort warmer must not hold up a publisher, so a worker never waits on the flock: it
+//! tries it without blocking, and while a publisher holds the package's exclusive flock it leaves
+//! the companions to the walk. And at most one worker of this process holds a package's flock at a
+//! time, for one module's companions: `flock(2)` grants a shared lock while a publisher waits for
+//! the exclusive one, so overlapping shared holds could keep a publisher out for a whole prefetch,
+//! while one hold at a time leaves it a chance at every release, as the walk's own reads, one at a
+//! time under the publication mutex, do. That is no fairness guarantee. A worker waiting for its
+//! turn at a package waits only on another worker reading one module's companions, and holds
+//! nothing anyone waits on.
+//!
 //! A panic in one module is caught on its worker, and leaves no lock poisoned: the memo locks are
-//! held only around map reads and writes, never while bytes are parsed, the visited record shrugs
-//! off poisoning, and the flock is released when its guard drops on the way out. The walk meets the
-//! same file through its own error path. Without the catch, `par_map_indexed` would re-raise the
-//! panic in a check that might never have read that file, and a failed thread spawn, which panics
-//! outside it, is caught once per call.
+//! held only around map reads and writes, never while bytes are parsed, the visited record and the
+//! turn list shrug off poisoning, and the flock and the turn are released when their guards drop on
+//! the way out. The walk meets the same file through its own error path. Without the catch,
+//! `par_map_indexed` would re-raise the panic in a check that might never have read that file. A
+//! thread the OS will not create is no panic: `par_map_indexed` runs those items on the calling
+//! thread, so nothing here depends on unwinding but the catch of a panic.
 
 use super::*;
 use crate::zygote::OleanFileStatSig;
 use std::sync::atomic::AtomicUsize;
-use std::sync::PoisonError;
+use std::sync::{Condvar, PoisonError};
 
 /// What one prefetch did. `workers == 0` means it visited nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -73,8 +90,30 @@ static PREFETCHED: Mutex<Vec<Visited>> = Mutex::new(Vec::new());
 /// Prefetch worker threads leased in this process (see [`lease_prefetch_workers`]).
 static PREFETCH_WORKERS_LEASED: AtomicUsize = AtomicUsize::new(0);
 
+/// Packages whose publication flock a prefetch worker of this process holds or is about to try, at
+/// most one worker per package (see [`FlockTurn`]).
+static FLOCK_TURNS: Mutex<Vec<PackageId>> = Mutex::new(Vec::new());
+
+/// Signalled whenever a worker gives a package's turn back.
+static FLOCK_TURN_FREED: Condvar = Condvar::new();
+
 #[cfg(test)]
 pub(crate) static PREFETCH_PANIC_AT: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+/// Every flock try a worker made: the package root and the module.
+#[cfg(test)]
+pub(crate) static PREFETCH_FLOCK_TRIES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Called with the package root while a worker holds that package's flock, before the companions
+/// are read.
+#[cfg(test)]
+pub(crate) type UnderFlockHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+pub(crate) static PREFETCH_UNDER_FLOCK: Mutex<Option<UnderFlockHook>> = Mutex::new(None);
+
+/// The project roots of every refresh that started a prefetch.
+#[cfg(test)]
+pub(crate) static PREFETCH_REFRESHES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn host_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
@@ -124,13 +163,15 @@ pub(crate) fn lease_prefetch_workers(want: usize) -> PrefetchWorkerLease<'static
 /// The prefetch of an import refresh with `jobs` workers (see [`import_prefetch_workers`]), leased
 /// from the process budget. Its time is the `import_prefetch` phase, and
 /// `TURBO_LEAN_PROFILE_PHASES=1` prints its report. A thread the OS will not create (a pids or
-/// `RLIMIT_NPROC` limit) panics on this thread, outside the per-module catch; the call then stops
-/// and reports nothing, and the refresh, which spawned no thread here before #791, goes on.
+/// `RLIMIT_NPROC` limit) costs only parallelism. A panic outside the per-module catch stops the
+/// call, which then reports nothing, and the refresh goes on.
 pub(crate) fn prefetch_import_closure_for_refresh(
     project_dir: &Path,
     targets: &[PathBuf],
     jobs: Option<usize>,
 ) -> ImportPrefetchReport {
+    #[cfg(test)]
+    PREFETCH_REFRESHES.lock().unwrap_or_else(PoisonError::into_inner).push(project_dir.to_path_buf());
     let started = Instant::now();
     let lease = lease_prefetch_workers(import_prefetch_workers(jobs));
     let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -283,8 +324,10 @@ fn record_visited(window: u64, root: &Path, read: Vec<(String, ReadModule)>) {
 struct Fetched {
     /// Its imports, for the next level.
     imports: Vec<String>,
-    /// The `.olean` read for it (every companion read too, or found with an entry) and that file's
-    /// stat. `None` when no `.olean` was found or one could not be read, so a later call tries again.
+    /// The `.olean` read for it (every companion read too, found with an entry, or left to the walk
+    /// because the `.olean` is inside the stat trust window) and that file's stat. `None` when no
+    /// `.olean` was found or one could not be read, or the companions were not read (a publisher
+    /// held the flock, say), so a later call tries again.
     olean: Option<(PathBuf, OleanFileStatSig)>,
     /// It resolves as a toolchain module, which the walks skip too.
     toolchain: bool,
@@ -318,6 +361,8 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         return fetched;
     }
     let allow_shm = artifact_hash_shm_allowed();
+    // Taken before the read, as `hash_single_artifact_file_cached` takes its store's trust time.
+    let read_at = crate::zygote::wall_clock_ns();
     let Ok(entry) = hash_single_artifact_file_cached(&olean, true, allow_shm) else {
         return fetched;
     };
@@ -325,6 +370,13 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         return fetched;
     };
     fetched.imports.extend(imports.into_iter().map(|i| i.module));
+    // Inside the stat trust window nothing read for this `.olean` is stored, so the companions
+    // are left to the walk (see the module doc). The module counts as read, as it did when its
+    // companions were read for nothing.
+    if !olean_stat_sig_trusted_at(&entry.stat, read_at) {
+        fetched.olean = Some((olean, entry.stat));
+        return fetched;
+    }
     // The companions only through the walks' miss path, under the package's shared flock taken
     // here and not the process-wide mutex (see the module doc).
     let Some(pkg_root) = infer_pkg_root_from_artifact_path(&olean) else {
@@ -335,11 +387,22 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         fetched.olean = Some((olean, entry.stat));
         return fetched;
     }
-    let Ok(flock) = acquire_publish_flock_mode(&pkg_root, false, true) else {
+    // Dropped after the flock (declared before it), so the next worker's try follows the release.
+    let Some(_turn) = FlockTurn::take(&pkg_root) else {
+        return fetched;
+    };
+    #[cfg(test)]
+    PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(PoisonError::into_inner).push((pkg_root.clone(), module.to_string()));
+    // Never waiting: while a publisher holds the flock, the companions are left to the walk.
+    let Ok(Some(flock)) = crate::shm_cache::try_acquire_publish_flock(&pkg_root, false, true) else {
         return fetched;
     };
     #[cfg(test)]
     {
+        let hook = PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(&pkg_root);
+        }
         let at = PREFETCH_PANIC_AT.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if at.is_some_and(|(root, m)| root == cfg.root_pkg.pkg_root && m == module) {
             panic!("injected prefetch panic at `{module}` under its package's flock");
@@ -349,6 +412,52 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         fetched.olean = Some((olean, entry.stat));
     }
     fetched
+}
+
+/// A worker's turn at one package's publication flock: while it lasts, no other prefetch worker of
+/// this process tries that flock. Given back on drop, a panic's unwind included.
+struct FlockTurn(PackageId);
+
+/// The package directory the flock is taken on, as `(st_dev, st_ino)`, so that two spellings of
+/// one directory (a `.lake/packages` link, say) share one turn.
+type PackageId = (u64, u64);
+
+impl FlockTurn {
+    /// Waits until no other worker holds the turn at `pkg_root`, then takes it. A holder gives it
+    /// back after one module's companions, and never waits while holding it. `None` when the
+    /// directory cannot be stat'ed, and then its flock could not be taken either.
+    fn take(pkg_root: &Path) -> Option<Self> {
+        let id = package_id(pkg_root)?;
+        let mut held = FLOCK_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.contains(&id) {
+            held = FLOCK_TURN_FREED.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
+        held.push(id);
+        Some(FlockTurn(id))
+    }
+}
+
+impl Drop for FlockTurn {
+    fn drop(&mut self) {
+        let mut held = FLOCK_TURNS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = held.iter().position(|id| *id == self.0) {
+            held.swap_remove(at);
+        }
+        drop(held);
+        FLOCK_TURN_FREED.notify_all();
+    }
+}
+
+#[cfg(unix)]
+fn package_id(pkg_root: &Path) -> Option<PackageId> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(pkg_root).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// No `flock` here, so one turn for every package.
+#[cfg(not(unix))]
+fn package_id(_pkg_root: &Path) -> Option<PackageId> {
+    Some((0, 0))
 }
 
 /// Whether every file of `specs` has a per-file hash entry for its current stat, looked up as the

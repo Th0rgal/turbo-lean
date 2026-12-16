@@ -182,22 +182,51 @@ pub fn acquire_publish_flock(
     exclusive: bool,
     preserve_lake: bool,
 ) -> std::io::Result<PublishFlockGuard> {
-    let directory = flock_file(fs::File::open(pkg_root)?, exclusive, false)?;
+    let guard = publish_flock(pkg_root, exclusive, preserve_lake, false)?;
+    // A blocking `flock_file` returns a guard or an error, never `None`.
+    guard.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+}
+
+/// [`acquire_publish_flock`] without waiting: `Ok(None)`, with nothing held, when another open
+/// holds a conflicting lock on the package directory or on the legacy lock file.
+pub fn try_acquire_publish_flock(
+    pkg_root: &Path,
+    exclusive: bool,
+    preserve_lake: bool,
+) -> std::io::Result<Option<PublishFlockGuard>> {
+    publish_flock(pkg_root, exclusive, preserve_lake, true)
+}
+
+fn publish_flock(
+    pkg_root: &Path,
+    exclusive: bool,
+    preserve_lake: bool,
+    nonblocking: bool,
+) -> std::io::Result<Option<PublishFlockGuard>> {
+    let Some(directory) = flock_file(fs::File::open(pkg_root)?, exclusive, nonblocking)? else {
+        return Ok(None);
+    };
     let lock_path = pkg_root.join(".lake/build/.turbo_publish.lock");
     let legacy = if preserve_lake {
         match fs::File::open(&lock_path) {
-            Ok(file) => flock_file(file, exclusive, false)?,
+            Ok(file) => match flock_file(file, exclusive, nonblocking)? {
+                Some(guard) => Some(guard),
+                None => return Ok(None),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         }
     } else {
-        acquire_flock(&lock_path, exclusive, false)?
+        match acquire_flock(&lock_path, exclusive, nonblocking)? {
+            Some(guard) => Some(guard),
+            None => return Ok(None),
+        }
     };
-    Ok(PublishFlockGuard {
+    Ok(Some(PublishFlockGuard {
         _legacy: legacy,
-        _directory: directory,
+        _directory: Some(directory),
         lock_path,
-    })
+    }))
 }
 
 /// Release the legacy lock before the package directory lock (field drop order).
@@ -3243,6 +3272,47 @@ mod tests {
                 assert_eq!(before, snapshot(&project)?);
             }
         }
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    /// The non-blocking shared take never waits: while another open holds the package directory's
+    /// exclusive flock, or only the legacy lock file's (an older publisher), it returns `None` and
+    /// holds nothing (an exclusive take succeeds right after); free, or beside another shared
+    /// holder, it takes both locks.
+    #[cfg(unix)]
+    #[test]
+    fn try_acquire_publish_flock_never_waits_and_holds_nothing_when_refused() -> anyhow::Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_pub_try_lock_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".lake/build"))?;
+        let legacy = project.join(".lake/build/.turbo_publish.lock");
+        std::fs::write(&legacy, b"")?;
+        let free = |what: &str| -> anyhow::Result<()> {
+            let dir = super::flock_file(std::fs::File::open(&project)?, true, true)?;
+            let lock = super::flock_file(std::fs::File::open(&legacy)?, true, true)?;
+            anyhow::ensure!(dir.is_some() && lock.is_some(), "a lock is still held after {what}");
+            Ok(())
+        };
+        for held in [project.clone(), legacy.clone()] {
+            let publisher = super::flock_file(std::fs::File::open(&held)?, true, true)?;
+            assert!(publisher.is_some());
+            let started = std::time::Instant::now();
+            let tried = super::try_acquire_publish_flock(&project, false, true)?;
+            assert!(tried.is_none(), "taken while `{}` was held exclusively", held.display());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "it waited");
+            drop(publisher);
+            free(&format!("the refusal on `{}`", held.display()))?;
+        }
+        let reader = super::acquire_publish_flock(&project, false, true)?;
+        let shared = super::try_acquire_publish_flock(&project, false, true)?;
+        assert!(shared.as_ref().is_some_and(|g| g._directory.is_some() && g._legacy.is_some()));
+        drop((reader, shared));
+        free("the shared takes")?;
         std::fs::remove_dir_all(root)?;
         Ok(())
     }

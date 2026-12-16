@@ -1351,6 +1351,40 @@ pub(super) struct DiscoveredRootImportMod {
     pub(super) is_lake_target: bool,
 }
 
+/// The imports the headers of `target_files` name (the refresh's worklist), and each target's
+/// module path under `canon_dir` (its source directory left out), whose artifacts a purge removes.
+/// An unparseable or unreadable header of a target that exists fails closed.
+fn read_target_worklist(canon_dir: &Path, target_files: &[PathBuf]) -> Result<(Vec<String>, Vec<String>)> {
+    let mut worklist: Vec<String> = Vec::new();
+    let mut target_rel_slashes: Vec<String> = Vec::new();
+    for tf in target_files {
+        if tf.try_exists()? || fs::symlink_metadata(tf).is_ok() {
+            let imps = read_header_imports_from_file(tf).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unparseable or unreadable import header in `{}`: fail-closed import freshness gate",
+                    tf.display()
+                )
+            })?;
+            worklist.extend(imps);
+        }
+        if let Ok(rel) = tf.strip_prefix(canon_dir) {
+            let rel_no_ext = rel.with_extension("");
+            let mut comps = rel_no_ext.components();
+            if let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) {
+                if matches!(first, "submission" | "src" | "lean") {
+                    let rest: PathBuf = comps.collect();
+                    if !rest.as_os_str().is_empty() {
+                        target_rel_slashes.push(rest.to_string_lossy().replace('\\', "/"));
+                        continue;
+                    }
+                }
+            }
+            target_rel_slashes.push(rel_no_ext.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok((worklist, target_rel_slashes))
+}
+
 /// Inspect all transitive workspace imports (root package and workspace dependencies) of
 /// `target_files` in `canon_dir`.
 /// If any imported module `<M>` has a stale `.olean` on disk (older than `<M>.lean`,
@@ -1358,30 +1392,47 @@ pub(super) struct DiscoveredRootImportMod {
 /// bring it up to date with Lake when the project has a Lake config (failing if Lake cannot),
 /// or else purge the stale `.olean` artifacts, so `lean` / `ZygoteWorker` never elaborates against a stale `.olean`.
 /// With the worktree opt-out, report stale modules before changing any artifacts or manifests.
+/// Runs no import prefetch: this entry serves trusted `pr-verify` replay, which walks the closure
+/// on the calling thread as before #791. The check entries below ask for the prefetch.
 pub(crate) fn ensure_project_imports_fresh(
     canon_dir: &Path,
     target_files: &[PathBuf],
     rev: Option<&str>,
     build_missing: bool,
 ) -> Result<usize> {
-    ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, false, None)
+    ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, false, ImportPrefetch::Off)
 }
 
-/// `prefetch_jobs` sizes the closure prefetch (#791), run after the Lake input check and before the
-/// csimp and macro-trigger checks, which read what it warms; none when `verify_only`.
+/// Whether an import refresh first warms its import closure on worker threads (#791).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportPrefetch {
+    /// The walks read the closure on the calling thread.
+    Off,
+    /// A prefetch with `--jobs` workers when given, else as `import_prefetch_workers` decides.
+    Workers(Option<usize>),
+}
+
+/// The closure prefetch (#791) runs after the Lake input check and before the csimp and
+/// macro-trigger checks, which read what it warms. It runs only when `prefetch` asks for it, not
+/// when `verify_only`, and not when the targets import nothing.
 pub(super) fn ensure_project_imports_fresh_inner(
     canon_dir: &Path,
     target_files: &[PathBuf],
     rev: Option<&str>,
     build_missing: bool,
     verify_only: bool,
-    prefetch_jobs: Option<usize>,
+    prefetch: ImportPrefetch,
 ) -> Result<usize> {
     // Fail closed immediately if the workspace may declare Lake file inputs (`input_dir` /
     // `input_file`) or has an unparseable manifest/config that fails static resolution.
     let _ = crate::module_builder::try_project_lake_inputs_tag(canon_dir)?;
-    if !verify_only {
-        crate::module_builder::prefetch_import_closure_for_refresh(canon_dir, target_files, prefetch_jobs);
+    // The target headers are read before the preflights, so that a refresh with nothing to walk
+    // starts no prefetch. An unreadable header still fails after the preflights, as before.
+    let targets = read_target_worklist(canon_dir, target_files);
+    if let (false, ImportPrefetch::Workers(jobs), Ok((worklist, _))) = (verify_only, prefetch, &targets) {
+        if !worklist.is_empty() {
+            crate::module_builder::prefetch_import_closure_for_refresh(canon_dir, target_files, jobs);
+        }
     }
 
     // Zero-config `csimp` import policy (`#411`/`#412`, roadmap P9): dependency-package
@@ -1416,33 +1467,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
         Err(_) => (None, true),
     };
 
-    let mut worklist: Vec<String> = Vec::new();
-    let mut target_rel_slashes: Vec<String> = Vec::new();
-    for tf in target_files {
-        if tf.try_exists()? || fs::symlink_metadata(tf).is_ok() {
-            let imps = read_header_imports_from_file(tf).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Unparseable or unreadable import header in `{}`: fail-closed import freshness gate",
-                    tf.display()
-                )
-            })?;
-            worklist.extend(imps);
-        }
-        if let Ok(rel) = tf.strip_prefix(canon_dir) {
-            let rel_no_ext = rel.with_extension("");
-            let mut comps = rel_no_ext.components();
-            if let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) {
-                if matches!(first, "submission" | "src" | "lean") {
-                    let rest: PathBuf = comps.collect();
-                    if !rest.as_os_str().is_empty() {
-                        target_rel_slashes.push(rest.to_string_lossy().replace('\\', "/"));
-                        continue;
-                    }
-                }
-            }
-            target_rel_slashes.push(rel_no_ext.to_string_lossy().replace('\\', "/"));
-        }
-    }
+    let (mut worklist, target_rel_slashes) = targets?;
     if worklist.is_empty() {
         return Ok(0);
     }
@@ -2203,7 +2228,7 @@ pub(super) fn ensure_project_imports_fresh_inner(
                 crate::module_builder::forget_refreshed_dep_module(cfg, m);
             }
         }
-        ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, true, None)?;
+        ensure_project_imports_fresh_inner(canon_dir, target_files, rev, build_missing, true, ImportPrefetch::Off)?;
         if let (Some(cfg), Some(dag)) = (root_cfg.as_ref(), locally_rebuilt.as_ref()) {
             crate::module_builder::record_locally_rebuilt_sources(cfg, dag, &lake_targets)?;
         }
@@ -2250,15 +2275,19 @@ pub(super) fn ensure_project_imports_fresh_inner(
     Ok(stale_mods.len())
 }
 
+/// The check entry: the refresh prefetches its import closure, `jobs` (`--jobs`) sizing it.
 pub(crate) fn ensure_project_imports_fresh_for_check_with_options(
     canon_dir: &Path,
     target_files: &[PathBuf],
     build_missing: bool,
     jobs: Option<usize>,
 ) -> Result<usize> {
-    ensure_project_imports_fresh_inner(canon_dir, target_files, None, build_missing, false, jobs)
+    let prefetch = ImportPrefetch::Workers(jobs);
+    ensure_project_imports_fresh_inner(canon_dir, target_files, None, build_missing, false, prefetch)
 }
 
+/// The check entry without `--jobs` (the agent-step evaluators, fastcheck pair extraction, the
+/// standalone audit): the memory governor sizes the prefetch.
 pub(crate) fn ensure_project_imports_fresh_for_check(
     canon_dir: &Path,
     target_files: &[PathBuf],
