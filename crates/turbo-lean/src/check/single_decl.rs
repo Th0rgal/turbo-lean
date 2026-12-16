@@ -2279,6 +2279,20 @@ end Good
                 "def c : Id Nat := (0 : Nat)\ntheorem Id.succ_ne_zero (n : Id Nat) : Nat.succ n ≠ 0 := sorry\ntheorem target : Nat.succ c ≠ 0 := c.succ_ne_zero\n",
                 "target",
             ),
+            // A local `t` bound on the line after `fun` or `obtain`, or by an unannotated binder,
+            // shadows the global `t`: `t.foo` is `T.foo`, which without it falls back to `S.foo`.
+            (
+                "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := sorry\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\ntheorem target : T → True ∧ True := fun\n  t ↦ ⟨t.foo, S.foo t⟩\n",
+                "target",
+            ),
+            (
+                "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := sorry\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\ntheorem target (p : T × Nat) : True ∧ True := by\n  obtain\n    ⟨t, _⟩ := p\n  exact ⟨t.foo, S.foo t⟩\n",
+                "target",
+            ),
+            (
+                "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := sorry\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\ntheorem target {t} (_ : @Eq T t t) : True ∧ True := ⟨t.foo, S.foo t⟩\n",
+                "target",
+            ),
         ];
         // Every case runs, and the test reports each one that fails.
         let mut failures = Vec::new();
@@ -2409,6 +2423,12 @@ end Good
             ),
             (
                 "structure X where\n  y : Nat\ntheorem X.my_lem (x : X) : x = x := sorry\ndef c : Nat := 0\ntheorem Nat.my_lem (n : Nat) : n = n := rfl\ntheorem target : c = c := c.my_lem\n",
+                "target",
+            ),
+            // A Pi binder `t` in the statement shadows the global `t`: `t.foo` is `T.foo`, and
+            // without it the shard's statement would read `S.foo`.
+            (
+                "structure S where\n  n : Nat\ntheorem S.foo (_ : S) : True := trivial\ndef T := S\ntheorem T.foo (_ : T) : True := trivial\ndef t : T := (⟨0⟩ : S)\ntheorem t.foo : True := trivial\ntheorem target : (t : T) → t.foo = S.foo t := fun _ => rfl\n",
                 "target",
             ),
         ];
@@ -2960,6 +2980,69 @@ theorem good : True := by
         let bound = binders("theorem target : True := (fun a ↦ g a) 0");
         assert!(
             bound.iter().any(|n| n == "a") && !bound.iter().any(|n| n == "g"),
+            "{bound:?}"
+        );
+        // Binders on the lines after their introducer, Pi binders after the signature's `:`,
+        // unannotated binders, `{x // p}`, and `this`.
+        for (text, names) in [
+            (
+                "theorem target : T → True := fun\n  t ↦ t.foo",
+                &["t"][..],
+            ),
+            (
+                "theorem target : T → True := fun\n  t => t.foo",
+                &["t"],
+            ),
+            (
+                "theorem target (p : T × Nat) : True := by\n  obtain\n    ⟨t, _⟩ := p\n  exact t.foo",
+                &["t"],
+            ),
+            (
+                "theorem target (p : T × T) : True := by\n  rintro ⟨a,\n    b⟩\n  exact b.foo",
+                &["a", "b"],
+            ),
+            (
+                "theorem target : ∀\n    t : T, t.foo = t.foo := fun _ => rfl",
+                &["t"],
+            ),
+            (
+                "theorem target : (t : T) → t.foo = t.foo := fun _ => rfl",
+                &["t"],
+            ),
+            (
+                "theorem target : {t : T} → t.foo = t.foo := rfl",
+                &["t"],
+            ),
+            (
+                "theorem target {t} (h : @Eq T t t) : True := t.foo",
+                &["t"],
+            ),
+            (
+                "theorem target (t u) (h : @Eq T t u) : True := t.foo",
+                &["t", "u"],
+            ),
+            (
+                "theorem target (s : {x // x.foo}) : True := trivial",
+                &["x"],
+            ),
+            (
+                "theorem target (h : True) : True := by\n  have : T := t\n  exact this.foo",
+                &["this"],
+            ),
+        ] {
+            let bound = binders(text);
+            assert!(
+                names.iter().all(|name| bound.iter().any(|n| n == name)),
+                "{text}: {bound:?}"
+            );
+        }
+        // An application in parentheses in the body binds nothing, and a tactic's names end
+        // with its line.
+        let bound = binders("theorem target : True := (f x).foo");
+        assert!(!bound.iter().any(|n| n == "f" || n == "x"), "{bound:?}");
+        let bound = binders("theorem target : True := by\n  intro x\n  exact g");
+        assert!(
+            bound.iter().any(|n| n == "x") && !bound.iter().any(|n| n == "g"),
             "{bound:?}"
         );
     }
@@ -4431,14 +4514,16 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
         }
     }
     // The locals, for telling a local from a namespace at the head of a dotted reference: the
-    // bindings above, and the names a tactic or binder notation introduces up to the end of
-    // its line (`intro x`, `obtain ⟨x, y⟩ :=`, `∀ x,`, `| ctor x =>`). Reading too many names
-    // as locals only counts more references as field notation.
+    // bindings above; the names a tactic or binder notation introduces (`intro x`,
+    // `obtain ⟨x, y⟩ :=`, `∀ x,`, `| ctor x =>`), also on the lines after it; the names of
+    // every binder group, Pi binders after the signature's `:` included; and `this`, which
+    // `have :` binds without writing it. Reading too many names as locals only counts more
+    // references as field notation.
     let is_atomic = |name: &str| {
         cone_take_leading_ident(name).is_some_and(|(n, r)| n == name && r.is_empty())
             && splitter::split_lean_name_components(name).len() == 1
     };
-    let mut binders: Vec<String> = Vec::new();
+    let mut binders: Vec<String> = vec!["this".to_string()];
     let mut bind = |name: &str| {
         let name = splitter::canonicalize_lean_name(name);
         if !binders.contains(&name) {
@@ -4447,6 +4532,33 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
     };
     for &(name, ..) in &bindings {
         bind(name);
+    }
+    // A group `(a b : T)`, `{a : T}`, `[inst : C]` or `⦃a : T⦄` anywhere, `{x // p}` and
+    // `{x | p}`, and an unannotated group `(t)` or `{t}` before the top-level `:` or `:=`.
+    for (idx, &(token, start, _, d)) in tokens.iter().enumerate() {
+        if !matches!(token, "(" | "{" | "[" | "⦃") {
+            continue;
+        }
+        let mut end = idx + 1;
+        while tokens
+            .get(end)
+            .is_some_and(|t| t.3 == d + 1 && (t.0 == "_" || is_atomic(t.0)))
+        {
+            end += 1;
+        }
+        let Some(&(after, ..)) = tokens.get(end).filter(|_| end > idx + 1) else {
+            continue;
+        };
+        let annotated = matches!(after, ":" | "|")
+            || (after == "/" && tokens.get(end + 1).is_some_and(|t| t.0 == "/"));
+        let unannotated = matches!(after, ")" | "}" | "]" | "⦄") && start < signature_end;
+        if annotated || unannotated {
+            for &(name, ..) in &tokens[idx + 1..end] {
+                if name != "_" {
+                    bind(name);
+                }
+            }
+        }
     }
     for (idx, &(token, start, _, _)) in tokens.iter().enumerate() {
         if !matches!(
@@ -4476,6 +4588,7 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
                 | "suffices"
                 | "rsuffices"
                 | "cases"
+                | "for"
                 | "if"
                 | "match"
                 | "∀"
@@ -4484,15 +4597,24 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
                 | "fun"
                 | "∑"
                 | "∏"
+                | "Σ"
+                | "Π"
+                | "∫"
+                | "⨆"
+                | "⨅"
+                | "⋃"
+                | "⋂"
                 | "|"
         ) {
             continue;
         }
-        // Binder notation reads the names of every group up to its `,`, `=>` or `↦`, skipping
-        // each group's type (`fun (a b : T) ⟨c, d⟩ =>`). `generalize h : e = x` binds after its
-        // `:` too, so it reads the whole line. The other forms (`let ⟨a, b⟩ :=`, `have h :`,
-        // `by_cases h :`, `intro a b`) stop at their first `:`. Reading too many names as
-        // locals only keeps more declarations.
+        // Binder notation reads the names of every group up to its `,`, `=>` or `↦`, over as
+        // many lines as it takes, skipping each group's type (`fun (a b : T) ⟨c, d⟩ =>`).
+        // `generalize h : e = x` binds after its `:` too. The other forms (`let ⟨a, b⟩ :=`,
+        // `have h :`, `by_cases h :`, `intro a b`) stop at their first `:`, and at the end of
+        // their line unless it ends right after the keyword (`obtain` on a line of its own) or
+        // inside a group (`rintro ⟨a,` then `b⟩`). Reading too many names as locals only keeps
+        // more declarations.
         // `if h : c then` and `match h : e with` bind `h`; `if c then` binds nothing.
         if matches!(token, "if" | "match") {
             if let [(name, ..), (":", ..), ..] = &tokens[idx + 1..] {
@@ -4502,19 +4624,27 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
             }
             continue;
         }
-        let binder_notation = matches!(token, "∀" | "∃" | "λ" | "fun" | "∑" | "∏");
+        let binder_notation = matches!(
+            token,
+            "∀" | "∃" | "λ" | "fun" | "∑" | "∏" | "Σ" | "Π" | "∫" | "⨆" | "⨅" | "⋃" | "⋂"
+        );
         let whole_line = token == "generalize";
         let depth = tokens[idx].3;
         let mut angle = 0usize;
         let mut in_type = false;
-        for &(next, at, _, next_depth) in &tokens[idx + 1..] {
-            if text[start..at].contains('\n')
+        let mut prev_end = start + token.len();
+        let mut on_line = false;
+        for &(next, at, end, next_depth) in &tokens[idx + 1..] {
+            let new_line = text[prev_end..at].contains('\n');
+            if (new_line && !binder_notation && on_line && next_depth <= depth && angle == 0)
                 || matches!(next, ":=" | "=>" | "↦" | ";" | "<;>")
                 || (binder_notation && next == "," && next_depth == depth && angle == 0)
                 || (!binder_notation && !whole_line && next == ":")
             {
                 break;
             }
+            on_line = true;
+            prev_end = end;
             match next {
                 "⟨" => angle += 1,
                 "⟩" => angle = angle.saturating_sub(1),
