@@ -21137,12 +21137,17 @@ end Fixture
     }
 
     /// The test guard clears `TURBO_LEAN_IMPORT_PREFETCH`, so a value exported where the tests run
-    /// cannot turn off the prefetches they count on. Set to `on` in between, which changes nothing
-    /// for a test that reads it without the guard.
+    /// cannot turn off the prefetches they count on. The variable is set while holding the lock the
+    /// guard takes, so no test holding the guard sees it change; between that and the guard it reads
+    /// `on`, which changes nothing for a test that reads it without the guard.
     #[test]
     fn native_build_env_guard_clears_the_prefetch_switch() {
-        drop(native_build_env_guard());
-        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "on");
+        {
+            let _lock = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "on");
+        }
         let _env_guard = native_build_env_guard();
         assert_eq!(std::env::var_os("TURBO_LEAN_IMPORT_PREFETCH"), None);
     }
@@ -21824,7 +21829,7 @@ end Fixture
                 let control = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, None);
                 Ok((control, memo_entries(&fx)))
             })?;
-            assert!(control.workers >= 2 && stored > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4: {control:?}");
+            assert!(control.workers >= 2 && stored > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4 and a 64 GiB budget: {control:?}");
             println!("{PREFETCH_CHILD_PASSED}");
             return Ok(());
         }
@@ -21849,8 +21854,11 @@ end Fixture
         anyhow::ensure!(manifest["packages"].as_array().is_some_and(|p| p.len() == 1), "{manifest}");
         manifest["packages"][0]["configFile"] = serde_json::json!("lakefile.lean");
         fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+        // The memory governor bounds `TURBO_LEAN_JOBS`; a fixed budget keeps the child's worker
+        // count from depending on the host's free memory.
         let envs = [
             ("TURBO_LEAN_JOBS", "4".into()),
+            ("TURBO_LEAN_MAX_MEMORY_MB", "65536".into()),
             ("TURBO_LEAN_NO_WORKTREE_LINK", "1".into()),
             ("TURBO_LEAN_STAGING_DIR", dir.join("shm").into_os_string()),
         ];
@@ -22110,6 +22118,8 @@ end Fixture
             .args(["--exact", "module_builder::tests::import_prefetch_survives_a_failed_thread_spawn", "--nocapture"])
             .env(CHILD, &fx.app)
             .env("TURBO_LEAN_STAGING_DIR", dir.join("shm"))
+            // A fixed budget, so the memory governor cannot take `Some(4)` below two workers.
+            .env("TURBO_LEAN_MAX_MEMORY_MB", "65536")
             .env_remove("TURBO_LEAN_IMPORT_PREFETCH")
             .output()?;
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
