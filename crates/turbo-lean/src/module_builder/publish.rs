@@ -4367,20 +4367,15 @@ pub(super) fn store_module_artifacts_in_cas(
             Ok(items)
         })?
     };
-    match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
-        SingleflightOutcome::Leader(lease) => {
-            let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-            let entries =
-                store.batch_store_immutable_blobs(&blob_items, trust_domain, pin_level)?;
-            if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
-                store.remove_singleflight_done(&lease.action_key);
-                drop(lease);
-                return Err(e);
-            }
-            Ok(entries)
-        }
-        SingleflightOutcome::CacheHit { outputs, .. } => Ok(outputs),
-    }
+    commit_staged_module_cas_entry(
+        store,
+        mod_action_key,
+        toolchain,
+        trust_domain,
+        pin_level,
+        dur_ms,
+        blob_items,
+    )
 }
 
 /// Orchestrate native Lean module compilation across the resolved DAG without invoking `lake build`.
@@ -5090,10 +5085,12 @@ pub(super) fn commit_staged_module_cas_entry(
     blob_items: StagedCasBlobItems,
 ) -> Result<Vec<BlobEntry>> {
     match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
-        SingleflightOutcome::Leader(lease) => {
+        SingleflightOutcome::Leader(mut lease) => {
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-            let entries =
-                store.batch_store_immutable_blobs(&blob_items, trust_domain, pin_level)?;
+            let ingest = (trust_domain == "trusted")
+                .then(|| store.native_ingest_guard())
+                .transpose()?;
+            let entries = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))?;
             if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
                 store.remove_singleflight_done(&lease.action_key);
                 drop(lease);
@@ -6807,9 +6804,8 @@ fn build_project_modules_native_inner(
                                     outputs.iter().filter(|e| e.rel_path == "thm:trace_log")
                                 {
                                     let parsed = store
-                                        .ensure_blob_uncompressed(&entry.blob_hash)
+                                        .read_blob_verified(&entry.blob_hash)
                                         .ok()
-                                        .and_then(|p| fs::read(p).ok())
                                         .filter(|b| {
                                             b.len() as u64 == entry.size_bytes
                                                 && blake3::hash(b).to_hex().as_str()
