@@ -844,6 +844,210 @@ theorem good : Witness.value = 7 := rfl
         Ok(build_cone_scoped_decl_audit_source(src, &split.shards[idx]))
     }
 
+    /// Each case's file must get the given Lean verdict (`true`: an error or `sorryAx` for
+    /// `decl`), and its cone must reject (hygiene, an error or `sorryAx`) exactly when Lean does.
+    /// Each case also runs with an unrelated sorry'd `stray` first, after any imports. The cone's
+    /// hygiene refuses any `sorry`, so where Lean accepts, the cone must leave out `stray` and
+    /// every sorry'd declaration, a dirty namesake included; where Lean rejects, the verdict is
+    /// checked, and the cone as built where the hygiene refuses it. Cases run in parallel, one
+    /// file each.
+    fn assert_cone_agrees_with_lean(name: &str, cases: &[(String, &str, bool)]) -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch = PrivateScratchDir::create(&verified_private_temp_scratch_base()?, name)?;
+        let dir = &scratch.path;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let rejects = |file: String, text: &str, decl: &str| -> Result<bool> {
+            fs::write(dir.join(&file), format!("{text}\n#print axioms {decl}\n"))?;
+            let out = Command::new("lean").arg(&file).current_dir(dir).output()?;
+            Ok(!out.status.success() || String::from_utf8_lossy(&out.stdout).contains("sorryAx"))
+        };
+        let check = |i: usize, (src, decl, lean_rejects): &(String, &str, bool)| -> Result<()> {
+            assert_eq!(
+                rejects(format!("F{i}.lean"), src, decl)?,
+                *lean_rejects,
+                "Lean on {src}"
+            );
+            // `stray` goes after the file's leading `import`s, where Lean takes a command.
+            let header: usize = src
+                .split_inclusive('\n')
+                .take_while(|line| line.trim().is_empty() || line.starts_with("import "))
+                .map(str::len)
+                .sum();
+            let (imports, rest) = src.split_at(header);
+            let stray = format!("{imports}theorem stray : False := sorry\n{rest}");
+            for (j, src) in [src, &stray].into_iter().enumerate() {
+                let split = split_lean_source(src, &[]);
+                let idx =
+                    splitter::find_decl_shard_index(&split.shards, decl)?.context(src.clone())?;
+                let cone = audited_cone_source(src, &split.shards[idx]);
+                let cone_rejects = cone.as_ref().map_or(Ok(true), |cone| {
+                    rejects(format!("C{i}_{j}.lean"), cone, decl)
+                })?;
+                assert_eq!(cone_rejects, *lean_rejects, "{src}\ncone: {cone:?}");
+                // Where the hygiene refuses the cone, the cone as built must still reject: a cone
+                // that keeps a sorry'd declaration but not what makes the target use it would
+                // verify the target, with only that refusal in the way.
+                if *lean_rejects && cone.is_err() {
+                    let raw = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+                    let raw_rejects = rejects(format!("R{i}_{j}.lean"), &raw, decl)?;
+                    assert!(raw_rejects, "built cone verifies: {src}\ncone: {raw}");
+                }
+                if !*lean_rejects {
+                    let cone = cone.as_deref().unwrap_or_default();
+                    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(cone));
+                    let pruned = !cone.contains("theorem stray") && !hygiene.has_sorry;
+                    assert!(pruned, "{src}\ncone: {cone}");
+                }
+            }
+            Ok(())
+        };
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| -> Result<()> {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(case) = cases.get(i) else {
+                                return Ok(());
+                            };
+                            check(i, case)?;
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .try_for_each(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+        })?;
+        scratch.remove()?;
+        Ok(())
+    }
+
+    /// #848 notes, case 1: `open N in` inside a declaration opens `N` for its body, even where
+    /// `first` would skip the branch that fails for want of `N` in the cone.
+    #[test]
+    fn test_cone_in_command_open_joins_lookups() -> Result<()> {
+        let file = |dirty: bool, open_clean: bool, goal: &str, proof: &str| {
+            let dirty = ["trivial", "sorry"][dirty as usize];
+            let open = ["", "open Clean\n"][open_clean as usize];
+            format!(
+                "namespace Clean\ntheorem ux : True := trivial\nend Clean\nnamespace Dirty\n\
+                 theorem ux (b : Bool) : True := {dirty}\nend Dirty\n{open}\
+                 theorem target : {goal} := by\n  {proof}\n"
+            )
+        };
+        let first = "first | open Dirty in exact ux true | exact ux";
+        let bullets = format!("constructor\n  · {first}\n  · exact ux");
+        let qualified = "first | open Dirty in exact ux true | exact Clean.ux";
+        let mut cases = Vec::new();
+        for dirty in [true, false] {
+            cases.push((file(dirty, true, "True", first), "target", dirty));
+            cases.push((file(dirty, true, "True ∧ True", &bullets), "target", dirty));
+            cases.push((file(dirty, false, "True", qualified), "target", dirty));
+            cases.push((
+                file(dirty, true, "True", "open Dirty in exact ux true"),
+                "target",
+                dirty,
+            ));
+        }
+        // `open scoped` adds no names: `ux` stays `Clean.ux`.
+        let scoped = file(true, true, "True", "open scoped Dirty in exact ux");
+        cases.push((scoped, "target", false));
+        // Inside `namespace Outer`, `open Dirty` is `Outer.Dirty`.
+        let outer = format!(
+            "namespace Outer\n{}end Outer\n",
+            file(true, true, "True", first)
+        );
+        cases.push((outer, "Outer.target", true));
+        // Under `open Dirty`, `open Inner` is also `Dirty.Inner`, in one command too, and inside
+        // `open Dirty in`.
+        let nested = |open: &str, proof: &str| {
+            [true, false].map(|dirty| {
+                let src = file(dirty, true, "True", proof);
+                let src = swap(&src, "namespace Dirty\n", "namespace Dirty.Inner\n");
+                let src = swap(&src, "end Dirty\n", &format!("end Dirty.Inner\n{open}"));
+                (src, "target", dirty)
+            })
+        };
+        let inner = "first | open Inner in exact ux true | exact ux";
+        cases.extend(nested("open Dirty\n", inner));
+        cases.extend(nested("", &swap(inner, "open Inner", "open Dirty Inner")));
+        let in_dirty = swap(inner, "open Inner", "open Dirty in open Inner");
+        cases.extend(nested("", &in_dirty));
+        // On one line, `open Nat in theorem foo` is the declaration `foo`.
+        let use_foo = "by first | exact foo | trivial";
+        for dirty in [true, false] {
+            let foo = ["trivial", "sorry"][usize::from(dirty)];
+            let foo = format!("open Nat in theorem foo : True := {foo}\n");
+            let src = format!("{foo}theorem target : True := {use_foo}\n");
+            cases.push((src, "target", dirty));
+        }
+        assert_cone_agrees_with_lean("cone_local_open", &cases)
+    }
+
+    /// `cone_for` in a thread: `None` past `secs`, and a panic there is raised here. A thread
+    /// past `secs` cannot be stopped, so it runs on until the test process ends.
+    fn cone_within(src: &str, decl: &str, secs: u64) -> Option<Result<String>> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let (src, decl) = (src.to_string(), decl.to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || tx.send(cone_for(&src, &decl)));
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(cone) => Some(cone),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => match worker.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(_) => unreachable!("the worker sends before it returns"),
+            },
+        }
+    }
+
+    /// `src` with `from` replaced by `to`, where `from` must occur: a case built from a template
+    /// the template no longer matches would test the template unchanged.
+    fn swap(src: &str, from: &str, to: &str) -> String {
+        assert!(src.contains(from), "{from:?} is not in {src}");
+        src.replace(from, to)
+    }
+
+    /// `open A B C ..` reads each name under those before it, which must not make 2^n readings:
+    /// 24 imported namespaces, the file's own, and inside a declaration.
+    #[test]
+    fn test_cone_long_opens_stay_cheap() -> Result<()> {
+        let core = "Nat List Array Option String Char Int Fin Bool Prod Sum Function Except Id \
+                    Float Substring UInt8 UInt16 UInt32 UInt64 Subtype Sigma Thunk ByteArray";
+        let own: String = (1..=24)
+            .map(|i| format!("namespace A{i}\ntheorem z : True := trivial\nend A{i}\n"))
+            .collect();
+        let own_opens: Vec<String> = (1..=24).map(|i| format!("A{i}")).collect();
+        let file = |dirty: bool, opens: &str, proof: &str| {
+            let dirty = ["trivial", "sorry"][usize::from(dirty)];
+            format!(
+                "theorem zq : True := {dirty}\n{own}structure S where\n  x : Nat\n{opens}\
+                 theorem target : True := {proof}\n"
+            )
+        };
+        let mut cases = Vec::new();
+        for dirty in [true, false] {
+            let both = format!("open {}\nopen {core}\n", own_opens.join(" "));
+            for (opens, proof) in [
+                (format!("open {core}\n"), "zq".to_string()),
+                (both, "zq".to_string()),
+                (String::new(), format!("by\n  open {core} in exact zq")),
+            ] {
+                cases.push((file(dirty, &opens, &proof), "target", dirty));
+            }
+        }
+        for (src, decl, _) in &cases {
+            let cone = cone_within(src, decl, 60);
+            assert!(cone.is_some_and(|cone| cone.is_ok()), "over 60 s: {src}");
+        }
+        assert_cone_agrees_with_lean("cone_long_opens", &cases)
+    }
+
     /// #790: a dotted declaration's body resolves short names in its implicit namespace first.
     #[test]
     fn test_cone_dotted_decl_implicit_namespace() -> Result<()> {
@@ -2659,6 +2863,35 @@ fn cone_parameterized_alias(
         })
 }
 
+/// `clean_cmd` past the `open ... in` prefixes it starts with, which `strip_decl_prefixes` keeps:
+/// on one line, `open Nat in theorem foo ..` is the declaration `foo`.
+fn cone_skip_open_in_prefixes(clean_cmd: &str) -> &str {
+    let mut cmd = clean_cmd;
+    loop {
+        let rest = splitter::strip_decl_prefixes(cmd);
+        let Some(after) = rest
+            .strip_prefix("open")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        else {
+            return cmd;
+        };
+        if cone_open_clause(&cone_words(after)[1..]).1.is_none() {
+            return cmd;
+        }
+        let mut offset = 0;
+        let in_end = after
+            .split_inclusive(char::is_whitespace)
+            .find_map(|piece| {
+                offset += piece.len();
+                (piece.trim_end() == "in").then_some(offset)
+            });
+        match in_end {
+            Some(end) => cmd = &after[end..],
+            None => return cmd,
+        }
+    }
+}
+
 fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
     const KWS: &[&str] = &[
         "theorem",
@@ -2685,7 +2918,7 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
         "builtin_initialize",
         "deriving",
     ];
-    let rest = splitter::strip_decl_prefixes(clean_cmd);
+    let rest = splitter::strip_decl_prefixes(cone_skip_open_in_prefixes(clean_cmd));
     for &kw in KWS {
         if let Some(mut after) = rest.strip_prefix(kw) {
             if after.is_empty() || after.starts_with(char::is_whitespace) || after.starts_with('[')
@@ -2787,6 +3020,61 @@ fn cone_scope_prefixes(namespace: &str, implicit: &[String]) -> Vec<String> {
     (0..=components.len())
         .rev()
         .map(|len| components[..len].iter().map(|c| format!("{c}.")).collect())
+        .collect()
+}
+
+/// The namespaces an `open` clause opens and the index of the `in` ending it, from the words
+/// after `open`: none for `open scoped`, and `X` for `open X hiding a`, `open X (a)` and
+/// `open X renaming a → b`, whose other words name what `X` exports.
+fn cone_open_clause<'a>(words: &[&'a str]) -> (Vec<&'a str>, Option<usize>) {
+    let ident = |w: &str| {
+        !matches!(w, "in" | "hiding" | "renaming")
+            && cone_take_leading_ident(w).is_some_and(|(n, r)| n == w && r.is_empty())
+    };
+    let scoped = words.first() == Some(&"scoped");
+    let mut i = usize::from(scoped);
+    let names: Vec<&str> = words[i..]
+        .iter()
+        .copied()
+        .take_while(|w| ident(w))
+        .collect();
+    i += names.len();
+    let skip = |from: usize, keep: &dyn Fn(&str) -> bool| {
+        words
+            .get(from..)
+            .map_or(0, |rest| rest.iter().take_while(|w| keep(w)).count())
+    };
+    match words.get(i).copied() {
+        Some("hiding") => i += 1 + skip(i + 1, &ident),
+        Some("renaming") => {
+            i += 1 + skip(i + 1, &|w| ident(w) || matches!(w, "→" | "-" | ">" | ","));
+        }
+        Some("(") => i += 2 + skip(i + 1, &|w| w != ")"),
+        _ => {}
+    }
+    let names = if scoped { Vec::new() } else { names };
+    (names, (words.get(i) == Some(&"in")).then_some(i))
+}
+
+/// The namespaces `open N` may open: `N` under each of `scopes` (enclosing namespaces, the root
+/// last) and under each of `opens`. `resolveNamespace` takes the innermost scope reading that
+/// exists and every open one that exists, and an import can make one exist (`open le` in
+/// `namespace Nat` opens the core `Nat.le`), so a dependency lookup tries every reading `keep`
+/// takes: one that holds no declaration of the file only costs lookups.
+fn cone_open_readings(
+    name: &str,
+    scopes: &[String],
+    opens: &[String],
+    keep: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let name = splitter::canonicalize_lean_name(name);
+    let mut seen = HashSet::new();
+    let readings = scopes
+        .iter()
+        .chain(opens)
+        .map(|prefix| format!("{prefix}{name}"));
+    readings
+        .filter(|ns| keep(ns) && seen.insert(ns.clone()))
         .collect()
 }
 
@@ -3200,6 +3488,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         attachment: bool,
         runtime_attachment: bool,
         prefixes: Vec<String>,
+        local_opens: Vec<String>,
         uncertain_prefixes: usize,
         protected_decl: bool,
         names: Vec<String>,
@@ -3214,6 +3503,37 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     let mut opens: Vec<(usize, String)> = Vec::new();
     let mut target_node_idx: Option<usize> = None;
     let mut target_top_idx: Option<usize> = None;
+    // The file's declaration names, read ahead: an open namespace reaches one only if named in
+    // it or one level under it (Lean generates `K.mk.inj`, no deeper namespace). Any other
+    // reading finds nothing and is left out; read under one another, `open A B C ..` would give
+    // 2^n of them.
+    let (mut decl_names, mut decl_prefixes) = (HashSet::new(), HashSet::new());
+    let mut stack = Vec::new();
+    for (top_idx, span) in spans.iter().enumerate() {
+        let inner = cone_split_mutual_subspans(span).map(|(_, inner, _)| inner);
+        for sub in inner.as_deref().unwrap_or(std::slice::from_ref(span)) {
+            let Some((kw, raw)) = cone_classify_decl(sub.clean_text) else {
+                continue;
+            };
+            let name = splitter::qualified_decl_name(&raw, &stack);
+            let def = (kw == "irreducible_def").then(|| format!("{name}_def"));
+            for name in std::iter::once(name).chain(def).filter(|_| !raw.is_empty()) {
+                for (end, _) in name.match_indices('.') {
+                    decl_prefixes.insert(name[..end].to_string());
+                }
+                decl_prefixes.insert(name.clone());
+                decl_names.insert(name);
+            }
+        }
+        if inner.is_none() {
+            splitter::update_scope_stack_with_idx(&mut stack, span.orig_text, top_idx);
+        }
+    }
+    let reaches = |ns: &str| {
+        let parts = splitter::split_lean_name_components(ns);
+        let parent = parts[..parts.len().saturating_sub(1)].join(".");
+        decl_prefixes.contains(ns) || decl_names.contains(&parent)
+    };
 
     let register_decl_span = |sub_span: &ConeTopSpan<'_>,
                               top_idx: usize,
@@ -3224,9 +3544,10 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                               nodes: &mut Vec<DeclNode>,
                               target_node_idx: &mut Option<usize>,
                               target_top_idx: &mut Option<usize>| {
-        let attachment =
-            splitter::strip_decl_prefixes(sub_span.clean_text).starts_with("attribute ");
-        let Some((kw, raw_name)) = cone_classify_decl(sub_span.clean_text)
+        // The command past its own `open ... in`s, which the edges read below.
+        let decl_text = cone_skip_open_in_prefixes(sub_span.clean_text);
+        let attachment = splitter::strip_decl_prefixes(decl_text).starts_with("attribute ");
+        let Some((kw, raw_name)) = cone_classify_decl(decl_text)
             .or_else(|| attachment.then(|| ("attribute", String::new())))
             .or_else(|| {
                 [
@@ -3243,7 +3564,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     "postfix",
                 ]
                 .into_iter()
-                .find(|kw| cone_starts_command(sub_span.clean_text, kw))
+                .find(|kw| cone_starts_command(decl_text, kw))
                 .map(|kw| (kw, String::new()))
             })
         else {
@@ -3278,14 +3599,13 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
         let tokens = cone_dependency_tokens(sub_span.clean_text);
         let header = if attachment {
-            sub_span
-                .clean_text
+            decl_text
                 .split_once(']')
                 .map(|(header, _)| header)
                 .unwrap_or("")
         } else {
-            let rest = splitter::strip_decl_prefixes(sub_span.clean_text);
-            &sub_span.clean_text[..sub_span.clean_text.len() - rest.len()]
+            let rest = splitter::strip_decl_prefixes(decl_text);
+            &decl_text[..decl_text.len() - rest.len()]
         };
         let attributes = cone_extract_ident_tokens(header);
         let transparent_alias = kw == "abbrev"
@@ -3347,7 +3667,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     | "prefix"
                     | "postfix"
             ) || has_synthesis_attribute);
-        let signature = cone_command_header(splitter::strip_decl_prefixes(sub_span.clean_text));
+        let signature = cone_command_header(splitter::strip_decl_prefixes(decl_text));
         let explicit_type = cone_split_top_level(signature, &[":"]);
         let has_explicit_type = explicit_type.is_some();
         let result_type = explicit_type.map(|(_, result)| result).unwrap_or("");
@@ -3369,16 +3689,9 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             .filter(|token| tokens.contains(token))
             .collect::<Vec<_>>();
         let parameterized_alias = !raw_name.is_empty()
-            && cone_parameterized_alias(
-                sub_span.clean_text,
-                kw,
-                &raw_name,
-                result_type,
-                has_explicit_type,
-            );
+            && cone_parameterized_alias(decl_text, kw, &raw_name, result_type, has_explicit_type);
         let mut triggers = cone_extract_ident_tokens(if attachment {
-            sub_span
-                .clean_text
+            decl_text
                 .split_once(']')
                 .map(|(_, tail)| tail)
                 .unwrap_or("")
@@ -3399,8 +3712,29 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 )
         });
         let namespace = splitter::qualified_decl_name("", stack);
-        let mut prefixes = cone_scope_prefixes(&namespace, &implicit.0);
+        let scopes = cone_scope_prefixes(&namespace, &implicit.0);
+        let mut prefixes = scopes.clone();
         prefixes.extend(opens.iter().rev().map(|(_, name)| format!("{name}.")));
+        // `open N in e` inside the command opens `N` for `e` (`first | open Dirty in exact ux
+        // true | exact ux`): every scope's and every open namespace's reading of `N` joins the
+        // edges' lookups. Lean opens the names one by one, each read under those already open,
+        // and a nested `open Dirty in open Inner in` reads `Inner` under `Dirty` too.
+        let words = cone_words(sub_span.clean_text);
+        let mut local_opens = Vec::new();
+        let mut this_open: Vec<String> = Vec::new();
+        for (i, _) in words.iter().enumerate().filter(|(_, w)| **w == "open") {
+            let (opened, in_at) = cone_open_clause(&words[i + 1..]);
+            if in_at.is_none() {
+                continue;
+            }
+            for name in opened {
+                let open = opens.iter().map(|(_, open)| open).chain(&this_open);
+                let open: Vec<_> = open.map(|ns| format!("{ns}.")).collect();
+                let found = cone_open_readings(name, &scopes, &open, reaches);
+                local_opens.extend(found.iter().map(|ns| format!("{ns}.")));
+                this_open.extend(found);
+            }
+        }
         let idx = nodes.len();
         if is_target {
             *target_node_idx = Some(idx);
@@ -3426,6 +3760,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             attachment,
             runtime_attachment,
             prefixes,
+            local_opens,
             uncertain_prefixes: if implicit.1 { 0 } else { implicit.0.len() },
             protected_decl: attributes.iter().any(|t| t == "protected"),
             names,
@@ -3510,12 +3845,15 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             name_to_nodes.entry(nm.clone()).or_default().push(idx);
         }
     }
-    let resolve = |node: &DeclNode, dep: &str| -> Vec<usize> {
+    // `edges` reads a dependency the cone must keep, so it also takes the command's own
+    // `open ... in`s. Trigger matching keeps the narrower reading.
+    let resolve_with = |node: &DeclNode, dep: &str, edges: bool| -> Vec<usize> {
         let rooted = dep.strip_prefix("_root_.");
         let atomic = splitter::split_lean_name_components(dep).len() == 1;
         let mut opened = Vec::new();
         let mut in_opens = false;
-        for (p_idx, prefix) in node.prefixes.iter().enumerate() {
+        let local: &[String] = if edges { &node.local_opens } else { &[] };
+        for (p_idx, prefix) in node.prefixes.iter().chain(local).enumerate() {
             let key = rooted
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{prefix}{dep}"));
@@ -3541,6 +3879,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
         opened
     };
+    let resolve = |node: &DeclNode, dep: &str| resolve_with(node, dep, false);
     let mut out_param_classes: Vec<_> = nodes.iter().map(|node| node.out_param_class).collect();
     let mut transparent_aliases: Vec<_> = nodes.iter().map(|node| node.transparent_alias).collect();
     for node in &nodes {
@@ -3620,7 +3959,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         .map(|node| {
             node.deps
                 .iter()
-                .flat_map(|dep| resolve(node, dep))
+                .flat_map(|dep| resolve_with(node, dep, true))
                 .collect()
         })
         .collect();
