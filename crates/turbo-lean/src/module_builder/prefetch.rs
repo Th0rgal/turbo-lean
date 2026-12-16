@@ -9,7 +9,9 @@
 //! of the call, and drops every result and error: an entry is used only while a fresh stat still
 //! matches, so a rewritten file is read again, and an unreadable one is left to the walk, which
 //! fails as it does today. Each entry is what the walk would compute from the same bytes, so no
-//! freshness decision changes.
+//! freshness decision changes. Where the root package sits on a filesystem without subsecond
+//! timestamps, from which the walks serve neither source analyses nor per-file entries, it reads
+//! nothing.
 //!
 //! The `.olean` is read lock-free, as the walks read it for its imports. Its companions are read
 //! only through the walks' own miss path (`resolve_artifact_bundle_hashes`, with its stamp check)
@@ -45,14 +47,16 @@
 //! exclusive one, so shared holds that keep overlapping could keep a publisher out for a whole
 //! prefetch. Workers join a package's holders only while [`FLOCK_WINDOW`] has not passed since the
 //! first of them; after that, a worker waits until the last holder has read its module's companions
-//! and let go, so the process holds no shared lock on that package for a moment at least once every
-//! window and one module's read, as the walk's own reads, one at a time under the publication
-//! mutex, leave a moment at every module. Within a window the companion reads still run in
-//! parallel. That is no fairness guarantee: the kernel can grant a new shared lock before the
-//! publisher it woke retries. A worker waiting for a window to drain waits only on workers reading
-//! one module's companions each, and holds nothing anyone waits on. Once it has joined a window it
-//! looks the companions up again, so it takes no flock for companions a worker it waited for
-//! (another request's, say) has just read.
+//! and let go, so this process's prefetch workers hold no shared lock on that package for a moment
+//! at least once every window and one module's read, as the walk's own reads, one at a time under
+//! the publication mutex, leave a moment at every module. Within a window the companion reads still
+//! run in parallel. The windows count prefetch workers only: a walk's own miss path (another daemon
+//! request's, say) takes the same shared flock without joining one, so a walk's hold can still fill
+//! the moment between two windows. And none of it is a fairness guarantee: the kernel can grant a
+//! new shared lock before the publisher it woke retries. A worker waiting for a window to drain
+//! waits only on workers reading one module's companions each, and holds nothing anyone waits on.
+//! Once it has joined a window it looks the companions up again, so it takes no flock for
+//! companions a worker it waited for (another request's, say) has just read.
 //!
 //! A panic in one module is caught on its worker, and leaves no lock poisoned: the memo locks are
 //! held only around map reads and writes, never while bytes are parsed, the visited record and the
@@ -97,9 +101,10 @@ static PREFETCHED: Mutex<Vec<Visited>> = Mutex::new(Vec::new());
 static PREFETCH_WORKERS_LEASED: AtomicUsize = AtomicUsize::new(0);
 
 /// How long after a package's first holder other prefetch workers may still join it (see
-/// [`FlockHolder`]). A publisher that waits for the package's exclusive flock behind them waits about
-/// this long and one module's companion read, where overlapping holds could keep it waiting for
-/// the whole prefetch.
+/// [`FlockHolder`]). A publisher that waits for the package's exclusive flock behind prefetch
+/// workers alone waits about this long and one module's companion read, where overlapping holds
+/// could keep it waiting for the whole prefetch; a walk's hold in the same process is not counted
+/// (see the module doc).
 const FLOCK_WINDOW: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// One package's current holders: prefetch workers of this process that hold its publication flock
@@ -159,20 +164,28 @@ fn host_cpus() -> usize {
 }
 
 /// `jobs` (`--jobs`), else `TURBO_LEAN_JOBS` (which `check --jobs` also exports), else what the
-/// memory governor recommends; at most [`MAX_IMPORT_PREFETCH_WORKERS`] and the host's CPUs. `1`
-/// turns the prefetch off.
+/// memory governor recommends; at most what the governor allows at 512 MiB per worker,
+/// [`MAX_IMPORT_PREFETCH_WORKERS`] and the host's CPUs. `1` turns the prefetch off.
 ///
-/// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch, and caps all of that: `0` turns it
-/// off (whatever `--jobs` and `TURBO_LEAN_JOBS` say) and `N` caps it at `N` workers, while those
-/// two go on sizing the replay and audit pools as before. Unset, or not a number, it changes
-/// nothing.
+/// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch, over `--jobs` and `TURBO_LEAN_JOBS`,
+/// which go on sizing the replay and audit pools as before. `0` or an off word (`off`, `false`,
+/// `no`, `none`, `disable`, `disabled`) turns it off before anything is sized; `1` or an on word
+/// (`on`, `true`, `yes`) leaves it on, as unset does; a larger number caps it at that many workers.
+/// Anything else changes nothing.
 pub(crate) fn import_prefetch_workers(jobs: Option<usize>) -> usize {
-    let own = std::env::var("TURBO_LEAN_IMPORT_PREFETCH").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let own = std::env::var("TURBO_LEAN_IMPORT_PREFETCH").unwrap_or_default();
+    let cap = match crate::shm_cache::parse_relaxed_bool(&own) {
+        Some(false) => return 1,
+        Some(true) => None,
+        None => own.trim().parse::<usize>().ok(),
+    };
     let env = std::env::var("TURBO_LEAN_JOBS").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let wanted = jobs.filter(|&n| n > 0).or(env.filter(|&n| n > 0)).unwrap_or_else(|| {
-        crate::shm_cache::MemoryBudgetGovernor::detect().recommended_parallel_workers(IMPORT_PREFETCH_WORKER_MB)
-    });
-    wanted.min(own.unwrap_or(usize::MAX)).min(MAX_IMPORT_PREFETCH_WORKERS).min(host_cpus()).max(1)
+    // A worker reads a whole artifact at a time, so `--jobs` and `TURBO_LEAN_JOBS` never take it
+    // past what the memory governor allows.
+    let governor =
+        crate::shm_cache::MemoryBudgetGovernor::detect().recommended_parallel_workers(IMPORT_PREFETCH_WORKER_MB);
+    let wanted = jobs.filter(|&n| n > 0).or(env.filter(|&n| n > 0)).map_or(governor, |n| n.min(governor));
+    wanted.min(cap.unwrap_or(usize::MAX)).min(MAX_IMPORT_PREFETCH_WORKERS).min(host_cpus()).max(1)
 }
 
 /// Prefetch workers held by one call, returned on drop.
@@ -256,6 +269,14 @@ pub(crate) fn prefetch_import_closure(
     let Ok(cfg) = resolve_project_config_with_trust(project_dir, untrusted) else {
         return ImportPrefetchReport::default();
     };
+    // The lookups serve neither a source analysis nor a per-file entry from a filesystem without
+    // subsecond timestamps, where a rewrite within the same second keeps its stat, so there the
+    // prefetch would only warm the page cache, at a second read and hash of every artifact.
+    let subsecond = fs::metadata(&cfg.root_pkg.pkg_root)
+        .is_ok_and(|m| crate::zygote::dev_records_subsecond_timestamps(&OleanFileStatSig::from_meta(&m)));
+    if !subsecond {
+        return ImportPrefetchReport::default();
+    }
     let dirs = olean_search_dirs(&build_lean_search_path(&cfg, untrusted).0, &cfg.toolchain_lib_lean);
     let scope = crate::shm_cache::ThreadShmScope::capture();
     let now = crate::zygote::wall_clock_ns();

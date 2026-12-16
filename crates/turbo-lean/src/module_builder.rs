@@ -43,11 +43,15 @@ pub(crate) mod option_cases;
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Serialize native builds with tests that toggle `TURBO_LEAN_NO_WORKTREE_LINK`.
+    /// Serialize native builds with tests that toggle `TURBO_LEAN_NO_WORKTREE_LINK`. Also clears
+    /// `TURBO_LEAN_IMPORT_PREFETCH`, the prefetch's own switch: exported in a developer's shell or a
+    /// CI job, it would turn off prefetches these tests count on.
     fn native_build_env_guard() -> std::sync::MutexGuard<'static, ()> {
-        crate::pack::tests::env_test_lock()
+        let guard = crate::pack::tests::env_test_lock()
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("TURBO_LEAN_IMPORT_PREFETCH");
+        guard
     }
     fn make_temp_test_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -20969,7 +20973,6 @@ end Fixture
     fn import_prefetch_workers_follow_jobs_then_turbo_lean_jobs_and_share_one_budget() {
         let _env_guard = native_build_env_guard();
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let _own = ScopedEnvVar::set("TURBO_LEAN_IMPORT_PREFETCH", "");
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "1");
         let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
         let cap = cpus.min(8);
@@ -20983,9 +20986,14 @@ end Fixture
         }
         std::env::remove_var("TURBO_LEAN_JOBS");
         // Unset, the memory governor sizes it: 512 MiB per worker, so 512 MiB in all is no prefetch.
+        // Set, `--jobs` and `TURBO_LEAN_JOBS` still never take it past the governor.
         for (mb, want) in [("65536", cap), ("1024", 2.min(cap)), ("512", 1)] {
             std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", mb);
             assert_eq!(import_prefetch_workers(None), want, "TURBO_LEAN_MAX_MEMORY_MB={mb}");
+            assert_eq!(import_prefetch_workers(Some(8)), want, "--jobs 8, TURBO_LEAN_MAX_MEMORY_MB={mb}");
+            std::env::set_var("TURBO_LEAN_JOBS", "8");
+            assert_eq!(import_prefetch_workers(None), want, "TURBO_LEAN_JOBS=8, TURBO_LEAN_MAX_MEMORY_MB={mb}");
+            std::env::remove_var("TURBO_LEAN_JOBS");
         }
         // Concurrent calls share one budget; fewer than two free means no prefetch.
         let leased = std::sync::atomic::AtomicUsize::new(0);
@@ -20999,10 +21007,59 @@ end Fixture
         assert_eq!(leased.load(Ordering::SeqCst), 0);
     }
 
+    /// Where the root package's filesystem keeps no subsecond timestamps (forced here on this thread),
+    /// the walks would serve none of the prefetch's entries, so it reads nothing and stores nothing;
+    /// with them, the same call visits the closure.
+    #[test]
+    fn import_prefetch_reads_nothing_without_subsecond_timestamps() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("import_prefetch_whole_seconds");
+        let Some(fx) = import_prefetch_fixture(&dir)? else {
+            return Ok(());
+        };
+        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
+        /// Clears this thread's forced timestamp granularity on drop, an unwind included.
+        struct Granularity;
+        impl Drop for Granularity {
+            fn drop(&mut self) {
+                crate::zygote::digest_test_hooks::set_forced_ts_granularity_ns(None);
+            }
+        }
+        let (whole, entries) = in_one_window(|| {
+            let report = {
+                let _reset = Granularity;
+                crate::zygote::digest_test_hooks::set_forced_ts_granularity_ns(Some(1_000_000_000));
+                prefetch_import_closure(&fx.app, &fx.targets, 4)
+            };
+            // Counted with this thread's real timestamps again, so a stored entry would show.
+            Ok((report, memo_entries(&fx)))
+        })?;
+        assert_eq!((whole, entries), (ImportPrefetchReport::default(), 0), "whole-second timestamps");
+        let (sub, entries) = in_one_window(|| {
+            let report = prefetch_import_closure(&fx.app, &fx.targets, 4);
+            Ok((report, memo_entries(&fx)))
+        })?;
+        assert_eq!((sub.modules, entries), (2, fx.artifacts.len()), "subsecond timestamps: {sub:?}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The test guard clears `TURBO_LEAN_IMPORT_PREFETCH`, so a value exported where the tests run
+    /// cannot turn off the prefetches they count on. Set to `on` in between, which changes nothing
+    /// for a test that reads it without the guard.
+    #[test]
+    fn native_build_env_guard_clears_the_prefetch_switch() {
+        drop(native_build_env_guard());
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "on");
+        let _env_guard = native_build_env_guard();
+        assert_eq!(std::env::var_os("TURBO_LEAN_IMPORT_PREFETCH"), None);
+    }
+
     /// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch over `--jobs` and
-    /// `TURBO_LEAN_JOBS`: `0` turns the prefetch off whatever they say, `N` caps it at `N` workers,
-    /// and unset or not a number it changes nothing. A refresh's prefetch with it at `0` starts no
-    /// workers, and with it unset it does (skipped on one CPU, where it never would).
+    /// `TURBO_LEAN_JOBS`: `0` and every off word turn the prefetch off whatever they say, `1` and
+    /// every on word leave it as unset does, a larger number caps it at that many workers, and
+    /// anything else changes nothing. A refresh's prefetch with it off starts no workers, and with it
+    /// unset it does (skipped on one CPU, where it never would).
     #[test]
     fn import_prefetch_workers_follow_turbo_lean_import_prefetch() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -21011,17 +21068,19 @@ end Fixture
         let _own = ScopedEnvVar::set("TURBO_LEAN_IMPORT_PREFETCH", "");
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "");
         let _memory = ScopedEnvVar::set("TURBO_LEAN_MAX_MEMORY_MB", "65536");
-        for unset in ["", "x", "-1"] {
-            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", unset);
-            assert_eq!(import_prefetch_workers(None), cap, "TURBO_LEAN_IMPORT_PREFETCH={unset:?}");
-            assert_eq!(import_prefetch_workers(Some(3)), 3.min(cpus), "TURBO_LEAN_IMPORT_PREFETCH={unset:?}");
+        for unchanged in ["", "x", "-1", "1", "on", "true", "yes", " On "] {
+            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", unchanged);
+            assert_eq!(import_prefetch_workers(None), cap, "TURBO_LEAN_IMPORT_PREFETCH={unchanged:?}");
+            assert_eq!(import_prefetch_workers(Some(3)), 3.min(cpus), "TURBO_LEAN_IMPORT_PREFETCH={unchanged:?}");
         }
-        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "0");
-        assert_eq!(import_prefetch_workers(None), 1, "0 turns the prefetch off");
-        assert_eq!(import_prefetch_workers(Some(8)), 1, "0 wins over --jobs");
-        std::env::set_var("TURBO_LEAN_JOBS", "8");
-        assert_eq!(import_prefetch_workers(None), 1, "0 wins over TURBO_LEAN_JOBS");
-        std::env::set_var("TURBO_LEAN_JOBS", "");
+        for off in ["0", "off", "false", "no", "none", "disable", "disabled", " OFF "] {
+            std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", off);
+            assert_eq!(import_prefetch_workers(None), 1, "{off:?} turns the prefetch off");
+            assert_eq!(import_prefetch_workers(Some(8)), 1, "{off:?} wins over --jobs");
+            std::env::set_var("TURBO_LEAN_JOBS", "8");
+            assert_eq!(import_prefetch_workers(None), 1, "{off:?} wins over TURBO_LEAN_JOBS");
+            std::env::set_var("TURBO_LEAN_JOBS", "");
+        }
         std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "2");
         assert_eq!(import_prefetch_workers(None), 2.min(cpus), "2 caps the governor's number");
         assert_eq!(import_prefetch_workers(Some(6)), 2.min(cpus), "2 caps --jobs");
@@ -21037,9 +21096,11 @@ end Fixture
             return Ok(());
         };
         let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
-        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "0");
+        std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "off");
+        // Only the switch makes this 1; an empty lease budget alone would not.
+        assert_eq!(import_prefetch_workers(Some(4)), 1, "the switch sizes the refresh below to one worker");
         let off = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, Some(4));
-        assert_eq!(off.workers, 0, "TURBO_LEAN_IMPORT_PREFETCH=0: {off:?}");
+        assert_eq!(off.workers, 0, "TURBO_LEAN_IMPORT_PREFETCH=off: {off:?}");
         std::env::set_var("TURBO_LEAN_IMPORT_PREFETCH", "");
         // Another test's prefetch may hold the process budget for a moment, so this one may need
         // a few tries.
@@ -21763,6 +21824,7 @@ end Fixture
             .args(["--exact", "module_builder::tests::import_prefetch_survives_a_failed_thread_spawn", "--nocapture"])
             .env(CHILD, &fx.app)
             .env("TURBO_LEAN_STAGING_DIR", dir.join("shm"))
+            .env_remove("TURBO_LEAN_IMPORT_PREFETCH")
             .output()?;
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success(), "{stdout}\n{stderr}");
