@@ -5176,6 +5176,7 @@ pub(crate) fn hydrate_project_traces_with_store(
         (st, replay_lp, batch)
     });
 
+    let mut rss_tick = 0u32;
     for (
         pkg_root,
         mod_name,
@@ -5188,6 +5189,7 @@ pub(crate) fn hydrate_project_traces_with_store(
         stat_fp,
     ) in ready_mods
     {
+        super::freshness::host_rss_guard(&mut rss_tick, "trace hydration")?;
         let mut import_pins: BTreeMap<String, String> = BTreeMap::new();
         let mut all_pins_resolved = true;
         for imp in &imports {
