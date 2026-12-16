@@ -2933,23 +2933,51 @@ pub(crate) fn node_source_has_disallowed_elab_host_effects(
     )
 }
 
+/// Judged on exactly the bytes the DAG keyed (`node.src_blake3`): a source rewritten after the
+/// DAG was built fails closed instead of being classified on other text (#775).
 fn node_source_has_disallowed_elab_host_effects_cached(
     cfg: &ProjectConfig,
     node: &ModuleNode,
 ) -> bool {
     load_source_analysis_cached(&node.src_path)
         .ok()
-        .map(|an| node_source_has_disallowed_elab_host_effects_from_analysis(cfg, node, &an))
+        .map(|an| {
+            blake3::Hash::from(an.blake3).to_hex().as_str() != node.src_blake3
+                || node_source_has_disallowed_elab_host_effects_from_analysis(cfg, node, &an)
+        })
         .unwrap_or_else(|| {
             fs::read_to_string(&node.src_path)
-                .map(|s| node_source_has_disallowed_elab_host_effects(cfg, node, &s))
+                .map(|s| {
+                    blake3::hash(s.as_bytes()).to_hex().as_str() != node.src_blake3
+                        || node_source_has_disallowed_elab_host_effects(cfg, node, &s)
+                })
                 .unwrap_or(true)
         })
+}
+
+/// Fast-local builds (#769) also never reuse a `[hygiene] test_modules` module, waived or not.
+pub(super) fn node_cache_excluded_for_mode(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    kernel_audit: bool,
+) -> bool {
+    node_source_has_disallowed_elab_host_effects_cached(cfg, node)
+        || (!kernel_audit && splitter::hygiene_test_module(&node.module_name))
 }
 
 pub(super) fn compute_tainted_elab_host_effect_modules(
     cfg: &ProjectConfig,
     dag: &ModuleDag,
+) -> HashSet<String> {
+    compute_cache_exclusions(cfg, dag, true)
+}
+
+/// Modules whose artifacts must never be reused or published, with every importer: host-effect
+/// taint under `kernel_audit`, plus [`node_cache_excluded_for_mode`]'s fast-local exclusions.
+pub(crate) fn compute_cache_exclusions(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    kernel_audit: bool,
 ) -> HashSet<String> {
     let mut ext_tainted_memo: HashMap<PathBuf, bool> = HashMap::new();
     let mut tainted: HashSet<String> = HashSet::new();
@@ -2957,13 +2985,16 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
         let Some(node) = dag.nodes.get(mod_name) else {
             continue;
         };
-        let self_tainted = node_source_has_disallowed_elab_host_effects_cached(cfg, node);
+        let self_tainted = node_cache_excluded_for_mode(cfg, node, kernel_audit);
         let dag_dep_tainted = node.direct_dag_deps.iter().any(|d| tainted.contains(d));
         let ext_dep_tainted = node.external_olean_deps.iter().any(|(_, olean_path)| {
             *ext_tainted_memo
                 .entry(olean_path.clone())
                 .or_insert_with(|| {
                     resolve_source_spec_for_prebuilt_olean(cfg, olean_path).is_some_and(|spec| {
+                        if !kernel_audit && splitter::hygiene_test_module(&spec.module_name) {
+                            return true;
+                        }
                         load_source_analysis_cached(&spec.src_path)
                             .ok()
                             .map(|an| {

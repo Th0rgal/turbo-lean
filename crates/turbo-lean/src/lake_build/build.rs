@@ -305,10 +305,17 @@ pub(crate) fn has_out_of_tree_dep_build_dir(project_dir: &Path) -> bool {
     })
 }
 
+pub(crate) fn filter_verified_sources(outputs: &mut Vec<BlobEntry>, trusted_audit: bool) {
+    if !trusted_audit {
+        outputs.retain(|entry| !Path::new(&entry.rel_path).ends_with(".turbo_verified_sources.json"));
+    }
+}
+
 pub(super) fn classify_lake_build_artifact(
     path: &Path,
     build_dir: &Path,
     extra_bin_dirs: &[PathBuf],
+    trusted_audit: bool,
 ) -> Option<&'static str> {
     let file_name = path.file_name().and_then(|s| s.to_str())?;
     if file_name.starts_with(".turbo_tmp_")
@@ -319,7 +326,7 @@ pub(super) fn classify_lake_build_artifact(
         return None;
     }
     if file_name == ".turbo_verified_sources.json" {
-        return Some("manifest");
+        return trusted_audit.then_some("manifest");
     }
     if file_name.ends_with(".olean.server") {
         return Some("olean_server");
@@ -398,6 +405,7 @@ pub(super) fn collect_workspace_bin_dirs(canon_proj: &Path) -> Vec<PathBuf> {
 pub(crate) fn stage_lake_build_outputs(
     store: &TurboStore,
     project_dir: &Path,
+    trusted_audit: bool,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
     let canon_proj = project_dir
         .canonicalize()
@@ -442,7 +450,7 @@ pub(crate) fn stage_lake_build_outputs(
         for entry in WalkDir::new(build_dir).into_iter().filter_entry(|e| e.depth() == 0 || e.file_name() != ".git").flatten() {
             if !entry.file_type().is_file() { continue; }
             let path = entry.path();
-            let (Some(kind), Ok(meta)) = (classify_lake_build_artifact(path, build_dir, &extra_bin_dirs), entry.metadata()) else { continue };
+            let (Some(kind), Ok(meta)) = (classify_lake_build_artifact(path, build_dir, &extra_bin_dirs, trusted_audit), entry.metadata()) else { continue };
             let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&meta);
             #[cfg(unix)]
             let (mode, cand_ino) = (meta.permissions().mode(), meta.ino() as i64);
@@ -758,6 +766,7 @@ pub(crate) fn stage_lake_build_outputs_for_paths(
     store: &TurboStore,
     project_dir: &Path,
     paths: &[PathBuf],
+    trusted_audit: bool,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -807,7 +816,7 @@ pub(crate) fn stage_lake_build_outputs_for_paths(
             .iter()
             .find(|bd| p.starts_with(bd))
             .unwrap_or(&default_bdir);
-        let Some(kind) = classify_lake_build_artifact(p, bdir, &extra_bin_dirs) else {
+        let Some(kind) = classify_lake_build_artifact(p, bdir, &extra_bin_dirs, trusted_audit) else {
             continue;
         };
         let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&meta);
@@ -1458,9 +1467,12 @@ struct BuildCoverage {
 }
 
 impl BuildCoverage {
-    fn plan(cfg: &crate::module_builder::ProjectConfig, targets: &[String]) -> Result<Self> {
+    /// `audit` selects the cache-exclusion policy; host-effect tainted modules (and importers)
+    /// make the whole build local-only. Only trusted audits publish `.turbo_verified_sources.json`.
+    fn plan(cfg: &crate::module_builder::ProjectConfig, targets: &[String], audit: bool, trusted_audit: bool) -> Result<Self> {
         use crate::module_builder::{build_module_dag_with_trust, module_name_to_rel_slash, resolve_importable_module_in_package, spec_olean_path};
         let (mut plan, dag, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?, std::collections::BTreeMap::new());
+        plan.unsupported = !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
         for n in dag.nodes.values() {
             plan.node_sources.push(n.src_path.clone());
             plan.sources.push(n.src_path.clone());
@@ -1487,7 +1499,8 @@ impl BuildCoverage {
                 plan.optional_pairs.push(Self::with_hash(clean_path(&path.with_extension("ir.sig"))));
                 for member in members { let (p, hash) = Self::with_hash(member); plan.flattened.extend([p, hash]); }
                 plan.flattened.push(clean_path(&path.with_extension("trace")));
-                for opt_p in [clean_path(&spec.build_ir_dir.join(format!("{rel}.setup.json"))), clean_path(&spec.pkg_root.join(".lake/build/.turbo_verified_sources.json"))] {
+                let manifest = trusted_audit.then(|| clean_path(&spec.pkg_root.join(".lake/build/.turbo_verified_sources.json")));
+                for opt_p in std::iter::once(clean_path(&spec.build_ir_dir.join(format!("{rel}.setup.json")))).chain(manifest) {
                     if !plan.optional_setup.contains(&opt_p) { plan.optional_setup.push(opt_p); }
                 }
             }
@@ -1685,6 +1698,7 @@ fn run_build(
     };
     let (is_untrusted, preserve) = (trust_domain.starts_with("untrusted"), worktree_auto_link_disabled(&canon_dir));
     let effective_audit = audit || is_untrusted;
+    crate::module_builder::validate_audit_domain(&trust_domain, effective_audit)?;
     anyhow::ensure!(!is_untrusted || has_lake_config(&canon_dir), "untrusted builds require a Lake configuration");
     let audit_mode = if effective_audit { "kernel_replay" } else { "fast_local" };
     let effective_trust_domain = if !effective_audit {
@@ -1695,6 +1709,7 @@ fn run_build(
     } else {
         trust_domain.clone()
     };
+    let trusted_audit = effective_audit && effective_trust_domain == "trusted";
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt) = (Vec::new(), targets.clone(), None);
     if has_lake_config(&canon_dir) {
@@ -1708,7 +1723,7 @@ fn run_build(
         let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets) };
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
-            let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets)).transpose()?;
+            let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets, effective_audit, trusted_audit)).transpose()?;
             ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
             let build_report = crate::module_builder::build_project_modules_native_with_audit(
                 store, &canon_dir, &targets, &effective_trust_domain, pin_level, is_untrusted, json_output, None, effective_audit,
@@ -1762,7 +1777,7 @@ fn run_build(
         workspace_cfg_opt = Some(cfg);
     }
     let cfg = workspace_cfg_opt.as_ref().context("missing Lake configuration for full build")?;
-    let mut coverage = BuildCoverage::plan(cfg, &module_prep_targets)?;
+    let mut coverage = BuildCoverage::plan(cfg, &module_prep_targets, effective_audit, trusted_audit)?;
     let (base_key, interface_hash, file_hashes) = compute_project_interface_key_fast_summary(store, &canon_dir, &toolchain, &targets, &effective_trust_domain)?;
     let scoped = coverage.scoped_key(&canon_dir, &base_key, &file_hashes)?;
     let unbound = scoped.is_none();
@@ -1805,7 +1820,8 @@ fn run_build(
         Ok(())
     };
     match outcome {
-        Some(SingleflightOutcome::CacheHit { outputs, coalesced }) => {
+        Some(SingleflightOutcome::CacheHit { mut outputs, coalesced }) => {
+            filter_verified_sources(&mut outputs, trusted_audit);
             anyhow::ensure!(coverage.matches(&canon_dir, &outputs), "full cache entry does not cover selected modules");
             let linked = store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
             if !preserve {
@@ -1921,9 +1937,9 @@ fn run_build(
                 }
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
                 let (outputs, reg_blobs) = if targets.is_empty() {
-                    stage_lake_build_outputs(store, &canon_dir)?
+                    stage_lake_build_outputs(store, &canon_dir, trusted_audit)?
                 } else {
-                    stage_lake_build_outputs_for_paths(store, &canon_dir, &build_report.staged_target_paths)?
+                    stage_lake_build_outputs_for_paths(store, &canon_dir, &build_report.staged_target_paths, trusted_audit)?
                 };
                 let required = &build_report.staged_target_paths[link_start..];
                 if !required.is_empty() {
@@ -2521,7 +2537,7 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
                 assert_eq!(anchor_lean_path_entry_with_base(PathBuf::from(bad), Some(&base))?, base.join(bad));
             }
             let _sc = crate::module_builder::ScopedCallerEnvGuard::new(Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()), Some(base.clone()));
-            assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && BuildCoverage::plan(&cfg, &[]).is_ok());
+            assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
             drop(_sc);
         }
         std::env::set_var("LEAN_PATH", format!(" {} ", shadow.display()));
@@ -2536,7 +2552,7 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
         std::env::set_var("LEAN_PATH", &lit);
         assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![lit.clone()]);
         assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Prebuilt(p) if p == lit.join("Std.olean")));
-        assert!(BuildCoverage::plan(&cfg, &[]).is_err());
+        assert!(BuildCoverage::plan(&cfg, &[], true, true).is_err());
         Ok(())
     })();
     match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
@@ -2566,12 +2582,17 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
     fs::create_dir_all(&root_lib)?;
     let res = (|| -> Result<()> {
         let (cfg, ucfg) = (resolve_project_config(&root)?, resolve_project_config_with_trust(&root, true)?);
-        assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && matches!(resolve_import_site(&cfg, "Depd"), ImportSite::Module(_)) && BuildCoverage::plan(&cfg, &[]).is_ok());
+        assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && matches!(resolve_import_site(&cfg, "Depd"), ImportSite::Module(_)) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
+        // #769/#775: an imported host-reader wrapper keeps the whole build out of the CAS in both modes.
+        assert!(!BuildCoverage::plan(&cfg, &[], false, false)?.unsupported && !BuildCoverage::plan(&cfg, &[], true, true)?.unsupported);
+        fs::write(root.join("vendor/d/Depd.lean"), "def depVal : Nat := 7\ndef readKey (k : String) := IO.getEnv k\n")?;
+        assert!(BuildCoverage::plan(&cfg, &[], false, false)?.unsupported && BuildCoverage::plan(&cfg, &[], true, true)?.unsupported);
+        fs::write(root.join("vendor/d/Depd.lean"), "def depVal : Nat := 7\n")?;
         for (m, bytes) in [("Std", &b"rogue-std"[..]), ("Depd", &b"rogue-dep"[..])] {
             let rogue = root_lib.join(format!("{m}.olean"));
             fs::write(&rogue, bytes)?;
             assert!(matches!(resolve_import_site(&cfg, m), ImportSite::Unresolved) && !import_pin_current(&cfg, &DepImportMemo::default(), m, None));
-            assert!(BuildCoverage::plan(&cfg, &[]).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err());
+            assert!(BuildCoverage::plan(&cfg, &[], true, true).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err());
             fs::remove_file(&rogue)?;
         }
         Ok(())
