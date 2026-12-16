@@ -1209,6 +1209,10 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
     let (snap_lp, _) = ensure_bound_audit_closure(&snap, "replay_and_audit_before_replay")?;
     let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
     let parent_snap_lp = snapshot_parent_search_path(&snap).unwrap_or_else(|| snap_lp.clone());
+    // Authority is recorded per replay slice and per audit chunk as soon as it passed (#795), so
+    // an interrupted or OOM-killed run resumes from the verified batches. A failed slice or chunk
+    // records nothing, and audit rows follow only once every module replayed.
+    let mut record = snapshot_authority_recorder(store, cfg, &snap, lean_path_env, extra_root_lib)?;
     kernel_replay_modules_exec_pinned(
         &store.root,
         cfg,
@@ -1217,7 +1221,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
         &[],
         false,
         pinned_fd,
-        None,
+        Some(&mut |slice: &[String]| record(slice, &[])),
     )?;
     let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_replay")?;
     if !sorted_audit.is_empty() {
@@ -1255,6 +1259,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                     audit_rlimit_mb,
                 )?;
                 let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_chunk")?;
+                record(&[], chunk)?;
             }
         } else {
             let bootstrap_env = build_auditor_bootstrap_env(cfg);
@@ -1262,9 +1267,12 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
             let store_root = store.root.clone();
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
             std::thread::scope(|s| {
                 for _ in 0..parallelism {
-                    s.spawn(|| loop {
+                    let (done_tx, next_idx, first_err) = (done_tx.clone(), &next_idx, &first_err);
+                    let (chunks, snap, store_root) = (&chunks, &snap, &store_root);
+                    s.spawn(move || loop {
                         if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
                             break;
                         }
@@ -1301,7 +1309,18 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                             }
                             break;
                         }
+                        let _ = done_tx.send(idx);
                     });
+                }
+                drop(done_tx);
+                // Chunks are recorded on this thread (the store is not shared) as they pass.
+                for idx in done_rx {
+                    if let Err(e) = record(&[], chunks[idx]) {
+                        if let Ok(mut g) = first_err.lock() {
+                            g.get_or_insert(e);
+                        }
+                        break;
+                    }
                 }
             });
             if let Some(e) = first_err.into_inner().ok().flatten() {
@@ -1309,15 +1328,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
             }
         }
     }
-    record_snapshot_modules_in_store(
-        store,
-        cfg,
-        &snap,
-        &union_mods,
-        &sorted_audit,
-        lean_path_env,
-        extra_root_lib,
-    )?;
+    drop(record);
     ensure_live_closure_matches_snapshot(&snap, "replay_and_audit_complete")?;
     Ok(Some(snap))
 }
@@ -1463,36 +1474,81 @@ pub(super) fn build_replay_closure_batches(
         }
     }
 
-    // Scan `topo_all` in topological order while tracking `tainted` (non-batch modules that
-    // transitively import at least one module in `cur_batch`). Flushing whenever `m` imports a
-    // `tainted` module or `cur_batch.len() >= batch_size` guarantees no frontier import outside
-    // `cur_batch` can reach `cur_batch`.
+    let (mut batches, seen_targets) = partition_replay_targets(
+        topo_all,
+        &target_set,
+        batch_size,
+        replay_batch_byte_budget(),
+        |m| {
+            let Some(Some(p)) = path_memo.get(m) else {
+                return Ok((Vec::new(), 0));
+            };
+            let (imps, _) = crate::module_builder::read_olean_binary_imports_cached(p)?;
+            let bytes = fs::metadata(p).map_or(0, |md| md.len());
+            Ok((imps.into_iter().map(|i| i.module).collect(), bytes))
+        },
+    )?;
+    // Any target module whose `.olean` was missing on disk (so `resolve_non_tc` returned `None`)
+    // MUST still be passed to `--kernel-replay-module` so it fails closed with the exact Lean error!
+    for m in mod_names {
+        if !seen_targets.contains(m) {
+            batches.push(vec![m.clone()]);
+        }
+    }
+    Ok(batches)
+}
+
+/// Default cap on the summed `.olean` bytes of one replay closure slice (#795): the slice child
+/// loads all its members, so heavy modules (TauCeti, Mathlib) replay a few at a time or alone
+/// instead of 32 at once. `TURBO_LEAN_REPLAY_BATCH_MAX_MB` overrides it.
+const REPLAY_BATCH_BYTE_BUDGET_MB: u64 = 128;
+
+fn replay_batch_byte_budget() -> u64 {
+    std::env::var("TURBO_LEAN_REPLAY_BATCH_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .unwrap_or(REPLAY_BATCH_BYTE_BUDGET_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Partition the targets of `topo` (dependencies first) into slices of at most `batch_size`
+/// modules and `byte_budget` summed `.olean` bytes; a target at or over the budget replays alone.
+/// `info(m)` gives `m`'s direct imports and `.olean` size. Scanning while tracking `tainted`
+/// (non-slice modules that transitively import the current slice) and flushing whenever a target
+/// imports a tainted module guarantees no frontier import outside a slice can reach the slice.
+/// Returns the slices and the targets seen in `topo`.
+pub(super) fn partition_replay_targets(
+    topo: Vec<String>,
+    targets: &std::collections::HashSet<String>,
+    batch_size: usize,
+    byte_budget: u64,
+    mut info: impl FnMut(&str) -> Result<(Vec<String>, u64)>,
+) -> Result<(Vec<Vec<String>>, std::collections::HashSet<String>)> {
     let mut batches: Vec<Vec<String>> = Vec::new();
     let mut cur_batch: Vec<String> = Vec::new();
-    let mut cur_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut tainted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for m in topo_all {
-        let direct_imps: Vec<String> = if let Some(Some(p)) = path_memo.get(&m) {
-            crate::module_builder::read_olean_binary_imports_cached(p)?
-                .0
-                .into_iter()
-                .map(|i| i.module)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if target_set.contains(&m) {
+    let mut cur_bytes = 0u64;
+    let mut cur_set = std::collections::HashSet::new();
+    let mut tainted = std::collections::HashSet::new();
+    let mut seen_targets = std::collections::HashSet::new();
+    for m in topo {
+        let (direct_imps, bytes) = info(&m)?;
+        if targets.contains(&m) {
             seen_targets.insert(m.clone());
             let touches_tainted = direct_imps.iter().any(|imp| tainted.contains(imp));
-            if !cur_batch.is_empty() && (cur_batch.len() >= batch_size || touches_tainted) {
+            let over_budget = cur_bytes.max(bytes) >= byte_budget
+                || cur_bytes.saturating_add(bytes) > byte_budget;
+            if !cur_batch.is_empty()
+                && (cur_batch.len() >= batch_size || touches_tainted || over_budget)
+            {
                 batches.push(std::mem::take(&mut cur_batch));
                 cur_set.clear();
                 tainted.clear();
+                cur_bytes = 0;
             }
             cur_set.insert(m.clone());
             cur_batch.push(m);
+            cur_bytes = cur_bytes.saturating_add(bytes);
         } else if !cur_set.is_empty()
             && direct_imps
                 .iter()
@@ -1504,14 +1560,7 @@ pub(super) fn build_replay_closure_batches(
     if !cur_batch.is_empty() {
         batches.push(cur_batch);
     }
-    // Any target module whose `.olean` was missing on disk (so `resolve_non_tc` returned `None`)
-    // MUST still be passed to `--kernel-replay-module` so it fails closed with the exact Lean error!
-    for m in mod_names {
-        if !seen_targets.contains(m) {
-            batches.push(vec![m.clone()]);
-        }
-    }
-    Ok(batches)
+    Ok((batches, seen_targets))
 }
 
 pub(crate) fn kernel_replay_modules_exec_pinned(
