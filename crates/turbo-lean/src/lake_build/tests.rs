@@ -179,6 +179,120 @@ mod output_ownership {
     }) }
 }
 
+mod check_ownership {
+    use super::*;
+    use super::output_ownership::{fixture, project, put, read_only};
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    fn git(root: &Path, args: &[&str]) -> Result<()> {
+        let git = std::env::var_os("TURBO_LEAN_GIT").unwrap_or_else(|| "git".into());
+        let status = Command::new(git).current_dir(root).args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]).args(args)
+            .envs([("GIT_AUTHOR_NAME", "T"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "T"), ("GIT_COMMITTER_EMAIL", "t@t")])
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?}");
+        Ok(())
+    }
+    fn commit(root: &Path) -> Result<()> {
+        ["init -q", "add -A", "commit -qm init"].iter().try_for_each(|a| git(root, &a.split(' ').collect::<Vec<_>>()))
+    }
+    fn check(store: &mut TurboStore, root: &Path, file: &str, emit: bool, decl: Option<&str>, sorry: bool) -> Result<serde_json::Value> {
+        crate::check::run_check_command_inner(store, true, true, false, emit, root.join(file), decl.map(Into::into),
+            root.to_path_buf(), Some(1), false, None, sorry)
+    }
+    /// The outermost error is the preflight refusal, not a later failure that mentions it.
+    fn refused<T>(result: Result<T>) -> bool {
+        result.is_err_and(|e| e.to_string().contains("Lake output ownership"))
+    }
+    fn rows(store: &TurboStore) -> Result<i64> {
+        ["actions", "action_outputs", "blobs", "worktree_file_blobs"].iter().try_fold(0, |n, t| {
+            Ok(n + store.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0))?)
+        })
+    }
+
+    /// `cf34e260` F2.1/F2.2 and `e760cb35` B2: every check mode refuses before import refresh,
+    /// purge, elaboration, `.olean` write or CAS commit, with and without non-local edits at `HEAD`.
+    /// The edit does not elaborate, so a refusal after elaboration would report that error instead.
+    #[test]
+    fn check_preflights_forward_and_reverse_outputs() -> Result<()> { fixture(|tmp, _| {
+        let seed = "lean_lib Seed\nlean_lib App where\n  globs := #[.submodules `App]\n";
+        let lean = |pkg: &str, extra: &str| format!("import Lake\nopen Lake DSL\npackage app where\n  srcDir := \"src\"\n  \
+            buildDir := \".\"\n  irDir := \".\"\n  leanLibDir := \"objs\"\n{pkg}{extra}{seed}");
+        let dep = "require dep from \"vendor/dep\"\n";
+        let manifest = r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#;
+        let sources = [("src/Seed.lean", "def seed := 1\n"), ("src/App/Sub.lean", "import Seed\n#eval seed\n")];
+        let toml = |ir: &str| format!("srcDir = \"src\"\nbuildDir = \".\"\nirDir = \"{ir}\"\n[[lean_lib]]\nname = \"Helper\"\n[[lean_lib]]\nname = \"App\"\n");
+        for (case, config, extra, hand) in [
+            ("forward", toml("src"), vec![("src/App.lean", "import Helper\n"), ("src/Helper.lean", "#eval 1\n")], "src/Helper.c"),
+            ("reverse", toml(".") + "[[lean_lib]]\nname = \"src\"",
+                vec![("src/Helper.lean", "def h := 1\n"), ("src/App.lean", "def a := 1\n"), ("src/src/Dep.lean", "import Helper\n#eval h\n")],
+                "src/Dep.c"),
+            ("input", lean("", "input_file hand where\n  path := \"App/Sub.c\"\n"), vec![], "App/Sub.c"),
+            ("marker", lean("", ""), vec![("App/lakefile.toml", "name = \"old\"")], "App/Sub.c"),
+            ("alias", lean("", ""), vec![("gen/Sub.c", "hand")], "gen/Sub.c"),
+            ("dep", lean(dep, ""), vec![("vendor/dep/lakefile.toml", "name = \"dep\"\nbuildDir = \".\"\nirDir = \".\"\n[[lean_lib]]\nname = \"Dep\""),
+                ("vendor/dep/Dep.lean", "def d := 1\n"), ("lake-manifest.json", manifest)], "vendor/dep/Dep.c"),
+        ] {
+            let mut files = extra.clone();
+            if case != "forward" && case != "reverse" { files.extend(sources); }
+            let root = project(tmp, case, &config, &files)?;
+            if case == "alias" { symlink("gen", root.join("App"))?; } else { put(&root.join(hand), "hand")?; }
+            read_only(&root.join(hand))?;
+            let mut store = TurboStore::open(Some(&root.join(".store")))?;
+            commit(&root)?;
+            let target = if case == "forward" { "src/App.lean" } else if case == "reverse" { "src/Helper.lean" } else { "src/Seed.lean" };
+            for edited in [false, true] {
+                if edited { fs::write(root.join(target), format!("{}theorem extra : True := missingIdent\n", fs::read_to_string(root.join(target))?))?; }
+                for (emit, decl, file) in [(false, None, target), (true, None, target), (false, Some("extra"), target), (false, None, "src")] {
+                    let result = check(&mut store, &root, file, emit, decl, false);
+                    // Before the edit `extra` does not exist, so #853's `--decl` preflight refuses first (also before any write).
+                    let decl_miss = !edited && decl.is_some() && result.as_ref().is_err_and(|e| e.to_string().starts_with("Declaration `extra` not found"));
+                    assert!(decl_miss || refused(result), "{case} edited={edited} emit={emit} decl={decl:?} {file}");
+                }
+                let meta = fs::metadata(root.join(hand))?;
+                assert_eq!((fs::read(root.join(hand))?, meta.mode() & 0o777), (b"hand".to_vec(), 0o444), "{case}");
+                assert!(!root.join("objs").exists() && !root.join("src/Seed.c").exists() && rows(&store)? == 0, "{case}");
+            }
+        }
+        // Positive control: a disjoint layout checks the edit and its reverse dependents.
+        let root = project(tmp, "safe", &lean("", "").replace("irDir := \".\"", "irDir := \"ir\""), &sources)?;
+        let mut store = TurboStore::open(Some(&root.join(".store")))?;
+        commit(&root)?;
+        fs::write(root.join("src/Seed.lean"), "def seed := 1\ndef extra := 2\n")?;
+        let out = check(&mut store, &root, "src/Seed.lean", false, None, false)?;
+        assert!(out["status"] == "file_verified" && out["phase_timings"]["phases_ms"]["dependent_recheck"].is_number(), "{out:#}");
+        let out = check(&mut store, &root, "src/Seed.lean", true, None, false)?;
+        assert!(out["olean_emitted"] == true && root.join("objs/Seed.olean").is_file(), "{out:#}");
+        Ok(())
+    }) }
+
+    /// `e760cb35` B3: sorry, refresh and stale purges validate `.lake/build` fallbacks and never
+    /// unlink a protected `0o444` input there, nor follow a symlinked fallback directory.
+    #[test]
+    fn fallback_purges_keep_protected_inputs() -> Result<()> { fixture(|tmp, _| {
+        let input = ".lake/build/ir/App/Dep.c";
+        let root = project(tmp, "b3", &format!("import Lake\nopen Lake DSL\npackage app where\n  buildDir := \"out\"\n\
+            input_file hand where\n  path := \"{input}\"\nlean_lib App where\n  needs := #[hand]\n"),
+            &[("App.lean", "import App.Dep\n"), ("App/Dep.lean", "theorem t : 1 = 1 := sorry\n"), (input, "hand")])?;
+        read_only(&root.join(input))?;
+        let mut store = TurboStore::open(Some(&root.join(".store")))?;
+        commit(&root)?;
+        assert!(refused(validate_check_layout(&root)));
+        assert!(refused(purge_workspace_sorry_artifacts_and_manifest(&root, &[root.join("App/Dep.lean")], &[])));
+        purge_sorry_artifacts_after_allow_sorry_failure(&root, &[root.join("App/Dep.lean")]);
+        for (file, sorry) in [("App/Dep.lean", true), ("App.lean", true), ("App.lean", false)] {
+            assert!(refused(check(&mut store, &root, file, false, None, sorry)), "{file}");
+        }
+        assert_eq!((fs::read(root.join(input))?, fs::metadata(root.join(input))?.mode() & 0o777), (b"hand".to_vec(), 0o444));
+        // The removal primitive itself refuses a redirected fallback directory.
+        let root = project(tmp, "link", "", &[("keep/Dep.c", "keep")])?;
+        fs::create_dir_all(root.join(".lake/build/ir"))?;
+        symlink("../../../keep", root.join(".lake/build/ir/App"))?;
+        assert!(remove_module_build_artifacts_checked(&root, "App/Dep").is_err());
+        assert_eq!(fs::read(root.join("keep/Dep.c"))?, b"keep");
+        Ok(())
+    }) }
+}
+
     #[test]
     fn configured_lean_path_preserves_base_and_search_order() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());

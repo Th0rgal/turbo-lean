@@ -903,54 +903,8 @@ pub(super) fn verify_module_olean_and_imports_replayed_in_store(
 }
 
 pub(super) fn remove_module_node_artifacts(node: &crate::module_builder::ModuleNode) {
-    let rel_slash = crate::module_builder::module_name_to_rel_slash(&node.module_name);
-    let olean_suffix = format!("{rel_slash}.olean");
-    let c_suffix = format!("{rel_slash}.c");
-    if let Some(lib_base) = node
-        .olean_path
-        .to_string_lossy()
-        .strip_suffix(&olean_suffix)
-    {
-        let lib_lean_dir = PathBuf::from(lib_base.trim_end_matches('/'));
-        for suffix in [
-            ".olean",
-            ".olean.hash",
-            ".olean.server",
-            ".olean.server.hash",
-            ".olean.private",
-            ".olean.private.hash",
-            ".ilean",
-            ".ilean.hash",
-            ".ir",
-            ".ir.hash",
-            ".ir.sig",
-            ".ir.sig.hash",
-            ".trace",
-        ] {
-            let _ = fs::remove_file(lib_lean_dir.join(format!("{rel_slash}{suffix}")));
-        }
-    } else {
-        let _ = fs::remove_file(&node.olean_path);
-    }
-    if let Some(ir_base) = node.c_path.to_string_lossy().strip_suffix(&c_suffix) {
-        let ir_dir = PathBuf::from(ir_base.trim_end_matches('/'));
-        for suffix in [
-            ".c",
-            ".c.hash",
-            ".ltar",
-            ".ltar.hash",
-            ".bc",
-            ".bc.hash",
-            ".setup.json",
-            ".ilean",
-            ".ilean.hash",
-            ".trace",
-        ] {
-            let _ = fs::remove_file(ir_dir.join(format!("{rel_slash}{suffix}")));
-        }
-    } else {
-        let _ = fs::remove_file(&node.c_path);
-    }
+    let rel = crate::module_builder::module_name_to_rel_slash(&node.module_name);
+    let _ = remove_build_artifacts_in_dirs_checked(&node.pkg_root, &node.build_lib_lean_dir, &node.build_ir_dir, &rel);
 }
 
 pub(crate) fn purge_sorry_artifacts_after_allow_sorry_failure(
@@ -1113,17 +1067,20 @@ pub(super) fn purge_workspace_sorry_artifacts_and_manifest(
     canon_dir: &Path,
     extra_seed_files: &[PathBuf],
     extra_seed_mods: &[String],
-) -> HashSet<String> {
+) -> Result<HashSet<String>> {
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let (sorry_mod_set, sorry_canon_paths, closure_opt) =
         collect_workspace_sorry_taint(canon_dir, extra_seed_files, extra_seed_mods);
     if sorry_mod_set.is_empty() && sorry_canon_paths.is_empty() {
-        return sorry_mod_set;
+        return Ok(sorry_mod_set);
     }
 
-    // Purge all build artifacts for tainted modules.
+    // Purge all build artifacts for tainted modules, including `.lake/build`
+    // fallbacks, only after the same ownership preflight as a check.
+    validate_check_layout(canon_dir)?;
     if let Some(ref closure) = closure_opt {
         if let Some(ref dag) = closure.dag {
+            validate_module_outputs(&closure.cfg, dag)?;
             for m in &sorry_mod_set {
                 if let Some(node) = dag.nodes.get(m) {
                     remove_module_node_artifacts(node);
@@ -1183,73 +1140,28 @@ pub(super) fn purge_workspace_sorry_artifacts_and_manifest(
         }
     }
 
-    sorry_mod_set
+    Ok(sorry_mod_set)
 }
 
-pub(super) fn remove_file_if_present_checked(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => anyhow::bail!(
-            "Failed to purge stale build artifact `{}` before Lake refresh: {}",
-            path.display(),
-            e
-        ),
-    }
-}
-
-pub(super) fn remove_build_artifacts_in_dirs_checked(
-    lib_lean_dir: &Path,
-    ir_dir: &Path,
-    rel_slash: &str,
-) -> Result<()> {
-    for suffix in [
-        ".olean",
-        ".olean.hash",
-        ".olean.server",
-        ".olean.server.hash",
-        ".olean.private",
-        ".olean.private.hash",
-        ".ilean",
-        ".ilean.hash",
-        ".ir",
-        ".ir.hash",
-        ".ir.sig",
-        ".ir.sig.hash",
-        ".trace",
-    ] {
-        let p = lib_lean_dir.join(format!("{}{}", rel_slash, suffix));
-        remove_file_if_present_checked(&p)?;
-    }
-    for suffix in [
-        ".c",
-        ".c.hash",
-        ".ltar",
-        ".ltar.hash",
-        ".bc",
-        ".bc.hash",
-        ".setup.json",
-        ".ilean",
-        ".ilean.hash",
-        ".trace",
-    ] {
-        let p = ir_dir.join(format!("{}{}", rel_slash, suffix));
-        remove_file_if_present_checked(&p)?;
-    }
-    Ok(())
+/// Remove a module's refresh artifacts below `root` without following symlinks.
+pub(super) fn remove_build_artifacts_in_dirs_checked(root: &Path, lib: &Path, ir: &Path, rel: &str) -> Result<()> {
+    visit_refresh_artifacts(lib, ir, rel, |path| {
+        crate::db::remove_artifact(root, &path)
+            .with_context(|| format!("Failed to purge stale build artifact `{}` before Lake refresh", path.display()))
+    })
 }
 
 pub(crate) fn remove_spec_build_artifacts_checked(
     spec: &crate::module_builder::DiscoveredModuleSpec,
 ) -> Result<()> {
     let rel_slash = crate::module_builder::module_name_to_rel_slash(&spec.module_name);
-    remove_build_artifacts_in_dirs_checked(&spec.build_lib_lean_dir, &spec.build_ir_dir, &rel_slash)
+    remove_build_artifacts_in_dirs_checked(&spec.pkg_root, &spec.build_lib_lean_dir, &spec.build_ir_dir, &rel_slash)
 }
 
 pub(super) fn remove_module_build_artifacts_checked(canon_dir: &Path, rel_slash: &str) -> Result<()> {
     let lib_lean_dir = canon_dir.join(".lake/build/lib/lean");
     let ir_dir = canon_dir.join(".lake/build/ir");
-    remove_build_artifacts_in_dirs_checked(&lib_lean_dir, &ir_dir, rel_slash)
+    remove_build_artifacts_in_dirs_checked(canon_dir, &lib_lean_dir, &ir_dir, rel_slash)
 }
 
 pub(super) fn remove_module_build_artifacts(canon_dir: &Path, rel_slash: &str) {
@@ -2098,6 +2010,8 @@ pub(super) fn ensure_project_imports_fresh_inner(
         anyhow::bail!("{}", frozen_cone_stale_upstream_error(&targets));
     }
     if has_lake_config(canon_dir) {
+        // Refresh, host-effect and stale non-target purges below all remove files.
+        validate_check_layout(canon_dir)?;
         let (lake_targets, non_target_stale): (Vec<String>, Vec<String>) = if let Some(ref cfg) = root_cfg {
             targets.iter().cloned().partition(|m| is_importable_pkg_module(cfg, m))
         } else if let Some(pkg) = crate::module_builder::optional_package_config(canon_dir).ok().flatten() {
@@ -2285,6 +2199,12 @@ pub(super) fn lake_build_modules_opts(
     )?;
     let check_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None);
     if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
+        let (_, prep) = crate::module_builder::resolve_requested_exe_link_targets(&cfg, modules);
+        match crate::module_builder::build_module_dag(&cfg, &prep) {
+            Ok(dag) => validate_module_outputs(&cfg, &dag)?,
+            // Lake reports an unbuildable target itself; still check every declared output first.
+            Err(_) => validate_check_layout(canon_dir)?,
+        }
         crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
             Some(&cfg),
             &check_files,
@@ -4047,6 +3967,53 @@ pub(super) fn check_and_audit_standalone_modules(
 /// imports them, directly or not (Lake replays unchanged imports from its build or artifact
 /// cache). Without a module graph it re-checks every `lean_lib`; without a Lake config it
 /// refuses to pass. Returns the number of modules re-checked (0: all libraries).
+/// The Lake workspace a check of `target` refreshes and whose dependents it rechecks.
+pub(crate) fn check_lake_root(canon_dir: &Path, target: &Path) -> PathBuf {
+    let lake_root = target.canonicalize().ok().and_then(|f| {
+        f.ancestors()
+            .find(|a| has_lake_config(a) || a.join("lake-manifest.json").is_file())
+            .map(PathBuf::from)
+    });
+    let dir = if has_lake_config(canon_dir) || canon_dir.join("lake-manifest.json").is_file() {
+        canon_dir.to_path_buf()
+    } else {
+        lake_root.unwrap_or_else(|| canon_dir.to_path_buf())
+    };
+    // An empty project dir means the working directory (`current_dir("")` cannot spawn Lake).
+    let dir = Path::new(".").join(dir);
+    dir.canonicalize().unwrap_or(dir)
+}
+
+/// Ownership preflight for `check`, before any import refresh, purge, elaboration, `.olean`
+/// write or CAS commit: every module of every package inside `project` (library globs,
+/// executables and dependencies included) may be refreshed or rechecked as a dependent.
+pub(crate) fn validate_check_layout(project: &Path) -> Result<()> {
+    // Ownership is declared by a package config; a bare manifest declares no outputs.
+    if crate::module_builder::package_config_path(project, None)?.is_none() {
+        return Ok(());
+    }
+    let cfg = crate::module_builder::snapshot_import_config(project).with_context(|| {
+        format!("Failed to resolve Lean options and workspace configuration in {}", project.display())
+    })?;
+    let root = &cfg.root_pkg.pkg_root;
+    let mut specs = Vec::new();
+    let packages = std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs).enumerate();
+    for (i, pkg) in packages.filter(|(_, p)| p.pkg_root.starts_with(root)) {
+        let mut names: Vec<String> = pkg.exes.iter().map(|exe| exe.root.clone()).collect();
+        // Like Lake's `isLocalModule`, a library builds its globs and anything below a root.
+        // A missing root has no module to refresh; its declared namespace is still checked.
+        for lib in &pkg.libs {
+            let below = lib.roots.iter().map(|r| crate::module_builder::GlobSpec::AndSubmodules(r.clone()));
+            for glob in lib.globs.iter().cloned().chain(below) {
+                let modules = crate::module_builder::expand_glob_in_dir(&pkg.lib_src_dir(lib), &glob, false)?;
+                names.extend(modules.into_iter().map(|(m, _)| m));
+            }
+        }
+        specs.extend(names.iter().filter_map(|m| crate::module_builder::resolve_module_in_package(pkg, i == 0, m)));
+    }
+    validate_refresh_outputs(&cfg, &specs)
+}
+
 pub(crate) fn recheck_dependents_if_nonlocal(
     store: &TurboStore,
     canon_dir: &Path,
@@ -4089,19 +4056,8 @@ pub(crate) fn ensure_no_statement_changes_for_check(canon_dir: &Path, target: &P
 }
 
 fn check_project_dir_and_file(canon_dir: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
-    let lake_root = target.canonicalize().ok().and_then(|f| {
-        f.ancestors()
-            .find(|a| has_lake_config(a) || a.join("lake-manifest.json").is_file())
-            .map(PathBuf::from)
-    });
-    let dir = if has_lake_config(canon_dir) || canon_dir.join("lake-manifest.json").is_file() {
-        canon_dir.to_path_buf()
-    } else {
-        lake_root.unwrap_or_else(|| canon_dir.to_path_buf())
-    };
-    // An empty project dir means the working directory (`current_dir("")` cannot spawn Lake).
-    let dir = Path::new(".").join(dir);
-    let dir = dir.canonicalize().unwrap_or(dir);
+    let dir = check_lake_root(canon_dir, target);
+    validate_check_layout(&dir)?;
     let _ = crate::module_builder::try_project_lake_inputs_tag(&dir)?;
     let file = Some(dir.join(target))
         .filter(|f| f.exists())
@@ -4230,7 +4186,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 .context("Dependent modules failed strict soundness audit")
             })();
             let sorry_mod_set =
-                purge_workspace_sorry_artifacts_and_manifest(&dir, &seed_files, &rechecked_mods);
+                purge_workspace_sorry_artifacts_and_manifest(&dir, &seed_files, &rechecked_mods)?;
             dependent_audit?;
             if !allow_sorry && decl_with_sorry_siblings {
                 let canon_target = file.canonicalize().unwrap_or_else(|_| file.clone());
@@ -4692,7 +4648,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                         &dir,
                         &closure_files,
                         &closure_mods,
-                    );
+                    )?;
                     let mut clean_files = Vec::new();
                     let mut clean_mods = Vec::new();
                     for (rf, rm) in closure_files.iter().zip(closure_mods.iter()) {
@@ -4739,7 +4695,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
         // already committed at `HEAD` and refreshed by `ensure_project_imports_fresh_for_check`),
         // purge any sorry-tainted workspace `.olean` / `.ir` / `.c` artifacts and manifest entries.
         let _ =
-            purge_workspace_sorry_artifacts_and_manifest(&dir, std::slice::from_ref(&file), &[]);
+            purge_workspace_sorry_artifacts_and_manifest(&dir, std::slice::from_ref(&file), &[])?;
     }
     Ok(())
 }
@@ -5810,7 +5766,11 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
             canon_dir.display()
         );
     }
+    validate_check_layout(canon_dir)?;
     let closure = compute_project_dependent_closure(canon_dir, edits, false)?;
+    if let Some(dag) = &closure.dag {
+        validate_module_outputs(&closure.cfg, dag)?;
+    }
     {
         let allowed = splitter::allowed_axioms();
         let assurance = crate::module_builder::discover_trusted_assurance_surface(

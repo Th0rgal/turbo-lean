@@ -580,6 +580,9 @@ pub(crate) fn run_check_command_inner(
     let _lifecycle = crate::zygote::lifecycle_lock(false)?;
     let t0 = phase_timer.started_at();
     let (canon_dir, mut resolved_file) = resolve_check_project_and_target(&file, &project_dir);
+    // Every mode may refresh imports, purge artifacts or recheck dependents: check all
+    // outputs those can touch before any of them, any elaboration, or any CAS write.
+    crate::lake_build::validate_check_layout(&crate::lake_build::check_lake_root(&canon_dir, &resolved_file))?;
     crate::module_builder::try_project_lake_inputs_tag(&canon_dir)?;
     let toolchain = detect_toolchain(&canon_dir);
     let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(

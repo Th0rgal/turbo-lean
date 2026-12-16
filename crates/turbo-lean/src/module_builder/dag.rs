@@ -8549,7 +8549,7 @@ pub(crate) fn lib_all_roots_missing(pkg: &PackageConfig, lib: &LeanLibConfig) ->
             .all(|r| expand_glob_in_dir(&lib_src, &GlobSpec::One(r.clone()), true).is_err())
 }
 
-pub(super) fn expand_glob_in_dir(
+pub(crate) fn expand_glob_in_dir(
     src_root: &Path,
     glob: &GlobSpec,
     require_exists: bool,
