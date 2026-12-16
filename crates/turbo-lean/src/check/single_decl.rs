@@ -1014,7 +1014,7 @@ theorem good : Witness.value = 7 := rfl
     }
 
     /// `open A B C ..` reads each name under those before it, which must not make 2^n readings:
-    /// 24 imported namespaces, the file's own, and inside a declaration.
+    /// 24 imported namespaces, the file's own, a structure's first, and inside a declaration.
     #[test]
     fn test_cone_long_opens_stay_cheap() -> Result<()> {
         let core = "Nat List Array Option String Char Int Fin Bool Prod Sum Function Except Id \
@@ -1035,6 +1035,7 @@ theorem good : Witness.value = 7 := rfl
             let both = format!("open {}\nopen {core}\n", own_opens.join(" "));
             for (opens, proof) in [
                 (format!("open {core}\n"), "zq".to_string()),
+                (format!("open S {core}\n"), "zq".to_string()),
                 (both, "zq".to_string()),
                 (String::new(), format!("by\n  open {core} in exact zq")),
             ] {
@@ -1331,6 +1332,134 @@ theorem good : Witness.value = 7 := rfl
             let cone = cone_within(&src, "target", 60).context("over 60 s")??;
             assert_eq!(cone == src, whole, "{words} words");
         }
+        Ok(())
+    }
+
+    /// #848 notes' generated members: inside `namespace T`, `toP` is Lean's parent projection
+    /// `T.toP`, `val` a field, `inj` the constructor's `K.mk.inj`, `casesOn` the recursor. The
+    /// cone keeps the declaration owning such an unlisted name and keeps looking past it.
+    #[test]
+    fn test_cone_keeps_owners_of_generated_names() -> Result<()> {
+        let ok = |dirty: bool| ["trivial", "sorry"][dirty as usize];
+        let shadow = |ty: &str, def: &str, ns: &str, dirty: bool| {
+            let ok = ok(dirty);
+            // A recursor's universe is fixed by its motive.
+            let motive = matches!(def, "casesOn" | "rec");
+            let pin = if motive {
+                " (motive := fun _ => True)"
+            } else {
+                ""
+            };
+            format!(
+                "theorem ok : True := {ok}\n{ty}\ndef {def} : Nat := 0\nnamespace {ns}\n\
+                 theorem target : True := by\n  have := @{def}{pin}\n  trivial\nend {ns}\n"
+            )
+        };
+        let p = "structure P where\n  q : Nat\n  h : ok = ok";
+        let pa = "structure P (α : Type) where\n  q : α\n  h : ok = ok";
+        let k = "inductive K\n  | mk (n : Nat) (h : ok = ok)";
+        let mut owned = Vec::new();
+        for dirty in [true, false] {
+            for (ty, def, ns) in [
+                (format!("{p}\nstructure T extends P"), "toP", "T"),
+                (format!("{p}\nstructure T extends (P)"), "toP", "T"),
+                (
+                    format!("{p}\nstructure T extends myProj : P"),
+                    "myProj",
+                    "T",
+                ),
+                (format!("{pa}\nstructure T extends (P) Nat"), "toP", "T"),
+                (format!("{pa}\nstructure T extends @P Nat"), "toP", "T"),
+                (
+                    "structure K where\n  val : Nat\n  h : ok = ok".into(),
+                    "val",
+                    "K",
+                ),
+                (
+                    "structure K where\n  build ::\n  val : Nat\n  h : ok = ok".into(),
+                    "build",
+                    "K",
+                ),
+                (k.into(), "inj", "K.mk"),
+                (k.into(), "injEq", "K.mk"),
+                (k.into(), "sizeOf_spec", "K.mk"),
+                (
+                    "structure K where\n  n : Nat\n  h : ok = ok".into(),
+                    "inj",
+                    "K.mk",
+                ),
+                (k.into(), "casesOn", "K"),
+                (k.into(), "rec", "K"),
+            ] {
+                owned.push((shadow(&ty, def, ns, dirty), format!("{ns}.target"), dirty));
+            }
+            for class in ["class C where", "class C :="] {
+                let src = format!(
+                    "{class}\n  val : True\ninstance inst : C := ⟨{}⟩\ntheorem val : True := \
+                     trivial\nnamespace C\ntheorem target : True := val\nend C\n",
+                    ok(dirty)
+                );
+                owned.push((src, "C.target".into(), dirty));
+            }
+        }
+        // Inside `Outer`, `open S` opens the structure's `Outer.S`, which no listed name is
+        // under; its `mk` is generated.
+        let opened = "namespace Outer\nstructure S where\n  val : True\nopen S in\n\
+                      theorem target : True := (mk trivial).val\nend Outer\n";
+        owned.push((opened.to_string(), "Outer.target".into(), false));
+        // A `def` owns its equation lemmas, named in full or, inside `namespace f`, as `eq_1`
+        // behind a `first` that would skip the branch failing for want of `f` in the cone.
+        for dirty in [true, false] {
+            let body = ["n", "sorry"][usize::from(dirty)];
+            let src = format!(
+                "def f (n : Nat) : Nat := {body}\n\
+                 theorem target : True := by\n  have := @f.eq_1\n  trivial\n"
+            );
+            owned.push((src, "target".into(), dirty));
+            let body = ["1", "sorry"][usize::from(dirty)];
+            let bare = format!(
+                "def f : Nat := {body}\nnamespace f\n\
+                 theorem target : True := by first | (have := @eq_1; trivial) | trivial\nend f\n"
+            );
+            owned.push((bare, "f.target".into(), dirty));
+        }
+        // A `where` or `let rec` helper `go` of `f` is `f.go`, whatever it is called: inside
+        // `namespace f` and for `f.target`, `go` is Lean's `f.go`, not the root `go`. So is a
+        // theorem's `where` helper.
+        for dirty in [true, false] {
+            let body = ["1", "sorry"][usize::from(dirty)];
+            let where_def = format!("def f : Nat := go\n  where go : Nat := {body}");
+            let let_rec = format!("def f : Nat :=\n  let rec go : Nat := {body}\n  go");
+            for decl in [where_def, let_rec] {
+                let header = format!(
+                    "def go : Nat := 0\n{decl}\nnamespace f\ntheorem target : go = go := rfl\n\
+                     end f\n"
+                );
+                owned.push((header, "f.target".into(), dirty));
+                let dotted =
+                    format!("def go : Nat := 0\n{decl}\ntheorem f.target : go = go := rfl\n");
+                owned.push((dotted, "f.target".into(), dirty));
+            }
+            let theorem = format!(
+                "theorem go : True := trivial\ntheorem f : True := go\n  where go : True := {}\n\
+                 namespace f\ntheorem target : True := go\nend f\n",
+                ok(dirty)
+            );
+            owned.push((theorem, "f.target".into(), dirty));
+        }
+        let cases: Vec<_> = owned
+            .iter()
+            .map(|(src, decl, rejects)| (src.clone(), decl.as_str(), *rejects))
+            .collect();
+        assert_cone_agrees_with_lean("cone_generated_names", &cases)?;
+        // The cost: past an owner the lookup goes on, so a sorry'd root `go` refuses a target that
+        // Lean reads as using the clean `f.go`.
+        let costly = "def go : Nat := sorry\ndef f : Nat := go\n  where go : Nat := 1\n\
+                      namespace f\ntheorem target : go = go := rfl\nend f\n";
+        let split = split_lean_source(costly, &[]);
+        let idx =
+            splitter::find_decl_shard_index(&split.shards, "f.target")?.context("f.target")?;
+        assert!(audited_cone_source(costly, &split.shards[idx]).is_err());
         Ok(())
     }
 
@@ -3309,6 +3438,56 @@ fn cone_scope_prefixes(namespace: &str, implicit: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a declaration has helpers of its own: a `where` clause or a `let rec`, each named
+/// under the declaration (`where go` and `let rec go` in `f` are both `f.go`). A `where` that
+/// gives a structure's fields counts too; that only keeps the declaration where a lookup tries a
+/// name under it.
+fn cone_has_helpers(clean_text: &str) -> bool {
+    let mut words = clean_text
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\'')))
+        .filter(|word| !word.is_empty());
+    let mut after_let = false;
+    words.any(|word| {
+        let helper = word == "where" || (after_let && word == "rec");
+        after_let = word == "let";
+        helper
+    })
+}
+
+/// Whether Lean may generate `name` under a `def` or a theorem: an equation or unfolding lemma
+/// (`f.eq_1`, `f.eq_def`), a matcher or an abstracted proof (`f.match_1`, `f.proof_1`), a
+/// functional induction or cases principle, a congruence lemma, or a recursion helper
+/// (`f._unary`).
+fn cone_def_generated_name(name: &str) -> bool {
+    let numbered = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    numbered("eq_")
+        || numbered("match_")
+        || numbered("proof_")
+        || matches!(
+            name,
+            "eq_def"
+                | "eq_unfold"
+                | "induct"
+                | "induct_unfolding"
+                | "mutual_induct"
+                | "mutual_induct_unfolding"
+                | "fun_cases"
+                | "fun_cases_unfolding"
+                | "fixpoint_induct"
+                | "partial_correctness"
+                | "congr_simp"
+                | "_unary"
+                | "_binary"
+                | "_mutual"
+                | "_unfold"
+                | "_sunfold"
+                | "_unsafe_rec"
+        )
+}
+
 /// The namespaces an `open` clause opens and the index of the `in` ending it, from the words
 /// after `open`: none for `open scoped`, and `X` for `open X hiding a`, `open X (a)` and
 /// `open X renaming a → b`, whose other words name what `X` exports.
@@ -3862,6 +4041,9 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         // (`f.match_1`, a theorem's `T.match_1` from a `match` in its statement), `None` for an
         // `example`, which has no name.
         namespace: Option<bool>,
+        // Whether the declaration has helpers of its own (`where go`, `let rec go`), which Lean
+        // names under it (`f.go`) by any name.
+        helpers: bool,
         uncertain_prefixes: usize,
         protected_decl: bool,
         names: Vec<String>,
@@ -4166,6 +4348,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 "example" => None,
                 _ => Some(false),
             },
+            helpers: cone_has_helpers(sub_span.clean_text),
             uncertain_prefixes: if implicit.1 { 0 } else { implicit.0.len() },
             protected_decl: attributes.iter().any(|t| t == "protected"),
             names,
@@ -4309,11 +4492,33 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             name_to_nodes.entry(nm.clone()).or_default().push(idx);
         }
     }
+    // Lean generates names under a declaration that `names` does not list (`C.val`, `T.toP`,
+    // `K.casesOn`, `K.mk.inj`, `f.eq_1`, `f.go` for a `where go`), so an unlisted `key` may still
+    // exist: its owners. A `def` or a theorem owns its equation lemmas, matchers and recursion
+    // helpers, and any name once it has `where` or `let rec` helpers of its own.
+    let owners = |key: &str, before: usize| -> Vec<usize> {
+        let components = splitter::split_lean_name_components(key);
+        let owns = |i: usize, len: usize| match nodes[i].namespace {
+            Some(true) => true,
+            _ if nodes[i].helpers => true,
+            Some(false) => cone_def_generated_name(components[len]),
+            None => false,
+        };
+        (1..components.len())
+            .flat_map(|len| {
+                let owner = name_to_nodes.get(&components[..len].join("."));
+                owner.into_iter().flatten().map(move |&i| (i, len))
+            })
+            .filter(|&(i, len)| owns(i, len) && nodes[i].top_idx <= before)
+            .map(|(i, _)| i)
+            .collect()
+    };
     // Lean looks a name up at the root and in the opened namespaces as one candidate set, and
     // takes the candidate that fits (two that fit are an ambiguity error): `union` reads past a
     // root hit. `edges` reads a dependency the cone must keep, so it also takes every reading of
-    // the opens, the command's own `open ... in`s included. Trigger matching takes Lean's readings
-    // of the opens, and the command's own `open ... in`s.
+    // the opens, the command's own `open ... in`s included, and the owners of an unlisted name it
+    // tries before a hit, which keep the lookup going. Trigger matching takes Lean's readings of
+    // the opens, and the command's own `open ... in`s.
     let resolve_with = |node: &DeclNode, dep: &str, edges: bool, union: bool| -> Vec<usize> {
         let rooted = dep.strip_prefix("_root_.");
         let atomic = splitter::split_lean_name_components(dep).len() == 1;
@@ -4331,20 +4536,22 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             let key = rooted
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{prefix}{dep}"));
-            if let Some(indices) = name_to_nodes.get(&key) {
-                let candidates: Vec<_> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&i| nodes[i].top_idx <= node.top_idx)
-                    .collect();
-                if !candidates.is_empty() {
-                    // Atomic names skip `protected` matches; uncertain namespaces keep looking.
-                    let skipped = atomic && candidates.iter().any(|&i| nodes[i].protected_decl);
-                    opened.extend(candidates);
-                    if !in_opens && !skipped && p_idx >= node.uncertain_prefixes {
-                        return opened;
-                    }
+            let candidates: Vec<_> = name_to_nodes
+                .get(&key)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&i| nodes[i].top_idx <= node.top_idx)
+                .collect();
+            if !candidates.is_empty() {
+                // Atomic names skip `protected` matches; uncertain namespaces keep looking.
+                let skipped = atomic && candidates.iter().any(|&i| nodes[i].protected_decl);
+                opened.extend(candidates);
+                if !in_opens && !skipped && p_idx >= node.uncertain_prefixes {
+                    return opened;
                 }
+            } else if edges {
+                opened.extend(owners(&key, node.top_idx));
             }
             if rooted.is_some() {
                 break;
