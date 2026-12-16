@@ -1350,6 +1350,9 @@ fn run(cli: Cli) -> Result<()> {
     std::env::remove_var(splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV);
     if let Some(ref dir) = dir {
         let config = splitter::read_project_config(dir, rev)?.unwrap_or_default();
+        if let Some(warning) = shm_cache::unknown_project_toml_warning(&config) {
+            eprintln!("turbo-lean: warning: {warning}");
+        }
         config_kernel_setting = shm_cache::toml_value(&config, "kernel", "engine")
             .map(|v| shm_cache::unquote_toml_scalar(&v));
         if rev.is_some()
@@ -2204,6 +2207,8 @@ fn run(cli: Cli) -> Result<()> {
             // restarts after this process built or waited for the worker. The worker is the one
             // of the project the check runs in, which `.` may only contain (`check proj/A.lean`).
             let _budget_restart = if remote_http.is_none() {
+                // Refuse a bad Lake config or an unknown `--decl` before the worker build (#815).
+                check::check_static_preflight(&file, &project_dir, decl.as_deref())?;
                 let worker_project = check::check_project_dir(&file, &project_dir);
                 let built = zygote::ensure_worker_for_project(&worker_project, Some(&store.root))?;
                 if splitter::allow_macro_cmd_enabled() {
