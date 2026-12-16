@@ -3450,6 +3450,19 @@ pub(super) fn build_worker_crash_diagnostics(
         message.push_str(": ");
         message.push_str(&stderr_tail);
     }
+    // #794: a worker under the `--max-memory-mb` cap that died allocating (Lean's `INTERNAL
+    // PANIC: out of memory`, exit 1) or by a signal names the cap and the knobs that raise it.
+    if let Some(mb) = worker.rlimit_mb {
+        message.push_str(&match status {
+            Some(st) => ReplayWorkerBudget::memory_kill_note(&st, &stderr_tail, Some(mb)),
+            None if stderr_tail.to_ascii_lowercase().contains("out of memory") => format!(
+                "\nworker failed to allocate under the per-worker memory cap of {mb} MiB \
+                 (RLIMIT_DATA from --max-memory-mb / TURBO_LEAN_MAX_MEMORY_MB); raise the \
+                 budget or lower the worker count"
+            ),
+            None => String::new(),
+        });
+    }
     WorkerCrashDiagnostics {
         message,
         status,
