@@ -21021,9 +21021,8 @@ end Fixture
             sides.push((store, dir.join(format!("shm_{side}"))));
         }
         // Both walks, run independently so that a refresh failure does not hide the replay
-        // outcome. Returns the outcome and how many artifact entries the prefetch stored.
-        // Returns the outcome, how many artifact entries the prefetch stored, and what a second
-        // prefetch in its window visited.
+        // outcome. Returns the outcome, how many artifact entries the prefetch stored, and what a
+        // second prefetch in its window visited.
         let run = |side: usize| -> Result<(String, usize, ImportPrefetchReport)> {
             let (store, staging) = &sides[side];
             let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
@@ -21367,11 +21366,18 @@ end Fixture
 
     /// A Lake input declaration the static parser cannot hash (here a dependency `input_dir` with
     /// an unsupported field, which still lets the configuration resolve) fails the check-time
-    /// refresh before the prefetch reads anything.
+    /// refresh before the prefetch reads anything. On the same fixture with the same worker count,
+    /// the refresh's prefetch entry does read the closure: the refresh could have prefetched. A
+    /// one-CPU host caps the prefetch at one worker, so the test is skipped there.
     #[test]
     fn import_prefetch_runs_after_the_lake_inputs_preflight() -> Result<()> {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skipping: one CPU caps the prefetch at one worker");
+            return Ok(());
+        }
         let _env_guard = native_build_env_guard();
         let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
+        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "4");
         let dir = make_temp_test_dir("import_prefetch_inputs");
         let Some(fx) = import_prefetch_fixture(&dir)? else {
             return Ok(());
@@ -21396,6 +21402,20 @@ end Fixture
         })?;
         assert!(refresh.as_ref().is_err_and(|e| e.contains("depSources")), "{refresh:?}");
         assert_eq!(stored, 0, "the prefetch ran before the preflight");
+        // Another test's prefetch may hold the process budget for a moment, so this may need a
+        // few tries.
+        let mut control = 0;
+        for _ in 0..20 {
+            control = in_one_window(|| {
+                prefetch_import_closure_for_refresh(&fx.app, &fx.targets, None);
+                Ok(memo_entries(&fx))
+            })?;
+            if control > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(control > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -21494,9 +21514,14 @@ end Fixture
 
     /// Every import refresh runs the prefetch once its Lake input check passes, here through the
     /// entry the agent-step evaluators, fastcheck pair extraction and the standalone audit call,
-    /// sized by the memory governor when no `--jobs` reaches it: 512 MiB runs none.
+    /// sized by the memory governor when no `--jobs` reaches it: 512 MiB runs none. A one-CPU host
+    /// caps the prefetch at one worker, so the test is skipped there.
     #[test]
     fn import_prefetch_in_every_refresh_follows_the_memory_governor() -> Result<()> {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skipping: one CPU caps the prefetch at one worker");
+            return Ok(());
+        }
         let _env_guard = native_build_env_guard();
         let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "");
