@@ -2365,6 +2365,10 @@ end Good
                 "theorem LE.le.my_trans {a b c : Nat} (h₁ : a ≤ b) (h₂ : b ≤ c) : a ≤ c :=\n  Nat.le_trans h₁ h₂\ntheorem good (a b : Nat) (hab : a ≤ b) : a ≤ b := by\n  by_cases h : a ≤ b\n  · exact h.my_trans (Nat.le_refl b)\n  · exact absurd hab h\n",
                 "good",
             ),
+            (
+                "theorem LE.le.my_trans {a b c : Nat} (h₁ : a ≤ b) (h₂ : b ≤ c) : a ≤ c :=\n  Nat.le_trans h₁ h₂\ntheorem good (a b : Nat) (hab : a ≤ b) : a ≤ b :=\n  if h : a ≤ b then h.my_trans (Nat.le_refl b) else absurd hab h\n",
+                "good",
+            ),
             // `open Nat` does not reach `Draft.helper`; `hiding ux` hides `Op.ux`, which the
             // `open` still needs; the root `A.b` is final for a dotted name.
             (
@@ -2575,13 +2579,24 @@ theorem good : True := by
             cone_zygote_errors("<zygote-decl>:3:7: error: x", &lines, "/w/Jo Smith/A.lean"),
             "/w/Jo Smith/A.lean:9:7: error: x"
         );
-        // A remote failure carries them in the server's JSON body.
+        // A remote failure carries them in the `error` field of the server's JSON body; with no
+        // field to decode nothing is mapped, so no cone line is shown under the file's name.
         let remote = "HTTP request POST http://h/check-shard failed (HTTP 500): {\"error\":\"Remote shard verification failed for `target`:\\n<zygote-decl>:3:7: error: x\",\"status\":\"error\"}";
-        let mapped = cone_remote_error(remote, &lines, "A/B.lean");
-        assert!(
-            mapped.starts_with("HTTP request POST") && mapped.contains("A/B.lean:9:7: error: x"),
-            "{mapped}"
+        assert_eq!(
+            cone_remote_error(remote, &lines, "A/B.lean").as_deref(),
+            Some("Remote shard verification failed for `target`:\nA/B.lean:9:7: error: x")
         );
+        for unread in [
+            &remote[..remote.len() - 1],
+            "HTTP request POST http://h/check-shard failed (HTTP 500): {\"error\":7}",
+            "connection refused",
+        ] {
+            assert_eq!(
+                cone_remote_error(unread, &lines, "A/B.lean"),
+                None,
+                "{unread}"
+            );
+        }
         // The cone's hygiene report names the source line too: `helper` is line 1 of the cone.
         let src = "theorem unrelated : True := trivial\n\ntheorem helper : True := sorry\n\ntheorem target : True := helper\n";
         let split = split_lean_source(src, &[]);
@@ -2607,19 +2622,34 @@ theorem good : True := by
             "leanprover/lean4:v4.36.0\n",
         )?;
         let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
-        // The cone leaves out the `#check`, which nothing depends on, with the `Op.ux` it
-        // names; it keeps the `variable` of a closed section with the `MyType` it names,
-        // which Lean needs with `autoImplicit` off.
-        for (name, src, decl) in [
+        // The cone leaves out a `#check` or `#print`, which nothing depends on, with the `Op.ux`
+        // it names, also behind `open ... in` or `set_option ... in`. It keeps a `#eval`, which
+        // can change the environment, and the `variable` of a closed section, each with what it
+        // names (Lean needs `MyType` with `autoImplicit` off).
+        for (name, src, decl, kept) in [
             (
                 "Check.lean",
                 "namespace Op\n\ntheorem ux : True := trivial\n\n#check ux\n\ntheorem target : True := trivial\n\nend Op\n",
                 "Op.target",
+                &[][..],
+            ),
+            (
+                "CheckIn.lean",
+                "namespace Op\ntheorem ux : True := trivial\nend Op\nopen Op in #check ux\nset_option pp.all true in #print Op.ux\ntheorem target : True := trivial\n",
+                "target",
+                &[],
+            ),
+            (
+                "Eval.lean",
+                "def size : Nat := 3\n#eval size\ntheorem target : True := trivial\n",
+                "target",
+                &["def size", "#eval size"],
             ),
             (
                 "Variable.lean",
                 "set_option autoImplicit false\n\ndef MyType : Type := Nat\n\nsection\nvariable (x : MyType)\nend\n\ntheorem target : True := trivial\n",
                 "target",
+                &["def MyType", "variable (x : MyType)"],
             ),
         ] {
             let file = scratch.path.join(name);
@@ -2638,7 +2668,13 @@ theorem good : True := by
             let idx = splitter::find_decl_shard_index(&split.shards, decl)?
                 .with_context(|| format!("no shard for {decl}"))?;
             let cone = build_decl_cone(src, &split.shards[idx]);
-            assert!(!cone.source.contains("#check"), "{}", cone.source);
+            assert!(
+                !cone.source.contains("#check")
+                    && !cone.source.contains("#print")
+                    && kept.iter().all(|line| cone.source.contains(line)),
+                "{name}:\n{}",
+                cone.source
+            );
             let result = crate::check::evaluate_check_command_value(
                 &mut store,
                 file,
@@ -2812,7 +2848,13 @@ theorem good : True := by
             ("generalize hx : f a = x", &["hx", "x"]),
             ("wlog h : a ≤ b", &["h"]),
             ("suffices h : a ≤ b by exact h", &["h"]),
+            ("rsuffices h : a ≤ b", &["h"]),
             ("cases h : f a", &["h"]),
+            ("haveI h : Inhabited T := ⟨t⟩", &["h"]),
+            ("letI h : Inhabited T := ⟨t⟩", &["h"]),
+            ("replace h : a ≤ b := hab", &["h"]),
+            ("exact if h : a ≤ b then h else hab", &["h"]),
+            ("match h : f a with", &["h"]),
         ] {
             let bound = binders(&format!("theorem target : True := by\n  {line}\n  trivial"));
             assert!(
@@ -2826,6 +2868,8 @@ theorem good : True := by
             bound.iter().any(|n| n == "h") && !bound.iter().any(|n| n == "g"),
             "{bound:?}"
         );
+        let bound = binders("theorem target : True := if g 0 = 0 then trivial else trivial");
+        assert!(!bound.iter().any(|n| n == "g"), "{bound:?}");
         let bound = binders("theorem target : True := (fun a ↦ g a) 0");
         assert!(
             bound.iter().any(|n| n == "a") && !bound.iter().any(|n| n == "g"),
@@ -2836,29 +2880,38 @@ theorem good : True := by
     #[test]
     fn test_cone_shares_the_scope_of_explicit_opens() {
         // Each alias of `open Op (a b)` resolves where the `open` is, so its scope holds every
-        // `open` before it. Copied, 40 such commands would give 3^40 nested entries per
-        // declaration; shared, the cone builds at once.
-        let mut src = String::from(
-            "namespace Op\ntheorem a : True := trivial\ntheorem b : True := trivial\nend Op\n",
-        );
-        for _ in 0..40 {
-            src.push_str("open Op (a b)\n");
-        }
-        for i in 0..100 {
-            src.push_str(&format!("theorem t{i} : True := a\n"));
-        }
-        src.push_str("theorem target : True := b\n");
-        let split = split_lean_source(&src, &[]);
-        let idx = splitter::find_decl_shard_index(&split.shards, "target")
-            .unwrap()
-            .unwrap();
-        let started = Instant::now();
-        let cone = build_decl_cone(&src, &split.shards[idx]);
-        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+        // `open` before it. Copied, each such command would triple what every declaration
+        // holds (3^10 = 59049 entries for 10 of them); shared, 10 build about as fast as 5.
+        let build = |opens: usize| {
+            let mut src = String::from(
+                "namespace Op\ntheorem a : True := trivial\ntheorem b : True := trivial\nend Op\n",
+            );
+            for _ in 0..opens {
+                src.push_str("open Op (a b)\n");
+            }
+            for i in 0..60 {
+                src.push_str(&format!("theorem t{i} : True := a\n"));
+            }
+            src.push_str("theorem target : True := b\n");
+            let split = split_lean_source(&src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")
+                .unwrap()
+                .unwrap();
+            let started = Instant::now();
+            let cone = build_decl_cone(&src, &split.shards[idx]);
+            let elapsed = started.elapsed();
+            assert!(
+                cone.source.contains("theorem b : True := trivial") && !cone.source.contains("t0"),
+                "{}",
+                cone.source
+            );
+            elapsed
+        };
+        let few = build(5);
+        let more = build(10);
         assert!(
-            cone.source.contains("theorem b : True := trivial") && !cone.source.contains("t0"),
-            "{}",
-            cone.source
+            more < few * 20 + std::time::Duration::from_millis(200),
+            "5 opens: {few:?}, 10 opens: {more:?}"
         );
     }
 
@@ -4139,17 +4192,21 @@ fn cone_command_header(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// A command that only reports on the environment (`#check`, `#print`, ...): no declaration
-/// depends on it, so the cone leaves it out instead of keeping what it names.
-fn cone_query_command(text: &str) -> bool {
-    let word = text
-        .trim_start()
-        .split(|c: char| c.is_whitespace())
+/// The first word of a command, after any `open ... in` or `set_option ... in` prefixes.
+fn cone_command_word(text: &str) -> &str {
+    splitter::strip_leading_in_command_prefixes(text)
+        .split(char::is_whitespace)
         .next()
-        .unwrap_or("");
+        .unwrap_or("")
+}
+
+/// A command that only reports on the environment (`#check`, `#print`, ...), also behind
+/// `open ... in`: no declaration depends on it, so the cone leaves it out instead of keeping
+/// what it names. `#eval` can change the environment, so it is not one.
+fn cone_query_command(text: &str) -> bool {
     matches!(
-        word,
-        "#check" | "#check_failure" | "#print" | "#reduce" | "#synth" | "#eval"
+        cone_command_word(text),
+        "#check" | "#check_failure" | "#print" | "#reduce" | "#synth"
     )
 }
 
@@ -4320,6 +4377,9 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
                 | "case"
                 | "let"
                 | "have"
+                | "haveI"
+                | "letI"
+                | "replace"
                 | "by_cases"
                 | "by_contra"
                 | "choose"
@@ -4327,7 +4387,10 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
                 | "generalize"
                 | "wlog"
                 | "suffices"
+                | "rsuffices"
                 | "cases"
+                | "if"
+                | "match"
                 | "∀"
                 | "∃"
                 | "λ"
@@ -4343,6 +4406,15 @@ fn cone_dependency_tokens(text: &str) -> (Vec<String>, Vec<String>) {
         // `:` too, so it reads the whole line. The other forms (`let ⟨a, b⟩ :=`, `have h :`,
         // `by_cases h :`, `intro a b`) stop at their first `:`. Reading too many names as
         // locals only keeps more declarations.
+        // `if h : c then` and `match h : e with` bind `h`; `if c then` binds nothing.
+        if matches!(token, "if" | "match") {
+            if let [(name, ..), (":", ..), ..] = &tokens[idx + 1..] {
+                if is_atomic(name) {
+                    bind(name);
+                }
+            }
+            continue;
+        }
         let binder_notation = matches!(token, "∀" | "∃" | "λ" | "fun" | "∑" | "∏");
         let whole_line = token == "generalize";
         let depth = tokens[idx].3;
@@ -4996,21 +5068,15 @@ fn cone_zygote_errors(errors: &str, lines: &ConeLines, file_display: &str) -> St
         .replace("<zygote-shard>", file_display)
 }
 
-/// A remote `check-shard` failure for the cone at source lines. The server returns the zygote's
-/// diagnostics in the `error` field of a JSON body, which may follow a prefix such as the HTTP
-/// status, so the positions are mapped in that field's decoded text.
-fn cone_remote_error(text: &str, lines: &ConeLines, file_display: &str) -> String {
-    let Some(start) = text.find('{') else {
-        return cone_zygote_errors(text, lines, file_display);
-    };
-    let Ok(mut body) = serde_json::from_str::<serde_json::Value>(&text[start..]) else {
-        return cone_zygote_errors(text, lines, file_display);
-    };
-    let Some(error) = body.get("error").and_then(|error| error.as_str()) else {
-        return text.to_string();
-    };
-    body["error"] = cone_zygote_errors(error, lines, file_display).into();
-    format!("{}{}", &text[..start], body)
+/// The diagnostics of a remote `check-shard` failure for the cone, at source lines. The server
+/// returns them, at cone lines, in the `error` field of a JSON body that may follow a prefix
+/// such as the HTTP status; only that decoded field is mapped. `None` when there is no such
+/// field to read, so a caller never shows a cone line under the file's name.
+fn cone_remote_error(text: &str, lines: &ConeLines, file_display: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(&text[text.find('{')?..]).ok()?;
+    let error = body.get("error")?.as_str()?;
+    let mapped = cone_zygote_errors(error, lines, file_display);
+    (mapped != error).then_some(mapped)
 }
 
 /// The field names a declaration's references may look up, each with the reference.
@@ -5730,9 +5796,9 @@ fn build_decl_cone(src: &str, shard: &splitter::TheoremShard) -> DeclCone {
                     });
                 exports.push(export);
             }
-            let first_word = command.split(char::is_whitespace).next().unwrap_or("");
+            // `open Op in add_decl_doc ux` is read as `add_decl_doc ux`.
             let scope_command = matches!(
-                first_word,
+                cone_command_word(command),
                 "namespace"
                     | "section"
                     | "noncomputable"
@@ -6396,7 +6462,16 @@ pub(super) fn check_single_decl(
     // Shard diagnostics report cone lines; the user reads source lines.
     let at_source_lines = |text: &str| cone_source_positions(text, &cone_lines, &cone_file_display);
     let zygote_errors = |text: &str| cone_zygote_errors(text, &cone_lines, &cone_file_display);
-    let remote_error = |text: &str| cone_remote_error(text, &cone_lines, &cone_file_display);
+    // A remote failure for the cone reports cone lines, which the server cannot map: add them at
+    // source lines on top of the error, which stays the source of the chain.
+    let at_source = |err: anyhow::Error, text: &str, is_fast: bool| -> anyhow::Error {
+        match cone_remote_error(text, &cone_lines, &cone_file_display).filter(|_| !is_fast) {
+            Some(mapped) => err.context(format!(
+                "Remote shard check failed for `{target_decl}` at these source lines:\n{mapped}"
+            )),
+            None => err,
+        }
+    };
     let cone_clean_for_certification =
         splitter::audit_hygiene(&splitter::strip_lean_comments(&cone_src))
             .is_clean_for_certification();
@@ -7082,17 +7157,12 @@ pub(super) fn check_single_decl(
                                         "Remote shard check for `{target_decl}` on {endpoint} missed or mismatched `kernel_type_hash`"
                                     ));
                                 } else {
-                                    // The server's positions are the cone's, which it cannot map.
-                                    let reported = if is_fast {
-                                        rj.to_string()
-                                    } else {
-                                        remote_error(&rj.to_string())
-                                    };
-                                    last_err = Some(anyhow::anyhow!(
+                                    let err = anyhow::anyhow!(
                                         "Remote shard check failed on {}: {}",
                                         endpoint,
-                                        reported
-                                    ));
+                                        rj
+                                    );
+                                    last_err = Some(at_source(err, &rj.to_string(), is_fast));
                                 }
                             }
                             Err(e) => {
@@ -7102,11 +7172,9 @@ pub(super) fn check_single_decl(
                             }
                         }
                     }
-                    Err(e) if !is_fast => {
-                        last_err = Some(anyhow::anyhow!(remote_error(&format!("{e:#}"))));
-                    }
                     Err(e) => {
-                        last_err = Some(e);
+                        let text = format!("{e:#}");
+                        last_err = Some(at_source(e, &text, is_fast));
                     }
                 }
             }
