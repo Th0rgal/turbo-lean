@@ -270,10 +270,14 @@ fn zygote_toolchain_label(lean_bin: &Path) -> String {
 /// Where every store of this user finds and publishes worker binaries: the private
 /// `$TMPDIR` dir, else the user's persistent store, so a daemon's private store reuses the
 /// worker its CLI built instead of compiling it again.
-fn zygote_shared_dir(bin_dir: &Path) -> Option<PathBuf> {
-    private_shared_zygote_dir().or_else(|| {
-        let user_bins = crate::shm_cache::cache_root().join("fastcheck_bins");
-        (user_bins != bin_dir && owned_private_entry(&user_bins, true)).then_some(user_bins)
+fn zygote_shared_dir(bin_dir: &Path) -> Option<(Option<PathBuf>, PathBuf)> {
+    private_shared_zygote_dir().map(|d| (None, d)).or_else(|| {
+        let (user_root, uid) = (crate::shm_cache::cache_root(), unsafe { libc::geteuid() });
+        let user_bins = user_root.join("fastcheck_bins");
+        use std::os::unix::fs::MetadataExt;
+        (user_bins != bin_dir && crate::db::open_store_subdir_fd(&user_root, "fastcheck_bins", false)
+            .and_then(|fd| fd.metadata()).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0))
+            .then_some((Some(user_root), user_bins))
     })
 }
 
@@ -283,15 +287,75 @@ fn zygote_shared_dir(bin_dir: &Path) -> Option<PathBuf> {
 fn zygote_lock_dir(bin_dir: &Path) -> PathBuf {
     private_shared_zygote_dir()
         .or_else(|| {
-            let user_bins = crate::shm_cache::cache_root().join("fastcheck_bins");
-            ensure_private_dir(&user_bins).ok()?;
-            Some(user_bins)
+            let user_root = crate::shm_cache::cache_root();
+            ensure_private_store_dir(&user_root, Path::new("fastcheck_bins")).ok()?;
+            Some(user_root.join("fastcheck_bins"))
         })
         .unwrap_or_else(|| bin_dir.to_path_buf())
 }
 
 fn zygote_build_lock_path(bin_dir: &Path, bin_name: &str) -> PathBuf {
     zygote_lock_dir(bin_dir).join(format!(".{bin_name}.lock"))
+}
+
+fn ensure_private_store_dir(store_root: &Path, rel: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    crate::shm_cache::register_store_root(store_root);
+    let fd = crate::db::open_store_dir_fd(store_root, &store_root.join(rel), true)?;
+    let m = fd.metadata()?;
+    anyhow::ensure!(m.is_dir() && m.uid() == unsafe { libc::geteuid() }, "`{}` is not a private directory owned by this user", store_root.join(rel).display());
+    if m.mode() & 0o077 != 0 { fd.set_permissions(fs::Permissions::from_mode(0o700))?; }
+    Ok(fd)
+}
+
+fn open_worker_dir_fd(store_root: Option<&Path>, dir: &Path, create: bool) -> std::io::Result<fs::File> {
+    match store_root { Some(sr) => crate::db::open_store_dir_fd(sr, dir, create), None => crate::db::open_dir_fd(dir, true) }
+}
+
+fn check_reg_or_absent_in_dir(dir_fd: &fs::File, leaf: &str) -> std::io::Result<()> {
+    match crate::db::stat_in_dir_nofollow(dir_fd, &crate::db::c_store_leaf(leaf)?) {
+        Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+struct WorkerScratchGuard(PathBuf, String);
+impl Drop for WorkerScratchGuard {
+    fn drop(&mut self) {
+        if let Ok(bfd) = crate::db::open_store_subdir_fd(&self.0, "fastcheck_bins", false) {
+            let _ = crate::db::remove_dir_tree_at_nofollow(&bfd, &self.1);
+        }
+    }
+}
+
+pub(crate) fn acquire_zygote_lock_anchored(store_root: &Path, lock_path: &Path, create: bool, nonblocking: bool) -> std::io::Result<Option<fs::File>> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let (Some(parent), Some(leaf)) = (lock_path.parent(), lock_path.file_name().and_then(|s| s.to_str())) else {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid lock path"));
+    };
+    let user_root = crate::shm_cache::cache_root();
+    let dir_fd = if parent == store_root.join("fastcheck_bins") { crate::db::open_store_subdir_fd(store_root, "fastcheck_bins", create)? }
+        else if parent == user_root.join("fastcheck_bins") { crate::db::open_store_subdir_fd(&user_root, "fastcheck_bins", create)? }
+        else { crate::db::open_dir_fd(parent, true)? };
+    check_reg_or_absent_in_dir(&dir_fd, leaf)?;
+    let c = crate::db::c_store_leaf(leaf)?;
+    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if create { libc::O_CREAT } else { 0 };
+    let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let f = unsafe { fs::File::from_raw_fd(fd) };
+    if !f.metadata()?.is_file() { return Err(std::io::Error::from_raw_os_error(libc::ELOOP)); }
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 }) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return if nonblocking && err.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(err) };
+    }
+    Ok(Some(f))
+}
+
+fn split_lock_root_sub(lock_path: &Path) -> Option<(PathBuf, String)> {
+    let dir = lock_path.parent()?;
+    let sub = dir.file_name()?.to_str()?.to_string();
+    Some((dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf(), sub))
 }
 
 /// Create `dir` (mode 0700) and require it to be ours and private.
@@ -320,91 +384,84 @@ fn worker_seal_path(bin: &Path) -> PathBuf {
     bin.with_file_name(name)
 }
 
-fn file_blake3(path: &Path) -> std::io::Result<String> {
-    let mut hasher = blake3::Hasher::new();
-    std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-/// Write `bin`'s seal (its digest) to `seal`, mode 0600 whatever the umask, and sync it.
-fn write_seal(bin: &Path, seal: &Path) -> std::io::Result<()> {
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut out = opts.open(seal)?;
-    #[cfg(unix)]
-    out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    out.write_all(file_blake3(bin)?.as_bytes())?;
-    out.sync_all()
-}
-
 /// Write `tmp`'s digest next to `dest`, then move `tmp` to `dest`, syncing the file before and
 /// the directory after the rename: a crash leaves the old state or the complete new one.
-fn publish_sealed(tmp: &Path, dest: &Path) -> Result<()> {
-    fs::File::open(tmp)?.sync_all()?;
-    let seal = worker_seal_path(dest);
-    let seal_name = seal.file_name().unwrap_or_default().to_string_lossy();
-    let seal_tmp = seal.with_file_name(format!(".{seal_name}.{}.tmp", next_tmp_id()));
-    write_seal(tmp, &seal_tmp)?;
-    fs::rename(&seal_tmp, &seal)?;
-    fs::rename(tmp, dest)?;
-    if let Some(dir) = dest.parent() {
-        fs::File::open(dir)?.sync_all()?;
-    }
+pub(crate) fn publish_sealed_anchored(store_root: Option<&Path>, tmp: &Path, dest: &Path) -> Result<()> {
+    let (Some(dest_dir), Some(dest_leaf)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str())) else {
+        anyhow::bail!("invalid sealed destination {}", dest.display());
+    };
+    let (dir_fd, seal_leaf) = (open_worker_dir_fd(store_root, dest_dir, false)?, format!("{dest_leaf}.blake3"));
+    for leaf in [dest_leaf, seal_leaf.as_str()] { check_reg_or_absent_in_dir(&dir_fd, leaf)?; }
+    let (mut src_f, mut bytes) = (crate::db::open_regular_nofollow(tmp)?.0, Vec::new());
+    std::io::Read::read_to_end(&mut src_f, &mut bytes)?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    crate::db::write_in_dir_fd_nofollow(&dir_fd, None, &seal_leaf, 0o600, true, |sf| sf.write_all(digest.as_bytes()))?;
+    crate::db::write_in_dir_fd_nofollow(&dir_fd, None, dest_leaf, 0o755, true, |bf| bf.write_all(&bytes))?;
     Ok(())
 }
 
 /// True iff `bin` is an owned, not group/other-writable file whose content still has the
 /// digest sealed next to it when it was published. Hashed once per process per file version
 /// (path, inode, size, mtime, ctime).
-fn sealed_worker_ok(bin: &Path) -> bool {
+fn sealed_worker_ok_anchored(store_root: Option<&Path>, bin: &Path) -> bool {
+    use std::os::unix::{fs::MetadataExt, io::AsRawFd};
     type Version = (PathBuf, u64, u64, std::time::SystemTime, i64, i64);
     static VERIFIED: std::sync::Mutex<Vec<Version>> = std::sync::Mutex::new(Vec::new());
-    let seal = worker_seal_path(bin);
-    if !owned_private_file(bin) || !owned_private_file(&seal) {
-        return false;
-    }
-    let Ok(meta) = fs::metadata(bin) else {
-        return false;
-    };
-    #[cfg(unix)]
-    let (ino, ctime) = {
-        use std::os::unix::fs::MetadataExt;
-        (meta.ino(), (meta.ctime(), meta.ctime_nsec()))
-    };
-    #[cfg(not(unix))]
-    let (ino, ctime) = (0u64, (0i64, 0i64));
-    let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-    let id = (bin.to_path_buf(), ino, meta.len(), mtime, ctime.0, ctime.1);
-    if VERIFIED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&id)
-    {
-        return true;
-    }
-    let ok = fs::read_to_string(&seal)
-        .is_ok_and(|want| file_blake3(bin).is_ok_and(|have| have == want.trim()));
-    if ok {
-        VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(id);
-    }
+    let (Some(dir), Some(bin_leaf)) = (bin.parent(), bin.file_name().and_then(|s| s.to_str())) else { return false };
+    let Ok(dir_fd) = open_worker_dir_fd(store_root, dir, false) else { return false };
+    let (Ok(bin_c), Ok(seal_c)) = (crate::db::c_store_leaf(bin_leaf), crate::db::c_store_leaf(&format!("{bin_leaf}.blake3"))) else { return false };
+    let (Ok((mut bf, meta)), Ok((mut sf, smeta))) = (
+        crate::db::open_regular_at_nofollow(dir_fd.as_raw_fd(), &bin_c),
+        crate::db::open_regular_at_nofollow(dir_fd.as_raw_fd(), &seal_c),
+    ) else { return false };
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid || smeta.uid() != uid || (meta.mode() | smeta.mode()) & 0o022 != 0 { return false; }
+    let id = (bin.to_path_buf(), meta.ino(), meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.ctime(), meta.ctime_nsec());
+    if VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).contains(&id) { return true; }
+    let (mut want, mut hasher) = (String::new(), blake3::Hasher::new());
+    let ok = std::io::Read::read_to_string(&mut sf, &mut want).is_ok()
+        && std::io::copy(&mut bf, &mut hasher).is_ok() && hasher.finalize().to_hex().as_str() == want.trim();
+    if ok { VERIFIED.lock().unwrap_or_else(|e| e.into_inner()).push(id); }
     ok
 }
 
+#[cfg(test)]
+fn sealed_worker_ok(bin: &Path) -> bool { sealed_worker_ok_anchored(None, bin) }
+
 /// Remove a worker binary and its seal (under the build lock).
+fn remove_sealed_anchored(store_root: Option<&Path>, bin: &Path) -> std::io::Result<()> {
+    let (Some(dir), Some(bin_leaf)) = (bin.parent(), bin.file_name().and_then(|s| s.to_str())) else { return Ok(()) };
+    let dir_fd = match open_worker_dir_fd(store_root, dir, false) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let _ = worker_seal_path(bin);
+    for leaf in [bin_leaf, &format!("{bin_leaf}.blake3")] {
+        match crate::db::unlinkat_in_dir(&dir_fd, &crate::db::c_store_leaf(leaf)?) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn remove_sealed(bin: &Path) {
-    let _ = fs::remove_file(bin);
-    let _ = fs::remove_file(worker_seal_path(bin));
+    let _ = remove_sealed_anchored(None, bin);
 }
 
 /// Install `script` as a stub worker at `path`, sealed as a real build would leave it.
 #[cfg(all(test, unix))]
 pub(crate) fn install_test_worker(path: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
-    fs::write(path, script).unwrap();
+    let tmp = path.with_extension("install_tmp");
+    fs::write(&tmp, script).unwrap();
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+    publish_sealed_anchored(None, &tmp, path).unwrap();
+    let _ = fs::remove_file(&tmp);
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    write_seal(path, &worker_seal_path(path)).unwrap();
 }
 
 /// How long this process reports a failed worker build instead of compiling it again.
@@ -2736,7 +2793,7 @@ pub(super) static REPLAY_PERMITS: ReplayPermits = ReplayPermits::new();
 /// Private (anonymous) resident MiB of `pid`: `statm` resident minus file-backed/shared pages, so
 /// mmapped `.olean` imports shared through the page cache do not count. Elsewhere
 /// [`measure_process_rss_mb`].
-pub(super) fn measure_private_rss_mb(pid: u32) -> u64 {
+pub(crate) fn measure_private_rss_mb(pid: u32) -> u64 {
     #[cfg(target_os = "linux")]
     if let Ok(statm) = fs::read_to_string(format!("/proc/{pid}/statm")) {
         let pages: Vec<u64> = statm.split_whitespace().take(3).filter_map(|f| f.parse().ok()).collect();
@@ -3450,6 +3507,19 @@ pub(super) fn build_worker_crash_diagnostics(
         message.push_str(": ");
         message.push_str(&stderr_tail);
     }
+    // #794: a worker under the `--max-memory-mb` cap that died allocating (Lean's `INTERNAL
+    // PANIC: out of memory`, exit 1) or by a signal names the cap and the knobs that raise it.
+    if let Some(mb) = worker.rlimit_mb {
+        message.push_str(&match status {
+            Some(st) => ReplayWorkerBudget::memory_kill_note(&st, &stderr_tail, Some(mb)),
+            None if stderr_tail.to_ascii_lowercase().contains("out of memory") => format!(
+                "\nworker failed to allocate under the per-worker memory cap of {mb} MiB \
+                 (RLIMIT_DATA from --max-memory-mb / TURBO_LEAN_MAX_MEMORY_MB); raise the \
+                 budget or lower the worker count"
+            ),
+            None => String::new(),
+        });
+    }
     WorkerCrashDiagnostics {
         message,
         status,
@@ -3593,6 +3663,7 @@ pub(super) fn owned_private_entry(_path: &Path, _want_dir: bool) -> bool {
     true
 }
 
+#[cfg(test)]
 pub(super) fn owned_private_file(path: &Path) -> bool {
     owned_private_entry(path, false)
 }
@@ -3686,7 +3757,7 @@ fn project_worker_inputs(
     Ok(Some((store_root, selected_lean(&tools.lean, &env_vars)?, env_vars)))
 }
 
-fn worker_bin_name(
+pub(crate) fn worker_bin_name(
     lean_bin: &Path,
     env_vars: &std::collections::HashMap<String, String>,
 ) -> String {
@@ -3704,18 +3775,13 @@ fn worker_status_at(
 ) -> WorkerStatus {
     let bin_name = worker_bin_name(lean_bin, env_vars);
     let bin_dir = store_root.join("fastcheck_bins");
-    if sealed_worker_ok(&bin_dir.join(&bin_name))
-        || zygote_shared_dir(&bin_dir).is_some_and(|d| sealed_worker_ok(&d.join(&bin_name)))
+    if sealed_worker_ok_anchored(Some(store_root), &bin_dir.join(&bin_name))
+        || zygote_shared_dir(&bin_dir).is_some_and(|(a, d)| sealed_worker_ok_anchored(a.as_deref(), &d.join(&bin_name)))
     {
         return WorkerStatus::Built;
     }
     let lock_path = zygote_build_lock_path(&bin_dir, &bin_name);
-    if lock_path.is_file()
-        && matches!(
-            crate::shm_cache::acquire_flock(&lock_path, true, true),
-            Ok(None)
-        )
-    {
+    if matches!(acquire_zygote_lock_anchored(store_root, &lock_path, false, true), Ok(None)) {
         return WorkerStatus::Building;
     }
     WorkerStatus::Missing
@@ -3881,28 +3947,42 @@ pub(crate) fn spawn_detached_prewarm(
     project_dir: &Path,
     cache_dir: Option<&Path>,
 ) -> Result<Prewarm> {
-    let Some((store_root, lean_bin, env_vars)) = project_worker_inputs(project_dir, cache_dir)?
-    else {
+    use std::os::unix::{fs::PermissionsExt, io::{AsRawFd, FromRawFd}};
+    let Some((store_root, lean_bin, env_vars)) = project_worker_inputs(project_dir, cache_dir)? else {
         return Ok(Prewarm::NotLeanProject);
     };
+    crate::shm_cache::register_store_root(&store_root);
+    let wname = worker_bin_name(&lean_bin, &env_vars);
+    let log_c = crate::db::c_store_leaf("prewarm.log")?;
+    match crate::db::open_store_subdir_fd(&store_root, "fastcheck_bins", false) {
+        Ok(fd) => {
+            check_reg_or_absent_in_dir(&fd, "prewarm.log")?;
+            check_reg_or_absent_in_dir(&fd, &format!(".{wname}.lock"))?;
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) => {}
+    }
     match worker_status_at(&store_root, &lean_bin, &env_vars) {
         WorkerStatus::Built => return Ok(Prewarm::AlreadyBuilt),
         WorkerStatus::Building => return Ok(Prewarm::AlreadyBuilding),
         WorkerStatus::Missing => {}
     }
-    let bin_dir = store_root.join("fastcheck_bins");
-    ensure_private_dir(&bin_dir)?;
-    let log_path = bin_dir.join("prewarm.log");
-    // Appended to across launches; started afresh once it passes 1 MiB.
-    let too_big = fs::metadata(&log_path).is_ok_and(|m| m.len() > 1 << 20);
-    let mut log = fs::OpenOptions::new();
-    log.create(true)
-        .write(true)
-        .append(!too_big)
-        .truncate(too_big);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut log, 0o600);
-    let log = log.open(&log_path)?;
+    let (bin_fd, log_path) = (
+        ensure_private_store_dir(&store_root, Path::new("fastcheck_bins"))?,
+        store_root.join("fastcheck_bins/prewarm.log"),
+    );
+    check_reg_or_absent_in_dir(&bin_fd, "prewarm.log")?;
+    let raw_fd = unsafe {
+        libc::openat(bin_fd.as_raw_fd(), log_c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC, 0o600 as libc::c_uint)
+    };
+    if raw_fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+    let log = unsafe { fs::File::from_raw_fd(raw_fd) };
+    let meta = log.metadata()?;
+    if !meta.is_file() { return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()); }
+    let fl = unsafe { libc::fcntl(log.as_raw_fd(), libc::F_GETFL) };
+    if fl >= 0 { let _ = unsafe { libc::fcntl(log.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) }; }
+    log.set_permissions(fs::Permissions::from_mode(0o600))?;
+    if meta.len() > (1 << 20) { log.set_len(0)?; }
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("prewarm-worker")
         .arg("--project-dir")
@@ -3950,57 +4030,53 @@ pub(crate) fn ensure_zygote_binary_at(
     lean_bin: &Path,
     env_vars: &std::collections::HashMap<String, String>,
 ) -> Result<std::path::PathBuf> {
-    let _lifecycle = lifecycle_lock(false)?;
     let tools = worker_toolchain(lean_bin, env_vars)?;
     let lean_bin = tools.lean.as_path();
     let label = zygote_toolchain_label(lean_bin);
     let bin_name = worker_bin_name(lean_bin, env_vars);
     let bin_dir = store_root.join("fastcheck_bins");
-    ensure_private_dir(&bin_dir)?;
+    let bin_fd = ensure_private_store_dir(store_root, Path::new("fastcheck_bins"))?;
+    let fail_leaf = format!(".{bin_name}.failed");
+    check_reg_or_absent_in_dir(&bin_fd, &fail_leaf)?;
+    check_reg_or_absent_in_dir(&bin_fd, &format!(".{bin_name}.lock"))?;
+    let _ = crate::db::read_in_store_subdir(store_root, "fastcheck_bins", &fail_leaf)?;
+    let _lifecycle = lifecycle_lock(false)?;
     let cached_bin = bin_dir.join(&bin_name);
-    if sealed_worker_ok(&cached_bin) {
+    if sealed_worker_ok_anchored(Some(store_root), &cached_bin) {
         return Ok(cached_bin);
     }
 
     // The shared dir lives in world-writable $TMPDIR: only use it when it is a private,
     // euid-owned 0700 directory, and only execute sealed regular files we own.
-    let shared_dir = zygote_shared_dir(&bin_dir);
-    let shared_bin = shared_dir.as_ref().map(|d| d.join(&bin_name));
+    let shared_pair = zygote_shared_dir(&bin_dir);
+    let shared_anchor = shared_pair.as_ref().and_then(|(a, _)| a.as_deref());
+    let shared_bin = shared_pair.as_ref().map(|(_, d)| d.join(&bin_name));
     // One build per key: concurrent callers (a prewarm, a check, an audit) wait for it.
     let lock_path = zygote_build_lock_path(&bin_dir, &bin_name);
-    let failure_path = lock_path.with_file_name(format!(".{bin_name}.failed"));
     let wait_started = std::time::SystemTime::now();
     let mut waited = false;
-    let _lock_guard = match crate::shm_cache::acquire_flock(&lock_path, true, true)
-        .ok()
-        .flatten()
-    {
+    let _lock_guard = match acquire_zygote_lock_anchored(store_root, &lock_path, true, true)? {
         Some(guard) => Some(guard),
         None => {
             waited = true;
-            if !shared_bin.as_ref().is_some_and(|b| sealed_worker_ok(b)) {
+            if !shared_bin.as_ref().is_some_and(|b| sealed_worker_ok_anchored(shared_anchor, b)) {
                 eprintln!("turbo-lean: waiting for the proof worker build for {label} to finish…");
             }
-            crate::shm_cache::acquire_flock(&lock_path, true, false)
-                .ok()
-                .flatten()
+            acquire_zygote_lock_anchored(store_root, &lock_path, true, false)?
         }
     };
 
-    if sealed_worker_ok(&cached_bin) {
+    if sealed_worker_ok_anchored(Some(store_root), &cached_bin) {
         return Ok(cached_bin);
     }
     // Missing, unsealed, or no longer matching its seal (e.g. truncated by a crash).
-    remove_sealed(&cached_bin);
-    if let Some(shared_bin) = shared_bin.as_ref().filter(|b| sealed_worker_ok(b)) {
-        let tmp_copy = bin_dir.join(format!(".{}.{}.tmp", bin_name, next_tmp_id()));
-        let copied =
-            fs::hard_link(shared_bin, &tmp_copy).is_ok() || fs::copy(shared_bin, &tmp_copy).is_ok();
-        if copied && publish_sealed(&tmp_copy, &cached_bin).is_ok() && sealed_worker_ok(&cached_bin)
+    remove_sealed_anchored(Some(store_root), &cached_bin)?;
+    if let Some(shared_bin) = shared_bin.as_ref().filter(|b| sealed_worker_ok_anchored(shared_anchor, b)) {
+        if publish_sealed_anchored(Some(store_root), shared_bin, &cached_bin).is_ok()
+            && sealed_worker_ok_anchored(Some(store_root), &cached_bin)
         {
             return Ok(cached_bin);
         }
-        let _ = fs::remove_file(&tmp_copy);
         return Ok(shared_bin.clone());
     }
     if let Some(error) = failed_worker_build(&bin_name) {
@@ -4009,15 +4085,19 @@ pub(crate) fn ensure_zygote_binary_at(
     }
     // The build we waited for failed: report its error instead of compiling again.
     if waited {
-        let failed_meanwhile = fs::metadata(&failure_path)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t >= wait_started);
-        if let Some(error) = failed_meanwhile
-            .then(|| fs::read_to_string(&failure_path).ok())
-            .flatten()
-        {
-            remember_failed_worker_build(&bin_name, &error);
-            anyhow::bail!("{error}");
+        let mut prev_fail = crate::db::read_in_store_subdir(store_root, "fastcheck_bins", &fail_leaf)?;
+        if prev_fail.is_none() {
+            if let Some((lroot, lsub)) = split_lock_root_sub(&lock_path).filter(|(r, s)| r.join(s) != bin_dir) {
+                prev_fail = crate::db::read_in_store_subdir(&lroot, &lsub, &fail_leaf)?;
+            }
+        }
+        if let Some((raw, meta)) = prev_fail {
+            if meta.modified().is_ok_and(|t| t >= wait_started) {
+                if let Ok(error) = String::from_utf8(raw) {
+                    remember_failed_worker_build(&bin_name, &error);
+                    anyhow::bail!("{error}");
+                }
+            }
         }
     }
 
@@ -4025,57 +4105,33 @@ pub(crate) fn ensure_zygote_binary_at(
         "turbo-lean: building the proof worker for {label} (one-time, ~{WORKER_BUILD_ESTIMATE_SECS} s)…"
     );
     let tmp_id = next_tmp_id();
-    // Compile every `ZYGOTE_EMBEDDED_MODULES` entry (in manifest order) via `lean -c` +
-    // `leanc <c_opt> -c`, then link with `-lleanshared -Wl,-rpath,<sysroot>/lib/lean`.
-    let scratch_dir = bin_dir.join(format!(".zygote_build_{}", tmp_id));
-    struct ScratchGuard(PathBuf);
-    impl Drop for ScratchGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _scratch_guard = ScratchGuard(scratch_dir.clone());
-    let tmp_bin = bin_dir.join(format!(".{}.{}.tmp", bin_name, tmp_id));
-    let built = compile_embedded_zygote_modules(
-        &scratch_dir,
-        &tmp_bin,
-        lean_bin,
-        &tools.leanc,
-        env_vars,
-        ZYGOTE_EMBEDDED_MODULES,
-        &tmp_id,
-    )
-    .and_then(|_| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755))?;
-        }
-        if let (Some(shared_dir), Some(shared_bin)) = (&shared_dir, &shared_bin) {
-            let shared_tmp = shared_dir.join(format!(".{}.{}.tmp", bin_name, tmp_id));
-            if fs::hard_link(&tmp_bin, &shared_tmp).is_ok()
-                || fs::copy(&tmp_bin, &shared_tmp).is_ok()
-            {
-                if publish_sealed(&shared_tmp, shared_bin).is_err() {
-                    let _ = fs::remove_file(&shared_tmp);
-                }
-            }
-        }
-        publish_sealed(&tmp_bin, &cached_bin)
-    });
+    let scratch_name = format!(".zygote_build_{}", tmp_id);
+    let _ = crate::db::child_directory(&bin_fd, std::ffi::OsStr::new(&scratch_name), true)?;
+    drop(bin_fd);
+    let scratch_dir = bin_dir.join(&scratch_name);
+    let _scratch_guard = WorkerScratchGuard(store_root.to_path_buf(), scratch_name);
+    let tmp_bin = scratch_dir.join(format!(".{}.{}.tmp", bin_name, tmp_id));
+    let built = compile_embedded_zygote_modules(&scratch_dir, &tmp_bin, lean_bin, &tools.leanc, env_vars, ZYGOTE_EMBEDDED_MODULES, &tmp_id)
+        .and_then(|_| {
+            if let Some(sb) = &shared_bin { let _ = publish_sealed_anchored(shared_anchor, &tmp_bin, sb); }
+            publish_sealed_anchored(Some(store_root), &tmp_bin, &cached_bin)
+        });
     match built {
         Ok(()) => {
-            let _ = fs::remove_file(&failure_path);
+            let _ = crate::db::unlink_in_store_subdir(store_root, "fastcheck_bins", &fail_leaf, false)?;
+            if let Some((lroot, lsub)) = split_lock_root_sub(&lock_path).filter(|(r, s)| r.join(s) != bin_dir) {
+                let _ = crate::db::unlink_in_store_subdir(&lroot, &lsub, &fail_leaf, false);
+            }
             Ok(cached_bin)
         }
         Err(error) => {
-            let _ = fs::remove_file(&tmp_bin);
-            let error = format!(
-                "the proof worker build for {label} failed: {error:#}\n{ZYGOTE_COMPILE_ENV_NOTE}"
-            );
-            remember_failed_worker_build(&bin_name, &error);
-            let _ = fs::write(&failure_path, &error);
-            Err(anyhow::anyhow!(error))
+            let err_msg = format!("the proof worker build for {label} failed: {error:#}\n{ZYGOTE_COMPILE_ENV_NOTE}");
+            remember_failed_worker_build(&bin_name, &err_msg);
+            crate::db::write_in_store_subdir_durable(store_root, "fastcheck_bins", &fail_leaf, 0o600, err_msg.as_bytes())?;
+            if let Some((lroot, lsub)) = split_lock_root_sub(&lock_path).filter(|(r, s)| r.join(s) != bin_dir) {
+                let _ = crate::db::write_in_store_subdir_durable(&lroot, &lsub, &fail_leaf, 0o600, err_msg.as_bytes());
+            }
+            Err(anyhow::anyhow!(err_msg))
         }
     }
 }
@@ -4137,7 +4193,6 @@ pub(crate) fn ensure_poison_gate_plugin_at(
     env_vars: &std::collections::HashMap<String, String>,
     poison_eval: bool,
 ) -> Result<PathBuf> {
-    let _lifecycle = lifecycle_lock(false)?;
     let tools = worker_toolchain(lean_bin, env_vars)?;
     let lean_bin = tools.lean.as_path();
     let key = compute_poison_gate_plugin_key(
@@ -4149,12 +4204,21 @@ pub(crate) fn ensure_poison_gate_plugin_at(
     let mod_stem = poison_gate_module(poison_eval);
 
     let bin_dir = store_root.join("fastcheck_bins");
-    ensure_private_dir(&bin_dir)?;
+    let bin_fd = ensure_private_store_dir(store_root, Path::new("fastcheck_bins"))?;
+    let fail_leaf = format!(".{key}.failed");
+    check_reg_or_absent_in_dir(&bin_fd, &fail_leaf)?;
+    check_reg_or_absent_in_dir(&bin_fd, &format!(".{key}.lock"))?;
+    let _ = crate::db::read_in_store_subdir(store_root, "fastcheck_bins", &fail_leaf)?;
+    let _lifecycle = lifecycle_lock(false)?;
+    let plugin_rel = Path::new("fastcheck_bins").join(&key);
+    let _ = ensure_private_store_dir(store_root, &plugin_rel)?;
     let plugin_dir = bin_dir.join(&key);
-    ensure_private_dir(&plugin_dir)?;
     let cached_plugin = plugin_dir.join(lib_filename);
-    if sealed_worker_ok(&cached_plugin) {
-        return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+    let canon_cached_plugin = |sr: &Path, fallback: PathBuf| -> PathBuf {
+        sr.canonicalize().map(|r| r.join("fastcheck_bins").join(&key).join(lib_filename)).unwrap_or(fallback)
+    };
+    if sealed_worker_ok_anchored(Some(store_root), &cached_plugin) {
+        return Ok(canon_cached_plugin(store_root, cached_plugin));
     }
 
     let shared_plugin_dir = private_shared_zygote_dir()
@@ -4162,37 +4226,27 @@ pub(crate) fn ensure_poison_gate_plugin_at(
         .filter(|sub| ensure_private_dir(sub).is_ok());
     let shared_plugin = shared_plugin_dir.as_ref().map(|d| d.join(lib_filename));
     let lock_path = zygote_build_lock_path(&bin_dir, &key);
-    let _lock_guard = crate::shm_cache::acquire_flock(&lock_path, true, false)
-        .ok()
-        .flatten();
+    let _lock_guard = acquire_zygote_lock_anchored(store_root, &lock_path, true, false)?;
 
-    if sealed_worker_ok(&cached_plugin) {
-        return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+    if sealed_worker_ok_anchored(Some(store_root), &cached_plugin) {
+        return Ok(canon_cached_plugin(store_root, cached_plugin));
     }
-    remove_sealed(&cached_plugin);
-    if let Some(sp) = shared_plugin.as_ref().filter(|b| sealed_worker_ok(b)) {
-        let tmp_copy = plugin_dir.join(format!(".{}.{}.tmp", lib_filename, next_tmp_id()));
-        let copied = fs::hard_link(sp, &tmp_copy).is_ok() || fs::copy(sp, &tmp_copy).is_ok();
-        if copied
-            && publish_sealed(&tmp_copy, &cached_plugin).is_ok()
-            && sealed_worker_ok(&cached_plugin)
+    remove_sealed_anchored(Some(store_root), &cached_plugin)?;
+    if let Some(sp) = shared_plugin.as_ref().filter(|b| sealed_worker_ok_anchored(None, b)) {
+        if publish_sealed_anchored(Some(store_root), sp, &cached_plugin).is_ok()
+            && sealed_worker_ok_anchored(Some(store_root), &cached_plugin)
         {
-            return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+            return Ok(canon_cached_plugin(store_root, cached_plugin));
         }
-        let _ = fs::remove_file(&tmp_copy);
         return Ok(sp.canonicalize().unwrap_or_else(|_| sp.clone()));
     }
 
     let tmp_id = next_tmp_id();
-    let scratch_dir = bin_dir.join(format!(".poison_plugin_build_{}", tmp_id));
-    struct ScratchGuard(PathBuf);
-    impl Drop for ScratchGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _scratch_guard = ScratchGuard(scratch_dir.clone());
-    fs::create_dir_all(&scratch_dir)?;
+    let scratch_name = format!(".poison_plugin_build_{}", tmp_id);
+    let _ = crate::db::child_directory(&bin_fd, std::ffi::OsStr::new(&scratch_name), true)?;
+    drop(bin_fd);
+    let scratch_dir = bin_dir.join(&scratch_name);
+    let _scratch_guard = WorkerScratchGuard(store_root.to_path_buf(), scratch_name);
 
     let rendered_src = if poison_eval {
         let patched = POISON_GATE_PLUGIN_LEAN_SRC.replacen(
@@ -4211,7 +4265,7 @@ pub(crate) fn ensure_poison_gate_plugin_at(
 
     let lean_file = scratch_dir.join(format!("{mod_stem}.lean"));
     let c_file = scratch_dir.join(format!("{mod_stem}.c"));
-    let tmp_out = plugin_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
+    let tmp_out = scratch_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
     fs::write(&lean_file, rendered_src.as_bytes())?;
 
     let tc_lib_lean = lean_bin
@@ -4220,54 +4274,38 @@ pub(crate) fn ensure_poison_gate_plugin_at(
         .map(|tc| tc.join("lib").join("lean"))
         .filter(|p| p.exists());
     let compile_env = zygote_compile_env(lean_bin, env_vars, None);
-    let c_gen_out = zygote_compile_command(lean_bin, &scratch_dir, &compile_env)
-        .arg(format!("--root={}", scratch_dir.display()))
-        .arg("-c")
-        .arg(&c_file)
-        .arg(&lean_file)
-        .output()
-        .context("Failed to compile PoisonGatePlugin.lean to C")?;
-    if !c_gen_out.status.success() {
-        return Err(compiler_failure(&lean_file, &c_gen_out).context(ZYGOTE_COMPILE_ENV_NOTE));
-    }
+    let built: Result<()> = (|| {
+        let c_gen_out = zygote_compile_command(lean_bin, &scratch_dir, &compile_env)
+            .arg(format!("--root={}", scratch_dir.display()))
+            .arg("-c")
+            .arg(&c_file)
+            .arg(&lean_file)
+            .output()
+            .context("Failed to compile PoisonGatePlugin.lean to C")?;
+        if !c_gen_out.status.success() {
+            return Err(compiler_failure(&lean_file, &c_gen_out).context(ZYGOTE_COMPILE_ENV_NOTE));
+        }
 
-    let mut link_cmd = zygote_compile_command(&tools.leanc, &scratch_dir, &compile_env);
-    link_cmd
-        .args(["-O2", "-DLEAN_EXPORTING", "-shared", "-fPIC"])
-        .arg(&c_file)
-        .arg("-lleanshared")
-        .arg("-o")
-        .arg(&tmp_out);
-    if let Some(ref tc_ll) = tc_lib_lean {
-        link_cmd.arg(format!("-Wl,-rpath,{}", tc_ll.display()));
-    }
-    let link_out = link_cmd
-        .output()
-        .context("Failed to link PoisonGatePlugin shared library via `leanc -shared`")?;
-    if !link_out.status.success() {
-        let _ = fs::remove_file(&tmp_out);
-        anyhow::bail!(
-            "`leanc -shared` failed on PoisonGatePlugin:\n{}\n{}\n{ZYGOTE_COMPILE_ENV_NOTE}",
-            String::from_utf8_lossy(&link_out.stdout),
-            String::from_utf8_lossy(&link_out.stderr)
-        );
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_out, fs::Permissions::from_mode(0o755))?;
-    }
-    if let (Some(shared_dir), Some(sp)) = (&shared_plugin_dir, &shared_plugin) {
-        let shared_tmp = shared_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
-        if fs::hard_link(&tmp_out, &shared_tmp).is_ok() || fs::copy(&tmp_out, &shared_tmp).is_ok() {
-            if publish_sealed(&shared_tmp, sp).is_err() {
-                let _ = fs::remove_file(&shared_tmp);
-            }
+        let mut link_cmd = zygote_compile_command(&tools.leanc, &scratch_dir, &compile_env);
+        link_cmd.args(["-O2", "-DLEAN_EXPORTING", "-shared", "-fPIC"]).arg(&c_file).arg("-lleanshared").arg("-o").arg(&tmp_out);
+        if let Some(ref tc_ll) = tc_lib_lean { link_cmd.arg(format!("-Wl,-rpath,{}", tc_ll.display())); }
+        let link_out = link_cmd.output().context("Failed to link PoisonGatePlugin shared library via `leanc -shared`")?;
+        if !link_out.status.success() {
+            anyhow::bail!("`leanc -shared` failed on PoisonGatePlugin:\n{}\n{}\n{ZYGOTE_COMPILE_ENV_NOTE}", String::from_utf8_lossy(&link_out.stdout), String::from_utf8_lossy(&link_out.stderr));
+        }
+        if let Some(sp) = &shared_plugin { let _ = publish_sealed_anchored(None, &tmp_out, sp); }
+        publish_sealed_anchored(Some(store_root), &tmp_out, &cached_plugin)
+    })();
+    match built {
+        Ok(()) => {
+            let _ = crate::db::unlink_in_store_subdir(store_root, "fastcheck_bins", &fail_leaf, false)?;
+            Ok(canon_cached_plugin(store_root, cached_plugin))
+        }
+        Err(err) => {
+            crate::db::write_in_store_subdir_durable(store_root, "fastcheck_bins", &fail_leaf, 0o600, format!("{err:#}").as_bytes())?;
+            Err(err)
         }
     }
-    publish_sealed(&tmp_out, &cached_plugin)?;
-    Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin))
 }
 
 /// Build both `--allow-macro-cmd` poison-gate plugins for `project_dir`'s toolchain (which one

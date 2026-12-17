@@ -54,6 +54,7 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
 }
 
 pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
+    crate::module_builder::ensure_caller_lean_path_utf8()?;
     let tc = detect_toolchain(project_dir);
     let tools = crate::module_builder::ToolchainExecutables::resolve(project_dir, &tc)?;
     let tc_root = tools
@@ -69,7 +70,7 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
 
     let mut lean_path_parts = Vec::new();
     for dir in collect_project_lean_lib_dirs(&canon_proj) {
-        let s = dir.to_string_lossy().to_string();
+        let s = crate::module_builder::path_to_utf8_lean_path_entry(&dir)?;
         if !lean_path_parts.contains(&s) {
             lean_path_parts.push(s);
         }
@@ -106,7 +107,7 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
             }
         }
     }
-    lean_path_parts.push(tc_lib_lean.to_string_lossy().to_string());
+    lean_path_parts.push(crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?);
     ld_parts.push(tc_lib_lean.to_string_lossy().to_string());
     ld_parts.push(tc_lib.to_string_lossy().to_string());
     let orig_ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
@@ -129,40 +130,50 @@ pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, Strin
     Ok(env_map)
 }
 
-pub(crate) fn merge_caller_lean_path(env_map: &mut HashMap<String, String>) {
-    if let Ok(caller_lp) = std::env::var("LEAN_PATH") {
-        let trimmed = caller_lp.trim();
-        if !trimmed.is_empty() {
-            let tc_lib = env_map
-                .get("LEAN")
-                .map(PathBuf::from)
-                .and_then(|b| b.parent()?.parent().map(|r| r.join("lib/lean")));
-            let entry = env_map.entry("LEAN_PATH".to_string()).or_default();
-            let mut merged: Vec<String> = Vec::new();
-            let mut tc_tail: Vec<String> = Vec::new();
-            for p in entry.split(':') {
-                let p_trim = p.trim();
-                if p_trim.is_empty() {
-                    continue;
-                }
-                if tc_lib.as_deref().is_some_and(|tc| {
-                    crate::zygote::is_toolchain_dir_match(Path::new(p_trim), Some(tc))
-                }) {
-                    if !tc_tail.iter().any(|e| e == p_trim) {
-                        tc_tail.push(p_trim.to_string());
-                    }
-                } else if !merged.iter().any(|e| e == p_trim) {
-                    merged.push(p_trim.to_string());
-                }
-            }
-            for p in trimmed.split(':').chain(tc_tail.iter().map(String::as_str)) {
-                let p_trim = p.trim();
-                if !p_trim.is_empty() && !merged.iter().any(|e| e == p_trim) {
-                    merged.push(p_trim.to_string());
-                }
-            }
-            *entry = merged.join(":");
+pub(crate) fn try_merge_caller_lean_path(env_map: &mut HashMap<String, String>) -> Result<()> {
+    let Some(caller_lp) = crate::module_builder::caller_lean_path_utf8()? else {
+        return Ok(());
+    };
+    let caller_dirs: Vec<PathBuf> =
+        crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&caller_lp)).collect();
+    if caller_dirs.is_empty() {
+        return Ok(());
+    }
+    let tc_lib = env_map.get("LEAN").map(PathBuf::from).and_then(|b| b.parent()?.parent().map(|r| r.join("lib/lean")));
+    let entry = env_map.entry("LEAN_PATH".to_string()).or_default();
+    let (mut merged, mut tc_tail) = (Vec::new(), Vec::new());
+    let push_unique = |dst: &mut Vec<String>, s: String| {
+        if !dst.contains(&s) {
+            dst.push(s);
         }
+    };
+    for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(entry)) {
+        let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
+        let s = crate::module_builder::path_to_utf8_lean_path_entry(&anchored)?;
+        let dst = if tc_lib.as_deref().is_some_and(|tc| crate::zygote::is_toolchain_dir_match(&anchored, Some(tc))) {
+            &mut tc_tail
+        } else {
+            &mut merged
+        };
+        push_unique(dst, s);
+    }
+    for p in caller_dirs {
+        let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
+        push_unique(&mut merged, crate::module_builder::path_to_utf8_lean_path_entry(&anchored)?);
+    }
+    for s in tc_tail {
+        push_unique(&mut merged, s);
+    }
+    *entry = merged.join(":");
+    Ok(())
+}
+
+pub(crate) fn merge_caller_lean_path(env_map: &mut HashMap<String, String>) {
+    if try_merge_caller_lean_path(env_map).is_err() {
+        env_map.insert(
+            "LEAN_PATH".to_string(),
+            crate::module_builder::INVALID_LEAN_PATH_SENTINEL.to_string(),
+        );
     }
 }
 
@@ -532,7 +543,7 @@ pub(crate) fn auto_hardlink_worktree_oleans_from_main_repo(project_dir: &Path) -
             // an un-rebuilt dirty main repo from being copied into a worktree with matching bytes).
             main_inputs_verified = load_verified_project_manifest(&main_project_dir).is_some()
                 && m_cfg.dep_pkgs.iter().all(|dp| {
-                    let dp_build = dp.pkg_root.join(&dp.build_dir);
+                    let dp_build = dp.build_root();
                     if !dp_build.is_dir() {
                         return true;
                     }
@@ -576,6 +587,7 @@ pub(crate) fn resolve_lake_env(
     store: &TurboStore,
     project_dir: &Path,
 ) -> Result<(HashMap<String, String>, bool)> {
+    crate::module_builder::ensure_caller_lean_path_utf8()?;
     let canon_dir = project_dir
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf());
@@ -584,7 +596,7 @@ pub(crate) fn resolve_lake_env(
 
     if let Some(mut cached) = store.get_lake_env(&project_key)? {
         sanitize_toolchain_env(&canon_dir, &mut cached)?;
-        merge_caller_lean_path(&mut cached);
+        try_merge_caller_lean_path(&mut cached)?;
         return Ok((cached, true));
     }
 
@@ -593,12 +605,12 @@ pub(crate) fn resolve_lake_env(
         crate::build_epoch_short(),
         project_key
     ));
-    if let Ok(bytes) = fs::read(&shm_env_path) {
+    if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&shm_env_path) {
         if let Ok(mut env_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
             if !env_map.is_empty() {
                 let _ = store.put_lake_env(&project_key, &env_map);
                 sanitize_toolchain_env(&canon_dir, &mut env_map)?;
-                merge_caller_lean_path(&mut env_map);
+                try_merge_caller_lean_path(&mut env_map)?;
                 return Ok((env_map, false));
             }
         }
@@ -612,7 +624,7 @@ pub(crate) fn resolve_lake_env(
         let _ = store.put_lake_env(&project_key, &env_map);
     }
     sanitize_toolchain_env(&canon_dir, &mut env_map)?;
-    merge_caller_lean_path(&mut env_map);
+    try_merge_caller_lean_path(&mut env_map)?;
     Ok((env_map, false))
 }
 
@@ -621,9 +633,10 @@ pub(crate) fn resolve_or_share_lake_env(
     canon_dir: &Path,
     env_key: &str,
 ) -> Result<Option<(HashMap<String, String>, bool)>> {
+    crate::module_builder::ensure_caller_lean_path_utf8()?;
     if let Some(mut m) = store.get_lake_env(env_key)? {
         sanitize_toolchain_env(canon_dir, &mut m)?;
-        merge_caller_lean_path(&mut m);
+        try_merge_caller_lean_path(&mut m)?;
         return Ok(Some((m, false)));
     }
     let shm_env_path = store.fast_staging_dir().join(format!(
@@ -631,11 +644,11 @@ pub(crate) fn resolve_or_share_lake_env(
         crate::build_epoch_short(),
         env_key
     ));
-    if let Ok(bytes) = fs::read(&shm_env_path) {
+    if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&shm_env_path) {
         if let Ok(mut env_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
             if !env_map.is_empty() {
                 sanitize_toolchain_env(canon_dir, &mut env_map)?;
-                merge_caller_lean_path(&mut env_map);
+                try_merge_caller_lean_path(&mut env_map)?;
                 return Ok(Some((env_map, true)));
             }
         }
@@ -646,7 +659,7 @@ pub(crate) fn resolve_or_share_lake_env(
             let _ = crate::shm_cache::atomic_write_shm(&shm_env_path, &bytes);
         }
         sanitize_toolchain_env(canon_dir, &mut env_map)?;
-        merge_caller_lean_path(&mut env_map);
+        try_merge_caller_lean_path(&mut env_map)?;
         return Ok(Some((env_map, true)));
     }
     Ok(None)
@@ -668,7 +681,7 @@ pub(super) fn sanitize_toolchain_env(project: &Path, env: &mut HashMap<String, S
     Ok(())
 }
 
-pub(super) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> {
     if project_dir.as_os_str().is_empty() {
         return Vec::new();
     }
@@ -682,7 +695,7 @@ pub(super) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
     push(
         root_pkg
             .as_ref()
-            .map(|c| project_dir.join(&c.build_dir).join(&c.lean_lib_dir))
+            .map(|c| c.build_root().join(&c.lean_lib_dir))
             .unwrap_or_else(|| project_dir.join(".lake/build/lib/lean")),
     );
     push(project_dir.join(".lake/build/lib/lean"));
@@ -734,45 +747,45 @@ pub(super) fn collect_project_lean_lib_dirs(project_dir: &Path) -> Vec<PathBuf> 
     dirs
 }
 
+pub(crate) fn try_resolve_remote_lean_path(
+    canon_dir: &Path,
+    env_vars: Option<&HashMap<String, String>>,
+) -> Result<String> {
+    let caller_lp = crate::module_builder::caller_lean_path_utf8()?;
+    let mut parts = Vec::new();
+    let mut push_part = |pb: PathBuf, require_exists: bool| -> Result<()> {
+        if !require_exists || pb.exists() {
+            let s = crate::module_builder::path_to_utf8_lean_path_entry(&pb)?;
+            if !parts.contains(&s) {
+                parts.push(s);
+            }
+        }
+        Ok(())
+    };
+    for dir in collect_project_lean_lib_dirs(canon_dir) {
+        push_part(dir, true)?;
+    }
+    let mut push_lp = |lp: &str, require_exists: bool| -> Result<()> {
+        for path in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp)) {
+            push_part(crate::module_builder::anchor_lean_path_entry(path)?, require_exists)?;
+        }
+        Ok(())
+    };
+    if let Some(ref lp) = caller_lp {
+        push_lp(lp, true)?;
+    }
+    if let Some(lp) = env_vars.and_then(|e| e.get("LEAN_PATH")) {
+        push_lp(lp, false)?;
+    }
+    Ok(parts.join(":"))
+}
+
 pub(crate) fn resolve_remote_lean_path(
     canon_dir: &Path,
     env_vars: Option<&HashMap<String, String>>,
 ) -> String {
-    let mut parts = Vec::new();
-    let mut push_part = |pb: PathBuf, require_exists: bool| {
-        if require_exists && !pb.exists() {
-            return;
-        }
-        let s = pb.to_string_lossy().to_string();
-        if !parts.contains(&s) {
-            parts.push(s);
-        }
-    };
-    let push_lp = |lp: &str, require_exists: bool, push_part: &mut dyn FnMut(PathBuf, bool)| {
-        for p in lp.split(':') {
-            let trimmed = p.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let path = Path::new(trimmed);
-            let abs = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                canon_dir.join(path)
-            };
-            push_part(abs, require_exists);
-        }
-    };
-    for dir in collect_project_lean_lib_dirs(canon_dir) {
-        push_part(dir, true);
-    }
-    if let Ok(caller_lp) = std::env::var("LEAN_PATH") {
-        push_lp(&caller_lp, true, &mut push_part);
-    }
-    if let Some(lp) = env_vars.and_then(|e| e.get("LEAN_PATH")) {
-        push_lp(lp, false, &mut push_part);
-    }
-    parts.join(":")
+    try_resolve_remote_lean_path(canon_dir, env_vars)
+        .unwrap_or_else(|_| crate::module_builder::INVALID_LEAN_PATH_SENTINEL.to_string())
 }
 
 #[cfg(test)]
@@ -934,3 +947,100 @@ pub(crate) fn infer_project_dir_from_lean_file(path: &Path) -> PathBuf {
     start_dir.to_path_buf()
 }
 
+#[cfg(test)]
+mod slice1b_leanpath_tests {
+    use super::*;
+    use crate::module_builder::{
+        anchor_lean_path_str, caller_lean_path_utf8, resolve_import_site,
+        resolve_olean_along_search_dirs, resolve_project_config, split_lean_path_entries,
+        try_build_lean_search_path, try_trusted_lean_path_dirs, ImportSite, ScopedCallerEnvGuard,
+    };
+
+    #[test]
+    fn end_to_end_lean_path_utf8_symlink_cwd_and_daemon_mcp_isolation() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (prev_lp, prev_dm, prev_cwd) = (std::env::var_os("LEAN_PATH"), std::env::var_os("TURBO_LEAN_DAEMON"), std::env::current_dir()?);
+        let dir = std::env::temp_dir().join(format!("s1b-lp-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("app/shadow"))?;
+        fs::create_dir_all(dir.join("caller/ext"))?;
+        let base = dir.canonicalize()?;
+        let (root, caller) = (base.join("app"), base.join("caller"));
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(root.join("App.lean"), "import Std\ntheorem t : True := trivial\n")?;
+        fs::write(root.join("shadow/Std.olean"), b"proj-rogue")?;
+        fs::write(caller.join("ext/Std.olean"), b"caller-ext")?;
+        let (decoy, shadow, lit, link_bad, hop2) = (base.join("s_\u{FFFD}"), base.join("shadow"), base.join(" literal "), base.join("link_bad"), base.join("hop2"));
+        for d in [&decoy, &shadow, &lit] { fs::create_dir_all(d)?; fs::write(d.join("Std.olean"), b"rogue")?; }
+        let mut raw = base.as_os_str().as_bytes().to_vec();
+        raw.extend_from_slice(b"/s_\xff");
+        let raw_pb = PathBuf::from(std::ffi::OsStr::from_bytes(&raw));
+        fs::create_dir_all(&raw_pb)?;
+        std::os::unix::fs::symlink(&raw_pb, &link_bad)?;
+        std::os::unix::fs::symlink(&link_bad, &hop2)?;
+        let res = (|| -> Result<()> {
+            std::env::remove_var("TURBO_LEAN_DAEMON");
+            std::env::remove_var("LEAN_PATH");
+            let cfg = resolve_project_config(&root)?;
+            let mut store = TurboStore::open(Some(&base.join("store")))?;
+            let sym_lp = std::ffi::OsString::from(format!("{}:{}", hop2.display(), shadow.display()));
+            for bad_lp in [std::ffi::OsStr::from_bytes(&raw).to_os_string(), sym_lp] {
+                std::env::set_var("LEAN_PATH", &bad_lp);
+                assert!(try_trusted_lean_path_dirs(&cfg).is_err() && try_build_lean_search_path(&cfg, false).is_err());
+                assert!(try_resolve_remote_lean_path(&root, None).is_err());
+                let mut ev = HashMap::from([("LEAN_PATH".into(), "keep".into())]);
+                merge_caller_lean_path(&mut ev);
+                assert!(ev["LEAN_PATH"].contains('\0') && resolve_remote_lean_path(&root, None).contains('\0'));
+                assert!(crate::zygote::try_resolve_zygote_context(&cfg.toolchain, &format!("{}:{}", link_bad.display(), shadow.display()), &HashMap::new(), &cfg.lean_bin, "Std").is_err());
+                assert!(anchor_lean_path_str(&format!("{}:{}", link_bad.display(), shadow.display()), Some(&caller)).is_err());
+                assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Unresolved));
+                assert!(crate::check::run_check_command_with_options(&mut store, false, true, root.join("App.lean"), None, root.clone(), None, false, None, true, false).is_err());
+                assert!(crate::lake_build::run_build_command_with_diagnostics_and_audit(&mut store, true, vec![], root.clone(), "trusted".into(), 1, true, None, true).is_err());
+            }
+            // BF-S1-2 + BF-S1b-2: caller cwd vs project_dir anchoring & daemon relative rejection
+            std::env::set_current_dir(&caller)?;
+            std::env::set_var("LEAN_PATH", "shadow");
+            assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain));
+            assert_eq!(anchor_lean_path_str("shadow", Some(&caller))?, caller.join("shadow").display().to_string());
+            assert!(anchor_lean_path_str("shadow", None).is_err());
+            std::env::set_var("LEAN_PATH", "ext");
+            assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![caller.join("ext")]);
+            assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Prebuilt(p) if p == caller.join("ext/Std.olean")));
+            // BF-S1b-1: daemon mode ignores ambient std::env LEAN_PATH while ScopedCallerEnvGuard forwards MCP caller LEAN_PATH
+            std::env::set_var("TURBO_LEAN_DAEMON", "1");
+            std::env::set_var("LEAN_PATH", &shadow);
+            assert_eq!(caller_lean_path_utf8()?, None);
+            assert!(crate::zygote::try_resolve_zygote_context(&cfg.toolchain, "ext", &HashMap::new(), &cfg.lean_bin, "Std").is_err());
+            let with_cwd = HashMap::from([("TURBO_LEAN_CALLER_CWD".into(), caller.display().to_string())]);
+            let zctx = crate::zygote::try_resolve_zygote_context(&cfg.toolchain, "ext", &with_cwd, &cfg.lean_bin, "Std")?;
+            assert!(zctx.lean_path.contains(&caller.join("ext").display().to_string()) && !zctx.lean_path.contains(&shadow.display().to_string()));
+            {
+                let _mcp_guard = ScopedCallerEnvGuard::new(Some("ext".into()), Some(caller.clone()));
+                assert_eq!(caller_lean_path_utf8()?, Some(caller.join("ext").display().to_string()));
+                assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![caller.join("ext")]);
+            }
+            std::env::remove_var("TURBO_LEAN_DAEMON");
+            std::env::set_current_dir(&prev_cwd)?;
+            // BF-W1: whitespace preservation
+            std::env::set_var("LEAN_PATH", format!(" {} ", shadow.display()));
+            assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty());
+            let (lp, _) = try_build_lean_search_path(&cfg, false)?;
+            let dirs: Vec<_> = split_lean_path_entries(std::ffi::OsStr::new(&lp)).collect();
+            assert!(!dirs.contains(&shadow) && resolve_olean_along_search_dirs(&dirs, "Std") == Some(cfg.toolchain_lib_lean.join("Std.olean")));
+            std::env::set_var("LEAN_PATH", &lit);
+            assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![lit.clone()]);
+            assert_eq!(crate::pack::resolve_server_lean_env_and_bin(&store, &cfg.toolchain, "")?.0.get("LEAN_PATH").map(String::as_str), Some(""));
+            std::env::set_var("LEAN_PATH", &shadow);
+            assert!(!crate::zygote::try_resolve_zygote_context(&cfg.toolchain, "", &HashMap::from([("LEAN_PATH".into(), String::new())]), &cfg.lean_bin, "Std")?.lean_path.contains(&shadow.display().to_string()));
+            fs::create_dir_all(root.join(".lake/build/lib/lean"))?;
+            assert!(try_resolve_remote_lean_path(&root, None)?.starts_with(&format!("{}:", root.join(".lake/build/lib/lean").display())));
+            Ok(())
+        })();
+        let _ = std::env::set_current_dir(&prev_cwd);
+        match prev_dm { Some(v) => std::env::set_var("TURBO_LEAN_DAEMON", v), None => std::env::remove_var("TURBO_LEAN_DAEMON") }
+        match prev_lp { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
+        let _ = fs::remove_dir_all(&base);
+        res
+    }
+}

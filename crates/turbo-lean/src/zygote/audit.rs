@@ -316,16 +316,11 @@ pub(crate) fn materialize_bound_audit_closure(
     let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
         .then_some(cfg.toolchain_lib_lean.as_path());
     let csv = mod_names.join(",");
-    let mut snap = ClosureSnapshot::take(&csv, lean_path_env, tc_opt);
-    snap.materialize(tc_opt);
-    if let Some(msg) = snap.materialize_error.take() {
-        return Err(ClosureLowDisk(msg).into());
-    }
-    anyhow::ensure!(
-        snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
-        "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
-    );
-    Ok(snap)
+    bind_audit_closure(|| {
+        let mut snap = ClosureSnapshot::take(&csv, lean_path_env, tc_opt);
+        snap.materialize(tc_opt);
+        snap
+    })
 }
 
 /// Epoch-incremental variant of `materialize_bound_audit_closure`: reuses epoch-verified live
@@ -339,16 +334,43 @@ pub(crate) fn materialize_bound_audit_closure_in_epoch(
     let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
         .then_some(cfg.toolchain_lib_lean.as_path());
     let csv = mod_names.join(",");
-    let mut snap = ClosureSnapshot::take_with_epoch(&csv, lean_path_env, tc_opt, epoch);
-    snap.materialize_with_epoch(tc_opt, epoch);
-    if let Some(msg) = snap.materialize_error.take() {
-        return Err(ClosureLowDisk(msg).into());
+    bind_audit_closure(|| {
+        let mut snap = ClosureSnapshot::take_with_epoch(&csv, lean_path_env, tc_opt, epoch);
+        snap.materialize_with_epoch(tc_opt, epoch);
+        snap
+    })
+}
+
+/// Retries of a closure bind that observed a concurrent change (#711: a late artifact write
+/// that settles on re-run). Incomplete closures and I/O errors are not retried.
+const AUDIT_CLOSURE_BIND_RETRIES: usize = 1;
+
+/// Take and materialize a snapshot via `attempt` until it is `Bound`, retrying a `Changed`
+/// binding at most `AUDIT_CLOSURE_BIND_RETRIES` times; otherwise fail closed naming the cause.
+pub(super) fn bind_audit_closure(
+    mut attempt: impl FnMut() -> ClosureSnapshot,
+) -> Result<ClosureSnapshot> {
+    let mut tries = 0;
+    loop {
+        let mut snap = attempt();
+        if let Some(msg) = snap.materialize_error.take() {
+            return Err(ClosureLowDisk(msg).into());
+        }
+        let binding = snap.binding();
+        if snap.materialized.is_some() && binding == ClosureBinding::Bound {
+            return Ok(snap);
+        }
+        let detail = snap.bind_failure_detail(binding);
+        if binding != ClosureBinding::Changed || tries == AUDIT_CLOSURE_BIND_RETRIES {
+            anyhow::bail!(
+                "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases after {} attempt(s): {detail}: fail-closed",
+                tries + 1
+            );
+        }
+        tries += 1;
+        eprintln!("[turbo-lean] audit closure bind changed ({detail}); retry {tries}/{AUDIT_CLOSURE_BIND_RETRIES}");
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
-    anyhow::ensure!(
-        snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
-        "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
-    );
-    Ok(snap)
 }
 
 pub(crate) fn ensure_bound_audit_closure(
@@ -633,6 +655,11 @@ pub(crate) fn check_module_diagnostics(
     reply_line: Option<&str>,
     modules: &[String],
 ) -> Result<()> {
+    if std::env::var("TURBO_LEAN_AUDIT_CPU").as_deref() == Ok("1") {
+        for line in stderr.lines().filter(|l| l.starts_with("[audit-cpu] ")) {
+            eprintln!("{line}");
+        }
+    }
     if let Some(line) = stderr
         .lines()
         .chain(stdout.lines().filter(|line| Some(line.trim()) != reply_line))
@@ -1209,6 +1236,10 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
     let (snap_lp, _) = ensure_bound_audit_closure(&snap, "replay_and_audit_before_replay")?;
     let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
     let parent_snap_lp = snapshot_parent_search_path(&snap).unwrap_or_else(|| snap_lp.clone());
+    // Authority is recorded per replay slice and per audit chunk as soon as it passed (#795), so
+    // an interrupted or OOM-killed run resumes from the verified batches. A failed slice or chunk
+    // records nothing, and audit rows follow only once every module replayed.
+    let mut record = snapshot_authority_recorder(store, cfg, &snap, lean_path_env, extra_root_lib)?;
     kernel_replay_modules_exec_pinned(
         &store.root,
         cfg,
@@ -1217,7 +1248,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
         &[],
         false,
         pinned_fd,
-        None,
+        Some(&mut |slice: &[String]| record(slice, &[])),
     )?;
     let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_replay")?;
     if !sorted_audit.is_empty() {
@@ -1255,6 +1286,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                     audit_rlimit_mb,
                 )?;
                 let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_chunk")?;
+                record(&[], chunk)?;
             }
         } else {
             let bootstrap_env = build_auditor_bootstrap_env(cfg);
@@ -1262,9 +1294,12 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
             let store_root = store.root.clone();
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
             std::thread::scope(|s| {
                 for _ in 0..parallelism {
-                    s.spawn(|| loop {
+                    let (done_tx, next_idx, first_err) = (done_tx.clone(), &next_idx, &first_err);
+                    let (chunks, snap, store_root) = (&chunks, &snap, &store_root);
+                    s.spawn(move || loop {
                         if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
                             break;
                         }
@@ -1301,7 +1336,18 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                             }
                             break;
                         }
+                        let _ = done_tx.send(idx);
                     });
+                }
+                drop(done_tx);
+                // Chunks are recorded on this thread (the store is not shared) as they pass.
+                for idx in done_rx {
+                    if let Err(e) = record(&[], chunks[idx]) {
+                        if let Ok(mut g) = first_err.lock() {
+                            g.get_or_insert(e);
+                        }
+                        break;
+                    }
                 }
             });
             if let Some(e) = first_err.into_inner().ok().flatten() {
@@ -1309,15 +1355,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
             }
         }
     }
-    record_snapshot_modules_in_store(
-        store,
-        cfg,
-        &snap,
-        &union_mods,
-        &sorted_audit,
-        lean_path_env,
-        extra_root_lib,
-    )?;
+    drop(record);
     ensure_live_closure_matches_snapshot(&snap, "replay_and_audit_complete")?;
     Ok(Some(snap))
 }
@@ -1463,36 +1501,81 @@ pub(super) fn build_replay_closure_batches(
         }
     }
 
-    // Scan `topo_all` in topological order while tracking `tainted` (non-batch modules that
-    // transitively import at least one module in `cur_batch`). Flushing whenever `m` imports a
-    // `tainted` module or `cur_batch.len() >= batch_size` guarantees no frontier import outside
-    // `cur_batch` can reach `cur_batch`.
+    let (mut batches, seen_targets) = partition_replay_targets(
+        topo_all,
+        &target_set,
+        batch_size,
+        replay_batch_byte_budget(),
+        |m| {
+            let Some(Some(p)) = path_memo.get(m) else {
+                return Ok((Vec::new(), 0));
+            };
+            let (imps, _) = crate::module_builder::read_olean_binary_imports_cached(p)?;
+            let bytes = fs::metadata(p).map_or(0, |md| md.len());
+            Ok((imps.into_iter().map(|i| i.module).collect(), bytes))
+        },
+    )?;
+    // Any target module whose `.olean` was missing on disk (so `resolve_non_tc` returned `None`)
+    // MUST still be passed to `--kernel-replay-module` so it fails closed with the exact Lean error!
+    for m in mod_names {
+        if !seen_targets.contains(m) {
+            batches.push(vec![m.clone()]);
+        }
+    }
+    Ok(batches)
+}
+
+/// Default cap on the summed `.olean` bytes of one replay closure slice (#795): the slice child
+/// loads all its members, so heavy modules (TauCeti, Mathlib) replay a few at a time or alone
+/// instead of 32 at once. `TURBO_LEAN_REPLAY_BATCH_MAX_MB` overrides it.
+const REPLAY_BATCH_BYTE_BUDGET_MB: u64 = 128;
+
+fn replay_batch_byte_budget() -> u64 {
+    std::env::var("TURBO_LEAN_REPLAY_BATCH_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .unwrap_or(REPLAY_BATCH_BYTE_BUDGET_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+/// Partition the targets of `topo` (dependencies first) into slices of at most `batch_size`
+/// modules and `byte_budget` summed `.olean` bytes; a target at or over the budget replays alone.
+/// `info(m)` gives `m`'s direct imports and `.olean` size. Scanning while tracking `tainted`
+/// (non-slice modules that transitively import the current slice) and flushing whenever a target
+/// imports a tainted module guarantees no frontier import outside a slice can reach the slice.
+/// Returns the slices and the targets seen in `topo`.
+pub(super) fn partition_replay_targets(
+    topo: Vec<String>,
+    targets: &std::collections::HashSet<String>,
+    batch_size: usize,
+    byte_budget: u64,
+    mut info: impl FnMut(&str) -> Result<(Vec<String>, u64)>,
+) -> Result<(Vec<Vec<String>>, std::collections::HashSet<String>)> {
     let mut batches: Vec<Vec<String>> = Vec::new();
     let mut cur_batch: Vec<String> = Vec::new();
-    let mut cur_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut tainted: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    for m in topo_all {
-        let direct_imps: Vec<String> = if let Some(Some(p)) = path_memo.get(&m) {
-            crate::module_builder::read_olean_binary_imports_cached(p)?
-                .0
-                .into_iter()
-                .map(|i| i.module)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if target_set.contains(&m) {
+    let mut cur_bytes = 0u64;
+    let mut cur_set = std::collections::HashSet::new();
+    let mut tainted = std::collections::HashSet::new();
+    let mut seen_targets = std::collections::HashSet::new();
+    for m in topo {
+        let (direct_imps, bytes) = info(&m)?;
+        if targets.contains(&m) {
             seen_targets.insert(m.clone());
             let touches_tainted = direct_imps.iter().any(|imp| tainted.contains(imp));
-            if !cur_batch.is_empty() && (cur_batch.len() >= batch_size || touches_tainted) {
+            let over_budget = cur_bytes.max(bytes) >= byte_budget
+                || cur_bytes.saturating_add(bytes) > byte_budget;
+            if !cur_batch.is_empty()
+                && (cur_batch.len() >= batch_size || touches_tainted || over_budget)
+            {
                 batches.push(std::mem::take(&mut cur_batch));
                 cur_set.clear();
                 tainted.clear();
+                cur_bytes = 0;
             }
             cur_set.insert(m.clone());
             cur_batch.push(m);
+            cur_bytes = cur_bytes.saturating_add(bytes);
         } else if !cur_set.is_empty()
             && direct_imps
                 .iter()
@@ -1504,14 +1587,7 @@ pub(super) fn build_replay_closure_batches(
     if !cur_batch.is_empty() {
         batches.push(cur_batch);
     }
-    // Any target module whose `.olean` was missing on disk (so `resolve_non_tc` returned `None`)
-    // MUST still be passed to `--kernel-replay-module` so it fails closed with the exact Lean error!
-    for m in mod_names {
-        if !seen_targets.contains(m) {
-            batches.push(vec![m.clone()]);
-        }
-    }
-    Ok(batches)
+    Ok((batches, seen_targets))
 }
 
 pub(crate) fn kernel_replay_modules_exec_pinned(
@@ -2328,11 +2404,14 @@ pub(crate) fn store_compiled_module_csimp_observation(
         "thm:csimp_posture".to_string(),
         sz,
     )];
-    if let crate::db::SingleflightOutcome::Leader(lease) =
+    if let crate::db::SingleflightOutcome::Leader(mut lease) =
         store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
     {
         let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-        let entries = store.batch_store_immutable_blobs(&items, trust_domain, 0)?;
+        let ingest = (trust_domain == "trusted")
+            .then(|| store.native_ingest_guard())
+            .transpose()?;
+        let entries = store.stage_blob_batch(&items, trust_domain, 0, ingest.as_ref().map(|g| (g, &mut lease)))?;
         if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
             store.remove_singleflight_done(&lease.action_key);
             drop(lease);
@@ -2593,6 +2672,58 @@ fn repo_tracks_lake_build_artifacts(
         Ok(out) if out.status.success() => !out.stdout.is_empty(),
         _ => true,
     }
+}
+
+#[test]
+fn tracked_files_in_dot_build_dirs() -> Result<()> {
+    check_tracked_build_dirs(".", "././")
+}
+
+#[test]
+fn tracked_files_in_empty_build_dirs() -> Result<()> {
+    check_tracked_build_dirs("", "")
+}
+
+#[cfg(test)]
+fn check_tracked_build_dirs(root_dir: &str, dep_dir: &str) -> Result<()> {
+    use crate::module_builder::{resolve_package_config, ProjectConfig};
+
+    let dir = std::env::temp_dir().join(format!("tracked-build-{}", next_tmp_id()));
+    let dep = dir.join("vendor/dep");
+    fs::create_dir_all(&dep)?;
+    let git = |args: &[&str]| -> Result<()> {
+        let mut cmd = crate::trusted_tools::git(&dir)?;
+        anyhow::ensure!(cmd.arg("-C").arg(&dir).args(args).output()?.status.success());
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    fs::write(dir.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{root_dir}\"\n"))?;
+    fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{dep_dir}\"\n"))?;
+    let mut cfg = ProjectConfig {
+        root_pkg: resolve_package_config(&dir, true)?,
+        dep_pkgs: vec![resolve_package_config(&dep, false)?],
+        toolchain: String::new(),
+        lean_bin: PathBuf::new(),
+        lean_githash: String::new(),
+        toolchain_lib_lean: PathBuf::new(),
+        toolchain_lib: PathBuf::new(),
+        manifest_packages: vec![],
+        canonical_config_digest: String::new(),
+        is_untrusted: false,
+    };
+    assert_eq!(cfg.root_pkg.build_dir.as_os_str(), ".");
+    assert_eq!(cfg.dep_pkgs[0].build_dir.as_os_str(), ".");
+    assert!(!repo_tracks_lake_build_artifacts(&cfg, &dir));
+    fs::write(dir.join("README.md"), "root")?;
+    git(&["add", "README.md"])?;
+    assert!(repo_tracks_lake_build_artifacts(&cfg, &dir));
+    cfg.root_pkg.build_dir = ".lake/build".into();
+    assert!(!repo_tracks_lake_build_artifacts(&cfg, &dir));
+    fs::write(dep.join("README.md"), "dependency")?;
+    git(&["add", "vendor/dep/README.md"])?;
+    assert!(repo_tracks_lake_build_artifacts(&cfg, &dir));
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 /// Return `true` only if `olean_path`'s sibling `.trace` file is a real (non-synthetic) Lake trace
@@ -2890,7 +3021,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
     all_roots.sort();
     all_roots.dedup();
 
-    let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+    let (lean_path_env, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
     let dirty_mods =
         find_stale_or_missing_posture_modules(&cfg, &dag, canon_dir, store, &lean_path_env);
 
@@ -2902,13 +3033,13 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
         let scratch_base = crate::check::verified_private_temp_scratch_base()?;
         let ov_guard =
             crate::check::PrivateScratchDir::create(&scratch_base, "turbo_csimp_posture_ov")?;
-        let ov_lib = crate::module_builder::compile_overlay_modules_direct(
+        let ov_lib = crate::module_builder::compile_posture_overlay(
             &cfg,
             &dag,
             &dirty_mods,
             &ov_guard.path,
         )?;
-        let (base_lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        let (base_lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, true)?;
         let overlay_lp = format!("{}:{}", ov_lib.display(), base_lp);
         let snap = materialize_bound_audit_closure(&cfg, &all_roots, &overlay_lp)?;
         let (snap_lp, _) = ensure_bound_audit_closure(&snap, "csimp_posture_overlay_dump")?;
@@ -3555,8 +3686,29 @@ fn run_audited_lean_shard_impl(
     let out_olean = out_dir.path.join(format!("{}.olean", mod_name));
     let reader_olean = reader_dir.path.join(format!("{}.olean", mod_name));
     let nonce_env_val = format!("shard_{}", nonce);
+    let def_cwd = crate::module_builder::default_lean_path_anchor_cwd()?;
+    let base_cwd = env_vars
+        .get("TURBO_LEAN_CALLER_CWD")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cwd.map(Path::to_path_buf))
+        .map(|p| if p.is_relative() { def_cwd.as_ref().map_or(p.clone(), |b| b.join(p)) } else { p })
+        .or(def_cwd);
+    let raw_lp_opt = match env_vars.get("LEAN_PATH") {
+        Some(lp) => Some(lp.clone()),
+        None => crate::module_builder::caller_lean_path_utf8()?,
+    };
+    let anchored_lp = match raw_lp_opt {
+        Some(ref raw) => crate::module_builder::anchor_lean_path_str(raw, base_cwd.as_deref())?,
+        None => String::new(),
+    };
     // Pinned toolchain executables replace any PATH/LEAN/LAKE/LEANC overrides in `env_vars`.
     let mut cmd = crate::module_builder::verifier_command(lean_bin, env_vars)?;
+    if anchored_lp.is_empty() {
+        cmd.env_remove("LEAN_PATH");
+    } else {
+        cmd.env("LEAN_PATH", &anchored_lp);
+    }
     let default_stack = env_vars
         .get("LEAN_STACK_SIZE_KB")
         .cloned()
@@ -3618,15 +3770,11 @@ fn run_audited_lean_shard_impl(
         "Lean verification produced no regular, nonempty `.olean` artifact"
     );
 
-    let lean_path = env_vars
-        .get("LEAN_PATH")
-        .cloned()
-        .or_else(|| std::env::var("LEAN_PATH").ok())
-        .filter(|lp| !lp.is_empty())
-        .map_or_else(
-            || reader_dir.path.display().to_string(),
-            |lp| format!("{}:{}", reader_dir.path.display(), lp),
-        );
+    let lean_path = if anchored_lp.is_empty() {
+        reader_dir.path.display().to_string()
+    } else {
+        format!("{}:{}", reader_dir.path.display(), anchored_lp)
+    };
     // A request budget bounds the whole fallback: compile, auditor preparation and audit.
     let budget_left = |stage: &str| -> Result<Option<std::time::Duration>> {
         timeout_ms
@@ -3662,6 +3810,9 @@ fn run_audited_lean_shard_impl(
         .env("LEAN", lean_bin)
         .env("LEAN_PATH", lean_path)
         .args(["--audit-modules", "--shard"]);
+    if let Some(dir) = cwd {
+        auditor.current_dir(dir);
+    }
     // The auditor links `libleanshared` from the toolchain, which an elan-proxied `lean` does not
     // put on the loader path.
     let mut prefix_cmd = crate::module_builder::verifier_command(lean_bin, env_vars)?;

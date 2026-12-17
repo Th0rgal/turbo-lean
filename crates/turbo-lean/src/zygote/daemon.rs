@@ -608,12 +608,13 @@ pub(super) fn portable_process_alive(pid: u32) -> bool {
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
-pub(super) fn portable_pidfile_alive(path: &Path) -> bool {
-    match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<LocalZygoteDaemonInfo>(&bytes)
+pub(crate) fn portable_pidfile_alive(path: &Path) -> bool {
+    match read_daemon_state_file_nofollow(None, path) {
+        Ok(Some(text)) => serde_json::from_str::<LocalZygoteDaemonInfo>(&text)
             .map(|info| portable_process_alive(info.pid))
             .unwrap_or(true),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -692,17 +693,14 @@ pub(super) fn signal_portable_process(
 
 // Compile the portable Unix fallback in Linux tests as well as on macOS.
 #[cfg(any(all(unix, not(target_os = "linux")), test))]
-pub(super) fn stop_pidfile_daemon(state_file: &Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = fs::symlink_metadata(state_file) else {
-        return Ok(false);
-    };
-    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
-        return Ok(false);
-    }
-    let Ok(info) = serde_json::from_slice::<LocalZygoteDaemonInfo>(&fs::read(state_file)?) else {
-        return Ok(false);
-    };
+pub(crate) fn stop_pidfile_daemon(state_file: &Path) -> Result<bool> {
+    use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+    let Ok((dfd, leaf)) = open_daemon_state_parent_fd(None, state_file) else { return Ok(false); };
+    let Ok((mut f, meta)) = crate::db::c_store_leaf(&leaf).and_then(|c| crate::db::open_regular_at_nofollow(dfd.as_raw_fd(), &c)) else { return Ok(false); };
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } { return Ok(false); }
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut raw)?;
+    let Ok(info) = serde_json::from_slice::<LocalZygoteDaemonInfo>(&raw) else { return Ok(false); };
     if info.pid <= 1 || info.pid == std::process::id() {
         return Ok(false);
     }
@@ -801,24 +799,23 @@ pub(crate) fn stop_daemons(store_root: Option<&Path>) -> Result<usize> {
             .all(|p| !owned_process_alive(*p)),
         "Daemon processes are still shutting down"
     );
-    for root in [
-        Some(dir.as_path()),
-        store_root,
-        store_root.map(|p| p.join("staging")).as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                if entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("zygote_daemon_cas_")
-                {
-                    cleanup.staging.insert(entry.path());
-                }
+    if let Some(sr) = store_root { crate::shm_cache::register_store_root(sr); }
+    let scan_cas = |cleanup: &mut LifecycleCleanup, base: &Path, dir_fd: fs::File| {
+        if let Ok(entries) = crate::db::list_dir_entries_fd(&dir_fd) {
+            for (name, dt) in entries {
+                let Some(s) = name.to_str().filter(|s| s.starts_with("zygote_daemon_cas_")) else { continue };
+                let is_dir = dt == libc::DT_DIR || (dt == libc::DT_UNKNOWN
+                    && crate::db::c_store_leaf(s).and_then(|c| crate::db::stat_in_dir_nofollow(&dir_fd, &c))
+                        .is_ok_and(|(m, _, _)| (m & libc::S_IFMT) == libc::S_IFDIR));
+                if is_dir { cleanup.staging.insert(base.join(s)); }
             }
+        }
+    };
+    if let Ok(fd) = crate::shm_cache::open_staging_dir_nofollow(&dir) { scan_cas(&mut cleanup, &dir, fd); }
+    if let Some(sr) = store_root {
+        if let Ok(fd) = crate::db::open_dir_fd(sr, false) { scan_cas(&mut cleanup, sr, fd); }
+        if let Ok(fd) = crate::db::open_store_subdir_fd(sr, "staging", false) {
+            scan_cas(&mut cleanup, &sr.join("staging"), fd);
         }
     }
     cleanup.staging.insert(dir);
@@ -832,10 +829,13 @@ pub(super) fn cleanup_lifecycle_staging(
 ) -> Result<usize> {
     for path in cleanup.staging {
         if staging_namespace_in_use(&path, store_root) {
-            eprintln!(
-                "Retained staging {}: still used by a foreground server or another process",
-                path.display()
-            );
+            eprintln!("Retained staging {}: still used by a foreground server or another process", path.display());
+        } else if let Some(sr) = store_root.filter(|sr| path != **sr && crate::db::rel_inside_store(sr, &path).is_ok()) {
+            if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name().and_then(|s| s.to_str())) {
+                if let Ok(pfd) = crate::db::open_store_dir_fd(sr, parent, false) {
+                    let _ = crate::db::remove_dir_tree_at_nofollow(&pfd, leaf);
+                }
+            }
         } else {
             remove_owned_staging(&path)?;
         }
@@ -845,10 +845,8 @@ pub(super) fn cleanup_lifecycle_staging(
     }
     for path in cleanup.state_files {
         #[cfg(not(target_os = "linux"))]
-        if portable_pidfile_alive(&path) {
-            continue;
-        }
-        let _ = fs::remove_file(path);
+        if portable_pidfile_alive(&path) { continue; }
+        let _ = unlink_daemon_state_file_nofollow(store_root, &path);
     }
     Ok(cleanup.count)
 }
@@ -1165,35 +1163,75 @@ pub(super) fn generate_daemon_auth_token(pid: u32, port: u16) -> String {
     h.finalize().to_hex()[..32].to_string()
 }
 
-pub(super) fn write_daemon_state_file_private(path: &Path, json_bytes: &[u8]) {
-    let _ = fs::write(path, json_bytes);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(m) = fs::metadata(path) {
-            let mut p = m.permissions();
-            p.set_mode(0o600);
-            let _ = fs::set_permissions(path, p);
-        }
+fn open_daemon_state_parent_fd(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<(fs::File, String)> {
+    let leaf = path.file_name().and_then(|s| s.to_str())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid daemon state path"))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if let Some(sr) = store_anchor { crate::shm_cache::register_store_root(sr); }
+    let dir_fd = match store_anchor.filter(|sr| crate::db::rel_inside_store(sr, path).is_ok()) {
+        Some(sr) if parent == sr => crate::db::open_dir_fd(sr, false)?,
+        Some(sr) => crate::db::open_store_dir_fd(sr, parent, false)?,
+        None => crate::shm_cache::open_staging_dir_nofollow(parent)?,
+    };
+    Ok((dir_fd, leaf.to_string()))
+}
+
+pub(crate) fn read_daemon_state_file_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::io::AsRawFd;
+    let (dfd, leaf) = match open_daemon_state_parent_fd(store_anchor, path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let c = crate::db::c_store_leaf(&leaf)?;
+    match crate::db::stat_in_dir_nofollow(&dfd, &c) {
+        Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => return Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        _ => {}
+    }
+    match crate::db::open_regular_at_nofollow(dfd.as_raw_fd(), &c) {
+        Ok((mut f, _)) => { let mut s = String::new(); std::io::Read::read_to_string(&mut f, &mut s)?; Ok(Some(s)) }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
-pub(super) fn terminate_and_remove_daemon_state_file(state_file: &Path) {
-    if let Ok(content) = fs::read_to_string(state_file) {
-        if let Ok(info) = serde_json::from_str::<LocalZygoteDaemonInfo>(&content) {
-            #[cfg(target_os = "linux")]
-            if let Some(process) =
-                LifecycleProcess::open(info.pid, Some(&crate::shm_cache::staging_shm_dir()), None)
-            {
-                process.signal(libc::SIGTERM);
-            }
-        }
+pub(crate) fn write_daemon_state_file_private(store_anchor: Option<&Path>, path: &Path, json_bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(sr) = store_anchor.filter(|sr| !sr.as_os_str().is_empty() && !sr.exists()) {
+        if fs::symlink_metadata(sr).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP)); }
+        fs::create_dir_all(sr)?;
+    }
+    let (dir_fd, leaf) = open_daemon_state_parent_fd(store_anchor, path)?;
+    crate::db::write_in_dir_fd_nofollow(&dir_fd, None, &leaf, 0o600, false, |f| std::io::Write::write_all(f, json_bytes))
+}
+
+fn unlink_daemon_entry_nofollow(store_anchor: Option<&Path>, path: &Path, fmt: libc::mode_t) -> std::io::Result<bool> {
+    let (dir_fd, leaf) = match open_daemon_state_parent_fd(store_anchor, path) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let c = crate::db::c_store_leaf(&leaf)?;
+    match crate::db::stat_in_dir_nofollow(&dir_fd, &c) {
+        Ok((m, _, _)) if (m & libc::S_IFMT) == fmt => crate::db::unlinkat_in_dir(&dir_fd, &c).map(|_| true),
+        Ok(_) => Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+pub(crate) fn unlink_daemon_state_file_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<bool> { unlink_daemon_entry_nofollow(store_anchor, path, libc::S_IFREG) }
+pub(crate) fn unlink_daemon_socket_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<bool> { unlink_daemon_entry_nofollow(store_anchor, path, libc::S_IFSOCK) }
+
+pub(super) fn terminate_and_remove_daemon_state_file(store_anchor: Option<&Path>, state_file: &Path) {
+    let Ok(content) = read_daemon_state_file_nofollow(store_anchor, state_file) else { return };
+    if let Some(info) = content.as_deref().and_then(|c| serde_json::from_str::<LocalZygoteDaemonInfo>(c).ok()) {
+        #[cfg(target_os = "linux")]
+        if let Some(p) = LifecycleProcess::open(info.pid, Some(&crate::shm_cache::staging_shm_dir()), None) { p.signal(libc::SIGTERM); }
     }
     #[cfg(all(unix, not(target_os = "linux")))]
-    if stop_pidfile_daemon(state_file).is_err() || portable_pidfile_alive(state_file) {
-        return;
-    }
-    let _ = fs::remove_file(state_file);
+    if stop_pidfile_daemon(state_file).is_err() || portable_pidfile_alive(state_file) { return; }
+    let _ = unlink_daemon_state_file_nofollow(store_anchor, state_file);
 }
 
 pub(super) static EXE_BLAKE3_MEMO: std::sync::OnceLock<
@@ -1299,6 +1337,7 @@ pub(crate) fn daemon_paths_key_for_binary_and_cache(
 pub(super) fn current_exe_daemon_paths_for_root(
     cache_root: &Path,
 ) -> Option<(PathBuf, i64, i64, PathBuf, PathBuf)> {
+    crate::shm_cache::register_store_root(cache_root);
     let mut current_exe = std::env::current_exe().ok()?;
     if current_exe.file_name().is_some_and(|n| n != "turbo-lean") {
         current_exe = current_exe.ancestors().skip(1).find_map(|d| {
@@ -1333,21 +1372,16 @@ pub(super) fn current_exe_daemon_paths(
     current_exe_daemon_paths_for_root(&store.root)
 }
 
-pub(super) fn check_existing_daemon_state(
+pub(super) fn check_existing_daemon_state_anchored(
+    store_anchor: Option<&Path>,
     path: &Path,
     exe_mtime_sec: i64,
     exe_mtime_nsec: i64,
     kill_stale: bool,
 ) -> Option<(String, String)> {
-    let content = fs::read_to_string(path).ok()?;
+    let content = read_daemon_state_file_nofollow(store_anchor, path).ok()??;
     let info: LocalZygoteDaemonInfo = serde_json::from_str(&content).ok()?;
-    if !cfg!(test)
-        && !path
-            .parent()?
-            .file_name()?
-            .to_string_lossy()
-            .starts_with("zygote_daemon_cas_")
-    {
+    if !cfg!(test) && !path.parent()?.file_name()?.to_string_lossy().starts_with("zygote_daemon_cas_") {
         return None;
     }
     if info.policy != daemon_policy() {
@@ -1358,12 +1392,19 @@ pub(super) fn check_existing_daemon_state(
         || info.build_epoch != crate::TURBO_LEAN_BUILD_EPOCH
     {
         if kill_stale {
-            terminate_and_remove_daemon_state_file(path);
+            terminate_and_remove_daemon_state_file(store_anchor, path);
             if let Some(parent) = path.parent().filter(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("zygote_daemon_cas_"))
+                p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("zygote_daemon_cas_"))
             }) {
-                let _ = fs::remove_dir_all(parent);
+                if let Some(sr) = store_anchor.filter(|sr| crate::db::rel_inside_store(sr, parent).is_ok()) {
+                    if let (Some(gp), Some(leaf)) = (parent.parent(), parent.file_name().and_then(|s| s.to_str())) {
+                        if let Ok(gfd) = crate::db::open_store_dir_fd(sr, gp, false) {
+                            let _ = crate::db::remove_dir_tree_at_nofollow(&gfd, leaf);
+                        }
+                    }
+                } else {
+                    let _ = remove_owned_staging(parent);
+                }
                 crate::shm_cache::ensure_private_dir_all(parent).ok()?;
             }
         }
@@ -1376,7 +1417,9 @@ pub(super) fn check_existing_daemon_state(
         } else {
             #[cfg(all(target_os = "linux", not(test)))]
             {
-                owned_process_alive(info.pid) && owned_lifecycle_process(info.pid, None, None)
+                owned_process_alive(info.pid)
+                    && ((info.pid == std::process::id() && std::env::var_os("TURBO_LEAN_DAEMON").is_some())
+                        || owned_lifecycle_process(info.pid, None, None))
             }
             #[cfg(all(target_os = "linux", test))]
             {
@@ -1406,23 +1449,26 @@ pub(super) fn check_existing_daemon_state(
     }
 }
 
-pub(crate) fn has_active_local_zygote_daemon(store: &TurboStore) -> bool {
-    if daemon_disabled() {
-        return false;
-    }
-    let Some((_, exe_mtime_sec, exe_mtime_nsec, _, state_file)) = current_exe_daemon_paths(store)
-    else {
-        return false;
+pub(super) fn check_store_daemon_json_ok(store_root: &Path) -> std::io::Result<()> {
+    crate::shm_cache::register_store_root(store_root);
+    let rfd = match crate::db::open_dir_fd(store_root, false) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
-    check_existing_daemon_state(&state_file, exe_mtime_sec, exe_mtime_nsec, false)
-        .or_else(|| {
-            check_existing_daemon_state(
-                &store.root.join("zygote_daemon.json"),
-                exe_mtime_sec,
-                exe_mtime_nsec,
-                false,
-            )
-        })
+    match crate::db::stat_in_dir_nofollow(&rfd, &crate::db::c_store_leaf("zygote_daemon.json")?) {
+        Ok((m, _, _)) if (m & libc::S_IFMT) == libc::S_IFREG => Ok(()),
+        Ok(_) => Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn has_active_local_zygote_daemon(store: &TurboStore) -> bool {
+    if daemon_disabled() || check_store_daemon_json_ok(&store.root).is_err() { return false; }
+    let Some((_, exe_mtime_sec, exe_mtime_nsec, _, state_file)) = current_exe_daemon_paths(store) else { return false; };
+    check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, false)
+        .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false))
         .is_some()
 }
 
@@ -1430,24 +1476,16 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
     store: &TurboStore,
     env_vars: &std::collections::HashMap<String, String>,
 ) -> Option<(String, String)> {
-    if daemon_disabled() {
-        return None;
-    }
+    if daemon_disabled() || check_store_daemon_json_ok(&store.root).is_err() { return None; }
     let _lifecycle = lifecycle_lock(false).ok()?;
     let (current_exe, exe_mtime_sec, exe_mtime_nsec, daemon_cache_dir, state_file) =
         current_exe_daemon_paths(store)?;
 
-    if let Some(hit) = check_existing_daemon_state(&state_file, exe_mtime_sec, exe_mtime_nsec, true)
+    if let Some(hit) = check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, true)
         .or_else(|| {
-            if env_vars.contains_key("TURBO_LEAN_REQUIRE_UNIX_DAEMON") {
-                return None;
-            }
-            check_existing_daemon_state(
-                &store.root.join("zygote_daemon.json"),
-                exe_mtime_sec,
-                exe_mtime_nsec,
-                true,
-            )
+            (!env_vars.contains_key("TURBO_LEAN_REQUIRE_UNIX_DAEMON")).then(|| {
+                check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, true)
+            }).flatten()
         })
     {
         return Some(hit);
@@ -1455,9 +1493,8 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
 
     let lock_path = daemon_cache_dir.join("zygote_daemon.lock");
     crate::shm_cache::with_shm_flock(&lock_path, false, || {
-        if let Some(hit) =
-            check_existing_daemon_state(&state_file, exe_mtime_sec, exe_mtime_nsec, true)
-        {
+        check_store_daemon_json_ok(&store.root).ok()?;
+        if let Some(hit) = check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, true) {
             return Some(hit);
         }
         let port = TcpListener::bind("127.0.0.1:0")
@@ -1481,7 +1518,10 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
                 cmd.env(k, v);
             }
         }
-        cmd.env_remove("TURBO_LEAN_TIMEOUT_MS");
+        cmd.env_remove("LEAN_PATH")
+            .env_remove("TURBO_LEAN_PROJECT_DIR")
+            .env_remove("TURBO_LEAN_CALLER_CWD")
+            .env_remove("TURBO_LEAN_TIMEOUT_MS");
         cmd.env("TURBO_LEAN_HOME", &store.root)
             .env("TURBO_LEAN_DAEMON", "1")
             .env("TURBO_LEAN_DAEMON_TOKEN", &auth_token)
@@ -1538,8 +1578,13 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
             build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
         };
         if let Ok(json_bytes) = serde_json::to_vec(&info) {
-            write_daemon_state_file_private(&state_file, &json_bytes);
-            write_daemon_state_file_private(&store.root.join("zygote_daemon.json"), &json_bytes);
+            let _ = write_daemon_state_file_private(Some(&store.root), &state_file, &json_bytes);
+            if write_daemon_state_file_private(Some(&store.root), &store.root.join("zygote_daemon.json"), &json_bytes).is_err() {
+                let _ = unlink_daemon_state_file_nofollow(Some(&store.root), &state_file);
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
         let url = format!("http://{}", addr);
         remember_daemon_socket(&url, &state_file);
@@ -1637,8 +1682,8 @@ pub(crate) fn forward_mcp_request(
         .parent()
         .context("daemon directory")?
         .join("daemon.sock");
-    let existing =
-        check_existing_daemon_state(&state_file, sec, nsec, false).filter(|_| socket_path.exists());
+    let existing = check_existing_daemon_state_anchored(Some(&cache_root), &state_file, sec, nsec, false)
+        .filter(|_| socket_path.exists());
     let (mut url, mut token, just_spawned) = match existing {
         Some((u, t)) => (u, t, false),
         None => {
@@ -1660,11 +1705,14 @@ pub(crate) fn forward_mcp_request(
             std::env::current_dir()?.join(path)
         })
     };
+    let caller_cwd = std::env::current_dir()?;
+    let caller_lean_path = crate::module_builder::caller_lean_path_utf8()?;
     let body = serde_json::to_vec(&serde_json::json!({
         "request": req,
         "project_dir": project_dir.map(absolute).transpose()?,
         "cache_dir": absolute(&cache_root)?,
-        "caller_cwd": std::env::current_dir()?,
+        "caller_cwd": caller_cwd,
+        "lean_path": caller_lean_path,
         "policy_tags": mcp_caller_policy(),
         "timeout_ms": req.get("timeout_ms").and_then(|v| v.as_u64()).or_else(invocation_timeout_ms),
     }))?;
@@ -1695,7 +1743,7 @@ pub(crate) fn forward_mcp_request(
                 let auth_mismatch = err_msg.contains("(401)");
                 if respawns < 2 {
                     // Check whether another client already respawned a healthy daemon with a new token.
-                    let refreshed = check_existing_daemon_state(&state_file, sec, nsec, false)
+                    let refreshed = check_existing_daemon_state_anchored(Some(&cache_root), &state_file, sec, nsec, false)
                         .filter(|(u, t)| socket_path.exists() && (u != &url || t != &token));
                     if let Some((new_u, new_t)) = refreshed {
                         url = new_u;
@@ -1705,8 +1753,8 @@ pub(crate) fn forward_mcp_request(
                         continue;
                     }
                     if auth_mismatch || is_expired_daemon_transport_error(&error) {
-                        terminate_and_remove_daemon_state_file(&state_file);
-                        let _ = fs::remove_file(&socket_path);
+                        terminate_and_remove_daemon_state_file(Some(&cache_root), &state_file);
+                        let _ = unlink_daemon_socket_nofollow(Some(&cache_root), &socket_path);
                     }
                     if let Ok(store) = open_store_with_retry(cache_dir) {
                         let mut env = std::collections::HashMap::new();
@@ -1899,7 +1947,7 @@ pub fn try_local_zygote_check_shard_detailed(
     ) {
         Err(e) if is_expired_daemon_transport_error(&e) => {
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                terminate_and_remove_daemon_state_file(&state_file);
+                terminate_and_remove_daemon_state_file(Some(&store.root), &state_file);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)

@@ -403,12 +403,9 @@ fn target_file_module_name(
         {
             for cand in candidates {
                 if let Ok(rel) = cand.strip_prefix(base) {
-                    let mod_dots = rel
-                        .with_extension("")
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                        .trim_matches('/')
-                        .replace('/', ".");
+                    let mod_dots = crate::module_builder::rel_slash_to_module_name(
+                        &rel.with_extension("").to_string_lossy(),
+                    );
                     if !mod_dots.is_empty() {
                         return Some(mod_dots);
                     }
@@ -429,7 +426,7 @@ fn target_file_module_name(
                 } else {
                     rel_no_ext.to_string_lossy().replace('\\', "/")
                 };
-                let mod_dots = module.trim_matches('/').replace('/', ".");
+                let mod_dots = crate::module_builder::rel_slash_to_module_name(&module);
                 if !mod_dots.is_empty() {
                     return Some(mod_dots);
                 }
@@ -699,7 +696,7 @@ fn module_label_for_dep_source(pkg: &crate::module_builder::PackageConfig, src: 
     if rel.is_empty() {
         pkg.name.clone()
     } else {
-        rel.replace('/', ".")
+        crate::module_builder::rel_slash_to_module_name(&rel)
     }
 }
 

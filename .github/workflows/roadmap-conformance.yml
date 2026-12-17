@@ -24,7 +24,7 @@ env:
 jobs:
   impact:
     name: Roadmap inventory and impact gates
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max5g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max5g-ubuntu-2604' || 'ubuntu-latest' }}
     outputs:
       run_lean_build: ${{ steps.plan.outputs.run_lean_build }}
       con_leche_kernel: ${{ steps.plan.outputs.con_leche_kernel }}
@@ -57,7 +57,7 @@ jobs:
        needs.impact.outputs.ci_scripts == 'true' ||
        needs.impact.outputs.force_full == 'true')
     name: Tier C3 leanprover/con-leche Soundness Bridge (0 sorryAx)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max7g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max7g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       LEAN_NUM_THREADS: "2"
@@ -88,12 +88,31 @@ jobs:
 
       - name: Setup Lean toolchain for verification/con-leche-bridge
         run: |
+          set -euo pipefail
+          export ELAN_HOME="$HOME/.elan"
           BRIDGE_TC="$(tr -d '[:space:]' < verification/con-leche-bridge/lean-toolchain)"
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$BRIDGE_TC"
-          else
-            "$HOME/.elan/bin/elan" toolchain install "$BRIDGE_TC"
+          BACKOFFS=(2 4 8 16 20)
+          READY=0
+          for ATTEMPT in 1 2 3 4 5 6; do
+            if { [ -x "$HOME/.elan/bin/elan" ] || scripts/release_binary.sh install-elan; } \
+              && [ -x "$HOME/.elan/bin/elan" ] \
+              && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$BRIDGE_TC" || "$HOME/.elan/bin/elan" toolchain install "$BRIDGE_TC"; }; then
+              READY=1
+              break
+            fi
+            rm -rf "$HOME/.elan/tmp"
+            if [ "$ATTEMPT" -lt 6 ]; then
+              DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
+              echo "elan setup attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
+              sleep "$DELAY"
+            fi
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "elan setup failed after 6 attempts for $BRIDGE_TC" >&2
+            exit 1
           fi
+          "$HOME/.elan/bin/elan" default "$BRIDGE_TC"
+          echo "ELAN_HOME=$HOME/.elan" >> "$GITHUB_ENV"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           (cd verification/con-leche-bridge && "$HOME/.elan/bin/lean" --version)
 
@@ -106,7 +125,7 @@ jobs:
           python3 ../../scripts/check_con_leche_bridge_sync.py --json
 
       - name: Save con-leche bridge cache (main push only)
-        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-con-leche-cache.outputs.cache-hit != 'true'
+        if: github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-con-leche-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |

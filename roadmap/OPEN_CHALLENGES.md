@@ -349,6 +349,58 @@ Use external confinement for filesystem and network isolation.
      ```
 4. **Commit honest receipts (including negative results)**: If a candidate regresses or fails to beat the current champion, record the measurement honestly under `NEGATIVE_RESULT` in [`benchmarks/scoreboard.json`](../benchmarks/scoreboard.json) and in the challenge's *Prior Negative Results* line so subsequent runs do not repeat it.
 
+## Contributor Experiments (migrated from #703)
+
+[#703](https://github.com/lfglabs-dev/turbo-lean/issues/703) collected five
+contributor experiments. This section replaces its checklist. It was reconciled
+against [#416](https://github.com/lfglabs-dev/turbo-lean/issues/416) and the
+contributor PRs #686, #691 and #700 (merged) and #688 (closed without merge).
+None of these is an accepted optimization. Each result is scoped to its pinned
+revision, input and machine.
+
+### Completed measurements
+
+- **Agent VM cache baseline**: done. Harness fix
+  [Th0rgal/lean-sys#36](https://github.com/Th0rgal/lean-sys/pull/36) merged as
+  `81ae59ff`. It measured the parent `36e6b875`, whose main CI published a
+  23-module CAS pack. Setup: one fresh `lean.ci` VM (4 vCPU, 16 GiB, x86_64),
+  Lean 4.36.0, verifier `c27459cc` and cache client `8b9ba300` built on the
+  guest, `TURBO_LEAN_JOBS=2`. Result: `3/3` cold/restored pairs exit `0`.
+  Every pull is an exact ancestor-0 CAS hit: 23 of 27 modules, 14.7 MB pack,
+  0.70–1.16 s. A restored build compiles 4 modules; a cold build compiles 27.
+  Time to first successful check went from 58.9 s to 21.2 s in pair 1, and
+  from 37.5 s and 30.4 s to about 21.3–21.5 s in pairs 2 and 3. The pairs share
+  the OS page cache, so the cold times fall across pairs and the wall-time
+  ratio is not a cold-cache number. The module counts are stable. The earlier
+  attempt at `661b5c70` was blocked by the harness and measured `0/3` pairs.
+- **Step 2B tactic-certificate cache**: measured and closed as DO-NOT-SHIP in
+  [#754](https://github.com/lfglabs-dev/turbo-lean/pull/754)
+  ([`roadmap/STEP2B_TACTIC_CERT_CACHE.md`](./STEP2B_TACTIC_CERT_CACHE.md)).
+  On `Batteries/Data/Fin/Lemmas.lean` (v4.36.0, 102 shards), an exact `simp?`
+  oracle was +5.0% slower in wall-clock time (4,491 ms vs 4,279 ms) despite
+  −2.23% heartbeats. Only the synthetic `HeavySimp.lean` cone improved
+  (−13.7%). This is a recorded negative result. It does not test the prefix
+  snapshots below.
+
+### Open experiments
+
+Claim one item at a time. Comment on the linked challenge's tracking issue, or
+open a draft PR, with the corpus, the expected artifact and the oracle command.
+Link a branch or result before another contributor takes the same item. Claims
+follow the 7-day expiry in root [`ROADMAP.md`](../ROADMAP.md). Negative results
+and reproducible blockers count as results.
+
+| Experiment | Challenge | Status (`032c2ec3`) | Required evidence |
+| --- | --- | --- | --- |
+| **Elaboration baseline** | `TL-06`, `TL-08` | Open, unclaimed. No pinned run exists. | Pin Lean 4.36 and 4.37, revisions, inputs and machine. Compare stock batch, warm Zygote, one candidate race and concurrent agent races during a background build, at race widths 1, 2 and 4. Cover cold Mathlib import, 100 alternative proof attempts and a single-declaration edit. Report time to first kernel-accepted proof, proofs per minute, interactive p50/p95, CPU time, memory and setup time. Report shared-prefix savings separately from extra CPU use. |
+| **Reusable tactic prefix snapshots** | `TL-06` | Open, unclaimed. Step 2B measured certificate replay, not prefix snapshots. | Branch two candidates from one elaborated prefix. Replay the winner in pinned stock Lean. Edit a relevant import and show invalidation. Include a shared-metavariable fixture and a postponed-constraint fixture, both of which must be rejected. Compare against the current warm path. |
+| **A2 counterexample repair** | `TL-10` | Open. At `59afe256` both `0x80` and `0xff` refuted the 8-bit sign-mask conjecture, and the proposed repair assumed the conclusion. | Use a different fixture where `0x80` is the only refuter. Check the true control. Show a non-vacuous hypothesis repair, motivated independently of the conclusion, with the unchanged verifier. |
+| **A3 proof fission** | `TL-09` | Open. A scratch Lean 4.36 run on a typed `Nat.mod_add_mod_lt` adaptation verified three subshards and abstained on the intro-first control. Manual shard replay took 0.72 s against 0.29 s for the whole proof. No performance claim. | Use a longer pinned real proof and a pinned executable. Emit the shard artifacts, reconstruct the unchanged theorem, check with stock Lean, audit for new axioms, and time split plus replay against the original over matched repeated runs. Include a shared-state or too-small fixture where the planner must abstain. |
+
+Maintainers own checker policy, final acceptance and merge order. Keep batch
+elaboration available and checker choice independent of compilation. Preserve
+fail-closed verification.
+
 ### Legacy Track Reconciliation
 - **Legacy Track A (`A1`–`A3`)**: Mapped to `TL-06` (`A1`/`T-A1`), `TL-10` (`A2`/`T-A2`), and `TL-09` (`A3`/`T-A3`/`#728`).
 - **Legacy Track B (`B1`–`B2`)**: Mapped to `TL-16`/`TL-17`/`TL-19` (`B1`/`T-B3`), `TL-06` (`B2`/`T-B2`), and `TL-16` (`T-B1`).

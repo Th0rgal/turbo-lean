@@ -363,19 +363,21 @@ impl LakeClosureCache {
     /// encounters still verify a fresh `path_regular_stat_sig_nofollow` + `ctime < now - 2s` (C1).
     pub(crate) fn resolve_import_site_cached(&mut self, cfg: &ProjectConfig, imp: &str) -> ImportSite {
         if let Some(&cached_tc_sig) = self.verified_toolchain_mods.get(imp) {
+            let Ok(lp_dirs) = (if cfg.is_untrusted { Ok(Vec::new()) } else { try_trusted_lean_path_dirs(cfg) }) else {
+                return ImportSite::Unresolved;
+            };
             let now_ns = crate::zygote::wall_clock_ns();
-            let rel = format!("{}.olean", module_name_to_rel_slash(imp));
-            let tc_olean = cfg.toolchain_lib_lean.join(&rel);
-            let not_shadowed_by_dep = cfg
-                .dep_pkgs
-                .iter()
-                .all(|dp| resolve_module_in_package(dp, false, imp).is_none())
-                && cfg
-                    .dep_pkgs
-                    .iter()
-                    .map(|dp| dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir))
-                    .chain(trusted_lean_path_dirs(cfg))
-                    .all(|d| fs::symlink_metadata(d.join(&rel)).is_err());
+            let rel_mod = module_name_to_rel_slash(imp);
+            let pkg_head = rel_mod.split('/').next().unwrap_or_default();
+            let tc_olean = cfg.toolchain_lib_lean.join(format!("{rel_mod}.olean"));
+            let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+            let not_shadowed_by_dep = resolve_importable_module_in_package(&cfg.root_pkg, true, imp).is_none()
+                && cfg.dep_pkgs.iter().all(|dp| resolve_importable_module_in_package(dp, false, imp).is_none())
+                && earlier_pkg_lib_shadows(cfg, None, imp).is_none()
+                && (cfg.is_untrusted
+                    || lp_dirs.into_iter().all(|d| {
+                        crate::zygote::is_toolchain_dir_match(&d, tc_opt) || !dir_claims_module_prefix(&d, pkg_head)
+                    }));
             if not_shadowed_by_dep
                 && olean_stat_sig_trusted_at(&cached_tc_sig, now_ns)
                 && path_regular_stat_sig_nofollow(&tc_olean) == Some(cached_tc_sig)
@@ -572,7 +574,7 @@ impl LakeClosureCache {
                 return true;
             }
             for imp in &hdr_to_walk.imports {
-                let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+                let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
                     Some(rs) => ImportSite::Module(Box::new(rs)),
                     None => self.resolve_import_site_cached(cfg, imp),
                 };
@@ -666,45 +668,346 @@ pub(crate) enum ImportSite {
     Unresolved,
 }
 
-pub(super) fn trusted_lean_path_dirs(cfg: &ProjectConfig) -> Vec<PathBuf> {
-    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
-        .then_some(cfg.toolchain_lib_lean.as_path());
-    std::env::var_os("LEAN_PATH")
-        .map(|lp| {
-            std::env::split_paths(&lp)
-                .filter(|p| p.is_dir() && !crate::zygote::is_toolchain_dir_match(p, tc_opt))
-                .collect()
+pub(crate) const INVALID_LEAN_PATH_SENTINEL: &str = "\0__TURBO_INVALID_NON_UTF8_LEAN_PATH__\0";
+
+thread_local! {
+    static SCOPED_CALLER_ENV: std::cell::RefCell<Option<(Option<String>, Option<PathBuf>)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct ScopedCallerEnvGuard(Option<(Option<String>, Option<PathBuf>)>);
+impl ScopedCallerEnvGuard {
+    pub(crate) fn new(lean_path: Option<String>, caller_cwd: Option<PathBuf>) -> Self {
+        Self(SCOPED_CALLER_ENV.with(|c| c.replace(Some((lean_path, caller_cwd)))))
+    }
+}
+impl Drop for ScopedCallerEnvGuard {
+    fn drop(&mut self) { SCOPED_CALLER_ENV.with(|c| *c.borrow_mut() = self.0.take()); }
+}
+
+pub(crate) fn apply_scoped_caller_lean_path(cmd: &mut Command) -> Result<()> {
+    match caller_lean_path_utf8()? {
+        Some(lp) => { cmd.env("LEAN_PATH", lp); }
+        None => { cmd.env_remove("LEAN_PATH"); }
+    }
+    Ok(())
+}
+
+pub(crate) fn default_lean_path_anchor_cwd() -> Result<Option<PathBuf>> {
+    if let Some((_, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return Ok(cwd_opt);
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        return Ok(None);
+    }
+    Ok(Some(std::env::current_dir()?))
+}
+
+pub(crate) fn path_to_utf8_lean_path_entry(p: &Path) -> Result<String> {
+    let valid = |x: &Path| x.to_str().is_some_and(|s| !s.contains('\0'));
+    anyhow::ensure!(valid(p), "non-UTF8 LEAN_PATH is unsupported");
+    for anc in p.ancestors() {
+        anyhow::ensure!(!fs::canonicalize(anc).is_ok_and(|c| !valid(&c)), "non-UTF8 LEAN_PATH is unsupported");
+        let mut cur = anc.to_path_buf();
+        for _ in 0..40 {
+            let Ok(target) = fs::read_link(&cur) else { break };
+            anyhow::ensure!(valid(&target), "non-UTF8 LEAN_PATH is unsupported");
+            cur = if target.is_absolute() { target } else { cur.parent().unwrap_or_else(|| Path::new("")).join(target) };
+            anyhow::ensure!(!cur.ancestors().any(|a| fs::canonicalize(a).is_ok_and(|c| !valid(&c))), "non-UTF8 LEAN_PATH is unsupported");
+        }
+    }
+    Ok(p.to_str().unwrap().to_owned())
+}
+
+pub(crate) fn anchor_lean_path_entry_with_base(p: PathBuf, base_opt: Option<&Path>) -> Result<PathBuf> {
+    anyhow::ensure!(p.to_str().is_some_and(|s| !s.contains('\0')), "non-UTF8 LEAN_PATH is unsupported");
+    let anchored = if p.is_absolute() {
+        p
+    } else {
+        let base = base_opt.filter(|b| !b.as_os_str().is_empty() && b.is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("relative LEAN_PATH requires a valid absolute caller cwd"))?;
+        path_to_utf8_lean_path_entry(base)?;
+        base.join(p)
+    };
+    let raw_s = path_to_utf8_lean_path_entry(&anchored)?;
+    let (mut norm, mut dead) = (PathBuf::new(), false);
+    for c in anchored.components() {
+        if dead { norm.push(c); continue; }
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => match fs::symlink_metadata(&norm) {
+                Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(&norm) {
+                    Ok(canon) if fs::metadata(&canon).is_ok_and(|cm| cm.is_dir()) => { norm = canon; norm.pop(); }
+                    _ => { dead = true; norm.push(c); }
+                },
+                Ok(m) if m.file_type().is_dir() => { norm.pop(); }
+                _ => { dead = true; norm.push(c); }
+            },
+            other => norm.push(other),
+        }
+    }
+    if !dead && (raw_s.ends_with('/') || raw_s.ends_with("/.")) && fs::metadata(&norm).is_ok_and(|m| !m.is_dir()) {
+        norm.push(".");
+    }
+    path_to_utf8_lean_path_entry(&norm)?;
+    Ok(norm)
+}
+
+pub(crate) fn anchor_lean_path_entry(p: PathBuf) -> Result<PathBuf> {
+    anchor_lean_path_entry_with_base(p, default_lean_path_anchor_cwd()?.as_deref())
+}
+
+pub(crate) fn anchor_lean_path_str(raw: &str, base_opt: Option<&Path>) -> Result<String> {
+    anyhow::ensure!(!raw.contains('\0'), "non-UTF8 LEAN_PATH is unsupported");
+    split_lean_path_entries(std::ffi::OsStr::new(raw))
+        .map(|p| anchor_lean_path_entry_with_base(p, base_opt).and_then(|a| path_to_utf8_lean_path_entry(&a)))
+        .collect::<Result<Vec<_>>>()
+        .map(|v| v.join(":"))
+}
+
+static INITIAL_CALLER_LEAN_PATH: std::sync::OnceLock<(Option<std::ffi::OsString>, Option<String>)> = std::sync::OnceLock::new();
+
+pub(crate) fn raw_caller_lean_path_os() -> Option<std::ffi::OsString> {
+    if let Some((lp_opt, _)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return lp_opt.map(std::ffi::OsString::from);
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() { return None; }
+    let cur = std::env::var_os("LEAN_PATH");
+    #[cfg(not(test))]
+    if let Some((raw, Some(anchored))) = INITIAL_CALLER_LEAN_PATH.get() {
+        if cur.as_deref() == Some(std::ffi::OsStr::new(anchored)) { return raw.clone(); }
+    }
+    cur
+}
+
+pub(crate) fn caller_lean_path_utf8() -> Result<Option<String>> {
+    if let Some((lp_opt, cwd_opt)) = SCOPED_CALLER_ENV.with(|c| c.borrow().clone()) {
+        return lp_opt.map(|raw| anchor_lean_path_str(&raw, cwd_opt.as_deref())).transpose();
+    }
+    if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
+        return Ok(None);
+    }
+    let (cwd, raw_os) = (std::env::current_dir().ok(), std::env::var_os("LEAN_PATH"));
+    let res = raw_os.clone()
+        .map(|os| {
+            let raw = os.into_string().ok().filter(|s| !s.contains('\0'))
+                .ok_or_else(|| anyhow::anyhow!("non-UTF8 LEAN_PATH is unsupported"))?;
+            anchor_lean_path_str(&raw, cwd.as_deref())
         })
-        .unwrap_or_default()
+        .transpose()?;
+    let _ = INITIAL_CALLER_LEAN_PATH.set((raw_os, res.clone()));
+    Ok(res)
+}
+
+pub(crate) fn ensure_caller_lean_path_utf8() -> Result<()> { caller_lean_path_utf8().map(|_| ()) }
+
+pub(crate) fn split_lean_path_entries(lp: &std::ffi::OsStr) -> impl Iterator<Item = PathBuf> + '_ {
+    std::env::split_paths(lp).filter(|p| !p.as_os_str().is_empty())
+}
+
+pub(crate) fn try_trusted_lean_path_dirs(cfg: &ProjectConfig) -> Result<Vec<PathBuf>> {
+    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+    Ok(caller_lean_path_utf8()?
+        .into_iter()
+        .flat_map(|lp| split_lean_path_entries(std::ffi::OsStr::new(&lp)).collect::<Vec<_>>())
+        .filter(|p| p.is_dir() && !crate::zygote::is_toolchain_dir_match(p, tc_opt))
+        .collect())
+}
+
+pub(super) fn trusted_lean_path_dirs(cfg: &ProjectConfig) -> Vec<PathBuf> {
+    try_trusted_lean_path_dirs(cfg).unwrap_or_default()
+}
+
+pub(crate) fn pkg_lean_lib_dir(pkg: &PackageConfig) -> PathBuf {
+    pkg.build_root().join(&pkg.lean_lib_dir)
+}
+
+pub(crate) fn dir_claims_module_prefix(dir: &Path, pkg_head: &str) -> bool {
+    !pkg_head.is_empty()
+        && (dir.join(pkg_head).is_dir() || fs::symlink_metadata(dir.join(format!("{pkg_head}.olean"))).is_ok())
+}
+
+// Every valid Lake glob fixes the first filesystem component, even for `«A.B».C`.
+// Only an actual expansion can establish ownership (empty .+, missing sibling roots,
+// etc.). Remember positive shadow vetoes only: a generated source can add a claim
+// mid-command. Output directories and exe roots are always probed live.
+type LibClaims = BTreeMap<(PathBuf, Vec<GlobSpec>), HashSet<String>>;
+static LIB_CLAIMS: OnceLock<Mutex<LibClaims>> = OnceLock::new();
+
+pub(crate) fn pkg_libs_claim_module_prefix(pkg: &PackageConfig, pkg_head: &str) -> bool {
+    let matches_head = |m: &str| module_first_rel_segment(m) == pkg_head;
+    !pkg_head.is_empty() && pkg.libs.iter().any(|lib| {
+        let possible = if lib.globs.is_empty() {
+            lib.roots.iter().any(|m| matches_head(m))
+        } else {
+            lib.globs.iter().any(|g| match g {
+                GlobSpec::One(m) | GlobSpec::Submodules(m) | GlobSpec::AndSubmodules(m) => matches_head(m),
+            })
+        };
+        if !possible { return false; }
+        if lib.globs.iter().all(|g| matches!(g, GlobSpec::One(_))) {
+            return expand_lib_configured_modules(pkg, lib).is_ok();
+        }
+        let mut src = pkg.pkg_root.join(&pkg.src_dir);
+        if let Some(dir) = &lib.src_dir { src.push(dir); }
+        let key = (src, lib.globs.clone());
+        let window = current_memo_window();
+        let memo = LIB_CLAIMS.get_or_init(Default::default);
+        if memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|s| s.contains(pkg_head)) {
+            return true;
+        }
+        let Ok(modules) = expand_lib_configured_modules(pkg, lib) else { return false };
+        let heads: HashSet<_> = modules.iter().map(|(m, _)| module_first_rel_segment(m)).collect();
+        let claimed = heads.contains(pkg_head);
+        let mut cache = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if current_memo_window() == window { cache.insert(key, heads); }
+        claimed
+    })
+}
+
+fn pkg_exe_rels_for_head<'a>(pkg: &'a PackageConfig, pkg_head: &'a str) -> impl Iterator<Item = (&'a str, String)> + 'a {
+    let base = pkg.pkg_root.join(&pkg.src_dir);
+    pkg.exes.iter().filter_map(move |e| {
+        let rel = module_name_to_rel_slash(&e.root);
+        let sd = e.src_dir.as_ref().map_or_else(|| base.clone(), |d| base.join(d));
+        (!pkg_head.is_empty() && rel.split('/').next() == Some(pkg_head) && sd.join(format!("{rel}.lean")).is_file())
+            .then_some((e.root.as_str(), rel))
+    })
+}
+
+pub(crate) fn pkg_claims_module_prefix(pkg: &PackageConfig, lib_dir: &Path, pkg_head: &str) -> bool {
+    dir_claims_module_prefix(lib_dir, pkg_head)
+        || pkg_exe_rels_for_head(pkg, pkg_head).next().is_some()
+        || pkg_libs_claim_module_prefix(pkg, pkg_head)
+}
+
+fn pkg_dir_prefix_solely_owned_by_exes(pkg: &PackageConfig, is_root: bool, lib_dir: &Path, pkg_head: &str) -> bool {
+    const EXTS: [&str; 13] = [
+        "olean", "olean.hash", "olean.server", "olean.server.hash", "olean.private",
+        "olean.private.hash", "ilean", "ilean.hash", "ir", "ir.hash", "trace", "ltar", "ltar.hash",
+    ];
+    let exes: Vec<String> = pkg_exe_rels_for_head(pkg, pkg_head)
+        .filter(|(root, _)| resolve_importable_module_in_package(pkg, is_root, root).is_none())
+        .map(|(_, rel)| rel)
+        .collect();
+    if exes.is_empty()
+        || fs::symlink_metadata(lib_dir.join(format!("{pkg_head}.olean")))
+            .is_ok_and(|m| !m.file_type().is_file() || !exes.iter().any(|r| r == pkg_head))
+    {
+        return false;
+    }
+    let sub = lib_dir.join(pkg_head);
+    let Ok(sm) = fs::symlink_metadata(&sub) else { return true };
+    if !sm.file_type().is_dir() { return false; }
+    let mut stack = vec![sub];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { return false };
+        let mut n = 0usize;
+        for ent in rd {
+            n += 1;
+            let Ok(p) = ent.map(|e| e.path()) else { return false };
+            let (Ok(em), Ok(rel)) = (fs::symlink_metadata(&p), p.strip_prefix(lib_dir)) else { return false };
+            let rs = rel.to_string_lossy().replace('\\', "/");
+            if em.file_type().is_dir() && exes.iter().any(|r| r.starts_with(&format!("{rs}/"))) {
+                stack.push(p);
+            } else if !em.file_type().is_file() || !exes.iter().any(|r| EXTS.iter().any(|x| rs == format!("{r}.{x}"))) {
+                return false;
+            }
+        }
+        if n == 0 { return false; }
+    }
+    true
+}
+
+pub(crate) fn other_pkg_shadows_exe_prefix(cfg: &ProjectConfig, spec_pkg_root: &Path, pkg_head: &str) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (target_root, mut precedes_spec) = (canon(spec_pkg_root), true);
+    for p in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        if canon(&p.pkg_root) == target_root {
+            precedes_spec = false;
+            continue;
+        }
+        let (lib_dir, is_root) = (pkg_lean_lib_dir(p), p.pkg_root == cfg.root_pkg.pkg_root);
+        if pkg_libs_claim_module_prefix(p, pkg_head)
+            || (dir_claims_module_prefix(&lib_dir, pkg_head)
+                && (precedes_spec || !pkg_dir_prefix_solely_owned_by_exes(p, is_root, &lib_dir, pkg_head)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn root_lib_shadows(cfg: &ProjectConfig, mod_name: &str) -> Option<PathBuf> {
+    let rel = module_name_to_rel_slash(mod_name);
+    let pkg_head = rel.split('/').next().unwrap_or_default();
+    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+    let root_lib = pkg_lean_lib_dir(&cfg.root_pkg);
+    (!crate::zygote::is_toolchain_dir_match(&root_lib, tc_opt)
+        && pkg_claims_module_prefix(&cfg.root_pkg, &root_lib, pkg_head))
+    .then_some(root_lib)
+}
+
+pub(crate) fn earlier_pkg_lib_shadows(
+    cfg: &ProjectConfig,
+    stop_at_lib_dir: Option<&Path>,
+    mod_name: &str,
+) -> Option<PathBuf> {
+    let rel = module_name_to_rel_slash(mod_name);
+    let pkg_head = rel.split('/').next().unwrap_or_default();
+    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+    for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        let lib_dir = pkg_lean_lib_dir(pkg);
+        if stop_at_lib_dir.is_some_and(|stop| lib_dir == stop) {
+            break;
+        }
+        if !crate::zygote::is_toolchain_dir_match(&lib_dir, tc_opt)
+            && pkg_claims_module_prefix(pkg, &lib_dir, pkg_head)
+        {
+            return Some(lib_dir);
+        }
+    }
+    None
 }
 
 pub(crate) fn resolve_import_site(cfg: &ProjectConfig, imp: &str) -> ImportSite {
-    let mut deps = cfg
-        .dep_pkgs
-        .iter()
-        .filter_map(|dp| resolve_module_in_package(dp, false, imp));
+    if resolve_importable_module_in_package(&cfg.root_pkg, true, imp).is_none() && root_lib_shadows(cfg, imp).is_some() {
+        return ImportSite::Unresolved;
+    }
+    let mut deps = cfg.dep_pkgs.iter().filter_map(|dp| resolve_importable_module_in_package(dp, false, imp));
     match (deps.next(), deps.next()) {
-        (Some(spec), None) => return ImportSite::Module(Box::new(spec)),
+        (Some(spec), None) => {
+            return if earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), imp).is_some() {
+                ImportSite::Unresolved
+            } else {
+                ImportSite::Module(Box::new(spec))
+            };
+        }
         (Some(_), Some(_)) => return ImportSite::Unresolved,
         _ => {}
     }
-    let rel = format!("{}.olean", module_name_to_rel_slash(imp));
-    if let Some(pb) = cfg
-        .dep_pkgs
-        .iter()
-        .map(|dp| dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir))
-        .chain(trusted_lean_path_dirs(cfg))
-        .map(|d| d.join(&rel))
-        .find(|p| {
-            p.is_file()
-                && !is_verified_toolchain_olean_file(
-                    &cfg.toolchain_lib_lean,
-                    Some(&cfg.lean_githash),
-                    p,
-                )
-        })
-    {
-        return ImportSite::Prebuilt(pb);
+    if earlier_pkg_lib_shadows(cfg, None, imp).is_some() {
+        return ImportSite::Unresolved;
+    }
+    let Ok(lp_dirs) = (if cfg.is_untrusted { Ok(Vec::new()) } else { try_trusted_lean_path_dirs(cfg) }) else {
+        return ImportSite::Unresolved;
+    };
+    if !cfg.is_untrusted {
+        let rel_mod = module_name_to_rel_slash(imp);
+        let pkg_head = rel_mod.split('/').next().unwrap_or_default();
+        let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
+        if let Some(first_dir) = lp_dirs
+            .into_iter()
+            .find(|d| !crate::zygote::is_toolchain_dir_match(d, tc_opt) && dir_claims_module_prefix(d, pkg_head))
+        {
+            let cand = first_dir.join(format!("{rel_mod}.olean"));
+            return if cand.is_file()
+                && !is_verified_toolchain_olean_file(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), &cand)
+            {
+                ImportSite::Prebuilt(cand)
+            } else {
+                ImportSite::Unresolved
+            };
+        }
     }
     if is_builtin_toolchain_module(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), imp) {
         ImportSite::Toolchain
@@ -875,7 +1178,7 @@ pub(crate) fn import_pin_current_with_policy(
     pin: Option<ImportPinSpec<'_>>,
     strict_policy: bool,
 ) -> bool {
-    let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+    let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
         Some(spec) => ImportSite::Module(Box::new(spec)),
         None => resolve_import_site(cfg, imp),
     };
@@ -1023,7 +1326,7 @@ pub(crate) fn forget_refreshed_dep_module(cfg: &ProjectConfig, imp: &str) {
             .unwrap_or_default();
         stack.push((spec, true));
         for sub in sub_imps {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, &sub) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, &sub) {
                 Some(rs) => ImportSite::Module(Box::new(rs)),
                 None => resolve_import_site(cfg, &sub),
             };
@@ -1085,7 +1388,7 @@ pub(crate) fn forget_refreshed_dep_module(cfg: &ProjectConfig, imp: &str) {
 /// manifest's `src_blake3` and import pins or with `root_pkg_lake_module_stale`, which recomputes
 /// its `depHash`.
 pub(crate) fn root_module_lake_sidecars_current(cfg: &ProjectConfig, imp: &str) -> bool {
-    let Some(spec) = resolve_module_in_package(&cfg.root_pkg, true, imp) else {
+    let Some(spec) = resolve_importable_module_in_package(&cfg.root_pkg, true, imp) else {
         return false;
     };
     let Ok(src) = fs::read_to_string(&spec.src_path) else {
@@ -1205,7 +1508,7 @@ pub(crate) fn root_pkg_lake_module_stale(
     cache: &mut LakeClosureCache,
     imp: &str,
 ) -> bool {
-    let Some(spec) = resolve_module_in_package(&cfg.root_pkg, true, imp) else {
+    let Some(spec) = resolve_importable_module_in_package(&cfg.root_pkg, true, imp) else {
         return false;
     };
     let olean = spec_olean_path(&spec);
@@ -1605,14 +1908,21 @@ enum TrustEntry {
 }
 
 fn trust_entry(pkg: &PackageConfig, entry: &str) -> TrustEntry {
-    if pkg.libs.iter().any(|l| l.name == entry) || pkg.exes.iter().any(|e| e.name == entry) {
+    if entry.starts_with('@') {
+        // Checked before every target list: a guillemet-named target (`target «@pkg/evil»`)
+        // puts a literal `@`-entry in those lists, and a package-qualified entry must never
+        // classify as the package's own target.
+        TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
+    } else if pkg.libs.iter().any(|l| l.name == entry) || pkg.exes.iter().any(|e| e.name == entry) {
         TrustEntry::Followed
     } else if pkg.custom_targets.iter().any(|t| t == entry) {
         TrustEntry::Custom
-    } else if pkg.extern_libs.iter().any(|x| x.name == entry) {
+    } else if pkg.extern_libs.iter().any(|x| {
+        !x.name.is_empty()
+            && (x.name == entry || entry.strip_suffix(".static").is_some_and(|b| b == x.name))
+    }) {
+        // Both spellings `dep_declared_target_names` records: `<extern>` and `<extern>.static`.
         TrustEntry::Refused(PinnedTrustRefusal::ExternLibRecipe)
-    } else if entry.starts_with('@') {
-        TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
     } else {
         TrustEntry::Refused(PinnedTrustRefusal::NotOwnTarget)
     }
@@ -2559,8 +2869,7 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
         return overlaps(&rel, &base);
     }
     let module_prefix = |root: &Path, module: &str| {
-        let first = module.split('.').next().unwrap_or(module);
-        norm(&root.join(first))
+        norm(&root.join(module_first_rel_segment(module)))
     };
     for lib in &pkg.libs {
         let root = match &lib.src_dir {
@@ -2637,7 +2946,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
     }
     let computed = (|| -> Option<bool> {
         let mut allowed_gitlinks: Vec<PathBuf> = Vec::new();
-        if crate::trusted_tools::reject_gitlinks_filtered(
+        if crate::trusted_tools::reject_gitlinks_readonly(
             &canon,
             &[expected],
             Path::new("."),
@@ -2655,7 +2964,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
         }
         allowed_gitlinks.sort();
         allowed_gitlinks.dedup();
-        let mut rev_cmd = crate::trusted_tools::git(&canon).ok()?;
+        let mut rev_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let rev_out = rev_cmd
             .args([
                 "--no-optional-locks",
@@ -2673,7 +2982,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
         if !head_rev.trim().eq_ignore_ascii_case(expected) {
             return Some(false);
         }
-        let mut st_cmd = crate::trusted_tools::git(&canon).ok()?;
+        let mut st_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let st_out = st_cmd
             .args([
                 "--no-optional-locks",
@@ -2922,18 +3231,14 @@ pub(crate) fn resolve_source_spec_for_prebuilt_olean(
     for (pkg, is_root) in
         std::iter::once((&cfg.root_pkg, true)).chain(cfg.dep_pkgs.iter().map(|dp| (dp, false)))
     {
-        let lib_dir = pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
+        let lib_dir = pkg.build_root().join(&pkg.lean_lib_dir);
         let lib_canon = canonicalize_dir_cached(&lib_dir).unwrap_or(lib_dir);
         if let Ok(rel) = canon.strip_prefix(&lib_canon) {
             if rel.extension().and_then(|e| e.to_str()) == Some("olean") {
                 let stem = rel.with_extension("");
-                let mod_name = stem
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .trim_matches('/')
-                    .replace('/', ".");
+                let mod_name = rel_slash_to_module_name(&stem.to_string_lossy());
                 if !mod_name.is_empty() {
-                    if let Some(spec) = resolve_module_in_package(pkg, is_root, &mod_name) {
+                    if let Some(spec) = resolve_importable_module_in_package(pkg, is_root, &mod_name) {
                         return Some(spec);
                     }
                 }
@@ -3048,6 +3353,18 @@ pub(super) fn prebuilt_closure_export_info(
                 return None;
             }
         }
+        let pb_mod = mapped_spec_opt.as_ref().map(|s| s.module_name.clone()).unwrap_or_else(|| {
+            std::iter::once(&cfg.root_pkg)
+                .chain(cfg.dep_pkgs.iter())
+                .find_map(|p| {
+                    let lc = pkg_lean_lib_dir(p);
+                    canon.strip_prefix(&lc.canonicalize().unwrap_or(lc)).ok().map(|r| {
+                        r.with_extension("").to_string_lossy().replace('\\', "/").trim_matches('/').replace('/', ".")
+                    })
+                })
+                .unwrap_or_default()
+        });
+        verify_imported_package_module_source_hygiene(cfg, &pb_mod, olean_path, &crate::splitter::allowed_axioms()).ok()?;
         let (mut info, is_mod, tv) = prebuilt_artifact_traces(olean_path)?;
         if lake_trace_inputs(&tv).is_none() {
             let mapped_spec = mapped_spec_opt?;
@@ -3100,7 +3417,7 @@ pub(super) fn prebuilt_closure_export_info(
         let mut all_trans_trace = 1723u64;
         let mut legacy_trans_trace = 1723u64;
         for sub_imp in &specs {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
                 Some(root_spec) => ImportSite::Module(Box::new(root_spec)),
                 None => resolve_import_site(cfg, &sub_imp.module),
             };
@@ -3451,7 +3768,7 @@ pub(super) fn lake_closure_export_info_inner(
         let mut legacy_trans_trace = 1723u64;
         let hdr_vis_map = header_direct_import_visibilities(&hdr);
         for sub_imp in &hdr.import_specs {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, &sub_imp.module) {
                 Some(root_spec) => ImportSite::Module(Box::new(root_spec)),
                 None => resolve_import_site(cfg, &sub_imp.module),
             };
@@ -4067,7 +4384,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
         };
         let pins_ok = sidecars_ok
             && verified_entry_imports_current_for_header(&entry, hdr, |imp, sub_pin| {
-                let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+                let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
                     Some(root_spec) => ImportSite::Module(Box::new(root_spec)),
                     None => cache.resolve_import_site_cached(cfg, imp),
                 };
@@ -4799,13 +5116,9 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                 ));
             }
             let rel_slash = module_name_to_rel_slash(mod_name);
-            let ir_dir = node
-                .pkg_root
-                .join(&cfg.root_pkg.build_dir)
-                .join(&cfg.root_pkg.ir_dir);
             let sidecars_ok = verify_module_lake_sidecars_dep_hash_recomputed_ext(
                 &node.olean_path,
-                node.needs_c.then_some(ir_dir.as_path()),
+                node.needs_c.then_some(node.build_ir_dir.as_path()),
                 &rel_slash,
                 &src_raw,
                 node.is_module,
@@ -4877,11 +5190,11 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                         .external_olean_deps
                         .iter()
                         .any(|(m, _)| m == &imp.module)
-                    || resolve_module_in_package(&cfg.root_pkg, true, &imp.module).is_some()
+                    || resolve_importable_module_in_package(&cfg.root_pkg, true, &imp.module).is_some()
                     || cfg
                         .dep_pkgs
                         .iter()
-                        .any(|dp| resolve_module_in_package(dp, false, &imp.module).is_some());
+                        .any(|dp| resolve_importable_module_in_package(dp, false, &imp.module).is_some());
                 if !is_ws_or_pkg {
                     if is_builtin_toolchain_module(
                         &cfg.toolchain_lib_lean,
@@ -5228,10 +5541,14 @@ impl DepClosureMemo {
             &mut pb_visiting,
             Some(&mut pairs),
         )
-        .map(|_| {
+        .and_then(|_| {
+            let allowed = crate::splitter::allowed_axioms();
             pairs.sort_by(|a, b| a.0.cmp(&b.0));
             pairs.dedup_by(|a, b| a.0 == b.0);
             pairs
+                .iter()
+                .all(|(m, p)| verify_imported_package_module_source_hygiene(cfg, m, p, &allowed).is_ok())
+                .then_some(pairs)
         });
         self.pb_olean_closure.insert(key, res.clone());
         res
@@ -5511,7 +5828,10 @@ pub(super) fn collect_fresh_dep_pkg_closure(
                     );
                 }
                 if let Some(sub_spec) = matches.first().cloned() {
-                    if sub_spec.precompile_modules {
+                    if sub_spec.precompile_modules
+                        || earlier_pkg_lib_shadows(cfg, Some(&sub_spec.build_lib_lean_dir), &imp)
+                            .is_some()
+                    {
                         return Ok(None);
                     }
                     let key = (sub_spec.pkg_root.clone(), sub_spec.module_name.clone());
@@ -5740,6 +6060,9 @@ pub(crate) fn clear_search_dir_canonical_memo() {
     // Advance the memo window before clearing so any in-flight computation started before this
     // invalidation observes a mismatched window and never stores stale entries on completion.
     LAKE_INPUTS_TAG_MEMO_WINDOW.fetch_add(1, Ordering::SeqCst);
+    if let Some(m) = LIB_CLAIMS.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     if let Some(m) = SEARCH_DIR_CANON_MEMO.get() {
         if let Ok(mut g) = m.lock() {
             g.clear();
@@ -7154,8 +7477,8 @@ pub(crate) fn load_source_analysis_cached(
         )
     })?;
     let canon_bytes_opt = canon_artifact_path_bytes(src_path);
-    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
-        && crate::shm_cache::path_is_on_local_fs(src_path);
+    let allow_shm = std::cell::LazyCell::new(|| !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(src_path));
     let now_ns = crate::zygote::wall_clock_ns();
     let shm_file_opt = if let Some(ref canon_bytes) = canon_bytes_opt {
         if crate::zygote::dev_records_subsecond_timestamps(&cur_stat) {
@@ -7169,7 +7492,7 @@ pub(crate) fn load_source_analysis_cached(
             }
             let key = blake3::hash(canon_bytes).to_hex().to_string();
             let file_name = format!("sa_{}.json", &key[..28]);
-            if allow_shm && olean_stat_sig_trusted_at(&cur_stat, now_ns) {
+            if *allow_shm && olean_stat_sig_trusted_at(&cur_stat, now_ns) {
                 if let Some(bytes) = crate::shm_cache::read_verified_private_shm_file(
                     SHM_SRC_ANALYSIS_NAMESPACE,
                     &file_name,
@@ -7287,7 +7610,7 @@ pub(crate) fn load_source_analysis_cached(
                     }
                 }
             }
-            if allow_shm {
+            if *allow_shm {
                 if let Some(file_name) = shm_file_opt {
                     if let Ok(bytes) = serde_json::to_vec(&*arc) {
                         let _ = crate::shm_cache::write_verified_private_shm_file(
@@ -7484,16 +7807,13 @@ pub(crate) fn project_disallowed_replay_store_roots(cfg: &ProjectConfig) -> Vec<
 /// full content digest is folded into `environment_digest`, modifying a child module's interface
 /// immediately invalidates the parent module's replay authority even when the parent `.olean` bytes
 /// were left untouched on disk.
+#[cfg(test)]
 pub(crate) fn is_root_project_olean_path(cfg: &ProjectConfig, olean_path: &Path) -> bool {
     let canon_olean = olean_path
         .canonicalize()
         .unwrap_or_else(|_| olean_path.to_path_buf());
     let canon_root_lib = {
-        let p = cfg
-            .root_pkg
-            .pkg_root
-            .join(&cfg.root_pkg.build_dir)
-            .join(&cfg.root_pkg.lean_lib_dir);
+        let p = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
         canonicalize_dir_cached(&p).unwrap_or(p)
     };
     let canon_root_pkg = canonicalize_dir_cached(&cfg.root_pkg.pkg_root)
@@ -7706,17 +8026,312 @@ pub(super) fn resolve_olean_import_closure_cached_with_stat_memo(
     )
 }
 
-#[allow(clippy::type_complexity)]
-#[derive(Clone)]
-pub(super) struct ReplayClosureMemoEntry {
+/// Per-node replay memo (#835): only the node's *direct* imports plus a reachability bitset over
+/// node ids. Transitive closures are assembled on demand from the set bits, so memory is
+/// O(edges + nodes^2/8 bytes) instead of one owned copy of every closure per DAG node.
+pub(super) struct NodeMeta {
+    /// Strictly increasing per memoized node; a closure is consistent only while no node it
+    /// reaches carries a newer generation than its own (see `replay_closure_of`).
     pub(super) generation: u64,
     /// Set once the entry's resolution and replay digests have been re-verified; afterwards only
     /// the stat signatures of its reach are re-checked (see `closure_memo_is_fresh`).
     pub(super) digests_verified: std::cell::Cell<bool>,
+    /// Bit `i` is set iff node `i` is this node or a non-toolchain `.olean` it imports transitively.
+    pub(super) reach_bits: Vec<u64>,
+    pub(super) direct_resolved: Vec<(String, PathBuf)>,
+    pub(super) direct_tc: Vec<String>,
+    pub(super) direct_non_tc: Vec<(String, PathBuf, String)>,
+}
+
+/// Transitive closure of one memoized node, borrowed from `node_meta`: `reach` ascending, module
+/// lists sorted and deduplicated by module name (the order the env digest binds).
+#[derive(Default)]
+pub(super) struct ReplayClosure<'a> {
     pub(super) reach: Vec<usize>,
-    pub(super) resolved_mods: Vec<(String, PathBuf)>,
-    pub(super) tc_mods: Vec<String>,
-    pub(super) non_tc_mods: Vec<(String, PathBuf, String)>,
+    pub(super) resolved_mods: Vec<&'a (String, PathBuf)>,
+    pub(super) tc_mods: Vec<&'a str>,
+    pub(super) non_tc_mods: Vec<&'a (String, PathBuf, String)>,
+}
+
+pub(super) fn reach_bit_ids(bits: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    bits.iter().enumerate().flat_map(|(w, &word)| {
+        let mut rest = word;
+        std::iter::from_fn(move || {
+            (rest != 0).then(|| {
+                let bit = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                w * 64 + bit
+            })
+        })
+    })
+}
+
+/// Reach bitset of `uid`: itself plus the union of its children's reach bitsets.
+pub(super) fn merge_reach_bits<'a>(
+    uid: usize,
+    children: impl Iterator<Item = &'a [u64]>,
+) -> Vec<u64> {
+    let mut bits = vec![0u64; uid / 64 + 1];
+    bits[uid / 64] |= 1 << (uid % 64);
+    for child in children {
+        if child.len() > bits.len() {
+            bits.resize(child.len(), 0);
+        }
+        for (dst, src) in bits.iter_mut().zip(child) {
+            *dst |= *src;
+        }
+    }
+    bits
+}
+
+/// Closure of `root`, or `None` when any reached node is missing or was re-memoized after `root`
+/// (then the caller must recompute: fail closed instead of mixing metadata generations).
+pub(super) fn replay_closure_of(
+    node_meta: &[Option<NodeMeta>],
+    root: usize,
+) -> Option<ReplayClosure<'_>> {
+    let entry = node_meta.get(root)?.as_ref()?;
+    let mut closure = ReplayClosure {
+        reach: reach_bit_ids(&entry.reach_bits).collect(),
+        ..Default::default()
+    };
+    for &nid in &closure.reach {
+        let meta = node_meta.get(nid)?.as_ref()?;
+        if meta.generation > entry.generation {
+            return None;
+        }
+        closure.resolved_mods.extend(meta.direct_resolved.iter());
+        closure
+            .tc_mods
+            .extend(meta.direct_tc.iter().map(String::as_str));
+        closure.non_tc_mods.extend(meta.direct_non_tc.iter());
+    }
+    closure.resolved_mods.sort_unstable();
+    closure.resolved_mods.dedup_by(|a, b| a.0 == b.0);
+    closure.tc_mods.sort_unstable();
+    closure.tc_mods.dedup();
+    closure.non_tc_mods.sort_unstable();
+    closure.non_tc_mods.dedup_by(|a, b| a.0 == b.0);
+    Some(closure)
+}
+
+/// `turbo-lean-olean-transitive-env-v1` digest over a closure's sorted module lists.
+pub(super) fn transitive_env_digest(
+    githash: &str,
+    policy_dig: &str,
+    closure: &ReplayClosure<'_>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-olean-transitive-env-v1\n");
+    update_lp(&mut h, b"githash", githash.as_bytes());
+    if !policy_dig.is_empty() {
+        update_lp(&mut h, b"kernel_policy", policy_dig.as_bytes());
+    }
+    h.update(&(closure.tc_mods.len() as u64).to_le_bytes());
+    for tc_m in &closure.tc_mods {
+        update_lp(&mut h, b"tc", tc_m.as_bytes());
+    }
+    h.update(&(closure.non_tc_mods.len() as u64).to_le_bytes());
+    for (dep_m, _, dep_dig) in &closure.non_tc_mods {
+        update_lp(&mut h, b"dep_mod", dep_m.as_bytes());
+        update_lp(&mut h, b"dep_dig", dep_dig.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Every 1024th call, fail closed when this process's private RSS exceeds `TURBO_LEAN_MAX_MEMORY_MB`
+/// (#835/#794): a clear error instead of a silent kernel OOM-kill of the host process.
+pub(crate) fn host_rss_guard(tick: &mut u32, what: &str) -> Result<()> {
+    *tick = tick.wrapping_add(1);
+    if *tick % 1024 != 0 {
+        return Ok(());
+    }
+    let Some(budget_mb) = std::env::var("TURBO_LEAN_MAX_MEMORY_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+    else {
+        return Ok(());
+    };
+    let rss_mb = crate::zygote::measure_private_rss_mb(std::process::id());
+    anyhow::ensure!(
+        rss_mb <= budget_mb,
+        "turbo-lean host process reached {rss_mb} MiB private RSS during {what}, above `--max-memory-mb {budget_mb}` (`TURBO_LEAN_MAX_MEMORY_MB`): aborting before the kernel OOM-kills it. Raise `--max-memory-mb`, or narrow the build/check to fewer modules"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod replay_closure_tests {
+    use super::*;
+
+    /// 2,500-node dense diamond DAG (#835): node `i` imports `i+1..=i+3` plus one toolchain
+    /// module. Closures built from reach bitsets must hash exactly like a reference walk that
+    /// recomputes each closure from scratch with the pre-#835 sort/dedup/digest encoding.
+    #[test]
+    fn dense_diamond_closure_digests_match_reference_walk_with_bounded_heap() {
+        const N: usize = 2500;
+        let name = |i: usize| format!("Dep.M{i:04}");
+        let path =
+            |i: usize| PathBuf::from(format!("/pkgs/dep/.lake/build/lib/lean/Dep/M{i:04}.olean"));
+        let children = |i: usize| (i + 1..=(i + 3).min(N - 1)).filter(move |&c| c != i);
+        let mut meta: Vec<Option<NodeMeta>> = (0..N).map(|_| None).collect();
+        for (generation, uid) in (0..N).rev().enumerate() {
+            let tc = format!("Init.T{}", uid % 7);
+            let mut direct_resolved = vec![(tc.clone(), PathBuf::from(format!("/tc/{tc}.olean")))];
+            let mut direct_non_tc = Vec::new();
+            for c in children(uid) {
+                direct_resolved.push((name(c), path(c)));
+                direct_non_tc.push((name(c), path(c), format!("dig{c}")));
+            }
+            let reach_bits = merge_reach_bits(
+                uid,
+                children(uid).map(|c| meta[c].as_ref().unwrap().reach_bits.as_slice()),
+            );
+            meta[uid] = Some(NodeMeta {
+                generation: generation as u64 + 1,
+                digests_verified: std::cell::Cell::new(true),
+                reach_bits,
+                direct_resolved,
+                direct_tc: vec![tc],
+                direct_non_tc,
+            });
+        }
+        let reference = |root: usize, policy: &str| -> (Vec<usize>, String) {
+            let mut seen = vec![false; N];
+            let mut stack = vec![root];
+            let (mut tc, mut non_tc) = (Vec::new(), Vec::new());
+            while let Some(u) = stack.pop() {
+                if std::mem::replace(&mut seen[u], true) {
+                    continue;
+                }
+                tc.push(format!("Init.T{}", u % 7));
+                for c in children(u) {
+                    non_tc.push((name(c), format!("dig{c}")));
+                    stack.push(c);
+                }
+            }
+            tc.sort_unstable();
+            tc.dedup();
+            non_tc.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            non_tc.dedup_by(|a, b| a.0 == b.0);
+            let mut h = blake3::Hasher::new();
+            h.update(b"turbo-lean-olean-transitive-env-v1\n");
+            update_lp(&mut h, b"githash", b"abc123");
+            if !policy.is_empty() {
+                update_lp(&mut h, b"kernel_policy", policy.as_bytes());
+            }
+            h.update(&(tc.len() as u64).to_le_bytes());
+            for m in &tc {
+                update_lp(&mut h, b"tc", m.as_bytes());
+            }
+            h.update(&(non_tc.len() as u64).to_le_bytes());
+            for (m, d) in &non_tc {
+                update_lp(&mut h, b"dep_mod", m.as_bytes());
+                update_lp(&mut h, b"dep_dig", d.as_bytes());
+            }
+            let reach = (0..N).filter(|&i| seen[i]).collect();
+            (reach, h.finalize().to_hex().to_string())
+        };
+        for root in (0..N).step_by(97).chain([N - 1, N - 2, N - 3]) {
+            let closure = replay_closure_of(&meta, root).unwrap();
+            for policy in ["", "policy-digest"] {
+                let (reach, digest) = reference(root, policy);
+                assert_eq!(closure.reach, reach, "reach of node {root}");
+                assert_eq!(
+                    transitive_env_digest("abc123", policy, &closure),
+                    digest,
+                    "node {root}"
+                );
+            }
+            assert_eq!(closure.non_tc_mods.len(), N - 1 - root);
+            assert_eq!(
+                closure.resolved_mods.len(),
+                closure.non_tc_mods.len() + closure.tc_mods.len()
+            );
+        }
+        // O(N^2 / 8) bitset bytes and O(edges) direct entries, never a closure copy per node.
+        let bitset_bytes: usize = meta.iter().flatten().map(|m| m.reach_bits.len() * 8).sum();
+        assert!(
+            bitset_bytes <= N * N.div_ceil(64) * 8,
+            "{bitset_bytes} bitset bytes"
+        );
+        let direct_entries: usize = meta.iter().flatten().map(|m| m.direct_non_tc.len()).sum();
+        assert_eq!(
+            direct_entries,
+            (0..N).map(|i| children(i).count()).sum::<usize>()
+        );
+        // A reached node re-memoized after its parent invalidates the parent's closure.
+        meta[N - 1].as_mut().unwrap().generation = u64::MAX;
+        assert!(replay_closure_of(&meta, 0).is_none());
+    }
+
+    /// Pseudo-random DAGs: bitset closures equal the pre-#835 per-node clone/sort/dedup memo.
+    #[test]
+    fn random_dag_closures_match_pre_835_clone_memo() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % m
+        };
+        const N: usize = 400;
+        // Children have larger ids: memoized in reverse id order like a post-order walk.
+        let kids: Vec<Vec<usize>> = (0..N)
+            .map(|u| {
+                (0..next(6))
+                    .map(|_| u + 1 + next(N - u))
+                    .filter(|&c| c < N)
+                    .collect()
+            })
+            .collect();
+        type Old = (Vec<usize>, Vec<String>, Vec<(String, PathBuf, String)>);
+        let mut old: Vec<Option<Old>> = (0..N).map(|_| None).collect();
+        let mut meta: Vec<Option<NodeMeta>> = (0..N).map(|_| None).collect();
+        for (generation, uid) in (0..N).rev().enumerate() {
+            let tc: Vec<String> = (0..next(3)).map(|_| format!("T{}", next(20))).collect();
+            let dep = |c| {
+                (
+                    format!("D.M{c}"),
+                    PathBuf::from(format!("/d/M{c}")),
+                    format!("h{c}"),
+                )
+            };
+            let non_tc: Vec<(String, PathBuf, String)> = kids[uid].iter().map(dep).collect();
+            let (mut reach, mut tc_v, mut non_v) = (vec![uid], tc.clone(), non_tc.clone());
+            for &c in &kids[uid] {
+                let (r, t, n) = old[c].as_ref().unwrap();
+                reach.extend_from_slice(r);
+                tc_v.extend(t.iter().cloned());
+                non_v.extend(n.iter().cloned());
+            }
+            reach.sort_unstable();
+            reach.dedup();
+            tc_v.sort_unstable();
+            tc_v.dedup();
+            non_v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            non_v.dedup_by(|a, b| a.0 == b.0);
+            old[uid] = Some((reach, tc_v, non_v));
+            let bits = kids[uid]
+                .iter()
+                .map(|&c| meta[c].as_ref().unwrap().reach_bits.as_slice());
+            let reach_bits = merge_reach_bits(uid, bits);
+            meta[uid] = Some(NodeMeta {
+                generation: generation as u64 + 1,
+                digests_verified: std::cell::Cell::new(true),
+                reach_bits,
+                direct_resolved: Vec::new(),
+                direct_tc: tc,
+                direct_non_tc: non_tc,
+            });
+        }
+        for uid in 0..N {
+            let (reach, tc, non_tc) = old[uid].as_ref().unwrap();
+            let c = replay_closure_of(&meta, uid).unwrap();
+            assert_eq!(&c.reach, reach);
+            assert_eq!(c.tc_mods, tc.iter().map(String::as_str).collect::<Vec<_>>());
+            assert_eq!(c.non_tc_mods, non_tc.iter().collect::<Vec<_>>());
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -7734,7 +8349,8 @@ pub(crate) struct ReplayLookupBatchCache {
     pub(super) next_closure_gen: u64,
     pub(super) node_pool: Vec<PathBuf>,
     pub(super) node_ids: HashMap<PathBuf, usize>,
-    pub(super) node_closures: Vec<Option<ReplayClosureMemoEntry>>,
+    pub(super) node_meta: Vec<Option<NodeMeta>>,
+    pub(super) rss_tick: u32,
     pub(super) node_header_sigs: Vec<Option<crate::zygote::OleanFileStatSig>>,
     pub(super) batch_read_only: bool,
     /// Opt-in (`reuse_verified_closures`): a closure entry verified since the last
@@ -7783,6 +8399,7 @@ impl ReplayLookupBatchCache {
         lean_path_env: &str,
         extra_root_lib: Option<&Path>,
     ) -> Self {
+        store.reset_authority_snapshot();
         let dirs = olean_search_dirs(lean_path_env, &cfg.toolchain_lib_lean);
         let disallowed_roots = project_disallowed_replay_store_roots(cfg);
         let store_outside_disallowed = store.is_store_outside_disallowed_roots(&disallowed_roots);
@@ -7793,11 +8410,7 @@ impl ReplayLookupBatchCache {
         };
         let policy_dig = crate::splitter::current_kernel_policy_digest();
         let canon_root_lib = {
-            let p = cfg
-                .root_pkg
-                .pkg_root
-                .join(&cfg.root_pkg.build_dir)
-                .join(&cfg.root_pkg.lean_lib_dir);
+            let p = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
             canonicalize_dir_cached(&p).unwrap_or(p)
         };
         let canon_root_pkg = canonicalize_dir_cached(&cfg.root_pkg.pkg_root)
@@ -7814,7 +8427,8 @@ impl ReplayLookupBatchCache {
             next_closure_gen: 1,
             node_pool: Vec::new(),
             node_ids: HashMap::new(),
-            node_closures: Vec::new(),
+            node_meta: Vec::new(),
+            rss_tick: 0,
             node_header_sigs: Vec::new(),
             batch_read_only: false,
             reuse_verified_closures: false,
@@ -7947,20 +8561,30 @@ impl ReplayLookupBatchCache {
         let owned = path.to_path_buf();
         self.node_pool.push(owned.clone());
         self.node_ids.insert(owned, id);
-        self.node_closures.push(None);
+        self.node_meta.push(None);
         self.node_header_sigs.push(None);
         id
     }
 
-    pub(super) fn closure_memo_is_fresh(&self, entry: &ReplayClosureMemoEntry) -> bool {
+    pub(super) fn replay_closure(&self, id: usize) -> Option<ReplayClosure<'_>> {
+        replay_closure_of(&self.node_meta, id)
+    }
+
+    pub(super) fn closure_memo_is_fresh(&self, id: usize) -> bool {
+        let Some(entry) = self.node_meta.get(id).and_then(Option::as_ref) else {
+            return false;
+        };
         if self.batch_read_only {
             return true;
         }
-        for &nid in &entry.reach {
+        for nid in reach_bit_ids(&entry.reach_bits) {
             let Some(expected_sig) = self.node_header_sigs[nid] else {
                 return false;
             };
-            if !crate::zygote::dev_records_subsecond_timestamps(&expected_sig)
+            if self.node_meta[nid]
+                .as_ref()
+                .is_none_or(|m| m.generation > entry.generation)
+                || !crate::zygote::dev_records_subsecond_timestamps(&expected_sig)
                 || path_olean_stat_sig(&self.node_pool[nid]) != Some(expected_sig)
             {
                 return false;
@@ -7975,12 +8599,15 @@ impl ReplayLookupBatchCache {
         if self.reuse_verified_closures && entry.digests_verified.get() {
             return true;
         }
-        for (m, cached_p) in &entry.resolved_mods {
+        let Some(closure) = self.replay_closure(id) else {
+            return false;
+        };
+        for (m, cached_p) in closure.resolved_mods {
             if self.resolve_module_along_dirs_memoized(m).as_ref() != Some(cached_p) {
                 return false;
             }
         }
-        for (_, dep_p, expected_dig) in &entry.non_tc_mods {
+        for (_, dep_p, expected_dig) in closure.non_tc_mods {
             let Some(cur_dig) = self.verified_dep_digest(dep_p) else {
                 return false;
             };
@@ -7994,8 +8621,8 @@ impl ReplayLookupBatchCache {
 
     pub(super) fn ensure_node_closure(&mut self, cfg: &ProjectConfig, olean_path: &Path) -> Result<usize> {
         let mut root_id = self.intern_node(olean_path);
-        if let Some(ref entry) = self.node_closures[root_id] {
-            if self.closure_memo_is_fresh(entry) {
+        if self.node_meta[root_id].is_some() {
+            if self.closure_memo_is_fresh(root_id) {
                 return Ok(root_id);
             }
             self.invalidate_memo();
@@ -8017,12 +8644,12 @@ impl ReplayLookupBatchCache {
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Enter(uid) => {
-                    if let Some(ref existing) = self.node_closures[uid] {
-                        if fresh_this_call.contains(&uid) || self.closure_memo_is_fresh(existing) {
+                    if self.node_meta[uid].is_some() {
+                        if fresh_this_call.contains(&uid) || self.closure_memo_is_fresh(uid) {
                             fresh_this_call.insert(uid);
                             continue;
                         }
-                        self.node_closures[uid] = None;
+                        self.node_meta[uid] = None;
                         self.node_header_sigs[uid] = None;
                     }
                     if !visiting.insert(uid) {
@@ -8077,11 +8704,9 @@ impl ReplayLookupBatchCache {
                         if fresh_this_call.contains(&cid) {
                             continue;
                         }
-                        if let Some(ref e) = self.node_closures[cid] {
-                            if self.closure_memo_is_fresh(e) {
-                                fresh_this_call.insert(cid);
-                                continue;
-                            }
+                        if self.closure_memo_is_fresh(cid) {
+                            fresh_this_call.insert(cid);
+                            continue;
                         }
                         to_visit.push(cid);
                     }
@@ -8096,37 +8721,27 @@ impl ReplayLookupBatchCache {
                         stack.push(Frame::Enter(cid));
                     }
                 }
-                Frame::Exit(uid, child_ids, mut resolved_vec, mut tc_vec, mut non_tc_vec) => {
+                Frame::Exit(uid, child_ids, direct_resolved, direct_tc, direct_non_tc) => {
                     visiting.remove(&uid);
-                    let mut reach: Vec<usize> = Vec::with_capacity(1 + child_ids.len() * 8);
-                    reach.push(uid);
-                    for cid in child_ids {
-                        if let Some(ch_entry) = &self.node_closures[cid] {
-                            reach.extend_from_slice(&ch_entry.reach);
-                            resolved_vec.extend(ch_entry.resolved_mods.iter().cloned());
-                            tc_vec.extend(ch_entry.tc_mods.iter().cloned());
-                            non_tc_vec.extend(ch_entry.non_tc_mods.iter().cloned());
-                        }
-                    }
-                    reach.sort_unstable();
-                    reach.dedup();
-                    resolved_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    resolved_vec.dedup_by(|a, b| a.0 == b.0);
-                    tc_vec.sort_unstable();
-                    tc_vec.dedup();
-                    non_tc_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    non_tc_vec.dedup_by(|a, b| a.0 == b.0);
+                    let reach_bits = merge_reach_bits(
+                        uid,
+                        child_ids
+                            .iter()
+                            .filter_map(|&cid| self.node_meta[cid].as_ref())
+                            .map(|m| m.reach_bits.as_slice()),
+                    );
                     let generation = self.next_closure_gen;
                     self.next_closure_gen += 1;
-                    self.node_closures[uid] = Some(ReplayClosureMemoEntry {
+                    self.node_meta[uid] = Some(NodeMeta {
                         generation,
                         digests_verified: std::cell::Cell::new(true),
-                        reach,
-                        resolved_mods: resolved_vec,
-                        tc_mods: tc_vec,
-                        non_tc_mods: non_tc_vec,
+                        reach_bits,
+                        direct_resolved,
+                        direct_tc,
+                        direct_non_tc,
                     });
                     fresh_this_call.insert(uid);
+                    host_rss_guard(&mut self.rss_tick, "replay closure memoization")?;
                 }
             }
         }
@@ -8174,7 +8789,7 @@ impl ReplayLookupBatchCache {
         binds_policy: bool,
     ) -> Result<(usize, String)> {
         let root_id = self.ensure_node_closure(cfg, olean_path)?;
-        let Some(entry) = &self.node_closures[root_id] else {
+        let Some(entry) = self.node_meta[root_id].as_ref() else {
             anyhow::bail!(
                 "Failed to memoize binary import closure for `{}`: fail-closed",
                 olean_path.display()
@@ -8186,27 +8801,18 @@ impl ReplayLookupBatchCache {
                 return Ok((root_id, hit.clone()));
             }
         }
-        let policy_dig_ref = if binds_policy {
+        let Some(closure) = self.replay_closure(root_id) else {
+            anyhow::bail!(
+                "Inconsistent binary import closure memo for `{}`: fail-closed",
+                olean_path.display()
+            );
+        };
+        let policy_dig = if binds_policy {
             self.policy_dig.as_str()
         } else {
             ""
         };
-        let mut h = blake3::Hasher::new();
-        h.update(b"turbo-lean-olean-transitive-env-v1\n");
-        update_lp(&mut h, b"githash", cfg.lean_githash.as_bytes());
-        if binds_policy && !policy_dig_ref.is_empty() {
-            update_lp(&mut h, b"kernel_policy", policy_dig_ref.as_bytes());
-        }
-        h.update(&(entry.tc_mods.len() as u64).to_le_bytes());
-        for tc_m in entry.tc_mods.iter() {
-            update_lp(&mut h, b"tc", tc_m.as_bytes());
-        }
-        h.update(&(entry.non_tc_mods.len() as u64).to_le_bytes());
-        for (dep_m, _, dep_dig) in entry.non_tc_mods.iter() {
-            update_lp(&mut h, b"dep_mod", dep_m.as_bytes());
-            update_lp(&mut h, b"dep_dig", dep_dig.as_bytes());
-        }
-        let res = h.finalize().to_hex().to_string();
+        let res = transitive_env_digest(&cfg.lean_githash, policy_dig, &closure);
         self.env_memo.insert(
             (binds_policy, olean_path.to_path_buf()),
             (cur_gen, res.clone()),
@@ -8219,22 +8825,22 @@ impl ReplayLookupBatchCache {
         root_id: usize,
         artifact_digest: String,
     ) -> Option<VerifiedFastStoreAuthority> {
-        let entry = self.node_closures.get(root_id)?.as_ref()?;
-        if !self.closure_memo_is_fresh(entry) {
+        if !self.closure_memo_is_fresh(root_id) {
             return None;
         }
-        let mut reach_sigs = Vec::with_capacity(entry.reach.len());
-        for &nid in &entry.reach {
+        let closure = self.replay_closure(root_id)?;
+        let mut reach_sigs = Vec::with_capacity(closure.reach.len());
+        for &nid in &closure.reach {
             let sig = self.node_header_sigs.get(nid).copied().flatten()?;
             reach_sigs.push((self.node_pool.get(nid)?.clone(), sig));
         }
         Some(VerifiedFastStoreAuthority {
             artifact_digest,
             reach_sigs,
-            resolved_mods: entry.resolved_mods.clone(),
-            non_tc_mods: entry
+            resolved_mods: closure.resolved_mods.into_iter().cloned().collect(),
+            non_tc_mods: closure
                 .non_tc_mods
-                .iter()
+                .into_iter()
                 .map(|(_, p, d)| (p.clone(), d.clone()))
                 .collect(),
         })
@@ -8365,7 +8971,7 @@ impl ReplayLookupBatchCache {
         self.env_memo.clear();
         self.node_pool.clear();
         self.node_ids.clear();
-        self.node_closures.clear();
+        self.node_meta.clear();
         self.node_header_sigs.clear();
         self.batch_resolved_memo.clear();
         self.batch_digest_memo.clear();
@@ -9347,6 +9953,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     exp_memo: &mut HashMap<(String, bool), LakeModuleExportInfo>,
     probe_manifest_cache: &mut HashMap<PathBuf, Option<Result<VerifiedDepManifest, ()>>>,
     precomputed_ws_inputs: Option<&str>,
+    fast_local_unaudited: bool,
 ) -> Option<String> {
     if cfg.lean_githash.is_empty()
         || cfg.lean_githash == "lean-not-installed"
@@ -9358,7 +9965,9 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     if blake3::hash(src_raw.as_bytes()).to_hex().as_str() != node.src_blake3 {
         return None;
     }
-    if node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw) {
+    if node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw)
+        || (fast_local_unaudited && splitter::hygiene_test_module(&node.module_name))
+    {
         return None;
     }
     let header = parse_header_info(&src_raw);
@@ -9375,11 +9984,13 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     } else {
         !hygiene.checking_weakening_for_module(&node.module_name)
     };
-    if !sorry_ok
-        || !axiom_ok
-        || (node.is_root_pkg && hygiene.native_violation())
-        || (node.is_root_pkg && hygiene.has_trust_compiler)
-        || !checking_weakening_ok
+    // Fast-local (`local_unaudited`) reuse never reaches a trusted domain or manifest (#769).
+    if !fast_local_unaudited
+        && (!sorry_ok
+            || !axiom_ok
+            || (node.is_root_pkg && hygiene.native_violation())
+            || (node.is_root_pkg && hygiene.has_trust_compiler)
+            || !checking_weakening_ok)
     {
         return None;
     }
@@ -10162,6 +10773,7 @@ mod tests {
             target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
+            lib_name: None,
             link_unsupported: None,
             unread_field: None,
         }
@@ -10169,6 +10781,7 @@ mod tests {
 
     fn make_test_input(name: &str, path: &str, lake_hash: &str, unsupported: Option<&str>) -> InputTargetConfig {
         InputTargetConfig {
+            materialized_output: false,
             name: name.to_string(),
             path: PathBuf::from(path),
             is_dir: true,
@@ -10211,10 +10824,66 @@ mod tests {
             inputs,
             config_digest: "cfg_digest_test".to_string(),
             pre_recipe_config_digest: "cfg_digest_test".to_string(),
+            output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
         }
+    }
+
+    /// `trust_entry` classifies a `@`-prefixed entry before every target list, so a
+    /// guillemet-named target (`target «@pkg/evil»`, a library alike) can never make a
+    /// package-qualified entry read as the package's own; and it classifies an `extern_lib` by
+    /// both spellings `dep_declared_target_names` records (`<extern>` and `<extern>.static`) as
+    /// `ExternLibRecipe`, never `NotOwnTarget`.
+    #[test]
+    fn package_qualified_and_extern_static_entries_classify_before_target_lists() {
+        let mut pkg = make_test_pkg(
+            std::env::temp_dir(),
+            vec![
+                make_test_lean_lib("Base", vec![GlobSpec::One("Base".to_string())], vec![]),
+                make_test_lean_lib("@evil/lib", vec![], vec![]),
+            ],
+            Vec::new(),
+        );
+        pkg.custom_targets = vec!["widgetJs".to_string(), "@evil/tool".to_string()];
+        pkg.extern_libs.push(ExternLibConfig {
+            name: "ext".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: None,
+        });
+        // A `@` entry refuses as `PackageQualified` whatever target list carries its name.
+        assert!(matches!(
+            trust_entry(&pkg, "@evil/tool"),
+            TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
+        ));
+        assert!(matches!(
+            trust_entry(&pkg, "@evil/lib"),
+            TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
+        ));
+        // Both extern spellings refuse as `ExternLibRecipe`.
+        assert!(matches!(
+            trust_entry(&pkg, "ext"),
+            TrustEntry::Refused(PinnedTrustRefusal::ExternLibRecipe)
+        ));
+        assert!(matches!(
+            trust_entry(&pkg, "ext.static"),
+            TrustEntry::Refused(PinnedTrustRefusal::ExternLibRecipe)
+        ));
+        // The ordinary classifications still hold.
+        assert!(matches!(trust_entry(&pkg, "Base"), TrustEntry::Followed));
+        assert!(matches!(trust_entry(&pkg, "widgetJs"), TrustEntry::Custom));
+        assert!(matches!(
+            trust_entry(&pkg, "missing"),
+            TrustEntry::Refused(PinnedTrustRefusal::NotOwnTarget)
+        ));
+        // `.static` of a name that is no extern_lib stays `NotOwnTarget`.
+        assert!(matches!(
+            trust_entry(&pkg, "missing.static"),
+            TrustEntry::Refused(PinnedTrustRefusal::NotOwnTarget)
+        ));
     }
 
     fn write_synthetic_lake_artifacts(
@@ -10523,6 +11192,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_some(),
                     "full_trace={full_trace} ({label}): warm probe must accept SolidityImportSmoke trace"
@@ -10571,6 +11241,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): warm probe must REJECT input-blind Compiler trace"
@@ -10701,6 +11372,7 @@ mod tests {
                     &mut exp_memo,
                     &mut probe_manifest_cache,
                     Some(&ws_inputs),
+                    false,
                 );
                 assert_eq!(warm.is_some(), accepted, "{label}");
             }
@@ -11996,6 +12668,7 @@ mod tests {
                         &mut exp_memo,
                         &mut probe_manifest_cache,
                         Some(&ws_inputs_opts),
+                        false,
                     )
                     .is_none(),
                     "full_trace={full_trace} ({label}): must fail closed in warm probe"
@@ -12321,6 +12994,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo,
                 &mut probe_manifest_cache,
                 Some(&ws_inputs),
+                false,
             )
             .is_some(),
             "freshly written native trace for Smoke.Both must pass probe_warm_on_disk_module_candidate"
@@ -12360,6 +13034,7 @@ lean_lib Smoke where
                 &mut probe_exp_memo2,
                 &mut probe_manifest_cache2,
                 Some(&ws_inputs2),
+                false,
             )
             .is_none(),
             "edited input_dir must invalidate Smoke.Both in probe_warm_on_disk_module_candidate"

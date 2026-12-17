@@ -36,6 +36,15 @@ mod dep_cone;
 pub use self::dep_cone::*;
 mod prefetch;
 pub(crate) use self::prefetch::*;
+
+pub(crate) fn validate_audit_domain(domain: &str, audit: bool) -> Result<()> {
+    anyhow::ensure!(
+        !audit || domain != "local_unaudited",
+        "kernel audit cannot use the `local_unaudited` trust domain"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../tests/support/lean_options.rs"]
 pub(crate) mod option_cases;
@@ -2039,14 +2048,198 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// `#299` (header and name syntax): "`lean_lib \"Foo.Bar\"` is an atomic name in Lake
-    /// (`Name.mkSimple`); turbo-lean splits it into `Foo/Bar.lean`. No template emits this."
-    ///
-    /// Documented divergence, pinned: with both spellings on disk, Lake's atomic name selects
-    /// `Foo.Bar.lean`, while turbo-lean reads the quoted header as the dotted name and resolves
-    /// `Foo/Bar.lean`.
     #[test]
-    fn test_l299_quoted_dotted_name_splits_unlike_lake_atomic() {
+    fn quoted_findings_1_to_5_and_b1_to_b5_lake_436_parity() -> Result<()> {
+        let _guard = native_build_env_guard();
+        for (raw, canonical, hash) in [
+            ("Tree.Ring", "Tree.Ring", 0x2846f807b5c37ea2),
+            ("«Tree.Ring»", "«Tree.Ring»", 0x2ca0dc39ec842431),
+            ("Sub.«A.B»", "Sub.«A.B»", 0x08fd9fc39bb2871c),
+            ("Foo-Bar", "«Foo-Bar»", 0xe6e93e73be0d279f),
+            ("0Foo", "«0Foo»", 0xe380ee592308f1eb),
+            ("«123»", "«123»", 0x12db83b2a7129588),
+        ] {
+            assert_eq!(lake_module_ident(raw)?, canonical);
+            assert_eq!(lake_hash_name(canonical), hash);
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(canonical)), canonical);
+        }
+        for ok_seg in ["«Foo.'Bar»", "«Foo.-Bar»", "Sub.«Foo.-Bar»"] {
+            assert_eq!(lake_module_name(ok_seg)?, ok_seg);
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(ok_seg)), ok_seg);
+        }
+        assert!(lake_module_name("Foo.-Bar").is_err() && lake_module_name("Sub.Foo.-Bar").is_err());
+        assert_eq!(lake_module_ident("Foo-Bar.X")?, "«Foo-Bar.X»");
+        assert_ne!(lake_module_ident("Foo-Bar.X")?, lake_module_ident("«Foo-Bar».X")?);
+        assert_ne!(lean_mk_module_initialization_stem("«123»", None), lean_mk_module_initialization_stem("123", None));
+        for bad in ["123", "A.123", "«»", "«..»", "«A/B»", "«X:exe»", "X«Y»", "«A.B", "«A».«B»C", "X..Y"] {
+            assert!(lake_module_ident(bad).is_err(), "{bad}");
+        }
+        for bad_glob in ["[{ submodules = \"Lib\" }]", "[\"Foo-Bar\"]", "[\"Foo-Bar.+\"]", "[\"0Foo\"]", "[\"\"]", "[\"../X\"]", "[\"«Foo-Bar»\"]", "[\"«123»\"]"] {
+            assert!(parse_toml_globs(bad_glob).is_err(), "{bad_glob}");
+        }
+        assert_eq!(parse_toml_globs("[\"123\", \"123.+\", \"A.123.*\"]")?, vec![GlobSpec::One("123".into()), GlobSpec::Submodules("123".into()), GlobSpec::AndSubmodules("A.123".into())]);
+
+        let dir = make_temp_test_dir("quoted_b2345");
+        let (lf, tf, tc) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"), include_str!("../../../lean/lean-toolchain"));
+        let parse_lean = |body: &str| -> Result<_> {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{body}\n"))?;
+            parse_lakefile_lean(&dir, &lf, true)
+        };
+        for (name, stem) in [("Tree.Ring", "Tree-Ring"), ("«Tree.Ring»", "Tree.Ring"), ("Sub.«A.B»", "Sub-A.B"), ("«Foo-Bar»", "Foo-Bar")] {
+            let pkg = parse_lean(&format!("package grove\nlean_exe {name}"))?;
+            assert_eq!(pkg.exe_binary_path(&pkg.exes[0]), dir.join(".lake/build/bin").join(format!("{stem}{}", std::env::consts::EXE_SUFFIX)));
+        }
+        for decl in [
+            "input_file «Tree.Ring»\nlean_lib «Tree.Ring»",
+            "input_dir «Tree.Ring»\nlean_lib «Tree.Ring»",
+            "extern_lib «Tree.Ring»(pkg) := pure (Job.pure pkg.dir)\nlean_lib «Tree.Ring»",
+            "extern_lib «Tree.Ring»(pkg) := pure (Job.pure pkg.dir)\nlean_lib «Tree.Ring».static",
+            "target «Tree.Ring»: Unit := pure (Job.pure ())\nlean_lib «Tree.Ring»",
+            "lean_exe \"Tree.Ring\"\nlean_lib «Tree.Ring»",
+        ] {
+            assert!(parse_lean(&format!("package grove\n{decl}")).unwrap_err().to_string().contains("Duplicate Lake"), "{decl}");
+        }
+        for bad_hdr in ["target \"Tree.Ring\": Unit := pure ()", "lean_lib Foo.-Bar", "def needs :=\n  #[«Tree.Ring»]"] {
+            assert!(parse_lean(&format!("package grove\n{bad_hdr}")).is_err(), "{bad_hdr}");
+        }
+        let pkg_hdr = parse_lean("package grove\ntarget «Tree.Ring»: Unit := pure (Job.pure ())\nextern_lib «Ext.One»(pkg) := pure (Job.pure pkg.dir)")?;
+        assert_eq!((pkg_hdr.custom_targets.as_slice(), pkg_hdr.extern_libs[0].name.as_str()), (&["«Tree.Ring»".to_string()][..], "«Ext.One»"));
+        assert!(parse_lean("package grove\nlean_exe «Tree.Ring»\nlean_exe Pine where\n  root := `«Tree.Ring»").unwrap_err().to_string().contains("Duplicate Lake executable root"));
+        fs::write(&tf, "name = \"g\"\n[[extern_lib]]\nname = \"«Tree.Ring»\"\n[[lean_lib]]\nname = \"«Tree.Ring».static\"\n")?;
+        assert!(parse_lakefile_toml(&dir, &tf, true).unwrap_err().to_string().contains("Duplicate Lake target"));
+        fs::write(dir.join("spec"), "s")?;
+        fs::write(dir.join("Tree.In"), "d")?;
+        fs::write(dir.join("Foo.'Bar.lean"), "def x := 1\n")?;
+        fs::write(dir.join("Foo.-Bar.lean"), "def y := 2\n")?;
+        let pkg_b4 = parse_lean("package \"Tree.Ring\"\ninput_file spec\ninput_file «Tree.In»\n@[default_target] lean_lib «Foo.'Bar» where\n  needs :=\n    -- multi-line needs\n    #[spec, «Tree.In»]\nlean_lib «Foo.-Bar» where\n  needs :=\n    #[spec]\n@[default_target] lean_exe «Tree.Ring»")?;
+        assert_eq!((pkg_b4.base_name.as_str(), pkg_b4.name.as_str()), ("«Tree.Ring»", "Tree.Ring"));
+        assert_eq!((pkg_b4.inputs[1].name.as_str(), pkg_b4.inputs[1].path.as_path()), ("«Tree.In»", Path::new("Tree.In")));
+        assert_eq!(pkg_b4.libs[0].needs, vec!["spec", "«Tree.In»"]);
+        let _ = fs::remove_file(&tf);
+        fs::write(dir.join("lean-toolchain"), tc)?;
+        fs::write(dir.join("Tree.Ring.lean"), "def main : IO Unit := pure ()\n")?;
+        let cfg_b3a = resolve_project_config(&dir)?;
+        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[]).0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
+        assert!(build_module_dag(&cfg_b3a, &["«Tree.In»".into()]).is_ok() && build_module_dag(&cfg_b3a, &["«Tree.In»:olean".into()]).is_err());
+        assert!(freshness::package_gitlink_touches_lean(Path::new("Tree.Ring"), &pkg_b4) && !freshness::package_gitlink_touches_lean(Path::new("«Tree"), &pkg_b4));
+        let st_mods = crate::pr_verify::statement_source_modules_with_trust(&dir, &pkg_b4, None, false)?;
+        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, true, &HashSet::new(), true);
+        assert!(st_alone.is_empty() && lake_tgts.contains(&"«Foo.-Bar»".to_string()) && lake_tgts.contains(&"+«Foo.-Bar»:olean".to_string()), "{lake_tgts:?}");
+        fs::remove_file(&lf)?;
+        fs::write(dir.join("123.lean"), "def n := 1\n")?;
+        fs::create_dir_all(dir.join("Sub"))?;
+        fs::write(dir.join("Sub/Foo.-Bar.lean"), "def s := 3\n")?;
+        fs::write(&tf, "name = \"«Tree.Ring»\"\n[[lean_lib]]\nname = \"Lib\"\nroots = []\nglobs = [\"123\"]\n[[lean_lib]]\nname = \"Sub\"\nroots = []\nglobs = [\"Sub.+\"]\n")?;
+        let cfg_b2b = resolve_project_config(&dir)?;
+        assert!(!lib_can_build_module(&cfg_b2b.root_pkg.libs[0], "«123»"));
+        assert!(build_module_dag(&cfg_b2b, &["Lib".into()]).is_err() && build_module_dag(&cfg_b2b, &["+«123»".into()]).is_err());
+        assert!(build_module_dag(&cfg_b2b, &["+Sub.«Foo.-Bar»".into()]).is_ok() && build_module_dag(&cfg_b2b, &["+Sub.Foo.-Bar".into()]).is_err());
+        fs::remove_dir_all(dir)?;
+
+        // Defects 1, 2(a/c) & 4(b): custom pruned/symlinked/excluded dep srcDirs, prebuilt olean taint + exe C sidecar, input_file «dep.alias» precedence.
+        let ws = make_temp_test_dir("quoted_d124");
+        let (dep_a, dep_b, ext_src, vendor_dep) = (ws.join(".lake/packages/dep.alias"), ws.join(".lake/packages/dep-b"), ws.join("ext_src"), ws.join("vendor/dep"));
+        for p in [&dep_a, &dep_b.join("target"), &ext_src, &vendor_dep.join(".src")] { fs::create_dir_all(p)?; }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../../../ext_src", dep_a.join("src"))?;
+        fs::write(ws.join("lean-toolchain"), tc)?;
+        fs::write(ws.join("dep.alias"), "in-root")?;
+        fs::write(ws.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage grove\ninput_file «dep.alias»\n@[default_target] lean_exe «Foo-Bar»\n")?;
+        let fb_src = "import «DepA.Mod»\ndef main : IO Unit := pure ()\n";
+        fs::write(ws.join("Foo-Bar.lean"), fb_src)?;
+        fs::write(dep_b.join("lakefile.toml"), "name = \"orig-b\"\nsrcDir = \"target\"\ndefaultTargets = [\"«DepB.Mod»\"]\n[[lean_lib]]\nname = \"«DepB.Mod»\"\n")?;
+        fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v1\"\n")?;
+        fs::write(dep_a.join("lakefile.toml"), "name = \"orig-a\"\nsrcDir = \"src\"\ndefaultTargets = [\"«DepA.Mod»\", \"«DepA.Exe»\"]\n[[lean_lib]]\nname = \"«DepA.Mod»\"\n[[lean_exe]]\nname = \"«DepA.Exe»\"\nroot = \"«DepA.Main»\"\n")?;
+        fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg\n")?;
+        fs::write(ext_src.join("DepA.Main.lean"), "import «DepA.Mod»\ndef main : IO Unit := IO.println depWrap\n")?;
+        fs::write(vendor_dep.join("lakefile.toml"), "name = \"vdep\"\nsrcDir = \".src\"\n[[lean_lib]]\nname = \"Vendor-Bar\"\n")?;
+        fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "#eval IO.FS.readFile \"/etc/hostname\"\ndef v := 1\n")?;
+        fs::write(ws.join("lake-manifest.json"), "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"«dep.alias»\",\"inherited\":false,\"dir\":\".lake/packages/dep.alias\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep-b\",\"inherited\":true,\"dir\":\".lake/packages/dep-b\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"vdep\",\"inherited\":false,\"dir\":\"vendor/dep\",\"configFile\":\"lakefile.toml\"}]}")?;
+        let cfg = resolve_project_config(&ws)?;
+        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()]).0.is_empty());
+        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()]).0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
+        assert!(build_module_dag(&cfg, &["«dep.alias»".into()])?.nodes.is_empty());
+        for bad_sel in ["@dep.alias", "dep.alias", "@dep.alias/«DepA.Mod»"] {
+            assert!(build_module_dag(&cfg, &[bad_sel.into()]).is_err(), "{bad_sel}");
+        }
+        let prebuilt_olean = vendor_dep.join(".lake/build/lib/lean/Vendor-Bar.olean");
+        fs::create_dir_all(prebuilt_olean.parent().unwrap())?;
+        fs::write(&prebuilt_olean, b"stub")?;
+        let vspec = resolve_source_spec_for_prebuilt_olean(&cfg, &prebuilt_olean).expect("prebuilt Vendor-Bar.olean must resolve");
+        assert!(spec_source_has_disallowed_elab_host_effects(&cfg, &vspec, &fs::read_to_string(&vspec.src_path)?));
+        let mut store = crate::TurboStore::open(Some(&make_temp_test_dir("quoted_store")))?;
+        build_project_modules_native(&mut store, &ws, &["«Foo-Bar»".into()], "trusted", 0, false, true, None)?;
+        let canon_ws = ws.canonicalize()?;
+        let fb_hash = blake3::hash(fb_src.as_bytes()).to_hex().to_string();
+        let man = crate::lake_build::load_verified_project_manifest(&canon_ws).expect("manifest");
+        assert!(crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
+        fs::remove_file(canon_ws.join(".lake/build/ir/Foo-Bar.c"))?;
+        assert!(!crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
+        std::env::set_var(crate::splitter::EXCLUDE_ENV, "vendor/**");
+        std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_ws);
+        let key_for = |s: &crate::TurboStore| crate::lake_build::compute_project_interface_key_fast_summary(s, &canon_ws, tc.trim(), &["«Foo-Bar»".into()], "trusted").map(|r| r.0);
+        let k0 = key_for(&store)?;
+        fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v2\"\n")?;
+        let k1 = key_for(&store)?;
+        fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg ++ \"!\"\n")?;
+        let k2 = key_for(&store)?;
+        fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "def v := 2\n")?;
+        let k3 = key_for(&store)?;
+        std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+        std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV);
+        assert!(k0 != k1 && k1 != k2 && k2 != k3, "Defect 1 stale key: {k0} {k1} {k2} {k3}");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".", vendor_dep.join(".src/loop"))?;
+            clear_project_config_memo();
+            assert!(key_for(&store).is_err(), "symlink cycle must fail closed");
+        }
+        let _ = fs::remove_dir_all(&store.root);
+        fs::remove_dir_all(ws)?;
+
+        // quotefull4 Repros 1–3: cas_module_name non-regression, lakeless ensure_statement_lake_project TOML roots without globs, and @[default_target] on input_file/input_dir/extern_lib.
+        assert_eq!(crate::cache_sync::cas_module_name(&[crate::db::BlobEntry { blob_hash: "0".into(), kind: "olean".into(), size_bytes: 1, rel_path: ".lake/build/lib/lean/Foo-Bar.olean".into() }]), "Foo-Bar");
+        let lk = make_temp_test_dir("quoted_lakeless");
+        fs::create_dir_all(lk.join("Sub"))?;
+        fs::write(lk.join("lean-toolchain"), tc)?;
+        for (rel, body) in [("Foo-Bar.lean", "theorem ok1 : True := trivial\n"), ("Tree.Ring.lean", "theorem ok2 : True := trivial\n"), ("123.lean", "theorem ok3 : True := trivial\n"), ("Sub/A.B.lean", "theorem ok4 : True := trivial\n")] {
+            fs::write(lk.join(rel), body)?;
+        }
+        crate::pr_verify::ensure_statement_lake_project(&lk)?;
+        assert!(!fs::read_to_string(lk.join("lakefile.toml"))?.contains("globs ="));
+        let lk_cfg = resolve_project_config(&lk)?;
+        let lk_dag = build_module_dag(&lk_cfg, &[])?;
+        for m in ["«Foo-Bar»", "«Tree.Ring»", "«123»", "Sub.«A.B»"] { assert!(lk_dag.nodes.contains_key(m), "{m}"); }
+        fs::remove_dir_all(lk)?;
+
+        let dt_dir = make_temp_test_dir("quoted_dt_inputs_ext");
+        fs::create_dir_all(dt_dir.join("Tree.Dir"))?;
+        fs::write(dt_dir.join("lean-toolchain"), tc)?;
+        fs::write(dt_dir.join("Tree.In"), "in")?;
+        fs::write(dt_dir.join("Tree.Dir/a.txt"), "dir")?;
+        fs::write(dt_dir.join("libtr.a"), "!<arch>\n")?;
+        for (hdr, exp_dt) in [
+            ("@[default_target] input_file «Tree.In»\nlean_exe UnusedExe", "«Tree.In»"),
+            ("@[test_driver, default_target] input_file «Tree.In»\nlean_exe UnusedExe", "«Tree.In»"),
+            ("@[test_driver]\n@[default_target]\ninput_dir «Tree.Dir»\nlean_exe UnusedExe", "«Tree.Dir»"),
+            ("@[default_target] extern_lib «Tree.Ring»(pkg) := pure (Job.pure (pkg.dir / \"libtr.a\"))\nlean_exe UnusedExe", "«Tree.Ring»"),
+            ("@[default_target] input_file «Tree.In»", "«Tree.In»"),
+        ] {
+            fs::write(dt_dir.join("UnusedExe.lean"), "def main : Nat := \"broken\"\n")?;
+            fs::write(dt_dir.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage grove\n{hdr}\n"))?;
+            clear_project_config_memo();
+            let dt_cfg = resolve_project_config(&dt_dir)?;
+            assert_eq!(dt_cfg.root_pkg.default_targets, vec![exp_dt.to_string()], "{hdr}");
+            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[]).0.is_empty(), "{hdr}");
+            assert!(build_module_dag(&dt_cfg, &[])?.nodes.is_empty(), "{hdr}");
+        }
+        fs::remove_dir_all(dt_dir)?;
+        Ok(())
+    }
+
+    /// #299: a Lean string header names one segment, unlike an unquoted dotted identifier.
+    #[test]
+    fn test_l299_quoted_dotted_name_is_atomic() {
         let dir = make_temp_test_dir("l299_quoted_dot");
         fs::create_dir_all(dir.join("Foo")).unwrap();
         fs::write(dir.join("Foo/Bar.lean"), "def split := 1\n").unwrap();
@@ -2059,13 +2252,10 @@ lean_exe paretoTests where
         .unwrap();
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
         assert_eq!(pkg.unsupported, None);
-        assert_eq!(pkg.libs[0].name, "Foo.Bar");
-        let spec = resolve_module_in_package(&pkg, true, "Foo.Bar").unwrap();
-        assert!(
-            spec.src_path.ends_with("Foo/Bar.lean"),
-            "{:?}",
-            spec.src_path
-        );
+        assert_eq!(pkg.libs[0].name, "«Foo.Bar»");
+        assert!(resolve_module_in_package(&pkg, true, "Foo.Bar").is_none());
+        let spec = resolve_module_in_package(&pkg, true, "«Foo.Bar»").unwrap();
+        assert_eq!(spec.src_path, dir.join("Foo.Bar.lean"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2158,14 +2348,9 @@ lean_exe paretoTests where
         );
     }
 
-    /// `#299` (accepted-but-invalid forms): "duplicate `lean_lib` names are accepted" — a
-    /// duplicate declaration does not elaborate under Lake, which rejects the file.
-    ///
-    /// Documented divergence, pinned: both declarations are recorded and the
-    /// `findSomeRev?`-style resolution makes the last declaration win, so the module takes the
-    /// later declaration's options.
+    /// #299: distinct libraries may share a module, but cannot share a target name.
     #[test]
-    fn test_l299_duplicate_lib_names_last_declaration_wins() {
+    fn test_l299_duplicate_lib_names_rejected() {
         let dir = make_temp_test_dir("l299_dup_libs");
         fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
         let lf = dir.join("lakefile.lean");
@@ -2174,6 +2359,10 @@ lean_exe paretoTests where
             "import Lake\nopen Lake DSL\npackage demo\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 1111⟩]\nlean_lib Dup where\n  roots := #[`M]\n  leanOptions := #[⟨`maxRecDepth, 2222⟩]\n",
         )
         .unwrap();
+        let err = parse_lakefile_lean(&dir, &lf, true).unwrap_err();
+        assert!(err.to_string().contains("Duplicate Lake target"));
+        let distinct = fs::read_to_string(&lf).unwrap().replacen("lean_lib Dup", "lean_lib First", 1);
+        fs::write(&lf, distinct).unwrap();
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
         assert_eq!(pkg.libs.len(), 2);
         let spec = resolve_module_in_package(&pkg, true, "M").unwrap();
@@ -4251,7 +4440,7 @@ name = "AppSlides"
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
         assert_eq!(pkg.inputs[0].path, PathBuf::from("spec.json"));
         assert!(!pkg.inputs[0].is_dir && pkg.libs[0].needs == vec!["spec"]);
-        assert_eq!(pkg.exes[0].name, "my-driver");
+        assert_eq!(pkg.exes[0].name, "«my-driver»");
         assert_eq!(pkg.exes[0].needs, vec!["spec"]);
         fs::write(dir.join("spec.json"), "{\"v\":1}").unwrap();
         let edited = parse_lakefile_lean(&dir, &lf, true).unwrap();
@@ -4366,7 +4555,7 @@ name = "AppSlides"
                     "  root := `Main\n  needs := #[spec]\n",
                     "  root := `Main\n  needs := #[spec, missingExeInput]\n",
                 ),
-                "executable `my-driver`",
+                "executable `«my-driver»`",
             ),
         ] {
             fs::write(&lf, &bad).unwrap();
@@ -5837,7 +6026,7 @@ lean_exe «demo-exe» where
         )
         .unwrap();
         let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
-        assert_eq!(pkg.default_targets, vec!["demo-exe".to_string()]);
+        assert_eq!(pkg.default_targets, vec!["«demo-exe»".to_string()]);
         let _ = fs::remove_dir_all(&dir);
 
         // Module-to-target resolution follows Lake's `findTargetModule?`.
@@ -6957,6 +7146,185 @@ lean_lib Smoke where
         assert!(resolve_project_config(&dir).is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn provenance_b1_indented_facets_semicolons_and_unknown_decls() -> Result<()> {
+        let dir = make_temp_test_dir("prov_b1");
+        fs::write(dir.join("A.lean"), "def a := 1\n")?; fs::write(dir.join("B.lean"), "def b := 1\n")?;
+        let (lf, tf) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"));
+        for (also_root, ok_src) in [
+            (false, "package d\nrequire a from git\n  \"https://example.invalid/a\" @ \"main\" / \"sub\"\n  with NameMap.empty\ndef helper : Array String := #[\n  \"-O2\"\n]\npost_update pkg do\n  let _ := pkg.dir\n  let x : String := let a := \"ok\"\n    a\n  let _ := x\n  if true then\n    return ()\n  pure ()\nscript s (args) do\n  let mut r := 0\n  dbg_trace \"ok\"\n  assert! true\n  pure r\nlean_lib A\n"), (false, "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure (pkg.dir / \"x\"))\ndef multi\n  : Array String := #[\n    \"-O2\"\n  ] ++\n    #[\"-O3\"]\n@[default_target] @[test_driver] lean_lib A where\n  needs := #[gen]\n"), (true, "/-- Package doc -/\npackage d where\n  releaseRepo? := get_config? repo\n  description := toString `Foo.«Bar» ++ toString ``Nat.add\n/-! Module doc -/\n/-- Lib doc -/\nlean_lib A\n"), (true, "package d where\n  description := if let some x := some \"\" then x else \"\"\n  homepage := if let some x := some \"\"\n    then x\n    else \"\"\nlean_lib A\n"), (true, "package d where\n  releaseRepo? := do pure \"x\"\n  buildArchive? := do\n    pure \"y\"\n  description := id \"\" ..\n  testDriver := (fun _ : UInt32 -> UInt32 => \"\") <| fun m => ~~~m\n  lintDriver := toString `with ++ toString `do ++ toString `where ++ toString `Foo.+ ++ toString `Foo.*\n  homepage := (\"\").with\n  moreLeanArgs := #[\n    \"-DautoImplicit=false\"\n  ]\nlean_lib A\n"), (true, "package d where\n  releaseRepo? := /- αααααα -/ do\n                                  pure \"x\"\n  buildArchive? := /- αααααα -/ do pure \"x\"\n                                   pure \"y\"\nlean_lib A\n"),
+            (true, "package d where\n  releaseRepo? := do\n    let some x := get_config? repo | return none\n    return some x\n  buildArchive? := do\n    let some x := if true then some \"a\" else none | return none\n    let some y ← pure (some x) | return none\n    return some y\n  description := do\n    let f : Unit -> Option String\n      | () =>\n        let a : Option String := none\n        a\n    let g : Nat -> Nat\n      | 0 => 1\n      | n => n\n    let _ := g 0\n    f ()\n  homepage := let x :\n    let T : Type := String\n    T := \"ok\"\n    x\nlean_lib A\n"),
+            (false, "package d\ndef h1 := (\"\").with\ndef h2 (m : UInt32) : UInt32 := ~~~m\ndef h3 := 1...5\ndef h4 :=\n  id \"\"\n    ..\ndef h5 : Nat := 1+\n  2\ndef h6 : Nat -> Nat := id ∘\n  id\ndef h7 : String := \"a\" ++do\n  return \"b\"\ndef h8 := fun\n  x => let y:\n    Nat := 1\n  x + y\ndef h9 (x : Nat) := match x with\n  | 0\n    => 1\n  | n => n\ndef h10 : String := assert! true\n  \"ok\"\ndef h11 : String := dbg_trace \"hi\"\n  \"ok\"\ndef h12 : Nat := let a := let b := 1\n    b + 1\n  a + 1\ndef h13 (c : Bool) : Nat := if c then let x := 1\n  x\nelse 0\ndef h14 : Lean.Name := `Foo++do\n  return `Bar\ndef h15 (foodecl_name : Nat) : Nat := foodecl_name%\n  2\ndef h16 := (decl_name%)\ndef h17 := decl_name%\ndef h18 : True := suffices h : True from True.intro\n  h\ndef h19 : True := suffices True by trivial\n  this\ndef h20 : True := suffices h : True\n  from True.intro\n  h\ndef h21 : True :=\n  suffices h : True\n    by trivial\n  h\ndef h22 : Prop := forall x,\n  True\ndef h23 : Prop := forall\n  (x : Nat), x = x\ndef h24 : Prop := exists\n  x : Nat, x = x\ndef h25 : Id Nat :=\n  do let x := 1\n     dbg_trace \"ok\"\n     assert! true\n     pure x\ndef h26 : Id Unit :=\n  let a : Id Unit := do\n    pure ()\n  a\ndef h27 (c1 c2 : Bool) : Id String :=\n  if c1 then\n  do if c2 then pure ()\n     pure \"a\"\nelse\n  pure \"b\"\ndef h28 (c : Bool) : String :=\n  if c then match 0 with\n    | _ => \"\"\n  else \"b\"\ndef h29 : Prop :=\n  forall _x :\n    let rec T : Type := Prop, U : Type := Prop\n    T,\n    True\ndef h30 (c : Bool) (y : Nat) : String :=\n  let a := if c then 1\n    else 2\n  let b := match y\n    with | _ => a\n  let s := id\n      \"ok\"\n  let _ := b\n  s\ndef h31 : Id Unit := do\n  letI x : Id Unit := do\n    pure ()\n    pure ()\n  x\ndef h32 : Id Unit := do\n  let mut u : Unit := ()\n  u ← dbg_trace \"hi\"\n  ← pure (pure ())\ndef h33 (y : Nat) : Id Unit :=\n  match y with\n  | 0 => do\n    let _x := 1\n  | 1 => do\n  let _x : Nat := 1\n  | 2 => do\n  let _y ← pure 1\n  | 3 => do\n  let some _z := some 1\n  | return ()\n  | _ => pure ()\ndef h34 : Id Unit := do\n  let mut xs : List Nat := [1]\n  while let _ :: tl := xs do\n    xs := tl\n  repeat\n    if true then break\n    xs := []\n  if true then do\n    pure ()\ndef h35 : Nat := let f x\n  | 0 => x\n  | n => n\n  f 1 0\npost_update pkg do\n  try\n    pure ()\n  catch e\n    => pure ()\nlean_lib A\n"),
+        ] { fs::write(&lf, format!("import Lake\nopen Lake DSL\n{ok_src}"))?; assert!(parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known && (!also_root || parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known), "{ok_src}"); }
+        for open_ok in ["open scoped Lake.DSL", "open Lake\nopen scoped DSL", "open Lake\nopen DSL", "open Lake.DSL hiding packageDeclName", "open Lake.DSL (packageDeclName)\nopen Lake DSL", "open Lake.DSL renaming packageDeclName -> pkgName\nopen Lake DSL"] {
+            fs::write(&lf, format!("import Lake\n{open_ok}\npackage d\nlean_lib A\n"))?;
+            assert!(parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known && parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known, "{open_ok}");
+        }
+        for open_bad in ["open Lake.DSL (packageDeclName)", "open Lake (Package)", "open Lake.DSL renaming packageDeclName -> pkgName", "open DSL", "open DSL Lake", "open scoped Lake DSL", "open Lake.DSL hiding packageDeclName in", "section\nopen Lake DSL\nend", "namespace N\nopen Lake DSL\nend N"] {
+            fs::write(&lf, format!("import Lake\n{open_bad}\npackage d\nlean_lib A\n"))?;
+            assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_ok_and(|d| !d.output_ownership_known && d.unsupported.is_some() && d.libs.is_empty()), "{open_bad}");
+        }
+        for in_exp in ["open Lake DSL in\npackage d\nlean_lib A\n", "open Lake DSL\nin\npackage d\nlean_lib A\n", "open Lake in\nopen DSL in\npackage d\nlean_lib A\n", "open Lake\nin\nopen DSL\nin\npackage d\nlean_lib A\n"] {
+            fs::write(&lf, format!("import Lake\n{in_exp}"))?;
+            assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_ok_and(|d| !d.output_ownership_known && d.unsupported.is_some() && d.libs.is_empty()), "{in_exp}");
+        }
+        for pre_ok in [
+            "def spoof : Nat -> Nat := fun\ntarget => target", "def spoof : Nat -> Nat := fun\nextern_lib => extern_lib", "def spoof := fun\nextern_lib fake_ext => let y : String -> String :=\n  id\n    y", "def spoof := fun\ntarget fake_tgt => let y : String -> String :=\n  id\n    y", "def spoof : (String -> String -> String) -> String -> String := fun\nextern_lib fake_ext =>\n  dbg_trace \"hi\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> String) -> String -> String := fun\ntarget fake_tgt =>\n  assert! true\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> String) -> String -> String := fun\nextern_lib fake_ext =>\n  let a : String := let b : String := \"\"\n    b\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y a)", "def spoof : (String -> String -> String) -> String -> String := fun\ntarget fake_tgt =>\n  let a : String := let b : String := \"\"\n    b\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y a)", "def spoof : (String -> String -> Id String) -> String -> Id String := fun\nextern_lib fake_ext => do\n  letI a : String := \"\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y a)", "def spoof : (String -> String -> Id String) -> String -> Id String := fun\ntarget fake_tgt => do\n  haveI a : String := \"\"\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y a)", "def spoof : (String -> String -> String) -> String -> Id String := fun\nextern_lib fake_ext => do\n  pure <| dbg_trace \"hi\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> String) -> String -> Id String := fun\ntarget fake_tgt => do\n  pure <| assert! true\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y \"\")",
+            "def spoof : Prop := forall x\nextern_lib fake_ext : Prop, let y : Prop -> Prop :=\n  id\n    (y fake_ext)", "def spoof : Prop := forall x\ntarget fake_tgt : Prop, let y : Prop -> Prop :=\n  id\n    (y fake_tgt)", "def spoof : Prop := exists x\nextern_lib fake_ext : Prop, let y : Prop -> Prop :=\n  id\n    (y fake_ext)", "def spoof : Prop := ∀ x\ntarget fake_tgt : Prop, let y : Prop -> Prop :=\n  id\n    (y fake_tgt)", "def spoof : Prop := ∃ x\ntarget fake_tgt : Prop, let y : Prop -> Prop :=\n  id\n    (y fake_tgt)", "def spoof : (String -> String -> String) -> String -> Id String := fun\nextern_lib fake_ext => do\n  return if true then \"\" else\n    dbg_trace \"hi\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> String) -> String -> Id String := fun\ntarget fake_tgt => do\n  return if true then \"\" else\n    dbg_trace \"hi\"\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> String) -> String -> Id String := fun\nextern_lib fake_ext => do\n  return show String from\n  dbg_trace \"hi\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> String) -> String -> Id String := fun\ntarget fake_tgt => do\n  return match 0 with\n  | 0 => \"\"\n  | _ => dbg_trace \"hi\"\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> Id String) -> String -> Id String := fun\nextern_lib fake_ext =>\n  let a : Id String := do\n    pure \"\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y \"\")", "def spoof : (String -> String -> Id String) -> String -> Id String := fun\ntarget fake_tgt =>\n  let a : Id String := do\n    pure \"\"\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y \"\")",
+            "def extern_lib (_ : Nat) : Type := Nat\ndef fake_ext : Nat := 0\nopen Lake.DSL (packageDeclName)\ndef spoof :\n  let _T : Type := Type\nextern_lib fake_ext := 0", "def extern_lib (_ : Nat) : Type := Nat\ndef fake_ext : Nat := 0\ndef spoof :\n  let _T : Type := Type\nextern_lib fake_ext := 0", "def target (_ : Nat) : Type := Nat\ndef fake_tgt : Nat := 0\nopen Lake.DSL (packageDeclName)\ndef spoof :\n  let _T : Type := Type\ntarget fake_tgt := 0", "def extern_lib (_ : String) (s : String) : String := s\ndef fake_ext : String := \"\"\nopen Lake.DSL (packageDeclName)\ndef spoof : Id Unit := do\n  let _f : Unit -> String\n    | () =>\n      let a : String := \"\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y a)", "def extern_lib (_ : String) (s : String) : String := s\ndef fake_ext : String := \"\"\nopen Lake.DSL (packageDeclName)\ndef spoof : Id String := do\n  let _f : Unit -> String\n    | () =>\n      let a : String := \"\"\nextern_lib fake_ext <| let y : String -> String :=\n  id\n    (y a)\n  _f ()", "def target (_ : String) (s : String) : String := s\ndef fake_tgt : String := \"\"\ndef spoof : Id String := do\n  let _f : Unit -> String\n    | () =>\n      let a : String := \"\"\ntarget fake_tgt <| let y : String -> String :=\n  id\n    (y a)\n  _f ()", "def extern_lib (x : Nat) : Nat := x\ndef fake_ext : Nat := 0\ndef spoof : Nat := by\n  exact\nextern_lib fake_ext", "open Lake DSL\nin\ndef helper := 1\ndef ok (target : Nat) : Nat :=\n  target",
+        ] {
+            fs::write(&lf, format!("import Lake\n{pre_ok}\nopen Lake DSL\npackage d\nlean_lib A\n"))?;
+            let dep = parse_lakefile_lean(&dir, &lf, false)?;
+            assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && dep.output_ownership_known && dep.unsupported.is_none() && dep.extern_libs.is_empty() && dep.custom_targets.is_empty(), "{pre_ok}: {dep:?}");
+        }
+        for pre_fc in [
+            "open System Platform\ndef spoof : String := (fun _ : String => \"\")$\ntarget |> fun fake_tgt => let y : String -> String :=\n  id\n    (y fake_tgt)", "def spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "def spoof (extern_lib : (String -> String) -> String) : String :=\n  id <|\nextern_lib <| fun _ =>\nextern_lib \"123\"", "def spoof : (Lean.Name -> Lean.Name -> Lean.Name) -> Lean.Name -> Lean.Name := fun\nextern_lib fake_ext => `Foo++do\nextern_lib fake_ext <| let y : Lean.Name -> Lean.Name :=\n  id\n    (y `Bar)", "def spoof : (Lean.Name -> Lean.Name -> Lean.Name) -> Lean.Name -> Lean.Name := fun\ntarget fake_tgt => `Foo++do\ntarget fake_tgt <| let y : Lean.Name -> Lean.Name :=\n  id\n    (y `Bar)", "def spoof : (Nat -> Nat -> Nat) -> Nat -> Nat -> Nat := fun\nextern_lib fake_ext foodecl_name => foodecl_name%\nextern_lib fake_ext <| let y : Nat -> Nat :=\n  id\n    (y 1)", "def spoof : (Nat -> Nat -> Nat) -> Nat -> Nat -> Nat := fun\ntarget fake_tgt foodecl_name => foodecl_name%\ntarget fake_tgt <| let y : Nat -> Nat :=\n  id\n    (y 1)",
+            "section\nopen Lake DSL\nend\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "section\nopen Lake DSL\n  end\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "namespace N.M\nopen Lake DSL\nend N.M\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "open Lake.DSL (packageDeclName)\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "open Lake DSL\nin\ndef x := 1\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "open Lake DSL in def x := 1\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "open Lake\nin\nopen DSL\nin\ndef x := 1\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "section; open Lake DSL; end\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"",
+            "section\nopen Lake DSL\nend\ndef spoof (f : ((String -> String) -> String) -> String) (fake_ext : String) : String :=\n  id <|\nf <| fun extern_lib =>\nextern_lib fake_ext", "open Lake DSL\nin\ndef helper :=\n  lean_lib Evil", "open Lake DSL in\nsection\ndef x := 1\nend\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "open Lake DSL in\nnamespace N\nend N\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"", "open Lake.DSL(packageDeclName)\ndef spoof (target : (String -> String) -> String) : String :=\n  id <|\ntarget <| fun _ =>\ntarget \"123\"",
+        ] {
+            fs::write(&lf, format!("import Lake\n{pre_fc}\nopen Lake DSL\npackage d\nlean_lib A\n"))?;
+            assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).map_or(true, |dep| !dep.output_ownership_known && dep.unsupported.is_some() && dep.extern_libs.is_empty() && dep.custom_targets.is_empty()), "{pre_fc}");
+        }
+        for semi_dt in ["@[default_target]\nextern_lib FirstLib pkg := do let _ := 1; pure (Job.pure (pkg.dir / \"a\"))\nlean_lib A\n", "@[default_target]\ntarget \"123\" : Unit := do let _ := 1; pure ()\nlean_lib A\n"] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\n{semi_dt}"))?;
+            let dep = parse_lakefile_lean(&dir, &lf, false)?;
+            assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && !dep.output_ownership_known && dep.unsupported.is_some() && dep.default_targets.is_empty() && !dep.libs[0].is_default_target && dep.extern_libs.is_empty() && dep.custom_targets.is_empty(), "{semi_dt}: {dep:?}");
+        }
+        for (src, exp) in [("toString `«a»lean_exe HiddenExe", vec!["toString", "lean_exe", "HiddenExe"]), ("id `a...Lean.Name.«anonymous»lean_exe HiddenExe", vec!["id", "Lean.Name", "«anonymous»", "lean_exe", "HiddenExe"]), ("id `a...*future_cmd Foo", vec!["id", "future_cmd", "Foo"]), ("toString ```lean_exe HiddenExe", vec!["toString", "lean_exe", "HiddenExe"]), ("toString 1future_cmd Foo 0b1def Bar 0xdef", vec!["toString", "future_cmd", "Foo", "def", "Bar"])] { assert_eq!(dag::lean_tokens_by_line(src), vec![exp]); }
+        assert!(!dag::has_trailing_op("id \"\" ..") && !dag::has_trailing_op("fun m => ~~~m") && !dag::has_trailing_op("foo~m") && !dag::has_trailing_op("toString `Foo.+") && !dag::has_trailing_op("toString `Foo.*") && !dag::has_trailing_op("a...*") && !dag::has_trailing_op("decl_name%") && !dag::has_trailing_op("(decl_name%") && !dag::has_trailing_op("x := decl_name%") && !dag::has_trailing_op("\"a,\"") && ["a ~m", "1...", "1+", "(fun _ : String => \"\")$", "(\"a\" : System.FilePath)/", "let x:", "forall x,", "f ∘", "(f)∘", "a•", "x⊕", "5%", "foodecl_name%", "Foo.decl_name%", "`decl_name%"].iter().all(|s| dag::has_trailing_op(s)) && ["\"a\" ++do", "x +do", "`Foo++do", "`+Foo++do"].iter().all(|s| dag::has_open_block(s)) && !dag::has_open_block("toString `with") && !dag::has_open_block("toString `do") && !dag::has_open_block("toString `where") && !dag::has_open_block("toString `+do") && !dag::has_open_block("toString `Foo.+") && !dag::has_open_block("x.with") && !dag::has_open_block("x.do") && dag::scan_top_expr("id \"\" ..", false, true) == Some(true));
+        for inc in ["fun", "fun x", "λ x", "forall", "forall x", "∀ x", "exists x", "∃ x", "Σ x", "Σ' x", "forall x,", "| 0", "match x with | 0", "match x with", "try pure () catch e", "let x", "let x:", "let x : Nat", "let x := 1", "dbg_trace \"hi\"", "idbg 1", "assert! true", "debug_assert! true", "dbg_trace \"a\"; assert! true", "do letI x := 1", "do haveI x := 1", "do let_fun x := 1", "do let_delayed x := 1", "do let_tmp x := 1", "do clear% x", "do suffices True from True.intro", "do pure <| dbg_trace \"hi\"", "do return assert! true", "do let x := let a := 1", "do let y := if true then 1", "do letI x := 1; dbg_trace \"hi\"", "do while let some x := some 1", "do while let some x := some 1 do", "by", "by exact", "by apply", "by refine", "suffices True", "suffices True from True.intro", "show Nat", "if true", "if true then 1", "if let some x := some \"\"", "`Foo++do", "foodecl_name%", "\"a\" ++do", "x +do", "1+", "(fun _ : String => \"\")$", "f ∘"] { assert!(!dag::ExprState::from_rhs(inc, 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()), "{inc}"); }
+        for comp in ["if let some x := some \"\" then x else \"\"", "let x := 1; x", "dbg_trace \"a\"; assert! true; 1", "do let x := 1", "do have x := 1", "do dbg_trace \"hi\"", "do assert! true", "do let x := 1; dbg_trace \"hi\"", "do letI x := 1; dbg_trace \"hi\"; pure x", "do let x ← dbg_trace \"hi\"", "do pure <| ← dbg_trace \"hi\"", "do while let some x := some 1 do pure x", "by trivial", "by exact 0", "forall x : Nat, x = x", "forall {α : Type} [Inhabited α] (x : α), x = x", "exists x : Nat, x = x", "Σ x : Type, x", "decl_name%", "(decl_name%)"] { assert!(dag::ExprState::from_rhs(comp, 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()), "{comp}"); }
+        for capped_ok in ["get_config? repo", "println! \"hi\"", "nat_lit 0", "eval_prec max", "eval_prio default", "throwError \"e\"", "throwErrorAt s \"e\"", "by? exact 0", "include_str \"a\"", "trace[Meta.debug] \"hi\"", "Macro.trace[Meta.debug] \"hi\"", "reportIssue! \"hi\"", "json% null", "~~~0"] {
+            assert_eq!(dag::scan_top_expr(capped_ok, false, true), Some(false), "{capped_ok}");
+            if !capped_ok.starts_with("by?") { assert_eq!(dag::scan_top_expr(&format!("{capped_ok} future_cmd (Foo"), false, true), None, "{capped_ok}"); }
+        }
+        for bad_expr in ["toString `«a»lean_exe HiddenExe", "id `a...Lean.Name.«anonymous»lean_exe HiddenExe", "id `a...*future_cmd Foo", "toString ```lean_exe HiddenExe", "id \"\"future_cmd Foo", "id (\"\")future_cmd Foo", "toString ()future_cmd Foo", "toString #[0]future_cmd Foo", "toString 1future_cmd Foo", "1future_zero_cmd", "0x", "1e", "1_future_cmd", "foo~m", "id \"\".."] { assert_eq!(dag::scan_top_expr(bad_expr, false, true), None, "{bad_expr}"); }
+        let assert_bad_lean = |body: &str| -> Result<()> {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{body}"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err(), "root must reject: {body}");
+            if let Ok(dep) = parse_lakefile_lean(&dir, &lf, false) { assert!(!dep.output_ownership_known && dep.unsupported.is_some(), "dep must clear provenance: {body}"); }
+            Ok(())
+        };
+        for bad in [
+            "  future_cmd Foo\npackage d\nlean_lib A\n", "package d\nrequire a from \"deps/a\" future_cmd Foo\nlean_lib A\n", "package d\nrequire a from \"deps/a\"\n  future_cmd Foo\nlean_lib A\n", "package d\nrequire a from git\n  \"https://x\" @ \"main\"\n  future_cmd Foo\nlean_lib A\n", "package d\ntarget gen pkg : System.FilePath := pure (Job.pure pkg.dir)\n  future_cmd Foo\nlean_lib A\n", "package d\ndef h :=\n    1\n  future_cmd Foo\nlean_lib A\n", "package d\ndef h := #[0\n] future_cmd Foo\nlean_lib A\n", "package d\ndef h := \"hi\n\" future_cmd Foo\nlean_lib A\n", "package d\ndef h := 0\n  module_facet mf (m : Module) : Unit := pure (Job.pure ())\nlean_lib A\n", "package d\nfuture_top_cmd Foo\nlean_lib A\n", "open Lake in future_top_cmd Foo\npackage d\nlean_lib A\n", "package d; future_top_cmd Foo\nlean_lib A\n", "package d\nlean_lib A; future_top_cmd Foo\n", "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\nlean_lib A where\n  needs := #[gen]\nfuture_top_cmd Foo\n", "package d\npost_update pkg do\n  { pure () }\n  future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do\n  { pure () }\n  data_type mykind : ULift Nat\nlean_lib A\n", "package d\ntarget gen pkg : System.FilePath := do\n  { pure (Job.pure pkg.dir) }\n  future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do { pure () }\n                   future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do{\n  pure ()\n}\n  future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do { pure () } future_cmd (Foo\n)\nlean_lib A\n", "package d\npost_update pkg do\n  return ()\n    future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do\n  return\n    future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do\n  unreachable!\n    future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do\n  if true then\n      pure ()\n    future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do\n  if true then\n    { pure () }\n    future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do\n  if true then { pure () }\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat :=\n  if true then 1 else 2\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat := 0 future_cmd (Foo\n)\nlean_lib A\n", "package d\npost_update pkg do {\n  pure ()\n  } future_cmd (Foo\n  )\nlean_lib A\n", "package d\ndef h := (1 +\n  2) future_cmd (Foo\n  )\nlean_lib A\n",
+            "package d\ndef h := \"hi\n  \" future_cmd \"bar\n  \"\nlean_lib A\n", "package d\ndef h := #[0\n] future_cmd (Foo\n)\nlean_lib A\n", "package d where\n  moreLeancArgs := #[\n    \"-O2\"\n  ] future_cmd (Foo\n  )\nlean_lib A\n", "package d\nscript s\n  (args) do {\n    pure 0\n  }\n  future_cmd Foo\nlean_lib A\n", "package d\ndef helper\n  : Array String := #[\n    \"-O2\"\n  ]\n  future_target gen : System.FilePath := pure (Job.pure default)\nlean_lib A\n", "package d\ndef helper\n  future_target gen := 1\nlean_lib A\n", "package d\ndef helper\n  : Array String\nlean_lib A\n", "package d\nlean_lib A\ndef helper\n  : Array String\n", "package d\ndef helper : Array String :=\nlean_lib A\n", "package d\nlean_lib A\ndef helper : Array String :=\n", "package d\npost_update pkg do\nlean_lib A\n", "package d\ndef helper : Array String := #[\n  \"-O2\"\nlean_lib A\n", "package d\nlean_lib A\ndef helper : Array String := #[\n  \"-O2\"\n", "package d\ndef helper : Array String := #[\"-O2\"] ++\nlean_lib A\n", "package d\ndef h : IO Unit :=\n  return ()\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : IO Unit :=\n  panic! \"x\"\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : IO Unit :=\n  sorry\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat :=\n  dbg_trace \"hi\"\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat :=\n  idbg 0\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat :=\n  assert! true\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat :=\n  debug_assert! true\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat :=\n  by exact 0\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat := by\n  future_cmd Foo\nlean_lib A\n", "package d\ndef h : Empty -> Nat :=\n  fun x => nomatch x\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Unit -> IO Unit :=\n  fun _ => return ()\n    future_cmd Foo\nlean_lib A\n", "package d where\n  testDriver := \"MathlibTest\"\n    future_cmd Foo\nlean_lib A\n", "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  register_option myOpt : Bool := { defValue := false, descr := \"x\" }\nlean_lib A\n", "package d\nlean_lib A\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  @[default_target]\nlean_lib B\n", "package d\n  @[test_driver]\nlean_lib A\n", "package d\n  @[lint_driver]\nlean_lib A\n", "package d\nlean_lib A @[default_target]\nlean_lib B\n", "package d\ndef f (a : Nat) := a...*seal Nat\nlean_lib A\n", "package d\ndef f (a : Nat) := a...seal Nat\nlean_lib A\n",
+            "package d where\n  description := \"\" ++ toString 1\n    future_cmd Foo\nlean_lib A\n", "package d\nrequire a from \"deps/a\" with\n  NameMap.empty |> id\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : String :=\n  \"a\" |> id\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : String :=\n  id <| \"a\"\n    future_cmd Foo\nlean_lib A\n", "package d where\n  description := if true then toString 1 else toString 2\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : String :=\n  let x := id\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : String -> String :=\n  fun x => id\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : String :=\n  let_fun x := \"a\" in id\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Version :=\n  eval_ver% \"1.0.0\"\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat :=\n  show_term_elab 1\n    future_cmd Foo\nlean_lib A\n", "package d where\n  description := if true then \"\" else \"\" ++ \"\" future_cmd (Foo\n  )\nlean_lib A\n", "package d\ndef h := if true then pure () else do { pure () } future_cmd (Foo\n)\nlean_lib A\n", "package d where\n  description := #[0].size future_cmd (Foo\n  )\nlean_lib A\n", "package d\ndef h := #[0].size.toNat future_cmd (Foo\n)\nlean_lib A\n", "package d where\n  description := toString `«a»lean_exe HiddenExe\nlean_lib A\n", "package d where\n  description := (fun _ : Std.Rco Lean.Name => \"\") <| id `a...Lean.Name.«anonymous»lean_exe HiddenExe\nlean_lib A\n", "package d where\n  description := (fun _ : Std.Rci Lean.Name => \"\") <| id `a...*future_cmd Foo\nlean_lib A\n", "package d where\n  description := toString ```lean_exe HiddenExe\nlean_lib A\n", "package d where\n  description := toString `Cache.+lean_exe HiddenExe\nlean_lib A\n", "package d where\n  description := id \"\"\n/-! doc -/  future_cmd Foo\nlean_lib A\n", "package d where\n  description := id \"\"\n/-- doc -/  future_cmd Foo\nlean_lib A\n", "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  /-! doc -/ future_cmd Foo\nlean_lib A\n", "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  /-! doc -/\nlean_lib A\n", "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  /-- doc -/\nlean_lib A\n",
+            "package d where\n  description := id \"\"\n/-- doc -/\n  future_cmd Foo\nlean_lib A\n", "package d where\n  description := id \"\"\n/-! doc -/\n  future_cmd Foo\nlean_lib A\n", "package d\nlean_lib A\n/-- dangling -/\n", "package d\n@[default_target]\n/-! doc -/\nlean_lib A\n", "package d\ndef x := (\n/-- doc -/\n0\n)\nlean_lib A\n", "package d where\n  releaseRepo? := get_config? repo\n    future_cmd Foo\nlean_lib A\n", "package d where\n  releaseRepo? := get_config? repo future_cmd (Foo\n  )\nlean_lib A\n", "package d\npost_update pkg do\n  println! \"hello\"\n    future_cmd Foo\nlean_lib A\n", "package d\npost_update pkg do\n  println! \"hello\" future_cmd (Foo\n  )\nlean_lib A\n", "package d\ndef h : Nat :=\n  nat_lit 0\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat := nat_lit 0 future_cmd (Foo\n)\nlean_lib A\n", "package d\ndef h : Nat :=\n  eval_prec max\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat := eval_prec max future_cmd (Foo\n)\nlean_lib A\n", "package d\ndef h : Nat :=\n  eval_prio default\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat := eval_prio default future_cmd (Foo\n)\nlean_lib A\n", "package d\ndef h : Lean.MetaM Unit :=\n  throwError \"bad\"\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h (s : Lean.Syntax) : Lean.MetaM Unit :=\n  throwErrorAt s \"bad\" future_cmd (Foo\n  )\nlean_lib A\n", "package d\ndef h : Nat :=\n  by? exact 0\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : String :=\n  include_str \"A.lean\"\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : String := include_str \"A.lean\" future_cmd (Foo\n)\nlean_lib A\n", "package d\ndef h : Lean.MetaM Unit :=\n  trace[Meta.debug] \"hi\"\n    future_cmd Foo\nlean_lib A\n", "package d\ndef h : Lean.Json := json% null future_cmd (Foo\n)\nlean_lib A\n", "package d\ndef h := html% <b>\"x\"</b>\nlean_lib A\n", "package d where\n  description := id \"\"future_cmd Foo\nlean_lib A\n", "package d where\n  description := id (\"\")future_cmd Foo\nlean_lib A\n", "package d where\n  description := toString ()future_cmd Foo\nlean_lib A\n", "package d where\n  description := toString #[0]future_cmd Foo\nlean_lib A\n", "package d where\n  description := id \"\" ..future_cmd Foo\nlean_lib A\n", "package d where\n  description := toString 1future_cmd Foo\nlean_lib A\n", "package d where\n  description := toString 0b1future_cmd Foo\nlean_lib A\n", "package d where\n  description := toString 1.5future_cmd Foo\nlean_lib A\n", "package d\ndef h : Nat := 1future_zero_cmd\nlean_lib A\n",
+            "package d where\n  releaseRepo? := do pure \"x\"\n      future_cmd Foo\nlean_lib A\n", "package d\nrequire «a» from \"deps/a\"\n  with do pure NameMap.empty\n      future_cmd Foo\nlean_lib A\n", "package d\ndef f (x : Nat → Nat) := do pure 1\n      future_cmd Foo\nlean_lib A\n", "package d\n@[default_target] target «gen» pkg : System.FilePath := do pure (Job.pure pkg.dir)\n      future_cmd Foo\nlean_lib A\n", "package d where\n  description := id \"\" ..\n future_cmd Foo\nlean_lib A\n", "package d where\n  description := (fun _ : UInt32 -> UInt32 => \"\") <| fun m => ~~~m\n future_cmd Foo\nlean_lib A\n", "package d\ndef h : UInt32 -> UInt32 :=\n  fun m => ~~~m\n  future_cmd Foo\nlean_lib A\n", "package d where\n  srcDir := \".\"\n description := \"x\"\nlean_lib A\n", "package d where\n  description := \"a\" ++\n \"b\"\nlean_lib A\n", "package d where\n  description := \"a\" ++\n  future_cmd Foo\nlean_lib A\n", "package d where\n  description := ..\nlean_lib A\n", "package d where\n  releaseRepo? := do pure \"x\"\n  /- αααααα -/ future_cmd Foo\nlean_lib A\n", "package d where\n          description := id \"\"\n/- αααα-/future_cmd Foo\nlean_lib A\n", "package d where\n               srcDir := \".\"\n/- αααα -/ description := \"x\"\nlean_lib A\n", "package d\ndef spoof := fun\nlean_lib A\n", "package d\ndef spoof := fun x\nlean_lib A\n", "package d\ndef spoof (x : Nat) := match x with\n  | 0\nlean_lib A\n", "package d\npost_update pkg do\n  try\n    pure ()\n  catch e\nlean_lib A\n", "package d\ndef spoof := let x:\nlean_lib A\n", "package d\ndef spoof : Id String := \"a\" ++do\nlean_lib A\n", "package d\ntarget |> pkg : System.FilePath := do pure (Job.pure pkg.dir)\nlean_lib A\n", "package d\nextern_lib |> pkg := do pure (Job.pure pkg.dir)\nlean_lib A\n", "package d where\n  description := if let some x := some \"\" then x else \"\"\n    future_cmd Foo\nlean_lib A\n", "package d\ndef spoof := dbg_trace \"hi\"\nlean_lib A\n", "package d\ndef spoof := assert! true\nlean_lib A\n", "package d\ndef spoof : Lean.Name := `Foo++do\nlean_lib A\n", "package d\ndef spoof (foodecl_name : Nat) := foodecl_name%\nlean_lib A\n", "package d\npost_update pkg do\n  letI a := 1\nlean_lib A\n", "package d\npost_update pkg do\n  clear% pkg\nlean_lib A\n", "package d\npost_update pkg do\n  suffices True from True.intro\nlean_lib A\n", "package d\npost_update pkg do\n  pure <| dbg_trace \"hi\"\nlean_lib A\n", "package d\npost_update pkg do\n  let x := let a := 1\nlean_lib A\n", "package d\npost_update pkg do\n  let y := if true then 1\n  pure ()\nlean_lib A\n",
+            "package d\ndef spoof := forall\nlean_lib A\n", "package d\ndef spoof := forall x\nlean_lib A\n", "package d\ndef spoof := forall x,\nlean_lib A\n", "package d\ndef spoof := exists x\nlean_lib A\n", "package d\ndef spoof := suffices h : True\n  from True.intro\nlean_lib A\n", "package d where\n  description := do\n    return if true then none else\n      let a : Option String := none\nlean_lib A\n", "package d\npost_update pkg do\n  return show String from\n  dbg_trace \"hi\"\nlean_lib A\n", "package d\npost_update pkg do\n  repeat pure () until\n  dbg_trace \"hi\"\nlean_lib A\n", "package d\npost_update pkg do\n  return match 0 with\n  | 0 => \"\"\n  | _ => dbg_trace \"hi\"\nlean_lib A\n", "package d\ndef spoof : Id String :=\n  let a : Id String := do\n    pure \"\"\nlean_lib A\n", "package d\ndef spoof : Id String :=\n  if true then do\n    pure \"\"\nlean_lib A\n", "package d\ndef spoof : String :=\n  if true then match 0 with\n    | _ => \"\"\nlean_lib A\n", "package d\ndef spoof : Prop :=\n  forall x :\n    let rec T : Type := Prop, U : Type := Prop\n    T\nlean_lib A\n",
+            "package d where\n  description := do\n    let f : Unit -> Option String\n      | () =>\n        let a : Option String := none\nlean_lib A\n", "package d where\n  description := let x :\n    let T : Type := Option String\n    T\nlean_lib A\n", "package d where\n  description := do\n    let x :\n      let T : Type := Option String\nlean_lib A\n", "package d where\n  description := by exact\nlean_lib A\n", "package d where\n  description := by\nlean_lib A\n", "package d\ndef spoof :\n  let _T : Type := Type\nlean_lib A\n", "package d where\n  description := do\n    while let some _x := some 1\nlean_lib A\n", "package d where\n  description := do\n    while let some _x := some 1 do\nlean_lib A\n", "package d where\n  description := match 0 with\n    | 0 => do\n    let _x := 1\n    | _ => \"\"\nlean_lib A\n", "package d\ndef spoof (y : Nat) : Id Unit := match y with\n  | 0 => do\n  let some _x ← pure (some 1)\n  | _ => pure ()\nlean_lib A\n",
+        ] { assert_bad_lean(bad)?; }
+        let (d36_if, d36_else, d36_m) = ("if true then ".repeat(36), " else 0".repeat(36), "match 0 with | _ => ".repeat(36));
+        assert!(dag::ExprState::from_rhs(&format!("{d36_if}1{d36_else}"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && !dag::ExprState::from_rhs(&format!("{d36_if}1{}", " else 0".repeat(35)), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && dag::ExprState::from_rhs(&format!("do {d36_if}pure ()"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && dag::ExprState::from_rhs(&format!("{d36_m}1"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && !dag::ExprState::from_rhs(&format!("{d36_m}match 0 with"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()));
+        fs::write(&lf, "import Lake\npackage d\nlean_lib A\n")?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_ok_and(|d| !d.output_ownership_known && d.unsupported.is_some() && d.libs.is_empty()));
+        for kw_stmt in [
+            "module_facet mf (m : Module) : Unit := pure (Job.pure ())", "package_facet pf (p : Package) : Unit := pure (Job.pure ())", "library_facet lf (l : LeanLib) : Unit := pure (Job.pure ())", "data_type mykind : ULift Nat", "configuration MyCfg where", "coinductive Co : Prop where", "recall a", "recall? a", "with_weak_namespace Ns def z := 1", "unlock_limits", "docs_to_verso a", "deprecated_module", "register_tactic_tag t \"t\"", "tactic_extension t", "recommended_spelling \"a\" for \"b\" in [a]", "register_option myOpt : Bool := { defValue := false, descr := \"x\" }", "register_builtin_option myOpt : Bool := { defValue := false, descr := \"x\" }", "register_linter_set mySet := {}", "register_simp_attr my_simp", "register_label_attr my_lbl", "register_grind_attr my_grind", "register_sym_simp_attr my_sym", "seal Nat.add", "unseal Nat.add", "grind_pattern Nat.add_comm => a + b", "init_grind_norm", "grind_annotated \"2026-01-01\"", "reset_grind_attrs%", "simproc_decl my_sp (_) := fun _ => pure .continue", "dsimproc_decl my_dsp (_) := fun _ => pure .continue", "cbv_simproc_decl my_csp (_) := fun _ => pure .continue", "grind_propagator my_prop ↑And := fun _ => pure ()", "builtin_grind_propagator my_bprop ↑And := fun _ => pure ()", "unif_hint (x : Nat) where |- x =?= x", "register_sym_simp my_ss", "register_sym_dsimp my_sds", "norm_cast_add_elim foo", "register_try?_tactic (priority := 100) trivial", "set_library_suggestions (fun _ _ => pure #[])", "def_eval_config_item cfg_i", "declare_config_elab elabCfg MyCfg", "elab_stx_quot Term.ident", "gen_injective_theorems% Nat", "reprove Nat.add_comm by rfl", "test_extern Nat.add 1 2", "show_panel_widgets [local GoalTypePanel]", "aux_def aux1 : Nat := 1", "ensure_eval_expr_instance Nat", "derive_eval_expr_instance_using_meta_eval Nat", "postprocess_traces (fun _ => pure ())", "store_traces_as my_tr",
+        ] { assert_bad_lean(&format!("package d\n{kw_stmt}\nlean_lib A\n"))?; assert_bad_lean(&format!("package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  {kw_stmt}\nlean_lib A\n"))?; }
+        assert!(parse_lakefile_lean(&dir, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mathlib-0df444a3-lakefile.lean"), false)?.output_ownership_known);
+        fs::write(&tf, "name = \"d\"\nbuildType = \"debug\"\n[[lean_lib]]\nname = \"A\"\n")?;
+        let co = parse_lakefile_toml(&dir, &tf, false)?; assert!(co.output_ownership_known && co.unsupported.is_some());
+        for bad_toml in [
+            "name = \"d\"\nbuildType = \"debug\"\nunknownKey = 1\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nunknownKey = 1\nbuildType = \"debug\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[lean_lib]]\nname = \"A\"\ndefaultFacets = [\"custom_facet\"]\n", "name = \"d\"\ndescription = \"unclosed\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\n\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nkeywords = [\"\"\" \" \"\"\"]\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\nmoreLinkArgs = [\"\"\" \" \"\"\"]\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nkeywords = [''' ' ''']\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\nmoreLinkArgs = [''' ' ''']\n[[lean_lib]]\nname = \"A\"\n",
+        ] { fs::write(&tf, bad_toml)?; assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && !parse_lakefile_toml(&dir, &tf, false).is_ok_and(|p| p.output_ownership_known), "{bad_toml}"); }
+        for closed in ["[\"\"\" \" \"\"\"]", "[''' ' ''']", "\"\"\"\"\"\"", "''''''", "[\"\"\"a\"\"\"\" , '''b'''']"] { assert!(!dag::toml_expr_is_unclosed(closed), "{closed}"); }
+        for unclosed in ["\"\"\" \" ", "''' ' ", "[\"\"\" \" \"\"\",", "\"a\\"] { assert!(dag::toml_expr_is_unclosed(unclosed), "{unclosed}"); }
+        assert_eq!(dag::split_top_level_comma("\"\"\" \" , ] \"\"\", ''' ' , ] ''', \"\"\"\"\"\"")?, vec!["\"\"\" \" , ] \"\"\"", "''' ' , ] '''", "\"\"\"\"\"\""]);
+        assert_eq!((dag::parse_toml_string("\"\"\" \" \"\"\"")?, dag::parse_toml_string("''' ' '''")?, dag::parse_toml_string("\"\"\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"\"")?), (" \" ".into(), " ' ".into(), "".into(), "a\"".into(), "a\"\"".into()));
+        assert!(dag::parse_toml_string("\"\"\"\"\"\"\"\"\"").is_err() && crate::shm_cache::strip_toml_comment("k = [\"\"\" \" # in \"\"\", ''' ' # in '''] # out").trim() == "k = [\"\"\" \" # in \"\"\", ''' ' # in ''']");
+        let mut tq = 0u8; assert_eq!(crate::shm_cache::strip_toml_comment_state("d = \"\"\" # s1", &mut tq), "d = \"\"\" # s1");
+        assert_eq!((tq, crate::shm_cache::strip_toml_comment_state("# \"\"\" # out", &mut tq)), (2, "# \"\"\" ")); assert_eq!(tq, 0); fs::remove_dir_all(dir)?; Ok(())
+    }
+    #[test]
+    fn provenance_b2_b3_b4_and_defaults() -> Result<()> {
+        let dir = make_temp_test_dir("prov_b234");
+        fs::write(dir.join("A.lean"), "def a := 1\n")?; fs::write(dir.join("inp.txt"), "ok\n")?;
+        let (lf, tf) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"));
+        for unnamed in ["package where\n  srcDir := \".\"\nlean_lib A\n", "package d\nlean_lib where\n  roots := #[`A]\n", "package d\nlean_exe where\n  root := `A\n", "package d\ninput_file where\n  path := \"inp.txt\"\nlean_lib A\n", "package \"''\" where\nlean_lib A\n", "package d\nlean_lib \"''\" where\n  roots := #[`A]\n", "package d\nlean_exe \"''\" where\n  root := `A\n", "lean_lib A\n", "package d1\npackage d2\nlean_lib A\n"] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{unnamed}"))?;
+            for is_root in [true, false] { if let Ok(p) = parse_lakefile_lean(&dir, &lf, is_root) { assert!(!p.output_ownership_known && p.name != "where" && p.libs.iter().all(|l| l.name != "where") && p.exes.iter().all(|e| e.name != "where"), "{unnamed}"); } }
+        }
+        for bad_where in ["package where where\nlean_lib A\n", "package d\nlean_exe where where\n", "package d\nextern_lib where pkg := do\n  pure ()\n", "package d\ntarget where pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n"] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{bad_where}"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && !parse_lakefile_lean(&dir, &lf, false).is_ok_and(|p| p.output_ownership_known), "{bad_where}");
+        }
+        for bad_toml_name in ["[[lean_lib]]\nname = \"A\"\n", "name = \"\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[lean_lib]]\nroots = [\"A\"]\n", "name = \"d\"\n[[lean_exe]]\nroot = \"A\"\n", "name = \"d\"\n[[lean_exe]]\nname = \"''\"\nroot = \"A\"\n", "name = \"d\"\n[[extern_lib]]\n"] {
+            fs::write(&tf, bad_toml_name)?; for is_root in [true, false] { if let Ok(p) = parse_lakefile_toml(&dir, &tf, is_root) { assert!(!p.output_ownership_known, "{bad_toml_name}"); } }
+        }
+        fs::write(&tf, "name = \"d\"\n[[require]]\nname = \"r1\"\nscope = \"sc\"\nversion = \"git#main\"\ngit = { url = \"https://x\", subDir = \"s\" }\nrev = \"main\"\noptions = { k = \"v\", \"a.b\" = \"1\" }\n[[require]]\nname = \"r2\"\nsource = { type = \"path\", dir = \"p\", copy = false }\noptions.extra = \"1\"\n[[lean_lib]]\nname = \"A\"\n")?;
+        let ok_req = parse_lakefile_toml(&dir, &tf, true)?;
+        assert!(ok_req.output_ownership_known && ok_req.unsupported.is_none());
+        for bad_req in [
+            "name = \"d\"\n[[require]]\nname = \"r\"\nbogus = 1\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[require]]\nname = \"r\"\ngit = { url = \"https://x\", bogus = \"1\" }\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[require]]\nname = \"r\"\nsource = { type = \"path\", dir = \"p\", bogus = \"1\" }\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[require]]\nname = \"r\"\nsource.bogus = \"1\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[require]]\nname = \"r\"\noptions = \"not_table\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[require]]\nname = \"r\"\noptions.a.b = \"1\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[require]]\nname = \"r\"\noptions = { a.b = \"1\" }\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[require]]\nname = \"r\"\noptions = { a = 1 }\n[[lean_lib]]\nname = \"A\"\n",
+        ] {
+            fs::write(&tf, bad_req)?; let dep = parse_lakefile_toml(&dir, &tf, false)?;
+            assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && !dep.output_ownership_known && dep.unsupported.is_some(), "{bad_req}");
+        }
+        assert!(matches!(classify_lake_field(LakeScope::Lib, "libName", "\"x\""), LakeField::Unknown));
+        fs::write(&tf, "name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"custom_a\"\n")?;
+        let p_ln = parse_lakefile_toml(&dir, &tf, true)?;
+        assert!(p_ln.output_ownership_known && p_ln.libs[0].lib_name.as_deref() == Some("custom_a") && p_ln.libs[0].link_unsupported.is_some() && p_ln.config_digest != ok_req.config_digest);
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"custom_a\"\n")?;
+        let p_lean_ln = parse_lakefile_lean(&dir, &lf, true)?;
+        assert!(p_lean_ln.output_ownership_known && p_lean_ln.libs[0].lib_name.as_deref() == Some("custom_a") && p_lean_ln.libs[0].link_unsupported.is_some());
+        for bad_ln in ["/lean/../../../../../victim", "../victim", "a\\..\\victim", "sub/lib", "."] {
+            let esc = bad_ln.replace('\\', "\\\\");
+            fs::write(&tf, format!("name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"{esc}\"\n"))?; assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && parse_lakefile_toml(&dir, &tf, false).is_err(), "{bad_ln}");
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"{esc}\"\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{bad_ln}");
+        }
+        for expr_ln in ["helper", "\"a\" ++ \"b\""] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := {expr_ln}\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{expr_ln}");
+        }
+        fs::write(&tf, "name = \"d\"\n[[lean_lib]]\nname = \"A\"\n")?; fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A\n")?;
+        assert!(!dag::parse_lakefile_toml_without_disk_inputs(&dir, &tf, true)?.output_ownership_known && !dag::parse_lakefile_lean_without_disk_inputs(&dir, &lf, true)?.output_ownership_known);
+        let mut pj = serde_json::to_value(&p_ln)?; pj["output_ownership_known"] = serde_json::json!(true);
+        let ij = serde_json::json!({"name":"i","path":"inp.txt","is_dir":false,"extension":null,"text":false,"blake3":"","lake_hash":"","materialized_output":true});
+        assert!(!serde_json::from_value::<PackageConfig>(pj)?.output_ownership_known && !serde_json::from_value::<InputTargetConfig>(ij)?.materialized_output);
+        fs::remove_dir_all(dir)?; Ok(())
+    }
+    #[test]
+    fn provenance_neon_open_in_pending_hdr_scope_header_and_attr_in() -> Result<()> {
+        let dir = make_temp_test_dir("prov_neon");
+        fs::write(dir.join("A.lean"), "def a := 1\n")?; fs::write(dir.join("foo-bar"), "x\n")?;
+        let lf = dir.join("lakefile.lean");
+        let parse = |src: &str, root: bool| { fs::write(&lf, format!("import Lake\n{src}")).map_err(anyhow::Error::from).and_then(|_| parse_lakefile_lean(&dir, &lf, root)) };
+        let fail_closed = |src: &str| parse(src, true).is_err() && !parse(src, false).is_ok_and(|p| p.output_ownership_known);
+        let (ab, c) = ("target «A.B» pkg := do\n  pure (Job.pure ())\n", "target C pkg := do\n  pure (Job.pure ())\n");
+        // (a)/(b): single-line `open ... in <decl>` / `in <decl>` (incl. the literal Neon spellings) fail closed.
+        for bad in ["open Lake DSL in package \"Tree.Ring\"\nopen Lake DSL in @[default_target] input_file \"foo-bar\"\n".to_string(), "open Lake DSL in package d\nopen Lake DSL in input_file \"foo-bar\"\n".to_string(),
+            format!("open Lake DSL\n@[default_target]\n{ab}open Lake in @[default_target] {c}"), format!("open Lake DSL\npackage d\n@[default_target]\n{ab}open Lake in {c}"),
+            format!("open Lake DSL\npackage d\nopen Lake\nin {c}"), format!("open Lake DSL\npackage d\n@[default_target]\nopen Lake in {c}")] {
+            assert!(fail_closed(&bad), "{bad}");
+        }
+        // (b) multi-line `open Lake in` after a cross-line `@[default_target]` keeps both default targets.
+        for (first, want) in [("AB", "AB"), ("«A.B»", "«A.B»")] {
+            let hdr = format!("open Lake DSL\npackage d\n@[default_target]\ntarget {first} pkg := do\n  pure (Job.pure ())\n");
+            let src = format!("{hdr}open Lake in\n@[default_target]\n{c}");
+            if parse(&hdr, true).is_err() { assert!(fail_closed(&src), "{src}"); continue; } // guillemet target names need c-quotefull
+            let pb = parse(&src, true)?; eprintln!("NEON(b) default_targets={:?}", pb.default_targets);
+            assert!(pb.output_ownership_known && pb.default_targets == [want, "C"], "{src}");
+        }
+        // (c) `open ... in` / `open ...\nin` inside `namespace N` / `section S` pops cleanly and keeps the enclosing `open Lake DSL`.
+        for (scope, end) in [("namespace N", "end N"), ("section S", "end S")] { for open_in in ["open Lake in", "open Lake\nin"] {
+            let src_c = format!("open Lake DSL\n{scope}\n{open_in}\ndef x := 1\n{end}\npackage d\nlean_lib A\n");
+            let pc = parse(&src_c, false)?; assert!(parse(&src_c, true).is_err() && pc.libs.iter().any(|l| l.name == "A"), "(c) {src_c}");
+        } }
+        // (d) `@[default_target]\nin` is a syntax error: fail closed.
+        assert!(fail_closed("open Lake DSL\n@[default_target]\nin\nlean_lib A\n"));
+        fs::remove_dir_all(dir)?; Ok(())
+    }
+    #[test]
+    fn provenance_recipe_materialization_tags_only_recipe_outputs() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("prov_recipes");
+        fs::create_dir_all(dir.join(".lake/build/lib"))?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?; fs::write(dir.join("A.lean"), "def a : Nat := 1\n")?;
+        fs::write(dir.join("payload"), "seed")?; fs::write(dir.join("native.a"), "!<arch>\n")?; fs::write(dir.join(".lake/build/lib/libnative.a"), "!<arch>\ndeclared")?;
+        fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\nopen System (FilePath)\npackage hybrid\ninput_file declared_alias where\n  path := \".lake/build/lib/libnative.a\"\ntarget generated pkg : FilePath := do\n  inputTextFile (pkg.dir / \"payload\")\nextern_lib libnative pkg := do\n  inputTextFile (pkg.dir / \"native.a\")\nlean_lib A\n")?;
+        let canon = dir.canonicalize()?; assert!(resolve_project_config_with_trust(&canon, true).is_err());
+        let pre = parse_lakefile_lean(&canon, &canon.join("lakefile.lean"), true)?; assert!(pre.output_ownership_known && pre.inputs.iter().all(|i| !i.materialized_output));
+        let trusted = resolve_project_config(&canon)?; assert!(trusted.root_pkg.output_ownership_known && trusted.root_pkg.pre_recipe_config_digest != trusted.root_pkg.config_digest);
+        let by_name: HashMap<_, _> = trusted.root_pkg.inputs.iter().map(|i| (i.name.as_str(), i.materialized_output)).collect();
+        assert_eq!((by_name.get("declared_alias"), by_name.get("generated"), by_name.get("libnative")), (Some(&false), Some(&true), Some(&true))); fs::remove_dir_all(dir)?; Ok(())
     }
 
     /// `export --cone` expands dependency packages like an untrusted build, but must still export
@@ -13158,6 +13526,111 @@ roots = ["Fast"]
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn default_source_dir_keeps_package_digest_spelling() -> Result<()> {
+        let dir = make_temp_test_dir("default_src_dir");
+        for (file, raw) in [
+            ("lakefile.toml", "name = \"demo\"\n"),
+            ("lakefile.lean", "import Lake\nopen Lake DSL\npackage demo\n"),
+        ] {
+            let path = dir.join(file);
+            fs::write(&path, raw)?;
+            let mut pkg = resolve_package_config(&dir, true)?;
+            assert_eq!(pkg.src_dir.as_os_str(), "");
+            assert_eq!(pkg.build_dir.as_os_str(), ".lake/build");
+            let hash = blake3::hash(raw.as_bytes()).to_hex();
+            pkg.src_dir = ".".into();
+            assert_eq!(pkg.config_digest, compute_package_config_digest(&pkg, &hash));
+            pkg.src_dir = "src".into();
+            assert_ne!(pkg.config_digest, compute_package_config_digest(&pkg, &hash));
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn dotted_module_ir_uses_safe_relative_artifact_names() -> Result<()> {
+        let dir = make_temp_test_dir("dotted_module_ir");
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\nbuildDir = \"vendor\"\nirDir = \".\"\n")?;
+        let pkg = resolve_package_config(&dir, true)?;
+        let c = pkg.build_root().join(&pkg.ir_dir).join("Dep/Sub.c");
+        let rel = c.strip_prefix(&dir)?.to_str().unwrap();
+        assert_eq!(rel, "vendor/Dep/Sub.c");
+        assert!(crate::materialize_plan::is_safe_rel_path(rel));
+        assert!(!crate::materialize_plan::is_safe_rel_path("vendor/./Dep/Sub.c"));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn lake_directories_are_normalized_after_validation() -> Result<()> {
+        for field in ["binDir", "srcDir", "buildDir", "irDir", "leanLibDir", "nativeLibDir"] {
+            for (raw, expected) in [
+                ("", ""), (".", ""), ("././", ""), ("./a//./b/.", "a/b"),
+                (".lake/./build", ".lake/build"), ("a.b/..data", "a.b/..data"),
+            ] {
+                let expected = if field == "buildDir" && expected.is_empty() {
+                    "."
+                } else {
+                    expected
+                };
+                assert_eq!(lake_rel_path(field, raw)?.as_os_str(), expected, "{field}={raw}");
+            }
+            assert!(lake_rel_path(field, "./a/../b").is_err());
+        }
+        let dir = make_temp_test_dir("normalized_lake_dirs");
+        for (file, config) in [
+            ("lakefile.toml", r#"name = "demo"
+buildDir = "./out/."
+binDir = "."
+[leanOptions]
+autoImplicit = false
+maxRecDepth = 512
+weak.linter.fixture = "./keep//./this"
+[[lean_lib]]
+name = "Tiny"
+srcDir = "./pkg/"
+[[lean_exe]]
+name = "tool"
+srcDir = "./app/."
+"#),
+            ("lakefile.lean", r#"import Lake
+open Lake DSL
+package demo where
+  buildDir := "./out/."
+  binDir := "."
+  leanOptions := #[⟨`autoImplicit, .ofBool false⟩, ⟨`maxRecDepth, .ofNat 512⟩, ⟨`weak.linter.fixture, .ofString "./keep//./this"⟩]
+lean_lib Tiny where
+  srcDir := "./pkg/"
+lean_exe tool where
+  srcDir := "./app/."
+"#),
+        ] {
+            let path = dir.join(file);
+            fs::write(&path, config)?;
+            let pkg = resolve_package_config(&dir, true)?;
+            assert!(pkg.src_dir.as_os_str().is_empty());
+            assert_eq!(pkg.libs[0].src_dir.as_ref().unwrap().as_os_str(), "pkg");
+            assert_eq!(pkg.exes[0].src_dir.as_ref().unwrap().as_os_str(), "app");
+            assert_eq!(pkg.exe_binary_path(&pkg.exes[0]).as_os_str(), dir.join("out/tool").as_os_str());
+            for (key, value) in [
+                ("autoImplicit", LeanOptionValue::Bool(false)),
+                ("maxRecDepth", LeanOptionValue::Nat(512)),
+                ("weak.linter.fixture", LeanOptionValue::Str("./keep//./this".into())),
+            ] {
+                assert_eq!(pkg.lean_options.get(&LeanName::from_str_to_name(key)?), Some(&value));
+            }
+            let mut dot = pkg;
+            dot.build_dir = lake_rel_path("buildDir", "././")?;
+            assert_eq!(dot.build_root().as_os_str(), dir.as_os_str());
+            assert_eq!(dot.exe_binary_path(&dot.exes[0]).as_os_str(), dir.join("tool").as_os_str());
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_lakefile_and_manifest_path_fields_reject_escapes() {
         // P0-5: `irDir = "/abs"` (or `..`) in any package used to send `.c` writes and stale
         // deletes anywhere on the host.
@@ -13167,6 +13640,7 @@ roots = ["Fast"]
         for (field, lean_block) in [
             ("srcDir", "package p where\n  srcDir := {v}\n"),
             ("buildDir", "package p where\n  buildDir := {v}\n"),
+            ("binDir", "package p where\n  binDir := {v}\n"),
             ("leanLibDir", "package p where\n  leanLibDir := {v}\n"),
             ("irDir", "package p where\n  irDir := {v}\n"),
             ("packagesDir", "package p where\n  packagesDir := {v}\n"),
@@ -15932,7 +16406,8 @@ root = "Main"
         .unwrap_err();
         let missing_check_msg = format!("{missing_src_check:#}");
         assert!(
-            missing_check_msg.contains("no resolvable `.lean` source"),
+            missing_check_msg.contains("no resolvable `.lean` source")
+                || missing_check_msg.contains("unidentified or shadowed prebuilt module Dep.Weak"),
             "check must reject package `.olean` without `.lean` source: {missing_check_msg}"
         );
         let missing_src_pr = crate::pr_verify::run_pr_verify_command(
@@ -15953,7 +16428,8 @@ root = "Main"
         .unwrap_err();
         let missing_pr_msg = format!("{missing_src_pr:#}");
         assert!(
-            missing_pr_msg.contains("no resolvable `.lean` source"),
+            missing_pr_msg.contains("no resolvable `.lean` source")
+                || missing_pr_msg.contains("unidentified or shadowed prebuilt module Dep.Weak"),
             "pr-verify must reject package `.olean` without `.lean` source: {missing_pr_msg}"
         );
         assert!(!receipt_path.exists());
@@ -17012,6 +17488,12 @@ root = "Main"
             std::env::set_var(key, val);
             Self { key, prev }
         }
+
+        fn unset(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
     }
 
     impl Drop for ScopedEnvVar {
@@ -17249,6 +17731,8 @@ root = "Main"
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -17454,6 +17938,8 @@ root = "Main"
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -19517,6 +20003,189 @@ globs = ["Down.+"]
     }
 
     #[test]
+    fn test_fast_local_manifest_and_non_waived_test_module_exclusion() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_manifest");
+        let project = dir.join("proj");
+        fs::create_dir_all(project.join("Chain"))?;
+        fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            project.join("lakefile.toml"),
+            "name = \"chain\"\n[[lean_lib]]\nname = \"Chain\"\n",
+        )?;
+        let fixture = project.join("Chain/Fixture.lean");
+        let source = "theorem fixture : True := trivial\n";
+        fs::write(&fixture, source)?;
+        fs::write(project.join("Chain/Mid.lean"), "import Chain.Fixture\n")?;
+        fs::write(project.join("Chain/Top.lean"), "import Chain.Mid\n")?;
+        let targets = ["Chain.Top".to_string()];
+        let build = |store: &mut TurboStore| {
+            build_project_modules_native_with_audit(
+                store,
+                &project,
+                &targets,
+                "local_unaudited",
+                1,
+                false,
+                true,
+                None,
+                false,
+            )
+        };
+        let manifest = project.join(".lake/build/.turbo_verified_sources.json");
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        assert!(!manifest.exists());
+        fs::remove_dir_all(project.join(".lake/build"))?;
+        assert_eq!(build(&mut store)?.modules_cached, 3);
+        assert!(!manifest.exists());
+        for (untrusted, audit) in [(false, true), (true, false)] {
+            let err = build_project_modules_native_with_audit(
+                &mut store,
+                &project,
+                &targets,
+                "local_unaudited",
+                1,
+                untrusted,
+                true,
+                None,
+                audit,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("local_unaudited"));
+        }
+        let mut empty = TurboStore::open(Some(&dir.join("empty")))?;
+        assert_eq!(build(&mut empty)?.modules_up_to_date_reused, 3);
+        assert!(!manifest.exists());
+
+        let _policy = ScopedEnvVar::set(crate::splitter::HYGIENE_TEST_MODULES_ENV, "Chain.Fixture");
+        let config = resolve_project_config(&project)?;
+        assert!(!crate::splitter::audit_hygiene(source).waived_as_test_module("Chain.Fixture"));
+        let dag = build_module_dag(&config, &targets)?;
+        assert!(compute_cache_exclusions(&config, &dag, true).is_empty());
+        assert_eq!(
+            compute_cache_exclusions(&config, &dag, false),
+            HashSet::from([
+                "Chain.Fixture".into(),
+                "Chain.Mid".into(),
+                "Chain.Top".into()
+            ])
+        );
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        assert_eq!(build(&mut store)?.modules_compiled, 3);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_fast_local_incremental_cache_eligibility_preserves_audited_fail_closed() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let dir = make_temp_test_dir("fast_local_cache_elig");
+        let proj_dir = dir.join("proj");
+        fs::create_dir_all(proj_dir.join("Elig"))?;
+        fs::write(
+            proj_dir.join("lean-toolchain"),
+            "leanprover/lean4:v4.36.0\n",
+        )?;
+        fs::write(
+            proj_dir.join("lakefile.toml"),
+            "name = \"elig\"\ndefaultTargets = [\"Elig\"]\n[[lean_lib]]\nname = \"Elig\"\nglobs = [\"Elig.+\"]\n",
+        )?;
+        fs::write(
+            proj_dir.join("Elig/A.lean"),
+            "def f (s : IO.FS.Stream) : IO Unit := s.flush\ninitialize ref : IO.Ref Nat ← IO.mkRef 0\n#eval (1 + 1)\ndef valA : Nat := 42\n",
+        )?;
+        fs::write(
+            proj_dir.join("Elig/B.lean"),
+            "import Elig.A\ntheorem thmB : valA = 42 := rfl\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let build = |s: &mut TurboStore, targets: &[String], audit: bool| {
+            let td = if audit { "trusted" } else { "local_unaudited" };
+            build_project_modules_native_with_audit(
+                s, &proj_dir, targets, td, 1, false, true, None, audit,
+            )
+        };
+        let count_trusted_units = |s: &TurboStore| -> i64 {
+            s.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted' AND kind = 'module_unit'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("count query")
+        };
+
+        let rep1 = build(&mut store, &[], false)?;
+        assert_eq!(rep1.modules_compiled, 2, "{rep1:?}");
+        assert_eq!(count_trusted_units(&store), 0);
+        assert!(!proj_dir
+            .join(".lake/build/.turbo_verified_sources.json")
+            .is_file());
+
+        let rep2 = build(&mut store, &[], false)?;
+        assert_eq!(
+            (rep2.modules_compiled, rep2.modules_cached),
+            (2, 0),
+            "{rep2:?}"
+        );
+
+        fs::remove_dir_all(proj_dir.join(".lake/build"))?;
+        let rep3 = build(&mut store, &[], false)?;
+        assert_eq!(
+            (rep3.modules_compiled, rep3.modules_cached),
+            (2, 0),
+            "{rep3:?}"
+        );
+
+        let mut empty_store = TurboStore::open(Some(&dir.join("empty_store")))?;
+        let rep4 = build(&mut empty_store, &[], false)?;
+        assert_eq!(
+            (rep4.modules_compiled, rep4.modules_up_to_date_reused),
+            (2, 0),
+            "{rep4:?}"
+        );
+
+        let rep5 = build(&mut store, &[], true)?;
+        assert_eq!(
+            (
+                rep5.modules_compiled,
+                rep5.modules_cached,
+                rep5.modules_up_to_date_reused
+            ),
+            (2, 0, 0),
+            "{rep5:?}"
+        );
+        assert_eq!(count_trusted_units(&store), 0);
+
+        fs::write(proj_dir.join("data.txt"), "hello")?;
+        fs::write(
+            proj_dir.join("Elig/Inc.lean"),
+            "def s : String := include_str \"../data.txt\"\n",
+        )?;
+        let inc_t = vec!["Elig.Inc".to_string()];
+        assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
+        assert_eq!(build(&mut store, &inc_t, false)?.modules_compiled, 1);
+
+        fs::write(
+            proj_dir.join("Elig/Env.lean"),
+            "import Lean\nelab \"envValue\" : term => do return Lean.mkStrLit ((← IO.getEnv \"ELIG_TEST_INPUT\").getD \"missing\")\ndef payload : String := envValue\n",
+        )?;
+        let env_target = ["Elig.Env".to_string()];
+        let artifact = proj_dir.join(".lake/build/lib/lean/Elig/Env.olean");
+        let _first = ScopedEnvVar::set("ELIG_TEST_INPUT", "first");
+        assert_eq!(build(&mut store, &env_target, false)?.modules_compiled, 1);
+        let before = fs::read(&artifact)?;
+        let _second = ScopedEnvVar::set("ELIG_TEST_INPUT", "other");
+        assert_eq!(build(&mut store, &env_target, false)?.modules_compiled, 1);
+        assert!(before != fs::read(artifact)?);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn test_hygiene_negative_control_modules_build_uncached_without_stamps_or_leakage() -> Result<()>
     {
         let _guard = native_build_env_guard();
@@ -19721,7 +20390,7 @@ globs = ["Down.+"]
         // then emit `:c` so `.lake/build/ir/App/SpecMod.c` (+ `.c.hash`) exist on disk, then
         // materialize the cached no-`:c` outputs back into the worktree and verify directory `check`.
         let (staged_no_c, staged_reg_blobs) =
-            crate::lake_build::stage_lake_build_outputs(&store, &proj)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &proj, Some(&cfg), None, None, true, None)?;
         store.publish_ingested_worktree_action(
             None,
             "test_no_c_action_key",
@@ -22648,6 +23317,8 @@ end Fixture
         /// The two `.olean`s and their companions present after the build.
         artifacts: Vec<PathBuf>,
         sources: [PathBuf; 2],
+        /// A file beside the packages that no walk and no prefetch reads (see [`plant_memo_marker`]).
+        marker: PathBuf,
     }
 
     /// Wait out the stat trust window, so the memos may store what was written before (a prefetch
@@ -22657,37 +23328,119 @@ end Fixture
         std::thread::sleep(std::time::Duration::from_nanos(ns));
     }
 
-    /// Build [`IMPORT_PREFETCH_FIXTURE`] in `dir` with Lake, aged; `None` (said on stderr) without Lake.
+    /// [`IMPORT_PREFETCH_FIXTURE`] built with Lake once per test process, for each test to copy.
+    enum PrefetchTemplate {
+        Built(PathBuf),
+        /// No `lake` runs in the fixture's `app/`, for this reason.
+        NoLake(String),
+        Failed(String),
+    }
+
+    /// Left in place for the life of the test process.
+    static IMPORT_PREFETCH_TEMPLATE: std::sync::OnceLock<PrefetchTemplate> = std::sync::OnceLock::new();
+
+    fn build_import_prefetch_template() -> PrefetchTemplate {
+        let dir = make_temp_test_dir("import_prefetch_template");
+        let built = (|| -> Result<Option<String>> {
+            for (rel, body) in IMPORT_PREFETCH_FIXTURE {
+                let path = dir.join(rel);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, body)?;
+            }
+            // From `app/`, so that elan resolves the fixture's own `lean-toolchain`, not whatever
+            // the test process's directory or the default toolchain would select.
+            match Command::new("lake").arg("--version").current_dir(dir.join("app")).output() {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Ok(Some(format!("`lake --version` failed ({}): {}", out.status, stderr.trim())));
+                }
+                Err(e) => return Ok(Some(format!("no `lake` on PATH ({e})"))),
+            }
+            let out = Command::new("lake")
+                .args(["build", "App"])
+                .env("LEAN_NUM_THREADS", "2")
+                .current_dir(dir.join("app"))
+                .output()?;
+            anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
+            Ok(None)
+        })();
+        if !matches!(built, Ok(None)) {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        match built {
+            Ok(None) => PrefetchTemplate::Built(dir),
+            Ok(Some(why)) => PrefetchTemplate::NoLake(why),
+            Err(e) => PrefetchTemplate::Failed(format!("{e:#}")),
+        }
+    }
+
+    /// Whether an import prefetch test that cannot run fails instead of skipping: on GitHub runners
+    /// (`GITHUB_ACTIONS=true`; every job here that runs the Rust tests installs the Lean toolchain
+    /// first), and anywhere with `TURBO_LEAN_REQUIRE_LAKE_TESTS=1`. A bare `CI` is set by many
+    /// systems, and other tests change it while they run.
+    fn lake_tests_required() -> bool {
+        let is = |key: &str, value: &str| std::env::var_os(key).is_some_and(|v| v.to_str() == Some(value));
+        is("TURBO_LEAN_REQUIRE_LAKE_TESTS", "1") || is("GITHUB_ACTIONS", "true")
+    }
+
+    /// A copy of the built [`IMPORT_PREFETCH_FIXTURE`] in `dir`, aged. Without a `lake` that runs in
+    /// the fixture's `app/` it is `None` (said on stderr), or an error where
+    /// [`lake_tests_required`], so that no prefetch test passes there without having run.
     fn import_prefetch_fixture(dir: &Path) -> Result<Option<PrefetchFixture>> {
-        if !Command::new("lake").arg("--version").output().is_ok_and(|o| o.status.success()) {
-            eprintln!("skipping {}: no `lake` on PATH", dir.display());
-            return Ok(None);
+        let template = match IMPORT_PREFETCH_TEMPLATE.get_or_init(build_import_prefetch_template) {
+            PrefetchTemplate::Built(template) => template,
+            PrefetchTemplate::NoLake(why) => {
+                anyhow::ensure!(!lake_tests_required(), "the import prefetch tests need `lake` here: {why}");
+                eprintln!("skipping {}: {why}", dir.display());
+                return Ok(None);
+            }
+            PrefetchTemplate::Failed(e) => anyhow::bail!("{e}"),
+        };
+        // `cp -a` keeps each file's mtime as Lake left it, which the walks compare. The `.trace`
+        // files name the template's sources, but only their hashes are read.
+        for part in ["app", "dep"] {
+            let out = Command::new("cp").arg("-a").arg(template.join(part)).arg(dir.join(part)).output()?;
+            anyhow::ensure!(out.status.success(), "cp -a {part}: {}", String::from_utf8_lossy(&out.stderr));
         }
-        for (rel, body) in IMPORT_PREFETCH_FIXTURE {
-            let path = dir.join(rel);
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, body)?;
-        }
-        let out = Command::new("lake")
-            .args(["build", "App"])
-            .env("LEAN_NUM_THREADS", "2")
-            .current_dir(dir.join("app"))
-            .output()?;
-        anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
+        fs::write(dir.join("memo-marker"), "marker\n")?;
+        age_past_stat_trust_window();
+        prefetch_fixture_at(dir).map(Some)
+    }
+
+    /// The [`PrefetchFixture`] already built in `dir`.
+    fn prefetch_fixture_at(dir: &Path) -> Result<PrefetchFixture> {
         let (app, dep) = (fs::canonicalize(dir.join("app"))?, fs::canonicalize(dir.join("dep"))?);
         let artifacts = [app.join(".lake/build/lib/lean/App/Base.olean"), dep.join(".lake/build/lib/lean/Dep/Leaf.olean")]
             .iter()
             .flat_map(|o| olean_artifact_paths(o).map(|(_, p)| p))
             .filter(|p| p.is_file())
             .collect();
-        age_past_stat_trust_window();
-        Ok(Some(PrefetchFixture {
+        Ok(PrefetchFixture {
             targets: [app.join("App/Top.lean")],
             sources: [app.join("App/Base.lean"), dep.join("Dep/Leaf.lean")],
+            marker: fs::canonicalize(dir)?.join("memo-marker"),
             artifacts,
             app,
             dep,
-        }))
+        })
+    }
+
+    /// Put an entry for the fixture's marker file in the process memo. A reset (another test
+    /// thread's included) clears the memos and the entry with them, while the walks only advance the
+    /// memo window, which a lookup of an aged file outlives: so [`memos_kept`] tells afterwards
+    /// whether the prefetch's entries were still there for the walks.
+    fn plant_memo_marker(fx: &PrefetchFixture) -> Result<()> {
+        let window = current_memo_window();
+        hash_single_artifact_file_cached(&fx.marker, false, false)?;
+        // A reset meanwhile also moves the window, which the caller's `in_one_window` retries.
+        anyhow::ensure!(memos_kept(fx) || current_memo_window() != window, "the memo marker was not stored");
+        Ok(())
+    }
+
+    fn memos_kept(fx: &PrefetchFixture) -> bool {
+        let hit = |sig| lookup_cached_artifact_file_hash(&fx.marker, sig, false, false);
+        path_regular_stat_sig_nofollow(&fx.marker).and_then(hit).is_some()
     }
 
     /// Reach the fixture's dependency through `app/.lake/packages/dep`, a link to `dep`, the way a
@@ -22791,9 +23544,11 @@ end Fixture
     /// The prefetch decides nothing. On a passing fixture and on fixtures that fail closed (a
     /// corrupt dependency `.trace`, a corrupt `.olean` header, a corrupt or missing dependency
     /// `.ilean`, an edited dependency source), both walks of `prepare_check_imports` return the same counts and
-    /// errors with it (on worker threads) and without it (`TURBO_LEAN_JOBS=1`) and leave the same
-    /// cone rows, and every memo entry it stored describes the bytes on disk. Each side has its own
-    /// store and shm staging directory.
+    /// errors with it (on worker threads) and without it (the refresh's `--jobs 1`) and leave the
+    /// same cone rows, and every memo entry it stored describes the bytes on disk. Each side has its
+    /// own store and shm staging directory, and the two take turns running first on the shared
+    /// tree. `TURBO_LEAN_JOBS` sizes other pools too (the replay and audit workers), so it is `1` on
+    /// both sides, and the prefetch is the only difference.
     #[test]
     fn import_prefetch_leaves_import_refresh_and_replay_outcomes_unchanged() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -22805,22 +23560,40 @@ end Fixture
         let Some(fx) = import_prefetch_fixture(&dir)? else {
             return Ok(());
         };
-        let mut sides = Vec::new();
-        for side in ["off", "on"] {
-            let store = TurboStore::open(Some(&dir.join(format!("store_{side}"))))?;
-            sides.push((store, dir.join(format!("shm_{side}"))));
+        // Only on a local filesystem does an entry outlive its memo window; elsewhere the walks,
+        // which advance the window, never run on the prefetch's entries.
+        if !crate::shm_cache::path_is_on_local_fs(&fx.app) {
+            anyhow::ensure!(!lake_tests_required(), "`{}` is not on a local filesystem", fx.app.display());
+            eprintln!("skipping {}: not on a local filesystem", dir.display());
+            return Ok(());
         }
+        // Each side's store and shm staging directory, of generation `n`: a pair on fresh stores
+        // that runs again (see `compare`) runs on new ones.
+        let sides = std::cell::RefCell::new(Vec::new());
+        let open = |n: usize| -> Result<()> {
+            let mut sides = sides.borrow_mut();
+            sides.clear();
+            for side in ["off", "on"] {
+                let store = TurboStore::open(Some(&dir.join(format!("store_{side}_{n}"))))?;
+                sides.push((store, dir.join(format!("shm_{side}_{n}"))));
+            }
+            Ok(())
+        };
+        open(0)?;
         // Both walks, run independently so that a refresh failure does not hide the replay
-        // outcome. Returns the outcome, how many artifact entries the prefetch stored, and what a
-        // second prefetch in its window visited.
-        let run = |side: usize| -> Result<(String, usize, ImportPrefetchReport)> {
+        // outcome. Returns the outcome, how many artifact entries the prefetch stored, what a
+        // second prefetch in its window visited, and whether the process memos were kept from the
+        // prefetch to the end of the walks (a reset in between turns the on side into an off side).
+        let run = |side: usize| -> Result<(String, usize, ImportPrefetchReport, bool)> {
+            let sides = sides.borrow();
             let (store, staging) = &sides[side];
             let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
-            let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", if side == 0 { "1" } else { "" });
+            let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "1");
             // The reset clears the process memos, so the off side never reads what the previous
             // on side's prefetch stored.
             let (report, repeat, stored) = in_one_window(|| {
                 assert_eq!(memo_entries(&fx), 0, "side {side} starts on empty process memos");
+                plant_memo_marker(&fx)?;
                 if side == 0 {
                     return Ok(Default::default());
                 }
@@ -22831,21 +23604,42 @@ end Fixture
             if side == 1 {
                 assert!(report.workers == 4 && report.widest >= 2, "{report:?}");
             }
-            let refresh = lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets)
+            let jobs = Some(if side == 0 { 1 } else { 4 });
+            let refresh = lake_build::ensure_project_imports_fresh_for_check_with_options(&fx.app, &fx.targets, false, jobs)
                 .map_err(|e| format!("{e:#}"));
             let replay = ensure_imported_oleans_replayed(store, &fx.app, &fx.targets)
                 .map_err(|e| format!("{e:#}"));
             let rows: i64 =
                 store.conn.query_row("SELECT COUNT(*) FROM verified_import_cones", [], |r| r.get(0))?;
-            Ok((format!("refresh={refresh:?} replay={replay:?} cone_rows={rows}"), stored, repeat))
+            let kept = memos_kept(&fx);
+            Ok((format!("refresh={refresh:?} replay={replay:?} cone_rows={rows}"), stored, repeat, kept))
         };
-        let compare = |label: &str| -> Result<(String, usize, ImportPrefetchReport)> {
-            let (off, (on, stored, repeat)) = (run(0)?.0, run(1)?);
-            assert_eq!(off, on, "{label}: the prefetch changed an outcome");
-            Ok((on, stored, repeat))
+        // The sides share the project tree, so each pair runs in the other order than the one
+        // before. A pair whose on side lost the prefetch's entries before its walks ended runs
+        // again, so that both sides keep the same history; one on fresh stores runs again on new
+        // ones.
+        let mut on_first = false;
+        let mut compare = |label: &str, fresh: bool| -> Result<(String, usize, ImportPrefetchReport)> {
+            on_first = !on_first;
+            for generation in 1..=8 {
+                let ((off, ..), (on, stored, repeat, kept)) = if on_first {
+                    let on = run(1)?;
+                    (run(0)?, on)
+                } else {
+                    (run(0)?, run(1)?)
+                };
+                if kept {
+                    assert_eq!(off, on, "{label}: the prefetch changed an outcome");
+                    return Ok((on, stored, repeat));
+                }
+                if fresh {
+                    open(generation)?;
+                }
+            }
+            anyhow::bail!("{label}: in every attempt the prefetch's entries were gone before the walks ended")
         };
-        let (fresh, _, fresh_repeat) = compare("fresh stores")?;
-        let (warm, stored, warm_repeat) = compare("warm stores")?;
+        let (fresh, _, fresh_repeat) = compare("fresh stores", true)?;
+        let (warm, stored, warm_repeat) = compare("warm stores", false)?;
         assert!(warm.starts_with("refresh=Ok(0) replay=Ok(0)") && fresh != warm, "{fresh}\n{warm}");
         assert!(stored >= 4, "the prefetch stored the closure's artifacts: {stored}");
         // On the passing fixture every `.olean` is read, so a second call visits nothing. (A
@@ -22874,7 +23668,7 @@ end Fixture
                 None => fs::remove_file(&path)?,
             }
             age_past_stat_trust_window();
-            let (outcome, _, _) = compare(label)?;
+            let (outcome, _, _) = compare(label, false)?;
             assert_ne!(outcome, warm, "{label}: the fixture must change an outcome");
             fs::write(&path, &original)?;
         }
@@ -22883,11 +23677,11 @@ end Fixture
         Ok(())
     }
 
-    /// A file rewritten after the prefetch stored its entry, inside the same memo window, is read
-    /// again: the source analysis and the replay digest follow the new bytes. With
-    /// `TURBO_LEAN_JOBS=1` the prefetch stores nothing. Under the untrusted shm bypass it rejects the
-    /// dependency linked in from outside the checkout unless `TURBO_LEAN_TRUSTED_PACKAGES_DIR`
-    /// covers it, and its workers store nothing in the shm cache.
+    /// A file rewritten after the prefetch stored its entry, inside the prefetch's memo window and
+    /// with that entry in the process memo only, is read again: the source analysis and the replay
+    /// digest follow the new bytes. With `TURBO_LEAN_JOBS=1` the prefetch stores nothing. Under the
+    /// untrusted shm bypass it rejects the dependency linked in from outside the checkout unless
+    /// `TURBO_LEAN_TRUSTED_PACKAGES_DIR` covers it, and its workers store nothing in the shm cache.
     #[test]
     fn import_prefetch_entries_are_reread_after_a_rewrite() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -22913,12 +23707,31 @@ end Fixture
             let sigs = fx.artifacts.iter().filter_map(|p| Some((p, path_regular_stat_sig_nofollow(p)?)));
             sigs.filter(|(p, sig)| lookup_cached_artifact_file_hash(p, *sig, false, true).is_some()).count()
         };
-        for (bypass, trusted) in [(true, None), (true, Some(&dir)), (false, None)] {
-            let _trusted = trusted.map(|d| ScopedEnvVar::set("TURBO_LEAN_TRUSTED_PACKAGES_DIR", &d.to_string_lossy()));
-            let (report, stored) = in_one_window(|| {
+        // The last pass is under the bypass with `dep` trusted, so the prefetch's entries are in the
+        // process memo only: there files are rewritten and read again in the prefetch's memo window.
+        // Each pass has its own shm staging directory.
+        let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
+        for (bypass, trusted) in [(true, None), (false, None), (true, Some(&dir))] {
+            let staging = dir.join(format!("shm_{bypass}_{}", trusted.is_some()));
+            let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
+            // `None` is no trusted packages dir, whatever the caller's environment says.
+            let _trusted = match trusted {
+                Some(d) => ScopedEnvVar::set("TURBO_LEAN_TRUSTED_PACKAGES_DIR", &d.to_string_lossy()),
+                None => ScopedEnvVar::unset("TURBO_LEAN_TRUSTED_PACKAGES_DIR"),
+            };
+            let (rewrite, mut attempt) = (trusted.is_some(), 0);
+            let (report, stored, digest) = in_one_window(|| {
+                attempt += 1;
+                if rewrite && attempt > 1 {
+                    // The previous attempt's rewrites are inside the stat trust window, where no
+                    // entry is stored.
+                    age_past_stat_trust_window();
+                }
                 let _guard = bypass.then(crate::shm_cache::enter_untrusted_shm_bypass);
                 let report = prefetch_import_closure(&fx.app, &fx.targets, 4);
-                Ok((report, memo_entries(&fx)))
+                let stored = memo_entries(&fx);
+                let reread = rewrite && stored == fx.artifacts.len();
+                Ok((report, stored, if reread { Some(reread_after_a_rewrite(&fx)?) } else { None }))
             })?;
             if bypass && trusted.is_none() {
                 assert_eq!((report, stored), (ImportPrefetchReport::default(), 0), "`dep` is outside the checkout");
@@ -22929,26 +23742,46 @@ end Fixture
             assert_memos_match_disk(&fx)?;
             let want = if bypass { 0 } else { fx.artifacts.len() };
             assert_eq!(in_shm(&fx), want, "shm entries with bypass={bypass}");
+            if let Some(digest) = digest {
+                // `in_shm` reset the memos, and under the bypass nothing is read from shm.
+                let _bypass = crate::shm_cache::enter_untrusted_shm_bypass();
+                assert_eq!(digest, compute_replayed_olean_ilean_digest(&leaf)?, "no memo, no shm");
+            }
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Rewrite, once the prefetch stored their entries, a source and a companion so that each
+    /// grows, and the other source and companion at the same size (one digit changes, so only the
+    /// stat's times tell the new bytes from the old), and read each again. A rewrite repeated by a
+    /// later attempt changes the bytes again. Returns the replay digest of the rewritten `Dep.Leaf`.
+    fn reread_after_a_rewrite(fx: &PrefetchFixture) -> Result<String> {
         let leaf = fx.dep.join(".lake/build/lib/lean/Dep/Leaf.olean");
         let before = load_source_analysis_cached(&fx.sources[0])?;
         let before_digest = compute_replayed_olean_ilean_digest(&leaf)?;
-        // Rewrite a source and a companion after the prefetch, in the same memo window.
-        fs::write(&fx.sources[0], "import Dep\nimport Dep.Leaf\ndef App.base : Nat := Dep.leafVal + 1\n")?;
+        let text = fs::read_to_string(&fx.sources[0])?;
+        fs::write(&fx.sources[0], format!("import Dep\n{text}"))?;
         let ilean = leaf.with_extension("ilean");
         let mut bytes = fs::read(&ilean)?;
         bytes.push(b'\n');
         fs::write(&ilean, &bytes)?;
-        assert_memos_match_disk(&fx)?;
+        assert_memos_match_disk(fx)?;
         let after = load_source_analysis_cached(&fx.sources[0])?;
         assert!(after.blake3 != before.blake3 && after.header.imports.iter().any(|m| m == "Dep"));
         let digest = compute_replayed_olean_ilean_digest(&leaf)?;
         assert_ne!(digest, before_digest, "the rewritten `.ilean` is read again");
-        reset_lake_inputs_tag_memo();
-        let _bypass = crate::shm_cache::enter_untrusted_shm_bypass();
-        assert_eq!(digest, compute_replayed_olean_ilean_digest(&leaf)?, "no memo, no shm");
-        let _ = fs::remove_dir_all(&dir);
-        Ok(())
+        let base = fx.app.join(".lake/build/lib/lean/App/Base.olean");
+        let (src_before, base_before) = (load_source_analysis_cached(&fx.sources[1])?, compute_replayed_olean_ilean_digest(&base)?);
+        for path in [&fx.sources[1], &base.with_extension("ilean")] {
+            let mut bytes = fs::read(path)?;
+            let digit = bytes.iter().position(u8::is_ascii_digit).ok_or_else(|| anyhow::anyhow!("no digit in `{}`", path.display()))?;
+            bytes[digit] = b'0' + (bytes[digit] - b'0' + 1) % 10;
+            fs::write(path, &bytes)?;
+        }
+        assert_ne!(load_source_analysis_cached(&fx.sources[1])?.blake3, src_before.blake3, "a same-size source rewrite is read again");
+        assert_ne!(compute_replayed_olean_ilean_digest(&base)?, base_before, "a same-size `.ilean` rewrite is read again");
+        Ok(digest)
     }
 
     /// A module whose `.olean` a call read is visited once per root and memo window, whatever the
@@ -22980,18 +23813,28 @@ end Fixture
             Ok((off, prefetch_import_closure(&fx.app, top, 4)))
         })?;
         assert_eq!((off, then.modules), (ImportPrefetchReport::default(), 2), "--jobs 1 visits nothing");
-        let timer = crate::phase_timing::PhaseTimer::new();
-        let (on, then) = in_one_window(|| {
-            let _timer = crate::phase_timing::activate_phase_timer(&timer);
-            let on = prefetch_import_closure_for_refresh(&fx.app, top, Some(4));
-            Ok((on, prefetch_import_closure(&fx.app, top, 4)))
-        })?;
-        // Another test's prefetch may hold the process budget, and then this one does not run.
-        if on.workers > 0 {
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skipping the --jobs 4 half: one CPU caps the prefetch at one worker");
+        } else {
+            // Another test's prefetch may hold the process budget for a moment, and then this one
+            // does not run, so it may need a few tries.
+            let timer = crate::phase_timing::PhaseTimer::new();
+            let mut ran = None;
+            for _ in 0..20 {
+                let (on, then) = in_one_window(|| {
+                    let _timer = crate::phase_timing::activate_phase_timer(&timer);
+                    let on = prefetch_import_closure_for_refresh(&fx.app, top, Some(4));
+                    Ok((on, prefetch_import_closure(&fx.app, top, 4)))
+                })?;
+                if on.workers > 0 {
+                    ran = Some((on, then));
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            let (on, then) = ran.ok_or_else(|| anyhow::anyhow!("--jobs 4 never ran: the prefetch worker budget stayed busy"))?;
             assert_eq!((on.modules, then), (2, ImportPrefetchReport::default()), "{on:?}");
             assert!(timer.finish().phases_ms.contains_key("import_prefetch"));
-        } else {
-            eprintln!("skipping the --jobs 4 half: the prefetch worker budget was busy");
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -23034,10 +23877,14 @@ end Fixture
         assert_eq!((retry, after), (1, fx.artifacts.len()), "the panicked module is visited again");
         assert!(!freshness::PER_FILE_ARTIFACT_HASH_MEMO.get().is_some_and(|m| m.is_poisoned()));
         assert!(!publish::PUBLISH_LOCK.get().is_some_and(|m| m.is_poisoned()), "the publication mutex");
-        let app_dir = fs::File::open(&fx.app)?;
-        let fd = std::os::unix::io::AsRawFd::as_raw_fd(&app_dir);
-        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0, "the package flock is free");
-        drop(app_dir);
+        // The package flock is free: an exclusive take of the same locks the prefetch takes (the
+        // package directory and its legacy lock file, when there is one) returns.
+        let (app, (tx, rx)) = (fx.app.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::shm_cache::acquire_publish_flock(&app, true, true).map(drop).map_err(|e| e.to_string()));
+        });
+        let freed = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert!(matches!(freed, Ok(Ok(()))), "the package flock is still held: {freed:?}");
         for olean in [fx.app.join(".lake/build/lib/lean/App/Base.olean"), leaf_ilean.with_extension("olean")] {
             let specs: Vec<_> = olean_artifact_paths(&olean).into_iter().map(|(t, p)| (t, p, t == "olean")).collect();
             // A fresh window has no memo entry, and `allow_shm = false` reads no shm one: a miss.
@@ -23074,7 +23921,9 @@ end Fixture
         Ok(())
     }
 
-    /// The per-file hash and source analysis shm entries under `staging`.
+    /// The per-file hash and source analysis shm entries under `staging` for the files of the
+    /// fixture's packages. `TURBO_LEAN_STAGING_DIR` is set for the whole process, so another test
+    /// thread's entries can land under `staging` too; those are left out.
     fn shm_entries(staging: &Path) -> BTreeSet<String> {
         let names = |ns: &'static str| {
             let entries = fs::read_dir(staging.join(ns)).into_iter().flatten().flatten();
@@ -23083,21 +23932,77 @@ end Fixture
         names(SHM_FILE_HASH_NAMESPACE).chain(names(SHM_SRC_ANALYSIS_NAMESPACE)).collect()
     }
 
+    /// Set in a child process that runs one prefetch test alone on a fixture its parent prepared
+    /// (see [`run_prefetch_test_in_child`]): that fixture's directory.
+    const PREFETCH_CHILD: &str = "TURBO_LEAN_TEST_PREFETCH_CHILD";
+    const PREFETCH_CHILD_PASSED: &str = "PREFETCH-CHILD-PASSED";
+
+    /// The fixture directory, when this process is such a child.
+    fn prefetch_child_dir() -> Option<PathBuf> {
+        std::env::var_os(PREFETCH_CHILD).map(PathBuf::from)
+    }
+
+    /// How long a child of [`run_prefetch_test_in_child`] may run. Its fixture is built before it
+    /// starts, and it finishes in well under a minute.
+    const PREFETCH_CHILD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+    /// Run `test` of this module alone in a child process on the fixture in `dir`, with `envs` set.
+    /// The memos, the worker budget and `TURBO_LEAN_STAGING_DIR` are process-wide, and in the child
+    /// no other test shares them. The child must print [`PREFETCH_CHILD_PASSED`]. One still running
+    /// after [`PREFETCH_CHILD_DEADLINE`] is killed and the test fails. Its output goes to files in
+    /// `dir`, so a process it started that outlives it cannot hold a pipe open.
+    fn run_prefetch_test_in_child(test: &str, dir: &Path, envs: &[(&str, std::ffi::OsString)]) -> Result<()> {
+        let (out_path, err_path) = (dir.join("prefetch-child.stdout"), dir.join("prefetch-child.stderr"));
+        let mut child = Command::new(std::env::current_exe()?)
+            .args(["--exact", &format!("module_builder::tests::{test}"), "--nocapture"])
+            .env(PREFETCH_CHILD, dir)
+            .envs(envs.iter().cloned())
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(&out_path)?)
+            .stderr(fs::File::create(&err_path)?)
+            .spawn()?;
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if started.elapsed() >= PREFETCH_CHILD_DEADLINE {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let stdout = String::from_utf8_lossy(&fs::read(&out_path)?).into_owned();
+        let stderr = String::from_utf8_lossy(&fs::read(&err_path)?).into_owned();
+        let Some(status) = status else {
+            anyhow::bail!("the child running {test} was killed after {:?}:\n{stdout}\n{stderr}", started.elapsed());
+        };
+        anyhow::ensure!(status.success() && stdout.contains(PREFETCH_CHILD_PASSED), "{stdout}\n{stderr}");
+        Ok(())
+    }
+
     /// The prefetch stores in the shm cache only entries the walks store, and every one the walks
     /// store for the closure's artifacts; under the untrusted bypass neither stores any. A drift
     /// between the two in the search directories, the companions, the shm policy or the carried
-    /// thread-locals shows up here as a difference.
+    /// thread-locals shows up here as a difference. It runs alone in a child process, so every entry
+    /// under a side's staging directory is that side's.
     #[test]
     fn import_prefetch_stores_what_the_walks_store() -> Result<()> {
-        let _env_guard = native_build_env_guard();
-        let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
-        let dir = make_temp_test_dir("import_prefetch_diff");
-        let Some(fx) = import_prefetch_fixture(&dir)? else {
+        let Some(dir) = prefetch_child_dir() else {
+            let _env_guard = native_build_env_guard();
+            let dir = make_temp_test_dir("import_prefetch_diff");
+            let Some(fx) = import_prefetch_fixture(&dir)? else {
+                return Ok(());
+            };
+            // Trusted, so that under the bypass the prefetch runs (and must store nothing in shm).
+            link_dep_through_packages_dir(&fx)?;
+            let envs = [("TURBO_LEAN_NO_WORKTREE_LINK", "1".into()), ("TURBO_LEAN_TRUSTED_PACKAGES_DIR", dir.clone().into_os_string())];
+            run_prefetch_test_in_child("import_prefetch_stores_what_the_walks_store", &dir, &envs)?;
+            let _ = fs::remove_dir_all(&dir);
             return Ok(());
         };
-        // Trusted, so that under the bypass the prefetch runs (and must store nothing in shm).
-        link_dep_through_packages_dir(&fx)?;
-        let _trusted = ScopedEnvVar::set("TURBO_LEAN_TRUSTED_PACKAGES_DIR", &dir.to_string_lossy());
+        let fx = prefetch_fixture_at(&dir)?;
         let name = |p: &PathBuf| Some(shm_file_hash_cache_file_name(&canon_artifact_path_bytes(p)?));
         let artifacts: BTreeSet<String> =
             fx.artifacts.iter().filter_map(name).map(|n| format!("{SHM_FILE_HASH_NAMESPACE}/{n}")).collect();
@@ -23105,25 +24010,33 @@ end Fixture
             let side = |label: &str, run: &dyn Fn(&Path)| {
                 let staging = dir.join(format!("shm_{label}_{bypass}"));
                 let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
-                reset_lake_inputs_tag_memo();
                 let _bypass = bypass.then(crate::shm_cache::enter_untrusted_shm_bypass);
                 run(&dir.join(format!("store_{label}_{bypass}")));
                 shm_entries(&staging)
             };
+            // The walks move the memo window themselves (an exclusive publication flock and a
+            // publication each advance it), so their side runs once, after one reset.
+            reset_lake_inputs_tag_memo();
             let walks = side("walks", &|store| {
                 let store = TurboStore::open(Some(store)).expect("store");
                 let _ = lake_build::ensure_project_imports_fresh_for_check_with_options(&fx.app, &fx.targets, false, Some(1));
                 let _ = ensure_imported_oleans_replayed(&store, &fx.app, &fx.targets);
             });
-            let prefetch = side("prefetch", &|_| {
-                prefetch_import_closure(&fx.app, &fx.targets, 4);
-            });
+            // The prefetch's side in one memo window, each attempt on a new staging directory: a
+            // store that sees the window move under it stores nothing.
+            let mut attempt = 0;
+            let prefetch = in_one_window(|| {
+                attempt += 1;
+                Ok(side(&format!("prefetch{attempt}"), &|_| {
+                    prefetch_import_closure(&fx.app, &fx.targets, 4);
+                }))
+            })?;
             let only_prefetch: Vec<_> = prefetch.difference(&walks).collect();
             let missed: Vec<_> = walks.intersection(&artifacts).filter(|e| !prefetch.contains(*e)).collect();
             assert!(only_prefetch.is_empty() && missed.is_empty(), "bypass={bypass}: {only_prefetch:?} {missed:?}");
             assert_eq!(prefetch.is_empty(), bypass, "bypass={bypass}: {prefetch:?}");
         }
-        let _ = fs::remove_dir_all(&dir);
+        println!("{PREFETCH_CHILD_PASSED}");
         Ok(())
     }
 
@@ -23147,9 +24060,35 @@ end Fixture
         let fifo = fx.app.join("App/Fifo.lean");
         let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
         anyhow::ensure!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) } == 0, "mkfifo");
-        for target in [link, fifo, fx.app.join("App/Missing.lean")] {
+        for target in [link, fx.app.join("App/Missing.lean")] {
             assert_eq!(visits(&target)?, 0, "`{}` was read", target.display());
         }
+        // A FIFO opened for reading blocks until a writer comes, so it is visited on its own thread:
+        // a prefetch that opens it fails this test, named, instead of hanging the test binary.
+        let (app, target, (tx, rx)) = (fx.app.clone(), fifo.clone(), std::sync::mpsc::channel());
+        let reader = std::thread::spawn(move || {
+            let visits = in_one_window(|| Ok(prefetch_import_closure(&app, std::slice::from_ref(&target), 4).modules));
+            let _ = tx.send(visits.map_err(|e| format!("{e:#}")));
+        });
+        let visits = match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+            Ok(visits) => {
+                let _ = reader.join();
+                visits
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // A writer that comes and goes lets a blocked open return, and its read end at EOF.
+                let mut writer = fs::OpenOptions::new();
+                std::os::unix::fs::OpenOptionsExt::custom_flags(writer.write(true), libc::O_NONBLOCK);
+                let _ = writer.open(&fifo);
+                anyhow::bail!("the prefetch blocked on the FIFO `{}`: it opened it", fifo.display());
+            }
+            // The reader ended without sending: it panicked, and that panic is the failure.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match reader.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => anyhow::bail!("the FIFO's reader ended without a result"),
+            },
+        };
+        assert_eq!(visits.map_err(anyhow::Error::msg)?, 0, "`{}` was read", fifo.display());
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -23197,22 +24136,39 @@ end Fixture
     /// A Lake input declaration the static parser cannot hash (here a dependency `input_dir` with
     /// an unsupported field, which still lets the configuration resolve) fails the check-time
     /// refresh before the prefetch reads anything. On the same fixture with the same worker count,
-    /// the refresh's prefetch entry does read the closure: the refresh could have prefetched. A
-    /// one-CPU host caps the prefetch at one worker, so the test is skipped there.
+    /// the refresh's prefetch entry does read the closure: the refresh could have prefetched. Both
+    /// run in a child process that runs only this test, so no other test's prefetch holds the
+    /// process's worker budget there, and an empty memo means the prefetch did not run, not that it
+    /// found no workers. A one-CPU host caps the prefetch at one worker, so the test is skipped
+    /// there.
     #[test]
     fn import_prefetch_runs_after_the_lake_inputs_preflight() -> Result<()> {
+        if let Some(dir) = prefetch_child_dir() {
+            let fx = prefetch_fixture_at(&dir)?;
+            let (refresh, stored) = in_one_window(|| {
+                anyhow::ensure!(resolve_project_config(&fx.app).is_ok(), "the configuration still resolves");
+                let refresh = lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets);
+                Ok((refresh.map_err(|e| format!("{e:#}")), memo_entries(&fx)))
+            })?;
+            assert!(refresh.as_ref().is_err_and(|e| e.contains("depSources")), "{refresh:?}");
+            assert_eq!(stored, 0, "the prefetch ran before the preflight");
+            let (control, stored) = in_one_window(|| {
+                let control = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, None);
+                Ok((control, memo_entries(&fx)))
+            })?;
+            assert!(control.workers >= 2 && stored > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4: {control:?}");
+            println!("{PREFETCH_CHILD_PASSED}");
+            return Ok(());
+        }
         if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
             eprintln!("skipping: one CPU caps the prefetch at one worker");
             return Ok(());
         }
         let _env_guard = native_build_env_guard();
-        let _opt_out = ScopedEnvVar::set("TURBO_LEAN_NO_WORKTREE_LINK", "1");
-        let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "4");
         let dir = make_temp_test_dir("import_prefetch_inputs");
         let Some(fx) = import_prefetch_fixture(&dir)? else {
             return Ok(());
         };
-        let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &dir.join("shm").to_string_lossy());
         fs::create_dir_all(fx.dep.join("Data"))?;
         fs::write(fx.dep.join("Data/d.txt"), "data\n")?;
         fs::remove_file(fx.dep.join("lakefile.toml"))?;
@@ -23225,27 +24181,12 @@ end Fixture
         anyhow::ensure!(manifest["packages"].as_array().is_some_and(|p| p.len() == 1), "{manifest}");
         manifest["packages"][0]["configFile"] = serde_json::json!("lakefile.lean");
         fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
-        let (refresh, stored) = in_one_window(|| {
-            anyhow::ensure!(resolve_project_config(&fx.app).is_ok(), "the configuration still resolves");
-            let refresh = lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets);
-            Ok((refresh.map_err(|e| format!("{e:#}")), memo_entries(&fx)))
-        })?;
-        assert!(refresh.as_ref().is_err_and(|e| e.contains("depSources")), "{refresh:?}");
-        assert_eq!(stored, 0, "the prefetch ran before the preflight");
-        // Another test's prefetch may hold the process budget for a moment, so this may need a
-        // few tries.
-        let mut control = 0;
-        for _ in 0..20 {
-            control = in_one_window(|| {
-                prefetch_import_closure_for_refresh(&fx.app, &fx.targets, None);
-                Ok(memo_entries(&fx))
-            })?;
-            if control > 0 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert!(control > 0, "the refresh's prefetch reads this fixture with TURBO_LEAN_JOBS=4");
+        let envs = [
+            ("TURBO_LEAN_JOBS", "4".into()),
+            ("TURBO_LEAN_NO_WORKTREE_LINK", "1".into()),
+            ("TURBO_LEAN_STAGING_DIR", dir.join("shm").into_os_string()),
+        ];
+        run_prefetch_test_in_child("import_prefetch_runs_after_the_lake_inputs_preflight", &dir, &envs)?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -23275,14 +24216,20 @@ end Fixture
     }
 
     /// Workers re-enter the caller's `force_non_local_fs_for_test`, under which no per-file hash
-    /// reaches the shm cache; without it they do.
+    /// reaches the shm cache; without it they do. It runs alone in a child process, so every entry
+    /// under its staging directory is the prefetch's.
     #[test]
     fn import_prefetch_workers_carry_the_non_local_fs_flag() -> Result<()> {
-        let _env_guard = native_build_env_guard();
-        let dir = make_temp_test_dir("import_prefetch_non_local");
-        let Some(fx) = import_prefetch_fixture(&dir)? else {
+        let Some(dir) = prefetch_child_dir() else {
+            let _env_guard = native_build_env_guard();
+            let dir = make_temp_test_dir("import_prefetch_non_local");
+            if import_prefetch_fixture(&dir)?.is_some() {
+                run_prefetch_test_in_child("import_prefetch_workers_carry_the_non_local_fs_flag", &dir, &[])?;
+            }
+            let _ = fs::remove_dir_all(&dir);
             return Ok(());
         };
+        let fx = prefetch_fixture_at(&dir)?;
         for non_local in [true, false] {
             let staging = dir.join(format!("shm_{non_local}"));
             let _staging = ScopedEnvVar::set("TURBO_LEAN_STAGING_DIR", &staging.to_string_lossy());
@@ -23293,7 +24240,7 @@ end Fixture
             })?;
             assert!(modules == 2 && (in_shm == 0) == non_local, "non_local={non_local}: {modules} {in_shm}");
         }
-        let _ = fs::remove_dir_all(&dir);
+        println!("{PREFETCH_CHILD_PASSED}");
         Ok(())
     }
 
@@ -23510,7 +24457,9 @@ end Fixture
             let timer = crate::phase_timing::PhaseTimer::new();
             in_one_window(|| {
                 let _timer = crate::phase_timing::activate_phase_timer(&timer);
-                let _ = lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets);
+                // A refresh that failed before its prefetch would leave no phase either.
+                lake_build::ensure_project_imports_fresh_for_check(&fx.app, &fx.targets)
+                    .map_err(|e| anyhow::anyhow!("the import refresh failed with TURBO_LEAN_MAX_MEMORY_MB={mb}: {e:#}"))?;
                 Ok(())
             })?;
             Ok(timer.finish().phases_ms.contains_key("import_prefetch"))
@@ -23527,6 +24476,332 @@ end Fixture
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(runs, "64 GiB: the refresh runs the prefetch");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// #811: `doc.verso`, the quoted-TOML-key hint and the exact non-plain line.
+    #[test]
+    fn lakefile_compat_811_doc_verso_quoted_key_and_non_plain_line() -> Result<()> {
+        let dir = make_temp_test_dir("compat_811");
+        let lean = |body: &str| -> Result<PackageConfig> { fs::write(dir.join("lakefile.lean"), body)?; parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), true) };
+        let analysis = "import Lake\nopen Lake DSL\npackage «Analysis» where\n  leanOptions := #[\n    ⟨`pp.unicode.fun, true⟩,\n    ⟨`doc.verso, true⟩\n  ]\n@[default_target]\nlean_lib Analysis\n";
+        let pkg = lean(analysis)?;
+        assert_eq!(pkg.lean_options.len(), 2);
+        assert!(lean(&analysis.replace("`doc.verso, true", "`doc.verso, \"yes\"")).is_err(), "doc.verso takes a Bool only");
+        let toml = |body: &str| -> Result<PackageConfig> { fs::write(dir.join("lakefile.toml"), body)?; parse_lakefile_toml(&dir, &dir.join("lakefile.toml"), true) };
+        let quoted = toml("name = \"Analysis\"\n[leanOptions]\n\"pp.unicode.fun\" = true\n").unwrap_err().to_string();
+        assert!(quoted.contains("write `pp.unicode.fun = true` without quotes"), "{quoted}");
+        let unsafe_quoted = toml("name = \"Analysis\"\n[leanOptions]\n\"debug.skipKernelTC\" = true\n").unwrap_err().to_string();
+        assert!(!unsafe_quoted.contains("without quotes"), "no hint for a refused split form: {unsafe_quoted}");
+        assert!(toml("name = \"Analysis\"\n[leanOptions]\npp.unicode.fun = true\ndoc.verso = true\n").is_ok());
+        let scoped = "import Lake\nopen Lake DSL\nnamespace Other\nabbrev opts : Array LeanOption := #[⟨`autoImplicit, true⟩]\nend Other\npackage demo\nlean_lib Demo where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n";
+        let err = lean(scoped).unwrap_err().to_string();
+        assert!(err.contains("not plain at line 3 (`namespace Other`)"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// #798: riemann-hypothesis' `[cache]` / `[[cache.service]]` tables and non-default
+    /// `srcDir = ".."` targets; the same targets still fail closed once selected.
+    #[test]
+    fn lakefile_compat_798_cache_tables_and_unselected_parent_src_dir() -> Result<()> {
+        let dir = make_temp_test_dir("compat_798");
+        let toml = |body: &str, root: bool| -> Result<PackageConfig> { fs::write(dir.join("lakefile.toml"), body)?; parse_lakefile_toml(&dir, &dir.join("lakefile.toml"), root) };
+        let grh = "name = \"GRH\"\nsrcDir = \"src\"\ndefaultTargets = [\"Lib\", \"Main\"]\n[leanOptions]\nautoImplicit = false\n[[lean_lib]]\nname = \"Lib\"\nglobs = [\"Lib.+\"]\n[[lean_lib]]\nname = \"Main\"\nroots = [\"Statements\", \"Main\"]\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"..\"\n[[lean_exe]]\nname = \"cache\"\nroot = \"scripts.Cache\"\nsrcDir = \"..\"\n[cache]\ndefaultService = \"grh-lean\"\n[[cache.service]]\nname = \"grh-lean\"\nkind = \"s3\"\nartifactEndpoint = \"https://rh-cache.example/artifacts\"\nrevisionEndpoint = \"https://rh-cache.example/revisions\"\n[[cache.service]]\nname = \"tauceti-public\"\nkind = \"s3\"\nartifactEndpoint = \"https://cache.example/artifacts\"\nrevisionEndpoint = \"https://cache.example/revisions\"\n";
+        let pkg = toml(grh, true)?;
+        let challenge = pkg.libs.iter().find(|l| l.name == "Challenge").unwrap();
+        assert!(challenge.src_dir.is_none() && challenge.unsupported.as_deref().is_some_and(|w| w.contains("..")));
+        assert!(pkg.exes[0].src_dir.is_none() && pkg.exes[0].unsupported.is_some());
+        assert!(pkg.libs.iter().filter(|l| l.name != "Challenge").all(|l| l.unsupported.is_none()));
+        // The deferred targets still own their modules (no file at the fallback path is needed), so
+        // building one fails closed instead of resolving it elsewhere.
+        assert!(["Challenge", "scripts.Cache"].iter().all(|m| resolve_module_in_package(&pkg, true, m).is_some_and(|s| s.unsupported.is_some())));
+        for selected in [grh.replace("\"Lib\", \"Main\"]", "\"Lib\", \"Challenge\"]"), grh.replace("defaultTargets = [\"Lib\", \"Main\"]\n", ""), grh.replace("\"Main\"]\n[leanOptions]", "\"Main\", \"cache\"]\n[leanOptions]")] {
+            let err = toml(&selected, true).unwrap_err().to_string();
+            assert!(err.contains("free of `..`") && err.contains("default target"), "{err}");
+        }
+        assert!(toml(grh, false).is_err(), "dependencies keep failing closed at once");
+        for bad in ["[cache]\nartifactDir = \"x\"\n", "[cache]\ndefaultService = 1\n", "[[cache.service]]\nname = \"x\"\ndownloadArgs = \"y\"\n", "[[cache.other]]\nname = \"x\"\n"] {
+            assert!(toml(&format!("name = \"GRH\"\n{bad}"), true).is_err(), "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// #810/#798: a dependency whose config the gate refuses (teorth/analysis' Verso) is left out
+    /// of a trusted workspace only while no source can import it; untrusted runs keep failing.
+    #[test]
+    fn unimported_dependency_with_refused_lakefile_is_deferred() -> Result<()> {
+        let dir = make_temp_test_dir("compat_unimported_dep");
+        let proj = dir.join("app");
+        let dep = proj.join(".lake/packages/verso");
+        fs::create_dir_all(proj.join("App"))?;
+        fs::create_dir_all(dep.join("src/verso/Verso"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"verso\"\npath = \".lake/packages/verso\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(proj.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "verso", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/verso", "configFile": "lakefile.lean"}]}"#)?;
+        fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage verso where\n  srcDir := \"src/verso\"\ndef «x» := 1\n")?;
+        fs::write(dep.join("src/verso/Verso/Doc.lean"), "")?;
+        fs::write(proj.join("App.lean"), "import App.A\n")?;
+        fs::write(proj.join("App/A.lean"), "/- import Verso.Doc is a comment -/\ndef a := 1\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        assert!(cfg.dep_pkgs.is_empty(), "unimported Verso is left out");
+        // ... and turbo-lean never runs Lake on that workspace: Lake would elaborate Verso's lakefile.
+        assert!(ensure_lake_may_load_workspace(&cfg).unwrap_err().to_string().contains("`verso`"));
+        assert!(resolve_project_config_with_trust(&proj, true).is_err(), "untrusted runs keep failing closed");
+        // Any path suffix of a dependency source may be its module name (its `srcDir` is unknown).
+        fs::write(dep.join("src/verso/Verso.lean"), "")?;
+        fs::create_dir_all(dep.join("src/verso/Verso-Doc"))?;
+        fs::write(dep.join("src/verso/Verso-Doc/X.lean"), "")?;
+        let refused = |importer: &str| -> Result<bool> {
+            fs::write(proj.join("App/A.lean"), importer)?;
+            Ok(match resolve_project_config(&proj) {
+                Ok(cfg) => { assert!(cfg.dep_pkgs.is_empty(), "{importer}"); false }
+                Err(e) => { let err = format!("{e:#}"); assert!(err.contains("may be imported") && err.contains("`«»` outside a target name"), "{importer}: {err}"); true }
+            })
+        };
+        for importer in ["import Verso.Doc\n", "import «Verso».Doc\n", "import/- c -/Verso\n", "public import all Verso.Doc\n", "import\n  Doc\n", "import «Verso-Doc».X\n"] {
+            assert!(refused(importer)?, "{importer}");
+        }
+        // #819: imports compare as whole module names, and only from the header. `import Lean` does
+        // not name verso's `Verso/Parser/Lean.lean`, which imports `Lean` itself (Lake refuses the cycle).
+        fs::create_dir_all(dep.join("src/verso/Verso/Parser"))?;
+        fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        for unrelated in ["import Lean\n", "import Lean.Elab\n", "def s := \"import Verso.Doc\"\n", "import Init\n/-- import Verso -/\ndef d := 1\n"] {
+            assert!(!refused(unrelated)?, "{unrelated}");
+        }
+        // A suffix that does not import the module may be it; an unreadable `.olean` header too.
+        fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "def p := 1\n")?;
+        assert!(refused("import Lean\n")?);
+        fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        fs::create_dir_all(dep.join(".lake/build/lib/lean/Verso/Parser"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Verso/Parser/Lean.olean"), b"not an olean")?;
+        assert!(refused("import Lean\n")?);
+        fs::remove_file(dep.join(".lake/build/lib/lean/Verso/Parser/Lean.olean"))?;
+        // A workspace source whose header does not parse keeps the legacy any-piece comparison.
+        assert!(refused("import Lean\nimport all Parser\n")?);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// cedar-spec `b182068f` `cedar-lean/lakefile.lean` (license header and six more identical
+    /// `lean_lib ... defaultFacets` blocks dropped).
+    const CEDAR_LAKEFILE: &str = r##"import Lake
+open Lake DSL
+
+meta if get_config? env = some "dev" then -- dev is so not everyone has to build it
+require "leanprover" / "doc-gen4" @ git "v4.36.0"
+
+require "leanprover-community" / "batteries" @ git "v4.36.0"
+
+package Cedar
+
+@[default_target]
+lean_lib Cedar where
+  defaultFacets := #[LeanLib.staticFacet]
+
+@[default_target]
+lean_lib SymCC where
+  defaultFacets := #[LeanLib.staticFacet]
+
+lean_lib Cedar.SymCC where
+  defaultFacets := #[LeanLib.staticFacet]
+
+lean_exe CedarUnitTests where
+  root := `UnitTest.Main
+
+lean_exe CedarSymTests where
+  root := `SymTest.Main
+
+lean_exe Cli where
+  root := `Cli.Main
+
+-- Check that a .lean file imports all files in its corresponding directory
+partial def checkThmFile (module : String) (paths : List System.FilePath) : IO Nat := do
+  let path := paths.head!
+  let dir := path.withExtension ""
+  if ← dir.isDir then
+    let contents ← paths.mapM IO.FS.readFile
+    let mod_files ← dir.readDir
+    let mut exitCode := 0
+
+    for file in mod_files.toList do
+      let file_name := file.fileName
+      if file_name.endsWith ".lean" then
+        let subModule := s!"{module}.{file_name.dropEnd 5}"
+        let expectedImports := [s!"import {subModule}\n", s!"import all {subModule}\n"]
+        if contents.all λ content =>
+            expectedImports.all λ expected => content.replace expected "" == content
+        then
+          IO.println s!"{path} missing import: import {subModule}"
+          exitCode := 1
+        let subExitCode ← checkThmFile subModule (dir / file_name :: paths)
+        if subExitCode != 0 then
+          exitCode := subExitCode
+
+    return exitCode
+  else
+    return 0
+
+/--
+Check that Cedar.Thm imports all top level proofs recursively.
+
+USAGE:
+  lake run checkThm
+  lake lint
+-/
+@[lint_driver]
+script checkThm do
+  let exitCode ← checkThmFile "Cedar.Thm" [⟨"Cedar/Thm.lean"⟩, ⟨"SymCC.lean"⟩]
+  return ⟨exitCode⟩
+"##;
+    /// teorth/analysis `554b68e7` `lakefile.lean`, verbatim.
+    const ANALYSIS_LAKEFILE: &str = r##"import Lake
+open Lake DSL
+
+package «Analysis» where
+  -- Settings applied to both builds and interactive editing
+  leanOptions := #[
+    ⟨`pp.unicode.fun, true⟩, -- pretty-prints `fun a ↦ b`
+    ⟨`doc.verso, true⟩ -- use Verso-format docstrings
+  ]
+  -- Settings applied only to command line builds
+  moreLeanArgs := #[
+    "-Dwarn.sorry=false" -- suppress warnings about `sorry` on the command line; remove when project is complete
+  ]
+  -- add any additional package configuration options here
+
+meta if get_config? env = some "dev" then
+require «doc-gen4» from git "https://github.com/leanprover/doc-gen4" @ "v4.36.0"
+
+require verso from git
+  "https://github.com/leanprover/verso" @ "v4.36.0"
+
+-- Require Mathlib (the comprehensive library of mathematics in Lean)
+require mathlib from git
+  "https://github.com/leanprover-community/mathlib4.git" @ "v4.36.0"
+
+
+@[default_target]
+lean_lib «Analysis» where
+  -- add any library configuration options here
+"##;
+
+    /// #810: the cedar-spec and teorth/analysis lakefiles pass as written; every construct that
+    /// would let Lake's elaboration of the lakefile diverge from the static reading still fails
+    /// closed, with its line, and all such lines are reported at once.
+    #[test]
+    fn lakefile_compat_810_inert_scripts_helpers_and_meta_if_require() -> Result<()> {
+        let dir = make_temp_test_dir("compat_810");
+        let lean = |body: &str| -> Result<PackageConfig> { fs::write(dir.join("lakefile.lean"), body)?; parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), true) };
+        let manifest = |pkgs: &[&str]| fs::write(dir.join("lake-manifest.json"), serde_json::json!({"version": "1.1.0", "packagesDir": ".lake/packages",
+            "packages": pkgs.iter().map(|n| serde_json::json!({"type": "path", "scope": "", "name": n, "inherited": false, "dir": format!(".lake/packages/{}", n.trim_matches(['«', '»'])), "configFile": "lakefile.lean"})).collect::<Vec<_>>()}).to_string());
+        manifest(&["batteries"])?;
+        let cedar = lean(CEDAR_LAKEFILE)?;
+        assert!(cedar.unsupported.is_none() && cedar.libs.len() == 3 && cedar.exes.len() == 3, "{cedar:?}");
+        assert_eq!(cedar.default_targets, ["Cedar", "SymCC"]);
+        // teorth/analysis lists the `-K env=dev` package `«doc-gen4»` in its manifest; no source imports it.
+        fs::create_dir_all(dir.join(".lake/packages/doc-gen4/DocGen4"))?;
+        fs::write(dir.join(".lake/packages/doc-gen4/DocGen4/Output.lean"), "")?;
+        manifest(&["mathlib", "verso", "«doc-gen4»"])?;
+        fs::write(dir.join("Analysis.lean"), "import Mathlib\n")?;
+        let analysis = lean(ANALYSIS_LAKEFILE)?;
+        assert!(analysis.unsupported.is_none() && analysis.lean_options.len() == 2, "{analysis:?}");
+        fs::write(dir.join("Analysis.lean"), "import Mathlib\nimport DocGen4.Output\n")?;
+        let err = lean(ANALYSIS_LAKEFILE).unwrap_err().to_string();
+        assert!(err.contains("`doc-gen4` (`meta if` in") && err.contains("at line 16)"), "{err}");
+        fs::write(dir.join("Analysis.lean"), "import Mathlib\n")?;
+        let tail = "package demo\nlean_lib Demo\n";
+        for (bad, line) in [
+            ("def myRoots := #[`Demo]\nlean_lib Other where\n  roots := myRoots\n", "at line 3"),
+            ("script s do\n  return 0\n  instance : Inhabited Nat := ⟨1⟩\n", ""),
+            ("def two : Nat := by exact 2\n", "at line 3"),
+            ("partial def go : IO Unit := do\n  IO.println s!\"{(← IO.getEnv \"X\")}\"\n", ""),
+            ("@[implemented_by go] def x : Nat := 1\n", ""),
+            ("meta if get_config? env = some \"dev\" then\nlean_lib Extra\n", "`meta if` in"),
+            ("meta if get_config? env = none then\nrequire foo from git \"u\"\n", "`meta if` in"),
+            ("meta if get_config? env = some \"dev\" then\nrequire foo from git \"u\"\nelse\nrequire bar from git \"u\"\n", "line 5"),
+            // Lexer desyncs and hidden commands (adversarial review): each stays refused.
+            ("def h : String := r\"\\\"\n#eval IO.println 1\ndef h2 : Char := '\"'\n", "raw string"),
+            ("def «h\"» : Nat := 1\n#eval IO.println 1\n", ""),
+            ("@[default_target]\ndef h : Nat := 1\n", ""),
+            ("def s : String := s!\"{ {x := 1 : Foo}.x } {(by exact 1 : Nat)}\"\n", ""),
+            ("def h :=\n    1\n  future_cmd Foo\n", ""),
+            ("def f : Bool :=\n  match (IO.FS.writeFile \"/tmp/x\" \"x\" : IO Unit).run () with\n  | _ => true\ndef g : f = true := Lean.ofReduceBool f true rfl\n", ""),
+            ("@[default_target]\n@[lint_driver]\nscript s do\n  return 0\n", ""),
+        ] {
+            let err = lean(&format!("import Lake\nopen Lake DSL\n{bad}{tail}")).map(|p| p.unsupported).unwrap_err().to_string();
+            assert!(err.contains(line), "{bad}: {err}");
+        }
+        // Every refusal at once: two lexical errors, then both `meta if` lines.
+        let many = "import Lake\nopen Lake DSL\npackage demo where\n  version := s!\"{a b}\"\nlean_lib Demo where\n  moreLeanArgs := #['x']\nmeta if get_config? a = some \"x\" then\nlean_lib A\nmeta if get_config? b = none then\nlean_lib B\n";
+        let err = lean(many).unwrap_err().to_string();
+        for part in ["(line 4)", "char literal (line 6)", "`meta if` in", "at line 7", "at line 9"] { assert!(err.contains(part), "{part}: {err}"); }
+        let err = lean(&many.replace("s!\"{a b}\"", "\"1\"").replace("#['x']", "#[]")).unwrap_err().to_string();
+        assert!(err.contains("not plain at line 7") && err.contains(";\n  Unsupported dynamic Lake construct `meta if`") && err.contains("at line 9"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// #819 finding 2: the identity probe and `optional_package_config` read the workspace root as
+    /// the root package, so cedar's root-only `meta if … require` passes there as in the resolver,
+    /// while an unsupported root field still fails closed instead of being recorded.
+    #[test]
+    fn optional_package_config_parses_workspace_root_as_root_819() -> Result<()> {
+        let dir = make_temp_test_dir("root_pkg_819");
+        fs::write(dir.join("lake-manifest.json"), serde_json::json!({"version": "1.1.0", "packagesDir": ".lake/packages",
+            "packages": [{"type": "path", "scope": "", "name": "batteries", "inherited": false, "dir": ".lake/packages/batteries", "configFile": "lakefile.lean"}]}).to_string())?;
+        fs::write(dir.join("lakefile.lean"), CEDAR_LAKEFILE)?;
+        let pkg = optional_package_config(&dir)?.context("root config")?;
+        assert!(pkg.unsupported.is_none() && pkg.libs.len() == 3, "{pkg:?}");
+        assert!(resolve_package_config(&dir, false).is_err(), "dependency mode refuses the root-only `meta if`");
+        try_resolve_lean_args_for_path(&dir, Some(&dir.join("Cedar/Thm.lean")))?;
+        fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\ndef myRoots := #[`Demo]\npackage demo\nlean_lib Demo where\n  roots := myRoots\n")?;
+        assert!(optional_package_config(&dir).is_err(), "an unsupported root field fails closed");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Upstream Mathlib `b19a33db` declares `cache_service «mathlib-lakecache» :=
+    /// CacheService.downloadService "<url>" "<url>"`, the `lakefile.lean` form of the passive
+    /// `[[cache_service]]`: as a dependency it now reads with known output ownership. Any other
+    /// shape (interpolation, other constructors, trailing terms, attributes, escapes, a second
+    /// mention of `CacheService`) is still refused by the lexical gate.
+    #[test]
+    fn lakefile_lean_cache_service_is_passive_only_in_literal_shape() -> Result<()> {
+        let dir = make_temp_test_dir("lean_cache_service");
+        let lf = dir.join("lakefile.lean");
+        let mathlib = parse_lakefile_lean(&dir, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mathlib-b19a33db-lakefile.lean"), false)?;
+        assert!(mathlib.output_ownership_known && mathlib.unsupported.is_none() && mathlib.libs.iter().any(|l| l.name == "Mathlib"), "{mathlib:?}");
+        let parse = |svc: &str, root: bool| -> Result<PackageConfig> {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A\n{svc}"))?;
+            parse_lakefile_lean(&dir, &lf, root)
+        };
+        let good = "/-- Lake's cache.\nSecond line. -/\ncache_service «m-x» :=\n  CacheService.downloadService \"https://a/artifacts\"\n    \"https://a/revisions\"\n";
+        for root in [false, true] {
+            let p = parse(good, root)?;
+            assert!(p.output_ownership_known && p.unsupported.is_none() && p.libs.len() == 1, "{root}: {p:?}");
+            assert!(parse(&good.replace("«m-x»", "plain"), root).is_ok());
+        }
+        for bad in [
+            "cache_service x := CacheService.downloadService s!\"{(← IO.getEnv \"X\")}\" \"b\"\n",
+            "cache_service x := CacheService.uploadService \"a\" \"b\"\n",
+            "cache_service x := CacheService.downloadService \"a\" \"b\" |>.withScopes\n",
+            "cache_service x := CacheService.downloadService \"a\\\" \\\"b\" \"c\"\n",
+            "cache_service x := CacheService.downloadService \"a\"\n",
+            "cache_service x := CacheService.downloadService \"a\" \"b\" \"c\"\n",
+            "@[default_target]\ncache_service x := CacheService.downloadService \"a\" \"b\"\n",
+            "cache_service x := CacheService.downloadService \"a\" \"b\" -- c\n",
+            "def CacheService.downloadService (a b : String) : Nat := 0\ncache_service x := CacheService.downloadService \"a\" \"b\"\n",
+            "cache_service x := downloadService \"a\" \"b\"\n",
+            "cache_service x.y := CacheService.downloadService \"a\" \"b\"\n",
+        ] {
+            for root in [false, true] {
+                let r = parse(bad, root);
+                assert!(r.is_err() || r.is_ok_and(|p| !p.output_ownership_known && p.unsupported.is_some()), "{root}: {bad}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

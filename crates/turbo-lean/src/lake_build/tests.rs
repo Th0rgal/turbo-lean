@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,394 @@ use crate::pack;
 use crate::splitter::split_lean_source;
 
 use super::*;
+
+mod output_ownership {
+    use super::*;
+    use crate::module_builder::{build_module_dag, snapshot_import_config as snapshot};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    pub(crate) fn put(path: &Path, text: &str) -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        Ok(fs::write(path, text)?)
+    }
+    /// A canonical project with a `lakefile.toml` (or `lakefile.lean` when `config` starts with `import`).
+    pub(crate) fn project(tmp: &Path, case: &str, config: &str, files: &[(&str, &str)]) -> Result<PathBuf> {
+        let root = tmp.join(case);
+        let (name, text) = match config.strip_prefix("import") {
+            Some(_) => ("lakefile.lean", config.to_string()),
+            None => ("lakefile.toml", format!("name = \"app\"\n{config}")),
+        };
+        put(&root.join(name), &text)?;
+        put(&root.join("lean-toolchain"), "leanprover/lean4:v4.36.0")?;
+        for (rel, text) in files { put(&root.join(rel), text)?; }
+        Ok(root.canonicalize()?)
+    }
+    pub(crate) fn fixture(run: impl FnOnce(&Path, &TurboStore) -> Result<()>) -> Result<()> {
+        let _guard = pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("ownership-{}-{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(&tmp)?;
+        let tmp = tmp.canonicalize()?;
+        run(&tmp, &TurboStore::open(Some(&tmp.join("store")))?)?;
+        Ok(fs::remove_dir_all(tmp)?)
+    }
+    pub(crate) fn refused<T>(result: Result<T>) -> bool {
+        result.is_err_and(|e| format!("{e:#}").contains("ownership"))
+    }
+    pub(crate) fn read_only(path: &Path) -> Result<()> {
+        Ok(fs::set_permissions(path, fs::Permissions::from_mode(0o444))?)
+    }
+
+    #[test]
+    fn preflight_checks_late_sibling_and_alternate_leaf() -> Result<()> { fixture(|tmp, _| {
+        let root = project(tmp, "siblings", "[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]", &[
+            ("App/A.lean", "def a := 1"), ("App/B.lean", "def b := 2"),
+        ])?;
+        let cfg = snapshot(&root)?;
+        let mut dag = build_module_dag(&cfg, &["App".into()])?;
+        validate_module_outputs(&cfg, &dag)?;
+        let path = dag.nodes["App.B"].olean_path.with_extension("ir.sig.hash");
+        fs::create_dir_all(path.parent().unwrap())?;
+        symlink("missing", &path)?;
+        assert!(refused(validate_module_outputs(&cfg, &dag)));
+        fs::remove_file(&path)?;
+        dag.nodes.get_mut("App.B").unwrap().olean_path = root.join("App/B.olean");
+        assert!(refused(validate_module_outputs(&cfg, &dag)));
+        Ok(())
+    }) }
+
+    /// `c-rootguard-829` F1–F3, `director-rootguard829` F1–F4, `e760cb35` B3 at the layout level.
+    #[test]
+    fn layout_refuses_overlaps_aliases_markers_and_unknown_packages() -> Result<()> { fixture(|tmp, store| {
+        let lib = "srcDir = \"src\"\n[[lean_lib]]\nname = \"App\"\n";
+        let dep = "[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n";
+        let manifest = r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#;
+        let input = |path: &str| format!("import Lake\nopen Lake DSL\npackage app where\n  buildDir := \"out\"\n\
+            input_file hand where\n  path := \"{path}\"\nlean_lib App where\n  needs := #[hand]\n");
+        for (case, config, files, ok) in [
+            ("safe", format!("buildDir = \"out\"\n{lib}"), vec![], true),
+            ("source", format!("buildDir = \"src/out\"\n{lib}"), vec![], false),
+            ("module", "buildDir = \".\"\nirDir = \"App\"\n[[lean_lib]]\nname = \"App\"".into(), vec![], false),
+            ("marker", format!("buildDir = \"out\"\n{lib}"), vec![("out/lakefile.toml", "name = \"old\"")], false),
+            ("ancestor", format!("buildDir = \"gen/out\"\n{lib}"), vec![("gen/lake-manifest.json", "{}")], false),
+            ("dep-root", format!("buildDir = \"vendor/dep/out\"\n{lib}{dep}"), vec![("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", manifest)], false),
+            ("dep-unknown", format!("{lib}{dep}"), vec![("vendor/dep/lakefile.toml", "name = \"dep\"\nfutureField = 1"), ("lake-manifest.json", manifest)], false),
+            ("input", input("data/x.c"), vec![("data/x.c", "keep")], true),
+            ("fallback", input(".lake/build/ir/App/Dep.c"), vec![(".lake/build/ir/App/Dep.c", "keep")], false),
+        ] {
+            let root = project(tmp, case, &config, &files)?;
+            put(&root.join("src/App.lean"), "def x := 1")?;
+            put(&root.join("App.lean"), "def x := 1")?;
+            let cfg = snapshot(&root);
+            let outcome = cfg.and_then(|cfg| {
+                validate_output_layout(&cfg, &["App".into()])?;
+                validate_module_outputs(&cfg, &build_module_dag(&cfg, &["App".into()])?)?;
+                stage_lake_build_outputs(store, &root, Some(&cfg), None, Some(&[]), true, None)
+            });
+            assert_eq!(outcome.is_ok(), ok, "{case}: {outcome:?}");
+            if !ok { assert!(refused(outcome), "{case}"); }
+        }
+        // `c-rootguard-829` F3 / `director-rootguard829` F3–F4: manifestless `require`, nested
+        // `lakefile.lean` markers, a `binDir` inside a dependency, and an ancestor build root walk.
+        let exe = "[[lean_exe]]\nname = \"run\"\nroot = \"App\"\n";
+        for (case, config, files, targets) in [
+            ("manifestless", format!("buildDir = \"vendor\"\nirDir = \".\"\n{lib}roots = [\"dep.Sub\"]\n{dep}"),
+                vec![("vendor/dep/lakefile.lean", "import Lake\npackage dep\n"), ("src/dep/Sub.lean", "def s := 1")], vec!["App"]),
+            ("bin-dep", format!("buildDir = \".\"\nbinDir = \"vendor/dep/.lake/build/bin\"\n{lib}{exe}{dep}"),
+                vec![("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", manifest)], vec!["run"]),
+            ("ancestor-walk", format!("buildDir = \"vendor\"\n{lib}{dep}"), vec![("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", manifest)], vec![]),
+        ] {
+            let root = project(tmp, case, &config, &files)?;
+            put(&root.join("src/App.lean"), "def main : IO Unit := pure ()")?;
+            let targets: Vec<String> = targets.into_iter().map(Into::into).collect();
+            let outcome = snapshot(&root).and_then(|cfg| {
+                validate_output_layout(&cfg, &targets)?;
+                validate_module_outputs(&cfg, &build_module_dag(&cfg, &targets)?)
+            });
+            assert!(refused(outcome), "{case}");
+        }
+        // An internal symlink cannot redirect a build root, even onto another owned directory.
+        let root = project(tmp, "alias", &format!("buildDir = \"alias/out\"\n{lib}"), &[])?;
+        fs::create_dir_all(root.join("real"))?;
+        symlink("real", root.join("alias"))?;
+        assert!(refused(validate_output_layout(&snapshot(&root)?, &[])));
+        Ok(())
+    }) }
+
+    /// #819 / R-04: a dependency whose recipe bodies (`def`, `target`) the static reader cannot
+    /// follow (verity's `evmyul`, Mathlib's `proofwidgets`) keeps its confined build root owned. An
+    /// unread statement in its `package` block, an unknown field, a column-0 `;` or an escaping
+    /// `buildDir` still refuse it, and so does an unknown TOML field (`dep-unknown` above).
+    #[test]
+    fn dependency_recipe_bodies_keep_confined_build_root_owned_819() -> Result<()> { fixture(|tmp, store| {
+        let lib = "srcDir = \"src\"\n[[lean_lib]]\nname = \"App\"\n";
+        let dep = "[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n";
+        let manifest = r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#;
+        let recipe = "import Lake\nopen Lake DSL\npackage dep where\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n\
+            def clone (pkg : Package) : IO Unit := do\n  if true then dbg_trace \"x\"; pure ()\n  pure ()\n\
+            target ffi.o pkg : FilePath := do\n  pure (Job.pure (pkg.buildDir / \"ffi.o\"))\nlean_lib Dep\n";
+        for (case, dep_cfg, ok) in [
+            ("recipe", recipe.to_string(), true),
+            ("pkg-block", recipe.replace("  moreLeanArgs", "  if true then ()\n  moreLeanArgs"), false),
+            ("future-field", recipe.replace("  moreLeanArgs", "  futureDir := \"x\"\n  moreLeanArgs"), false),
+            ("semi-top", format!("{recipe}def a : Nat := Id.run do let x := 1; pure x\n"), false),
+            ("escape", recipe.replace("  moreLeanArgs", "  buildDir := \"../..\"\n  moreLeanArgs"), false),
+        ] {
+            let root = project(tmp, &format!("dep-{case}"), &format!("{lib}{dep}"), &[("vendor/dep/lakefile.lean", &dep_cfg), ("vendor/dep/Dep.lean", "def d := 1"), ("lake-manifest.json", manifest)])?;
+            put(&root.join("src/App.lean"), "def x := 1")?;
+            let cfg = snapshot(&root);
+            if case == "recipe" {
+                let dep = cfg.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?.dep_pkgs.first().context("dep")?;
+                assert!(!dep.output_ownership_known && dep.output_dirs_known && dep.unsupported.is_some(), "{dep:?}");
+            }
+            let outcome = cfg.and_then(|cfg| {
+                validate_output_layout(&cfg, &["App".into()])?;
+                validate_module_outputs(&cfg, &build_module_dag(&cfg, &["App".into()])?)?;
+                stage_lake_build_outputs(store, &root, Some(&cfg), None, Some(&[]), true, None)
+            });
+            assert_eq!(outcome.is_ok(), ok, "{case}: {outcome:?}");
+        }
+        // Lake accepts manifest entries it has not cloned: inside a package container they own nothing.
+        let two = |dir: &str| format!(r#"{{"version":7,"packagesDir":".lake/packages","packages":[{{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}},{{"type":"path","name":"ghost","dir":"{dir}","inherited":false,"scope":""}}]}}"#);
+        for (case, dir, ok) in [("ghost-container", ".lake/packages/ghost", true), ("ghost-tree", "vendor/ghost", false)] {
+            let root = project(tmp, case, &format!("{lib}{dep}"), &[("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", &two(dir))])?;
+            put(&root.join("src/App.lean"), "def x := 1")?;
+            let outcome = snapshot(&root).and_then(|cfg| validate_output_layout(&cfg, &["App".into()]));
+            assert_eq!(outcome.is_ok(), ok, "{case}: {outcome:?}");
+            if !ok { assert!(refused(outcome), "{case}"); }
+        }
+        Ok(())
+    }) }
+
+    /// `cf34e260` F1.1 (custom buildDir walk), F1.3 (Lakeless lexical binaries), F1.2 (clean
+    /// checkout with `.`-facets restores planned module outputs), and normalized `./` spellings.
+    #[test]
+    fn cached_outputs_restore_into_clean_checkouts() -> Result<()> { fixture(|tmp, store| {
+        for (case, config, rel, kind) in [
+            ("custom", Some("buildDir = \"out\""), "out/ffi/libnative.a", "staticlib"),
+            ("dotted", Some("buildDir = \"out/./sub\""), "out/sub/ffi/libnative.a", "staticlib"),
+            ("bare", None, ".lake/build/bin/tool", "exe"),
+        ] {
+            let root = match config {
+                Some(config) => project(tmp, case, config, &[(rel, "payload")])?,
+                None => { put(&tmp.join(case).join(rel), "payload")?; tmp.join(case) }
+            };
+            let cfg = config.map(|_| snapshot(&root)).transpose()?;
+            let rows = stage_lake_build_outputs(store, &root, cfg.as_ref(), None, None, true, None)?.0;
+            assert_eq!(rows.iter().map(|r| (r.rel_path.as_str(), r.kind.as_str())).collect::<Vec<_>>(), [(rel, kind)]);
+            fs::remove_dir_all(root.join(rel).parent().unwrap())?;
+            validate_cached_outputs(&root, cfg.as_ref(), None, true, &rows)?;
+            if cfg.is_some() { assert!(validate_cached_outputs(&root, cfg.as_ref(), None, false, &rows).is_err()); }
+            // A new package marker above the missing file ends ownership.
+            put(&root.join(rel).parent().unwrap().join("lakefile.toml"), "name = \"inactive\"")?;
+            assert!(validate_cached_outputs(&root, cfg.as_ref(), None, true, &rows).is_err());
+        }
+        for (case, ir) in [("dot", "."), ("vendor", "./.")] {
+            let build = if case == "dot" { "." } else { "vendor" };
+            let root = project(tmp, case, &format!("srcDir = \"src\"\nbuildDir = \"{build}\"\nirDir = \"{ir}\"\n\
+                nativeLibDir = \".\"\n[[lean_lib]]\nname = \"App\""), &[("src/App.lean", "def val := 2")])?;
+            let cfg = snapshot(&root)?;
+            let dag = build_module_dag(&cfg, &["App:shared".into()])?;
+            let node = &dag.nodes["App"];
+            let files = [crate::module_builder::module_setup_json_path(node), crate::module_builder::module_co_export_path(node), dag.shared_libs[0].path.clone()];
+            for file in &files { put(file, "generated")?; }
+            let rows = stage_lake_build_outputs(store, &root, Some(&cfg), Some(&dag), Some(&files), true, None)?.0;
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|r| crate::materialize_plan::is_safe_rel_path(&r.rel_path)), "{rows:?}");
+            for file in &files { fs::remove_file(file)?; }
+            validate_cached_outputs(&root, Some(&cfg), Some(&dag), false, &rows)?;
+            // A package root by itself owns no arbitrary files.
+            assert_eq!(validate_cached_outputs(&root, Some(&cfg), None, false, &rows).is_err(), case == "dot");
+            assert_eq!(validate_cached_outputs(&root, Some(&cfg), Some(&dag), true, &rows).is_err(), case == "dot");
+        }
+        Ok(())
+    }) }
+
+    /// `cf34e260` F3 and `e760cb35` B1 Repro 2: a quoted name is one path segment.
+    #[test]
+    fn quoted_and_dotted_module_stems_own_their_paths() -> Result<()> { fixture(|tmp, store| {
+        let root = project(tmp, "stem", "srcDir = \".\"\nbuildDir = \".\"\nirDir = \".\"\n[[lean_lib]]\nname = \"«Helper.Sub»\"",
+            &[("Helper.Sub.lean", "def x := 1"), ("Helper.Sub.c", "hand")])?;
+        read_only(&root.join("Helper.Sub.c"))?;
+        let cfg = snapshot(&root)?;
+        assert_eq!(cfg.root_pkg.libs[0].roots, ["«Helper.Sub»"]);
+        let err = validate_module_outputs(&cfg, &build_module_dag(&cfg, &["«Helper.Sub»".into()])?).unwrap_err();
+        assert!(err.to_string().contains("Helper.Sub.c"), "{err}");
+        assert_eq!(fs::read(root.join("Helper.Sub.c"))?, b"hand");
+        let lib = "[[lean_lib]]\nname = \"«A.B.C»\"";
+        for (case, layout, ok) in [("broad", "buildDir = \"A/out\"", true), ("ir", "buildDir = \".\"\nirDir = \"A/gen\"", true),
+                                   ("unsafe", "buildDir = \"A.B.C\"", false)] {
+            let root = project(tmp, case, &format!("srcDir = \".\"\n{layout}\n{lib}"), &[("A.B.C.lean", "def x := 1"), ("A.B.C/hand.c", "hand")])?;
+            let cfg = snapshot(&root)?;
+            let target = ["«A.B.C»".to_string()];
+            let checked = validate_output_layout(&cfg, &target).and_then(|_| validate_module_outputs(&cfg, &build_module_dag(&cfg, &target)?));
+            assert_eq!(checked.is_ok(), ok, "{case}: {checked:?}");
+            // A full walk of a build root that is the package itself is refused by design.
+            if case != "ir" { assert_eq!(stage_lake_build_outputs(store, &root, Some(&cfg), None, None, true, None).is_ok(), ok, "{case}"); }
+        }
+        // The refresh namespace is `A.B.C`, not `A/B/C`: its IR beside the source is refused by name.
+        let root = project(tmp, "refresh", &format!("srcDir = \".\"\nbuildDir = \".\"\nirDir = \".\"\n{lib}"), &[("A.B.C.lean", "def x := 1")])?;
+        let err = validate_refresh_outputs(&snapshot(&root)?, &[]).unwrap_err();
+        assert!(err.to_string().contains(&format!("{}", root.join("A.B.C.").display())), "{err}");
+        Ok(())
+    }) }
+}
+
+mod check_ownership {
+    use super::*;
+    use super::output_ownership::{fixture, project, put, read_only};
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    fn git(root: &Path, args: &[&str]) -> Result<()> {
+        let git = std::env::var_os("TURBO_LEAN_GIT").unwrap_or_else(|| "git".into());
+        let status = Command::new(git).current_dir(root).args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"]).args(args)
+            .envs([("GIT_AUTHOR_NAME", "T"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "T"), ("GIT_COMMITTER_EMAIL", "t@t")])
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?}");
+        Ok(())
+    }
+    fn commit(root: &Path) -> Result<()> {
+        ["init -q", "add -A", "commit -qm init"].iter().try_for_each(|a| git(root, &a.split(' ').collect::<Vec<_>>()))
+    }
+    fn check(store: &mut TurboStore, root: &Path, file: &str, emit: bool, decl: Option<&str>, sorry: bool) -> Result<serde_json::Value> {
+        crate::check::run_check_command_inner(store, true, true, false, emit, root.join(file), decl.map(Into::into),
+            root.to_path_buf(), Some(1), false, None, sorry)
+    }
+    /// The outermost error is the preflight refusal, not a later failure that mentions it.
+    fn refused<T>(result: Result<T>) -> bool {
+        result.is_err_and(|e| e.to_string().contains("Lake output ownership"))
+    }
+    fn rows(store: &TurboStore) -> Result<i64> {
+        ["actions", "action_outputs", "blobs", "worktree_file_blobs"].iter().try_fold(0, |n, t| {
+            Ok(n + store.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0))?)
+        })
+    }
+
+    /// `cf34e260` F2.1/F2.2 and `e760cb35` B2: every check mode refuses before import refresh,
+    /// purge, elaboration, `.olean` write or CAS commit, with and without non-local edits at `HEAD`.
+    /// The edit does not elaborate, so a refusal after elaboration would report that error instead.
+    #[test]
+    fn check_preflights_forward_and_reverse_outputs() -> Result<()> { fixture(|tmp, _| {
+        let seed = "lean_lib Seed\nlean_lib App where\n  globs := #[.submodules `App]\n";
+        let lean = |pkg: &str, extra: &str| format!("import Lake\nopen Lake DSL\npackage app where\n  srcDir := \"src\"\n  \
+            buildDir := \".\"\n  irDir := \".\"\n  leanLibDir := \"objs\"\n{pkg}{extra}{seed}");
+        let dep = "require dep from \"vendor/dep\"\n";
+        let manifest = r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#;
+        let sources = [("src/Seed.lean", "def seed := 1\n"), ("src/App/Sub.lean", "import Seed\n#eval seed\n")];
+        let toml = |ir: &str| format!("srcDir = \"src\"\nbuildDir = \".\"\nirDir = \"{ir}\"\n[[lean_lib]]\nname = \"Helper\"\n[[lean_lib]]\nname = \"App\"\n");
+        for (case, config, extra, hand) in [
+            ("forward", toml("src"), vec![("src/App.lean", "import Helper\n"), ("src/Helper.lean", "#eval 1\n")], "src/Helper.c"),
+            ("reverse", toml(".") + "[[lean_lib]]\nname = \"src\"",
+                vec![("src/Helper.lean", "def h := 1\n"), ("src/App.lean", "def a := 1\n"), ("src/src/Dep.lean", "import Helper\n#eval h\n")],
+                "src/Dep.c"),
+            ("input", lean("", "input_file hand where\n  path := \"App/Sub.c\"\n"), vec![], "App/Sub.c"),
+            ("marker", lean("", ""), vec![("App/lakefile.toml", "name = \"old\"")], "App/Sub.c"),
+            ("alias", lean("", ""), vec![("gen/Sub.c", "hand")], "gen/Sub.c"),
+            ("dep", lean(dep, ""), vec![("vendor/dep/lakefile.toml", "name = \"dep\"\nbuildDir = \".\"\nirDir = \".\"\n[[lean_lib]]\nname = \"Dep\""),
+                ("vendor/dep/Dep.lean", "def d := 1\n"), ("lake-manifest.json", manifest)], "vendor/dep/Dep.c"),
+        ] {
+            let mut files = extra.clone();
+            if case != "forward" && case != "reverse" { files.extend(sources); }
+            let root = project(tmp, case, &config, &files)?;
+            if case == "alias" { symlink("gen", root.join("App"))?; } else { put(&root.join(hand), "hand")?; }
+            read_only(&root.join(hand))?;
+            let mut store = TurboStore::open(Some(&root.join(".store")))?;
+            commit(&root)?;
+            let target = if case == "forward" { "src/App.lean" } else if case == "reverse" { "src/Helper.lean" } else { "src/Seed.lean" };
+            for edited in [false, true] {
+                if edited { fs::write(root.join(target), format!("{}theorem extra : True := missingIdent\n", fs::read_to_string(root.join(target))?))?; }
+                for (emit, decl, file) in [(false, None, target), (true, None, target), (false, Some("extra"), target), (false, None, "src")] {
+                    let result = check(&mut store, &root, file, emit, decl, false);
+                    // Before the edit `extra` does not exist, so #853's `--decl` preflight refuses first (also before any write).
+                    let decl_miss = !edited && decl.is_some() && result.as_ref().is_err_and(|e| e.to_string().starts_with("Declaration `extra` not found"));
+                    assert!(decl_miss || refused(result), "{case} edited={edited} emit={emit} decl={decl:?} {file}");
+                }
+                let meta = fs::metadata(root.join(hand))?;
+                assert_eq!((fs::read(root.join(hand))?, meta.mode() & 0o777), (b"hand".to_vec(), 0o444), "{case}");
+                assert!(!root.join("objs").exists() && !root.join("src/Seed.c").exists() && rows(&store)? == 0, "{case}");
+            }
+        }
+        // Positive control: a disjoint layout checks the edit and its reverse dependents.
+        let root = project(tmp, "safe", &lean("", "").replace("irDir := \".\"", "irDir := \"ir\""), &sources)?;
+        let mut store = TurboStore::open(Some(&root.join(".store")))?;
+        commit(&root)?;
+        fs::write(root.join("src/Seed.lean"), "def seed := 1\ndef extra := 2\n")?;
+        let out = check(&mut store, &root, "src/Seed.lean", false, None, false)?;
+        assert!(out["status"] == "file_verified" && out["phase_timings"]["phases_ms"]["dependent_recheck"].is_number(), "{out:#}");
+        let out = check(&mut store, &root, "src/Seed.lean", true, None, false)?;
+        assert!(out["olean_emitted"] == true && root.join("objs/Seed.olean").is_file(), "{out:#}");
+        Ok(())
+    }) }
+
+    /// `e760cb35` B3: sorry, refresh and stale purges validate `.lake/build` fallbacks and never
+    /// unlink a protected `0o444` input there, nor follow a symlinked fallback directory.
+    #[test]
+    fn fallback_purges_keep_protected_inputs() -> Result<()> { fixture(|tmp, _| {
+        let input = ".lake/build/ir/App/Dep.c";
+        let root = project(tmp, "b3", &format!("import Lake\nopen Lake DSL\npackage app where\n  buildDir := \"out\"\n\
+            input_file hand where\n  path := \"{input}\"\nlean_lib App where\n  needs := #[hand]\n"),
+            &[("App.lean", "import App.Dep\n"), ("App/Dep.lean", "theorem t : 1 = 1 := sorry\n"), (input, "hand")])?;
+        read_only(&root.join(input))?;
+        let mut store = TurboStore::open(Some(&root.join(".store")))?;
+        commit(&root)?;
+        assert!(refused(validate_check_layout(&root)));
+        assert!(refused(purge_workspace_sorry_artifacts_and_manifest(&root, &[root.join("App/Dep.lean")], &[])));
+        purge_sorry_artifacts_after_allow_sorry_failure(&root, &[root.join("App/Dep.lean")]);
+        for (file, sorry) in [("App/Dep.lean", true), ("App.lean", true), ("App.lean", false)] {
+            assert!(refused(check(&mut store, &root, file, false, None, sorry)), "{file}");
+        }
+        assert_eq!((fs::read(root.join(input))?, fs::metadata(root.join(input))?.mode() & 0o777), (b"hand".to_vec(), 0o444));
+        // The removal primitive itself refuses a redirected fallback directory.
+        let root = project(tmp, "link", "", &[("keep/Dep.c", "keep")])?;
+        fs::create_dir_all(root.join(".lake/build/ir"))?;
+        symlink("../../../keep", root.join(".lake/build/ir/App"))?;
+        assert!(remove_module_build_artifacts_checked(&root, "App/Dep").is_err());
+        assert_eq!(fs::read(root.join("keep/Dep.c"))?, b"keep");
+        Ok(())
+    }) }
+}
+
+    #[test]
+    fn configured_lean_path_preserves_base_and_search_order() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-lean-path-{}-{}", std::process::id(), pack::next_tmp_id()
+        ));
+        let dep = dir.join("vendor/dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lake-manifest.json"), r#"{"packages":[
+            {"name":"dep","type":"path","dir":"vendor/dep","configFile":"lakefile.lean"}
+        ]}"#)?;
+        let root = dir.canonicalize()?;
+        let fallback = root.join(".lake/build/lib/lean");
+        let extra = root.join(".lake/packages/extra/.lake/build/lib/lean");
+        fs::create_dir_all(&fallback)?;
+        fs::create_dir_all(&extra)?;
+        fs::create_dir_all(root.join(".lake/packages/missing"))?;
+        assert!(collect_project_lean_lib_dirs(Path::new("")).is_empty());
+        for (raw, prefix) in [("", ""), (".", ""), ("././", ""), ("./out/.", "out")] {
+            fs::write(root.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{raw}\"\n"))?;
+            fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{raw}\"\n"))?;
+            let rel = Path::new(prefix).join("lib/lean");
+            let local = root.join(&rel);
+            let dependency = dep.canonicalize()?.join(&rel);
+            fs::create_dir_all(&local)?;
+            fs::create_dir_all(&dependency)?;
+            // Preserve a dot supplied by the caller, but never add one from buildDir.
+            let base = root.join(".");
+            let dirs = collect_project_lean_lib_dirs(&base);
+            let expected = [base.join(&rel), base.join(".lake/build/lib/lean"), dependency.clone(), base.join(".lake/packages/extra/.lake/build/lib/lean")];
+            assert_eq!(dirs.iter().map(|p| p.as_os_str()).collect::<Vec<_>>(), expected.each_ref().map(|p| p.as_os_str()));
+            let paths = [&local, &fallback, &dependency, &extra].map(|p| p.to_str().unwrap());
+            let env = spawn_lake_env(&root)?;
+            let remote = resolve_remote_lean_path(&root, None);
+            for rendered in [&env["LEAN_PATH"], &remote] {
+                assert_eq!(rendered.split(':').take(paths.len()).collect::<Vec<_>>(), paths);
+            }
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
@@ -937,6 +1325,67 @@ use super::*;
         Ok(())
     }
 
+    /// #813: after a single-file `check`, changed Lake inputs refresh only input-bearing targets
+    /// in the checked file's import cone (its imports, its reverse dependents and their imports).
+    /// `Other` is unrelated to `Smoke`, so `Smoke` is deferred,
+    /// stays stale on disk, and the inputs digest is not recorded over it. A file that is itself
+    /// input-bearing still refreshes `Smoke`.
+    #[test]
+    fn single_file_check_refreshes_only_input_bearing_targets_in_its_import_cone() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = input_bearing_tree("cone")?;
+        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
+            && Command::new("lake").arg("build").arg("Smoke").arg("Other").current_dir(&proj).output().is_ok_and(|o| o.status.success());
+        let res = (|| -> Result<()> {
+            if !built {
+                return Ok(());
+            }
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            let olean = proj.join(".lake/build/lib/lean/Smoke/A.olean");
+            let before = fs::metadata(&olean)?.modified()?;
+            fs::write(proj.join("Data/a.sol"), "contract A { uint x; }")?;
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("Other.lean"), false, true, false, true)?;
+            assert_eq!(fs::metadata(&olean)?.modified()?, before, "unrelated input-bearing `Smoke` must not be rebuilt");
+            assert!(lake_inputs_changed_since_manifest(&proj), "deferred targets must stay recorded as stale");
+            assert_eq!(crate::phase_timing::check_activity(), "hydrating traces");
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("Smoke/A.lean"), false, true, false, true)?;
+            assert_ne!(fs::metadata(&olean)?.modified()?, before, "an input-bearing target in the cone is refreshed");
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
+    /// #797: `--disallow-statement-changes` refuses a statement change against `HEAD` before any
+    /// Lean or Lake run, and lets a proof-only edit through.
+    #[test]
+    fn disallow_statement_changes_refuses_statement_edits_only() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("turbo_stmt_gate_{}_{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        let Some(git) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&dir)? else {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        };
+        let res = (|| -> Result<()> {
+            fs::write(dir.join("T.lean"), "theorem t : 1 = 1 := rfl\n")?;
+            for args in [&["init", "-q"][..], &["add", "T.lean"], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"]] {
+                anyhow::ensure!(Command::new(&git).args(args).current_dir(&dir).env("GIT_CONFIG_GLOBAL", "/dev/null").status()?.success());
+            }
+            fs::write(dir.join("T.lean"), "theorem t : 2 = 2 := rfl\n")?;
+            ensure_no_statement_changes_for_check(&dir, Path::new("T.lean"))?;
+            std::env::set_var(DISALLOW_STATEMENT_CHANGES_ENV, "1");
+            let err = ensure_no_statement_changes_for_check(&dir, Path::new("T.lean")).expect_err("statement edit must be refused");
+            assert!(format!("{err:#}").contains("STATEMENT CHANGED"), "{err:#}");
+            fs::write(dir.join("T.lean"), "theorem t : 1 = 1 := by rfl\n")?;
+            ensure_no_statement_changes_for_check(&dir, Path::new("T.lean"))
+        })();
+        std::env::remove_var(DISALLOW_STATEMENT_CHANGES_ENV);
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// A manifest entry has to name the input bytes it was recorded against, and a *missing* entry
     /// has to read as stale once the package declares inputs.
     ///
@@ -1170,7 +1619,7 @@ use super::*;
             }
             assert_eq!(auto_hardlink_worktree_oleans_from_main_repo(&project), 0);
             // Same staging function used by build and pr-verify. It still ingests CAS bytes.
-            let (outputs, blobs) = stage_lake_build_outputs(&store, &project)?;
+            let (outputs, blobs) = stage_lake_build_outputs(&store, &project, None, None, None, true, None)?;
             assert_eq!(outputs.len(), 2);
             assert_eq!(blobs.len(), 1);
             // Shared CAS restore used by build, ci-verify and module builds.
@@ -1214,7 +1663,7 @@ use super::*;
             "[worktree]\nauto_link = true\n",
         )?;
         std::env::remove_var("TURBO_LEAN_NO_WORKTREE_LINK");
-        stage_lake_build_outputs(&store, &project)?;
+        stage_lake_build_outputs(&store, &project, None, None, None, true, None)?;
         for rel in ["Readonly.olean", "Linked.ilean"] {
             let m = fs::metadata(project.join(".lake/build/lib/lean").join(rel))?;
             assert_eq!(m.nlink(), 1);
@@ -5259,7 +5708,7 @@ lean_lib «PrintAxioms» where
                 "@demo/Assurance",
                 "@demo/VerityUnionAxioms",
                 "@demo/PrintAxioms",
-                "@demo/audit-controls:default",
+                "@demo/«audit-controls»:default",
             ] {
                 assert!(
                     closure_cfg_only.dag_seeds.iter().any(|s| s == must_seed),
@@ -5638,3 +6087,502 @@ lean_lib «PrintAxioms» where
             Err(payload) => std::panic::resume_unwind(payload),
         }
     }
+
+    /// CI regression: `lean-sys` pins an uninstalled toolchain with an `extern_lib`; key and build under the root's.
+    #[cfg(unix)]
+    #[test]
+    fn slice2a_dep_with_uninstalled_toolchain_keys_and_builds_under_root() -> Result<()> {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("s2a-tc-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        let (root, dep, tc) = (base.join("app"), base.join("app/.lake/packages/Dep"), include_str!("../../../../lean/lean-toolchain").trim());
+        fs::create_dir_all(dep.join("c"))?;
+        for (p, s) in [
+            (root.join("lean-toolchain"), format!("{tc}\n")), (dep.join("lean-toolchain"), "leanprover/lean4:v99.99.99\n".into()),
+            (root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_lib]]\nname = \"App\"\n".into()),
+            (root.join("lake-manifest.json"), "{\"name\":\"app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.lean\",\"inherited\":false}]}\n".into()),
+            (dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\nopen System (FilePath)\npackage dep\ntarget shim_o pkg : FilePath := do\n  let srcJob ← inputTextFile <| pkg.dir / \"c\" / \"shim.c\"\n  buildO (pkg.buildDir / \"c\" / \"shim.o\") srcJob #[] #[\"-fPIC\"] \"cc\"\nextern_lib libshim pkg := do\n  let o ← shim_o.fetch\n  buildStaticLib (pkg.staticLibDir / nameToStaticLib \"shim\") #[o]\n@[default_target]\nlean_lib Dep\n".into()),
+            (dep.join("c/shim.c"), "int shim_v(void) { return 4; }\n".into()), (dep.join("Dep.lean"), "def depV : Nat := 4\n".into()),
+            (root.join("App.lean"), "import Dep\ntheorem app_thm : depV = 4 := rfl\n".into()),
+        ] { fs::write(p, s)?; }
+        let res = (|| -> Result<()> {
+            let mut store = TurboStore::open(Some(&base.join("store")))?; let k0 = compute_project_interface_key_fast_summary(&store, &root, tc, &[], "local_unaudited")?;
+            fs::write(dep.join("Dep.lean"), "def depV : Nat := 4\ndef depW : Nat := 1\n")?; let k1 = compute_project_interface_key_fast_summary(&store, &root, tc, &[], "local_unaudited")?;
+            assert!(k0.0 != k1.0 && k0.1 != k1.1, "dependency edit must move both keys"); run_build_command_with_diagnostics_and_audit(&mut store, true, vec!["App".into()], root.clone(), "trusted".into(), 1, false, None, false)?;
+            assert!(root.join(".lake/build/lib/lean/App.olean").is_file()); Ok(())
+        })();
+        let _ = fs::remove_dir_all(&base); res
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slice2a_hidden_dep_native_staging_and_cone_seeding() -> Result<()> {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("s2a-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        for sub in ["app/.lake/packages/Dep/Dep", "app/.lake/packages/Dep/lsrc/.hidden", "app/.lake/packages/Dep/esrc", "app/Unbuilt", "ext_a", "ext_b"] { fs::create_dir_all(dir.join(sub))?; }
+        let base = dir.canonicalize()?;
+        let (root, dep) = (base.join("app"), base.join("app/.lake/packages/Dep"));
+        let tc = "leanprover/lean4:v4.36.0";
+        let cfg_dirs = "leanLibDir = \"objs\"\nirDir = \"gen\"\n";
+        for s in ["ext_a/Sym.lean", "ext_b/Sym.lean"] { fs::write(base.join(s), "def symVal : Nat := 5\n")?; }
+        symlink(base.join("ext_a/Sym.lean"), dep.join("Dep/Sym.lean"))?;
+        let dep_toml = |extra: &str| format!("name = \"dep\"\ndefaultTargets = [\"Dep\"]\n{cfg_dirs}{extra}[[lean_lib]]\nname = \"Dep\"\n[[lean_lib]]\nname = \"SubLib\"\nsrcDir = \"lsrc\"\n[[lean_exe]]\nname = \"dep_cli\"\nsrcDir = \"esrc\"\nroot = \"DMain\"\n");
+        for (p, s) in [
+            (root.join("lean-toolchain"), format!("{tc}\n")),
+            (root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\"]\n{cfg_dirs}[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_lib]]\nname = \"App\"\n[[lean_lib]]\nname = \"ExtraLib\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n")),
+            (root.join("lake-manifest.json"), "{\"name\":\"app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}]}\n".into()),
+            (dep.join("lakefile.toml"), dep_toml("")),
+            (dep.join("Dep/Leaf.lean"), "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n".into()),
+            (dep.join("Dep/Stable.lean"), "def stableV : Nat := 7\n".into()),
+            (dep.join("Dep.lean"), "import Dep.Leaf\nimport Dep.Stable\ndef totalV : Nat := seed + stableV\n".into()),
+            (dep.join("lsrc/.hidden/DotMod.lean"), "def dotV : Nat := 3\n".into()),
+            (dep.join("esrc/DMain.lean"), "def main : IO Unit := pure ()\n".into()),
+            (root.join("App.lean"), "import Dep\ntheorem app_thm : totalV = 18 := rfl\n".into()),
+            (root.join("ExtraLib.lean"), "theorem extra_thm : 2 = 2 := rfl\n".into()),
+            (root.join("Unbuilt/Rogue.lean"), "theorem rogue_thm : 3 = 3 := rfl\n".into()),
+            (root.join("Main.lean"), "import Dep\ndef main : IO Unit := IO.println s!\"{seed}|{totalV}\"\n".into()),
+        ] { fs::write(p, s)?; }
+        let res = (|| -> Result<()> {
+            let mut store = TurboStore::open(Some(&base.join("store")))?;
+            let keys_all = |s: &TurboStore| -> Result<Vec<(String, String)>> {
+                [[].as_slice(), &["App".to_string()], &["tool".to_string()]].into_iter()
+                    .map(|t| compute_project_interface_key_fast_summary(s, &root, tc, t, "local_unaudited").map(|(k, ih, _)| (k, ih)))
+                    .collect()
+            };
+            let k_base = keys_all(&store)?;
+            for (path, edited, orig) in [
+                (dep.join("Dep/Leaf.lean"), "def seed : Nat := 29\ntheorem dep_thm : 29 = 29 := rfl\n", "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n"),
+                (dep.join("lsrc/.hidden/DotMod.lean"), "def dotV : Nat := 9\n", "def dotV : Nat := 3\n"),
+                (dep.join("esrc/DMain.lean"), "def dExtra : Nat := 1\ndef main : IO Unit := pure ()\n", "def main : IO Unit := pure ()\n"),
+            ] {
+                fs::write(&path, edited)?;
+                for ((k0, i0), (k1, i1)) in k_base.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+                fs::write(&path, orig)?;
+            }
+            fs::remove_file(dep.join("Dep/Sym.lean"))?; symlink(base.join("ext_b/Sym.lean"), dep.join("Dep/Sym.lean"))?;
+            for ((k0, i0), (k1, i1)) in k_base.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+            fs::write(dep.join("lakefile.toml"), dep_toml("weakLeanArgs = [\"-DwarningAsError=false\"]\n"))?;
+            for ((k0, i0), (k1, i1)) in k_base.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+            fs::write(dep.join("lakefile.toml"), dep_toml(""))?;
+            symlink(dep.join("Dep"), dep.join("Dep/cycle"))?;
+            assert!(compute_project_interface_key_fast_summary(&store, &root, tc, &[], "local_unaudited").is_err());
+            assert!(compute_project_interface_key_fast_summary(&store, &root, tc, &["tool".into()], "local_unaudited").is_err());
+            for f in ["Dep/cycle", "Dep/Sym.lean"] { fs::remove_file(dep.join(f))?; }
+
+            let run_tool = |s: &mut TurboStore| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, vec!["tool".into()], root.clone(), "trusted".into(), 1, false, None, false)?;
+                let o = Command::new(root.join(".lake/build/bin/tool")).output()?; assert!(o.status.success());
+                Ok(String::from_utf8(o.stdout)?.trim().to_string())
+            };
+            assert_eq!(run_tool(&mut store)?, "11|18");
+            let (leaf_obj, stable_obj) = (dep.join(".lake/build/gen/Dep/Leaf.c.o.export"), dep.join(".lake/build/gen/Dep/Stable.c.o.export"));
+            let cold_leaf_bytes = fs::read(&leaf_obj)?;
+            assert_eq!(run_tool(&mut store)?, "11|18"); assert_eq!(fs::metadata(&leaf_obj)?.nlink(), 1);
+            fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 29\ntheorem dep_thm : 29 = 29 := rfl\n")?;
+            assert_eq!(run_tool(&mut store)?, "29|36"); assert!(fs::read(&leaf_obj)? != cold_leaf_bytes && stable_obj.is_file());
+            let stale_bc = dep.join(".lake/build/gen/Dep/Leaf.bc");
+            for sfx in ["", ".hash", ".trace"] { fs::write(format!("{}{sfx}", stale_bc.display()), b"stale")?; }
+            fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n")?;
+            assert_eq!(run_tool(&mut store)?, "11|18"); assert!(fs::read(&leaf_obj)? == cold_leaf_bytes && !stale_bc.exists());
+            fs::write(format!("{}.hash", root.join(".lake/build/bin/tool").display()), "0000000000000000\n")?;
+            assert_eq!(run_tool(&mut store)?, "11|18");
+
+            run_build_command_with_diagnostics_and_audit(&mut store, true, vec!["App".into()], root.clone(), "trusted".into(), 1, true, None, true)?;
+            for req in [false, true] { let _ = seed_project_theorem_shards(&mut store, &root, tc, "trusted", req)?; }
+            let mut stmt = store.conn.prepare("SELECT o.rel_path FROM action_outputs o JOIN actions a ON a.action_key = o.action_key WHERE a.kind = 'theorem_shard' AND a.trust_domain = 'trusted' ORDER BY o.rel_path")?;
+            let seeded_names: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+            assert_eq!(seeded_names, vec!["thm:app_thm".to_string()]); drop(stmt);
+
+            let prev_excl: Vec<_> = ["TURBO_LEAN_EXCLUDE", "TURBO_LEAN_CLI_EXCLUDE", "TURBO_LEAN_EXCLUDE_ROOT"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
+            let excl_res = (|| -> Result<()> {
+                for (k, v) in [("TURBO_LEAN_CLI_EXCLUDE", "Dep,ExcludedReal/**"), ("TURBO_LEAN_EXCLUDE", "src/**,lsrc/**,esrc/**,Dep/**")] { std::env::set_var(k, v); }
+                std::env::set_var("TURBO_LEAN_EXCLUDE_ROOT", &root);
+                assert!(crate::splitter::rel_path_excluded("Dep/Leaf.lean") && crate::splitter::rel_path_excluded("lsrc/.hidden/DotMod.lean"));
+                let kx0 = keys_all(&store)?;
+                assert_eq!(run_tool(&mut store)?, "11|18");
+                fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 29\ntheorem dep_thm : 29 = 29 := rfl\n")?;
+                for ((k0, i0), (k1, i1)) in kx0.iter().zip(&keys_all(&store)?) { assert!(k0 != k1 && i0 != i1); }
+                assert_eq!(run_tool(&mut store)?, "29|36");
+                fs::write(dep.join("Dep/Leaf.lean"), "def seed : Nat := 11\ntheorem dep_thm : 11 = 11 := rfl\n")?;
+                fs::create_dir_all(root.join("ExcludedReal"))?; fs::write(root.join("ExcludedReal/RealMod.lean"), "theorem leaked_sym_thm : 4 = 4 := rfl\n")?;
+                fs::remove_file(root.join("ExtraLib.lean"))?; symlink(root.join("ExcludedReal/RealMod.lean"), root.join("ExtraLib.lean"))?;
+                assert_eq!(seed_project_theorem_shards_for_targets(&mut store, &root, tc, "trusted", &["ExtraLib".into()], false)?.1, 0);
+                Ok(())
+            })();
+            for (k, v) in prev_excl { match v { Some(val) => std::env::set_var(k, val), None => std::env::remove_var(k) } }
+            excl_res?;
+
+            let (froot, fdep) = (base.join("flat_app"), base.join("flat_app/.lake/packages/Dep"));
+            for sub in ["cmd_a", "cmd_b", ".lake/packages/Dep/.lake/build/c", ".lake/packages/Dep/.lake/build/lib"] { fs::create_dir_all(froot.join(sub))?; }
+            let flat_toml = |b_root: &str| format!("name = \"flat_app\"\ndefaultTargets = [\"tool_a\"]\nbuildDir = \"./out\"\nleanLibDir = \".\"\nirDir = \".\"\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_lib]]\nname = \"FApp\"\n[[lean_exe]]\nname = \"tool_a\"\nsrcDir = \"cmd_a\"\nroot = \"Main\"\n[[lean_exe]]\nname = \"tool_b\"\nsrcDir = \"cmd_b\"\nroot = \"{b_root}\"\n");
+            for (p, s) in [
+                (froot.join("lean-toolchain"), format!("{tc}\n")),
+                (froot.join("lakefile.toml"), flat_toml("Main")),
+                (froot.join("lake-manifest.json"), "{\"name\":\"flat_app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}]}\n".into()),
+                (fdep.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"FDep\"]\nleanLibDir = \".\"\nirDir = \".\"\n[[lean_lib]]\nname = \"FDep\"\n".into()),
+                (fdep.join("FDep.lean"), "def fdepV : Nat := 40\n".into()),
+                (froot.join("FApp.lean"), "import FDep\ndef fappV : Nat := fdepV + 2\n".into()),
+                (froot.join("cmd_a/Main.lean"), "import FApp\ndef main : IO Unit := IO.println s!\"A:{fappV}\"\n".into()),
+                (froot.join("cmd_b/Main.lean"), "import FDep\ndef main : IO Unit := IO.println s!\"B:{fdepV}\"\n".into()),
+                (froot.join("cmd_b/MainB.lean"), "import FDep\ndef main : IO Unit := IO.println s!\"B:{fdepV}\"\n".into()),
+                (fdep.join(".lake/build/c/shim.o"), "fake_obj_bytes".into()),
+                (fdep.join(".lake/build/lib/libshim.a"), "fake_archive_bytes".into()),
+            ] { fs::write(p, s)?; }
+            // Lake keys module jobs by name, so two executables sharing root `Main` fail closed.
+            let dup = crate::module_builder::resolve_project_config(&froot).expect_err("duplicate executable root");
+            assert!(format!("{dup:#}").contains("Duplicate Lake executable root `Main`"), "{dup:#}");
+            fs::write(froot.join("lakefile.toml"), flat_toml("MainB"))?;
+            crate::module_builder::clear_project_config_memo();
+            let dup_cfg = crate::module_builder::resolve_project_config(&froot)?;
+            let (et_a, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_a".into()]);
+            let (et_b, _) = crate::module_builder::resolve_requested_exe_link_targets(&dup_cfg, &["tool_b".into()]);
+            assert!(super::build::collect_workspace_target_cone(&dup_cfg, &[], &et_a)?.1.iter().any(|s| s.src_path == froot.join("cmd_a/Main.lean")));
+            assert!(super::build::collect_workspace_target_cone(&dup_cfg, &["FDep".into()], &et_b)?.1.iter().any(|s| s.src_path == froot.join("cmd_b/MainB.lean")));
+            let mut fstore = TurboStore::open(Some(&base.join("fstore")))?;
+            let run_flat = |s: &mut TurboStore, tgts: Vec<String>, bin: &str| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, tgts, froot.clone(), "trusted".into(), 1, false, None, false)?;
+                let o = Command::new(froot.join("out/bin").join(bin)).output()?; assert!(o.status.success());
+                Ok(String::from_utf8(o.stdout)?.trim().to_string())
+            };
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            assert_eq!(run_flat(&mut fstore, vec!["tool_b".into()], "tool_b")?, "B:40");
+            for tbl in ["action_outputs", "worktree_installations"] {
+                let mut q = fstore.conn.prepare(&format!("SELECT rel_path FROM {tbl}"))?;
+                let rps: Vec<String> = q.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+                assert!(!rps.is_empty() && rps.iter().filter(|r| !r.starts_with("thm:")).all(|r| !r.contains("/./") && !r.starts_with("./") && crate::materialize_plan::is_safe_rel_path(r)));
+            }
+            for d in [froot.join("out"), fdep.join(".lake")] { fs::remove_dir_all(d)?; }
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            assert_eq!(run_flat(&mut fstore, vec!["tool_b".into()], "tool_b")?, "B:40");
+            fs::write(froot.join("out/Main.bc"), b"stale")?;
+            fs::write(fdep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            fs::write(fdep.join(".lake/build/FDep.bc"), b"keep")?;
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            assert!(!froot.join("out/Main.bc").exists() && fdep.join(".lake/build/FDep.bc").exists());
+            for f in ["turbo-lean.toml", ".lake/build/FDep.bc"] { fs::remove_file(fdep.join(f))?; }
+            use std::os::unix::fs::PermissionsExt;
+            let detached_rels = ["out/FApp.olean", "out/FApp.ilean", "out/bin/tool_a", ".lake/packages/Dep/.lake/build/c/shim.o", ".lake/packages/Dep/.lake/build/lib/libshim.a", ".lake/packages/Dep/.lake/build/FDep.c", ".lake/packages/Dep/.lake/build/FDep.c.hash"];
+            for rp in detached_rels {
+                let m = fs::metadata(froot.join(rp))?;
+                let lm: String = fstore.conn.query_row("SELECT link_mode FROM worktree_installations WHERE rel_path = ?1", [rp], |r| r.get(0))?;
+                assert!(m.nlink() == 1 && (m.permissions().mode() & 0o200) != 0 && matches!(lm.as_str(), "copy" | "reflink"), "expected detached copy for {rp}: {lm}");
+            }
+            let pm = fs::metadata(froot.join(".lake/packages/Dep/.lake/build/FDep.olean"))?;
+            let plm: String = fstore.conn.query_row("SELECT link_mode FROM worktree_installations WHERE rel_path = '.lake/packages/Dep/.lake/build/FDep.olean'", [], |r| r.get(0))?;
+            assert!(pm.nlink() >= 2 && (pm.permissions().mode() & 0o222) == 0 && plm == "hardlink");
+            let inos0: Vec<u64> = detached_rels.iter().map(|rp| Ok(fs::metadata(froot.join(rp))?.ino())).collect::<Result<_>>()?;
+            assert_eq!(run_flat(&mut fstore, vec![], "tool_a")?, "A:42");
+            let inos1: Vec<u64> = detached_rels.iter().map(|rp| Ok(fs::metadata(froot.join(rp))?.ino())).collect::<Result<_>>()?;
+            assert_eq!(inos0, inos1);
+            let cas_snap: Vec<(PathBuf, Vec<u8>)> = WalkDir::new(base.join("fstore/blobs")).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| Ok((e.path().to_path_buf(), fs::read(e.path())?))).collect::<Result<_>>()?;
+            fs::write(froot.join("FApp.lean"), "import FDep\ndef fappV : Nat := fdepV + 3\n")?;
+            assert!(Command::new("lake").args(["build", "tool_a"]).current_dir(&froot).output()?.status.success());
+            assert_eq!(String::from_utf8(Command::new(froot.join("out/bin/tool_a")).output()?.stdout)?.trim(), "A:43");
+            for (bp, orig_b) in cas_snap { assert_eq!(fs::read(&bp)?, orig_b); }
+
+            for p in [froot.join("./out/./FApp.olean"), PathBuf::from("./out/./FApp.olean")] {
+                assert_eq!(super::build::clean_worktree_rel_path(&p, Path::new("."), &froot).as_deref(), Some("out/FApp.olean"));
+            }
+            assert!(super::build::clean_worktree_rel_path(Path::new("../escape.olean"), Path::new("."), &froot).is_none());
+            let prev_cwd = std::env::current_dir()?;
+            let rel_res = (|| -> Result<()> {
+                let (ws, rels) = (base.join("rel_ws"), [(".lake/packages/Dep/.lake/build/lib/lean/Dep.olean", 0xA5u8), (".lake/packages/Dep/.git/objects/pack/pack-1234.pack", 0x5Au8), (".lake/packages/Dep/.git/objects/pack/pack-1234.idx", 0x3Cu8)]);
+                for wt in ["wt1", "wt2"] {
+                    for (rel, byte) in rels {
+                        let fp = ws.join(wt).join(rel); fs::create_dir_all(fp.parent().unwrap())?; fs::write(&fp, [byte; 512])?;
+                        if rel.contains(".git/") { fs::set_permissions(&fp, fs::Permissions::from_mode(0o444))?; }
+                    }
+                }
+                std::env::set_current_dir(&ws)?;
+                assert_eq!(dedup_worktree_packages(&fstore, Path::new("wt1"))?["files_hardlinked"], 3);
+                assert_eq!(dedup_worktree_packages(&fstore, Path::new("./wt1"))?["files_hardlinked"], 0);
+                std::env::set_current_dir(ws.join("wt1"))?;
+                assert_eq!(dedup_worktree_packages(&fstore, Path::new("../wt2"))?["files_hardlinked"], 3);
+                std::env::set_current_dir(&ws)?;
+                for (rel, byte) in rels {
+                    let h = blake3::hash(&[byte; 512]).to_hex().to_string();
+                    let (m1, m2, mc) = (fs::metadata(ws.join("wt1").join(rel))?, fs::metadata(ws.join("wt2").join(rel))?, fs::metadata(fstore.root.join("pkg_cas").join(&h[..2]).join(&h))?);
+                    assert!(m1.ino() == m2.ino() && m1.ino() == mc.ino() && m1.nlink() >= 3 && (m1.permissions().mode() & 0o777) == 0o444);
+                }
+                let bh = fstore.store_immutable_blob(&[0x7Eu8; 256], "olean", "trusted", 1)?;
+                assert_eq!(fstore.restore_blob_to_path(&bh, Path::new("rel_dir/rel_dst.olean"))?, "hardlink");
+                let rm = fs::metadata(ws.join("rel_dir/rel_dst.olean"))?;
+                assert!(rm.ino() == fs::metadata(fstore.blob_path(&bh))?.ino() && rm.nlink() >= 2 && (rm.permissions().mode() & 0o777) == 0o444);
+                Ok(())
+            })();
+            let _ = std::env::set_current_dir(&prev_cwd);
+            rel_res?;
+
+            let (droot, ddep) = (base.join("def_app"), base.join("def_app/.lake/packages/Dep"));
+            fs::create_dir_all(&ddep)?;
+            for (p, s) in [(droot.join("lean-toolchain"), format!("{tc}\n")), (droot.join("lakefile.toml"), "name = \"def_app\"\ndefaultTargets = [\"tool\"]\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n".into()), (droot.join("lake-manifest.json"), "{\"name\":\"def_app\",\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"dir\":\".lake/packages/Dep\",\"name\":\"dep\",\"configFile\":\"lakefile.toml\",\"inherited\":false}]}\n".into()), (ddep.join("lakefile.toml"), "name = \"dep\"\ndefaultTargets = [\"DDep\"]\n[[lean_lib]]\nname = \"DDep\"\n".into()), (ddep.join("DDep.lean"), "def ddepV : Nat := 40\n".into()), (droot.join("Main.lean"), "import DDep\ndef main : IO Unit := IO.println s!\"{ddepV + 2}\"\n".into())] { fs::write(p, s)?; }
+            let mut dstore = TurboStore::open(Some(&base.join("dstore")))?;
+            let run_def = |s: &mut TurboStore| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, vec!["tool".into()], droot.clone(), "trusted".into(), 1, false, None, false)?;
+                Ok(String::from_utf8(Command::new(droot.join(".lake/build/bin/tool")).output()?.stdout)?.trim().to_string())
+            };
+            assert!(Command::new("lake").args(["build", "tool"]).current_dir(&droot).output()?.status.success());
+            fs::remove_dir_all(droot.join(".lake/build"))?;
+            let (d_olean, d_bc, r_bc) = (ddep.join(".lake/build/lib/lean/DDep.olean"), ddep.join(".lake/build/ir/DDep.bc"), droot.join(".lake/build/ir/Main.bc"));
+            assert!(fs::metadata(&d_olean)?.nlink() == 1 && (fs::metadata(&d_olean)?.permissions().mode() & 0o200) != 0);
+            fs::write(ddep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            fs::write(&d_bc, b"keep-ir-bc")?;
+            let set_ddep_ro = |ro: bool| -> Result<()> {
+                let mut dirs: Vec<_> = WalkDir::new(&ddep).into_iter().flatten().filter(|e| e.file_type().is_dir()).map(|e| e.into_path()).collect();
+                if ro { dirs.reverse(); }
+                for d in dirs { fs::set_permissions(&d, fs::Permissions::from_mode(if ro { 0o555 } else { 0o755 }))?; }
+                Ok(())
+            };
+            set_ddep_ro(true)?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            fs::write(&r_bc, b"prune-root-bc")?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            assert!(!r_bc.exists() && fs::read(&d_bc)? == b"keep-ir-bc" && fs::metadata(&d_olean)?.nlink() == 1 && (fs::metadata(&d_olean)?.permissions().mode() & 0o200) != 0);
+            set_ddep_ro(false)?;
+            fs::remove_file(ddep.join("turbo-lean.toml"))?;
+            assert!(dedup_worktree_packages(&dstore, &droot)?["files_hardlinked"].as_u64().unwrap_or(0) >= 1 && fs::metadata(&d_olean)?.nlink() >= 2);
+            fs::write(ddep.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            set_ddep_ro(true)?;
+            assert_eq!(run_def(&mut dstore)?, "42");
+            fs::write(droot.join("Main.lean"), "import DDep\ndef main : IO Unit := IO.println s!\"{ddepV + 5}\"\n")?;
+            assert_eq!(run_def(&mut dstore)?, "45");
+            assert!(fs::read(&d_bc)? == b"keep-ir-bc" && fs::metadata(&d_olean)?.nlink() >= 2 && (fs::metadata(&d_olean)?.permissions().mode() & 0o777) == 0o444);
+            set_ddep_ro(false)?;
+
+            Ok(())
+        })();
+        for e in WalkDir::new(&base).into_iter().flatten().filter(|e| e.file_type().is_dir()) {
+            let _ = fs::set_permissions(e.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755));
+        }
+        let _ = fs::remove_dir_all(&base);
+        res
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_objects_follow_selected_exes_not_module_attribution() -> Result<()> {
+        use crate::module_builder::{resolve_project_config, resolve_requested_exe_link_targets};
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::symlink;
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("exe-membership-{}-{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(tmp.join("App"))?;
+        let root = tmp.canonicalize()?;
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\", \"alpha\"]\nirDir = \"gen space\"\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n[[lean_exe]]\nname = \"alpha\"\nroot = \"App.Main\"\n[[lean_exe]]\nname = \"beta\"\nroot = \"MainB\"\nsupportInterpreter = true\n"), ("App/Helper.lean", "def answer : Nat := 7\n"), ("App/Main.lean", "import App.Helper\ndef main : IO Unit := IO.println answer\n"), ("MainB.lean", "def main : IO Unit := IO.println 9\n")] {
+            fs::write(root.join(p), s)?;
+        }
+        assert!(Command::new("lake").current_dir(&root).args(["build", "alpha", "beta"]).output()?.status.success());
+        let cfg = resolve_project_config(&root)?;
+        let collect = |raw: &str| -> Result<BTreeSet<PathBuf>> {
+            let targets: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+            let mut files = BTreeSet::new();
+            for exe in resolve_requested_exe_link_targets(&cfg, &targets).0 { files.extend(linked_executable_paths(&cfg, &exe)?.context("local only")?); }
+            Ok(files)
+        };
+        let (ir, alpha) = (root.join(".lake/build/gen space"), collect("alpha")?);
+        assert_eq!(alpha.len(), 10);
+        for name in ["App/Main", "App/Helper"] { for sfx in ["", ".hash", ".trace"] { assert!(alpha.contains(&ir.join(format!("{name}.c.o.export{sfx}")))); } }
+        for raw in ["App alpha", "alpha App", "@", "@app", "alpha +MainB", "alpha MainB.lean"] { assert_eq!(collect(raw)?, alpha, "{raw}"); }
+        assert_eq!(collect("alpha beta")?.len(), 17);
+        let (beta_tr, bytes) = (root.join(".lake/build/bin/beta.trace"), fs::read(root.join(".lake/build/bin/beta.trace"))?);
+        let mut beta: serde_json::Value = serde_json::from_slice(&bytes)?;
+        beta["inputs"][1][1] = serde_json::json!("00000000000006bb");
+        fs::write(&beta_tr, serde_json::to_vec(&beta)?)?; assert_eq!(collect("beta").unwrap_err().to_string(), "local only");
+        fs::write(&beta_tr, bytes)?;
+        let (obj, obj_saved, obj_tr) = (ir.join("App/Main.c.o.export"), ir.join("saved.o"), ir.join("App/Main.c.o.export.trace"));
+        fs::rename(&obj, &obj_saved)?;
+        let orig_obj = fs::read(&obj_tr)?;
+        let mut fetched: serde_json::Value = serde_json::from_slice(&orig_obj)?;
+        fetched["synthetic"] = serde_json::json!(true); fetched["inputs"] = serde_json::json!([]);
+        fs::write(&obj_tr, serde_json::to_vec(&fetched)?)?; assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&obj_tr, orig_obj)?; symlink(&obj_saved, &obj)?;
+        assert!(collect("alpha").unwrap_err().to_string().contains("ambiguous"));
+        fs::remove_file(&obj)?; fs::rename(obj_saved, &obj)?;
+        let (hash, saved) = (ir.join("App/Main.c.o.export.hash"), ir.join("saved"));
+        fs::rename(&hash, &saved)?; assert!(collect("alpha").is_err());
+        symlink(&saved, &hash)?; assert!(collect("alpha").is_err());
+        fs::remove_file(&hash)?; fs::rename(saved, &hash)?;
+        let (rsp, trace) = (root.join(".lake/build/bin/alpha.rsp"), root.join(".lake/build/bin/alpha.trace"));
+        let orig = fs::read(&trace)?;
+        let mut meta: serde_json::Value = serde_json::from_slice(&orig)?;
+        meta["inputs"][0][1][1][1] = serde_json::json!([["libextra.so", "abc"]]);
+        fs::write(&trace, serde_json::to_vec(&meta)?)?; assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&trace, orig)?;
+        fs::write(&rsp, fs::read_to_string(&rsp)?.replace("App/Main.c.o.export", "MainB.c.o.export"))?;
+        assert!(collect("alpha").is_err());
+        fs::remove_dir_all(tmp)?;
+        Ok(())
+    }
+
+#[test]
+fn module_proof_only_edit_prunes_impact_and_rewrites_no_dependent_outputs() -> Result<()> {
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "turbo_module_cutoff_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Cut"))?;
+    fs::write(proj.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"cut\"\n[[lean_lib]]\nname = \"Cut\"\nglobs = [\"Cut.+\"]\n",
+    )?;
+    // An autoParam binder (`:= by rfl`) made the proof count as part of the public signature.
+    let a_v1 = "module\npublic theorem a_ext (n : Nat) (h : n = n := by rfl) : n + 0 = n := by\n  exact Nat.add_zero n\n@[expose] public def pubVal : Nat := 1\n";
+    fs::write(proj.join("Cut/A.lean"), a_v1)?;
+    fs::write(proj.join("Cut/B.lean"), "module\npublic import Cut.A\npublic theorem b_thm (n : Nat) : n + 0 = n := a_ext n\n")?;
+    fs::write(proj.join("Cut/C.lean"), "module\nimport Cut.B\npublic theorem c_thm (n : Nat) : n + 0 = n := b_thm n\n")?;
+    let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&proj)? else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Ok(());
+    };
+    if std::env::var_os("TURBO_LEAN_GIT").is_none() {
+        std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+    }
+    for args in [&["init", "-q"][..], &["add", "."], &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init"]] {
+        anyhow::ensure!(Command::new(&git_bin).current_dir(&proj).args(args).status()?.success());
+    }
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let mut build = || {
+        crate::module_builder::build_project_modules_native_with_audit(
+            &mut store, &proj, &[], "local_unaudited", 1, false, true, None, false,
+        )
+    };
+    assert_eq!(build()?.modules_compiled, 3);
+    // (inode, mtime) of every `.lake/build` file of the dependents `Cut.B` and `Cut.C`.
+    let dependent_outputs = || -> BTreeMap<PathBuf, (u64, std::time::SystemTime)> {
+        WalkDir::new(proj.join(".lake/build"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().iter().any(|c| c == "Cut")
+                && e.file_name().to_str().is_some_and(|n| n.starts_with("B.") || n.starts_with("C.")))
+            .map(|e| {
+                let m = e.metadata().expect("stat");
+                (e.path().to_path_buf(), (std::os::unix::fs::MetadataExt::ino(&m), m.modified().expect("mtime")))
+            })
+            .collect()
+    };
+    let before = dependent_outputs();
+    assert!(before.len() >= 4, "{before:?}");
+
+    // The autoParam tactic itself is part of the statement.
+    let pub_sig = |s: &str| crate::splitter::extract_public_signature(s).public_signature_digest;
+    assert_ne!(pub_sig(a_v1), pub_sig(&a_v1.replace("by rfl)", "by simp)")));
+    let proof_edit = a_v1.replace(":= by\n", ":= by\n  have _probe : True := trivial\n");
+    fs::write(proj.join("Cut/A.lean"), &proof_edit)?;
+    let rep = compute_changed_from_impact_report("HEAD".to_string(), Some(proj.clone()))?;
+    assert!(!rep.full_project_invalidated);
+    assert_eq!(rep.affected_modules, vec!["Cut.A".to_string()], "{rep:?}");
+    assert!(rep.transitive_dependents.is_empty(), "{rep:?}");
+    assert!(!rep.file_reports[0].public_signature_changed, "{:?}", rep.file_reports[0]);
+    let rebuilt = build()?;
+    // `Cut.B` / `Cut.C` keep their action keys and are CAS hits whose outputs already match.
+    assert_eq!(rebuilt.compiled_modules, vec!["Cut.A".to_string()], "{rebuilt:?}");
+    assert_eq!(dependent_outputs(), before, "dependents' outputs were rewritten");
+
+    // A public edit (an `@[expose]` body) still invalidates the dependents.
+    fs::write(proj.join("Cut/A.lean"), proof_edit.replace("pubVal : Nat := 1", "pubVal : Nat := 2"))?;
+    let rep = compute_changed_from_impact_report("HEAD".to_string(), Some(proj.clone()))?;
+    assert!(rep.file_reports[0].public_signature_changed, "{:?}", rep.file_reports[0]);
+    assert!(rep.affected_modules.contains(&"Cut.B".to_string()), "{rep:?}");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+#[test]
+fn clean_worktree_cache_hit_restores_identical_detached_outputs_with_lake_trace_parity() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let _guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "turbo_parallel_restore_{}_{}",
+        std::process::id(),
+        pack::next_tmp_id()
+    ));
+    let proj = tmp_dir.join("proj");
+    fs::create_dir_all(proj.join("Par"))?;
+    fs::write(proj.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"par\"\ndefaultTargets = [\"Par\"]\n[[lean_lib]]\nname = \"Par\"\nglobs = [\"Par.+\"]\n",
+    )?;
+    // Enough modules that the restore has more than 64 files to install (the parallel path).
+    for i in 0..12 {
+        let import = if i > 0 { format!("import Par.M{}\n", i - 1) } else { String::new() };
+        fs::write(proj.join(format!("Par/M{i}.lean")), format!("{import}def v{i} : Nat := {i}\ntheorem t{i} : v{i} = {i} := rfl\n"))?;
+    }
+    let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+    let build = |s: &mut TurboStore| {
+        run_build_command_with_diagnostics_and_audit(s, true, vec![], proj.clone(), "trusted".into(), 1, false, None, false)
+    };
+    let snapshot = || -> BTreeMap<PathBuf, Vec<u8>> {
+        WalkDir::new(proj.join(".lake/build"))
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file() && !e.file_name().to_string_lossy().starts_with(".turbo_"))
+            .map(|e| (e.path().to_path_buf(), fs::read(e.path()).expect("read output")))
+            .collect()
+    };
+    let hits = |s: &TurboStore| -> Result<i64> {
+        Ok(s.conn.query_row("SELECT COALESCE(SUM(hit_count), 0) FROM actions", [], |r| r.get(0))?)
+    };
+    build(&mut store)?;
+    let built = snapshot();
+    assert!(built.len() > 64, "{} outputs", built.len());
+    let hits_before = hits(&store)?;
+
+    fs::remove_dir_all(proj.join(".lake/build"))?;
+    build(&mut store)?;
+    assert_eq!(hits(&store)?, hits_before + 1, "the second build must be a whole-target cache hit");
+    let restored = snapshot();
+    assert_eq!(restored.keys().collect::<Vec<_>>(), built.keys().collect::<Vec<_>>());
+    for (p, bytes) in &restored {
+        assert!(bytes == &built[p], "{} differs after restore", p.display());
+        let m = fs::symlink_metadata(p)?;
+        assert!(m.file_type().is_file() && m.nlink() == 1, "{} is not a detached copy", p.display());
+    }
+    // The CAS stays immutable: read-only blobs whose bytes still hash to their names.
+    for e in WalkDir::new(tmp_dir.join("cache/blobs")).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file() && e.file_name().len() == 64) {
+        let bytes = fs::read(e.path())?;
+        assert_eq!(e.metadata()?.mode() & 0o222, 0, "{} is writable", e.path().display());
+        if !bytes.starts_with(b"TLZ1") {
+            assert_eq!(e.file_name().to_string_lossy(), blake3::hash(&bytes).to_hex().as_str());
+        }
+    }
+    // `.trace` parity with Lake: a real `lake build` of a copy produces the same `depHash`,
+    // `.olean`, `.ilean` and `.hash` bytes. Lake also emits `ir/*.c`, which fast-local builds skip
+    // for modules that need no C; with Lake's `.c` files added, `lake build --no-build` accepts the
+    // restored tree and its `.trace` sidecars as they are.
+    let lake = crate::module_builder::resolve_project_config(&proj)?.lean_bin.with_file_name("lake");
+    if lake.is_file() {
+        let copy = tmp_dir.join("lake_copy");
+        anyhow::ensure!(Command::new("cp").arg("-a").arg(&proj).arg(&copy).status()?.success());
+        fs::remove_dir_all(copy.join(".lake/build"))?;
+        anyhow::ensure!(Command::new(&lake).arg("build").current_dir(&copy).output()?.status.success());
+        let dep_hash = |root: &Path, m: usize| -> Result<serde_json::Value> {
+            let t: serde_json::Value = serde_json::from_slice(&fs::read(root.join(format!(".lake/build/lib/lean/Par/M{m}.trace")))?)?;
+            Ok(t["depHash"].clone())
+        };
+        for m in 0..12 {
+            assert_eq!(dep_hash(&proj, m)?, dep_hash(&copy, m)?, "M{m} depHash");
+            for ext in ["olean", "ilean", "olean.hash", "ilean.hash"] {
+                let rel = format!(".lake/build/lib/lean/Par/M{m}.{ext}");
+                assert!(fs::read(proj.join(&rel))? == fs::read(copy.join(&rel))?, "{rel} differs from Lake's");
+            }
+            for ext in ["c", "c.hash"] {
+                let rel = format!(".lake/build/ir/Par/M{m}.{ext}");
+                fs::copy(copy.join(&rel), proj.join(&rel))?;
+            }
+        }
+        let out = Command::new(&lake).args(["build", "--no-build"]).current_dir(&proj).output()?;
+        assert!(out.status.success(), "lake build --no-build: {}", String::from_utf8_lossy(&out.stdout));
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
