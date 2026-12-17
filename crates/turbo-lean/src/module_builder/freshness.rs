@@ -7738,6 +7738,7 @@ impl ReplayLookupBatchCache {
         lean_path_env: &str,
         extra_root_lib: Option<&Path>,
     ) -> Self {
+        store.reset_authority_snapshot();
         let dirs = olean_search_dirs(lean_path_env, &cfg.toolchain_lib_lean);
         let disallowed_roots = project_disallowed_replay_store_roots(cfg);
         let store_outside_disallowed = store.is_store_outside_disallowed_roots(&disallowed_roots);
