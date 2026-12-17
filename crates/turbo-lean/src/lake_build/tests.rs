@@ -222,6 +222,68 @@ mod output_ownership {
         Ok(())
     }
 
+    /// H-B11: the refresh preflight decides presence and type from one directory listing; a
+    /// directory or a symlink planted at a refreshed artifact path is still refused, a regular file
+    /// or an absent one is accepted, and the result matches a fresh run after the plant is removed.
+    #[test]
+    fn refresh_preflight_listing_memo_keeps_non_file_refusals() -> Result<()> { fixture(|tmp, _store| {
+        use std::os::unix::fs::symlink;
+        let root = project(tmp, "hb11-layout", "[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
+            &[("App/A.lean", "def a := 1\n"), ("App/B.lean", "def b := 2\n")])?;
+        let lib = root.join(".lake/build/lib/lean/App");
+        fs::create_dir_all(&lib)?;
+        fs::write(lib.join("A.olean"), b"x")?;
+        assert!(super::freshness::validate_check_layout(&root).is_ok(), "absent or regular artifacts pass");
+        fs::create_dir_all(lib.join("B.ilean"))?;
+        assert!(refused(super::freshness::validate_check_layout(&root)), "a directory at an artifact path is refused");
+        fs::remove_dir(lib.join("B.ilean"))?;
+        symlink(lib.join("A.olean"), lib.join("B.olean"))?;
+        assert!(refused(super::freshness::validate_check_layout(&root)), "a symlink at an artifact path is refused");
+        fs::remove_file(lib.join("B.olean"))?;
+        assert!(super::freshness::validate_check_layout(&root).is_ok());
+        Ok(())
+    }) }
+
+    /// H-B11 diagnostic (`TL_DIAG_LAYOUT=<dir>`): wall time of `validate_check_layout` on a real tree.
+    #[test]
+    #[ignore]
+    fn diag_validate_check_layout_time() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_LAYOUT") else { return Ok(()) };
+        let dir = Path::new(&dir).canonicalize()?;
+        let t = std::time::Instant::now();
+        let cfg = crate::module_builder::resolve_project_config(&dir)?;
+        eprintln!("LAYOUT config {:.2}s deps={}", t.elapsed().as_secs_f64(), cfg.dep_pkgs.len());
+        for i in 0..3 {
+            let t = std::time::Instant::now();
+            let r = super::freshness::validate_check_layout(&dir);
+            eprintln!("LAYOUT run{i} {:.2}s ok={}", t.elapsed().as_secs_f64(), r.is_ok());
+        }
+        // Split: snapshot, spec construction, refresh-output visit (mirrors `validate_check_layout`).
+        let t = std::time::Instant::now();
+        let cfg = crate::module_builder::snapshot_import_config(&dir)?;
+        let t_snap = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let mut specs = Vec::new();
+        let mut per_pkg = Vec::new();
+        for (i, pkg) in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs).enumerate().filter(|(_, p)| p.pkg_root.starts_with(&cfg.root_pkg.pkg_root)) {
+            let before = specs.len();
+            let mut names: Vec<String> = pkg.exes.iter().map(|e| e.root.clone()).collect();
+            for lib in &pkg.libs {
+                let below = lib.roots.iter().map(|r| crate::module_builder::GlobSpec::AndSubmodules(r.clone()));
+                for glob in lib.globs.iter().cloned().chain(below) {
+                    names.extend(crate::module_builder::expand_glob_in_dir(&pkg.lib_src_dir(lib), &glob, false)?.into_iter().map(|(m, _)| m));
+                }
+            }
+            specs.extend(names.iter().filter_map(|m| crate::module_builder::resolve_module_in_package(pkg, i == 0, m)));
+            per_pkg.push((pkg.name.clone(), specs.len() - before));
+        }
+        let t_specs = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        super::build::validate_refresh_outputs(&cfg, &specs)?;
+        eprintln!("LAYOUT split snapshot={t_snap:.2}s specs={t_specs:.2}s ({} specs: {per_pkg:?}) visit={:.2}s", specs.len(), t.elapsed().as_secs_f64());
+        Ok(())
+    }
+
     /// H-B8 diagnostic (`TL_DIAG_PROJECT=<dir>`, `--ignored --nocapture`): which root seed makes the
     /// Lake-file-input DAG build fail, and how long it takes.
     #[test]

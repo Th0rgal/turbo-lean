@@ -587,17 +587,66 @@ fn visit_workspace_outputs(
         }
     }
     destinations.iter().try_for_each(|d| check_source(d))?;
-    let mut checked = std::collections::HashSet::new();
+    let mut checked: std::collections::HashMap<PathBuf, Vec<PathBuf>> = std::collections::HashMap::new();
+    // H-B11: each candidate artifact's presence and (non-following) type come from one listing of
+    // its parent directory instead of an `lstat` per candidate (a refresh preflight probes ~92
+    // paths per module, 1.2M on verity's 13k-module workspace). Same decisions: a missing
+    // directory is "absent", any other listing error propagates, a non-file entry is refused, and
+    // a name the listing lacks but matches case-insensitively (casefolded or case-insensitive
+    // filesystems) is decided by `lstat` as before.
+    type Listing = Option<(std::collections::HashMap<std::ffi::OsString, fs::FileType>, std::collections::HashSet<String>)>;
+    let mut listings: std::collections::HashMap<PathBuf, Listing> = std::collections::HashMap::new();
+    let mut leaf_is_absent_or_file = |path: &Path| -> Result<bool> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(!present(path)? || fs::symlink_metadata(path)?.is_file());
+        };
+        if !listings.contains_key(parent) {
+            let listing = match fs::read_dir(parent) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+                Ok(rd) => {
+                    let (mut types, mut lower) = (std::collections::HashMap::new(), std::collections::HashSet::new());
+                    for entry in rd {
+                        let entry = entry?;
+                        lower.insert(entry.file_name().to_string_lossy().to_lowercase());
+                        types.insert(entry.file_name(), entry.file_type()?);
+                    }
+                    Some((types, lower))
+                }
+            };
+            listings.insert(parent.to_owned(), listing);
+        }
+        Ok(match &listings[parent] {
+            None => true,
+            Some((types, _)) if types.contains_key(name) => types[name].is_file(),
+            Some((_, lower)) if lower.contains(&name.to_string_lossy().to_lowercase()) => {
+                !present(path)? || fs::symlink_metadata(path)?.is_file()
+            }
+            Some(_) => true,
+        })
+    };
+    // Per parent directory, computed once (H-B11): its owner (a file's owner is the file itself
+    // when it is a package root, else its parent's), and whether any `protected` entry is a direct
+    // child (the only entries a leaf's own or dotted-stem sibling lookup can hit).
+    let protected_parents: std::collections::HashSet<&Path> = protected.iter().filter_map(|p| p.parent()).collect();
+    let mut parents: std::collections::HashMap<PathBuf, (PathBuf, bool)> = std::collections::HashMap::new();
     let mut check_file = |root: &Path, path: PathBuf| -> Result<()> {
         let parent = path.parent().context("missing output parent")?;
         // Only the immutable namespace lookup is shared. Each leaf still has its own
         // dotted-stem, package ownership and non-following type checks.
-        if checked.insert((root.to_owned(), parent.to_owned())) {
+        if !checked.get(parent).is_some_and(|roots| roots.iter().any(|r| r == root)) {
             anyhow::ensure!(!protected_prefix(parent), "cannot infer Lake output ownership for {}", path.display());
             check_dir(root, parent)?;
+            checked.entry(parent.to_owned()).or_default().push(root.to_owned());
         }
-        anyhow::ensure!(!protected.contains(&path) && !protected_stem(&path), "cannot infer Lake output ownership for {}", path.display());
-        anyhow::ensure!(owner(&path)? == root && (!present(&path)? || fs::symlink_metadata(&path)?.is_file()),
+        if !parents.contains_key(parent) {
+            let child = protected_parents.contains(parent);
+            parents.insert(parent.to_owned(), (owner(parent)?.clone(), child));
+        }
+        let (parent_owner, protected_child) = &parents[parent];
+        anyhow::ensure!(!(*protected_child && (protected.contains(&path) || protected_stem(&path))), "cannot infer Lake output ownership for {}", path.display());
+        let owner_ok = if packages.contains(&path) { path == root } else { parent_owner.as_path() == root };
+        anyhow::ensure!(owner_ok && leaf_is_absent_or_file(&path)?,
             "ambiguous Lake output ownership for {}", path.display());
         Ok(())
     };
