@@ -5946,6 +5946,7 @@ fn build_project_modules_native_inner(
     let t_cfg = std::time::Instant::now();
     let cfg = resolve_project_config_with_trust(&canon_dir, is_untrusted)?;
     let cfg_ms = t_cfg.elapsed().as_millis();
+    timeline!("config", cfg_ms);
     let t_dag = std::time::Instant::now();
     let dag = if allow_prebuilt_dep_pkgs && !is_untrusted {
         build_module_dag_for_trusted_statement(&cfg, targets)?
@@ -5953,6 +5954,12 @@ fn build_project_modules_native_inner(
         build_module_dag_with_trust(&cfg, targets, is_untrusted)?
     };
     let dag_ms = t_dag.elapsed().as_millis();
+    timeline!("dag", dag.nodes.len());
+    if BUILD_CLOCK.get().is_some() {
+        for node in dag.nodes.values() {
+            timeline!("node", (&node.module_name, &node.direct_dag_deps, node.src_path.to_string_lossy(), node.olean_path.to_string_lossy()));
+        }
+    }
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] after_dag: cfg={}ms dag={}ms dag_nodes={}",
@@ -6550,6 +6557,9 @@ fn build_project_modules_native_inner(
     // parallelizes within `replay_worker_budget_with_jobs` so total concurrent audit
     // workers stay strictly memory-bounded without duplicate ClosureSnapshots.
     let audit_pool_size = 1;
+    // Per scheduler, not process-global. A stale sample can change grouping only.
+    let compile_load = std::sync::atomic::AtomicUsize::new(0);
+    let compile_load_ref = &compile_load;
     enum AuditWorkerJob {
         PrewarmZygote,
         Batch(Vec<(String, u64)>),
@@ -6690,6 +6700,7 @@ fn build_project_modules_native_inner(
                         AuditWorkerJob::Batch(batch_mods) => {
                             let batch_names: Vec<String> =
                                 batch_mods.iter().map(|(m, _)| m.clone()).collect();
+                            timeline!("audit_start", batch_names);
                             let res = ensure_zygote(&mut zygote_ready).and_then(|()| {
                                 run_audit_or_replay_batch_worker_with_epoch(
                                     store_root_ref,
@@ -6699,8 +6710,10 @@ fn build_project_modules_native_inner(
                                     lp_ref,
                                     is_untrusted,
                                     &mut epoch_closure,
+                                    Some(compile_load_ref),
                                 )
                             });
+                            timeline!("audit_end", batch_names);
                             let _ = tx.send(SchedulerEvent::AuditBatchFinished { batch_mods, res });
                         }
                     }
@@ -6798,11 +6811,13 @@ fn build_project_modules_native_inner(
                         "cas_hash_start",
                         std::slice::from_ref(&job.mod_name),
                     );
+                    timeline!("cas_hash_start", job.mod_name);
                     for item in &mut job.raw_items {
                         if item.0.is_empty() {
                             item.0 = blake3::hash(&item.1).to_hex().to_string();
                         }
                     }
+                    timeline!("cas_hash_end", job.mod_name);
                     record_scheduler_test_event(
                         "cas_hash_end",
                         std::slice::from_ref(&job.mod_name),
@@ -7429,6 +7444,7 @@ fn build_project_modules_native_inner(
                     }
                     compile_work_cv.notify_one();
                     in_flight_compiles += 1;
+                    compile_load.store(in_flight_compiles, Ordering::Relaxed);
                 }
             }
 
@@ -7657,6 +7673,7 @@ fn build_project_modules_native_inner(
                     let dropped = guard.len();
                     guard.clear();
                     in_flight_compiles = in_flight_compiles.saturating_sub(dropped);
+                    compile_load.store(in_flight_compiles, Ordering::Relaxed);
                 }
                 {
                     let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -7701,6 +7718,7 @@ fn build_project_modules_native_inner(
                     res,
                 } => {
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
+                    compile_load.store(in_flight_compiles, Ordering::Relaxed);
                     if fatal_err.is_some() {
                         continue;
                     }
@@ -7713,8 +7731,10 @@ fn build_project_modules_native_inner(
                     match res {
                         Ok(staged) => {
                             let node = dag.nodes.get(&mod_name).expect("compiled module in dag");
+                            timeline!("publish_start", mod_name);
                             match publish_staged_module_compile_output(node, staged) {
                                 Ok((dur_ms, stdout_str, dig)) => {
+                                    timeline!("publish_end", mod_name);
                                     shared_exp_memo.remove(&(mod_name.clone(), false));
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
@@ -8720,7 +8740,8 @@ fn build_project_modules_native_inner(
                     }
                     match res {
                         Ok(hashed_items) => {
-                            if let Err(e) = commit_staged_module_cas_entry(
+                            timeline!("cas_start", mod_name);
+                            let committed = commit_staged_module_cas_entry(
                                 store,
                                 &mod_key,
                                 &cfg.toolchain,
@@ -8728,7 +8749,9 @@ fn build_project_modules_native_inner(
                                 pin_level,
                                 dur_ms,
                                 hashed_items,
-                            ) {
+                            );
+                            timeline!("cas_end", mod_name);
+                            if let Err(e) = committed {
                                 fatal_err = Some(e);
                             } else if kernel_audit && !is_untrusted && trust_domain == "trusted" {
                                 if let Some(ref rem_url) = remote_cache_url {
@@ -8811,6 +8834,7 @@ fn build_project_modules_native_inner(
     drop(_heartbeat_guard);
 
     let sched_ms = t_sched.elapsed().as_millis();
+    timeline!("scheduler_end", sched_ms);
     if let Err(err) = scheduler_res {
         wipe_unverified_candidates(&pending_audit_meta, &unverified_published_mods)?;
         return Err(err);
@@ -8878,6 +8902,7 @@ fn build_project_modules_native_inner(
         }
     }
     validate_materialized_artifacts(&cfg)?;
+    timeline!("artifacts_done", report.modules_compiled);
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] module_builder: cfg={}ms dag={}ms ext_digests={}ms ext_replay={}ms(n={}) scheduler={}ms staged_paths={}ms total={}ms (dag_nodes={} unique_ext={} compiled={} cached={})",
