@@ -2229,10 +2229,25 @@ def verifyProofIrrelevantOleanUpdate (moduleName : Name) (oldPath newPath : Syst
   checkMap "exported" oldMod newMod
   checkMap "private" oldFull newFull
 
+-- EXP-A02 Linux diagnostic only: utime + stime (USER_HZ), excluding child CPU.
+-- No filenames or timing data participate in verification or authority.
+private def auditTicks : IO Nat := do
+  if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") != some "1" then return 0
+  try
+    let fields := (((← IO.FS.readFile "/proc/self/stat").splitOn ") ").getLast?.getD "").splitOn " "
+    return (fields[11]?.bind String.toNat?).getD 0 + (fields[12]?.bind String.toNat?).getD 0
+  catch _ => return 0
+
+private def auditSample (phase : String) (n start : Nat) : IO Unit := do
+  if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") == some "1" then
+    IO.eprintln s!"[audit-cpu] {phase} {n} {(← auditTicks) - start}"
+
 def replayAuditedModule (moduleName : Name) : IO Unit := do
   let (mod, full) ← readAuditedModuleParts moduleName
+  let tImport ← auditTicks
   let (_, imports) ← importModulesCore mod.imports |>.run
   let base ← finalizeImport imports mod.imports {} 0 false false (isModule := true)
+  auditSample "frontier" 1 tImport
   if (base.getModuleIdx? moduleName).isSome then
     throw <| IO.userError s!"`{moduleName}` appears in its own transitive import closure"
   let mut constants : Std.HashMap Name ConstantInfo := {}
@@ -2247,7 +2262,9 @@ def replayAuditedModule (moduleName : Name) : IO Unit := do
       else
         throw <| IO.userError s!"`{moduleName}` redeclares imported constant `{name}`"
     constants := constants.insert name ci
+  let tReplay ← auditTicks
   let kenv ← replayKernelConstants constants base
+  auditSample "kernel" 1 tReplay
   for i in [:dupProofChecks.size] do
     let tv := dupProofChecks[i]!
     let freshName := Name.mkNum (Name.mkStr `_turbo_dup_check (toString moduleName)) i
@@ -2282,8 +2299,10 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
       if !targetSet.contains imp.module && !seenFrontier.contains imp.module then
         seenFrontier := seenFrontier.insert imp.module
         frontierImports := frontierImports.push imp
+  let tImport ← auditTicks
   let (_, imports) ← importModulesCore frontierImports |>.run
   let base ← finalizeImport imports frontierImports {} 0 false false (isModule := true)
+  auditSample "frontier" moduleNames.size tImport
   for modName in moduleNames do
     if (base.getModuleIdx? modName).isSome then
       throw <| IO.userError s!"replay closure topological invariant violated: `{modName}` imported into base environment"
@@ -2312,7 +2331,9 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
           throw <| IO.userError s!"`{modName}` redeclares closure constant `{name}`"
       else
         constants := constants.insert name ci
+  let tReplay ← auditTicks
   let kenv ← replayKernelConstants constants base
+  auditSample "kernel" moduleNames.size tReplay
   for i in [:dupProofChecks.size] do
     let (modName, tv) := dupProofChecks[i]!
     let freshName := Name.mkNum (Name.mkStr `_turbo_dup_check (toString modName)) i
@@ -2408,6 +2429,9 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     let child ← IO.Process.output {
       cmd := app, args := #["--kernel-replay-module", moduleName.toString]
     }
+    if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") == some "1" then
+      for line in child.stderr.splitOn "\n" do
+        if line.startsWith "[audit-cpu] " then IO.eprintln line
     match evalKernelReplayChildOutput child with
     | .ok () =>
       replayCache.modify (·.insert moduleName true)
@@ -3117,14 +3141,18 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
   let imports : Array Import := slice.map fun (_, nm) =>
     ({ module := nm, importAll := true } : Import)
   let batchRes ← try
+    let tImport ← auditTicks
     let env ← Lean.importModules imports {} 0 #[] true false .private
+    auditSample "policy-import" slice.size tImport
     pure (Except.ok env)
   catch e =>
     pure (Except.error (toString e))
   match batchRes with
   | .ok env =>
+    let tPolicy ← auditTicks
     let (vs, sorryDecls, csimpEntries) ← auditImportedModulesInEnv env slice ffiAllow patterns csimpPatterns {} unsafePatterns implByPatterns skipChildReplay allowSorry isImportAudit
     let (modCSimp, _, _) ← collectEnvModuleCSimp env
+    auditSample "policy" slice.size tPolicy
     let vs := if !allowSorry && !sorryDecls.isEmpty then
       vs ++ [s!"[TurboLean.KernelGate] disallowed sorry declarations: {sorryDecls}"]
     else

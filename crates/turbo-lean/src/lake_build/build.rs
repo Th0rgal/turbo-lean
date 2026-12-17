@@ -483,7 +483,7 @@ fn visit_workspace_outputs(
         dir.ancestors().take_while(|p| *p != root).try_for_each(|p| check_metadata(p, false))
     };
     let (mut builds, mut destinations, mut binaries, mut binary_files) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-    let (mut protected, mut refresh) = (BTreeSet::new(), BTreeSet::new());
+    let (mut protected, mut refresh) = (std::collections::HashSet::new(), BTreeSet::new());
     if let Some(cfg) = config {
         let all = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
         anyhow::ensure!(packages == all().map(|p| p.pkg_root.clone()).collect(), "cannot resolve Lake output ownership for all active packages");
@@ -556,12 +556,14 @@ fn visit_workspace_outputs(
         protected.insert(resolve(&path)?);
     }
     // `Helper.Sub.c` belongs to source stem `Helper` and to quoted `«Helper.Sub»`.
-    let check_source = |path: &Path| -> Result<()> {
-        let stem = path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+    let protected_stem = |path: &Path| {
+        path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
             name.match_indices('.').any(|(i, _)| i > 0 && protected.contains(&path.with_file_name(&name[..i])))
-        });
-        // Check the same component prefixes without scanning every source per artifact.
-        anyhow::ensure!(!stem && !path.ancestors().any(|p| protected.contains(p)), "cannot infer Lake output ownership for {}", path.display());
+        })
+    };
+    let protected_prefix = |path: &Path| path.ancestors().any(|p| protected.contains(p));
+    let check_source = |path: &Path| -> Result<()> {
+        anyhow::ensure!(!protected_stem(path) && !protected_prefix(path), "cannot infer Lake output ownership for {}", path.display());
         Ok(())
     };
     let overlaps = |dir: &Path| packages.iter().chain(&containers).any(|p| p.starts_with(dir))
@@ -575,11 +577,16 @@ fn visit_workspace_outputs(
         }
     }
     destinations.iter().try_for_each(|d| check_source(d))?;
-    let mut checked = BTreeSet::new();
+    let mut checked = std::collections::HashSet::new();
     let mut check_file = |root: &Path, path: PathBuf| -> Result<()> {
-        check_source(&path)?;
         let parent = path.parent().context("missing output parent")?;
-        if checked.insert((root.to_owned(), parent.to_owned())) { check_dir(root, parent)?; }
+        // Only the immutable namespace lookup is shared. Each leaf still has its own
+        // dotted-stem, package ownership and non-following type checks.
+        if checked.insert((root.to_owned(), parent.to_owned())) {
+            anyhow::ensure!(!protected_prefix(parent), "cannot infer Lake output ownership for {}", path.display());
+            check_dir(root, parent)?;
+        }
+        anyhow::ensure!(!protected.contains(&path) && !protected_stem(&path), "cannot infer Lake output ownership for {}", path.display());
         anyhow::ensure!(owner(&path)? == root && (!present(&path)? || fs::symlink_metadata(&path)?.is_file()),
             "ambiguous Lake output ownership for {}", path.display());
         Ok(())

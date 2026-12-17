@@ -979,8 +979,15 @@ pub(crate) fn visit_module_outputs(
         if manifests.insert(root) {
             emit(root, &root.join(".lake/build/.turbo_verified_sources.json"), &[""])?;
         }
-        for ext in LEAN_OUTPUTS {
-            emit(root, &n.olean_path.with_extension(ext), &[""])?;
+        // Preflight's refresh inventory below already includes every LEAN_OUTPUTS
+        // suffix. Keep both inventories if a node carries a different output path.
+        let refresh_rel = preflight.then(|| module_name_to_rel_slash(&n.module_name));
+        if !refresh_rel.as_ref().is_some_and(|rel| {
+            n.build_lib_lean_dir.join(format!("{rel}.olean")).as_os_str() == n.olean_path.as_os_str()
+        }) {
+            for ext in LEAN_OUTPUTS {
+                emit(root, &n.olean_path.with_extension(ext), &[""])?;
+            }
         }
         // A handwritten C file beside the sources is never staged for a module that emits none.
         if n.needs_c || preflight {
@@ -988,8 +995,7 @@ pub(crate) fn visit_module_outputs(
             let obj = module_co_export_path(n);
             if include(&obj) { emit(root, &obj, &["", ".hash", ".trace"])?; }
         }
-        if preflight {
-            let rel = module_name_to_rel_slash(&n.module_name);
+        if let Some(rel) = refresh_rel {
             crate::lake_build::visit_refresh_artifacts(&n.build_lib_lean_dir, &n.build_ir_dir, &rel, |p| emit(root, &p, &[""]))?;
             for (_, file) in olean_artifact_paths(&n.olean_path) { emit(root, &file, &[".trace"])?; }
             emit(root, &n.c_path, &[".trace"])?;
@@ -6544,6 +6550,7 @@ fn build_project_modules_native_inner(
     // parallelizes within `replay_worker_budget_with_jobs` so total concurrent audit
     // workers stay strictly memory-bounded without duplicate ClosureSnapshots.
     let audit_pool_size = 1;
+    let coalesce = explicit_audit_batch_cfg.is_none() && coalesce_cold_audits(is_untrusted);
     enum AuditWorkerJob {
         PrewarmZygote,
         Batch(Vec<(String, u64)>),
@@ -7463,6 +7470,16 @@ fn build_project_modules_native_inner(
                 && in_flight_audits < audit_pool_size
                 && !pending_audit_queue.is_empty()
             {
+                // Every in-flight compile owes the event loop a completion. Never
+                // wait for another module when audit itself may unblock the DAG.
+                // Keep warm adoption and CAS recovery on their immediate path.
+                if coalesce && in_flight_compiles > 0 && pending_audit_queue.len() < 16
+                    && pending_audit_queue.iter().all(|m| matches!(
+                        pending_audit_meta.get(m), Some(PendingAuditOrigin::Compiled { .. })
+                    ))
+                {
+                    break;
+                }
                 let batch_limit = match explicit_audit_batch_cfg {
                     Some(sz) => sz,
                     None => adaptive_scheduler_audit_batch_size(
