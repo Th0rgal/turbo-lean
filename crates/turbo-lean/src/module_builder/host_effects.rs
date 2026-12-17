@@ -2565,7 +2565,10 @@ fn reject_imported_macro_trigger_invocations_inner(
 
     for (idx, tf) in target_files.iter().enumerate() {
         let inline_opt = if idx == 0 { inline_first_src } else { None };
-        let is_target_git_pinned = cfg.is_some_and(|c| {
+        // Pinning only affects the opt-in quoted-command checks below. Keep the
+        // stat-bound analysis lookup and upstream trigger checks for every target.
+        let is_target_git_pinned = allow_macro_cmd && cfg.is_some_and(|c| {
+            if c.dep_pkgs.is_empty() { return false; }
             tf.canonicalize().ok().is_some_and(|canon_tf| {
                 c.dep_pkgs.iter().any(|dp| {
                     dp.pkg_root.canonicalize().ok().is_some_and(|canon_dp| {
@@ -3937,11 +3940,18 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(8);
+        // EXP-A03: amortize policy import only within already dispatched work.
+        // This branch excludes untrusted mode and explicit audit batch settings.
+        let min_chunk = match std::env::var("TURBO_LEAN_POLICY_CHUNK").as_deref() {
+            Ok("16") => 16,
+            Ok("32") => 32,
+            _ => 8,
+        };
         let parallelism = worker_budget
             .min(jobs_cap)
-            .min(audit.len().div_ceil(8))
+            .min(audit.len().div_ceil(min_chunk))
             .clamp(1, 4);
-        let chunk_sz = audit.len().div_ceil(parallelism).clamp(8, 64);
+        let chunk_sz = audit.len().div_ceil(parallelism).clamp(min_chunk, 64);
         let chunks: Vec<&[String]> = audit.chunks(chunk_sz).collect();
         if chunks.len() > 1 && parallelism > 1 {
             let chunk_results: Vec<Result<AuditBatchWorkerOutcome>> = std::thread::scope(|s| {

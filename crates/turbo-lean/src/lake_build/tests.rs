@@ -47,6 +47,24 @@ mod output_ownership {
         Ok(fs::set_permissions(path, fs::Permissions::from_mode(0o444))?)
     }
 
+    #[test]
+    fn preflight_checks_late_sibling_and_alternate_leaf() -> Result<()> { fixture(|tmp, _| {
+        let root = project(tmp, "siblings", "[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]", &[
+            ("App/A.lean", "def a := 1"), ("App/B.lean", "def b := 2"),
+        ])?;
+        let cfg = snapshot(&root)?;
+        let mut dag = build_module_dag(&cfg, &["App".into()])?;
+        validate_module_outputs(&cfg, &dag)?;
+        let path = dag.nodes["App.B"].olean_path.with_extension("ir.sig.hash");
+        fs::create_dir_all(path.parent().unwrap())?;
+        symlink("missing", &path)?;
+        assert!(refused(validate_module_outputs(&cfg, &dag)));
+        fs::remove_file(&path)?;
+        dag.nodes.get_mut("App.B").unwrap().olean_path = root.join("App/B.olean");
+        assert!(refused(validate_module_outputs(&cfg, &dag)));
+        Ok(())
+    }) }
+
     /// `c-rootguard-829` F1–F3, `director-rootguard829` F1–F4, `e760cb35` B3 at the layout level.
     #[test]
     fn layout_refuses_overlaps_aliases_markers_and_unknown_packages() -> Result<()> { fixture(|tmp, store| {

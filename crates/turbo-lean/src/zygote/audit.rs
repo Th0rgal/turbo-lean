@@ -655,6 +655,11 @@ pub(crate) fn check_module_diagnostics(
     reply_line: Option<&str>,
     modules: &[String],
 ) -> Result<()> {
+    if std::env::var("TURBO_LEAN_AUDIT_CPU").as_deref() == Ok("1") {
+        for line in stderr.lines().filter(|l| l.starts_with("[audit-cpu] ")) {
+            eprintln!("{line}");
+        }
+    }
     if let Some(line) = stderr
         .lines()
         .chain(stdout.lines().filter(|line| Some(line.trim()) != reply_line))
