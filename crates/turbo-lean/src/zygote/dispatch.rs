@@ -3368,7 +3368,7 @@ pub(super) fn read_cached_eval_shm_reply(path: &Path) -> Option<ZygoteEvalReply>
     let mut cached_rep: ZygoteEvalReply = serde_json::from_slice(&bytes).ok()?;
     // Fail closed on entries without current provenance (older hosts, foreign writers).
     if !eval_reply_cacheable(&cached_rep) {
-        let _ = fs::remove_file(path);
+        let _ = crate::shm_cache::unlink_staging_nofollow(path);
         return None;
     }
     cached_rep.env_cache_hit = true;
@@ -3446,6 +3446,7 @@ pub fn try_stateless_eval_shm_cache(
         &resolved_lean_args,
     )
     .ok()?;
+    crate::shm_cache::register_store_root(cache_root);
     let base_staging =
         if Path::new("/dev/shm").is_dir() || std::env::var("TURBO_LEAN_STAGING_DIR").is_ok() {
             crate::shm_cache::ensure_verified_private_staging_dir(None)
@@ -3453,6 +3454,11 @@ pub fn try_stateless_eval_shm_cache(
         } else {
             cache_root.join("staging")
         };
+    if base_staging.starts_with(cache_root)
+        && crate::db::open_store_dir_fd(cache_root, &base_staging.join("eval_shm_cache"), false).is_err()
+    {
+        return None;
+    }
     let path = base_staging.join("eval_shm_cache").join(filename);
     let cached_rep = read_cached_eval_shm_reply(&path)?;
     Some((source, cached_rep))
@@ -3590,19 +3596,13 @@ pub fn try_local_zygote_eval_with_args(
     } else {
         current_exe_daemon_paths(store)
             .and_then(|(_, exe_mtime_sec, exe_mtime_nsec, _, state_file)| {
+                check_store_daemon_json_ok(&store.root).ok()?;
                 #[cfg(test)]
-                if let Some(injected) = check_existing_daemon_state(&store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false) {
+                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false) {
                     return Some(injected);
                 }
-                check_existing_daemon_state(&state_file, exe_mtime_sec, exe_mtime_nsec, false)
-        .or_else(|| {
-            check_existing_daemon_state(
-                            &store.root.join("zygote_daemon.json"),
-                            exe_mtime_sec,
-                            exe_mtime_nsec,
-                            false,
-                        )
-                    })
+                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, false)
+                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false))
             })
             .or_else(|| ensure_local_zygote_daemon_with_token(store, env_vars))
     };
@@ -3710,7 +3710,7 @@ pub fn try_local_zygote_eval_with_args(
                 return Err(extract_http_error_detail(e));
             }
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                terminate_and_remove_daemon_state_file(&state_file);
+                terminate_and_remove_daemon_state_file(Some(&store.root), &state_file);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)

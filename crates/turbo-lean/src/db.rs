@@ -5771,7 +5771,7 @@ pub(crate) fn sync_store_subdir(store_root: &Path, subdir: &str) -> Result<()> {
 /// Allocate a unique staging file `<dir>/<stem>.<pid>.<seq>.<nanos>.tmp` with `O_CREAT | O_EXCL`
 /// (`create_new(true)`), retrying up to 8 times if a crashed predecessor with a recycled PID left
 /// a colliding filename on disk.
-fn open_unique_staging_file_at(dir_fd: libc::c_int, stem: &str, mode: u32) -> std::io::Result<(File, std::ffi::CString)> {
+pub(crate) fn open_unique_staging_file_at(dir_fd: libc::c_int, stem: &str, mode: u32) -> std::io::Result<(File, std::ffi::CString)> {
     use std::os::unix::io::FromRawFd;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -6407,7 +6407,7 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
-fn rel_inside_store(store_root: &Path, target: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn rel_inside_store(store_root: &Path, target: &Path) -> std::io::Result<PathBuf> {
     if let Ok(rel) = target.strip_prefix(store_root) { return Ok(rel.to_path_buf()); }
     if store_root.as_os_str().is_empty() || store_root == Path::new(".") { return Ok(target.to_path_buf()); }
     normalize_lexical_path(target).strip_prefix(normalize_lexical_path(store_root)).map(Path::to_path_buf)
@@ -6416,7 +6416,10 @@ fn rel_inside_store(store_root: &Path, target: &Path) -> std::io::Result<PathBuf
 
 pub(crate) fn open_store_dir_fd(store_root: &Path, dir: &Path, create: bool) -> std::io::Result<File> {
     let rel = rel_inside_store(store_root, dir)?;
-    if create && !store_root.as_os_str().is_empty() && !store_root.exists() { fs::create_dir_all(store_root)?; }
+    if create && !store_root.as_os_str().is_empty() && !store_root.exists() {
+        if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP)); }
+        fs::create_dir_all(store_root)?;
+    }
     let (mut cur, mut under_cas, mut depth) = (open_dir_fd(store_root, false)?, false, 0usize);
     for comp in rel.components() {
         match comp {
@@ -6490,7 +6493,7 @@ pub(crate) fn stat_store_nofollow(store_root: &Path, path: &Path) -> std::io::Re
 fn unlink_anchored_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<()> {
     open_anchored_parent_and_leaf(store_anchor, path, false).and_then(|(d, l)| unlinkat_in_dir(&d, &l))
 }
-fn unlink_store_nofollow(store_root: &Path, path: &Path) -> std::io::Result<()> { unlink_anchored_nofollow(Some(store_root), path) }
+pub(crate) fn unlink_store_nofollow(store_root: &Path, path: &Path) -> std::io::Result<()> { unlink_anchored_nofollow(Some(store_root), path) }
 fn open_anchored_regular_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<(File, fs::Metadata)> {
     use std::os::unix::io::AsRawFd;
     match store_anchor {
@@ -6529,7 +6532,7 @@ fn scan_store_fastcheck_bins(store_root: &Path) -> Result<Vec<(String, u64, i64)
 fn open_file_in_dir_nofollow(dir_fd: &File, name: &str, create: bool, write: bool) -> std::io::Result<File> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     let c = c_store_leaf(name)?;
-    let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | if write { libc::O_RDWR } else { libc::O_RDONLY } | if create { libc::O_CREAT } else { 0 };
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | if write { libc::O_RDWR } else { libc::O_RDONLY } | if create { libc::O_CREAT } else { 0 };
     let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
     if fd < 0 { return Err(std::io::Error::last_os_error()); }
     let f = unsafe { File::from_raw_fd(fd) };
@@ -6564,9 +6567,62 @@ pub(crate) fn unlink_in_store_subdir(store_root: &Path, subdir: &str, leaf: &str
         Err(e) => Err(e),
     }
 }
-fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
+pub(crate) fn write_in_dir_fd_nofollow(
+    dir_fd: &File,
+    root_fd: Option<&File>,
+    leaf: &str,
+    mode: u32,
+    sync: bool,
+    write_body: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
     let leaf_c = c_store_leaf(leaf)?;
+    let check_leaf = || match stat_in_dir_nofollow(dir_fd, &leaf_c) {
+        Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    check_leaf()?;
+    let (mut f, tmp_name) = open_unique_staging_file_at(dir_fd.as_raw_fd(), &format!(".{leaf}"), mode)?;
+    let res = f.set_permissions(fs::Permissions::from_mode(mode)).and_then(|_| write_body(&mut f)).and_then(|_| {
+        if sync { durability_barrier(&f)?; }
+        check_leaf()?;
+        if unsafe { libc::renameat(dir_fd.as_raw_fd(), tmp_name.as_ptr(), dir_fd.as_raw_fd(), leaf_c.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if sync {
+            durability_barrier(dir_fd)?;
+            if let Some(rfd) = root_fd { durability_barrier(rfd)?; }
+        }
+        Ok(())
+    });
+    drop(f);
+    if res.is_err() { let _ = unlinkat_in_dir(dir_fd, &tmp_name); }
+    res
+}
+pub(crate) fn remove_dir_tree_at_nofollow(parent_fd: &File, name: &str) -> std::io::Result<()> {
+    use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
+    let c = c_store_leaf(name)?;
+    let sub_fd = match child_directory(parent_fd, std::ffi::OsStr::new(name), false) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let _ = sub_fd.set_permissions(fs::Permissions::from_mode(0o700));
+    for (ent, dt) in list_dir_entries_fd(&sub_fd)? {
+        let Some(en) = ent.to_str() else { continue };
+        let ec = c_store_leaf(en)?;
+        let is_dir = dt == libc::DT_DIR || (dt == libc::DT_UNKNOWN && stat_in_dir_nofollow(&sub_fd, &ec).is_ok_and(|(m, _, _)| (m & libc::S_IFMT) == libc::S_IFDIR));
+        if is_dir { remove_dir_tree_at_nofollow(&sub_fd, en)?; } else { unlinkat_in_dir(&sub_fd, &ec)?; }
+    }
+    drop(sub_fd);
+    if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::NotFound { return Err(e); }
+    }
+    Ok(())
+}
+fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> {
     if !store_root.as_os_str().is_empty() && !store_root.exists() {
         if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()); }
         fs::create_dir_all(store_root)?;
@@ -6574,22 +6630,7 @@ fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &st
     let root_fd = open_dir_fd(store_root, false)?;
     let sub_opt = match subdir { Some(s) => Some(child_directory(&root_fd, std::ffi::OsStr::new(s), true)?), None => None };
     let dir_fd = sub_opt.as_ref().unwrap_or(&root_fd);
-    let check_reg = || match stat_in_dir_nofollow(dir_fd, &leaf_c) {
-        Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    };
-    check_reg()?;
-    let (mut f, tmp_name) = open_unique_staging_file_at(dir_fd.as_raw_fd(), &format!(".{leaf}"), mode)?;
-    let res = f.write_all(bytes).and_then(|_| durability_barrier(&f)).and_then(|_| {
-        check_reg()?;
-        if unsafe { libc::renameat(dir_fd.as_raw_fd(), tmp_name.as_ptr(), dir_fd.as_raw_fd(), leaf_c.as_ptr()) } != 0 { return Err(std::io::Error::last_os_error()); }
-        if sub_opt.is_some() { durability_barrier(dir_fd)?; }
-        durability_barrier(&root_fd)
-    });
-    drop(f);
-    if res.is_err() { let _ = unlinkat_in_dir(dir_fd, &tmp_name); }
-    Ok(res?)
+    Ok(write_in_dir_fd_nofollow(dir_fd, Some(&root_fd).filter(|_| sub_opt.is_some()), leaf, mode, true, |f| f.write_all(bytes))?)
 }
 pub(crate) fn write_in_store_subdir_durable(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, bytes) }
 pub(crate) fn write_in_store_root_durable(store_root: &Path, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, None, leaf, mode, bytes) }
@@ -13738,6 +13779,227 @@ mod sealpolicy {
         clean_tmp_shared_cas();
         publish_unit_one(&mut store("b5core")?, &e)?;
         println!("b5core d1=closed d2=closed d3=closed outside_reads=0 outside_writes=0 outside_unlinks=0");
+        Ok(())
+    }
+
+    #[test]
+    fn aux_caches_fastcheck_daemon_and_dep_cones_fail_closed() -> Result<()> {
+        use std::os::unix::{ffi::OsStrExt, fs::{symlink, PermissionsExt}};
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let elan_roots = [std::env::var_os("ELAN_HOME").map(PathBuf::from), std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".elan")), Some(PathBuf::from("/var/lib/sandboxed-node/caches/elan"))];
+        let Some(tc_ro) = elan_roots.into_iter().flatten().map(|r| r.join("toolchains/leanprover--lean4---v4.36.0")).find(|t| t.join("bin/lean").is_file()) else {
+            eprintln!("skipping: Lean v4.36.0 toolchain not installed");
+            return Ok(());
+        };
+        let (scratch, e, empty_env) = (std::env::temp_dir().join(format!("b4aux-probe-{}", std::process::id())), entry(), std::collections::HashMap::new());
+        let (outside, pub755) = (scratch.join("outside"), scratch.join("pub755"));
+        for sub in ["fastcheck_bins", "staging/zygote_daemon_cas_deadbeef", "dep_cones", "dep_pinned", "dep_sub"] { fs::create_dir_all(outside.join(sub))?; }
+        let _ = (fs::create_dir_all(&pub755)?, fs::set_permissions(&pub755, fs::Permissions::from_mode(0o755))?, fs::write(outside.join("victim.log"), vec![b'L'; 2 * 1024 * 1024])?);
+        for (rel, body) in [("victim_bin", b"OUT_BIN".as_slice()), ("victim_out", b"OUT_OUT"), ("forged.out", b"1\nFORGED_FASTCHECK_OUT\n"),
+            ("victim_failed", b"OUT_FAIL"), ("victim_lock", b"OUT_LOCK"), ("victim_seal", b"OUT_SEAL"), ("victim_daemon.json", b"{\"pid\":1}"),
+            ("staging/zygote_daemon_cas_deadbeef/zygote_daemon.json", b"{\"pid\":2}"), ("forged_index.json", b"{\"schema\":1}"),
+            ("victim.olean", b"OUT_OLEAN"), ("victim.ilean", b"OUT_ILEAN")] { fs::write(outside.join(rel), body)?; }
+        let mk_fifo = |p: &Path| -> Result<()> {
+            if let Some(par) = p.parent() { fs::create_dir_all(par)?; }
+            assert_eq!(unsafe { libc::mkfifo(std::ffi::CString::new(p.as_os_str().as_bytes())?.as_ptr(), 0o600) }, 0);
+            Ok(())
+        };
+        let ext_fifo = outside.join("outside.fifo");
+        mk_fifo(&ext_fifo)?;
+        let baseline = snap_outside_tree(&outside)?;
+
+        let tc_ro = tc_ro.as_path();
+        let (lean_ro, proj, rev, seed_bin) = (tc_ro.join("bin/lean"), scratch.join("proj"), "1".repeat(40), scratch.join("seed_worker"));
+        fs::create_dir_all(proj.join(".lake/packages/dep_lint/DepLint"))?;
+        let seed_script = b"#!/bin/sh\nprintf '[Perceus FBIP] Checked 1,000,000 256-bit states (checksum=42)\\n'\n";
+        let _ = (fs::write(&seed_bin, seed_script)?, fs::set_permissions(&seed_bin, fs::Permissions::from_mode(0o755))?);
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join(".lake/packages/dep_lint/lakefile.toml"), "name = \"dep_lint\"\n[[lean_lib]]\nname = \"DepLint\"\n")?;
+        fs::write(proj.join("lakefile.toml"), format!("name = \"app\"\n[[require]]\nname = \"dep_lint\"\ngit = \"file:///dep\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"))?;
+        fs::write(proj.join("lake-manifest.json"), format!("{{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{{\"type\":\"git\",\"scope\":\"\",\"name\":\"dep_lint\",\"manifestFile\":\"lake-manifest.json\",\"rev\":\"{rev}\",\"inherited\":false,\"configFile\":\"lakefile.toml\",\"inputRev\":\"{rev}\",\"url\":\"file:///dep\"}}]}}"))?;
+
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard { fn drop(&mut self) { for (k, v) in &self.0 { match v { Some(val) => std::env::set_var(k, val), None => std::env::remove_var(k) } } } }
+        let elan_dir = scratch.join("elan_fake");
+        let _ = (fs::create_dir_all(elan_dir.join("toolchains"))?, symlink(tc_ro, elan_dir.join("toolchains/leanprover--lean4---v4.36.0"))?);
+        {
+            let _eg = EnvGuard(vec![("ELAN_HOME", std::env::var_os("ELAN_HOME")), ("PATH", std::env::var_os("PATH")), ("TURBO_LEAN_HOME", std::env::var_os("TURBO_LEAN_HOME")), ("TURBO_LEAN_STAGING_DIR", std::env::var_os("TURBO_LEAN_STAGING_DIR"))]);
+            std::env::set_var("ELAN_HOME", &elan_dir);
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", tc_ro.join("bin").display()));
+            let pw_st = TurboStore::open(Some(&scratch.join("pw_store")))?;
+            std::env::set_var("TURBO_LEAN_HOME", &pw_st.root);
+            symlink(outside.join("fastcheck_bins"), pw_st.root.join("fastcheck_bins"))?;
+            assert!(is_eloop(&crate::zygote::spawn_detached_prewarm(&proj, Some(&pw_st.root)).unwrap_err()));
+            assert!(is_eloop(&crate::zygote::ensure_zygote_binary_at(&pw_st.root, &lean_ro, &empty_env).unwrap_err()));
+            assert!(is_eloop(&crate::zygote::ensure_poison_gate_plugin_at(&pw_st.root, &lean_ro, &empty_env, false).unwrap_err()));
+            fs::remove_file(pw_st.root.join("fastcheck_bins"))?;
+            fs::create_dir_all(pw_st.root.join("fastcheck_bins"))?;
+            let (wname, pkey) = (crate::zygote::worker_bin_name(&lean_ro, &empty_env), crate::zygote::compute_poison_gate_plugin_key(&lean_ro, None, false));
+            for use_fifo in [false, true] {
+                let plant = |dst: &Path, tgt: &Path| -> Result<()> { let _ = fs::remove_file(dst); if use_fifo { mk_fifo(dst) } else { Ok(symlink(tgt, dst)?) } };
+                plant(&pw_st.root.join("fastcheck_bins/prewarm.log"), &outside.join("victim.log"))?;
+                assert!(is_eloop(&crate::zygote::spawn_detached_prewarm(&proj, Some(&pw_st.root)).unwrap_err()));
+                fs::remove_file(pw_st.root.join("fastcheck_bins/prewarm.log"))?;
+                for k in [&wname, &pkey] {
+                    let lk = pw_st.root.join("fastcheck_bins").join(format!(".{k}.lock"));
+                    plant(&lk, &outside.join("victim_lock"))?;
+                    assert_eq!(crate::zygote::acquire_zygote_lock_anchored(&pw_st.root, &lk, true, true).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+                }
+                assert!(is_eloop(&crate::zygote::spawn_detached_prewarm(&proj, Some(&pw_st.root)).unwrap_err()));
+                assert!(is_eloop(&crate::zygote::ensure_zygote_binary_at(&pw_st.root, &lean_ro, &empty_env).unwrap_err()));
+                assert!(is_eloop(&crate::zygote::ensure_poison_gate_plugin_at(&pw_st.root, &lean_ro, &empty_env, false).unwrap_err()));
+                for k in [&wname, &pkey] {
+                    fs::remove_file(pw_st.root.join("fastcheck_bins").join(format!(".{k}.lock")))?;
+                    plant(&pw_st.root.join("fastcheck_bins").join(format!(".{k}.failed")), &outside.join("victim_failed"))?;
+                }
+                assert!(is_eloop(&crate::zygote::ensure_zygote_binary_at(&pw_st.root, &lean_ro, &empty_env).unwrap_err()));
+                assert!(is_eloop(&crate::zygote::ensure_poison_gate_plugin_at(&pw_st.root, &lean_ro, &empty_env, false).unwrap_err()));
+                for k in [&wname, &pkey] { fs::remove_file(pw_st.root.join("fastcheck_bins").join(format!(".{k}.failed")))?; }
+                let pub_dst = pw_st.root.join("fastcheck_bins/pub_target");
+                plant(&pub_dst, &outside.join("victim_bin"))?;
+                assert!(is_eloop(&crate::zygote::publish_sealed_anchored(Some(&pw_st.root), &seed_bin, &pub_dst).unwrap_err()));
+                fs::remove_file(&pub_dst)?;
+                plant(&pw_st.root.join("fastcheck_bins/pub_target.blake3"), &outside.join("victim_seal"))?;
+                assert!(is_eloop(&crate::zygote::publish_sealed_anchored(Some(&pw_st.root), &seed_bin, &pub_dst).unwrap_err()));
+                fs::remove_file(pw_st.root.join("fastcheck_bins/pub_target.blake3"))?;
+            }
+        }
+
+        let fc_src = "def main : IO Unit := IO.println \"[Perceus FBIP] Checked 1,000,000 256-bit states (checksum=42)\"\n";
+        let (fc_file, shared_stage) = (scratch.join("fc.lean"), scratch.join("fc_shared"));
+        fs::write(&fc_file, fc_src)?;
+        crate::pack::save_compiled_bin_to_shared(&shared_stage, fc_src, &seed_bin);
+        let bin_key = crate::pack::compute_fastcheck_binary_key(false, fc_src);
+        let fc_req = crate::pack::FastCheckHttpRequest { filename: "fc.lean".into(), source: fc_src.into(), gpu: false, precomputed_bin_key: String::new(), has_main: Some(true), local_path: String::new() };
+        let mut fc_st = TurboStore::open(Some(&scratch.join("fc_store")))?;
+        let chk_fc_eloop = |st: &mut TurboStore, chk_install: bool| {
+            assert!(is_eloop(&crate::fast_check::run_fast_check_command(st, false, fc_file.clone(), None).unwrap_err()));
+            assert!(is_eloop(&crate::server::execute_fastcheck_payload(st, &fc_req).unwrap_err()));
+            assert!(is_eloop(&crate::pack::try_populate_cached_bin_from_shared(&shared_stage, fc_src, &st.root, &bin_key).unwrap_err()));
+            if chk_install { assert!(is_eloop(&crate::pack::install_store_fastcheck_bin(&st.root, &bin_key, &seed_bin).unwrap_err())); }
+            assert!(is_eloop(&crate::pack::run_or_read_cached_fastcheck_bin(&st.root, &bin_key).unwrap_err()));
+        };
+        symlink(outside.join("fastcheck_bins"), fc_st.root.join("fastcheck_bins"))?;
+        chk_fc_eloop(&mut fc_st, true);
+        fs::remove_file(fc_st.root.join("fastcheck_bins"))?;
+        fs::create_dir_all(fc_st.root.join("fastcheck_bins"))?;
+        let (fc_bin_p, fc_out_p) = (fc_st.root.join("fastcheck_bins").join(&bin_key), fc_st.root.join("fastcheck_bins").join(format!("{bin_key}.out")));
+        for use_fifo in [false, true] {
+            let _ = (fs::remove_file(&fc_bin_p), fs::remove_file(&fc_out_p));
+            if use_fifo { mk_fifo(&fc_bin_p)?; } else { symlink(outside.join("victim_bin"), &fc_bin_p)?; }
+            chk_fc_eloop(&mut fc_st, true);
+            fs::remove_file(&fc_bin_p)?;
+            if use_fifo { mk_fifo(&fc_out_p)?; } else { symlink(outside.join("forged.out"), &fc_out_p)?; }
+            chk_fc_eloop(&mut fc_st, false);
+            crate::pack::install_store_fastcheck_bin(&fc_st.root, &bin_key, &seed_bin)?;
+            assert!(is_eloop(&crate::pack::run_or_read_cached_fastcheck_bin(&fc_st.root, &bin_key).unwrap_err()));
+            let _ = (fs::remove_file(&fc_bin_p), fs::remove_file(&fc_out_p));
+        }
+        assert_eq!(crate::server::execute_fastcheck_payload(&fc_st, &fc_req)?["status"].as_str(), Some("ok"));
+
+        let dm_st = TurboStore::open(Some(&scratch.join("dm_store")))?;
+        let dm_json = dm_st.root.join("zygote_daemon.json");
+        let chk_dm_eloop = |root: &Path, p: &Path| {
+            assert_eq!(crate::zygote::write_daemon_state_file_private(Some(root), p, b"{\"pid\":9}").unwrap_err().raw_os_error(), Some(libc::ELOOP));
+            assert_eq!(crate::zygote::read_daemon_state_file_nofollow(Some(root), p).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+            assert_eq!(crate::zygote::unlink_daemon_state_file_nofollow(Some(root), p).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+        };
+        for mode in 0..3 {
+            let _ = fs::remove_file(&dm_json);
+            match mode { 0 => symlink(outside.join("victim_daemon.json"), &dm_json)?, 1 => symlink(&ext_fifo, &dm_json)?, _ => mk_fifo(&dm_json)? }
+            chk_dm_eloop(&dm_st.root, &dm_json);
+            assert!(!crate::zygote::has_active_local_zygote_daemon(&dm_st) && !crate::zygote::stop_pidfile_daemon(&dm_json)? && crate::zygote::portable_pidfile_alive(&dm_json));
+            {
+                let _nd = EnvGuard(vec![("TURBO_LEAN_NO_DAEMON", std::env::var_os("TURBO_LEAN_NO_DAEMON"))]);
+                std::env::remove_var("TURBO_LEAN_NO_DAEMON");
+                assert!(crate::zygote::ensure_local_zygote_daemon_with_token(&dm_st, &empty_env).is_none());
+            }
+        }
+        fs::remove_dir_all(dm_st.root.join("staging"))?;
+        symlink(outside.join("staging"), dm_st.root.join("staging"))?;
+        chk_dm_eloop(&dm_st.root, &dm_st.root.join("staging/zygote_daemon_cas_deadbeef/zygote_daemon.json"));
+        fs::remove_file(&dm_json)?;
+        crate::zygote::write_daemon_state_file_private(Some(&dm_st.root), &dm_json, b"{\"ok\":true}")?;
+        assert!(dm_json.symlink_metadata()?.permissions().mode() & 0o777 == 0o600 && crate::zygote::read_daemon_state_file_nofollow(Some(&dm_st.root), &dm_json)?.as_deref() == Some("{\"ok\":true}") && crate::zygote::unlink_daemon_state_file_nofollow(Some(&dm_st.root), &dm_json)?);
+
+        struct ConeReset;
+        impl Drop for ConeReset { fn drop(&mut self) { crate::module_builder::set_dep_cone_store_root(None); } }
+        {
+            let (_cr, _eg) = (ConeReset, EnvGuard(vec![("ELAN_HOME", std::env::var_os("ELAN_HOME")), ("PATH", std::env::var_os("PATH")), ("TURBO_LEAN_HOME", std::env::var_os("TURBO_LEAN_HOME")), ("TURBO_LEAN_STAGING_DIR", std::env::var_os("TURBO_LEAN_STAGING_DIR"))]));
+            std::env::set_var("ELAN_HOME", &elan_dir);
+            std::env::set_var("PATH", format!("{}:/usr/bin:/bin", tc_ro.join("bin").display()));
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &pub755);
+            let cfg = crate::module_builder::resolve_project_config_with_trust(&proj, true)?;
+            let (ckey, staged_ol) = (crate::module_builder::dep_cone_keys(&cfg).values().next().context("cone key")?.key.clone(), scratch.join("staged_cone.olean"));
+            fs::copy(tc_ro.join("lib/lean/Std/Data/HashSet.olean"), &staged_ol)?;
+            let ol_raw = fs::read(&staged_ol)?;
+            let im = crate::module_builder::DepConeInstallModule {
+                module: "DepLint.Sub".into(),
+                files: std::collections::BTreeMap::from([("olean".into(), (crate::module_builder::DepConeFile { blake3: blake3::hash(&ol_raw).to_hex().to_string(), size: ol_raw.len() as u64 }, staged_ol))]),
+                csimp_posture: None, env_digest: None,
+            };
+            let mk_cones = || std::collections::BTreeMap::from([(ckey.clone(), vec![im.clone()])]);
+            let mut dc_st = TurboStore::open(Some(&scratch.join("dc_store")))?;
+            crate::module_builder::set_dep_cone_store_root(Some(&dc_st.root));
+            let lib_base = dc_st.root.join("dep-cones/pinned").join(&ckey).join("lib/lean");
+            for (target, link_p, chk_b3, also_fifo) in [
+                ("dep_cones", dc_st.root.join("dep-cones"), false, false),
+                ("dep_pinned", dc_st.root.join("dep-cones/pinned"), false, false),
+                ("dep_sub", lib_base.join("DepLint"), true, false),
+                ("victim.olean", lib_base.join("DepLint/Sub.olean"), true, true),
+                ("victim.ilean", lib_base.join("DepLint/Sub.ilean"), false, true),
+                ("forged_index.json", dc_st.root.join("dep-cones/pinned").join(&ckey).join("index.json"), false, true),
+            ] {
+                for use_fifo in if also_fifo { &[false, true][..] } else { &[false][..] } {
+                    fs::create_dir_all(link_p.parent().unwrap())?;
+                    if *use_fifo { mk_fifo(&link_p)?; } else { symlink(outside.join(target), &link_p)?; }
+                    assert!(is_eloop(&crate::module_builder::install_dep_cones(&mut dc_st, &cfg, crate::module_builder::DepConeSource::Pinned, mk_cones(), &[]).unwrap_err()));
+                    if chk_b3 { assert!(is_eloop(&crate::module_builder::blake3_file(&lib_base.join("DepLint/Sub.olean")).unwrap_err())); }
+                    assert!(crate::module_builder::dep_cone_set(&cfg).is_empty());
+                    fs::remove_file(&link_p)?;
+                }
+            }
+            let rep = crate::module_builder::install_dep_cones(&mut dc_st, &cfg, crate::module_builder::DepConeSource::Pinned, mk_cones(), &[])?;
+            assert!((rep.cones, rep.modules) == (1, 1) && crate::module_builder::dep_cone_set(&cfg).cones.len() == 1);
+
+            let (b4_real, b4_sym) = (scratch.join("b4_real"), scratch.join("sym/staging"));
+            let _ = (fs::create_dir_all(&b4_real)?, fs::create_dir_all(b4_sym.parent().unwrap())?, symlink(&b4_real, &b4_sym)?);
+            std::env::set_var("TURBO_LEAN_HOME", &b4_sym);
+            let mut b4_st = TurboStore::open(Some(&b4_sym))?;
+            let b4_fast_st = b4_st.fast_staging_dir();
+            assert_eq!(b4_fast_st, b4_sym.join("staging"));
+            crate::pack::save_compiled_bin_to_shared(&b4_fast_st, fc_src, &seed_bin);
+            assert!(crate::pack::try_populate_cached_bin_from_shared(&b4_fast_st, fc_src, &b4_st.root, &bin_key)?);
+            assert_eq!(crate::server::execute_fastcheck_payload(&b4_st, &fc_req)?["status"].as_str(), Some("ok"));
+            crate::zygote::publish_sealed_anchored(Some(&b4_st.root), &seed_bin, &b4_st.root.join("fastcheck_bins/b4_worker"))?;
+            let b4_out = b4_real.join("fastcheck_bins").join(format!("{bin_key}.out"));
+            let _ = (fs::remove_file(&b4_out)?, symlink(outside.join("forged.out"), &b4_out)?);
+            assert!(is_eloop(&crate::pack::run_or_read_cached_fastcheck_bin(&b4_st.root, &bin_key).unwrap_err()));
+            fs::remove_file(&b4_out)?;
+
+            crate::shm_cache::ensure_private_dir_all(&b4_st.root.join("staging/zygote_daemon_cas_deadbeef"))?;
+            for dp in [b4_st.root.join("zygote_daemon.json"), b4_st.root.join("staging/zygote_daemon_cas_deadbeef/zygote_daemon.json")] {
+                crate::zygote::write_daemon_state_file_private(Some(&b4_st.root), &dp, b"{\"b4\":1}")?;
+                assert!(crate::zygote::read_daemon_state_file_nofollow(Some(&b4_st.root), &dp)?.as_deref() == Some("{\"b4\":1}") && crate::zygote::unlink_daemon_state_file_nofollow(Some(&b4_st.root), &dp)?);
+            }
+            symlink(outside.join("victim_daemon.json"), b4_real.join("zygote_daemon.json"))?;
+            chk_dm_eloop(&b4_st.root, &b4_st.root.join("zygote_daemon.json"));
+            fs::remove_file(b4_real.join("zygote_daemon.json"))?;
+
+            crate::module_builder::set_dep_cone_store_root(Some(&b4_st.root));
+            let b4_rep = crate::module_builder::install_dep_cones(&mut b4_st, &cfg, crate::module_builder::DepConeSource::Pinned, mk_cones(), &[])?;
+            let b4_ol = b4_st.root.join("dep-cones/pinned").join(&ckey).join("lib/lean/DepLint/Sub.olean");
+            assert!((b4_rep.cones, b4_rep.modules) == (1, 1) && crate::module_builder::dep_cone_set(&cfg).cones.len() == 1 && !crate::module_builder::blake3_file(&b4_ol)?.is_empty());
+            let b4_idx = b4_real.join("dep-cones/pinned").join(&ckey).join("index.json");
+            let _ = (fs::remove_file(&b4_idx)?, symlink(outside.join("forged_index.json"), &b4_idx)?);
+            assert!(crate::module_builder::dep_cone_set(&cfg).is_empty() && is_eloop(&crate::module_builder::install_dep_cones(&mut b4_st, &cfg, crate::module_builder::DepConeSource::Pinned, mk_cones(), &[]).unwrap_err()));
+        }
+
+        assert_eq!(snap_outside_tree(&outside)?, baseline);
+        fs::remove_dir_all(&scratch)?;
+        clean_tmp_shared_cas();
+        publish_unit_one(&mut store("b4aux")?, &e)?;
+        println!("b4aux fastcheck=closed daemon=closed depcones=closed fifo=closed b4sym=closed outside_writes=0 outside_unlinks=0");
         Ok(())
     }
 }
