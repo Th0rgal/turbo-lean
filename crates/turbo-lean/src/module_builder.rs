@@ -22925,4 +22925,23 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// #819 finding 2: the identity probe and `optional_package_config` read the workspace root as
+    /// the root package, so cedar's root-only `meta if … require` passes there as in the resolver,
+    /// while an unsupported root field still fails closed instead of being recorded.
+    #[test]
+    fn optional_package_config_parses_workspace_root_as_root_819() -> Result<()> {
+        let dir = make_temp_test_dir("root_pkg_819");
+        fs::write(dir.join("lake-manifest.json"), serde_json::json!({"version": "1.1.0", "packagesDir": ".lake/packages",
+            "packages": [{"type": "path", "scope": "", "name": "batteries", "inherited": false, "dir": ".lake/packages/batteries", "configFile": "lakefile.lean"}]}).to_string())?;
+        fs::write(dir.join("lakefile.lean"), CEDAR_LAKEFILE)?;
+        let pkg = optional_package_config(&dir)?.context("root config")?;
+        assert!(pkg.unsupported.is_none() && pkg.libs.len() == 3, "{pkg:?}");
+        assert!(resolve_package_config(&dir, false).is_err(), "dependency mode refuses the root-only `meta if`");
+        try_resolve_lean_args_for_path(&dir, Some(&dir.join("Cedar/Thm.lean")))?;
+        fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\ndef myRoots := #[`Demo]\npackage demo\nlean_lib Demo where\n  roots := myRoots\n")?;
+        assert!(optional_package_config(&dir).is_err(), "an unsupported root field fails closed");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
