@@ -979,8 +979,15 @@ pub(crate) fn visit_module_outputs(
         if manifests.insert(root) {
             emit(root, &root.join(".lake/build/.turbo_verified_sources.json"), &[""])?;
         }
-        for ext in LEAN_OUTPUTS {
-            emit(root, &n.olean_path.with_extension(ext), &[""])?;
+        // Preflight's refresh inventory below already includes every LEAN_OUTPUTS
+        // suffix. Keep both inventories if a node carries a different output path.
+        let refresh_rel = preflight.then(|| module_name_to_rel_slash(&n.module_name));
+        if !refresh_rel.as_ref().is_some_and(|rel| {
+            n.build_lib_lean_dir.join(format!("{rel}.olean")).as_os_str() == n.olean_path.as_os_str()
+        }) {
+            for ext in LEAN_OUTPUTS {
+                emit(root, &n.olean_path.with_extension(ext), &[""])?;
+            }
         }
         // A handwritten C file beside the sources is never staged for a module that emits none.
         if n.needs_c || preflight {
@@ -988,8 +995,7 @@ pub(crate) fn visit_module_outputs(
             let obj = module_co_export_path(n);
             if include(&obj) { emit(root, &obj, &["", ".hash", ".trace"])?; }
         }
-        if preflight {
-            let rel = module_name_to_rel_slash(&n.module_name);
+        if let Some(rel) = refresh_rel {
             crate::lake_build::visit_refresh_artifacts(&n.build_lib_lean_dir, &n.build_ir_dir, &rel, |p| emit(root, &p, &[""]))?;
             for (_, file) in olean_artifact_paths(&n.olean_path) { emit(root, &file, &[".trace"])?; }
             emit(root, &n.c_path, &[".trace"])?;

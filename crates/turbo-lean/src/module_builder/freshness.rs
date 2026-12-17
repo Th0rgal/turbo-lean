@@ -6850,8 +6850,8 @@ pub(crate) fn load_source_analysis_cached(
         )
     })?;
     let canon_bytes_opt = canon_artifact_path_bytes(src_path);
-    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
-        && crate::shm_cache::path_is_on_local_fs(src_path);
+    let allow_shm = std::cell::LazyCell::new(|| !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(src_path));
     let now_ns = crate::zygote::wall_clock_ns();
     let shm_file_opt = if let Some(ref canon_bytes) = canon_bytes_opt {
         if crate::zygote::dev_records_subsecond_timestamps(&cur_stat) {
@@ -6865,7 +6865,7 @@ pub(crate) fn load_source_analysis_cached(
             }
             let key = blake3::hash(canon_bytes).to_hex().to_string();
             let file_name = format!("sa_{}.json", &key[..28]);
-            if allow_shm && olean_stat_sig_trusted_at(&cur_stat, now_ns) {
+            if *allow_shm && olean_stat_sig_trusted_at(&cur_stat, now_ns) {
                 if let Some(bytes) = crate::shm_cache::read_verified_private_shm_file(
                     SHM_SRC_ANALYSIS_NAMESPACE,
                     &file_name,
@@ -6983,7 +6983,7 @@ pub(crate) fn load_source_analysis_cached(
                     }
                 }
             }
-            if allow_shm {
+            if *allow_shm {
                 if let Some(file_name) = shm_file_opt {
                     if let Ok(bytes) = serde_json::to_vec(&*arc) {
                         let _ = crate::shm_cache::write_verified_private_shm_file(

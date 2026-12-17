@@ -1,20 +1,20 @@
 # Measured Performance Frontier
 
-**Baseline Production Revision**: `14edbd362779dd4a6e3ed80c629f0da1b3f6cf0b` (`main`, 2026-12-17)
+**Baseline Production Revision**: `b8baef49b088b50403913dad010da261125aa207` + `EXP-A02`/`EXP-A03` (`main`, 2026-12-17)
 
 This document tracks the compact, current performance frontier across all three programs: best integrated results on `main`, best unmerged experimental results, external baselines, dominant remaining bottlenecks, and open vs. falsified hypotheses. Historical structured JSON receipts live in [`benchmarks/`](../benchmarks/).
 
 ---
 
-## 1. Best Integrated Results on `main` (`14edbd36`) vs. External Baselines
+## 1. Best Integrated Results on `main` vs. External Baselines
 
 ### Program A — Cold Build Performance
 
 | Corpus & Workload | `turbo-lean` (`main`) | External Baseline (`lake`) | Relative / Status | Receipt |
 | --- | --- | --- | --- | --- |
-| `batteries` (`66e46918`, 189 mods, 4 vCPU, `--jobs 4`, N=5 median, `456d55e0`) — `turbo-lean build` (cold) | **25.13 s** (`652 MiB` RSS) | `lake build`: **24.06 s** (`652 MiB` RSS) | **`0.96×`** (near parity, `-4.3%` behind Lake) | [`benchmarks/p5_cold_build_vs_lake.json`](../benchmarks/p5_cold_build_vs_lake.json) |
-| `batteries` (`66e46918`, 189 mods, 4 vCPU, `456d55e0`) — `turbo-lean build --audit` (cold + full kernel replay) | **36.84 s** | `lake build` (unaudited): **24.06 s** | `0.65×` (`+11.71 s` tax: `10.12 s` raw `CPU/4`, `24.7%` fixed-work overlap ceiling) | [`benchmarks/p5_cold_build_vs_lake_audited.json`](../benchmarks/p5_cold_build_vs_lake_audited.json) |
-| `riemann-hypothesis` (`6825a872`, 15,020-mod closure, 16 vCPU / 32 GiB VM, post-`cache get`) — `turbo-lean build --no-daemon` | **> 95 min** *(pre-scan bottleneck; see §3.A1)* | `lake build` (post-`cache get`): **~1–2 min** | **Major bottleneck identified (`EXP-004`)** | `EXP-004` (`#799` clean-VM run) |
+| `batteries` (`66e46918`, 189 mods, 16 vCPU `leanci:xlarge`, N=3 interleaved median) — `turbo-lean build` (cold) | `4j`: **24.65 s** (`16j`: **10.39 s**, `654 MiB` RSS) | `lake build`: `4j` **26.36 s** / `16j` **9.78 s** (`653 MiB` RSS) | Near parity (`16j` `-5.9%` behind Lake; compiler CPU within `1.9%`: `117.2` vs `115.1 CPU-s`) | [`programs/cold-build/EXP-A03.md`](programs/cold-build/EXP-A03.md) |
+| `batteries` (`66e46918`, 189 mods, 16 vCPU `leanci:xlarge`, N=3) — `turbo-lean build --audit` (cold + full kernel replay & policy) | `4j`: **35.50 s** (`16j`: **14.67 s**) *(opt-in `POLICY_CHUNK=32`: `4j` **30.64 s**, `-13.7%`)* | `lake build` (unaudited): `4j` **26.36 s** / `16j` **9.78 s** | Policy+import CPU **`15.72 / 10.86 CPU-s`** (`65%` of worker CPU; `9.01 / 7.10 CPU-s` at chunk 32) | [`programs/cold-build/EXP-A03.md`](programs/cold-build/EXP-A03.md) |
+| 15,020-module Mathlib-scale workspace (`--release`) — cold pre-scan & output preflight (`EXP-A01` + `EXP-A02`) | **3.725 s** total preflight (`2.230 s` output validation; `132 ms` debug for 30,040 shadow probes) | Pre-`EXP-A01` (`14edbd36`): **> 95 min** pre-scan stall (`7.691 s` post-`EXP-A01` preflight) | **`A1` eliminated (`> 1,500×` pre-scan reduction; `-51.6%` post-`A01` preflight)** | [`programs/cold-build/EXP-A01.md`](programs/cold-build/EXP-A01.md), [`EXP-A02.md`](programs/cold-build/EXP-A02.md) |
 
 ### Program B — Incremental CI Performance
 
@@ -41,15 +41,15 @@ This document tracks the compact, current performance frontier across all three 
 
 ## 2. Best Unmerged Experimental Results
 
-- **Root-package `is_root_pkg=true` fix on `cedar-spec` (`EXP-003` control patch)**: Fixing the 2-line boolean argument bug in `crates/turbo-lean/src/check/identity.rs:457` and `crates/turbo-lean/src/module_builder/dag.rs:7638` (`optional_package_config`) immediately turns unmodified `cedar-spec` `applicative_none` and `and_bool_operands_is_boolean_and` (with Git 2.47) from config rejection to **PASS across Cold / Warm×3 / Edit / Revert at 60 MB RSS** (`10.8–16.0 s`).
+- **Static `TURBO_LEAN_POLICY_CHUNK=32` (`EXP-A03`)**: Cuts `Batteries` `build --audit` policy+import CPU by **`-42.7%` (`4j`: `15.72 -> 9.01 CPU-s`) / `-34.6%` (`16j`: `10.86 -> 7.10 CPU-s`)** and `4j` wall time by **`-13.70%` (`35.50 s -> 30.64 s`)**, kept opt-in while **`EXP-A04`** eliminates its end-of-build `16j` single-chunk drain tail (`+3.03%`).
+- **Root-package `is_root_pkg=true` + 5-blocker `#819` compatibility stack (`EXP-B01`, `71919bf2`)**: Fixes all 5 `#819` compatibility blockers + `O(|ancestors|)` package lookup + Mathlib `b19a33db` `cache_service`, achieving **`1.64 s` warm `theorem_cache_hit` on unmodified `cedar-spec`** (clean-VM 3-repo validation completing).
 
 ---
 
-## 3. Dominant Remaining Bottlenecks on `14edbd36`
+## 3. Dominant Remaining Bottlenecks
 
 ### A. Cold Build Bottlenecks
-- **`A1` — Quadratic Unmemoized Shadow-Check Directory Walk (`freshness.rs:828`)**: `pkg_libs_claim_module_prefix` invokes `expand_lib_configured_modules(pkg, lib)` on disk without memoization during per-import shadow validation. On a 15,020-module Mathlib/TauCeti workspace (~53,500 files), this re-walks package trees thousands of times (`> 95 min` pre-scan in `turbo-lean build --no-daemon` and `hydrate-traces`).
-- **`A2` — Single-Module Cold Spawn & Critical-Path Overhead vs. Lake**: On `batteries` cold build (`25.13 s` vs `24.06 s`) and cold no-daemon `RBTree/Lemmas` `check --decl` (`8.7–12.4 s` vs `7.1–7.4 s`), per-module process startup, DAG pre-scan/hashing, and synchronous `--audit` replay (`+11.7 s`) trail Lake's lightweight scheduling.
+- **`A2` — End-of-Build `--audit` Policy Tail & Critical-Path Wrapper/Publish Overhead (`EXP-A03`)**: With `A1` resolved (`3.725 s` for 15,020 modules) and `16×16` compiler thread oversubscription falsified (`163/189` `lean` processes already run at `LEAN_NUM_THREADS=1`), two concrete gaps remain: (1) static large policy chunks (`32`) collapse `parallelism = worker_budget.min(audit.len().div_ceil(min_chunk))` to `1` during the post-compile drain tail at `16j`; (2) `~0.56–0.61 s` (`~6%`) critical-path scheduling/hashing/publish gap vs `lake build` at `16j` despite nearly identical compiler CPU (`117.2` vs `115.1 CPU-s`).
 
 ### B. Incremental CI Bottlenecks
 - **`B1` — Real-Repo Lakefile, Manifest & Partial-Clone Compatibility Gates (`EXP-003`)**:
@@ -82,3 +82,6 @@ This document tracks the compact, current performance frontier across all three 
 - **`R-03` — Unauthenticated cached NDJSON warm hits for external kernel replay (`#761` B1–B3)**: Rejected on soundness grounds. Fast hits without cryptographic binding to `(exporter_digest, olean_closure_digest, search_path)` admit stale/spoofed acceptance (`#764` authenticated manifest required).
 - **`R-04` — Enforcing root `output_ownership_known` uniformly on `.lake/packages/*` dependencies (`#871`)**: Falsified on real corpora (`EXP-003`). Dependencies such as `proofwidgets` and `evmyul` routinely contain custom targets/defs while remaining confined inside `.lake/packages/<dep>/.lake/build`; root workspace output ownership only requires root-package ownership + confinement of dependency `build_root()`.
 - **`R-05` — Hiding `≥ 70%` of the `build --audit` wall-time tax via async pipelining alone (`H-A2` -> falsified in `EXP-A01`)**: Falsified via 4-core CPU accounting (`456d55e0`): `10.12 s` of the `11.71 s` `--audit` tax (`40.48 CPU-s`) is raw CPU saturation, `publish.rs:7617–7638` already queues audit workers, and fixed-work overlap is bounded at `24.7%` (`2.89 s`). Audit CPU work itself must be reduced (e.g., batch coalescing / shared ancestor environment reuse).
+- **`R-06` — First-component-only deferred-dependency matching in `names_meet_import_heads` (`EXP-B01`)**: Rejected on soundness grounds (`Test.Foo` colliding with root `Test`). Exact relative module path matching from each configured `srcDir` is required.
+- **`R-07` — Fixed `< 16`-module cold `--audit` queue holdback as a universal default (`H-A4` -> falsified in `EXP-A02`)**: Falsified at 16 jobs (`+2.18%` wall vs `14edbd36` despite `-5.03%` at 4 jobs), and shown unnecessary for policy-import CPU reduction in `EXP-A03`.
+- **`R-08` — `16 × 16 = 256` `LEAN_NUM_THREADS` oversubscription or unit-depth priority weights explaining `16j` cold parity (`H-A6` -> falsified in `EXP-A03`)**: Falsified via `ptrace`/`wait4` across 189 compiler leaders: `turbo-lean` already assigns `LEAN_NUM_THREADS=1` to `163/189` invocations (`164` peak live threads vs Lake's `192` at `LEAN_NUM_THREADS=16`), and neither a blanket 1-thread cap nor unit-depth weighting improved paired wall time.
