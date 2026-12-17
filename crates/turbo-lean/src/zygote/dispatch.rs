@@ -4035,7 +4035,22 @@ fn resolve_worktree_src_roots(canon_wt: &Path) -> Result<Vec<PathBuf>> {
             }
         }
     };
-    if let Some(pkg) = crate::module_builder::optional_package_config(canon_wt)? {
+    let has_lakefile = canon_wt.join("lakefile.toml").try_exists()?
+        || canon_wt.join("lakefile.lean").try_exists()?;
+    // The worktree is the workspace root package: resolve it as one, so a root `lean_lib` /
+    // `lean_exe` whose `srcDir` the static gate refuses (e.g. `srcDir = ".."` relative to the
+    // package `srcDir`, as in riemann-hypothesis' `Challenge`) is recorded on that target instead
+    // of failing the whole attach.
+    let pkg_opt = if has_lakefile {
+        Some(
+            crate::module_builder::resolve_package_config(canon_wt, true).with_context(|| {
+                format!("Failed to resolve Lean options in {}", canon_wt.display())
+            })?,
+        )
+    } else {
+        None
+    };
+    if let Some(pkg) = pkg_opt {
         let pkg_src = if pkg.src_dir.is_absolute() {
             pkg.src_dir.clone()
         } else {
@@ -4052,6 +4067,19 @@ fn resolve_worktree_src_roots(canon_wt: &Path) -> Result<Vec<PathBuf>> {
             }
         }
         push_root(pkg_src);
+        // A refused root target `srcDir` keeps its modules (as in Lake); their sources can only
+        // lie inside the package, so the package root is the lowest-priority (shortest) root.
+        let refused_src = pkg
+            .libs
+            .iter()
+            .any(|l| l.src_dir.is_none() && l.unsupported.is_some())
+            || pkg
+                .exes
+                .iter()
+                .any(|e| e.src_dir.is_none() && e.unsupported.is_some());
+        if refused_src {
+            push_root(pkg.pkg_root.clone());
+        }
     } else {
         for cand in [
             canon_wt.join("lean"),
@@ -4312,6 +4340,98 @@ fn scan_worktree_modules_and_sources(
     (modules, lean_sources, watched_stats)
 }
 
+/// Executable-only scope of a workspace: `lean_exe` roots that no `lean_lib` of the same package
+/// selects (Lake builds them only as executables: Mathlib `runLinter`, a root `scripts.Cache`),
+/// plus every module a `lean_lib` selects by root or glob (always importable).
+#[derive(Default)]
+struct ExeScope {
+    exe_roots: std::collections::BTreeSet<String>,
+    lib_globs: Vec<crate::module_builder::GlobSpec>,
+}
+
+impl ExeScope {
+    fn of(cfg: &crate::module_builder::ProjectConfig) -> Self {
+        use crate::module_builder::GlobSpec;
+        let pkgs = || std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter());
+        let lib_globs: Vec<GlobSpec> = pkgs()
+            .flat_map(|pkg| pkg.libs.iter())
+            .flat_map(|l| {
+                l.roots
+                    .iter()
+                    .map(|r| GlobSpec::One(r.clone()))
+                    .chain(l.globs.iter().cloned())
+            })
+            .collect();
+        let mut scope = ExeScope {
+            exe_roots: Default::default(),
+            lib_globs,
+        };
+        scope.exe_roots = pkgs()
+            .flat_map(|pkg| pkg.exes.iter().map(|e| e.root.clone()))
+            .filter(|r| !scope.is_lib_module(r))
+            .collect();
+        scope
+    }
+
+    fn is_lib_module(&self, m: &str) -> bool {
+        use crate::module_builder::GlobSpec;
+        let under =
+            |p: &str| m.len() > p.len() && m.starts_with(p) && m.as_bytes()[p.len()] == b'.';
+        self.lib_globs.iter().any(|g| match g {
+            GlobSpec::One(n) => n == m,
+            GlobSpec::Submodules(p) => under(p),
+            GlobSpec::AndSubmodules(p) => p == m || under(p),
+        })
+    }
+}
+
+/// Remove every scanned module reachable only from executable roots: keep the import closure of
+/// all modules that nothing imports or that a `lean_lib` selects, minus the executable roots
+/// themselves. A module imported by any kept module (an executable root included) stays, so no
+/// kept module loses a dependency.
+fn prune_exe_only_modules(
+    all_modules: &mut std::collections::BTreeMap<String, ScannedOleanModule>,
+    scope: &ExeScope,
+) -> Vec<String> {
+    if scope.exe_roots.is_empty() {
+        return Vec::new();
+    }
+    let imported: std::collections::HashSet<&str> = all_modules
+        .values()
+        .flat_map(|info| info.deps.iter().map(String::as_str))
+        .collect();
+    let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut work: Vec<&str> = all_modules
+        .keys()
+        .map(String::as_str)
+        .filter(|m| {
+            !scope.exe_roots.contains(*m) && (!imported.contains(m) || scope.is_lib_module(m))
+        })
+        .collect();
+    while let Some(m) = work.pop() {
+        if !keep.insert(m.to_string()) {
+            continue;
+        }
+        if let Some(info) = all_modules.get(m) {
+            work.extend(
+                info.deps
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|d| all_modules.contains_key(*d) && !keep.contains(*d)),
+            );
+        }
+    }
+    let removed: Vec<String> = all_modules
+        .keys()
+        .filter(|m| !keep.contains(*m))
+        .cloned()
+        .collect();
+    for m in &removed {
+        all_modules.remove(m);
+    }
+    removed
+}
+
 fn minimal_root_imports_csv(
     base_modules: &std::collections::BTreeSet<String>,
     all_modules: &std::collections::BTreeMap<String, ScannedOleanModule>,
@@ -4487,41 +4607,101 @@ fn build_synthetic_project_config(
     }
 }
 
-/// Execute `turbo-zygote --audit-modules` (with full independent kernel replay, bound
-/// `ClosureSnapshot` TOCTOU protection, and explicit per-request + `<worktree>/turbo-lean.toml`
-/// `TURBO_LEAN_ALLOWED_*` policy env vars) directly from `dispatch.rs` so the stripped daemon
-/// ambient environment never drops worktree/caller policy allowlists during base or delta audits.
-fn run_cow_pool_zygote_audit(
+/// Process-wide memo of `.olean` import cones already kernel-replayed and policy-audited: key is
+/// `(cone digest, policy digest, toolchain policy)`, where a module's cone digest binds its own
+/// artifact-set digest and, recursively, the cone digests of every module it imports. A module
+/// whose cone digest is memoized has byte-identical bytes for itself and its entire import cone to
+/// a module that already passed the two-phase gate under the same policy, so re-replaying it (in a
+/// later delta overlay or fallback closure) would read the same bytes and reach the same verdict.
+static COW_AUDITED_CONES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::OnceLock::new();
+
+/// Per-module cone digests over `snap`'s own (bound) entries. A module with any artifact lacking
+/// a content hash, or importing such a module, gets no digest and is therefore never skipped.
+pub(super) fn snapshot_cone_digests(
+    snap: &ClosureSnapshot,
+) -> std::collections::HashMap<String, String> {
+    let mut out: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::with_capacity(snap.entries.len());
+    for start in snap.entries.keys() {
+        // Iterative post-order DFS: Mathlib-scale import chains are hundreds deep.
+        let mut stack: Vec<(String, bool)> = vec![(start.clone(), false)];
+        let mut on_path: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while let Some((m, expanded)) = stack.pop() {
+            if out.contains_key(&m) {
+                continue;
+            }
+            let entry = match snap.entries.get(&m) {
+                Some(Some((_, entry))) => entry,
+                // Toolchain builtin (bound by the toolchain policy in the memo key).
+                Some(None) => {
+                    out.insert(m.clone(), Some(format!("tc:{m}")));
+                    continue;
+                }
+                None => {
+                    out.insert(m, None);
+                    continue;
+                }
+            };
+            let deps = entry.deps.clone().unwrap_or_default();
+            if !expanded {
+                if !on_path.insert(m.clone()) {
+                    out.insert(m, None);
+                    continue;
+                }
+                stack.push((m.clone(), true));
+                for d in deps.iter().filter(|d| !out.contains_key(*d)) {
+                    stack.push((d.clone(), false));
+                }
+                continue;
+            }
+            on_path.remove(&m);
+            let own = entry
+                .deps
+                .as_ref()
+                .and(snapshot_module_artifact_set_digest(snap, &m));
+            let digest = own.and_then(|own| {
+                let mut dep_digests: Vec<(&String, &String)> = Vec::with_capacity(deps.len());
+                for d in &deps {
+                    dep_digests.push((d, out.get(d)?.as_ref()?));
+                }
+                dep_digests.sort();
+                let mut h = blake3::Hasher::new();
+                h.update(b"cow-audited-cone-v1\n");
+                h.update(m.as_bytes());
+                h.update(b"\n");
+                h.update(own.as_bytes());
+                for (d, dd) in dep_digests {
+                    h.update(b"\n");
+                    h.update(d.as_bytes());
+                    h.update(b"=");
+                    h.update(dd.as_bytes());
+                }
+                Some(h.finalize().to_hex().to_string())
+            });
+            out.insert(m, digest);
+        }
+    }
+    out.into_iter()
+        .filter_map(|(m, d)| Some((m, d.filter(|d| !d.starts_with("tc:"))?)))
+        .collect()
+}
+
+/// Run the CoW pool's fail-closed two-phase gate on `pending` (a subset of `snap`'s modules):
+/// parallel independent kernel replay in topological closure slices, then parallel
+/// `--audit-modules --skip-child-replay` under the request's effective policy (never the daemon's
+/// ambient env), all against the one bound snapshot the base master/overlay imports.
+fn run_cow_pool_two_phase_audit(
     store: &TurboStore,
     cfg: &crate::module_builder::ProjectConfig,
-    mod_names: &[String],
-    lean_path_env: &str,
+    snap: &ClosureSnapshot,
+    pending: &[String],
     eff_policy: &CowEffectivePolicy,
-) -> Result<String> {
-    let snap = materialize_bound_audit_closure(cfg, mod_names, lean_path_env)?;
-    let (snap_lp, _snap_dir) = ensure_bound_audit_closure(&snap, "cow_pool_audit_before")?;
-    let snap_digest = snap
-        .label()
-        .map(String::from)
-        .ok_or_else(|| anyhow::anyhow!("CoW pool audit closure missing content digest"))?;
-    let memo = COW_POOL_AUDITED_CLOSURES.get_or_init(Default::default);
-    let snap_memo_key = (snap_digest.clone(), eff_policy.policy_digest.clone());
-    if memo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&snap_memo_key)
-    {
-        return Ok(snap_digest);
-    }
-
-    let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
-    let lp = snapshot_parent_search_path(&snap).unwrap_or(snap_lp);
+) -> Result<()> {
     let strict_standard = is_strict_standard_axioms_env(&eff_policy.effective_env);
     let allow_sorry_axiom = eff_policy.allowed_axioms.iter().any(|a| a == "sorryAx");
-    let batch_sz = audit_batch_size().max(1);
-
-    for chunk in mod_names.chunks(batch_sz) {
-        let (mut cmd, timeout) = kernel_reader_command(&store.root, cfg, &lp, &[], false)?;
+    let hook = |cmd: &mut Command, chunk: &[String]| {
         for key in REQUEST_POLICY_KEYS {
             cmd.env_remove(key);
             cmd.env_remove(format!("{key}_FROM_CONFIG"));
@@ -4536,7 +4716,6 @@ fn run_cow_pool_zygote_audit(
                 }
             }
         }
-        cmd.arg("--audit-modules");
         if allow_sorry_axiom && !strict_standard {
             cmd.arg("--allow-sorry");
         }
@@ -4550,28 +4729,33 @@ fn run_cow_pool_zygote_audit(
                 }
             }
         }
-        for m in chunk {
-            cmd.arg(m);
-        }
-        let out = crate::module_builder::run_command_with_timeout_pinned_fd(
-            &mut cmd, timeout, false, pinned_fd,
-        )
-        .context("Failed to execute CoW pool in-kernel `.olean` auditor (`--audit-modules`)")?;
-        ensure_live_closure_matches_snapshot(&snap, "cow_pool_audit_after")?;
-        parse_audit_modules_reply(&out, chunk)?;
-    }
-
-    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    if g.len() >= 1024 {
-        g.clear();
-    }
-    g.insert(snap_memo_key);
-    Ok(snap_digest)
+    };
+    let mut sorted: Vec<String> = pending.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    replay_and_audit_on_bound_snapshot(
+        &store.root,
+        cfg,
+        snap,
+        &sorted,
+        &sorted,
+        audit_batch_size().max(32),
+        Some(&hook),
+        &mut |_, _| Ok(()),
+    )?;
+    ensure_live_closure_matches_snapshot(snap, "cow_pool_audit_after")
 }
 
 /// Fail-closed kernel-replay + source-hygiene audit for every non-toolchain `.olean` reachable
 /// from `root_modules` along `effective_lean_path`. Memoized by `(closure_label, policy_digest)`
-/// once audited so worktrees `2..N` sharing identical content-addressed bytes pay zero repeat cost.
+/// once audited so worktrees `2..N` sharing identical content-addressed bytes pay zero repeat cost,
+/// and per import cone (`COW_AUDITED_CONES`) so delta overlays and fallback closures only replay
+/// and audit modules whose cone bytes were never gated under this policy.
+///
+/// `bound_closure`: the already-materialized, bound snapshot the caller's worker will import
+/// (the CoW base). When given, the gate runs on exactly those bytes instead of materializing a
+/// second copy of the closure (which also could not hardlink while `bound_closure` holds its
+/// shared blob-link lease, degrading to a full byte copy).
 #[allow(clippy::too_many_arguments)]
 fn audit_cow_pool_closure_oleans(
     store: &TurboStore,
@@ -4583,6 +4767,7 @@ fn audit_cow_pool_closure_oleans(
     closure_label: &str,
     eff_policy: &CowEffectivePolicy,
     src_roots: &[PathBuf],
+    bound_closure: Option<&ClosureSnapshot>,
 ) -> Result<()> {
     let non_tc_roots: Vec<String> = root_modules
         .iter()
@@ -4620,81 +4805,129 @@ fn audit_cow_pool_closure_oleans(
         return Ok(());
     }
 
-    let tc_lib = toolchain_lib_dir(lean_bin);
-    let search_dirs = split_lean_path(effective_lean_path);
-    let mut worklist = non_tc_roots.clone();
-    let mut seen = std::collections::HashSet::new();
-    let mut non_tc_closure = Vec::new();
-    let mut resolved_oleans: Vec<(String, PathBuf)> = Vec::new();
-    while let Some(m) = worklist.pop() {
-        if !seen.insert(m.clone()) {
-            continue;
+    let _policy_guard = ScopedCowInboundPolicyGuard::enter(eff_policy.policy_map.clone());
+    let resolved_cfg = crate::module_builder::resolve_project_config(canon_wt).ok();
+    let cfg = match &resolved_cfg {
+        Some(c) => c.clone(),
+        None => build_synthetic_project_config(canon_wt, toolchain, lean_bin, src_roots),
+    };
+
+    // Reuse the caller's bound snapshot (full, non-export-only entries); otherwise bind one.
+    let reusable = bound_closure.filter(|s| {
+        s.materialized.is_some()
+            && s.binding() == ClosureBinding::Bound
+            && s.entries.values().flatten().all(|(_, e)| !e.export_only)
+    });
+    let owned_snap;
+    let snap: &ClosureSnapshot = match reusable {
+        Some(s) => s,
+        None => {
+            owned_snap = materialize_bound_audit_closure(&cfg, &non_tc_roots, effective_lean_path)
+                .context("CoW pool `.olean` closure failed to bind an immutable audit snapshot")?;
+            &owned_snap
         }
-        if let Some(olean_path) = resolve_closure_module(&search_dirs, &m, tc_lib.as_deref()) {
-            let on_tc = tc_lib.as_ref().is_some_and(|t| {
-                let ct = fs::canonicalize(t).unwrap_or_else(|_| t.clone());
-                let co = fs::canonicalize(&olean_path).unwrap_or_else(|_| olean_path.clone());
-                co.starts_with(&ct)
-            });
-            if on_tc {
+    };
+    let _ = ensure_bound_audit_closure(snap, "cow_pool_audit_before")?;
+
+    let tc_lib = toolchain_lib_dir(lean_bin);
+    let canon_tc = tc_lib
+        .as_ref()
+        .map(|t| fs::canonicalize(t).unwrap_or_else(|_| t.clone()));
+    // The verdict also depends on project-derived pinned FFI allowances (`cfg`'s manifest pins),
+    // so they join the policy half of the memo key: a worktree without the pin never inherits
+    // another worktree's FFI-admitted verdict on identical bytes.
+    let snap_mods: Vec<String> = snap
+        .entries
+        .iter()
+        .filter_map(|(m, e)| e.as_ref().map(|_| m.clone()))
+        .collect();
+    let cone_policy = {
+        let mut h = blake3::Hasher::new();
+        h.update(b"cow-cone-policy-v1\n");
+        h.update(eff_policy.policy_digest.as_bytes());
+        h.update(b"\n");
+        h.update(eff_policy.toolchain_policy.as_bytes());
+        for a in hardcoded_pinned_ffi_allow_args(&cfg, &snap_mods) {
+            h.update(b"\n");
+            h.update(a.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    };
+    let cones = snapshot_cone_digests(snap);
+    let cone_memo = COW_AUDITED_CONES.get_or_init(Default::default);
+    let mut pending: Vec<String> = Vec::new();
+    let mut pending_oleans: Vec<(String, PathBuf)> = Vec::new();
+    {
+        let audited = cone_memo.lock().unwrap_or_else(|e| e.into_inner());
+        for (m, entry) in &snap.entries {
+            let Some((olean_path, _)) = entry else {
+                continue;
+            };
+            if canon_tc.as_ref().is_some_and(|ct| {
+                fs::canonicalize(olean_path)
+                    .unwrap_or_else(|_| olean_path.clone())
+                    .starts_with(ct)
+            }) {
                 continue;
             }
-            let entry = digest_olean_path_entry(&olean_path);
-            if let Some(deps) = entry.deps {
-                worklist.extend(deps);
+            let covered = cones
+                .get(m)
+                .is_some_and(|d| audited.contains(&(d.clone(), cone_policy.clone())));
+            if !covered {
+                pending.push(m.clone());
+                pending_oleans.push((m.clone(), olean_path.clone()));
             }
-            // Source-hygiene check on matching worktree `.lean` source when present.
-            if let Some(src_path) = module_name_to_lean_path(&m, src_roots) {
-                if let Ok(src_text) = fs::read_to_string(&src_path) {
-                    crate::splitter::reject_checking_weakening_for_module(&m, &src_text).with_context(|| {
-                        format!("Imported module `{m}` ({}) failed checking-weakening gate", src_path.display())
-                    })?;
-                    let split = crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]);
-                    anyhow::ensure!(
-                        !split.hygiene.has_trust_compiler,
-                        "Soundness hygiene violation (trustCompiler) in imported module `{m}` ({})",
-                        src_path.display()
-                    );
-                    anyhow::ensure!(
-                        !split.hygiene.native_violation_under(&eff_policy.allowed_axioms),
-                        "[TurboLean.KernelGate] native_decide/bv_decide in imported module `{m}` ({}) is not admitted by policy",
-                        src_path.display()
-                    );
-                    let allow_sorry = eff_policy.allowed_axioms.iter().any(|a| a == "sorryAx");
-                    anyhow::ensure!(
-                        allow_sorry || !split.hygiene.has_sorry,
-                        "[TurboLean.KernelGate] sorry in imported module `{m}` ({}) is not admitted by policy",
-                        src_path.display()
-                    );
-                }
-            }
-            resolved_oleans.push((m.clone(), olean_path));
-            non_tc_closure.push(m);
         }
     }
-    if non_tc_closure.is_empty() {
-        return Ok(());
+
+    for (m, _) in &pending_oleans {
+        // Source-hygiene check on matching worktree `.lean` source when present.
+        let Some(src_path) = module_name_to_lean_path(m, src_roots) else {
+            continue;
+        };
+        let Ok(src_text) = fs::read_to_string(&src_path) else {
+            continue;
+        };
+        crate::splitter::reject_checking_weakening_for_module(m, &src_text).with_context(|| {
+            format!(
+                "Imported module `{m}` ({}) failed checking-weakening gate",
+                src_path.display()
+            )
+        })?;
+        let split = crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]);
+        anyhow::ensure!(
+            !split.hygiene.has_trust_compiler,
+            "Soundness hygiene violation (trustCompiler) in imported module `{m}` ({})",
+            src_path.display()
+        );
+        anyhow::ensure!(
+            !split.hygiene.native_violation_under(&eff_policy.allowed_axioms),
+            "[TurboLean.KernelGate] native_decide/bv_decide in imported module `{m}` ({}) is not admitted by policy",
+            src_path.display()
+        );
+        let allow_sorry = eff_policy.allowed_axioms.iter().any(|a| a == "sorryAx");
+        anyhow::ensure!(
+            allow_sorry || !split.hygiene.has_sorry,
+            "[TurboLean.KernelGate] sorry in imported module `{m}` ({}) is not admitted by policy",
+            src_path.display()
+        );
     }
-    non_tc_closure.sort();
-    non_tc_closure.dedup();
 
-    let _policy_guard = ScopedCowInboundPolicyGuard::enter(eff_policy.policy_map.clone());
-
-    match crate::module_builder::resolve_project_config(canon_wt) {
-        Ok(cfg) => {
-            let (pkg_lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
+    if !pending.is_empty() {
+        if let Some(cfg) = &resolved_cfg {
+            let (pkg_lp, _) = crate::module_builder::try_build_lean_search_path(cfg, false)?;
             let pkg_dirs: std::collections::HashSet<PathBuf> = split_lean_path(&pkg_lp)
                 .into_iter()
                 .map(|p| fs::canonicalize(&p).unwrap_or(p))
                 .collect();
-            let has_extra_dirs = search_dirs.iter().any(|d| {
+            let has_extra_dirs = split_lean_path(effective_lean_path).iter().any(|d| {
                 !is_toolchain_dir_match(d, tc_lib.as_deref())
                     && !pkg_dirs.contains(&fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
             });
             if !has_extra_dirs {
-                for (m, olean_path) in &resolved_oleans {
+                for (m, olean_path) in &pending_oleans {
                     crate::module_builder::verify_imported_package_module_source_hygiene(
-                        &cfg,
+                        cfg,
                         m,
                         olean_path,
                         &eff_policy.allowed_axioms,
@@ -4704,28 +4937,19 @@ fn audit_cow_pool_closure_oleans(
                     })?;
                 }
             }
-            run_cow_pool_zygote_audit(
-                store,
-                &cfg,
-                &non_tc_closure,
-                effective_lean_path,
-                eff_policy,
-            )
-            .context("CoW pool `.olean` closure failed kernel replay & policy axiom audit")?;
         }
-        Err(_) => {
-            let synth_cfg = build_synthetic_project_config(canon_wt, toolchain, lean_bin, src_roots);
-            run_cow_pool_zygote_audit(
-                store,
-                &synth_cfg,
-                &non_tc_closure,
-                effective_lean_path,
-                eff_policy,
-            )
-            .context("CoW pool `.olean` closure failed independent kernel replay & policy axiom audit")?;
-        }
+        run_cow_pool_two_phase_audit(store, &cfg, snap, &pending, eff_policy).context(
+            "CoW pool `.olean` closure failed independent kernel replay & policy axiom audit",
+        )?;
     }
 
+    {
+        let mut audited = cone_memo.lock().unwrap_or_else(|e| e.into_inner());
+        if audited.len() >= 1 << 20 {
+            audited.clear();
+        }
+        audited.extend(cones.into_values().map(|d| (d, cone_policy.clone())));
+    }
     let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() >= 1024 {
         g.clear();
@@ -5182,12 +5406,24 @@ fn attach_worktree_internal(
     let eff_policy =
         resolve_cow_pool_effective_policy(&canon_wt, &toolchain, &lean_bin, env_vars)?;
 
-    let (all_modules, lean_sources, watched_stats) = scan_worktree_modules_and_sources(
+    let (mut all_modules, lean_sources, watched_stats) = scan_worktree_modules_and_sources(
         &canon_wt,
         &effective_lean_path,
         tc_lib.as_deref(),
         &src_roots,
     );
+    // Executable-only `.olean`s are not importable library modules: keep them (and anything
+    // only they import) out of the base closure, its audit, and delta classification.
+    if let Ok(project_cfg) = crate::module_builder::resolve_project_config(&canon_wt) {
+        let pruned = prune_exe_only_modules(&mut all_modules, &ExeScope::of(&project_cfg));
+        if !pruned.is_empty() {
+            eprintln!(
+                "[turbo-lean] pool.attach: excluded {} executable-only module(s) from the CoW base: {}",
+                pruned.len(),
+                pruned.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
     let dirty_lean_paths = detect_worktree_dirty_lean_paths(&canon_wt);
     let mut dirty_module_names: std::collections::HashSet<String> = dirty_lean_paths
         .iter()
@@ -5299,6 +5535,7 @@ fn attach_worktree_internal(
         &base_label,
         &eff_policy,
         &src_roots,
+        Some(&base_closure),
     )?;
 
     let (delta_modules_digest, attach_delta_label) =
@@ -5636,6 +5873,7 @@ fn compile_and_audit_delta_overlay(
                 &format!("delta-overlay:{overlay_key}"),
                 eff_policy,
                 src_roots,
+                None,
             );
             if let Err(e) = audit_res {
                 let _ = fs::remove_dir_all(&tmp_dir);
@@ -6333,6 +6571,7 @@ fn cow_pool_check_impl(
                         &fb_label,
                         &eff_policy,
                         &src_roots,
+                        None,
                     )?;
                 }
                 lean_path.clone()
@@ -6884,6 +7123,151 @@ pub fn cow_pool_evict(label: &str) -> serde_json::Value {
 }
 
 /// H2.3 (review F8): the production fan-out width and slice sizing, pinned without Lean.
+#[cfg(test)]
+mod cow_attach_scope_tests {
+    use super::*;
+
+    fn scanned(deps: &[&str]) -> ScannedOleanModule {
+        ScannedOleanModule {
+            olean_path: PathBuf::new(),
+            olean_hash: String::new(),
+            olean_mtime_ns: 0,
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            import_specs: Vec::new(),
+            is_module: false,
+            lean_source_path: None,
+        }
+    }
+
+    fn graph(edges: &[(&str, &[&str])]) -> std::collections::BTreeMap<String, ScannedOleanModule> {
+        edges
+            .iter()
+            .map(|(m, deps)| (m.to_string(), scanned(deps)))
+            .collect()
+    }
+
+    fn set(xs: &[&str]) -> std::collections::BTreeSet<String> {
+        xs.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn scope(exe_roots: &[&str], lib_roots: &[&str]) -> ExeScope {
+        ExeScope {
+            exe_roots: set(exe_roots),
+            lib_globs: lib_roots
+                .iter()
+                .map(|r| crate::module_builder::GlobSpec::One(r.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn exe_only_cone_is_pruned_but_shared_library_deps_stay() {
+        // `runLinter` (exe root) imports `Lint.Driver` (exe-only) and `Lib.Core` (library).
+        let mut g = graph(&[
+            ("Lib", &["Lib.Core"]),
+            ("Lib.Core", &["Init"]),
+            ("runLinter", &["Lint.Driver", "Lib.Core"]),
+            ("Lint.Driver", &["Lib.Core"]),
+            ("scripts.Cache", &["Lib"]),
+        ]);
+        // `scripts.Cache` imports the library root `Lib`, which must survive as a library module.
+        let mut removed =
+            prune_exe_only_modules(&mut g, &scope(&["runLinter", "scripts.Cache"], &["Lib"]));
+        removed.sort();
+        assert_eq!(removed, vec!["Lint.Driver", "runLinter", "scripts.Cache"]);
+        assert_eq!(
+            g.keys().cloned().collect::<Vec<_>>(),
+            vec!["Lib", "Lib.Core"]
+        );
+        // No kept module lost a scanned dependency.
+        for info in g.values() {
+            assert!(info.deps.iter().all(|d| d == "Init" || g.contains_key(d)));
+        }
+    }
+
+    #[test]
+    fn exe_root_imported_by_a_library_module_is_importable_and_kept() {
+        let mut g = graph(&[
+            ("Lib", &["Tool.Main"]),
+            ("Tool.Main", &["Tool.Util"]),
+            ("Tool.Util", &[]),
+        ]);
+        let removed = prune_exe_only_modules(&mut g, &scope(&["Tool.Main"], &[]));
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_eq!(g.len(), 3);
+    }
+
+    #[test]
+    fn no_exe_roots_is_a_no_op() {
+        let mut g = graph(&[("A", &["B"]), ("B", &[]), ("Leaf", &[])]);
+        assert!(prune_exe_only_modules(&mut g, &scope(&[], &[])).is_empty());
+        assert_eq!(g.len(), 3);
+        // An exe root absent from the scan changes nothing either.
+        assert!(prune_exe_only_modules(&mut g, &scope(&["Missing"], &[])).is_empty());
+        assert_eq!(g.len(), 3);
+    }
+
+    #[test]
+    fn exe_roots_named_as_library_roots_are_importable() {
+        let mut cfg = build_synthetic_project_config(
+            Path::new("/nonexistent-wt"),
+            "leanprover/lean4:v4.0.0",
+            Path::new("/nonexistent/bin/lean"),
+            &[],
+        );
+        let lib = |name: &str, roots: &[&str]| crate::module_builder::LeanLibConfig {
+            name: name.to_string(),
+            src_dir: None,
+            roots: roots.iter().map(|r| r.to_string()).collect(),
+            globs: Vec::new(),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: None,
+            platform_independent: None,
+            default_facets: Vec::new(),
+            is_default_target: false,
+            needs: Vec::new(),
+            custom_target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            lib_name: None,
+            link_unsupported: None,
+        };
+        let exe = |root: &str| crate::module_builder::LeanExeConfig {
+            name: root.to_string(),
+            exe_name: None,
+            src_dir: None,
+            root: root.to_string(),
+            support_interpreter: false,
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            platform_independent: None,
+            is_default_target: false,
+            needs: Vec::new(),
+            custom_target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        cfg.root_pkg.libs = vec![lib("Shared", &["Shared.Main"])];
+        cfg.root_pkg.exes = vec![exe("Shared.Main"), exe("scripts.Cache")];
+        let mut dep = cfg.root_pkg.clone();
+        dep.libs = vec![lib("Mathlib", &["Mathlib"])];
+        dep.exes = vec![exe("runLinter")];
+        cfg.dep_pkgs = vec![dep];
+        cfg.dep_pkgs[0].libs[0].globs =
+            vec![crate::module_builder::GlobSpec::Submodules("Tactic".into())];
+        let sc = ExeScope::of(&cfg);
+        assert_eq!(sc.exe_roots, set(&["runLinter", "scripts.Cache"]));
+        assert!(sc.is_lib_module("Shared.Main") && sc.is_lib_module("Mathlib"));
+        assert!(!sc.is_lib_module("Mathlib.Data") && !sc.is_lib_module("runLinter"));
+        assert!(sc.is_lib_module("Tactic.Ring") && !sc.is_lib_module("Tactic"));
+        assert!(!sc.is_lib_module("TacticX.Ring"));
+    }
+}
+
 #[cfg(test)]
 mod fanout_plan_tests {
     use super::*;

@@ -1233,27 +1233,62 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
         return Ok(None);
     }
     let snap = materialize_bound_audit_closure(cfg, &union_mods, lean_path_env)?;
-    let (snap_lp, _) = ensure_bound_audit_closure(&snap, "replay_and_audit_before_replay")?;
-    let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
-    let parent_snap_lp = snapshot_parent_search_path(&snap).unwrap_or_else(|| snap_lp.clone());
     // Authority is recorded per replay slice and per audit chunk as soon as it passed (#795), so
     // an interrupted or OOM-killed run resumes from the verified batches. A failed slice or chunk
     // records nothing, and audit rows follow only once every module replayed.
     let mut record = snapshot_authority_recorder(store, cfg, &snap, lean_path_env, extra_root_lib)?;
-    kernel_replay_modules_exec_pinned(
+    replay_and_audit_on_bound_snapshot(
         &store.root,
         cfg,
+        &snap,
         &union_mods,
+        &sorted_audit,
+        audit_batch_size().max(32),
+        None,
+        &mut record,
+    )?;
+    drop(record);
+    ensure_live_closure_matches_snapshot(&snap, "replay_and_audit_complete")?;
+    Ok(Some(snap))
+}
+
+/// Per-request `--audit-modules` policy for callers whose policy is a resolved request map (the
+/// CoW pool) instead of this process's ambient env. When set it replaces the ambient
+/// `allow_sorry` axiom env and `pinned_ffi_allow_args` on every audit command, bisected halves
+/// included; it never touches kernel replay, which is policy-independent.
+pub(crate) type AuditPolicyHook<'a> = &'a (dyn Fn(&mut Command, &[String]) + Sync);
+
+/// Two-phase independent kernel replay (topological closure slices, parallel) of `union_mods`,
+/// then a parallel `--audit-modules --skip-child-replay` pass over `sorted_audit` in chunks of
+/// `audit_batch`, all reading the one already-bound `snap` (re-checked before and after every
+/// phase and chunk). `record(replayed, audited)` runs on this thread as slices and chunks pass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay_and_audit_on_bound_snapshot(
+    store_root: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    snap: &ClosureSnapshot,
+    union_mods: &[String],
+    sorted_audit: &[String],
+    audit_batch: usize,
+    policy_hook: Option<AuditPolicyHook<'_>>,
+    record: &mut dyn FnMut(&[String], &[String]) -> Result<()>,
+) -> Result<()> {
+    let (snap_lp, _) = ensure_bound_audit_closure(snap, "replay_and_audit_before_replay")?;
+    let pinned_fd = snapshot_pinned_dir_raw_fd(snap);
+    let parent_snap_lp = snapshot_parent_search_path(snap).unwrap_or_else(|| snap_lp.clone());
+    kernel_replay_modules_exec_pinned(
+        store_root,
+        cfg,
+        union_mods,
         &parent_snap_lp,
         &[],
         false,
         pinned_fd,
         Some(&mut |slice: &[String]| record(slice, &[])),
     )?;
-    let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_replay")?;
+    let _ = ensure_bound_audit_closure(snap, "replay_and_audit_after_replay")?;
     if !sorted_audit.is_empty() {
-        let batch_sz = audit_batch_size().max(32);
-        let chunks: Vec<&[String]> = sorted_audit.chunks(batch_sz).collect();
+        let chunks: Vec<&[String]> = sorted_audit.chunks(audit_batch.max(1)).collect();
         // One budget-derived cap for this fan-out, sized at the same worker count the
         // fan-out reads (`replay_jobs_env`); the worker count below is clamped by the
         // budget's parallelism too. This path audits trusted artifacts only.
@@ -1272,9 +1307,9 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
         if parallelism <= 1 {
             for chunk in chunks {
                 let (chunk_lp, _) =
-                    ensure_bound_audit_closure(&snap, "replay_and_audit_before_chunk")?;
-                audit_compiled_module_batch_exec_pinned(
-                    &store.root,
+                    ensure_bound_audit_closure(snap, "replay_and_audit_before_chunk")?;
+                audit_compiled_module_batch_exec_pinned_inner(
+                    store_root,
                     cfg,
                     chunk,
                     &chunk_lp,
@@ -1284,21 +1319,22 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                     true,
                     pinned_fd,
                     audit_rlimit_mb,
+                    false,
+                    policy_hook,
                 )?;
-                let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_chunk")?;
+                let _ = ensure_bound_audit_closure(snap, "replay_and_audit_after_chunk")?;
                 record(&[], chunk)?;
             }
         } else {
             let bootstrap_env = build_auditor_bootstrap_env(cfg);
-            let _ = ensure_zygote_binary_at(&store.root, &cfg.lean_bin, &bootstrap_env)?;
-            let store_root = store.root.clone();
+            let _ = ensure_zygote_binary_at(store_root, &cfg.lean_bin, &bootstrap_env)?;
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
             let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
             std::thread::scope(|s| {
                 for _ in 0..parallelism {
                     let (done_tx, next_idx, first_err) = (done_tx.clone(), &next_idx, &first_err);
-                    let (chunks, snap, store_root) = (&chunks, &snap, &store_root);
+                    let chunks = &chunks;
                     s.spawn(move || loop {
                         if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
                             break;
@@ -1308,10 +1344,10 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                             break;
                         }
                         if let Err(e) =
-                            ensure_bound_audit_closure(&snap, "replay_and_audit_before_chunk")
+                            ensure_bound_audit_closure(snap, "replay_and_audit_before_chunk")
                                 .and_then(|(chunk_lp, _)| {
-                                    audit_compiled_module_batch_exec_pinned(
-                                        &store_root,
+                                    audit_compiled_module_batch_exec_pinned_inner(
+                                        store_root,
                                         cfg,
                                         chunks[idx],
                                         &chunk_lp,
@@ -1321,9 +1357,11 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                                         true,
                                         pinned_fd,
                                         audit_rlimit_mb,
+                                        false,
+                                        policy_hook,
                                     )?;
                                     let _ = ensure_bound_audit_closure(
-                                        &snap,
+                                        snap,
                                         "replay_and_audit_after_chunk",
                                     )?;
                                     Ok(())
@@ -1355,9 +1393,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
             }
         }
     }
-    drop(record);
-    ensure_live_closure_matches_snapshot(&snap, "replay_and_audit_complete")?;
-    Ok(Some(snap))
+    Ok(())
 }
 
 pub(crate) fn compute_module_audit_policy_digest(
@@ -2068,6 +2104,7 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
         pinned_dir_raw_fd,
         per_worker_rlimit_mb,
         false,
+        None,
     )
 }
 
@@ -2084,6 +2121,7 @@ fn audit_compiled_module_batch_exec_pinned_inner(
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
     ancestor_decorates: bool,
+    policy_hook: Option<AuditPolicyHook<'_>>,
 ) -> Result<()> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
@@ -2098,22 +2136,27 @@ fn audit_compiled_module_batch_exec_pinned_inner(
             ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
         }
     }
-    if allow_sorry_axiom && !is_untrusted {
-        let mut allowed = crate::splitter::allowed_axioms();
-        if !allowed.iter().any(|a| a == "sorryAx") {
-            allowed.push("sorryAx".to_string());
+    if let (Some(hook), false) = (policy_hook, is_untrusted) {
+        cmd.arg("--audit-modules");
+        hook(&mut cmd, mod_names);
+    } else {
+        if allow_sorry_axiom && !is_untrusted {
+            let mut allowed = crate::splitter::allowed_axioms();
+            if !allowed.iter().any(|a| a == "sorryAx") {
+                allowed.push("sorryAx".to_string());
+            }
+            cmd.env(crate::splitter::ALLOWED_AXIOMS_ENV, allowed.join(","));
         }
-        cmd.env(crate::splitter::ALLOWED_AXIOMS_ENV, allowed.join(","));
-    }
-    cmd.arg("--audit-modules");
-    if allow_sorry_axiom && !is_untrusted {
-        cmd.arg("--allow-sorry");
+        cmd.arg("--audit-modules");
+        if allow_sorry_axiom && !is_untrusted {
+            cmd.arg("--allow-sorry");
+        }
+        for a in pinned_ffi_allow_args(cfg, mod_names) {
+            cmd.arg(a);
+        }
     }
     if skip_child_replay {
         cmd.arg("--skip-child-replay");
-    }
-    for a in pinned_ffi_allow_args(cfg, mod_names) {
-        cmd.arg(a);
     }
     for m in mod_names {
         cmd.arg(m);
@@ -2169,6 +2212,7 @@ fn audit_compiled_module_batch_exec_pinned_inner(
                 pinned_dir_raw_fd,
                 per_worker_rlimit_mb,
                 ancestor_decorates || batch_capped,
+                policy_hook,
             )
             .and_then(|_| {
                 audit_compiled_module_batch_exec_pinned_inner(
@@ -2183,6 +2227,7 @@ fn audit_compiled_module_batch_exec_pinned_inner(
                     pinned_dir_raw_fd,
                     per_worker_rlimit_mb,
                     ancestor_decorates || batch_capped,
+                    policy_hook,
                 )
             });
             match halved {

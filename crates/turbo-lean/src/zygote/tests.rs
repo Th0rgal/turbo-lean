@@ -3380,6 +3380,70 @@ use super::*;
     }
 
     #[test]
+    fn test_cow_cone_digest_binds_transitive_import_bytes() {
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_cone_{}", next_tmp_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
+        let Ok((_env, lean_bin)) =
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
+        else {
+            return;
+        };
+        if Command::new(&lean_bin).arg("--version").output().is_err() {
+            return;
+        }
+        let lib = tmp_dir.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        let put = |name: &str, src: &str| {
+            let bytes = compile_test_olean(&lean_bin, &lib, name, src);
+            fs::write(lib.join(format!("{name}.olean")), &bytes).unwrap();
+            bytes
+        };
+        let a1 = put("ConeA", "def coneA : Nat := 1\n");
+        put("ConeB", "import ConeA\ndef coneB : Nat := coneA\n");
+        put(
+            "ConeC",
+            "import ConeB\ntheorem coneC : coneB = coneB := rfl\n",
+        );
+        put("ConeD", "def coneD : Nat := 4\n");
+        let a2 = compile_test_olean(&lean_bin, &lib, "ConeA", "def coneA : Nat := 2\n");
+        assert_ne!(a1, a2);
+        let lp = lib.to_string_lossy().to_string();
+
+        let s1 = ClosureSnapshot::take("ConeC,ConeD", &lp, None);
+        assert!(s1.complete);
+        let d1 = snapshot_cone_digests(&s1);
+        for m in ["ConeA", "ConeB", "ConeC", "ConeD"] {
+            assert!(d1.contains_key(m), "missing cone digest for {m}: {d1:?}");
+        }
+        assert!(!d1.keys().any(|m| m == "Init" || m.starts_with("Init.")));
+        assert_eq!(
+            d1,
+            snapshot_cone_digests(&s1),
+            "cone digests are deterministic"
+        );
+
+        // Swap only `ConeA`'s bytes: `ConeB`/`ConeC` keep identical own bytes (a stale `.olean`
+        // that may no longer typecheck), yet their cone digests must change; `ConeD` must not.
+        fs::write(lib.join("ConeA.olean"), &a2).unwrap();
+        let s2 = ClosureSnapshot::take("ConeC,ConeD", &lp, None);
+        assert!(s2.complete);
+        let d2 = snapshot_cone_digests(&s2);
+        assert_eq!(
+            snapshot_module_artifact_set_digest(&s1, "ConeB"),
+            snapshot_module_artifact_set_digest(&s2, "ConeB"),
+        );
+        for m in ["ConeA", "ConeB", "ConeC"] {
+            assert_ne!(
+                d1[m], d2[m],
+                "{m}'s cone digest must bind its imports' bytes"
+            );
+        }
+        assert_eq!(d1["ConeD"], d2["ConeD"]);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_closure_snapshot_reread_change_is_incomplete_and_never_cached() {
         let Some((tmp_dir, _store, _env_vars, lean_bin)) = open_test_zygote_env("reread") else {
             return;
