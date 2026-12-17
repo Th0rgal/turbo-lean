@@ -64,3 +64,8 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 
 - **PARTIAL** (`f523648a` → `5ff77cff`). Synthetic release preflight exceeded the 1.5 s intervention threshold. Deduplication cut the single 15,020-module screen from 7.691 to 3.725 s, mostly in output validation.
 - **Keep coalescing opt-in.** Three interleaved Batteries rounds: audited wall vs `14edbd36` improved 5.03% at four jobs but regressed 2.18% at sixteen. The within-binary sixteen-job wall effect changed sign between campaigns. [Measurements, attribution and evidence limitations](programs/cold-build/EXP-A02.md).
+
+### `EXP-A04` — Tail-aware policy scheduling and cold critical paths (Program A, Epoch 4)
+
+- **PARTIAL** (`0c40dd32` → `b0576b90`). Keep adaptive opt-in. Median paired adaptive minus default audited wall −3.849 s at four jobs, +0.082 s at sixteen. Final adaptive 16-job batch spent 2.201 s before policy started in the separate trace.
+- **No general cold parity.** Batteries 16-job fast chain spent 1.701 s waiting from exit to publication start. Turbo beat Lake's Cedar static target but lost all three 16-job pairs against `Cedar:irArts`. [Paired receipt and diagnostics](programs/cold-build/EXP-A04.md) · [64 observations](programs/cold-build/EXP-A04.csv).
