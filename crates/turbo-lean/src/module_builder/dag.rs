@@ -3391,7 +3391,18 @@ pub(super) fn dep_declared_target_names(pkg: &PackageConfig) -> Vec<String> {
         .cloned()
         .chain(pkg.libs.iter().map(|l| l.name.clone()))
         .chain(pkg.exes.iter().map(|e| e.name.clone()))
-        .chain(pkg.extern_libs.iter().filter(|e| !e.name.is_empty()).flat_map(|e| [e.name.clone(), format!("{}.static", e.name)]))
+        .chain(extern_target_names(pkg))
+        .collect()
+}
+
+/// The `extern_lib` names [`dep_declared_target_names`] includes: each `extern_lib`'s own name
+/// and its `.static` facet name, the two spellings a `needs` entry reaches it by. Kept its own
+/// list so classifiers label both spellings `extern_lib` rather than `sibling target`.
+pub(super) fn extern_target_names(pkg: &PackageConfig) -> Vec<String> {
+    pkg.extern_libs
+        .iter()
+        .filter(|e| !e.name.is_empty())
+        .flat_map(|e| [e.name.clone(), format!("{}.static", e.name)])
         .collect()
 }
 
@@ -6206,14 +6217,17 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     }
                     Ok(())
                 };
-                let resolve_needs = |kind_lbl: &str, t_name: &str, u: &mut Option<String>, inputs: &[InputTargetConfig], custom_tgts: &[String], decl_tgts: &[String], v: &str| -> Result<(Vec<String>, Vec<String>)> {
+                let resolve_needs = |kind_lbl: &str, t_name: &str, u: &mut Option<String>, inputs: &[InputTargetConfig], custom_tgts: &[String], extern_tgts: &[String], decl_tgts: &[String], v: &str| -> Result<(Vec<String>, Vec<String>)> {
                     let needs = parse_lean_bare_name_array_expr(v, key)?;
                     let (mut in_needs, mut tgt_needs) = (Vec::with_capacity(needs.len()), Vec::new());
                     for n in needs {
-                        if inputs.iter().any(|inp| inp.name == n) {
+                        // An entry starting with `@` never classifies as a declared target,
+                        // whatever a guillemet-named target is called: checked before every
+                        // target list, so it always takes the fail-closed arm.
+                        if !n.starts_with('@') && inputs.iter().any(|inp| inp.name == n) {
                             in_needs.push(n);
-                        } else if !is_root_pkg && decl_tgts.iter().any(|t| *t == n) {
-                            let kind = if custom_tgts.contains(&n) { "custom target" } else { "sibling target" };
+                        } else if !n.starts_with('@') && !is_root_pkg && decl_tgts.iter().any(|t| *t == n) {
+                            let kind = if custom_tgts.contains(&n) { "custom target" } else if extern_tgts.iter().any(|t| *t == n) { "extern_lib" } else { "sibling target" };
                             tgt_needs.push(n.clone());
                             unsupported_lake_field(u, is_root_pkg, format!("Unsupported `needs` {kind} `{n}` on {kind_lbl} `{t_name}` in {} at line {line_no}", lean_path.display()))?;
                         } else {
@@ -6242,6 +6256,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     },
                     &DeclBlock::LeanLib { idx: lib_idx, .. } => {
                         let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
+                        let extern_targets = if !is_root_pkg && key == "needs" { extern_target_names(&pkg) } else { Vec::new() };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
                             "srcDir" => lib.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut lib.unsupported, is_root_pkg, &location)?,
@@ -6257,7 +6272,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "precompileLibrary" => { lake_precompile(key, &val_accum, &location)?; }
                             "libName" => set_checked_lib_name(lib, &plain_string_literal(val_accum.trim())?, val_accum.trim(), &location)?,
                             "leanOptions" => lib.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
-                            "needs" => (lib.needs, lib.target_needs) = resolve_needs("library", &lib.name, &mut lib.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?,
+                            "needs" => (lib.needs, lib.target_needs) = resolve_needs("library", &lib.name, &mut lib.unsupported, &pkg.inputs, &pkg.custom_targets, &extern_targets, &declared_targets, &val_accum)?,
                             "defaultFacets" => {
                                 let facets = parse_lean_bare_name_array_expr(&val_accum, key)?;
                                 for f in &facets {
@@ -6276,6 +6291,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                     }
                     &DeclBlock::LeanExe { idx: exe_idx, .. } => {
                         let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
+                        let extern_targets = if !is_root_pkg && key == "needs" { extern_target_names(&pkg) } else { Vec::new() };
                         let exe = &mut pkg.exes[exe_idx];
                         match key {
                             "exeName" => exe.exe_name = Some(parse_lean_path_literal(key, &val_accum)?.to_string_lossy().replace('\\', "/")),
@@ -6286,7 +6302,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "moreLeanArgs" => exe.more_lean_args = parse_lean_string_array_expr(&val_accum)?,
                             "weakLeanArgs" => exe.weak_lean_args = parse_lean_string_array_expr(&val_accum)?,
                             "leanOptions" => exe.lean_options.extend(resolve_lean_options_expr(&val_accum, &lean_option_bindings, line_no)?),
-                            "needs" => (exe.needs, exe.target_needs) = resolve_needs("executable", &exe.name, &mut exe.unsupported, &pkg.inputs, &pkg.custom_targets, &declared_targets, &val_accum)?,
+                            "needs" => (exe.needs, exe.target_needs) = resolve_needs("executable", &exe.name, &mut exe.unsupported, &pkg.inputs, &pkg.custom_targets, &extern_targets, &declared_targets, &val_accum)?,
                             other => check_other(&mut pkg.output_ownership_known, &mut exe.unsupported, Some(&mut exe.unread_field), &mut exe.native_unsupported, &mut exe.link_unsupported, LakeScope::Exe, other, &val_accum)?,
                         }
                     }

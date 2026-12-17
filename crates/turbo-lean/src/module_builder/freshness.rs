@@ -1908,14 +1908,21 @@ enum TrustEntry {
 }
 
 fn trust_entry(pkg: &PackageConfig, entry: &str) -> TrustEntry {
-    if pkg.libs.iter().any(|l| l.name == entry) || pkg.exes.iter().any(|e| e.name == entry) {
+    if entry.starts_with('@') {
+        // Checked before every target list: a guillemet-named target (`target «@pkg/evil»`)
+        // puts a literal `@`-entry in those lists, and a package-qualified entry must never
+        // classify as the package's own target.
+        TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
+    } else if pkg.libs.iter().any(|l| l.name == entry) || pkg.exes.iter().any(|e| e.name == entry) {
         TrustEntry::Followed
     } else if pkg.custom_targets.iter().any(|t| t == entry) {
         TrustEntry::Custom
-    } else if pkg.extern_libs.iter().any(|x| x.name == entry) {
+    } else if pkg.extern_libs.iter().any(|x| {
+        !x.name.is_empty()
+            && (x.name == entry || entry.strip_suffix(".static").is_some_and(|b| b == x.name))
+    }) {
+        // Both spellings `dep_declared_target_names` records: `<extern>` and `<extern>.static`.
         TrustEntry::Refused(PinnedTrustRefusal::ExternLibRecipe)
-    } else if entry.starts_with('@') {
-        TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
     } else {
         TrustEntry::Refused(PinnedTrustRefusal::NotOwnTarget)
     }
@@ -10823,6 +10830,60 @@ mod tests {
             native_unsupported: None,
             link_unsupported: None,
         }
+    }
+
+    /// `trust_entry` classifies a `@`-prefixed entry before every target list, so a
+    /// guillemet-named target (`target «@pkg/evil»`, a library alike) can never make a
+    /// package-qualified entry read as the package's own; and it classifies an `extern_lib` by
+    /// both spellings `dep_declared_target_names` records (`<extern>` and `<extern>.static`) as
+    /// `ExternLibRecipe`, never `NotOwnTarget`.
+    #[test]
+    fn package_qualified_and_extern_static_entries_classify_before_target_lists() {
+        let mut pkg = make_test_pkg(
+            std::env::temp_dir(),
+            vec![
+                make_test_lean_lib("Base", vec![GlobSpec::One("Base".to_string())], vec![]),
+                make_test_lean_lib("@evil/lib", vec![], vec![]),
+            ],
+            Vec::new(),
+        );
+        pkg.custom_targets = vec!["widgetJs".to_string(), "@evil/tool".to_string()];
+        pkg.extern_libs.push(ExternLibConfig {
+            name: "ext".to_string(),
+            is_dynamic_recipe: true,
+            static_artifact_path: None,
+            static_artifact_blake3: None,
+        });
+        // A `@` entry refuses as `PackageQualified` whatever target list carries its name.
+        assert!(matches!(
+            trust_entry(&pkg, "@evil/tool"),
+            TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
+        ));
+        assert!(matches!(
+            trust_entry(&pkg, "@evil/lib"),
+            TrustEntry::Refused(PinnedTrustRefusal::PackageQualified)
+        ));
+        // Both extern spellings refuse as `ExternLibRecipe`.
+        assert!(matches!(
+            trust_entry(&pkg, "ext"),
+            TrustEntry::Refused(PinnedTrustRefusal::ExternLibRecipe)
+        ));
+        assert!(matches!(
+            trust_entry(&pkg, "ext.static"),
+            TrustEntry::Refused(PinnedTrustRefusal::ExternLibRecipe)
+        ));
+        // The ordinary classifications still hold.
+        assert!(matches!(trust_entry(&pkg, "Base"), TrustEntry::Followed));
+        assert!(matches!(trust_entry(&pkg, "widgetJs"), TrustEntry::Custom));
+        assert!(matches!(
+            trust_entry(&pkg, "missing"),
+            TrustEntry::Refused(PinnedTrustRefusal::NotOwnTarget)
+        ));
+        // `.static` of a name that is no extern_lib stays `NotOwnTarget`.
+        assert!(matches!(
+            trust_entry(&pkg, "missing.static"),
+            TrustEntry::Refused(PinnedTrustRefusal::NotOwnTarget)
+        ));
     }
 
     fn write_synthetic_lake_artifacts(
