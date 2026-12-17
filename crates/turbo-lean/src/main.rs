@@ -13,6 +13,7 @@
 //! - [`splitter`]: Stateful AST Command Splitter, Scope Tracker, and Axiom Hygiene Scanner
 //! - [`zygote`]: Persistent Lean 4 Zygote daemon and Prefix-Tree `fork()` Copy-on-Write cache
 
+mod authority_pack;
 pub mod c_abi;
 pub mod cache_sync;
 mod check;
@@ -640,6 +641,10 @@ enum Commands {
     Cache {
         #[command(subcommand)]
         command: cache_sync::CacheCommands,
+    },    /// Portable Ed25519-signed kernel-replay authority bundles (`authority export` / `authority import`)
+    Authority {
+        #[command(subcommand)]
+        command: authority_pack::AuthorityCommands,
     },
 }
 
@@ -1168,6 +1173,8 @@ fn run(cli: Cli) -> Result<()> {
         | Commands::SeedShards { project_dir, .. }
         | Commands::SeedOleans { project_dir, .. }
         | Commands::HydrateTraces { project_dir } => (Some(project_dir.clone()), None),
+        // Root modules' environment digests bind the kernel policy, read like `build`.
+        Commands::Authority { command } => (Some(command.project_dir().to_path_buf()), None),
         Commands::Impact {
             file,
             project_dir,
@@ -2141,6 +2148,9 @@ fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::Cache { command } => cache_sync::run_cache_command(&mut store, cli.json, command),
+        Commands::Authority { command } => {
+            authority_pack::run_authority_command(&mut store, cli.json, &command)
+        }
 
         Commands::Build {
             targets,

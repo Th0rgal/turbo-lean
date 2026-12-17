@@ -84,3 +84,26 @@ The pull reuses dependency files already present with the right bytes, so jobs t
 `lake exe cache get` download less. Do not run code from the pull request (its `lakefile`,
 `lake exe ...`) in the same job before turbo-lean, or start turbo-lean from a fresh store after
 it: the store is what an untrusted run trusts.
+
+## Signed replay-authority bundles
+
+A cone carries files; a store that already has the dependency files (for example from
+`lake exe cache get`) can instead take another store's kernel-replay authority for them:
+
+```bash
+# On a store that replayed the dependencies (signing key: 32-byte hex Ed25519 seed)
+TURBO_LEAN_PACK_SIGNING_KEY=<hex> turbo-lean authority export --out auth.json --project-dir .
+# On a fresh store (trust root: the matching 32-byte hex Ed25519 public key)
+TURBO_LEAN_PACK_TRUSTED_PUBKEY=<hex> turbo-lean --json authority import auth.json --project-dir .
+```
+
+The bundle holds the replay rows and per-module audit rows whose local MAC verifies, as
+`(module, replay digest, environment digest[, audit policy digest])` under a header binding the
+Lean githash, the replay version and the verifier build epoch. Export refuses to run without a
+signing key; import refuses without a trust root, on any signature, canonical-form or header
+mismatch. An entry becomes a local authority row only when the module resolves along the
+project's Lean search path to an `.olean` with exactly that replay digest and its locally
+recomputed transitive environment digest is the entry's; an audit entry also needs the module's
+local audit policy digest (kernel policy plus pinned FFI allowances) to be the entry's. The rest
+are counted (`digest_mismatch`, `env_mismatch`, `policy_mismatch`, `unresolved`) and replayed or
+audited by the next build as usual.

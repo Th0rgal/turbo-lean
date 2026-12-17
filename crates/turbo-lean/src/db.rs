@@ -3863,6 +3863,35 @@ impl TurboStore {
         Ok(out)
     }
 
+    /// `(module_name, artifact_digest, environment_digest, policy_digest)` of every audit row for
+    /// `(toolchain_hash, replay_version)` whose MAC verifies under this store's replay HMAC key.
+    pub(crate) fn export_verified_kernel_audited_oleans(
+        &self,
+        toolchain_hash: &str,
+        replay_version: u32,
+        disallowed_roots: &[PathBuf],
+    ) -> Result<Vec<(String, String, String, String)>> {
+        let Some(key) = self.load_verified_replay_hmac_key(disallowed_roots) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT module_name, artifact_digest, environment_digest, policy_digest, audit_mac
+             FROM kernel_audited_oleans_auth WHERE toolchain_hash = ?1 AND replay_version = ?2",
+        )?;
+        let rows = stmt.query_map(params![toolchain_hash, i64::from(replay_version)], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, String>(4)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (m, a, e, p, mac): (String, String, String, String, String) = row?;
+            let expected = compute_kernel_audit_mac(&key, &a, &e, replay_version, toolchain_hash, &p);
+            if !a.is_empty() && !e.is_empty() && mac_eq(&mac, &expected) {
+                out.push((m, a, e, p));
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn import_attested_replayed_oleans(
         &mut self,
         replayed_oleans: &[crate::pack::AttestedOleanReplay],
