@@ -6427,6 +6427,10 @@ fn statement_toolchain_command(
         .context("Missing stock toolchain prefix")?
         .join("lib");
     if !is_untrusted {
+        // Lake loads every package: refuse a workspace that left a refused lakefile out.
+        if let (true, Ok(cfg)) = (tool == "lake", crate::module_builder::resolve_project_config(project)) {
+            crate::module_builder::ensure_lake_may_load_workspace(&cfg)?;
+        }
         let mut command = Command::new(executable);
         command
             .current_dir(project)

@@ -2199,6 +2199,7 @@ pub(super) fn lake_build_modules_opts(
     )?;
     let check_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None);
     if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
+        crate::module_builder::ensure_lake_may_load_workspace(&cfg)?;
         let (_, prep) = crate::module_builder::resolve_requested_exe_link_targets(&cfg, modules);
         match crate::module_builder::build_module_dag(&cfg, &prep) {
             Ok(dag) => validate_module_outputs(&cfg, &dag)?,
