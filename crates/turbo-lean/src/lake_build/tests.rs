@@ -105,6 +105,23 @@ mod output_ownership {
         Ok(())
     }) }
 
+    /// B2 microbenchmark (EXP-B01): `validate_check_layout` cost as the module count grows.
+    /// Run with `--ignored --nocapture`; prints N and wall time per call.
+    #[test]
+    #[ignore]
+    fn bench_validate_check_layout_scaling() -> Result<()> { fixture(|tmp, _store| {
+        for n in [100usize, 200, 400, 800] {
+            let files: Vec<(String, String)> = (0..n).map(|i| (format!("src/App/M{i}.lean"), "def x := 1".to_string())).collect();
+            let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            let root = project(tmp, &format!("bench{n}"), "srcDir = \"src\"\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n", &refs)?;
+            crate::lake_build::freshness::validate_check_layout(&root)?;
+            let t = std::time::Instant::now();
+            for _ in 0..3 { crate::lake_build::freshness::validate_check_layout(&root)?; }
+            eprintln!("BENCH n={n} ms_per_call={:.1}", t.elapsed().as_secs_f64() * 1000.0 / 3.0);
+        }
+        Ok(())
+    }) }
+
     /// #819 / R-04: a dependency whose recipe bodies (`def`, `target`) the static reader cannot
     /// follow (verity's `evmyul`, Mathlib's `proofwidgets`) keeps its confined build root owned. An
     /// unread statement in its `package` block, an unknown field, a column-0 `;` or an escaping

@@ -570,7 +570,10 @@ fn visit_workspace_outputs(
         let stem = path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
             name.match_indices('.').any(|(i, _)| i > 0 && protected.contains(&path.with_file_name(&name[..i])))
         });
-        anyhow::ensure!(!stem && !protected.iter().any(|p| path.starts_with(p)), "cannot infer Lake output ownership for {}", path.display());
+        // Every `protected` entry is absolute, so "some entry is a component prefix of `path`" is
+        // "some ancestor of `path` is an entry": O(depth) set lookups, not O(|protected|) (B2: the
+        // scan was 46·N² `starts_with` calls per refresh validation, ~4.5 s on cedar-spec).
+        anyhow::ensure!(!stem && !path.ancestors().any(|a| protected.contains(a)), "cannot infer Lake output ownership for {}", path.display());
         Ok(())
     };
     let overlaps = |dir: &Path| packages.iter().chain(&containers).any(|p| p.starts_with(dir))
