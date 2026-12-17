@@ -7628,14 +7628,16 @@ pub fn resolve_file_lean_args_in_package(pkg: &PackageConfig, file_path: &Path) 
     package_default_lean_args(pkg)
 }
 
-/// Absence of a Lake config is allowed for standalone files; invalid configs are errors.
+/// The workspace root package, parsed as the root like `resolve_project_config` does (#819: in
+/// dependency mode the root-only relaxations of #810 did not apply). Absence of a Lake config is
+/// allowed for standalone files; invalid configs are errors.
 pub(crate) fn optional_package_config(project_dir: &Path) -> Result<Option<PackageConfig>> {
     if !project_dir.join("lakefile.toml").try_exists()?
         && !project_dir.join("lakefile.lean").try_exists()?
     {
         return Ok(None);
     }
-    resolve_package_config(project_dir, false)
+    resolve_package_config(project_dir, true)
         .with_context(|| {
             format!(
                 "Failed to resolve Lean options in {}",
