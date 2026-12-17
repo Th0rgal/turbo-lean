@@ -8660,6 +8660,14 @@ impl SourceImports {
         hit || !read
     }
 
+    /// Whether any of these imports names a module `claims` covers (a header that did not parse
+    /// counts by its first name component).
+    pub(super) fn names_any(&self, claims: &[NamespaceClaim]) -> bool {
+        let comps = |rel: &str| rel.split('/').map(str::to_string).collect::<Vec<_>>();
+        self.rels.iter().any(|r| { let m = comps(r); claims.iter().any(|c| c.claims(&m)) })
+            || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
+    }
+
     /// Whether these imports may name a module of the package at `dir` whose configuration the
     /// gate refused (#819 H-B9). Lake resolves a workspace import only through a registered
     /// library's names (`LeanLib.isLocalModule`: a root is a name prefix, or a glob matches), so
@@ -8685,8 +8693,9 @@ impl SourceImports {
 }
 
 thread_local! {
-    /// How many root `meta if ... require` gates on this thread consulted workspace source imports
-    /// (B02-05): a project config that depended on them is not memoized by `PROJECT_CONFIG_MEMO`,
+    /// How many config decisions on this thread consulted workspace source imports (root `meta if
+    /// ... require` gates, B02-05; unimported dependencies' recipes, H-B10): a project config that
+    /// depended on them is not memoized by `PROJECT_CONFIG_MEMO`,
     /// whose watch list does not cover every source; `SourceImports`' own stat-guarded memo still
     /// makes the repeat cheap.
     static META_IF_SOURCE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -8719,6 +8728,43 @@ impl NamespaceClaim {
     fn head(&self) -> Option<&str> {
         let (Self::Prefix(p) | Self::Exact(p) | Self::Below(p)) = self;
         p.first().map(String::as_str)
+    }
+}
+
+/// The module names an accepted package makes importable (`LeanLib.isLocalModule`: each library's
+/// roots as name prefixes, its globs), read from its parsed configuration.
+pub(super) fn pkg_import_claims(pkg: &PackageConfig) -> Vec<NamespaceClaim> {
+    let path_of = |name: &str| module_name_to_rel_slash(name).split('/').map(str::to_string).collect::<Vec<_>>();
+    pkg.libs.iter().flat_map(|l| {
+        let roots = if l.roots.is_empty() { vec![l.name.clone()] } else { l.roots.clone() };
+        roots.into_iter().map(|r| NamespaceClaim::Prefix(path_of(&r))).chain(l.globs.iter().map(|g| match g {
+            GlobSpec::One(n) => NamespaceClaim::Exact(path_of(n)),
+            GlobSpec::Submodules(n) => NamespaceClaim::Below(path_of(n)),
+            GlobSpec::AndSubmodules(n) => NamespaceClaim::Prefix(path_of(n)),
+        })).collect::<Vec<_>>()
+    }).collect()
+}
+
+/// The workspace packages whose modules what turbo-lean builds can import (H-B10): the root, then
+/// every dependency one of whose library modules a source of an already-needed package imports,
+/// to a fixpoint. `None` (all needed) when a source walk is incomplete. teorth/analysis: verso is
+/// deferred because nothing imports it, and so are the dependencies only verso uses (`MD4Lean`,
+/// `leansqlite`, `UnicodeBasic`, whose native recipes would otherwise make turbo-lean run Lake,
+/// which would elaborate verso's refused lakefile).
+pub(super) fn packages_imported_from_root(cfg: &ProjectConfig) -> Option<HashSet<PathBuf>> {
+    META_IF_SOURCE_WALKS.with(|c| c.set(c.get() + 1));
+    let mut needed: HashSet<PathBuf> = HashSet::from([cfg.root_pkg.pkg_root.clone()]);
+    loop {
+        let mut roots: Vec<&Path> = needed.iter().map(PathBuf::as_path).collect();
+        roots.sort();
+        let imports = SourceImports::of_packages(roots);
+        if !imports.read_all { return None; }
+        let newly: Vec<PathBuf> = cfg.dep_pkgs.iter()
+            .filter(|p| !needed.contains(&p.pkg_root))
+            .filter(|p| imports.names_any(&pkg_import_claims(p)))
+            .map(|p| p.pkg_root.clone()).collect();
+        if newly.is_empty() { return Some(needed); }
+        needed.extend(newly);
     }
 }
 
@@ -11817,9 +11863,16 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
         return Ok(cfg.clone());
     }
     let mut resolved = cfg.clone();
+    // A dependency nothing turbo-lean builds can import needs none of its recipes (H-B10).
+    let mut needed: Option<Option<HashSet<PathBuf>>> = None;
     for pkg in std::iter::once(&mut resolved.root_pkg).chain(&mut resolved.dep_pkgs) {
         let names = required_lake_recipe_names(&root_pkg_root, pkg, is_untrusted);
         if names.is_empty() {
+            continue;
+        }
+        if !is_untrusted && pkg.pkg_root != root_pkg_root
+            && needed.get_or_insert_with(|| packages_imported_from_root(cfg)).as_ref().is_some_and(|n| !n.contains(&pkg.pkg_root))
+        {
             continue;
         }
         anyhow::ensure!(
