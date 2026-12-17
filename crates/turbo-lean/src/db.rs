@@ -901,10 +901,20 @@ struct StagedTheoremShards {
     _pub_guard: CasPublicationGuard,
 }
 
+enum CasRollbackEntry {
+    UnlinkCreated { hash: String, dest: PathBuf, created_key: (u64, u64) },
+    RestoreDisplaced { hash: String, dest: PathBuf, created_key: (u64, u64), old_key: (u64, u64), rb_path: PathBuf },
+}
+
 pub struct TurboStore {
     pub root: PathBuf,
     pub conn: Connection,
     inflight_staged_shards: std::cell::RefCell<Option<StagedTheoremShards>>,
+    cas_rollback_journal: std::cell::RefCell<Vec<CasRollbackEntry>>,
+}
+
+impl Drop for TurboStore {
+    fn drop(&mut self) { self.rollback_cas_journal(false); }
 }
 
 fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
@@ -969,6 +979,7 @@ impl TurboStore {
             root,
             conn,
             inflight_staged_shards: std::cell::RefCell::new(None),
+            cas_rollback_journal: std::cell::RefCell::new(Vec::new()),
         };
         crate::pack::replay_pending_deferred_packs(&mut store)?;
 
@@ -2166,7 +2177,10 @@ impl TurboStore {
         let mut delay = std::time::Duration::from_micros(500);
         loop {
             match try_flock_fd(&dir, true) {
-                Ok(()) => return Ok(dir),
+                Ok(()) => {
+                    self.rollback_cas_journal(false);
+                    return Ok(dir);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     anyhow::ensure!(start.elapsed().as_secs() < 10, "native CAS ingest busy");
                     std::thread::sleep(delay);
@@ -2277,44 +2291,140 @@ impl TurboStore {
         Ok(NativePeer::Eligible)
     }
 
-    fn ensure_immutable_blob_on_disk(&self, hash: &str, bytes: &[u8]) -> Result<(i64, i64)> {
-        let has_traversal = hash.contains('/') || hash.contains('\\') || hash.contains("..");
-        let tag = hash
-            .get(0..16)
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-            .unwrap_or(1)
-            .max(1);
-        if !crate::c_abi::verify_cas_digest(tag, tag, has_traversal) {
-            anyhow::bail!("CAS digest failed LeanSys C-ABI path safety gate: {}", hash);
+    fn commit_cas_entries(&self, entries: Vec<CasRollbackEntry>) {
+        let mut unlinked = false;
+        for entry in entries {
+            match entry {
+                CasRollbackEntry::UnlinkCreated { created_key, .. } => mark_cas_inode_committed(created_key),
+                CasRollbackEntry::RestoreDisplaced { created_key, old_key, rb_path, .. } => {
+                    mark_cas_inode_committed(created_key);
+                    let _ = unlink_store_nofollow(&self.root, &rb_path);
+                    unlinked = true;
+                    if old_key != created_key { unseal_cas_inode(old_key.0, old_key.1); }
+                }
+            }
         }
-        let dest = self.blob_path(hash);
-        ensure_blob_file(&self.root, &dest, hash, bytes, false)
+        if unlinked { let _ = sync_store_subdir(&self.root, "staging"); }
+    }
+
+    fn rollback_cas_entries(&self, entries: Vec<CasRollbackEntry>, already_fenced: bool) {
+        rollback_cas_entries_at(&self.root, Some(&self.conn), entries, already_fenced);
+    }
+
+    fn commit_cas_journal(&self) { self.commit_cas_entries(std::mem::take(&mut *self.cas_rollback_journal.borrow_mut())); }
+    fn rollback_cas_journal(&self, already_fenced: bool) { self.rollback_cas_entries(std::mem::take(&mut *self.cas_rollback_journal.borrow_mut()), already_fenced); }
+
+    fn finish_cas_tx<T>(&self, tx: rusqlite::Transaction<'_>, body: Result<T>, rb_entries: Vec<CasRollbackEntry>, already_fenced: bool) -> Result<T> {
+        let res = match body { Ok(v) => tx.commit().map(|()| v).map_err(anyhow::Error::from), Err(e) => { drop(tx); Err(e) } };
+        match &res { Ok(_) => self.commit_cas_entries(rb_entries), Err(_) => self.rollback_cas_entries(rb_entries, already_fenced) }
+        res
+    }
+
+    fn reusable_cas_inode(&self, dest: &Path, hash: &str, expected_len: u64, allow_committed_row: bool) -> Result<Option<i64>> {
+        let (mut file, meta) = match open_store_regular_nofollow(&self.root, dest) {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) if stat_store_nofollow(&self.root, dest).is_ok_and(|(m, _, _)| (m & libc::S_IFMT) == libc::S_IFREG) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if meta.mode() & 0o7777 != 0o444 || meta.uid() != unsafe { libc::geteuid() } { return Ok(None); }
+        let ino = meta.ino() as i64;
+        let owned = is_exclusively_created_immutable_cas_inode(&meta, hash)
+            || (allow_committed_row && self.conn.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_hash = ?1 AND inode = ?2)", params![hash, ino], |r| r.get::<_, bool>(0))?);
+        if !owned || !verify_open_cas_blob_ref(&mut file, hash, expected_len)? { return Ok(None); }
+        durability_barrier(&file)?;
+        if let Some(parent) = dest.parent() {
+            let ancestors = ensure_dir_tracking(parent, &self.root)?;
+            sync_store_dir(&self.root, parent)?;
+            for dir in ancestors { sync_store_dir(&self.root, &dir)?; }
+        }
+        Ok(Some(ino))
+    }
+
+    fn prestage_cas_if_needed(&self, dest: &Path, hash: &str, bytes: &[u8], allow_committed_row: bool) -> Result<Option<PrivateStagedCasBlob>> {
+        if self.reusable_cas_inode(dest, hash, bytes.len() as u64, allow_committed_row)?.is_some() { Ok(None) }
+        else { PrivateStagedCasBlob::create(&self.root, dest, hash, bytes, false).map(Some) }
+    }
+
+    fn resolve_or_install_cas_blob(&self, dest: &Path, hash: &str, bytes: &[u8], staged_opt: Option<PrivateStagedCasBlob>, allow_committed_row: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+        if let Some(ino) = self.reusable_cas_inode(dest, hash, bytes.len() as u64, allow_committed_row)? { return Ok(ino); }
+        let st = match staged_opt { Some(s) => s, None => PrivateStagedCasBlob::create(&self.root, dest, hash, bytes, false)? };
+        st.install_onto(dest, hash, false, rb_out)
+    }
+
+    fn swap_cas_blob_and_sync_ledger(&self, dest: &Path, hash: &str, bytes: &[u8], allow_tlz1: bool, force_replace: bool, touch_access: bool, precheck_nlink_one: Option<(u64, u64)>) -> Result<bool> {
+        let (staged, tx, locks, mut rb_entries) = (PrivateStagedCasBlob::create(&self.root, dest, hash, bytes, allow_tlz1)?, write_tx(&self.conn)?, cas_exclusive_locks(dest)?, Vec::new());
+        let body = (|| -> Result<bool> {
+            if let Some(exp_key) = precheck_nlink_one {
+                let Ok((_, cur_m)) = open_store_regular_nofollow(&self.root, dest) else { return Ok(false); };
+                if (cur_m.dev(), cur_m.ino()) != exp_key || cur_m.nlink() != 1 { return Ok(false); }
+            }
+            let new_ino = staged.install_onto(dest, hash, force_replace, &mut rb_entries)?;
+            let updated = if touch_access { tx.execute("UPDATE blobs SET inode = ?1, last_accessed = ?2 WHERE blob_hash = ?3", params![new_ino, now_unix(), hash])? }
+                else { tx.execute("UPDATE blobs SET inode = ?1 WHERE blob_hash = ?2", params![new_ino, hash])? };
+            anyhow::ensure!(updated == 1, "CAS blob {hash} missing from ledger");
+            Ok(true)
+        })();
+        let res = self.finish_cas_tx(tx, body, rb_entries, true);
+        drop(locks);
+        res
+    }
+
+    fn open_cas_stripe_fds<'a>(&self, root_fd: &File, hashes: impl IntoIterator<Item = &'a str>, require_canonical: bool) -> Result<Vec<File>> {
+        let blobs_fd = child_directory(root_fd, std::ffi::OsStr::new("blobs"), false)?;
+        let (mut seen_shards, mut stripes) = ([false; 256], std::collections::BTreeSet::new());
+        for h in hashes {
+            if require_canonical { anyhow::ensure!(canonical_digest(h), "Invalid unit digest"); }
+            else { validate_cas_digest_gate(h)?; anyhow::ensure!(h.len() >= 2, "Invalid CAS digest: {h}"); }
+            let p_str = &h[..2];
+            let prefix = parse_cas_shard_prefix(std::ffi::OsStr::new(p_str))?;
+            if !std::mem::replace(&mut seen_shards[prefix as usize], true) {
+                ignore_missing(child_directory(&blobs_fd, std::ffi::OsStr::new(p_str), false).map(drop))?;
+            }
+            stripes.insert(prefix % CAS_LOCK_STRIPES);
+        }
+        drop(blobs_fd);
+        if stripes.is_empty() { return Ok(Vec::new()); }
+        let locks_fd = child_directory(root_fd, std::ffi::OsStr::new("locks"), true)?;
+        Ok(stripes.into_iter().map(|s| open_file_in_dir_nofollow(&locks_fd, &format!("cas_stripe_{s:02x}.lock"), true, true)).collect::<std::io::Result<_>>()?)
+    }
+
+    fn lock_cas_stripes_for_hashes<'a>(&self, hashes: impl IntoIterator<Item = &'a str>) -> Result<Option<CasBatchStripeLocks>> {
+        let root_fd = open_dir_fd(&self.root, false)?;
+        let fds = self.open_cas_stripe_fds(&root_fd, hashes, false)?;
+        if fds.is_empty() { return Ok(None); }
+        retry_cas_flock(true, || {
+            try_flock_fd(&root_fd, false)?;
+            for (i, fd) in fds.iter().enumerate() {
+                if let Err(e) = try_flock_fd(fd, true) {
+                    for prev in fds[..i].iter().rev() { unlock_flock_fd(prev); }
+                    unlock_flock_fd(&root_fd);
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(Some(CasBatchStripeLocks { _stripes: fds, _root: root_fd }))
     }
 
     /// Stage bytes into an immutable `0444` CAS blob and return its BLAKE3 hash.
-    pub fn store_immutable_blob(
-        &self,
-        bytes: &[u8],
-        kind: &str,
-        trust_domain: &str,
-        pin_level: i64,
-    ) -> Result<String> {
+    pub fn store_immutable_blob(&self, bytes: &[u8], kind: &str, trust_domain: &str, pin_level: i64) -> Result<String> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let hash = blake3::hash(bytes).to_hex().to_string();
-        let (inode, size) = self.ensure_immutable_blob_on_disk(&hash, bytes)?;
-        let now = now_unix();
-
-        self.upsert(
-            "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
-             ON CONFLICT(blob_hash) DO UPDATE SET
-                last_accessed = excluded.last_accessed,
-                size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
-                pin_level = MAX(blobs.pin_level, excluded.pin_level),
-                trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END",
-            params![hash, kind, size, inode, now, pin_level, trust_domain],
-        )?;
-
+        validate_cas_digest_gate(&hash)?;
+        let dest = self.blob_path(&hash);
+        let staged_opt = self.prestage_cas_if_needed(&dest, &hash, bytes, true)?;
+        let tx = write_tx(&self.conn)?;
+        let locks = cas_exclusive_locks(&dest)?;
+        let mut rb_entries = Vec::new();
+        let body = (|| -> Result<()> {
+            let inode = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, true, &mut rb_entries)?;
+            tx.execute(BLOBS_SYNC_UPSERT_SQL, params![hash, kind, bytes.len() as i64, inode, now_unix(), pin_level, trust_domain])?;
+            Ok(())
+        })();
+        let res = self.finish_cas_tx(tx, body, rb_entries, true);
+        drop(locks);
+        res?;
         Ok(hash)
     }
 
@@ -2337,24 +2447,16 @@ impl TurboStore {
         pin_level: i64,
         ingest: Option<(&File, &mut SingleflightLease)>,
     ) -> Result<Vec<BlobEntry>> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
+        if items.is_empty() { return Ok(Vec::new()); }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
-        let now = now_unix();
+        let (now, guarded) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
         let mut entries = Vec::with_capacity(items.len());
-        let mut seen_blobs: std::collections::HashMap<String, (i64, i64, String)> =
-            std::collections::HashMap::with_capacity(items.len());
-
-        let mut borrowed = std::collections::HashSet::new();
-        let mut kinds = std::collections::HashMap::new();
+        let mut plan: Vec<(String, &[u8], String, Option<PrivateStagedCasBlob>)> = Vec::new();
+        let (mut planned_seen, mut borrowed, mut kinds) = (
+            std::collections::HashSet::new(), std::collections::HashSet::new(), std::collections::HashMap::new(),
+        );
         for (pre_hash, bytes, kind, rel_path, size_bytes) in items {
-            let hash = if pre_hash.is_empty() {
-                blake3::hash(bytes).to_hex().to_string()
-            } else {
-                pre_hash.clone()
-            };
-            let guarded = ingest.is_some() && trust_domain == "trusted";
+            let hash = if pre_hash.is_empty() { blake3::hash(bytes).to_hex().to_string() } else { pre_hash.clone() };
             if guarded {
                 anyhow::ensure!(
                     !rel_path.starts_with("thm:")
@@ -2363,103 +2465,79 @@ impl TurboStore {
                     "Unsupported native metadata kind"
                 );
                 anyhow::ensure!(
-                    *size_bytes == bytes.len() as u64
-                        && blake3::hash(bytes).to_hex().as_str() == hash,
+                    *size_bytes == bytes.len() as u64 && blake3::hash(bytes).to_hex().as_str() == hash,
                     "Native batch payload mismatch"
                 );
                 if let Some(first) = kinds.insert(hash.clone(), kind.as_str()) {
                     anyhow::ensure!(first == kind.as_str(), "Ambiguous native batch kind");
                 }
             }
-            if !seen_blobs.contains_key(&hash) && !borrowed.contains(&hash) {
+            if !planned_seen.contains(&hash) && !borrowed.contains(&hash) {
                 if guarded && self.reference_native_blob(&hash, kind, rel_path, bytes, None)? {
                     borrowed.insert(hash.clone());
                 } else {
+                    validate_cas_digest_gate(&hash)?;
                     let dest = self.blob_path(&hash);
-                    let (ino, sz) = ensure_blob_file(&self.root, &dest, &hash, bytes, false)?;
-                    seen_blobs.insert(hash.clone(), (ino, sz, kind.clone()));
+                    let st = self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)?;
+                    plan.push((hash.clone(), bytes.as_slice(), kind.clone(), st));
+                    planned_seen.insert(hash.clone());
                 }
             }
-            let actual_size = if *size_bytes > 0 {
-                *size_bytes
-            } else {
-                bytes.len() as u64
-            };
-            entries.push(BlobEntry {
-                blob_hash: hash,
-                kind: kind.clone(),
-                size_bytes: actual_size,
-                rel_path: normalize_curdir_rel_path(rel_path),
-            });
+            let actual_size = if *size_bytes > 0 { *size_bytes } else { bytes.len() as u64 };
+            entries.push(BlobEntry { blob_hash: hash, kind: kind.clone(), size_bytes: actual_size, rel_path: normalize_curdir_rel_path(rel_path) });
         }
 
         let tx = write_tx(&self.conn)?;
-        let mut stage = UnitStage { pin: pin_level, ..Default::default() };
-        let guarded = ingest.is_some() && trust_domain == "trusted";
-        let _shards = if guarded {
-            let locks = self.lock_unit_shards(&entries)?;
-            for out in &entries {
-                let hash = &out.blob_hash;
-                if borrowed.contains(hash) {
-                    self.require_unit_peer(out)?;
-                }
-                let (_, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
-                if let Some((ino, _, _)) = seen_blobs.get(hash) {
-                    anyhow::ensure!(*ino == meta.ino() as i64, "Unit staging inode changed");
-                }
-                stage.inodes.insert(hash.clone(), meta.ino());
-            }
-            locks
-        } else {
-            Vec::new()
+        let stripe_locks = {
+            let r = self.lock_cas_stripes_for_hashes(entries.iter().map(|e| e.blob_hash.as_str()));
+            if guarded { r.context("Unit CAS shard busy")? } else { r? }
         };
-        for hash in &borrowed {
-            let count = tx.execute(
-                "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
-                 WHERE blob_hash=?3 AND trust_domain='trusted'",
-                params![pin_level, now, hash],
-            )?;
-            anyhow::ensure!(count == 1, "CAS reference disappeared");
-        }
-        {
-            let mut ins_blob = tx.prepare_cached(
-                "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
-                 ON CONFLICT(blob_hash) DO UPDATE SET
-                    inode = CASE WHEN excluded.trust_domain = 'trusted'
-                                 THEN excluded.inode ELSE blobs.inode END,
-                    last_accessed = excluded.last_accessed,
-                    size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
-                    pin_level = MAX(blobs.pin_level, excluded.pin_level),
-                    trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END",
-            )?;
-            for (hash, (inode, size, kind)) in &seen_blobs {
-                ins_blob.execute(params![
-                    hash,
-                    kind,
-                    size,
-                    inode,
-                    now,
-                    pin_level,
-                    trust_domain
-                ])?;
+        let mut stage = UnitStage { pin: pin_level, ..Default::default() };
+        let mut seen_blobs: std::collections::HashMap<String, (i64, i64, String)> =
+            std::collections::HashMap::with_capacity(plan.len());
+        let mut rb_entries = Vec::new();
+        let body = (|| -> Result<()> {
+            for (hash, bytes, kind, staged_opt) in plan {
+                let dest = self.blob_path(&hash);
+                let ino = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, &mut rb_entries)?;
+                seen_blobs.insert(hash, (ino, bytes.len() as i64, kind));
             }
-        }
-        tx.commit()?;
-        drop(_shards);
+            if guarded {
+                for out in &entries {
+                    let hash = &out.blob_hash;
+                    if borrowed.contains(hash) { self.require_unit_peer(out)?; }
+                    let (_, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
+                    if let Some((ino, _, _)) = seen_blobs.get(hash) {
+                        anyhow::ensure!(*ino == meta.ino() as i64, "Unit staging inode changed");
+                    }
+                    stage.inodes.insert(hash.clone(), meta.ino());
+                }
+            }
+            for hash in &borrowed {
+                let count = tx.execute(
+                    "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
+                     WHERE blob_hash=?3 AND trust_domain='trusted'",
+                    params![pin_level, now, hash],
+                )?;
+                anyhow::ensure!(count == 1, "CAS reference disappeared");
+            }
+            let mut ins_blob = tx.prepare_cached(BLOBS_SYNC_UPSERT_SQL)?;
+            for (hash, (inode, size, kind)) in &seen_blobs {
+                ins_blob.execute(params![hash, kind, size, inode, now, pin_level, trust_domain])?;
+            }
+            Ok(())
+        })();
+        let commit_res = self.finish_cas_tx(tx, body, rb_entries, true);
+        drop(stripe_locks);
+        commit_res?;
         if let Some((_, lease)) = ingest {
             stage.borrowed = borrowed;
             lease.unit_stage = Some(stage);
         }
         #[cfg(test)]
         if guarded {
-            AFTER_UNIT_STAGE.with(|hook| {
-                if let Some(run) = hook.take() {
-                    run();
-                }
-            });
+            AFTER_UNIT_STAGE.with(|hook| { if let Some(run) = hook.take() { run(); } });
         }
-
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(entries)
     }
@@ -2954,24 +3032,8 @@ impl TurboStore {
     // acquired in strictly ascending stripe order `0x00..=0x0f` after `BEGIN IMMEDIATE`.
     fn lock_unit_shards(&self, outputs: &[BlobEntry]) -> Result<Vec<File>> {
         let root_fd = open_dir_fd(&self.root, false)?;
-        let blobs_fd = child_directory(&root_fd, std::ffi::OsStr::new("blobs"), false)?;
-        let (mut seen_shards, mut stripes) = ([false; 256], std::collections::BTreeSet::new());
-        for out in outputs {
-            anyhow::ensure!(canonical_digest(&out.blob_hash), "Invalid unit digest");
-            let p_str = &out.blob_hash[..2];
-            let prefix = parse_cas_shard_prefix(std::ffi::OsStr::new(p_str))?;
-            if !std::mem::replace(&mut seen_shards[prefix as usize], true) {
-                ignore_missing(child_directory(&blobs_fd, std::ffi::OsStr::new(p_str), false).map(drop))?;
-            }
-            stripes.insert(prefix % CAS_LOCK_STRIPES);
-        }
-        drop(blobs_fd);
-        let locks_fd = child_directory(&root_fd, std::ffi::OsStr::new("locks"), true)?;
+        let fds = self.open_cas_stripe_fds(&root_fd, outputs.iter().map(|o| o.blob_hash.as_str()), true)?;
         drop(root_fd);
-        let fds: Vec<File> = stripes.into_iter()
-            .map(|s| open_file_in_dir_nofollow(&locks_fd, &format!("cas_stripe_{s:02x}.lock"), true, true))
-            .collect::<std::io::Result<_>>()?;
-        drop(locks_fd);
         retry_cas_flock(true, || {
             for (i, fd) in fds.iter().enumerate() {
                 if let Err(e) = try_flock_fd(fd, true) {
@@ -3166,7 +3228,10 @@ impl TurboStore {
     ) -> Result<String> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let blob_hash = blake3::hash(bytes).to_hex().to_string();
-        let (inode, size) = self.ensure_immutable_blob_on_disk(&blob_hash, bytes)?;
+        validate_cas_digest_gate(&blob_hash)?;
+        let dest = self.blob_path(&blob_hash);
+        let size = bytes.len() as i64;
+        let staged_opt = self.prestage_cas_if_needed(&dest, &blob_hash, bytes, true)?;
 
         let mut manifest_hasher = blake3::Hasher::new();
         manifest_hasher.update(rel_path.as_bytes());
@@ -3181,72 +3246,40 @@ impl TurboStore {
         let commit_res = (|| -> Result<()> {
             let pragma_guard = lower_bulk_integrity_pragmas(&self.conn);
             let tx = begin_bulk_write(&self.conn, &pragma_guard)?;
-            let fencing_token: i64 = {
-                let mut upd_seq = self.conn.prepare_cached(
+            let locks = cas_exclusive_locks(&dest)?;
+            let mut rb_entries = Vec::new();
+            let body = (|| -> Result<()> {
+                let inode = self.resolve_or_install_cas_blob(&dest, &blob_hash, bytes, staged_opt, true, &mut rb_entries)?;
+                let fencing_token: i64 = tx.query_row(
                     "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq' RETURNING val",
+                    [], |r| r.get(0),
                 )?;
-                upd_seq.query_row([], |r| r.get(0))?
-            };
-
-            let mut ins_blob = self.conn.prepare_cached(
-                "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)
-                 ON CONFLICT(blob_hash) DO UPDATE SET
-                    last_accessed = excluded.last_accessed,
-                    size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
-                    pin_level = MAX(blobs.pin_level, excluded.pin_level),
-                    trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END",
-            )?;
-            ins_blob.execute(params![blob_hash, kind, size, inode, now, trust_domain])?;
-
-            let mut ins_act = self.conn.prepare_cached(
-                "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
-                                      output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
-                 VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
-                 ON CONFLICT(action_key) DO UPDATE SET
-                    status = 'completed',
-                    fencing_token = excluded.fencing_token,
-                    output_manifest_hash = excluded.output_manifest_hash,
-                    duration_ms = excluded.duration_ms,
-                    peak_pss_bytes = 0,
-                    heartbeats = 0,
-                    trust_domain = excluded.trust_domain,
-                    updated_at = excluded.updated_at,
-                    hit_count = actions.hit_count + excluded.hit_count
-                 WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
-            )?;
-            act_updated = ins_act.execute(params![
-                lease.action_key,
-                lease.toolchain,
-                lease.kind,
-                fencing_token,
-                manifest_hash,
-                duration_ms,
-                trust_domain,
-                now,
-                waiters
-            ])?;
-
-            if act_updated > 0 {
-                let mut del_out = self
-                    .conn
-                    .prepare_cached("DELETE FROM action_outputs WHERE action_key = ?1")?;
-                del_out.execute(params![lease.action_key])?;
-                let mut ins_out = self.conn.prepare_cached(
-                    "INSERT INTO action_outputs (action_key, rel_path, blob_hash) VALUES (?1, ?2, ?3)",
+                tx.execute(BLOBS_SYNC_UPSERT_SQL, params![blob_hash, kind, size, inode, now, 0i64, trust_domain])?;
+                act_updated = tx.execute(
+                    "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                          output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+                     VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
+                     ON CONFLICT(action_key) DO UPDATE SET
+                        status = 'completed', fencing_token = excluded.fencing_token,
+                        output_manifest_hash = excluded.output_manifest_hash, duration_ms = excluded.duration_ms,
+                        peak_pss_bytes = 0, heartbeats = 0, trust_domain = excluded.trust_domain,
+                        updated_at = excluded.updated_at, hit_count = actions.hit_count + excluded.hit_count
+                     WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+                    params![lease.action_key, lease.toolchain, lease.kind, fencing_token, manifest_hash, duration_ms, trust_domain, now, waiters],
                 )?;
-                ins_out.execute(params![lease.action_key, rel_path, blob_hash])?;
-            }
-
-            if waiters > 0 {
-                let mut upd_waits = self.conn.prepare_cached(
-                    "UPDATE meta_counters SET val = val + ?1 WHERE name = 'coalesced_waits'",
-                )?;
-                upd_waits.execute(params![waiters])?;
-            }
-            tx.commit()?;
+                if act_updated > 0 {
+                    tx.execute("DELETE FROM action_outputs WHERE action_key = ?1", params![lease.action_key])?;
+                    tx.execute("INSERT INTO action_outputs (action_key, rel_path, blob_hash) VALUES (?1, ?2, ?3)", params![lease.action_key, rel_path, blob_hash])?;
+                }
+                if waiters > 0 {
+                    tx.execute("UPDATE meta_counters SET val = val + ?1 WHERE name = 'coalesced_waits'", params![waiters])?;
+                }
+                Ok(())
+            })();
+            let res = self.finish_cas_tx(tx, body, rb_entries, true);
+            drop(locks);
             drop(pragma_guard);
-            Ok(())
+            res
         })();
         let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
         commit_res?;
@@ -3768,31 +3801,18 @@ impl TurboStore {
         lake_env: Option<(&str, &std::collections::HashMap<String, String>)>,
         attestation: Option<(&str, &str, &[String], Option<&str>)>,
     ) -> Result<(String, usize)> {
-        let _pub_guard = acquire_cas_publication_guard(&self.root)?;
-        self.check_cas_trace_companions(outputs)?;
+        let _pub_guard = acquire_cas_publication_guard(&self.root).inspect_err(|_| self.rollback_cas_journal(false))?;
+        self.check_cas_trace_companions(outputs).inspect_err(|_| self.rollback_cas_journal(false))?;
         for (hash, _, size, _) in reg_blobs {
-            if !matches!(
-                probe_blob_digest(&self.blob_path(hash), hash, (*size).max(0) as u64),
-                BlobDisk::Intact
-            ) {
-                anyhow::bail!(
-                    "Refusing to publish ingested action {}: staged CAS blob {} missing or torn on disk",
-                    action_key,
-                    hash
-                );
+            if !matches!(probe_blob_digest(&self.blob_path(hash), hash, (*size).max(0) as u64), BlobDisk::Intact) {
+                self.rollback_cas_journal(false);
+                anyhow::bail!("Refusing to publish ingested action {action_key}: staged CAS blob {hash} missing or torn on disk");
             }
         }
         for o in outputs {
-            if !matches!(
-                probe_blob_digest(&self.blob_path(&o.blob_hash), &o.blob_hash, o.size_bytes),
-                BlobDisk::Intact
-            ) {
-                anyhow::bail!(
-                    "Refusing to publish ingested action {}: CAS blob {} ({}) missing or torn on disk",
-                    action_key,
-                    o.blob_hash,
-                    o.rel_path
-                );
+            if !matches!(probe_blob_digest(&self.blob_path(&o.blob_hash), &o.blob_hash, o.size_bytes), BlobDisk::Intact) {
+                self.rollback_cas_journal(false);
+                anyhow::bail!("Refusing to publish ingested action {action_key}: CAS blob {} ({}) missing or torn on disk", o.blob_hash, o.rel_path);
             }
         }
         let mut manifest_hasher = blake3::Hasher::new();
@@ -3821,191 +3841,158 @@ impl TurboStore {
         // including refusal and rollback, and restore lowered settings on all
         // unchecked exits before returning to the caller.
         let _pragma_guard = if checked {
-            ensure_checked_integrity_pragmas(&self.conn)?;
+            ensure_checked_integrity_pragmas(&self.conn).inspect_err(|_| self.rollback_cas_journal(false))?;
             None
         } else {
             Some(lower_bulk_integrity_pragmas(&self.conn))
         };
-        let tx = write_tx(&self.conn)?;
+        let tx = write_tx(&self.conn).inspect_err(|_| self.rollback_cas_journal(false))?;
         // BEGIN IMMEDIATE stabilizes the provenance rows. Exclude cooperating
         // physical replacements through COMMIT as well. Neither lock alone
         // suffices: a writer may have swapped identical bytes before its SQL.
-        let fence = if checked {
-            let root = open_dir_fd(&self.root, false)?;
-            drop(child_directory(&root, std::ffi::OsStr::new("blobs"), false)?);
-            retry_cas_flock(true, || try_flock_fd(&root, true))
-                .context("CAS replacement active at CI commit")?;
-            for (hash, _, _, inode) in reg_blobs {
-                let (_, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
-                anyhow::ensure!(meta.ino() as i64 == *inode,
-                    "Native CI registration changed before commit: {hash}");
+        let (mut fence, mut unchecked_stripes, mut act_updated, mut linked) = (None, None, 0usize, 0usize);
+        let body = (|| -> Result<()> {
+            if checked {
+                let root = open_dir_fd(&self.root, false)?;
+                drop(child_directory(&root, std::ffi::OsStr::new("blobs"), false)?);
+                retry_cas_flock(true, || try_flock_fd(&root, true))
+                    .context("CAS replacement active at CI commit")?;
+                fence = Some(root);
+                for (hash, _, _, inode) in reg_blobs {
+                    let (_, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
+                    anyhow::ensure!(meta.ino() as i64 == *inode,
+                        "Native CI registration changed before commit: {hash}");
+                }
+            } else {
+                let j_hashes: Vec<String> = self.cas_rollback_journal.borrow().iter().map(|e| match e {
+                    CasRollbackEntry::UnlinkCreated { hash, .. } | CasRollbackEntry::RestoreDisplaced { hash, .. } => hash.clone(),
+                }).collect();
+                unchecked_stripes = self.lock_cas_stripes_for_hashes(
+                    reg_blobs.iter().map(|b| b.0.as_str()).chain(j_hashes.iter().map(String::as_str)),
+                )?;
             }
-            Some(root)
-        } else {
-            None
-        };
 
-        tx.execute(
-            "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
-            [],
-        )?;
-        let fencing_token: i64 = tx.query_row(
-            "SELECT val FROM meta_counters WHERE name = 'fencing_seq'",
-            [],
-            |r| r.get(0),
-        )?;
+            tx.execute("UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'", [])?;
+            let fencing_token: i64 = tx.query_row("SELECT val FROM meta_counters WHERE name = 'fencing_seq'", [], |r| r.get(0))?;
 
-        if !reg_blobs.is_empty() {
-            let mut ins_blob = tx.prepare_cached(
-                "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
-                 ON CONFLICT(blob_hash) DO UPDATE SET
-                    inode = CASE WHEN excluded.trust_domain = 'trusted'
-                                 THEN excluded.inode ELSE blobs.inode END,
-                    last_accessed = excluded.last_accessed,
-                    size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
-                    pin_level = MAX(blobs.pin_level, excluded.pin_level),
-                    trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END",
-            )?;
-            for (hash, bkind, size, inode) in reg_blobs {
-                ins_blob.execute(params![
-                    hash,
-                    bkind,
-                    size,
-                    inode,
-                    now,
-                    pin_level,
-                    trust_domain
-                ])?;
-            }
-        }
-
-        // References are deliberately omitted from new inode registrations.
-        // Refresh their pin and access metadata within the same transaction.
-        if checked {
-            let mut accounted: std::collections::HashSet<&str> =
-                reg_blobs.iter().map(|b| b.0.as_str()).collect();
-            for out in outputs {
-                if accounted.insert(&out.blob_hash) {
-                    // Recheck the trusted join, matching open inode, pin,
-                    // immutable mode, raw bytes and durability inside the fence.
-                    anyhow::ensure!(matches!(
-                        self.inspect_native_peer(&out.blob_hash, &out.kind, &out.rel_path, out.size_bytes)?,
-                        NativePeer::Eligible
-                    ), "Native CI reference changed before commit: {}", out.blob_hash);
-                    let count = tx.execute(
-                        "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
-                         WHERE blob_hash=?3 AND trust_domain='trusted' AND kind=?4
-                           AND size_bytes=?5 AND pin_level >= 1",
-                        params![pin_level, now, out.blob_hash, out.kind, out.size_bytes],
-                    )?;
-                    anyhow::ensure!(count == 1, "Native CI reference disappeared");
+            if !reg_blobs.is_empty() {
+                let mut ins_blob = tx.prepare_cached(
+                    "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
+                     ON CONFLICT(blob_hash) DO UPDATE SET
+                        inode = CASE WHEN excluded.trust_domain = 'trusted'
+                                     THEN excluded.inode ELSE blobs.inode END,
+                        last_accessed = excluded.last_accessed,
+                        size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
+                        pin_level = MAX(blobs.pin_level, excluded.pin_level),
+                        trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END",
+                )?;
+                for (hash, bkind, size, inode) in reg_blobs {
+                    ins_blob.execute(params![hash, bkind, size, inode, now, pin_level, trust_domain])?;
                 }
             }
-        }
 
-        let act_updated = tx.execute(
-            "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
-                                  output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
-             VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
-             ON CONFLICT(action_key) DO UPDATE SET
-                status = 'completed',
-                fencing_token = excluded.fencing_token,
-                output_manifest_hash = excluded.output_manifest_hash,
-                duration_ms = excluded.duration_ms,
-                trust_domain = excluded.trust_domain,
-                updated_at = excluded.updated_at,
-                hit_count = actions.hit_count + excluded.hit_count
-             WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
-            params![
-                action_key,
-                toolchain,
-                kind,
-                fencing_token,
-                manifest_hash,
-                duration_ms,
-                trust_domain,
-                now,
-                waiters
-            ],
-        )?;
+            if checked {
+                let mut accounted: std::collections::HashSet<&str> = reg_blobs.iter().map(|b| b.0.as_str()).collect();
+                for out in outputs {
+                    if accounted.insert(&out.blob_hash) {
+                        anyhow::ensure!(matches!(
+                            self.inspect_native_peer(&out.blob_hash, &out.kind, &out.rel_path, out.size_bytes)?,
+                            NativePeer::Eligible
+                        ), "Native CI reference changed before commit: {}", out.blob_hash);
+                        let count = tx.execute(
+                            "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
+                             WHERE blob_hash=?3 AND trust_domain='trusted' AND kind=?4
+                               AND size_bytes=?5 AND pin_level >= 1",
+                            params![pin_level, now, out.blob_hash, out.kind, out.size_bytes],
+                        )?;
+                        anyhow::ensure!(count == 1, "Native CI reference disappeared");
+                    }
+                }
+            }
 
-        if act_updated > 0 {
-            tx.execute(
-                "DELETE FROM action_outputs WHERE action_key = ?1",
-                params![action_key],
+            act_updated = tx.execute(
+                "INSERT INTO actions (action_key, toolchain_githash, kind, status, fencing_token,
+                                      output_manifest_hash, duration_ms, peak_pss_bytes, heartbeats, trust_domain, updated_at, hit_count)
+                 VALUES (?1, ?2, ?3, 'completed', ?4, ?5, ?6, 0, 0, ?7, ?8, ?9)
+                 ON CONFLICT(action_key) DO UPDATE SET
+                    status = 'completed', fencing_token = excluded.fencing_token,
+                    output_manifest_hash = excluded.output_manifest_hash, duration_ms = excluded.duration_ms,
+                    trust_domain = excluded.trust_domain, updated_at = excluded.updated_at,
+                    hit_count = actions.hit_count + excluded.hit_count
+                 WHERE actions.trust_domain != 'trusted' OR excluded.trust_domain = 'trusted'",
+                params![action_key, toolchain, kind, fencing_token, manifest_hash, duration_ms, trust_domain, now, waiters],
             )?;
+
+            if act_updated > 0 {
+                tx.execute("DELETE FROM action_outputs WHERE action_key = ?1", params![action_key])?;
+                let mut ins_out = tx.prepare_cached("INSERT INTO action_outputs (action_key, rel_path, blob_hash) VALUES (?1, ?2, ?3)")?;
+                for o in outputs { ins_out.execute(params![action_key, o.rel_path, o.blob_hash])?; }
+            }
+
+            if waiters > 0 {
+                tx.execute("UPDATE meta_counters SET val = val + ?1 WHERE name = 'coalesced_waits'", params![waiters])?;
+            }
+
+            record_worktree_outputs_and_supersede(&tx, &wt_id, &root_str, project_name, now, outputs)?;
+
             {
-                let mut ins_out = tx.prepare_cached(
-                    "INSERT INTO action_outputs (action_key, rel_path, blob_hash) VALUES (?1, ?2, ?3)",
+                let mut ins_inst = tx.prepare_cached(
+                    "INSERT INTO worktree_installations (worktree_id, rel_path, blob_hash, link_mode)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(worktree_id, rel_path) DO UPDATE SET
+                        blob_hash = excluded.blob_hash, link_mode = excluded.link_mode",
                 )?;
-                for o in outputs {
-                    ins_out.execute(params![action_key, o.rel_path, o.blob_hash])?;
+                for out in outputs {
+                    if !out.rel_path.starts_with("thm:") {
+                        let rp = Path::new(&out.rel_path);
+                        let is_exe = matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib") || is_lake_build_bin_executable_path(rp);
+                        let link_mode = if is_detached_worktree_rel_path(rp, is_exe) { "copy" } else { "hardlink" };
+                        ins_inst.execute(params![wt_id, out.rel_path, out.blob_hash, link_mode])?;
+                        linked += 1;
+                    }
                 }
             }
-        }
 
-        if waiters > 0 {
-            tx.execute(
-                "UPDATE meta_counters SET val = val + ?1 WHERE name = 'coalesced_waits'",
-                params![waiters],
-            )?;
-        }
-
-        record_worktree_outputs_and_supersede(&tx, &wt_id, &root_str, project_name, now, outputs)?;
-
-        let mut linked = 0usize;
-        {
-            let mut ins_inst = tx.prepare_cached(
-                "INSERT INTO worktree_installations (worktree_id, rel_path, blob_hash, link_mode)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(worktree_id, rel_path) DO UPDATE SET
-                    blob_hash = excluded.blob_hash, link_mode = excluded.link_mode",
-            )?;
-            for out in outputs {
-                if !out.rel_path.starts_with("thm:") {
-                    let rp = Path::new(&out.rel_path);
-                    let is_exe = matches!(out.kind.as_str(), "exe" | "exe_bin" | "dynlib") || is_lake_build_bin_executable_path(rp);
-                    let link_mode = if is_detached_worktree_rel_path(rp, is_exe) { "copy" } else { "hardlink" };
-                    ins_inst.execute(params![wt_id, out.rel_path, out.blob_hash, link_mode])?;
-                    linked += 1;
+            if let Some((env_key, env_map)) = lake_env {
+                if !env_map.is_empty() {
+                    let env_json = serde_json::to_string(env_map)?;
+                    tx.execute(
+                        "INSERT INTO lake_env_cache (project_key, env_json, updated_at) VALUES (?1, ?2, ?3)
+                         ON CONFLICT(project_key) DO UPDATE SET env_json = excluded.env_json, updated_at = excluded.updated_at",
+                        params![env_key, env_json, now],
+                    )?;
                 }
             }
-        }
 
-        if let Some((env_key, env_map)) = lake_env {
-            if !env_map.is_empty() {
-                let env_json = serde_json::to_string(env_map)?;
+            if let Some((checker_name, checker_version, axioms, signature)) = attestation {
+                let axioms_json = serde_json::to_string(axioms)?;
                 tx.execute(
-                    "INSERT INTO lake_env_cache (project_key, env_json, updated_at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(project_key) DO UPDATE SET env_json = excluded.env_json, updated_at = excluded.updated_at",
-                    params![env_key, env_json, now],
+                    "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(action_key, checker_name) DO UPDATE SET
+                        checker_version = excluded.checker_version, axioms_json = excluded.axioms_json,
+                        signature = excluded.signature, verified_at = excluded.verified_at",
+                    params![action_key, checker_name, checker_version, axioms_json, signature, now],
                 )?;
             }
-        }
 
-        if let Some((checker_name, checker_version, axioms, signature)) = attestation {
-            let axioms_json = serde_json::to_string(axioms)?;
-            tx.execute(
-                "INSERT INTO attestations (action_key, checker_name, checker_version, axioms_json, signature, verified_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(action_key, checker_name) DO UPDATE SET
-                    checker_version = excluded.checker_version, axioms_json = excluded.axioms_json,
-                    signature = excluded.signature, verified_at = excluded.verified_at",
-                params![action_key, checker_name, checker_version, axioms_json, signature, now],
-            )?;
+            #[cfg(test)]
+            if checked {
+                BEFORE_CI_COMMIT.with(|hook| { if let Some(run) = hook.take() { run(); } });
+            }
+            Ok(())
+        })();
+        let fenced = fence.is_some() || unchecked_stripes.is_some();
+        let commit_res = match body {
+            Ok(()) => tx.commit().map_err(anyhow::Error::from),
+            Err(e) => { drop(tx); Err(e) }
+        };
+        match &commit_res {
+            Ok(()) => self.commit_cas_journal(),
+            Err(_) => self.rollback_cas_journal(fenced),
         }
-
-        #[cfg(test)]
-        if checked {
-            BEFORE_CI_COMMIT.with(|hook| {
-                if let Some(run) = hook.take() {
-                    run();
-                }
-            });
-        }
-        let commit_res = tx.commit();
-        drop(fence);
+        drop((fence, unchecked_stripes));
         drop(_pragma_guard);
         let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
         commit_res?;
@@ -4321,14 +4308,14 @@ impl TurboStore {
         blob_hash: &str,
         promote_for_hardlink: bool,
     ) -> Result<PathBuf> {
+        let _pub_guard = acquire_cas_publication_guard(&self.root)?;
         let src = self.blob_path(blob_hash);
         let mut f = match open_store_regular_nofollow(&self.root, &src) {
             Ok((file, _)) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && canonical_digest(blob_hash) => {
                 let raw = crate::pack::recover_packed_blob(self, blob_hash)
                     .with_context(|| format!("CAS blob {blob_hash} is missing"))?;
-                let _guard = acquire_cas_publication_guard(&self.root)?;
-                write_blob_atomic(&self.root, &src, blob_hash, &raw, false)?;
+                self.swap_cas_blob_and_sync_ledger(&src, blob_hash, &raw, false, false, true, None)?;
                 return Ok(src);
             }
             Err(e) => {
@@ -4342,7 +4329,6 @@ impl TurboStore {
         };
         let mut magic = [0u8; 4];
         if f.read_exact(&mut magic).is_ok() && &magic == b"TLZ1" {
-            let _pub_guard = acquire_cas_publication_guard(&self.root)?;
             // Read and pin the inode we sniffed until any self-heal unlink completes so its
             // inode number cannot be recycled underneath the identity recheck.
             let opened_meta = f.metadata()?;
@@ -4358,7 +4344,7 @@ impl TurboStore {
                 // A truncated or corrupt cold body passes the header-only probe; drop it so it
                 // self-heals when no shard/root LOCK_EX commit is active and no concurrent
                 // promotion has replaced it.
-                match cas_swap_locks_mode(&src, false) {
+                match cas_exclusive_locks_budget(&src, std::time::Duration::ZERO) {
                     Ok(_locks) => {
                         if stat_store_nofollow(&self.root, &src).is_ok_and(|(mode, _, key)| {
                             (mode & libc::S_IFMT) == libc::S_IFREG && key == (opened_dev, opened_ino)
@@ -4375,46 +4361,19 @@ impl TurboStore {
                 anyhow::bail!("Failed to decompress or verify TLZ1 blob {}", blob_hash);
             };
             drop(f);
-            #[cfg(unix)]
-            let old_key = stat_store_nofollow(&self.root, &src)
-                .ok()
-                .filter(|&(mode, _, _)| (mode & libc::S_IFMT) == libc::S_IFREG)
-                .map(|(_, _, key)| key);
-            write_blob_atomic(&self.root, &src, blob_hash, &raw, true)?;
-            #[cfg(unix)]
-            if let Some((dev, ino)) = old_key {
-                if stat_store_nofollow(&self.root, &src)
-                    .ok()
-                    .is_none_or(|(_, _, key)| key != (dev, ino))
-                {
-                    unseal_cas_inode(dev, ino);
-                }
-            }
-            if let Ok((_, meta)) = open_store_regular_nofollow(&self.root, &src) {
-                let _ = self.conn.execute(
-                    "UPDATE blobs SET inode = ?1, last_accessed = ?2 WHERE blob_hash = ?3",
-                    params![meta.ino() as i64, now_unix(), blob_hash],
-                );
-            }
+            self.swap_cas_blob_and_sync_ledger(&src, blob_hash, &raw, false, true, true, None)?;
         } else if promote_for_hardlink {
             #[cfg(unix)]
             if let Ok(meta) = f.metadata() {
                 if !is_exclusively_created_immutable_cas_inode(&meta, blob_hash) {
                     use std::io::Seek;
-                    let _pub_guard = acquire_cas_publication_guard(&self.root)?;
                     if f.seek(std::io::SeekFrom::Start(0)).is_ok() {
                         let mut raw = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
                         if f.read_to_end(&mut raw).is_ok()
                             && blake3::hash(&raw).to_hex().as_str() == blob_hash
                         {
                             drop(f);
-                            write_blob_atomic(&self.root, &src, blob_hash, &raw, true)?;
-                            if let Ok((_, new_meta)) = open_store_regular_nofollow(&self.root, &src) {
-                                let _ = self.conn.execute(
-                                    "UPDATE blobs SET inode = ?1, last_accessed = ?2 WHERE blob_hash = ?3",
-                                    params![new_meta.ino() as i64, now_unix(), blob_hash],
-                                );
-                            }
+                            self.swap_cas_blob_and_sync_ledger(&src, blob_hash, &raw, false, true, true, None)?;
                         }
                     }
                 }
@@ -5212,21 +5171,17 @@ impl TurboStore {
             }
             let compressed = compress_tlz1(&raw_bytes);
             if compressed.len() < (raw_bytes.len() * 9) / 10 {
-                #[cfg(unix)]
-                let old_key = (meta.dev(), meta.ino());
-                if write_blob_bytes_checked(&self.root, &p, &bh, &compressed, true).is_ok() {
-                    #[cfg(unix)]
-                    if stat_store_nofollow(&self.root, &p)
-                        .ok()
-                        .is_none_or(|(_, _, key)| key != old_key)
-                    {
-                        unseal_cas_inode(old_key.0, old_key.1);
-                    }
+                let swap_res = self.swap_cas_blob_and_sync_ledger(
+                    &p, &bh, &compressed, true, true, false, Some((meta.dev(), meta.ino())),
+                );
+                Self::unlock_singleflights(guards);
+                if swap_res? {
                     compressed_blobs += 1;
                     let saved = (raw_bytes.len() - compressed.len()) as u64;
                     freed_bytes += saved;
                     current_reclaimable = current_reclaimable.saturating_sub(saved);
                 }
+                continue;
             }
             Self::unlock_singleflights(guards);
         }
@@ -5862,7 +5817,17 @@ fn ensure_checked_integrity_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn verify_open_cas_blob(mut file: File, hash: &str, expected_len: u64) -> Result<bool> {
+const BLOBS_SYNC_UPSERT_SQL: &str =
+    "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
+     ON CONFLICT(blob_hash) DO UPDATE SET
+        inode = excluded.inode,
+        last_accessed = excluded.last_accessed,
+        size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
+        pin_level = MAX(blobs.pin_level, excluded.pin_level),
+        trust_domain = CASE WHEN blobs.trust_domain = 'trusted' THEN 'trusted' ELSE excluded.trust_domain END";
+
+fn verify_open_cas_blob_ref(file: &mut File, hash: &str, expected_len: u64) -> Result<bool> {
     let mut buf = Vec::with_capacity(expected_len.min(64 * 1024 * 1024) as usize);
     file.read_to_end(&mut buf)?;
     if buf.len() as u64 == expected_len && blake3::hash(&buf).to_hex().as_str() == hash {
@@ -5871,11 +5836,175 @@ fn verify_open_cas_blob(mut file: File, hash: &str, expected_len: u64) -> Result
     if buf.len() >= 12
         && &buf[..4] == b"TLZ1"
         && u64::from_le_bytes(buf[4..12].try_into().unwrap()) == expected_len
-        && decompress_tlz1(&buf).is_some_and(|raw| blake3::hash(&raw).to_hex().as_str() == hash)
+        && decompress_tlz1(&buf)
+            .is_some_and(|raw| raw.len() as u64 == expected_len && blake3::hash(&raw).to_hex().as_str() == hash)
     {
         return Ok(true);
     }
     Ok(false)
+}
+
+fn verify_open_cas_blob(mut file: File, hash: &str, expected_len: u64) -> Result<bool> {
+    verify_open_cas_blob_ref(&mut file, hash, expected_len)
+}
+
+fn rollback_cas_entries_at(root: &Path, conn: Option<&Connection>, entries: Vec<CasRollbackEntry>, already_fenced: bool) {
+    if entries.is_empty() { return; }
+    if let Some(c) = conn { if !c.is_autocommit() { let _ = c.execute_batch("ROLLBACK;"); } }
+    let (no_conn, mut sync_staging) = (conn.is_none(), false);
+    for entry in entries.into_iter().rev() {
+        let (hash, dest, created_key) = match &entry {
+            CasRollbackEntry::UnlinkCreated { hash, dest, created_key }
+            | CasRollbackEntry::RestoreDisplaced { hash, dest, created_key, .. } => (hash.as_str(), dest.as_path(), *created_key),
+        };
+        let _locks = if already_fenced { None } else {
+            match cas_exclusive_locks_budget(dest, CAS_ROLLBACK_LOCK_BUDGET) {
+                Ok(l) => l,
+                Err(_) => {
+                    unseal_cas_inode(created_key.0, created_key.1);
+                    if let CasRollbackEntry::RestoreDisplaced { old_key, .. } = &entry { unseal_cas_inode(old_key.0, old_key.1); }
+                    continue;
+                }
+            }
+        };
+        let referenced = conn.map_or(true, |c| {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_hash=?1 AND inode=?2)", params![hash, created_key.1 as i64], |r| r.get::<_, bool>(0)).unwrap_or(true)
+        });
+        let unseal_created = || {
+            if !referenced || no_conn { unseal_cas_inode(created_key.0, created_key.1); }
+            else { unseal_uncommitted_cas_inode(created_key.0, created_key.1); }
+        };
+        match entry {
+            CasRollbackEntry::UnlinkCreated { dest, created_key, .. } => {
+                if !referenced && stat_store_nofollow(root, &dest).is_ok_and(|(m, nl, k)| (m & libc::S_IFMT) == libc::S_IFREG && nl == 1 && k == created_key) {
+                    let _ = unlink_store_nofollow(root, &dest);
+                    if let Some(p) = dest.parent() { let _ = sync_store_dir(root, p); }
+                }
+                unseal_created();
+            }
+            CasRollbackEntry::RestoreDisplaced { dest, created_key, old_key, rb_path, .. } => {
+                let cur = stat_store_nofollow(root, &dest);
+                let can_restore = !referenced && match &cur {
+                    Ok((m, _, k)) => (m & libc::S_IFMT) == libc::S_IFREG && *k == created_key,
+                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                };
+                let rb_ok = stat_store_nofollow(root, &rb_path).is_ok_and(|(m, _, k)| (m & libc::S_IFMT) == libc::S_IFREG && k == old_key);
+                if can_restore && rb_ok {
+                    if rename_anchored(Some(root), &rb_path, &dest).is_ok() {
+                        if created_key != old_key { unseal_cas_inode(created_key.0, created_key.1); }
+                        if let Some(p) = dest.parent() { let _ = sync_store_dir(root, p); }
+                        sync_staging = true;
+                    } else {
+                        if created_key != old_key { unseal_cas_inode(created_key.0, created_key.1); }
+                        unseal_cas_inode(old_key.0, old_key.1);
+                    }
+                } else {
+                    let _ = unlink_store_nofollow(root, &rb_path);
+                    if created_key != old_key { unseal_created(); }
+                    if !no_conn && cur.ok().is_none_or(|(_, _, k)| k != old_key) { unseal_cas_inode(old_key.0, old_key.1); }
+                    sync_staging = true;
+                }
+            }
+        }
+    }
+    if sync_staging { let _ = sync_store_subdir(root, "staging"); }
+}
+
+fn validate_cas_digest_gate(hash: &str) -> Result<()> {
+    let has_traversal = hash.contains('/') || hash.contains('\\') || hash.contains("..");
+    let tag = hash.get(0..16).and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(1).max(1);
+    anyhow::ensure!(crate::c_abi::verify_cas_digest(tag, tag, has_traversal), "CAS digest failed LeanSys C-ABI path safety gate: {}", hash);
+    Ok(())
+}
+
+fn backup_displaced_cas_blob(store_root: &Path, dest: &Path, hash: &str) -> std::io::Result<Option<((u64, u64), PathBuf)>> {
+    let (stage_dir, _sfd, stem) = (store_root.join("staging"), open_store_subdir_fd(store_root, "staging", true)?, format!(".rb_{hash}"));
+    for _ in 0..16 {
+        let old_key = match stat_store_nofollow(store_root, dest) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+            Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => return Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+            Ok((_, _, k)) => k,
+        };
+        let rb_path = reserve_unique_staging_path(Some(store_root), &stage_dir, &stem)?;
+        match link_anchored_regular_nofollow(Some(store_root), Some(store_root), dest, &rb_path) {
+            Ok(()) => {
+                if stat_store_nofollow(store_root, &rb_path).is_ok_and(|(_, _, k)| k == old_key)
+                    && stat_store_nofollow(store_root, dest).is_ok_and(|(_, _, k)| k == old_key)
+                { return Ok(Some((old_key, rb_path))); }
+                let _ = unlink_store_nofollow(store_root, &rb_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate rollback backup hardlink"))
+}
+
+struct PrivateStagedCasBlob { store_root: PathBuf, staging_path: PathBuf, key: (u64, u64), created_dirs: Vec<PathBuf>, published: bool }
+impl Drop for PrivateStagedCasBlob {
+    fn drop(&mut self) {
+        let _ = unlink_store_nofollow(&self.store_root, &self.staging_path);
+        if !self.published { unseal_cas_inode(self.key.0, self.key.1); }
+    }
+}
+
+impl PrivateStagedCasBlob {
+    fn create(store_root: &Path, dest: &Path, hash: &str, bytes: &[u8], allow_tlz1: bool) -> Result<Self> {
+        if allow_tlz1 { verify_blob_payload_matches_hash(hash, bytes)?; }
+        else if blake3::hash(bytes).to_hex().as_str() != hash {
+            anyhow::bail!("Refusing to publish CAS blob {hash}: raw payload digest does not match supplied hash");
+        }
+        let staging_dir = store_root.join("staging");
+        let staging_dirs = ensure_dir_tracking(&staging_dir, store_root)?;
+        let mut created_dirs = match dest.parent() { Some(p) => ensure_dir_tracking(p, store_root)?, None => Vec::new() };
+        created_dirs.extend(staging_dirs);
+        let (mut f, staging_path) = open_unique_staging_file_anchored(Some(store_root), &staging_dir, hash, 0o600)?;
+        let mut out = Self { store_root: store_root.to_path_buf(), staging_path, key: (0, 0), created_dirs, published: false };
+        f.write_all(bytes)?;
+        out.key = seal_exclusively_created_cas_inode_mode(Some(store_root), &f, &out.staging_path, 0o444, hash, false)?;
+        durability_barrier(&f)?;
+        Ok(out)
+    }
+
+    fn install_onto(mut self, dest: &Path, hash: &str, force_replace: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+        let mut finish_link = |s: &mut Self| {
+            update_sealed_cas_anchor(s.key, Some(&s.staging_path), dest);
+            let _ = unlink_store_nofollow(&s.store_root, &s.staging_path);
+            s.published = true;
+            rb_out.push(CasRollbackEntry::UnlinkCreated { hash: hash.to_string(), dest: dest.to_path_buf(), created_key: s.key });
+        };
+        let mut linked = false;
+        if !force_replace {
+            match link_anchored_regular_nofollow(Some(&self.store_root), Some(&self.store_root), &self.staging_path, dest) {
+                Ok(()) => { finish_link(&mut self); linked = true; }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !linked {
+            match backup_displaced_cas_blob(&self.store_root, dest, hash)? {
+                Some((old_key, rb_path)) => {
+                    if let Err(e) = rename_anchored(Some(&self.store_root), &self.staging_path, dest) {
+                        let _ = unlink_store_nofollow(&self.store_root, &rb_path);
+                        return Err(e.into());
+                    }
+                    update_sealed_cas_anchor(self.key, Some(&self.staging_path), dest);
+                    self.published = true;
+                    rb_out.push(CasRollbackEntry::RestoreDisplaced { hash: hash.to_string(), dest: dest.to_path_buf(), created_key: self.key, old_key, rb_path });
+                }
+                None => {
+                    link_anchored_regular_nofollow(Some(&self.store_root), Some(&self.store_root), &self.staging_path, dest)?;
+                    finish_link(&mut self);
+                }
+            }
+        }
+        let (_, dm) = open_store_regular_nofollow(&self.store_root, dest)?;
+        anyhow::ensure!((dm.dev(), dm.ino()) == self.key, "Lost CAS publication ownership");
+        sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs)?;
+        Ok(self.key.1 as i64)
+    }
 }
 
 #[cfg(test)]
@@ -5887,7 +6016,9 @@ thread_local! {
 
 const CAS_LOCK_STRIPES: u8 = 16;
 const CAS_LOCK_BACKOFF_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+const CAS_ROLLBACK_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 struct CasSwapLocks { _shard: File, _stripe: File, _root: File }
+struct CasBatchStripeLocks { _stripes: Vec<File>, _root: File }
 
 fn parse_cas_shard_prefix(name: &std::ffi::OsStr) -> std::io::Result<u8> {
     let s = name.to_str().filter(|s| s.len() == 2 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
@@ -5914,13 +6045,13 @@ fn unlock_flock_fd(file: &File) {
     unsafe { let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN); }
 }
 
-fn retry_cas_flock<F: FnMut() -> std::io::Result<()>>(wait: bool, mut try_acquire: F) -> std::io::Result<()> {
+fn retry_cas_flock_budget<F: FnMut() -> std::io::Result<()>>(budget: std::time::Duration, mut try_acquire: F) -> std::io::Result<()> {
     let (start, mut delay) = (std::time::Instant::now(), std::time::Duration::from_micros(250));
     loop {
         match try_acquire() {
             Ok(()) => return Ok(()),
-            Err(e) if wait && e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < CAS_LOCK_BACKOFF_BUDGET => {
-                let rem = CAS_LOCK_BACKOFF_BUDGET.saturating_sub(start.elapsed());
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < budget => {
+                let rem = budget.saturating_sub(start.elapsed());
                 if rem.is_zero() { return Err(e); }
                 std::thread::sleep(delay.min(rem));
                 delay = (delay * 2).min(std::time::Duration::from_millis(4));
@@ -5930,7 +6061,11 @@ fn retry_cas_flock<F: FnMut() -> std::io::Result<()>>(wait: bool, mut try_acquir
     }
 }
 
-fn cas_swap_locks_mode(dst: &Path, wait: bool) -> std::io::Result<Option<CasSwapLocks>> {
+fn retry_cas_flock<F: FnMut() -> std::io::Result<()>>(wait: bool, try_acquire: F) -> std::io::Result<()> {
+    retry_cas_flock_budget(if wait { CAS_LOCK_BACKOFF_BUDGET } else { std::time::Duration::ZERO }, try_acquire)
+}
+
+fn cas_swap_locks_inner(dst: &Path, exclusive: bool, budget: std::time::Duration) -> std::io::Result<Option<CasSwapLocks>> {
     let Some(shard_dir) = dst.parent() else { return Ok(None) };
     let Some(blobs_dir) = shard_dir.parent().filter(|p| p.file_name() == Some(std::ffi::OsStr::new("blobs"))) else { return Ok(None) };
     let shard_name = shard_dir.file_name().ok_or_else(|| std::io::Error::other("missing CAS shard"))?;
@@ -5939,16 +6074,22 @@ fn cas_swap_locks_mode(dst: &Path, wait: bool) -> std::io::Result<Option<CasSwap
     let root = open_dir_fd(store_root, false)?;
     let shard = child_directory(&child_directory(&root, std::ffi::OsStr::new("blobs"), false)?, shard_name, false)?;
     let stripe_fd = open_file_in_dir_nofollow(&child_directory(&root, std::ffi::OsStr::new("locks"), true)?, &format!("cas_stripe_{stripe:02x}.lock"), true, true)?;
-    retry_cas_flock(wait, || {
+    retry_cas_flock_budget(budget, || {
         try_flock_fd(&root, false)?;
-        if let Err(e) = try_flock_fd(&stripe_fd, false) { unlock_flock_fd(&root); return Err(e); }
-        if let Err(e) = try_flock_fd(&shard, false) { unlock_flock_fd(&stripe_fd); unlock_flock_fd(&root); return Err(e); }
+        if let Err(e) = try_flock_fd(&stripe_fd, exclusive) { unlock_flock_fd(&root); return Err(e); }
+        if let Err(e) = try_flock_fd(&shard, exclusive) { unlock_flock_fd(&stripe_fd); unlock_flock_fd(&root); return Err(e); }
         Ok(())
     })?;
     Ok(Some(CasSwapLocks { _shard: shard, _stripe: stripe_fd, _root: root }))
 }
 
+fn cas_swap_locks_mode(dst: &Path, wait: bool) -> std::io::Result<Option<CasSwapLocks>> {
+    cas_swap_locks_inner(dst, false, if wait { CAS_LOCK_BACKOFF_BUDGET } else { std::time::Duration::ZERO })
+}
+
 fn cas_swap_locks(dst: &Path) -> std::io::Result<Option<CasSwapLocks>> { cas_swap_locks_mode(dst, true) }
+fn cas_exclusive_locks_budget(dst: &Path, budget: std::time::Duration) -> std::io::Result<Option<CasSwapLocks>> { cas_swap_locks_inner(dst, true, budget) }
+fn cas_exclusive_locks(dst: &Path) -> std::io::Result<Option<CasSwapLocks>> { cas_exclusive_locks_budget(dst, CAS_LOCK_BACKOFF_BUDGET) }
 
 fn rename_anchored(store_anchor: Option<&Path>, src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
@@ -6157,10 +6298,14 @@ impl PreparedNativeBatch {
         _guard: &File,
         registrations: &mut Vec<(String, String, i64, i64)>,
     ) -> Result<()> {
+        store.rollback_cas_journal(false);
+        let orig_reg_len = registrations.len();
         let Self { entries, backup } = self;
         let mut dirs = std::collections::BTreeSet::new();
         let result = (|| -> Result<()> {
             let mut work = Vec::new();
+            let mut batch_published: std::collections::HashMap<String, (u64, u64)> =
+                std::collections::HashMap::new();
             // Fail on ambiguous kinds, missing peers and changed snapshots
             // before linking any full-action outputs.
             for (entry, source) in entries {
@@ -6182,6 +6327,11 @@ impl PreparedNativeBatch {
             for (entry, source, observed) in work {
                 let hash = &entry.blob_hash;
                 let dest = store.blob_path(hash);
+                if let Some(&prev_key) = batch_published.get(hash) {
+                    let (_, m) = open_store_regular_nofollow(&store.root, &dest)?;
+                    anyhow::ensure!((m.dev(), m.ino()) == prev_key, "Lost native publication ownership");
+                    continue;
+                }
                 let parent = dest.parent().expect("blob shard");
                 dirs.insert(parent.to_owned());
                 dirs.extend(ensure_dir_tracking(parent, &store.root)?);
@@ -6206,8 +6356,14 @@ impl PreparedNativeBatch {
                     && current.nlink() == 1 && (current.dev(), current.ino()) == key,
                     "Lost private staging ownership");
                 verify_fd_digest(&mut pin, Some(hash), Some(entry.size_bytes))?;
+                let _locks = cas_exclusive_locks(&dest)?;
                 let links = match link_anchored_regular_nofollow(Some(&store.root), Some(&store.root), &staged.path, &dest) {
-                    Ok(()) => 2,
+                    Ok(()) => {
+                        store.cas_rollback_journal.borrow_mut().push(CasRollbackEntry::UnlinkCreated {
+                            hash: hash.clone(), dest: dest.clone(), created_key: key,
+                        });
+                        2
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                         match store.reference_checked_native_blob(
                             hash, &entry.kind, &entry.rel_path, entry.size_bytes, Some(&mut dirs),
@@ -6219,7 +6375,17 @@ impl PreparedNativeBatch {
                                 // ineligible file. Never seal or promote the peer.
                                 anyhow::ensure!(same_native_peer(&m, &open_store_regular_nofollow(&store.root, &dest)?.1),
                                     "Native destination changed before repair");
-                                rename_cas_output_anchored(Some(&store.root), &staged.path, &dest)?;
+                                let (old_key, rb_path) = backup_displaced_cas_blob(&store.root, &dest, hash)?
+                                    .context("Native destination disappeared before repair")?;
+                                anyhow::ensure!(old_key == (m.dev(), m.ino()), "Native destination changed before repair");
+                                if let Err(e) = rename_anchored(Some(&store.root), &staged.path, &dest) {
+                                    let _ = unlink_store_nofollow(&store.root, &rb_path);
+                                    return Err(e.into());
+                                }
+                                store.cas_rollback_journal.borrow_mut().push(CasRollbackEntry::RestoreDisplaced {
+                                    hash: hash.clone(), dest: dest.clone(), created_key: key, old_key, rb_path,
+                                });
+                                dirs.insert(store.root.join("staging"));
                                 1
                             }
                             _ => anyhow::bail!("Unverified concurrent CAS publication"),
@@ -6232,18 +6398,25 @@ impl PreparedNativeBatch {
                     && m.nlink() == links, "Lost native publication ownership");
                 verify_fd_digest(&mut linked, Some(hash), Some(entry.size_bytes))?;
                 drop(staged.slot.take());
-                register_sealed_cas_inode_at(pin, &m, hash, Some(&dest));
+                register_sealed_cas_inode_at(pin, &m, hash, Some(&dest), false);
+                batch_published.insert(hash.clone(), key);
                 let ino = m.ino() as i64;
                 registrations.push((hash.clone(), entry.kind, entry.size_bytes as i64, ino));
             }
             Ok(())
         })();
-        let mut dirs: Vec<_> = dirs.into_iter().collect();
-        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-        for dir in dirs {
-            sync_store_dir(&store.root, &dir)?;
+        let sync_res = (|| -> Result<()> {
+            let mut dirs: Vec<_> = dirs.into_iter().collect();
+            dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            for dir in dirs { sync_store_dir(&store.root, &dir)?; }
+            Ok(())
+        })();
+        if let Err(err) = result.and(sync_res) {
+            registrations.truncate(orig_reg_len);
+            store.rollback_cas_journal(false);
+            return Err(err);
         }
-        result
+        Ok(())
     }
 }
 
@@ -6933,7 +7106,8 @@ fn sweep_staging_dir_fd(st_fd: &File, is_store_owned: bool, max_reclaimable_byte
         let Some((name, leaf_c)) = fname.to_str().and_then(|s| c_store_leaf(s).ok().map(|c| (s, c))) else { continue };
         let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
         if unsafe { libc::fstatat(st_fd.as_raw_fd(), leaf_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 { continue; }
-        let (fmt, sz, age) = ((st.st_mode as libc::mode_t) & libc::S_IFMT, st.st_size.max(0) as u64, now.saturating_sub(st.st_mtime).max(0) as u64);
+        let ts = if name.starts_with(".rb_") { st.st_ctime.max(st.st_mtime) } else { st.st_mtime };
+        let (fmt, sz, age) = ((st.st_mode as libc::mode_t) & libc::S_IFMT, st.st_size.max(0) as u64, now.saturating_sub(ts).max(0) as u64);
         let old_enough = age >= 30 || (is_store_owned && max_reclaimable_bytes == 0);
         if name.ends_with(".lock") {
             if old_enough && fmt == libc::S_IFREG && try_flock_fd(st_fd, true).is_ok() {
@@ -6946,7 +7120,7 @@ fn sweep_staging_dir_fd(st_fd: &File, is_store_owned: bool, max_reclaimable_byte
             }
             continue;
         }
-        if (name.starts_with('.') && name.ends_with(".stgtmp") && age < 30) || !old_enough || name == "zygote_lru_registry.json"
+        if ((name.starts_with('.') && name.ends_with(".stgtmp") || name.starts_with(".rb_")) && age < 30) || !old_enough || name == "zygote_lru_registry.json"
             || ["git_head_tree_", "project_stat_splits_", "project_splits_", "lake_env_v1_", "zygote_daemon."].iter().any(|p| name.starts_with(p)) { continue; }
         let is_scratch_dir = fmt == libc::S_IFDIR && (name.starts_with("turbo_audited_") || name.starts_with("standalone_recheck_"));
         if (fmt == libc::S_IFREG || is_scratch_dir) && try_flock_fd(st_fd, true).is_ok() {
@@ -7010,6 +7184,7 @@ struct ExclusivelyCreatedCasEntry {
     expected_hash: String,
     order_seq: u64,
     anchors: Vec<PathBuf>,
+    committed: bool,
     #[cfg(target_os = "linux")]
     file_handle: Option<LinuxFileHandle>,
 }
@@ -7088,12 +7263,8 @@ fn open_pinned_readonly_cas_fd(store_anchor: Option<&Path>, f: &File, staging_pa
 }
 
 #[cfg(unix)]
-fn seal_exclusively_created_cas_inode(
-    store_anchor: Option<&Path>,
-    f: &File,
-    staging_path: &Path,
-    mode: u32,
-    expected_hash: &str,
+fn seal_exclusively_created_cas_inode_mode(
+    store_anchor: Option<&Path>, f: &File, staging_path: &Path, mode: u32, expected_hash: &str, committed: bool,
 ) -> std::io::Result<ExclusivelyCreatedCasKey> {
     let mut perms = f.metadata()?.permissions();
     perms.set_mode(mode);
@@ -7101,12 +7272,16 @@ fn seal_exclusively_created_cas_inode(
     let pinned_ro_fd = open_pinned_readonly_cas_fd(store_anchor, f, staging_path)?;
     let meta = pinned_ro_fd.metadata()?;
     if !meta.is_file() || (meta.permissions().mode() & 0o222) != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "sealed CAS staging inode remained writable or non-regular",
-        ));
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "sealed CAS staging inode remained writable or non-regular"));
     }
-    Ok(register_sealed_cas_inode_at(pinned_ro_fd, &meta, expected_hash, Some(staging_path)))
+    Ok(register_sealed_cas_inode_at(pinned_ro_fd, &meta, expected_hash, Some(staging_path), committed))
+}
+
+#[cfg(unix)]
+fn seal_exclusively_created_cas_inode(
+    store_anchor: Option<&Path>, f: &File, staging_path: &Path, mode: u32, expected_hash: &str,
+) -> std::io::Result<ExclusivelyCreatedCasKey> {
+    seal_exclusively_created_cas_inode_mode(store_anchor, f, staging_path, mode, expected_hash, true)
 }
 
 // Accept only an existing read-only pin obtained from our exclusive creation.
@@ -7116,6 +7291,7 @@ fn register_sealed_cas_inode_at(
     meta: &fs::Metadata,
     expected_hash: &str,
     anchor: Option<&Path>,
+    committed: bool,
 ) -> ExclusivelyCreatedCasKey {
     let key = (meta.dev(), meta.ino());
     #[cfg(target_os = "linux")]
@@ -7126,7 +7302,7 @@ fn register_sealed_cas_inode_at(
     {
         let mut guard = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
         let reg = &mut *guard;
-        let mut anchors = Vec::new();
+        let (mut anchors, mut was_committed) = (Vec::new(), false);
         if let Some(mut prev) = reg.entries.remove(&key) {
             if let Some(fd) = prev.pinned_ro_fd.take() {
                 reg.pinned_fds = reg.pinned_fds.saturating_sub(1);
@@ -7137,6 +7313,7 @@ fn register_sealed_cas_inode_at(
                 && prev.expected_hash == expected_hash
             {
                 anchors = prev.anchors;
+                was_committed = prev.committed;
             }
         }
         if let Some(a) = anchor_abs.filter(|a| !anchors.contains(a) && anchors.len() < 4) {
@@ -7176,12 +7353,28 @@ fn register_sealed_cas_inode_at(
         reg.entries.insert(key, ExclusivelyCreatedCasEntry {
             pinned_ro_fd, mtime: (meta.mtime(), meta.mtime_nsec()), size: meta.len(),
             expected_hash: expected_hash.to_string(), order_seq: seq, anchors,
+            committed: committed || was_committed,
             #[cfg(target_os = "linux")]
             file_handle,
         });
     }
     drop(evicted_fds);
     key
+}
+
+#[cfg(unix)]
+fn mark_cas_inode_committed(key: ExclusivelyCreatedCasKey) {
+    let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.entries.get_mut(&key) { entry.committed = true; }
+}
+
+#[cfg(unix)]
+fn unseal_uncommitted_cas_inode(dev: u64, ino: u64) {
+    let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let removed = reg.entries.get(&(dev, ino)).is_some_and(|e| !e.committed).then(|| reg.entries.remove(&(dev, ino))).flatten();
+    if removed.as_ref().is_some_and(|e| e.pinned_ro_fd.is_some()) { reg.pinned_fds = reg.pinned_fds.saturating_sub(1); }
+    drop(reg);
+    drop(removed);
 }
 
 #[cfg(unix)]
@@ -7233,7 +7426,9 @@ pub(crate) fn is_exclusively_created_immutable_cas_inode(
     let fast = {
         let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = reg.entries.get(&key) {
-            if let Some(ref pin_fd) = entry.pinned_ro_fd {
+            if !entry.committed {
+                Some(false)
+            } else if let Some(ref pin_fd) = entry.pinned_ro_fd {
                 match pin_fd.metadata() {
                     Ok(pin_meta)
                         if pin_meta.is_file()
@@ -11904,18 +12099,9 @@ mod sealpolicy {
                 let ran = std::rc::Rc::new(std::cell::Cell::new(false));
                 let reason = match case {
                     "local" | "trusted" => {
-                        s.store_immutable_blob(
-                            DATA,
-                            &e.kind,
-                            if case == "local" {
-                                "local_unaudited"
-                            } else {
-                                "trusted"
-                            },
-                            0,
-                        )?;
-                        assert_ne!(before, dest.metadata()?.ino());
-                        "Unit staged inode changed"
+                        s.store_immutable_blob(DATA, &e.kind, if case == "local" { "local_unaudited" } else { "trusted" }, 0)?;
+                        assert_eq!(before, dest.metadata()?.ino());
+                        ""
                     }
                     "fresh" => {
                         write_blob_atomic(&s.root, &dest, &e.blob_hash, DATA, true)?;
@@ -12022,7 +12208,7 @@ mod sealpolicy {
                     println!("unit refusal {name} flags=1,1 reason={reason}");
                     // Writer controls run in this process and therefore retain
                     // real exclusive-creation pins. Restaging must recheck bytes.
-                    if matches!(case, "local" | "trusted" | "fresh" | "legacy" | "reg") {
+                    if matches!(case, "fresh" | "legacy" | "reg") {
                         assert!(is_exclusively_created_immutable_cas_inode(&dest.metadata()?, &e.blob_hash));
                     }
                     if case == "abort" {
@@ -12468,21 +12654,25 @@ mod sealpolicy {
                 0
             );
         }
-        let old = dest.metadata()?.ino();
-        assert_eq!(fs::read(&dest)?, DATA);
+        assert!(!dest.exists() && s.root.join("staging").read_dir()?.next().is_none());
+        s.conn.execute_batch("CREATE TEMP TRIGGER fail_blobs BEFORE INSERT ON blobs BEGIN SELECT RAISE(ABORT,'blob rollback control'); END;")?;
+        assert!(s.store_immutable_blob(DATA, &e.kind, "trusted", 0).is_err() && !dest.exists());
+        let item = [(e.blob_hash.clone(), DATA.to_vec(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)];
+        assert!(s.batch_store_immutable_blobs(&item, "trusted", 0).is_err() && !dest.exists());
+        {
+            let (mut ulease, _ugc, ug) = (unit_lease(&mut s, "module_unit")?, acquire_cas_publication_guard(&s.root)?, s.native_ingest_guard()?);
+            assert!(s.stage_blob_batch(&item, "trusted", 1, Some((&ug, &mut ulease))).is_err() && !dest.exists());
+            assert!(s.publish_action_with_blob(&ulease, DATA, &e.kind, &e.rel_path, 1, "trusted").is_err() && !dest.exists());
+        }
+        assert!(s.root.join("staging").read_dir()?.next().is_none());
         drop(s);
         let mut next = TurboStore::open(Some(&root))?;
         full(&mut next, &e)?;
         let repaired = dest.metadata()?.ino();
-        assert_ne!(old, repaired);
-        assert_eq!(
-            next.conn
-                .query_row("SELECT inode FROM blobs", [], |r| r.get::<_, u64>(0))?,
-            repaired
-        );
+        assert_eq!(next.conn.query_row("SELECT inode FROM blobs", [], |r| r.get::<_, u64>(0))?, repaired);
         full(&mut next, &e)?;
         assert_eq!(dest.metadata()?.ino(), repaired);
-        println!("rollback old={old} repaired={repaired} repeat preserved");
+        println!("rollback orphan=0 repaired={repaired} repeat preserved");
         Ok(())
     }
 
@@ -12548,7 +12738,9 @@ mod sealpolicy {
         let dest = s.blob_path(&e.blob_hash);
         assert_eq!(fs::read(&dest)?, DATA);
         assert_eq!(dest.metadata()?.ino(), staged_ino);
-        assert!(is_exclusively_created_immutable_cas_inode(&dest.metadata()?, &e.blob_hash));
+        let dm = dest.metadata()?;
+        assert!(!is_exclusively_created_immutable_cas_inode(&dm, &e.blob_hash)
+            && exclusively_created_cas_registry().lock().unwrap().entries.get(&(dm.dev(), staged_ino)).is_some_and(|en| !en.committed));
         for (hash, bytes, ino) in &cold {
             let p = s.blob_path(hash);
             assert!(is_exclusively_created_immutable_cas_inode(&p.metadata()?, hash));
@@ -12612,18 +12804,10 @@ mod sealpolicy {
             let mut held = None;
             match case {
                 "swapLocal" | "swapTrusted" => {
-                    let domain = if case == "swapLocal" {
-                        "local_unaudited"
-                    } else {
-                        "trusted"
-                    };
+                    let domain = if case == "swapLocal" { "local_unaudited" } else { "trusted" };
                     s.store_immutable_blob(DATA, &e.kind, domain, 0)?;
-                    assert_ne!(before, dst.metadata()?.ino());
-                    let ledger: (u64, i64) =
-                        s.conn
-                            .query_row("SELECT inode,pin_level FROM blobs", [], |r| {
-                                Ok((r.get(0)?, r.get(1)?))
-                            })?;
+                    assert_eq!(before, dst.metadata()?.ino());
+                    let ledger: (u64, i64) = s.conn.query_row("SELECT inode,pin_level FROM blobs", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
                     assert_eq!(ledger, (seed, 1));
                 }
                 "swapFresh" => {
@@ -12650,7 +12834,8 @@ mod sealpolicy {
                 probe_blob_digest(&dst, &e.blob_hash, e.size_bytes),
                 BlobDisk::Intact
             ));
-            if case != "stable" {
+            let ok_case = matches!(case, "stable" | "swapLocal" | "swapTrusted");
+            if !ok_case {
                 let err = finish(&mut s, &e, &rows).unwrap_err();
                 let reason = match case {
                     "busy" => "CAS replacement active",
@@ -12666,11 +12851,9 @@ mod sealpolicy {
             }
             drop(held);
             drop(guard);
-            if case != "stable" {
-                full(&mut s, &e)?;
-            }
+            if !ok_case { full(&mut s, &e)?; }
             let end = dst.metadata()?.ino();
-            assert_eq!(end == observed, matches!(case, "stable" | "busy"));
+            assert_eq!(end == observed, ok_case || case == "busy");
             assert_eq!(fs::read(&dst)?, DATA);
             println!("postcheck {case} observed={observed} end={end}");
         }
@@ -12739,19 +12922,15 @@ mod sealpolicy {
             let original = File::open(&dest)?;
             let batch = hot(&s, &e)?;
             match case {
-                "localWriter" | "trustedWriter" | "registeredWriter" => {
-                    let domain = if case == "localWriter" {
-                        "local_unaudited"
-                    } else {
-                        "trusted"
-                    };
+                "localWriter" | "trustedWriter" => {
+                    let domain = if case == "localWriter" { "local_unaudited" } else { "trusted" };
                     s.store_immutable_blob(DATA, &e.kind, domain, 0)?;
-                    let ino = dest.metadata()?.ino();
-                    assert_ne!(ino, first);
-                    if case == "registeredWriter" {
-                        // Model completion of a trusted registration for the new inode.
-                        s.conn.execute("UPDATE blobs SET inode=?1", [ino])?;
-                    }
+                    assert_eq!(dest.metadata()?.ino(), first);
+                }
+                "registeredWriter" => {
+                    fs::remove_file(&dest)?;
+                    s.store_immutable_blob(DATA, &e.kind, "trusted", 1)?;
+                    assert_ne!(dest.metadata()?.ino(), first);
                 }
                 "pinLoss" => {
                     s.conn.execute("UPDATE blobs SET pin_level=-1", [])?;
@@ -12774,14 +12953,14 @@ mod sealpolicy {
                 .as_ref()
                 .map(|f| f.metadata().unwrap().ino())
                 .unwrap_or(0);
-            let eligible = case == "registeredWriter";
+            let eligible = matches!(case, "localWriter" | "trustedWriter" | "registeredWriter");
             let observed = s.inspect_native_peer(&e.blob_hash, &e.kind, &e.rel_path, e.size_bytes)?;
             assert_eq!(matches!(observed, NativePeer::Eligible), eligible);
             assert_eq!(matches!(observed, NativePeer::Missing), case == "removed");
             commit(&mut s, &e, batch)?;
             let new = dest.metadata()?.ino();
             assert_eq!(prior == new, eligible);
-            assert_ne!(new, original.metadata()?.ino());
+            assert_eq!(new == original.metadata()?.ino(), matches!(case, "localWriter" | "trustedWriter"));
             assert_eq!(fs::read(&dest)?, DATA);
             assert_eq!(
                 s.conn
@@ -12858,56 +13037,103 @@ mod sealpolicy {
         )?;
         let err = commit(&mut s, &e, batch).unwrap_err();
         assert!(format!("{err:#}").contains("drift rollback control"));
-        let replaced = dest.metadata()?.ino();
-        assert_ne!(old, replaced);
+        let restored = dest.metadata()?.ino();
+        assert_eq!(restored, old);
         assert_eq!(fs::read(&dest)?, DATA);
-        assert_eq!(
-            s.conn
-                .query_row("SELECT inode,pin_level FROM blobs", [], |r| Ok((
-                    r.get::<_, u64>(0)?,
-                    r.get::<_, i64>(1)?
-                )))?,
-            (old, 0)
-        );
+        assert!(s.root.join("staging").read_dir()?.next().is_none());
+        assert_eq!(s.conn.query_row("SELECT inode,pin_level FROM blobs", [], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, i64>(1)?)))?, (old, 0));
         for table in ["attestations", "worktree_installations"] {
-            assert_eq!(
-                s.conn
-                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                        .get::<_, i64>(0))?,
-                0
-            );
+            assert_eq!(s.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, 0);
         }
-        assert_eq!(
-            s.conn.query_row(
-                "SELECT count(*) FROM actions WHERE action_key='full'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )?,
-            0
-        );
+        assert_eq!(s.conn.query_row("SELECT count(*) FROM actions WHERE action_key='full'", [], |r| r.get::<_, i64>(0))?, 0);
         let fk: i64 = s.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
         let sync: i64 = s.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
         assert_eq!((fk, sync), (1, 1));
         assert!(s.conn.is_autocommit());
         assert!(matches!(s.inspect_native_peer(&e.blob_hash, &e.kind, &e.rel_path, e.size_bytes)?, NativePeer::LocalCopy(_)));
+
+        let mk_cold = |tag: &[u8], rel: &str| BlobEntry {
+            blob_hash: blake3::hash(tag).to_hex().to_string(), size_bytes: tag.len() as u64, kind: "ir_sig".into(), rel_path: rel.into(),
+        };
+        let (c1, c2) = (mk_cold(b"midbatch-cold-1", "mb1.ir.sig"), mk_cold(b"midbatch-cold-2", "mb2.ir.sig"));
+        let mut mid = PreparedNativeBatch::default();
+        for (ce, cb) in [(&e, DATA), (&c1, b"midbatch-cold-1".as_slice()), (&c2, b"midbatch-cold-2".as_slice())] { mid.prepare(&s, ce, cb)?; }
+        if let NativeSource::Staged(st2) = &mut mid.entries[2].1 { st2.pin = Some(File::open(&dest)?); }
+        let (mguard, mut mrows) = (s.native_ingest_guard()?, Vec::new());
+        assert!(mid.publish(&s, &mguard, &mut mrows).is_err() && mrows.is_empty());
+        drop(mguard);
+        assert!(dest.metadata()?.ino() == old && !s.blob_path(&c1.blob_hash).exists() && !s.blob_path(&c2.blob_hash).exists());
+        assert!(s.root.join("staging").read_dir()?.next().is_none());
+
+        {
+            let (ds, mut dbatch) = (TurboStore::open(Some(&root))?, PreparedNativeBatch::default());
+            dbatch.prepare(&ds, &e, DATA)?;
+            dbatch.prepare(&ds, &c1, b"midbatch-cold-1")?;
+            let (dguard, mut drows) = (ds.native_ingest_guard()?, Vec::new());
+            dbatch.publish(&ds, &dguard, &mut drows)?;
+            assert!(dest.metadata()?.ino() != old && ds.blob_path(&c1.blob_hash).exists());
+        }
+        assert!(dest.metadata()?.ino() == old && !s.blob_path(&c1.blob_hash).exists() && s.root.join("staging").read_dir()?.next().is_none());
+
+        let pdir = std::env::temp_dir().join(format!("prb2-drop-{}", std::process::id()));
+        {
+            let ps = TurboStore::open(Some(&pdir))?;
+            let _ = fixture(&ps, &e, "module_unit", 0, DATA)?;
+            let (ds, s2, mut dbatch) = (TurboStore::open(Some(&pdir))?, TurboStore::open(Some(&pdir))?, PreparedNativeBatch::default());
+            dbatch.prepare(&ds, &e, DATA)?;
+            dbatch.prepare(&ds, &c1, b"midbatch-cold-1")?;
+            let (dguard, mut drows) = (ds.native_ingest_guard()?, Vec::new());
+            dbatch.publish(&ds, &dguard, &mut drows)?;
+            drop(dguard);
+            let (ds_e, ds_c1) = (ds.blob_path(&e.blob_hash).metadata()?.ino(), ds.blob_path(&c1.blob_hash).metadata()?.ino());
+            assert!(!is_exclusively_created_immutable_cas_inode(&ds.blob_path(&c1.blob_hash).metadata()?, &c1.blob_hash));
+            let _ = (s2.store_immutable_blob(b"midbatch-cold-1", &c1.kind, "trusted", 1)?, s2.conn.execute("UPDATE blobs SET inode = 0 WHERE blob_hash = ?1", [&e.blob_hash])?);
+            s2.store_immutable_blob(DATA, &e.kind, "trusted", 1)?;
+            let (s2_e, s2_c1) = (s2.blob_path(&e.blob_hash).metadata()?.ino(), s2.blob_path(&c1.blob_hash).metadata()?.ino());
+            assert!(s2_c1 != ds_c1 && s2_e != ds_e);
+            drop(ds);
+            assert!(s2.blob_path(&c1.blob_hash).metadata()?.ino() == s2_c1 && s2.blob_path(&e.blob_hash).metadata()?.ino() == s2_e);
+            for (h, exp) in [(&c1.blob_hash, s2_c1), (&e.blob_hash, s2_e)] {
+                assert_eq!(s2.conn.query_row("SELECT inode FROM blobs WHERE blob_hash=?1", [h], |r| r.get::<_, u64>(0))?, exp);
+            }
+            rollback_cas_entries_at(&pdir, None, vec![CasRollbackEntry::UnlinkCreated {
+                hash: c1.blob_hash.clone(), dest: s2.blob_path(&c1.blob_hash), created_key: (pdir.metadata()?.dev(), s2_c1),
+            }], false);
+            assert!(s2.blob_path(&c1.blob_hash).metadata()?.ino() == s2_c1 && pdir.join("staging").read_dir()?.next().is_none());
+        }
+        fs::remove_dir_all(&pdir)?;
+
         s.conn.execute_batch("DROP TRIGGER fail_gate")?;
         full(&mut s, &e)?;
         let same_connection = dest.metadata()?.ino();
-        assert_ne!(same_connection, replaced);
+        assert_ne!(same_connection, old);
         println!("same connection recovered={same_connection}");
         drop(s);
         let mut reopened = TurboStore::open(Some(&root))?;
         full(&mut reopened, &e)?;
         let recovered = dest.metadata()?.ino();
         assert_eq!(same_connection, recovered);
-        assert_ne!(recovered, replaced);
-        assert_eq!(
-            reopened
-                .conn
-                .query_row("SELECT inode FROM blobs", [], |r| r.get::<_, u64>(0))?,
-            recovered
-        );
-        println!("rollback ledger={old} disk={replaced} foreign_keys={fk} synchronous={sync} recovered={recovered}");
+        assert_ne!(recovered, old);
+        assert_eq!(reopened.conn.query_row("SELECT inode FROM blobs", [], |r| r.get::<_, u64>(0))?, recovered);
+        println!("rollback ledger={old} disk={restored} foreign_keys={fk} synchronous={sync} recovered={recovered}");
+        Ok(())
+    }
+
+    #[test]
+    fn trace_orphan_rejection_rolls_back_cas_journal() -> Result<()> {
+        let (mut s, mut batch, mut rows) = (store("traceorphan")?, PreparedNativeBatch::default(), Vec::new());
+        let specs: Vec<(BlobEntry, Vec<u8>)> = [("lib/lean/Sub/M.trace", "trace", &br#"{"outputs":null}"#[..]), ("ir/Sub/M.c.hash", "hash", b"orphan-c-hash")].into_iter()
+            .map(|(rel, kind, b)| (BlobEntry { blob_hash: blake3::hash(b).to_hex().to_string(), size_bytes: b.len() as u64, kind: kind.into(), rel_path: format!(".lake/build/{rel}") }, b.to_vec())).collect();
+        let (entries, _gc, project) = (specs.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>(), acquire_cas_publication_guard(&s.root)?, s.root.join("fixture"));
+        for (e, b) in &specs { batch.prepare(&s, e, b)?; let p = project.join(&e.rel_path); fs::create_dir_all(p.parent().unwrap())?; fs::write(p, b)?; }
+        let guard = s.native_ingest_guard()?;
+        batch.publish(&s, &guard, &mut rows)?;
+        assert!(rows.len() == 2 && !s.cas_rollback_journal.borrow().is_empty());
+        let err = s.publish_ingested_worktree_action(None, "orphan", "test", "module_full", &project, "fixture", &rows, &entries, 0, "trusted", 1, None, None).unwrap_err();
+        // The rejected publication rolls the journal back now, not when the store drops.
+        assert!(format!("{err:#}").contains("Refusing orphan") && s.conn.is_autocommit() && s.cas_rollback_journal.borrow().is_empty(), "{err:#}");
+        assert!(specs.iter().all(|(e, _)| !s.blob_path(&e.blob_hash).exists()) && s.root.join("staging").read_dir()?.next().is_none());
+        assert_eq!(s.conn.query_row("SELECT (SELECT count(*) FROM blobs) + (SELECT count(*) FROM actions)", [], |r| r.get::<_, i64>(0))?, 0);
         Ok(())
     }
 
@@ -12951,7 +13177,8 @@ mod sealpolicy {
             for (i, (e, _)) in specs.iter().enumerate() {
                 let m = s.blob_path(&e.blob_hash).metadata()?;
                 assert_eq!(m.ino(), staged_inos[i]);
-                assert!(is_exclusively_created_immutable_cas_inode(&m, &e.blob_hash));
+                assert!(!is_exclusively_created_immutable_cas_inode(&m, &e.blob_hash)
+                    && exclusively_created_cas_registry().lock().unwrap().entries.get(&(dev, staged_inos[i])).is_some_and(|en| !en.committed));
             }
             let project = s.root.join("fixture");
             fs::create_dir_all(&project)?;
@@ -12963,6 +13190,12 @@ mod sealpolicy {
             ).unwrap_err();
             assert!(format!("{err:#}").contains("sat rollback") && s.conn.is_autocommit());
             drop(guard);
+            for (i, (e, _)) in specs.iter().enumerate() {
+                assert!(!s.blob_path(&e.blob_hash).exists());
+                assert!(!exclusively_created_cas_registry().lock().unwrap().entries.get(&(dev, staged_inos[i])).is_some_and(|en| en.expected_hash == e.blob_hash));
+            }
+            assert!(s.root.join("staging").read_dir()?.next().is_none());
+            assert_eq!(s.conn.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, i64>(0))?, 0);
             assert_eq!(
                 (s.conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))?,
                  s.conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?),
@@ -12973,6 +13206,10 @@ mod sealpolicy {
 
             let mut b2 = PreparedNativeBatch::default();
             for (e, b) in &specs { b2.prepare(&s, e, b)?; }
+            let b2_inos: Vec<u64> = b2.entries.iter().map(|(_, src)| match src {
+                NativeSource::Staged(st) => Ok(st.path.metadata()?.ino()),
+                _ => anyhow::bail!("expected cold stage"),
+            }).collect::<Result<_>>()?;
             let guard = s.native_ingest_guard()?;
             let mut rows2 = Vec::new();
             b2.publish(&s, &guard, &mut rows2)?;
@@ -12984,8 +13221,7 @@ mod sealpolicy {
             for (i, (e, b)) in specs.iter().enumerate() {
                 let p = s.blob_path(&e.blob_hash);
                 let ino = p.metadata()?.ino();
-                assert_ne!(ino, staged_inos[i]);
-                assert!(!exclusively_created_cas_registry().lock().unwrap().entries.contains_key(&(dev, staged_inos[i])));
+                assert_eq!(ino, b2_inos[i]);
                 assert!(is_exclusively_created_immutable_cas_inode(&p.metadata()?, &e.blob_hash));
                 assert_eq!(ensure_blob_file(&s.root, &p, &e.blob_hash, b, false)?.0 as u64, ino);
                 s.ensure_blob_uncompressed(&e.blob_hash)?;
@@ -13448,7 +13684,7 @@ mod sealpolicy {
         sync_dir(proj_art.parent().unwrap())?;
         assert!(open_regular_nofollow(&proj_art)?.1.len() == DATA.len() as u64 && read_regular_nofollow(&proj_art).map(|(b, _)| b) == Some(DATA.to_vec()));
 
-        let (real_retained, sym_locks_root) = (store("b4anchor")?.root, scratch.join("locks"));
+        let (real_retained, sym_locks_root) = (store("b4anchor")?.root.clone(), scratch.join("locks"));
         symlink(&real_retained, &sym_locks_root)?;
         {
             let mut via_locks = TurboStore::open(Some(&sym_locks_root))?;
@@ -14000,6 +14236,164 @@ mod sealpolicy {
         clean_tmp_shared_cas();
         publish_unit_one(&mut store("b4aux")?, &e)?;
         println!("b4aux fastcheck=closed daemon=closed depcones=closed fifo=closed b4sym=closed outside_writes=0 outside_unlinks=0");
+        Ok(())
+    }
+
+    #[test]
+    fn postcommit_promotions_and_swaps_keep_ledger_synchronized() -> Result<()> {
+        let (mut s, e) = (store("postcommit")?, entry());
+        let (dest, ino0) = (s.blob_path(&e.blob_hash), fixture(&s, &e, "module_unit", 1, DATA)?);
+        let item = [(e.blob_hash.clone(), DATA.to_vec(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)];
+        let chk_ledger = |st: &TurboStore, h: &str, exp_ino: u64, exp_dom: &str, exp_pin: i64| -> Result<()> {
+            let row: (u64, String, i64) = st.conn.query_row("SELECT inode, trust_domain, pin_level FROM blobs WHERE blob_hash = ?1", [h], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            assert!(row == (exp_ino, exp_dom.to_string(), exp_pin) && st.root.join("staging").read_dir()?.next().is_none());
+            Ok(())
+        };
+        let leader = |st: &mut TurboStore, k: &str, dom: &str| -> Result<SingleflightLease> {
+            match st.acquire_singleflight(k, "test", "olean", dom)? { SingleflightOutcome::Leader(l) => Ok(l), _ => anyhow::bail!("hit") }
+        };
+        for dom in ["untrusted:pr", "local_unaudited"] {
+            assert!(s.store_immutable_blob(DATA, &e.kind, dom, 0).is_ok() && dest.metadata()?.ino() == ino0);
+            assert!(s.batch_store_immutable_blobs(&item, dom, 0).is_ok() && dest.metadata()?.ino() == ino0);
+        }
+        let l_ut = leader(&mut s, "pc_ut", "untrusted:pr")?;
+        s.publish_action_with_blob(&l_ut, DATA, &e.kind, &e.rel_path, 1, "untrusted:pr")?;
+        drop(l_ut);
+        assert_eq!(dest.metadata()?.ino(), ino0);
+        chk_ledger(&s, &e.blob_hash, ino0, "trusted", 1)?;
+
+        s.conn.execute("UPDATE blobs SET inode = 0 WHERE blob_hash = ?1", [&e.blob_hash])?;
+        s.conn.execute_batch("CREATE TEMP TRIGGER fail_pc BEFORE UPDATE ON blobs BEGIN SELECT RAISE(ABORT,'pc abort'); END;")?;
+        assert!(s.store_immutable_blob(DATA, &e.kind, "trusted", 1).is_err() && dest.metadata()?.ino() == ino0);
+        assert!(s.batch_store_immutable_blobs(&item, "trusted", 1).is_err() && dest.metadata()?.ino() == ino0);
+        let l_fail = leader(&mut s, "pc_fail", "trusted")?;
+        assert!(s.publish_action_with_blob(&l_fail, DATA, &e.kind, &e.rel_path, 1, "trusted").is_err() && dest.metadata()?.ino() == ino0);
+        drop(l_fail);
+        assert!(s.ensure_blob_uncompressed(&e.blob_hash).is_err() && dest.metadata()?.ino() == ino0);
+        chk_ledger(&s, &e.blob_hash, 0, "trusted", 1)?;
+        s.conn.execute_batch("DROP TRIGGER fail_pc;")?;
+
+        s.store_immutable_blob(DATA, &e.kind, "untrusted:repair", 0)?;
+        let ino1 = dest.metadata()?.ino();
+        assert_ne!(ino1, ino0);
+        chk_ledger(&s, &e.blob_hash, ino1, "trusted", 1)?;
+
+        let _ = (fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?, fs::write(&dest, b"corrupt")?, s.batch_store_immutable_blobs(&item, "local_unaudited", 0)?);
+        let ino2 = dest.metadata()?.ino();
+        assert_ne!(ino2, ino1);
+        chk_ledger(&s, &e.blob_hash, ino2, "trusted", 1)?;
+
+        let _ = (fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?, fs::write(&dest, b"corrupt2")?);
+        let l_ok = leader(&mut s, "pc_ok", "trusted")?;
+        s.publish_action_with_blob(&l_ok, DATA, &e.kind, &e.rel_path, 1, "trusted")?;
+        drop(l_ok);
+        let ino3 = dest.metadata()?.ino();
+        assert_ne!(ino3, ino2);
+        chk_ledger(&s, &e.blob_hash, ino3, "trusted", 1)?;
+
+        let _ = (fs::remove_file(&dest)?, fs::write(&dest, DATA)?, fs::set_permissions(&dest, fs::Permissions::from_mode(0o444))?);
+        let foreign_ino = dest.metadata()?.ino();
+        s.conn.execute("UPDATE blobs SET inode = ?1 WHERE blob_hash = ?2", params![foreign_ino as i64, e.blob_hash])?;
+        s.ensure_blob_uncompressed(&e.blob_hash)?;
+        let prom_ino = dest.metadata()?.ino();
+        assert!(prom_ino != foreign_ino && is_exclusively_created_immutable_cas_inode(&dest.metadata()?, &e.blob_hash));
+        chk_ledger(&s, &e.blob_hash, prom_ino, "trusted", 1)?;
+
+        let ol_bytes = b"OLEAN_POSTCOMMIT_COLD_COMPRESS_BLOCK_0123456789\n".repeat(24);
+        let ol_hash = s.store_immutable_blob(&ol_bytes, "olean", "trusted", 1)?;
+        let (ol_path, ol_raw0) = (s.blob_path(&ol_hash), s.blob_path(&ol_hash).metadata()?.ino());
+        let l_ol = leader(&mut s, "pc_ol", "trusted")?;
+        s.publish_action(&l_ol, &[BlobEntry { blob_hash: ol_hash.clone(), kind: "olean".into(), size_bytes: ol_bytes.len() as u64, rel_path: "Pc.olean".into() }], 1, 0, 0, "trusted")?;
+        drop(l_ol);
+        let empty = std::collections::HashSet::new();
+        let _ = crate::pack::export_pack_filtered_with_mode(&s, true, &empty, &empty, false)?;
+        clean_tmp_shared_cas();
+        for ent in fs::read_dir(s.root.join("staging"))? { let _ = fs::remove_file(ent?.path()); }
+
+        s.conn.execute_batch("CREATE TEMP TRIGGER fail_gc BEFORE UPDATE ON blobs BEGIN SELECT RAISE(ABORT,'gc abort'); END;")?;
+        assert!(s.run_gc(u64::MAX, 3600, true).is_err() && ol_path.metadata()?.ino() == ol_raw0 && fs::read(&ol_path)? == ol_bytes);
+        chk_ledger(&s, &ol_hash, ol_raw0, "trusted", 1)?;
+        s.conn.execute_batch("DROP TRIGGER fail_gc;")?;
+        assert_eq!(s.run_gc(u64::MAX, 3600, true)?.compressed_blobs, 1);
+        let tlz_ino = ol_path.metadata()?.ino();
+        assert!(tlz_ino != ol_raw0 && fs::read(&ol_path)?.starts_with(b"TLZ1"));
+        chk_ledger(&s, &ol_hash, tlz_ino, "trusted", 1)?;
+
+        s.conn.execute_batch("CREATE TEMP TRIGGER fail_dec BEFORE UPDATE ON blobs BEGIN SELECT RAISE(ABORT,'dec abort'); END;")?;
+        assert!(s.ensure_blob_uncompressed(&ol_hash).is_err() && ol_path.metadata()?.ino() == tlz_ino && fs::read(&ol_path)?.starts_with(b"TLZ1"));
+        chk_ledger(&s, &ol_hash, tlz_ino, "trusted", 1)?;
+        s.conn.execute_batch("DROP TRIGGER fail_dec;")?;
+        s.ensure_blob_uncompressed(&ol_hash)?;
+        let hot_ino = ol_path.metadata()?.ino();
+        assert!(hot_ino != tlz_ino && fs::read(&ol_path)? == ol_bytes);
+        chk_ledger(&s, &ol_hash, hot_ino, "trusted", 1)?;
+
+        let _ = (fs::remove_file(&ol_path)?, s.conn.execute("UPDATE blobs SET inode = 0 WHERE blob_hash = ?1", [&ol_hash])?);
+        s.conn.execute_batch("CREATE TEMP TRIGGER fail_rec BEFORE UPDATE ON blobs BEGIN SELECT RAISE(ABORT,'rec abort'); END;")?;
+        assert!(s.ensure_blob_uncompressed(&ol_hash).is_err() && !ol_path.exists());
+        chk_ledger(&s, &ol_hash, 0, "trusted", 1)?;
+        s.conn.execute_batch("DROP TRIGGER fail_rec;")?;
+        s.ensure_blob_uncompressed(&ol_hash)?;
+        let rec_ino = ol_path.metadata()?.ino();
+        assert!(fs::read(&ol_path)? == ol_bytes && is_exclusively_created_immutable_cas_inode(&ol_path.metadata()?, &ol_hash));
+        chk_ledger(&s, &ol_hash, rec_ino, "trusted", 1)?;
+
+        let pdir = std::env::temp_dir().join(format!("prb2-hardening-{}", std::process::id()));
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut ps = TurboStore::open(Some(&pdir))?;
+            let (pdest, p_old) = (ps.blob_path(&e.blob_hash), fixture(&ps, &e, "module_unit", 0, DATA)?);
+            let (old_ts, pc) = ([libc::timespec { tv_sec: now_unix() - 3600, tv_nsec: 0 }; 2], std::ffi::CString::new(pdest.as_os_str().as_bytes())?);
+            assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, pc.as_ptr(), old_ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) }, 0);
+            let (_, rb_path) = backup_displaced_cas_blob(&ps.root, &pdest, &e.blob_hash)?.expect("rb backup");
+            let (rbm, st_fd) = (rb_path.metadata()?, open_store_subdir_fd(&ps.root, "staging", false)?);
+            assert!(rbm.mtime() <= now_unix() - 3500 && rbm.ctime() >= now_unix() - 5);
+            assert!(sweep_staging_dir_fd(&st_fd, true, 0) == (0, 0) && sweep_staging_dir_fd(&st_fd, false, 1) == (0, 0) && rb_path.exists());
+            fs::remove_file(&rb_path)?;
+
+            let ex = cas_exclusive_locks(&pdest)?;
+            assert!(cas_swap_locks_mode(&pdest, false).err().unwrap().kind() == std::io::ErrorKind::WouldBlock
+                && cas_exclusive_locks_budget(&pdest, std::time::Duration::ZERO).err().unwrap().kind() == std::io::ErrorKind::WouldBlock);
+            assert_eq!(ps.store_immutable_blob(DATA, &e.kind, "trusted", 1).unwrap_err().downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+            assert_eq!(ps.batch_store_immutable_blobs(&item, "trusted", 1).unwrap_err().downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+            drop(ex);
+
+            let (mut rb_batch, pg, mut rrows) = (PreparedNativeBatch::default(), ps.native_ingest_guard()?, Vec::new());
+            let _ = (rb_batch.prepare(&ps, &e, DATA)?, rb_batch.publish(&ps, &pg, &mut rrows)?, drop(pg));
+            assert_ne!(pdest.metadata()?.ino(), p_old);
+            let pdest_cl = pdest.clone();
+            std::thread::scope(|sc| {
+                let h = cas_exclusive_locks(&pdest_cl).unwrap();
+                let t = sc.spawn(move || { std::thread::sleep(std::time::Duration::from_millis(320)); drop(h); });
+                ps.rollback_cas_journal(false);
+                t.join().unwrap();
+            });
+            assert!(pdest.metadata()?.ino() == p_old && ps.root.join("staging").read_dir()?.next().is_none());
+
+            let pol_hash = ps.store_immutable_blob(&ol_bytes, "olean", "trusted", 1)?;
+            let (pol_path, pl) = (ps.blob_path(&pol_hash), leader(&mut ps, "prb2_ol", "trusted")?);
+            ps.publish_action(&pl, &[BlobEntry { blob_hash: pol_hash.clone(), kind: "olean".into(), size_bytes: ol_bytes.len() as u64, rel_path: "P.olean".into() }], 1, 0, 0, "trusted")?;
+            drop(pl);
+            let _ = (crate::pack::export_pack_filtered_with_mode(&ps, true, &empty, &empty, false)?, clean_tmp_shared_cas());
+            for ent in fs::read_dir(ps.root.join("staging"))? { let _ = fs::remove_file(ent?.path()); }
+            let (pr1, ph1) = (ps.root.clone(), pol_hash.clone());
+            std::thread::scope(|sc| -> Result<()> {
+                let (gcg, pp) = (try_acquire_cas_gc_guard(&ps.root)?.expect("gc lock_ex"), pol_path.clone());
+                let t = sc.spawn(move || -> Result<()> {
+                    let ps2 = TurboStore::open(Some(&pr1))?;
+                    assert!(ps2.ensure_blob_uncompressed(&ph1).is_err() && !pp.exists());
+                    Ok(())
+                });
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                let _ = (fs::remove_file(&pol_path)?, ps.conn.execute("DELETE FROM actions WHERE action_key='prb2_ol'", [])?, ps.conn.execute("DELETE FROM blobs WHERE blob_hash=?1", [&pol_hash])?);
+                drop(gcg);
+                t.join().unwrap()
+            })?;
+            assert!(ps.root.join("staging").read_dir()?.next().is_none());
+        }
+        fs::remove_dir_all(&pdir)?;
+        clean_tmp_shared_cas();
+        println!("postcommit preserved_ino={ino0} final_sig={prom_ino} final_olean={rec_ino} sync=ok");
         Ok(())
     }
 }
