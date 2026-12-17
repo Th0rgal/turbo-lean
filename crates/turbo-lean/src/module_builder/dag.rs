@@ -5189,16 +5189,20 @@ pub(super) fn strip_lake_target_attr_block(s: &str) -> Option<(&str, bool, usize
 }
 
 /// `t` trimmed, with every leading Lake target attribute block removed
-/// ([`strip_lake_target_attr_block`]), and whether one of them marks a default target. The
-/// declaration reader and the plainness check both read a header line through it.
-pub(super) fn strip_lake_target_attr_blocks(t: &str) -> (&str, bool) {
+/// ([`strip_lake_target_attr_block`]), whether one of them marks a default target, and how many
+/// attribute names the blocks held in all. The declaration reader and the plainness check both
+/// read a header line through it, so stacked blocks such as `@[test_driver] @[default_target]`
+/// are handled like the comma form everywhere.
+pub(super) fn strip_lake_target_attr_blocks(t: &str) -> (&str, bool, usize) {
     let mut rest = t.trim();
     let mut is_default = false;
-    while let Some((after, default, _)) = strip_lake_target_attr_block(rest) {
+    let mut n = 0usize;
+    while let Some((after, default, k)) = strip_lake_target_attr_block(rest) {
         is_default |= default;
+        n += k;
         rest = after.trim();
     }
-    (rest, is_default)
+    (rest, is_default, n)
 }
 
 /// Lake's `where` also accepts a target's first field on the header line, as in
@@ -5347,8 +5351,7 @@ pub(super) fn lakefile_first_non_plain_line(clean: &str, is_root_pkg: bool) -> O
         // Inline `@[default_target] lean_lib X where` (Lake 4.x `lake new` style, root or
         // dependency) or a dependency's `... {` structure-instance form: the attribute names are
         // not part of the header, so the header's trailing `where` stays allowed.
-        let (mut attr_rest, mut attr_n) = (t, 0usize);
-        while let Some((r, _, n)) = strip_lake_target_attr_block(attr_rest) { attr_rest = r.trim(); attr_n += n; }
+        let (attr_rest, _, attr_n) = strip_lake_target_attr_blocks(t);
         let inline_attr = (attr_n > 0
             && (attr_rest.starts_with("lean_lib ") || attr_rest.starts_with("lean_exe "))
             && (is_root_pkg
@@ -6125,7 +6128,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
             block_keys.clear();
             // `@[test_driver]` / `@[lint_driver]` mark a target like `@[default_target]` does,
             // without making it a default target.
-            let (after, is_default) = strip_lake_target_attr_blocks(trimmed);
+            let (after, is_default, _) = strip_lake_target_attr_blocks(trimmed);
             pending_default_target |= is_default;
             if after.is_empty() { in_attr_prefix = true; current_block = DeclBlock::None; continue; }
             // `lean_exe «tests» where root := `TestMain`: the header is read up to its `where`

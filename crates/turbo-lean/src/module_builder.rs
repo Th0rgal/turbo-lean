@@ -2643,6 +2643,36 @@ relaxedAutoImplicit = true
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Stacked single-name attribute blocks read like the comma form in both the plainness
+    /// check and the declaration reader: every block's attribute names count, the header stays
+    /// plain, and an inline `where` field after the stacked blocks is still read.
+    #[test]
+    fn test_stacked_target_attr_blocks_read_like_the_comma_form() {
+        let dir = make_temp_test_dir("stacked_attr_blocks");
+        let lf = dir.join("lakefile.lean");
+        for attrs in ["@[test_driver] @[default_target]", "@[test_driver, default_target]"] {
+            assert_eq!(
+                strip_lake_target_attr_blocks(&format!("{attrs} lean_exe demo")),
+                ("lean_exe demo", true, 2),
+                "{attrs}"
+            );
+            let src = format!(
+                "import Lake\nopen System Lake DSL\npackage demo\n\
+                 {attrs} lean_exe «demo-test» where root := `TestMain\n"
+            );
+            assert!(lakefile_is_plain(&src), "{attrs}");
+            assert!(lakefile_is_plain_with_policy(&src, false), "{attrs}");
+            fs::write(&lf, &src).unwrap();
+            for root in [false, true] {
+                let pkg = parse_lakefile_lean(&dir, &lf, root).unwrap();
+                assert_eq!(pkg.exes.len(), 1, "{attrs} root={root}");
+                assert_eq!(pkg.exes[0].root, "TestMain", "{attrs} root={root}");
+                assert!(pkg.exes[0].is_default_target, "{attrs} root={root}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// End to end: a dependency whose lakefile declares its test driver as
     /// ``lean_exe «dep-test» where root := `TestMain``, beside a library that needs an input
     /// directory, resolves, and a root module importing that library builds.
