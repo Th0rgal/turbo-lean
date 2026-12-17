@@ -7463,6 +7463,46 @@ fn dep_pkg_plugins_or_precompile_in_cone(
     None
 }
 
+/// Whether dependency `dp` has an in-cone target whose build can reach more than the cone shows:
+/// a non-empty `target_needs` (Lake builds the named targets before the target's own modules), an
+/// unread field (`extraDepTargets`, ...: what Lake builds for it is unknown), or a package config
+/// the reader could not take like Lake (`dp.unsupported`). The cone walk follows `import` headers
+/// only, so none of these edges is in any cone and no cone can be proven complete: the caller
+/// fails closed to a full scan of every dependency. Returns the offending target label.
+fn dep_pkg_unscanned_reach_in_cone(
+    dp: &crate::module_builder::PackageConfig,
+    cone: &DepConeFileMap,
+) -> Option<String> {
+    let mut cone_mods: Vec<&str> = cone.values().map(|(m, _)| m.as_str()).collect();
+    cone_mods.sort_unstable();
+    cone_mods.dedup();
+    if cone_mods.is_empty() {
+        return None;
+    }
+    if dp.unsupported.is_some() {
+        return Some(format!("pkg:{}", dp.name));
+    }
+    for lib in &dp.libs {
+        let reaches_unscanned = !lib.target_needs.is_empty() || lib.unread_field.is_some();
+        // A lib without globs is treated as owning every module (fail closed).
+        if reaches_unscanned
+            && (lib.globs.is_empty()
+                || cone_mods
+                    .iter()
+                    .any(|m| crate::module_builder::lib_can_build_module(lib, m)))
+        {
+            return Some(format!("lib:{}", lib.name));
+        }
+    }
+    for exe in &dp.exes {
+        let reaches_unscanned = !exe.target_needs.is_empty() || exe.unread_field.is_some();
+        if reaches_unscanned && cone_mods.iter().any(|m| *m == exe.root) {
+            return Some(format!("exe:{}", exe.name));
+        }
+    }
+    None
+}
+
 fn dep_pkg_lib_roots(
     dep_root: &Path,
     pkg: &crate::module_builder::PackageConfig,
@@ -8020,6 +8060,18 @@ fn compute_dep_import_cone(
             return DepImportCone::full_scan(
                 dep_count,
                 &format!("unresolved_import({mod_name},from={importer})"),
+            );
+        }
+    }
+
+    // A `needs` edge, an unread target field or an unsupported package config can make Lake
+    // build targets no `import` header names, so once an in-cone target carries one, no cone
+    // (of any dependency) can be proven complete: fail closed to a full scan everywhere.
+    for (dp, map) in cfg.dep_pkgs.iter().zip(per_dep_maps.iter()) {
+        if let Some(target) = dep_pkg_unscanned_reach_in_cone(dp, map) {
+            return DepImportCone::full_scan(
+                dep_count,
+                &format!("dep_target_needs_or_unread({},{target})", dp.name),
             );
         }
     }
@@ -30661,6 +30713,81 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             assert_eq!(
                 dirty_err.format_diag(),
                 "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=false, first_offending_file=DepPkg/BadInCone.lean)"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// An in-cone dependency target whose build can reach more than the cone shows (a non-empty
+    /// `target_needs`, an unread field, or a package config the reader could not take like Lake)
+    /// fails every cone closed to a full scan, so the stock `lake build` fallback cannot
+    /// elaborate what the host-effects scan never read; the base cache action key reads the
+    /// `full_scan` digest through the same cone. The same marks on a target owning no in-cone
+    /// module keep the cone scoped.
+    #[test]
+    fn test_v3_in_cone_target_needs_or_unread_fields_fail_every_cone_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, _base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_needs_unread",
+            &[("DepPkg/Used.lean", "def usedVal : Nat := 1\n")],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let base_cfg = crate::module_builder::resolve_project_config(&proj)?;
+
+            // The clean workspace is cone-scoped: each mark below is what flips it.
+            let cone_clean =
+                compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(cone_clean.get(0).is_ok(), "clean dep must stay cone-scoped");
+
+            // 1. Non-empty `target_needs` on the in-cone library -> full scan.
+            let mut cfg_needs = base_cfg.clone();
+            cfg_needs.dep_pkgs[0].libs[0].target_needs = vec!["someTarget".to_string()];
+            let cone_needs =
+                compute_dep_import_cone(&cfg_needs, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_needs.get(0).is_err(),
+                "`target_needs` on an in-cone lib must fail the cone closed"
+            );
+            assert_eq!(dep_cone_digest(cone_needs.get(0).ok()), "full_scan");
+
+            // 2. An unread field on the in-cone library -> full scan.
+            let mut cfg_unread = base_cfg.clone();
+            cfg_unread.dep_pkgs[0].libs[0].unread_field =
+                Some("Unsupported lean_lib field `extraDepTargets`".to_string());
+            let cone_unread =
+                compute_dep_import_cone(&cfg_unread, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_unread.get(0).is_err(),
+                "an unread field on an in-cone lib must fail the cone closed"
+            );
+
+            // 3. A package config the reader could not take like Lake -> full scan.
+            let mut cfg_unsup = base_cfg.clone();
+            cfg_unsup.dep_pkgs[0].unsupported = Some("Unsupported package field".to_string());
+            let cone_unsup =
+                compute_dep_import_cone(&cfg_unsup, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_unsup.get(0).is_err(),
+                "an unsupported dep package config must fail the cone closed"
+            );
+
+            // 4. The same marks on a lib owning no in-cone module keep the cone scoped.
+            let mut cfg_out = base_cfg.clone();
+            let mut out_lib = v4_lib("Elsewhere", "Elsewhere", None);
+            out_lib.target_needs = vec!["someTarget".to_string()];
+            out_lib.unread_field = Some("Unsupported lean_lib field `extraDepTargets`".to_string());
+            cfg_out.dep_pkgs[0].libs.push(out_lib);
+            let cone_out =
+                compute_dep_import_cone(&cfg_out, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_out.get(0).is_ok(),
+                "marks on a lib owning no in-cone module must keep the cone scoped"
             );
             Ok(())
         };
