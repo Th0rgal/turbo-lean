@@ -59,3 +59,8 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 - **Base / prototype:** `dda74e72` (code `14edbd36`) → `91875542f63dc335280a63faec1a4ac577945bb6`. Hypothesis: eliminating per-import glob expansion brings 15,020-module discovery below 3 s. Stop at >5 s and identify the remaining caller.
 - **Stage 1: PARTIAL.** 30,040 alternating positive/negative prefix probes in 132 ms, including initial positive expansion. Full synthetic config + DAG 10.681 s, followed by 9.940 s output preflight, so the screening threshold failed. Separate instrumentation localized 4.889 s of an 8.289 s DAG to imported-macro hygiene. No real-repository speedup inferred. [Receipt and walk audit](programs/cold-build/EXP-A01.md).
 - **A2 correction:** four-core fixed-work overlap alone cannot hide 70% of the Batteries audit premium (optimistic ceiling 24.7%). Cold RBTree import refresh dominates both declarations; elaboration explains most of the additional mid-file delay. Historical Batteries receipts identify `456d55e0`, not the frontier's current head.
+
+### `EXP-A02` — Release preflight and audit CPU (Program A, Epoch 2)
+
+- **PARTIAL** (`f523648a` → `5ff77cff`). Synthetic release preflight exceeded the 1.5 s intervention threshold. Deduplication cut the single 15,020-module screen from 7.691 to 3.725 s, mostly in output validation.
+- **Keep coalescing opt-in.** Three interleaved Batteries rounds: audited wall vs `14edbd36` improved 5.03% at four jobs but regressed 2.18% at sixteen. The within-binary sixteen-job wall effect changed sign between campaigns. [Measurements, attribution and evidence limitations](programs/cold-build/EXP-A02.md).
