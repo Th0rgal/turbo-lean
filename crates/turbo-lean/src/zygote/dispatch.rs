@@ -3512,7 +3512,12 @@ pub(super) fn finish_eval_http_request(response: Result<Vec<u8>>) -> Result<Opti
         Ok(bytes) => serde_json::from_slice::<DaemonEvalEnvelope>(&bytes)
             .map(Some)
             .map_err(|err| anyhow::anyhow!("unparseable zygote /eval reply: {err}")),
-        Err(err) if is_expired_daemon_transport_error(&err) => Ok(None),
+        Err(err)
+            if is_expired_daemon_transport_error(&err)
+                || is_daemon_store_unavailable_error(&err) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(extract_http_error_detail(err)),
     }
 }
@@ -3705,6 +3710,9 @@ pub fn try_local_zygote_eval_with_args(
                         None,
                     )));
                 }
+            }
+            if is_daemon_store_unavailable_error(&e) {
+                return Ok(None);
             }
             if !is_expired_daemon_transport_error(&e) {
                 return Err(extract_http_error_detail(e));

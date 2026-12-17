@@ -1854,6 +1854,24 @@ pub(super) fn extract_http_error_detail(err: anyhow::Error) -> anyhow::Error {
 /// `/check-shard` error `code` for a shard the zygote could not import: unavailable, not rejected.
 pub(crate) const IMPORT_UNAVAILABLE_CODE: &str = "zygote_import_unavailable";
 
+/// Daemon error `code` for a request whose store open failed (e.g. lock contention): the daemon
+/// is alive, so the client runs the request locally instead of terminating it (C2-e).
+pub(crate) const STORE_UNAVAILABLE_CODE: &str = "daemon_store_unavailable";
+
+/// The JSON `code` of a daemon `HTTP request failed (<status>): {..}` error, if any.
+fn daemon_http_error_code(err: &anyhow::Error) -> Option<String> {
+    let s = err.to_string();
+    let (_, body) = s.split_once("): {")?;
+    let v = serde_json::from_str::<serde_json::Value>(&format!("{{{}", body)).ok()?;
+    v.get("code").and_then(|c| c.as_str()).map(str::to_string)
+}
+
+/// The daemon answered that it could not open its store: a live daemon, never a reason to
+/// SIGTERM it (only `is_expired_daemon_transport_error` is).
+pub(crate) fn is_daemon_store_unavailable_error(err: &anyhow::Error) -> bool {
+    daemon_http_error_code(err).as_deref() == Some(STORE_UNAVAILABLE_CODE)
+}
+
 /// The `/check-shard` error the daemon reports with `IMPORT_UNAVAILABLE_CODE`.
 #[derive(Debug)]
 pub(crate) struct ZygoteImportUnavailable(pub String);
@@ -1877,15 +1895,8 @@ pub(super) fn finish_check_shard_request(
         Ok(bytes) => parse_check_shard_resp(&bytes),
         Err(err) if is_expired_daemon_transport_error(&err) => Ok(None),
         Err(err) => {
-            let unavailable = err
-                .to_string()
-                .split_once("): {")
-                .and_then(|(_, body)| {
-                    serde_json::from_str::<serde_json::Value>(&format!("{{{}", body)).ok()
-                })
-                .is_some_and(|v| {
-                    v.get("code").and_then(|c| c.as_str()) == Some(IMPORT_UNAVAILABLE_CODE)
-                });
+            let unavailable = daemon_http_error_code(&err)
+                .is_some_and(|c| c == IMPORT_UNAVAILABLE_CODE || c == STORE_UNAVAILABLE_CODE);
             if unavailable {
                 Ok(None)
             } else {

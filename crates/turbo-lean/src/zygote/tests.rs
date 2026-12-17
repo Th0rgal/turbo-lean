@@ -2058,6 +2058,60 @@ use super::*;
     }
 
     #[test]
+    fn test_store_unavailable_reply_is_a_live_daemon_not_an_expired_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_store_unavail_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("not-a-dir"), b"x").unwrap();
+        let bad_root = dir.join("not-a-dir/store");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.ends_with(b"\r\n\r\n{}") {
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                    assert!(n > 0, "client closed early");
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                assert!(crate::server::open_request_store(&mut stream, Some(&bad_root)).is_none());
+            }
+        });
+        let request = |path: &str| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("http://{addr}/{path}"),
+                "application/json",
+                b"{}",
+                Some(5000),
+                None,
+                || {},
+            )
+            .unwrap_err()
+        };
+        // `/check-shard`: never an expired-daemon (SIGTERM) error; falls back locally.
+        let err = request("check-shard");
+        assert!(!is_expired_daemon_transport_error(&err), "{err:#}");
+        assert!(is_daemon_store_unavailable_error(&err), "{err:#}");
+        assert!(finish_check_shard_request(Err(err)).unwrap().is_none());
+        // `/eval`: likewise a local fallback, not an error or a daemon restart.
+        let err = request("eval");
+        assert!(!is_expired_daemon_transport_error(&err), "{err:#}");
+        assert!(finish_eval_http_request(Err(err)).unwrap().is_none());
+        server.join().unwrap();
+        // Other daemon errors are neither.
+        let other = anyhow::anyhow!("HTTP request failed (500): {{\"error\":\"proof failed\"}}");
+        assert!(!is_daemon_store_unavailable_error(&other));
+        assert!(finish_check_shard_request(Err(other)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_daemon_stop_recognizes_the_serve_subcommand_only() {
         for args in [
             b"turbo-lean\0serve\0".as_slice(),

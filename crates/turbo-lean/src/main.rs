@@ -54,6 +54,7 @@ pub fn build_epoch_short() -> &'static str {
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+#[cfg_attr(not(test), allow(unused_imports))]
 use db::TurboStore;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2111,7 +2112,7 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    let mut store = TurboStore::open(cli.cache_dir.as_deref())?;
+    let mut store = zygote::open_store_with_retry(cli.cache_dir.as_deref())?;
     // Dependency cones installed in this store are consulted unless explicitly disabled.
     if shm_cache::parse_relaxed_bool(&std::env::var("TURBO_LEAN_NO_DEP_CONES").unwrap_or_default())
         != Some(true)

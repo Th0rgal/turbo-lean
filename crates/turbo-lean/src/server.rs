@@ -1248,7 +1248,9 @@ pub fn serve_cas_http_with_auth(
                         );
                         return;
                     }
-                    let Ok(req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     match execute_fastcheck_payload_deferred(&req_store, &req) {
@@ -1291,7 +1293,9 @@ pub fn serve_cas_http_with_auth(
                         .map_err(|e| write_json_response(&mut stream, 400, &serde_json::json!({"status": "error", "error": format!("{e:#}")})))
                     else { return; };
                     req.lean_path = anchored;
-                    let Ok(mut req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(mut req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     let shard_domain = if caller_authorized_trusted {
@@ -1351,7 +1355,9 @@ pub fn serve_cas_http_with_auth(
                     if !caller_authorized_trusted {
                         req.trust_domain = "untrusted".to_string();
                     }
-                    let Ok(mut req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(mut req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     match execute_check_shards_batch_payload_deferred(
@@ -1452,7 +1458,9 @@ pub fn serve_cas_http_with_auth(
                                 return;
                             }
                         };
-                    let Ok(req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     let src = if !req.source.is_empty() {
@@ -3255,6 +3263,28 @@ fn write_pack_response(stream: &mut impl Write, status: u16, body: &[u8]) -> Res
     write_http_response_with_headers(stream, status, "application/octet-stream", &extra, body)
 }
 
+/// C2-e: open the daemon's store for one request with the bounded busy retry. On failure,
+/// answer `503` with `code: STORE_UNAVAILABLE_CODE` instead of dropping the connection, which
+/// clients would take for an expired daemon and SIGTERM, killing it for every agent.
+pub(crate) fn open_request_store(
+    stream: &mut impl Write,
+    store_root: Option<&Path>,
+) -> Option<TurboStore> {
+    match crate::zygote::open_store_with_retry(store_root) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            let body = serde_json::json!({
+                "ok": false,
+                "status": "error",
+                "code": crate::zygote::STORE_UNAVAILABLE_CODE,
+                "error": format!("daemon store unavailable: {error:#}"),
+            });
+            let _ = write_json_response(stream, 503, &body);
+            None
+        }
+    }
+}
+
 fn write_json_response(
     stream: &mut impl Write,
     status: u16,
@@ -3343,6 +3373,32 @@ fn write_http_response_with_headers(
 #[cfg(test)]
 mod bind_auth_tests {
     use super::*;
+
+    #[test]
+    fn unopenable_store_answers_structured_503_instead_of_dropping_the_connection() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_store_503_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        let mut out = Vec::new();
+        assert!(open_request_store(&mut out, Some(&blocker.join("store"))).is_none());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+        let body: serde_json::Value =
+            serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], crate::zygote::STORE_UNAVAILABLE_CODE);
+        assert!(body["error"].as_str().unwrap().contains("daemon store unavailable"));
+        // A good store root still opens (through the busy retry) and writes nothing.
+        let mut out = Vec::new();
+        assert!(open_request_store(&mut out, Some(&dir.join("store"))).is_some());
+        assert!(out.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn eval_identity_mismatch_body_includes_both_identities() {
