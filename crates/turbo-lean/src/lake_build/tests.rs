@@ -6612,6 +6612,77 @@ lean_lib «PrintAxioms» where
         Ok(())
     }
 
+    /// H-B4': a clean-worktree rebuild restores the whole Lake link of an executable from CAS (Lake then
+    /// replays it as up to date), even when a cache-excluded module keeps `module_full` unpublished; any
+    /// change to a linked `.c`, a Lake configuration or the compiler environment selects another key; a
+    /// stale entry fails the Lake-trace freshness check and a foreign file set is refused.
+    #[cfg(unix)]
+    #[test]
+    fn executable_link_is_restored_from_cas_by_exact_inputs_hb4() -> Result<()> {
+        use crate::module_builder::{resolve_project_config, resolve_requested_exe_link_targets};
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("exe-cas-{}-{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(tmp.join("proj/App"))?;
+        let root = tmp.join("proj").canonicalize()?;
+        let tc = "leanprover/lean4:v4.36.0";
+        for (p, s) in [("lean-toolchain", format!("{tc}\n")), ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\", \"tool\", \"other\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n[[lean_exe]]\nname = \"other\"\nroot = \"Other\"\n".into()), ("App.lean", "import App.A\nimport App.Eff\n".into()), ("App/A.lean", "def a : Nat := 7\n".into()), ("App/Eff.lean", "unsafe def effImpl : Nat := 3\n@[implemented_by effImpl] def eff : Nat := 3\n".into()), ("Main.lean", "import App\ndef main : IO Unit := IO.println s!\"{a + eff}\"\n".into()), ("Other.lean", "def main : IO Unit := IO.println 5\n".into())] {
+            fs::write(root.join(p), s)?;
+        }
+        let res = (|| -> Result<()> {
+            let mut store = TurboStore::open(Some(&tmp.join("store")))?;
+            let run = |s: &mut TurboStore| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+                Ok(String::from_utf8(Command::new(root.join(".lake/build/bin/tool")).output()?.stdout)?.trim().to_string())
+            };
+            assert_eq!(run(&mut store)?, "10");
+            let cfg = resolve_project_config(&root)?;
+            let exes = resolve_requested_exe_link_targets(&cfg, &[]).0;
+            let tool = exes.iter().find(|t| t.lake_spec.ends_with("/tool:exe")).context("tool")?.clone();
+            let other = exes.iter().find(|t| t.lake_spec.ends_with("/other:exe")).context("other")?.clone();
+            let key = executable_link_cache_key(&cfg, tc, &tool)?.context("tool key")?;
+            let entry = store.get_cached_action(&key, "local_unaudited")?.context("published exe link")?;
+            assert_eq!(entry.len(), 4 + 3 * 4, "binary sidecars plus four objects with sidecars");
+            let bin = root.join(".lake/build/bin/tool");
+            let linked = fs::read(&bin)?;
+            // Clean worktree: modules come back from CAS and the link is restored rather than relinked.
+            fs::remove_dir_all(root.join(".lake/build"))?;
+            assert_eq!(run(&mut store)?, "10");
+            assert_eq!(fs::read(&bin)?, linked);
+            let lake = Command::new("lake").current_dir(&root).args(["build", "tool", "-v"]).env("SANDBOXED_ALLOW_RAW_LAKE", "1").output()?;
+            let log = String::from_utf8_lossy(&lake.stdout).into_owned();
+            assert!(lake.status.success() && log.contains("Replayed tool:exe") && !log.contains("Linking") && !log.contains("Compiling"), "{log}");
+            fs::remove_dir_all(root.join(".lake/build/bin"))?;
+            assert!(restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
+            assert_eq!(fs::read(&bin)?, linked);
+            // A foreign file set under the key is refused.
+            let err = restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &other).unwrap_err();
+            assert!(err.to_string().contains("does not match its link closure"), "{err:#}");
+            // Inputs: a linked `.c`, a Lake configuration and the compiler environment all select new keys.
+            let c = root.join(".lake/build/ir/App/A.c");
+            let c_orig = fs::read(&c)?;
+            fs::write(&c, [c_orig.as_slice(), b"\n/* changed */\n"].concat())?;
+            assert_ne!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
+            // The stale entry materializes, but its object traces name the old `.c`: not fresh.
+            assert!(!restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
+            fs::write(&c, &c_orig)?;
+            assert_eq!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
+            let lakefile = fs::read_to_string(root.join("lakefile.toml"))?;
+            fs::write(root.join("lakefile.toml"), format!("{lakefile}# moreLinkArgs edits change the key\n"))?;
+            assert_ne!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
+            fs::write(root.join("lakefile.toml"), &lakefile)?;
+            std::env::set_var("LEAN_CC", "/nonexistent/cc");
+            let with_cc = executable_link_cache_key(&cfg, tc, &tool);
+            std::env::remove_var("LEAN_CC");
+            assert_ne!(with_cc?.as_deref(), Some(key.as_str()));
+            // An edited source relinks and the new binary is correct.
+            fs::write(root.join("App/A.lean"), "def a : Nat := 8\n")?;
+            assert_eq!(run(&mut store)?, "11");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        res
+    }
+
 #[test]
 fn module_proof_only_edit_prunes_impact_and_rewrites_no_dependent_outputs() -> Result<()> {
     let _guard = crate::pack::tests::env_test_lock()
