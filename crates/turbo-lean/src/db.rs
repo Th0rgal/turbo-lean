@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn canonical_digest(hash: &str) -> bool {
+pub(crate) fn canonical_digest(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -257,23 +257,27 @@ fn deepest_preexisting_boundary_for_locks(raw_locks: &Path) -> Result<(PathBuf, 
 ///   failing closed on genuine I/O errors (`EIO`, `ENOSPC`, etc.) or on barriers whose `File::open`
 ///   succeeded (`PermissionDenied` from the sync/fsync itself).
 pub(crate) fn ensure_store_locks_dir_durable(store_root: &Path) -> Result<PathBuf> {
-    let raw_locks = if store_root.is_absolute() {
-        store_root.join("locks")
-    } else {
-        std::env::current_dir()?.join(store_root).join("locks")
-    };
-    if raw_locks.join(STORE_TREE_DURABLE_MARKER).exists() {
-        return Ok(fs::canonicalize(&raw_locks)?);
+    let raw_store = if store_root.is_absolute() { store_root.to_path_buf() } else { std::env::current_dir()?.join(store_root) };
+    crate::shm_cache::register_store_root(store_root);
+    crate::shm_cache::register_store_root(&raw_store);
+    let raw_locks = raw_store.join("locks");
+    if open_store_subdir_fd(&raw_store, "locks", false)
+        .and_then(|lfd| open_file_in_dir_nofollow(&lfd, STORE_TREE_DURABLE_MARKER, false, false))
+        .is_ok()
+    {
+        return Ok(fs::canonicalize(&raw_store)?.join("locks"));
     }
-    let (pre_existing_boundary, missing_prefixes) =
-        deepest_preexisting_boundary_for_locks(&raw_locks)?;
-    fs::create_dir_all(&raw_locks)?;
-    let abs_locks = fs::canonicalize(&raw_locks)?;
-    let abs_marker = abs_locks.join(STORE_TREE_DURABLE_MARKER);
-    if abs_marker.exists() {
+    if fs::symlink_metadata(&raw_locks).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::from_raw_os_error(libc::ELOOP)).with_context(|| format!("Refusing symlinked locks {}", raw_locks.display()));
+    }
+    let (pre_existing_boundary, missing_prefixes) = deepest_preexisting_boundary_for_locks(&raw_locks)?;
+    fs::create_dir_all(&raw_store)?;
+    let locks_fd = open_store_subdir_fd(&raw_store, "locks", true)?;
+    let abs_locks = fs::canonicalize(&raw_store)?.join("locks");
+    if open_file_in_dir_nofollow(&locks_fd, STORE_TREE_DURABLE_MARKER, false, false).is_ok() {
         return Ok(abs_locks);
     }
-    sync_dir(&abs_locks)?;
+    durability_barrier(&locks_fd)?;
     let abs_store = abs_locks.parent().unwrap_or(&abs_locks);
     let required_stop = if same_dir_inode(&pre_existing_boundary, &abs_locks)
         || same_dir_inode(&pre_existing_boundary, abs_store)
@@ -340,31 +344,23 @@ pub(crate) fn ensure_store_locks_dir_durable(store_root: &Path) -> Result<PathBu
         }
         anc = p.parent();
     }
-    if !abs_marker.exists() {
-        write_bytes_durable(&abs_marker, b"1\n", &[])?;
+    if open_file_in_dir_nofollow(&locks_fd, STORE_TREE_DURABLE_MARKER, false, false).is_err() {
+        write_in_store_subdir_durable(&raw_store, "locks", STORE_TREE_DURABLE_MARKER, 0o644, b"1\n")?;
     }
     Ok(abs_locks)
 }
 
-fn open_gc_publish_lock_file(store_root: &Path) -> Result<File> {
-    let locks_dir = ensure_store_locks_dir_durable(store_root)?;
-    let lock_path = locks_dir.join("gc_publish.lock");
-    let created_lock = !lock_path.exists();
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    if created_lock {
-        sync_dir(&locks_dir)?;
-    }
+pub(crate) fn open_store_lock_durable(store_root: &Path, name: &str) -> Result<File> {
+    let _ = ensure_store_locks_dir_durable(store_root)?;
+    let created = open_store_lock_file(store_root, name, false).is_err();
+    let file = open_store_lock_file(store_root, name, true)?;
+    if created { sync_store_subdir(store_root, "locks")?; }
     Ok(file)
 }
 
 pub fn acquire_cas_publication_guard(store_root: &Path) -> Result<CasPublicationGuard> {
     use std::os::unix::io::AsRawFd;
-    let file = open_gc_publish_lock_file(store_root)?;
+    let file = open_store_lock_durable(store_root, "gc_publish.lock")?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) } != 0 {
         return Err(std::io::Error::last_os_error()).context("flock(LOCK_SH) gc_publish.lock");
     }
@@ -373,7 +369,7 @@ pub fn acquire_cas_publication_guard(store_root: &Path) -> Result<CasPublication
 
 fn try_acquire_cas_gc_guard(store_root: &Path) -> Result<Option<CasExclusiveGcGuard>> {
     use std::os::unix::io::AsRawFd;
-    let file = open_gc_publish_lock_file(store_root)?;
+    let file = open_store_lock_durable(store_root, "gc_publish.lock")?;
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         Ok(Some(CasExclusiveGcGuard { file }))
     } else {
@@ -642,49 +638,24 @@ fn fill_os_csprng_bytes(buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_verified_replay_hmac_key_file(
-    key_path: &Path,
-    disallowed_roots: &[PathBuf],
-) -> Option<[u8; 32]> {
-    if path_is_inside_any_disallowed_root(key_path, disallowed_roots) {
+fn read_verified_replay_hmac_key_file(key_path: &Path, disallowed_roots: &[PathBuf]) -> Option<[u8; 32]> {
+    let store_root = key_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if path_is_inside_any_disallowed_root(store_root, disallowed_roots) || path_is_inside_any_disallowed_root(key_path, disallowed_roots) {
+        return None;
+    }
+    if matches!(open_store_subdir_fd(store_root, "locks", false), Err(e) if e.kind() != std::io::ErrorKind::NotFound) {
         return None;
     }
     #[cfg(unix)]
     {
-        use std::io::Read;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        let sym_meta = fs::symlink_metadata(key_path).ok()?;
-        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
-            return None;
-        }
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(key_path).ok()?;
-        let meta = f.metadata().ok()?;
-        let euid = unsafe { libc::geteuid() };
-        if !meta.file_type().is_file()
-            || meta.uid() != euid
-            || (meta.mode() & 0o077) != 0
-            || meta.len() != 32
-        {
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let (mut f, meta) = open_store_regular_nofollow(store_root, key_path).ok()?;
+        if !meta.file_type().is_file() || meta.uid() != unsafe { libc::geteuid() } || (meta.mode() & 0o077) != 0 || meta.len() != 32 {
             return None;
         }
         let mut key = [0u8; 32];
         f.read_exact(&mut key).ok()?;
-        if key.iter().all(|&b| b == 0) {
-            return None;
-        }
-        Some(key)
-    }
-    #[cfg(not(unix))]
-    {
-        let bytes = fs::read(key_path).ok()?;
-        if bytes.len() != 32 || bytes.iter().all(|&b| b == 0) {
-            return None;
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        Some(key)
+        (!key.iter().all(|&b| b == 0)).then_some(key)
     }
 }
 
@@ -698,68 +669,55 @@ pub(crate) fn export_auth_key(workspace: Option<&Path>) -> Option<[u8; 32]> {
     get_or_create_verified_replay_hmac_key(&root, &excluded)
 }
 
-fn get_or_create_verified_replay_hmac_key(
-    store_root: &Path,
-    disallowed_roots: &[PathBuf],
-) -> Option<[u8; 32]> {
-    let db_path = store_root.join("state.db");
-    let key_path = store_root.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME);
-    if path_is_inside_any_disallowed_root(store_root, disallowed_roots)
-        || path_is_inside_any_disallowed_root(&db_path, disallowed_roots)
-        || path_is_inside_any_disallowed_root(&key_path, disallowed_roots)
-    {
-        return None;
+fn get_or_create_verified_replay_hmac_key_checked(store_root: &Path, disallowed_roots: &[PathBuf]) -> Result<Option<[u8; 32]>> {
+    use std::os::unix::{fs::PermissionsExt, io::AsRawFd};
+    let (db_path, key_path) = (store_root.join("state.db"), store_root.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME));
+    if [store_root, db_path.as_path(), key_path.as_path()].iter().any(|p| path_is_inside_any_disallowed_root(p, disallowed_roots)) {
+        return Ok(None);
     }
-    if let Some(existing) = read_verified_replay_hmac_key_file(&key_path, disallowed_roots) {
-        return Some(existing);
+    ignore_missing(open_store_subdir_fd(store_root, "locks", false).map(drop))?;
+    if let Some(existing) = read_verified_replay_hmac_key_file(&key_path, disallowed_roots) { return Ok(Some(existing)); }
+    let lock_file = open_store_lock_file(store_root, "verifier_replay_hmac_key.lock", true)?;
+    while unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted { return Err(err.into()); }
     }
-    let lock_path = store_root.join("locks/verifier_replay_hmac_key.lock");
-    let _lock = crate::shm_cache::acquire_flock(&lock_path, true, false).ok()??;
-    if let Some(existing) = read_verified_replay_hmac_key_file(&key_path, disallowed_roots) {
-        return Some(existing);
-    }
-    // Remove any corrupt/untrusted file at `key_path` only if it is not a directory, then atomically install 0600 key.
-    if let Ok(meta) = fs::symlink_metadata(&key_path) {
-        if meta.file_type().is_dir() {
-            return None;
+    struct ReplayLockGuard(File);
+    impl Drop for ReplayLockGuard { fn drop(&mut self) { unlock_flock_fd(&self.0); } }
+    let _lock = ReplayLockGuard(lock_file);
+    if let Some(existing) = read_verified_replay_hmac_key_file(&key_path, disallowed_roots) { return Ok(Some(existing)); }
+    let (root_fd, key_c) = (open_dir_fd(store_root, false)?, c_store_leaf(VERIFIER_REPLAY_HMAC_KEY_FILENAME)?);
+    match stat_in_dir_nofollow(&root_fd, &key_c) {
+        Ok((mode, _, _)) => {
+            anyhow::ensure!((mode & libc::S_IFMT) == libc::S_IFREG, "Refusing non-regular replay HMAC key");
+            let _ = unlinkat_in_dir(&root_fd, &key_c);
         }
-        let _ = fs::remove_file(&key_path);
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     let mut fresh_key = [0u8; 32];
-    fill_os_csprng_bytes(&mut fresh_key).ok()?;
-    let tmp_path = store_root.join(format!(
-        ".verifier_replay_hmac_key.tmp.{}.{}",
-        std::process::id(),
-        crate::pack::next_tmp_id()
-    ));
-    let wrote = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
+    fill_os_csprng_bytes(&mut fresh_key)?;
+    let (mut f, tmp_name) = open_unique_staging_file_at(root_fd.as_raw_fd(), ".verifier_replay_hmac_key", 0o600)?;
+    let install = (|| -> std::io::Result<()> {
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
         f.write_all(&fresh_key)?;
-        f.sync_all()?;
-        Ok(())
+        durability_barrier(&f)?;
+        if unsafe { libc::renameat(root_fd.as_raw_fd(), tmp_name.as_ptr(), root_fd.as_raw_fd(), key_c.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        durability_barrier(&root_fd)
     })();
-    if wrote.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return None;
+    drop(f);
+    if let Err(e) = install {
+        let _ = unlinkat_in_dir(&root_fd, &tmp_name);
+        if let Some(existing) = read_verified_replay_hmac_key_file(&key_path, disallowed_roots) { return Ok(Some(existing)); }
+        return Err(e.into());
     }
-    if fs::rename(&tmp_path, &key_path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return read_verified_replay_hmac_key_file(&key_path, disallowed_roots);
-    }
-    read_verified_replay_hmac_key_file(&key_path, disallowed_roots)
+    read_verified_replay_hmac_key_file(&key_path, disallowed_roots).map(Some).context("Failed to verify installed replay HMAC key")
+}
+
+fn get_or_create_verified_replay_hmac_key(store_root: &Path, disallowed_roots: &[PathBuf]) -> Option<[u8; 32]> {
+    get_or_create_verified_replay_hmac_key_checked(store_root, disallowed_roots).ok().flatten()
 }
 
 #[cfg(test)]
@@ -1018,49 +976,48 @@ impl TurboStore {
     }
 
     fn open_db(root: &Path) -> Result<Connection> {
+        use std::os::unix::io::AsRawFd;
+        crate::shm_cache::register_store_root(root);
         let db_path = root.join("state.db");
-        let has_header = || fs::metadata(&db_path).is_ok_and(|meta| meta.len() >= 4096);
+        let has_header = || -> Result<bool> { Ok(check_store_sqlite_files_nofollow(root)?.is_some_and(|n| n >= 4096)) };
         let lock_init = || -> Result<File> {
-            let locks = File::open(ensure_store_locks_dir_durable(root)?)?;
+            let _ = ensure_store_locks_dir_durable(root)?;
+            let locks = open_store_subdir_fd(root, "locks", false)?;
             locks.lock()?;
             Ok(locks)
         };
-        let mut guard = if has_header() { None } else { Some(lock_init()?) };
-        if !has_header() {
+        let mut guard = if has_header()? { None } else { Some(lock_init()?) };
+        let cold = !has_header()?;
+        if cold { crate::pack::purge_orphan_locks_sidecars_on_cold_db_durable(root)?; }
+        let root_fd = open_dir_fd(root, false)?;
+        for sub in ["locks", "blobs", "staging"] { child_directory(&root_fd, std::ffi::OsStr::new(sub), true)?; }
+        verify_sqlite_files_in_dir_nofollow(&root_fd)?;
+        if cold {
+            durability_barrier(&root_fd)?;
             let (template_path, _) = template_shm_path();
-            crate::pack::purge_orphan_locks_sidecars_on_cold_db_durable(root)?;
-            for sub in ["blobs", "staging"] {
-                fs::create_dir_all(root.join(sub))?;
-            }
-            sync_dir(root)?;
-            if template_path.exists() {
-                let tmp = root.join(format!("state.db.init.{}", crate::pack::next_tmp_id()));
-                if fs::copy(&template_path, &tmp).is_ok() {
-                    let _ = fs::hard_link(&tmp, &db_path);
+            if let Ok((mut tf, _)) = open_regular_nofollow(&template_path) {
+                if let Ok((mut df, tmp_c)) = open_unique_staging_file_at(root_fd.as_raw_fd(), ".state.db.init", 0o644) {
+                    if std::io::copy(&mut tf, &mut df).is_ok() {
+                        let db_c = c_store_leaf("state.db")?;
+                        unsafe { let _ = libc::linkat(root_fd.as_raw_fd(), tmp_c.as_ptr(), root_fd.as_raw_fd(), db_c.as_ptr(), 0); }
+                    }
+                    drop(df);
+                    let _ = unlinkat_in_dir(&root_fd, &tmp_c);
                 }
-                let _ = fs::remove_file(tmp);
             }
+            verify_sqlite_files_in_dir_nofollow(&root_fd)?;
         }
-        let conn = Connection::open(&db_path)
-            .with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
+        let conn = Connection::open(&db_path).with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        conn.set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        )?;
-        conn.execute_batch(
-            "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;
-             PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;",
-        )?;
+        conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;")?;
+        verify_sqlite_files_in_dir_nofollow(&root_fd)?;
         let version = || conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
         if version()? < 8 {
-            if guard.is_none() {
-                guard = Some(lock_init()?);
-            }
+            if guard.is_none() { guard = Some(lock_init()?); }
             let uver = version()?;
-            if uver < 8 {
-                Self::initialize_schema(&conn, root, uver)?;
-            }
+            if uver < 8 { Self::initialize_schema(&conn, root, uver)?; }
+            verify_sqlite_files_in_dir_nofollow(&root_fd)?;
         }
         drop(guard);
         Ok(conn)
@@ -1180,7 +1137,7 @@ impl TurboStore {
                     tx.execute(&format!("DELETE FROM {table}"), [])?;
                 }
             }
-            let _ = fs::remove_file(root.join("file_splits.sst"));
+            let _ = unlink_store_nofollow(root, &root.join("file_splits.sst"));
             tx.execute_batch("PRAGMA user_version = 8;")?;
             tx.commit()?;
         }
@@ -1305,7 +1262,7 @@ impl TurboStore {
             return out;
         }
         let sst_path = self.root.join("file_splits.sst");
-        let Ok(mut file) = fs::File::open(&sst_path) else {
+        let Ok((mut file, _)) = open_store_regular_nofollow(&self.root, &sst_path) else {
             return out;
         };
         let Some((bloom, entries)) = Self::leansys_sst_read_index(&mut file) else {
@@ -1356,7 +1313,7 @@ impl TurboStore {
         }
         let mut merged = std::collections::HashMap::new();
         let sst_path = self.root.join("file_splits.sst");
-        if let Ok(mut file) = fs::File::open(&sst_path) {
+        if let Ok((mut file, _)) = open_store_regular_nofollow(&self.root, &sst_path) {
             if let Some((_, existing_idx)) = Self::leansys_sst_read_index(&mut file) {
                 for (k, v_off, v_len) in existing_idx {
                     if file.seek(SeekFrom::Start(v_off)).is_ok() {
@@ -1411,6 +1368,11 @@ impl TurboStore {
             bloom,
         ) {
             anyhow::bail!("C-ABI gate `leansys_verify_sst_block` rejected file_splits.sst");
+        }
+        match stat_store_nofollow(&self.root, &sst_path) {
+            Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
         let created = match sst_path.parent() {
             Some(parent) => ensure_dir_tracking(parent, &self.root)?,
@@ -1604,6 +1566,7 @@ impl TurboStore {
     /// Return a RAM-backed `tmpfs` staging directory (`/dev/shm/turbo-lean-staging-<uid>`) when available,
     /// falling back to `self.root.join("staging")` so temporary `.lean` shard files never touch disk.
     pub fn fast_staging_dir(&self) -> PathBuf {
+        crate::shm_cache::register_store_root(&self.root);
         if Path::new("/dev/shm").is_dir() || std::env::var("TURBO_LEAN_STAGING_DIR").is_ok() {
             if let Some(dir) = crate::shm_cache::ensure_verified_private_staging_dir(None) {
                 return dir;
@@ -1611,23 +1574,19 @@ impl TurboStore {
         }
         let fallback = self.root.join("staging");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            if fs::symlink_metadata(&fallback).is_err() {
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true).mode(0o700);
-                let _ = builder.create(&fallback);
+        return match open_store_subdir_fd(&self.root, "staging", true) {
+            Ok(fd) => {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fd.set_permissions(fs::Permissions::from_mode(0o700));
+                fallback
             }
-            if fs::symlink_metadata(&fallback)
-                .ok()
-                .is_some_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
-            {
-                let _ = fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700));
-            }
-        }
+            Err(_) => PathBuf::from("/dev/null/turbo-lean-invalid-staging"),
+        };
         #[cfg(not(unix))]
-        let _ = fs::create_dir_all(&fallback);
-        fallback
+        {
+            let _ = fs::create_dir_all(&fallback);
+            fallback
+        }
     }
 
     /// Batch-lookup multiple theorem shard keys in a single SQLite pass, verifying that the
@@ -1836,53 +1795,29 @@ impl TurboStore {
     /// directory. Fails closed (`Err`) if any barrier fails so callers never retire recovery spools
     /// or publish warm-import stamps ahead of SQLite durability.
     pub(crate) fn sync_sqlite_durable(&self) -> Result<()> {
-        let prior_sync: i64 = self
-            .conn
-            .query_row("PRAGMA synchronous", [], |r| r.get(0))
-            .unwrap_or(1);
+        let root_fd = open_dir_fd(&self.root, false)?;
+        verify_sqlite_files_in_dir_nofollow(&root_fd)?;
+        let prior_sync: i64 = self.conn.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap_or(1);
         self.conn.execute_batch("PRAGMA synchronous = FULL;")?;
-        let ckpt_res: Result<(i64, i64, i64)> = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+        let ckpt_res: Result<(i64, i64, i64)> = self.conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(Into::into);
-        let _ = self
-            .conn
-            .execute_batch(&format!("PRAGMA synchronous = {};", prior_sync.max(1)));
+        let _ = self.conn.execute_batch(&format!("PRAGMA synchronous = {};", prior_sync.max(1)));
         let (_busy, log_frames, ckpt_frames) = ckpt_res?;
-
-        let db_path = self.root.join("state.db");
-        let db_file = File::open(&db_path)
+        let (db_path, wal_path) = (self.root.join("state.db"), self.root.join("state.db-wal"));
+        let (db_file, _) = open_store_regular_nofollow(&self.root, &db_path)
             .with_context(|| format!("open {} for SQLite durability barrier", db_path.display()))?;
-        durability_barrier(&db_file).with_context(|| {
-            format!("fsync {} for SQLite durability barrier", db_path.display())
-        })?;
-
-        let wal_path = self.root.join("state.db-wal");
-        match File::open(&wal_path) {
-            Ok(wal_file) => {
-                durability_barrier(&wal_file).with_context(|| {
-                    format!("fsync {} for SQLite durability barrier", wal_path.display())
-                })?;
-                sync_dir(&self.root)?;
+        durability_barrier(&db_file).with_context(|| format!("fsync {} for SQLite durability barrier", db_path.display()))?;
+        match open_store_regular_nofollow(&self.root, &wal_path) {
+            Ok((wal_file, _)) => {
+                durability_barrier(&wal_file).with_context(|| format!("fsync {} for SQLite durability barrier", wal_path.display()))?;
+                durability_barrier(&root_fd)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if log_frames > ckpt_frames {
-                    anyhow::bail!(
-                        "SQLite WAL {} disappeared with {} uncheckpointed frames ({} logged, {} checkpointed)",
-                        wal_path.display(),
-                        log_frames - ckpt_frames,
-                        log_frames,
-                        ckpt_frames
-                    );
-                }
+                anyhow::ensure!(log_frames <= ckpt_frames, "SQLite WAL {} disappeared with {} uncheckpointed frames ({} logged, {} checkpointed)",
+                    wal_path.display(), log_frames - ckpt_frames, log_frames, ckpt_frames);
             }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("open {} for SQLite durability barrier", wal_path.display())
-                });
-            }
+            Err(e) => return Err(e).with_context(|| format!("open {} for SQLite durability barrier", wal_path.display())),
         }
         Ok(())
     }
@@ -2070,10 +2005,9 @@ impl TurboStore {
         kind: &str,
         trust_domain: &str,
     ) -> Result<SingleflightOutcome> {
-        let locks_dir = self.root.join("locks");
-        let done_path = locks_dir.join(format!("{}.done", action_key));
+        let done_name = format!("{action_key}.done");
         if trust_domain == "trusted" {
-            if let Ok(done_bytes) = fs::read(&done_path) {
+            if let Some((done_bytes, _)) = read_in_store_subdir(&self.root, "locks", &done_name)? {
                 if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                     if self.done_outputs_valid(action_key, trust_domain, &outputs) {
                         if let Ok(tx) = write_tx(&self.conn) {
@@ -2102,14 +2036,9 @@ impl TurboStore {
             });
         }
 
-        let lock_path = locks_dir.join(format!("{}.lock", action_key));
-        let waiters_path = locks_dir.join(format!("{}.waiters", action_key));
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)?;
+        let lock_name = format!("{action_key}.lock");
+        let waiters_name = format!("{action_key}.waiters");
+        let lock_file = open_store_lock_file(&self.root, &lock_name, true)?;
 
         use std::os::unix::io::AsRawFd;
         let fd = lock_file.as_raw_fd();
@@ -2122,13 +2051,7 @@ impl TurboStore {
             // Another agent is currently running this exact action!
             waited_on_peer = true;
             let mut counted_by_leader = false;
-            if let Ok(mut wf) = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&waiters_path)
-            {
+            if let Ok(mut wf) = open_store_lock_file(&self.root, &waiters_name, true) {
                 let wfd = wf.as_raw_fd();
                 if unsafe { libc::flock(wfd, libc::LOCK_EX) } == 0 {
                     let mut buf = Vec::new();
@@ -2151,7 +2074,7 @@ impl TurboStore {
             }
 
             if trust_domain == "trusted" {
-                if let Ok(done_bytes) = fs::read(&done_path) {
+                if let Ok(Some((done_bytes, _))) = read_in_store_subdir(&self.root, "locks", &done_name) {
                     if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                         if self.done_outputs_valid(action_key, trust_domain, &outputs) {
                             if !counted_by_leader {
@@ -2189,7 +2112,12 @@ impl TurboStore {
         // `.lock` files are never unlinked, so `lock_file` is always the inode at `lock_path`;
         // verify defensively and restart if anything external replaced it.
         let lock_id = |m: fs::Metadata| (m.dev(), m.ino());
-        if fs::metadata(&lock_path).ok().map(lock_id) != lock_file.metadata().ok().map(lock_id) {
+        if open_store_lock_file(&self.root, &lock_name, false)
+            .and_then(|f| f.metadata())
+            .ok()
+            .map(lock_id)
+            != lock_file.metadata().ok().map(lock_id)
+        {
             unsafe {
                 libc::flock(fd, libc::LOCK_UN);
             }
@@ -2215,8 +2143,8 @@ impl TurboStore {
         }
 
         if waited_on_peer {
-            let _ = fs::remove_file(&done_path);
-            let _ = fs::remove_file(&waiters_path);
+            let _ = unlink_in_store_subdir(&self.root, "locks", &done_name, false);
+            let _ = unlink_in_store_subdir(&self.root, "locks", &waiters_name, false);
         }
 
         Ok(SingleflightOutcome::Leader(SingleflightLease {
@@ -2233,16 +2161,18 @@ impl TurboStore {
     // another action lease while holding this lock. Contention must not
     // send a competing writer down the unconditional replace path.
     pub(crate) fn native_ingest_guard(&self) -> Result<File> {
-        let dir = open_dir_fd(&self.root.join("blobs"), true)?;
+        let dir = open_store_subdir_fd(&self.root, "blobs", false)?;
         let start = std::time::Instant::now();
+        let mut delay = std::time::Duration::from_micros(500);
         loop {
-            match dir.try_lock() {
+            match try_flock_fd(&dir, true) {
                 Ok(()) => return Ok(dir),
-                Err(fs::TryLockError::WouldBlock) => {
-                    anyhow::ensure!(start.elapsed().as_secs() < 2, "native CAS ingest busy");
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    anyhow::ensure!(start.elapsed().as_secs() < 10, "native CAS ingest busy");
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(std::time::Duration::from_millis(5));
                 }
-                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -2274,9 +2204,9 @@ impl TurboStore {
             dirs.insert(parent.to_owned());
             dirs.extend(ensure_dir_tracking(parent, &self.root)?);
         } else {
-            sync_dir(parent)?;
+            sync_store_dir(&self.root, parent)?;
             for dir in ensure_dir_tracking(parent, &self.root)? {
-                sync_dir(&dir)?;
+                sync_store_dir(&self.root, &dir)?;
             }
         }
         Ok(NativePeer::Eligible)
@@ -2295,7 +2225,7 @@ impl TurboStore {
             "Ambiguous native CAS kind for {hash}"
         );
         let dest = self.blob_path(hash);
-        let (mut peer, meta) = match open_regular_nofollow(&dest) {
+        let (mut peer, meta) = match open_store_regular_nofollow(&self.root, &dest) {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NativePeer::Missing),
             Err(e) => return Err(e.into()),
@@ -2337,7 +2267,7 @@ impl TurboStore {
             return Ok(NativePeer::LocalCopy(meta));
         }
         durability_barrier(&peer)?;
-        let current = fs::symlink_metadata(&dest)?;
+        let (_, current) = open_store_regular_nofollow(&self.root, &dest)?;
         anyhow::ensure!(
             current.is_file() && current.mode() == meta.mode()
                 && (current.dev(), current.ino()) == (meta.dev(), meta.ino())
@@ -2473,7 +2403,7 @@ impl TurboStore {
                 if borrowed.contains(hash) {
                     self.require_unit_peer(out)?;
                 }
-                let (_, meta) = open_regular_nofollow(&self.blob_path(hash))?;
+                let (_, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
                 if let Some((ino, _, _)) = seen_blobs.get(hash) {
                     anyhow::ensure!(*ino == meta.ino() as i64, "Unit staging inode changed");
                 }
@@ -2788,7 +2718,7 @@ impl TurboStore {
                         let mut dirs: Vec<PathBuf> = created_parents.into_iter().collect();
                         dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
                         for dir in dirs {
-                            let _ = sync_dir(&dir);
+                            let _ = sync_store_dir(&self.root, &dir);
                         }
                         return Err(e);
                     }
@@ -2810,7 +2740,7 @@ impl TurboStore {
         let mut dirs: Vec<PathBuf> = created_parents.into_iter().collect();
         dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for dir in dirs {
-            sync_dir(&dir)?;
+            sync_store_dir(&self.root, &dir)?;
         }
 
         *self.inflight_staged_shards.borrow_mut() = Some(StagedTheoremShards {
@@ -2954,11 +2884,7 @@ impl TurboStore {
             drop(pragma_guard);
             Ok(())
         })();
-        let _ = fs::remove_file(
-            self.root
-                .join("locks")
-                .join("cached_portable_manifest.json"),
-        );
+        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
         res?;
         if let Some((ak, entry)) = lease_done_entry {
             self.write_singleflight_done(&ak, &[entry])?;
@@ -2993,16 +2919,9 @@ impl TurboStore {
 
     fn seal_singleflight_waiters(&self, action_key: &str) -> i64 {
         use std::os::unix::io::AsRawFd;
-        let waiters_path = self
-            .root
-            .join("locks")
-            .join(format!("{}.waiters", action_key));
+        let waiters_name = format!("{action_key}.waiters");
         let mut count = 0i64;
-        if let Ok(mut wf) = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&waiters_path)
-        {
+        if let Ok(mut wf) = open_store_lock_file(&self.root, &waiters_name, false) {
             let wfd = wf.as_raw_fd();
             if unsafe { libc::flock(wfd, libc::LOCK_EX) } == 0 {
                 let mut buf = Vec::new();
@@ -3012,7 +2931,7 @@ impl TurboStore {
                 let _ = wf.set_len(0);
                 let _ = std::io::Seek::seek(&mut wf, std::io::SeekFrom::Start(0));
                 let _ = wf.write_all(b"S");
-                let _ = fs::remove_file(&waiters_path);
+                let _ = unlink_in_store_subdir(&self.root, "locks", &waiters_name, false);
                 unsafe {
                     libc::flock(wfd, libc::LOCK_UN);
                 }
@@ -3023,32 +2942,46 @@ impl TurboStore {
 
     pub fn write_singleflight_done(&self, action_key: &str, outputs: &[BlobEntry]) -> Result<()> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
-        let locks = self.root.join("locks");
-        let created = ensure_dir_tracking(&locks, &self.root)?;
-        let done_path = locks.join(format!("{}.done", action_key));
         let bytes = serde_json::to_vec(outputs)?;
-        write_bytes_durable(&done_path, &bytes, &created)?;
-        Ok(())
+        write_in_store_subdir_durable(&self.root, "locks", &format!("{action_key}.done"), 0o644, &bytes)
     }
 
     pub fn remove_singleflight_done(&self, action_key: &str) {
-        let done_path = self.root.join("locks").join(format!("{}.done", action_key));
-        let _ = fs::remove_file(&done_path);
+        let _ = unlink_in_store_subdir(&self.root, "locks", &format!("{action_key}.done"), false);
     }
 
-    // One descriptor per distinct shard. Try-only after BEGIN IMMEDIATE,
-    // with no upgrade from the shared replacement side.
+    // Map distinct 2-hex CAS shards onto the fixed 16-stripe lock ring (`<= 16` FDs total),
+    // acquired in strictly ascending stripe order `0x00..=0x0f` after `BEGIN IMMEDIATE`.
     fn lock_unit_shards(&self, outputs: &[BlobEntry]) -> Result<Vec<File>> {
-        let mut dirs = std::collections::BTreeSet::new();
+        let root_fd = open_dir_fd(&self.root, false)?;
+        let blobs_fd = child_directory(&root_fd, std::ffi::OsStr::new("blobs"), false)?;
+        let (mut seen_shards, mut stripes) = ([false; 256], std::collections::BTreeSet::new());
         for out in outputs {
-            let path = self.blob_path(&out.blob_hash);
-            dirs.insert(path.parent().context("Invalid unit digest")?.to_owned());
+            anyhow::ensure!(canonical_digest(&out.blob_hash), "Invalid unit digest");
+            let p_str = &out.blob_hash[..2];
+            let prefix = parse_cas_shard_prefix(std::ffi::OsStr::new(p_str))?;
+            if !std::mem::replace(&mut seen_shards[prefix as usize], true) {
+                ignore_missing(child_directory(&blobs_fd, std::ffi::OsStr::new(p_str), false).map(drop))?;
+            }
+            stripes.insert(prefix % CAS_LOCK_STRIPES);
         }
-        dirs.into_iter().map(|dir| {
-            let fd = open_dir_fd(&dir, true)?;
-            fd.try_lock().context("Unit CAS shard busy")?;
-            Ok(fd)
-        }).collect()
+        drop(blobs_fd);
+        let locks_fd = child_directory(&root_fd, std::ffi::OsStr::new("locks"), true)?;
+        drop(root_fd);
+        let fds: Vec<File> = stripes.into_iter()
+            .map(|s| open_file_in_dir_nofollow(&locks_fd, &format!("cas_stripe_{s:02x}.lock"), true, true))
+            .collect::<std::io::Result<_>>()?;
+        drop(locks_fd);
+        retry_cas_flock(true, || {
+            for (i, fd) in fds.iter().enumerate() {
+                if let Err(e) = try_flock_fd(fd, true) {
+                    for prev in fds[..i].iter().rev() { unlock_flock_fd(prev); }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }).context("Unit CAS shard busy")?;
+        Ok(fds)
     }
 
     fn require_unit_peer(&self, out: &BlobEntry) -> Result<()> {
@@ -3062,7 +2995,7 @@ impl TurboStore {
     fn check_unit_output(&self, out: &BlobEntry, stage: &UnitStage) -> Result<()> {
         let hash = &out.blob_hash;
         let path = self.blob_path(hash);
-        let (file, meta) = open_regular_nofollow(&path)?;
+        let (file, meta) = open_store_regular_nofollow(&self.root, &path)?;
         anyhow::ensure!(
             stage.inodes.get(hash) == Some(&meta.ino()),
             "Unit staged inode changed"
@@ -3213,11 +3146,7 @@ impl TurboStore {
         let commit_res = tx.commit();
         drop(shards);
         drop(_pragma_guard);
-        let _ = fs::remove_file(
-            self.root
-                .join("locks")
-                .join("cached_portable_manifest.json"),
-        );
+        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
         commit_res?;
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(&lease.action_key, outputs)?;
@@ -3319,11 +3248,7 @@ impl TurboStore {
             drop(pragma_guard);
             Ok(())
         })();
-        let _ = fs::remove_file(
-            self.root
-                .join("locks")
-                .join("cached_portable_manifest.json"),
-        );
+        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
         commit_res?;
         if trust_domain == "trusted" && act_updated > 0 {
             let single_out = [BlobEntry {
@@ -3389,7 +3314,7 @@ impl TurboStore {
             // verification still succeeds, and subsequent runs will always re-run kernel replay.
             return Ok(());
         }
-        let Some(key) = get_or_create_verified_replay_hmac_key(&self.root, disallowed_roots) else {
+        let Some(key) = get_or_create_verified_replay_hmac_key_checked(&self.root, disallowed_roots)? else {
             return Ok(());
         };
         let replay_mac = compute_kernel_replay_mac(
@@ -3596,7 +3521,7 @@ impl TurboStore {
         if !self.is_store_outside_disallowed_roots(disallowed_roots) {
             return Ok(());
         }
-        let Some(key) = get_or_create_verified_replay_hmac_key(&self.root, disallowed_roots) else {
+        let Some(key) = get_or_create_verified_replay_hmac_key_checked(&self.root, disallowed_roots)? else {
             return Ok(());
         };
         let audit_mac = compute_kernel_audit_mac(
@@ -3774,7 +3699,7 @@ impl TurboStore {
         if eligible.is_empty() {
             return Ok(0);
         }
-        let Some(key) = get_or_create_verified_replay_hmac_key(&self.root, disallowed_roots) else {
+        let Some(key) = get_or_create_verified_replay_hmac_key_checked(&self.root, disallowed_roots)? else {
             return Ok(0);
         };
         let now = now_unix();
@@ -3907,9 +3832,11 @@ impl TurboStore {
         // suffices: a writer may have swapped identical bytes before its SQL.
         let fence = if checked {
             let root = open_dir_fd(&self.root, false)?;
-            root.try_lock().context("CAS replacement active at CI commit")?;
+            drop(child_directory(&root, std::ffi::OsStr::new("blobs"), false)?);
+            retry_cas_flock(true, || try_flock_fd(&root, true))
+                .context("CAS replacement active at CI commit")?;
             for (hash, _, _, inode) in reg_blobs {
-                let (_, meta) = open_regular_nofollow(&self.blob_path(hash))?;
+                let (_, meta) = open_store_regular_nofollow(&self.root, &self.blob_path(hash))?;
                 anyhow::ensure!(meta.ino() as i64 == *inode,
                     "Native CI registration changed before commit: {hash}");
             }
@@ -4080,11 +4007,7 @@ impl TurboStore {
         let commit_res = tx.commit();
         drop(fence);
         drop(_pragma_guard);
-        let _ = fs::remove_file(
-            self.root
-                .join("locks")
-                .join("cached_portable_manifest.json"),
-        );
+        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
         commit_res?;
         if trust_domain == "trusted" && act_updated > 0 {
             self.write_singleflight_done(action_key, outputs)?;
@@ -4193,7 +4116,7 @@ impl TurboStore {
                 || is_lake_build_bin_executable_path(rel_p));
             let dst_in_lake_build = safe && is_detached_worktree_rel_path(rel_p, is_exe_bin);
             let src = self.blob_path(&out.blob_hash);
-            let src_meta = open_regular_nofollow(&src).ok().map(|(_, m)| m);
+            let src_meta = open_store_regular_nofollow(&self.root, &src).ok().map(|(_, m)| m);
             let parent_open = if safe {
                 open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false).ok()
             } else { None };
@@ -4280,7 +4203,7 @@ impl TurboStore {
         let results = crate::lake_build::par_map_indexed(jobs.len(), 64, workers, |i| -> Result<Option<&'static str>> {
             let &(op, out, dst, is_exe_bin, dst_in_lake_build, ref src) = &jobs[i];
             let mode = if op.mode == MaterializeMode::SkipExistingVerified {
-                let src_meta = verify_cas_source_or_evict_torn(src, &op.source_digest, out.size_bytes)?;
+                let src_meta = verify_cas_source_or_evict_torn(&self.root, src, &op.source_digest, out.size_bytes)?;
                 let skip_ok = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, false)
                         .and_then(|(pdir, leaf)| open_regular_at_nofollow(pdir.as_raw_fd(), &leaf))
                         .is_ok_and(|(mut dst_f, dm)| {
@@ -4296,9 +4219,9 @@ impl TurboStore {
             } else { op.mode };
             let (parent_fd, leaf_c) = open_rel_parent_dir_nofollow(&root_fd, &out.rel_path, true)
                 .with_context(|| format!("Refusing symlinked or invalid parent for `{}`", out.rel_path))?;
-            install_blob_in_dir_checked(src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin, dst_in_lake_build, Some(mode))
+            install_blob_in_dir_checked(Some(&self.root), src, &parent_fd, &leaf_c, dst, Some(&out.blob_hash), Some(out.size_bytes), is_exe_bin, dst_in_lake_build, Some(mode))
                 .map(Some)
-                .inspect_err(|_| { let _ = verify_cas_source_or_evict_torn(src, &out.blob_hash, out.size_bytes); })
+                .inspect_err(|_| { let _ = verify_cas_source_or_evict_torn(&self.root, src, &out.blob_hash, out.size_bytes); })
         });
         for (&(_, out, _, _, dst_in_lake_build, _), res) in jobs.iter().zip(results) {
             let mode = match res? {
@@ -4367,7 +4290,7 @@ impl TurboStore {
     /// without rewriting the stored file: for small metadata blobs a build only reads.
     pub fn read_blob_verified(&self, blob_hash: &str) -> Result<Vec<u8>> {
         let src = self.blob_path(blob_hash);
-        let (mut f, _) = open_regular_nofollow(&src).with_context(|| {
+        let (mut f, _) = open_store_regular_nofollow(&self.root, &src).with_context(|| {
             format!("CAS blob {} at {} is not a regular file", blob_hash, src.display())
         })?;
         let mut bytes = Vec::new();
@@ -4399,7 +4322,7 @@ impl TurboStore {
         promote_for_hardlink: bool,
     ) -> Result<PathBuf> {
         let src = self.blob_path(blob_hash);
-        let mut f = match open_regular_nofollow(&src) {
+        let mut f = match open_store_regular_nofollow(&self.root, &src) {
             Ok((file, _)) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && canonical_digest(blob_hash) => {
                 let raw = crate::pack::recover_packed_blob(self, blob_hash)
@@ -4435,14 +4358,14 @@ impl TurboStore {
                 // A truncated or corrupt cold body passes the header-only probe; drop it so it
                 // self-heals when no shard/root LOCK_EX commit is active and no concurrent
                 // promotion has replaced it.
-                match cas_swap_locks(&src) {
+                match cas_swap_locks_mode(&src, false) {
                     Ok(_locks) => {
-                        if fs::symlink_metadata(&src).is_ok_and(|m| {
-                            m.is_file() && m.dev() == opened_dev && m.ino() == opened_ino
+                        if stat_store_nofollow(&self.root, &src).is_ok_and(|(mode, _, key)| {
+                            (mode & libc::S_IFMT) == libc::S_IFREG && key == (opened_dev, opened_ino)
                         }) {
                             #[cfg(unix)]
                             unseal_cas_inode(opened_dev, opened_ino);
-                            let _ = fs::remove_file(&src);
+                            let _ = unlink_store_nofollow(&self.root, &src);
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
@@ -4453,21 +4376,21 @@ impl TurboStore {
             };
             drop(f);
             #[cfg(unix)]
-            let old_key = fs::symlink_metadata(&src)
+            let old_key = stat_store_nofollow(&self.root, &src)
                 .ok()
-                .filter(|m| m.is_file())
-                .map(|m| (m.dev(), m.ino()));
+                .filter(|&(mode, _, _)| (mode & libc::S_IFMT) == libc::S_IFREG)
+                .map(|(_, _, key)| key);
             write_blob_atomic(&self.root, &src, blob_hash, &raw, true)?;
             #[cfg(unix)]
             if let Some((dev, ino)) = old_key {
-                if fs::symlink_metadata(&src)
+                if stat_store_nofollow(&self.root, &src)
                     .ok()
-                    .is_none_or(|nm| (nm.dev(), nm.ino()) != (dev, ino))
+                    .is_none_or(|(_, _, key)| key != (dev, ino))
                 {
                     unseal_cas_inode(dev, ino);
                 }
             }
-            if let Ok((_, meta)) = open_regular_nofollow(&src) {
+            if let Ok((_, meta)) = open_store_regular_nofollow(&self.root, &src) {
                 let _ = self.conn.execute(
                     "UPDATE blobs SET inode = ?1, last_accessed = ?2 WHERE blob_hash = ?3",
                     params![meta.ino() as i64, now_unix(), blob_hash],
@@ -4486,7 +4409,7 @@ impl TurboStore {
                         {
                             drop(f);
                             write_blob_atomic(&self.root, &src, blob_hash, &raw, true)?;
-                            if let Ok((_, new_meta)) = open_regular_nofollow(&src) {
+                            if let Ok((_, new_meta)) = open_store_regular_nofollow(&self.root, &src) {
                                 let _ = self.conn.execute(
                                     "UPDATE blobs SET inode = ?1, last_accessed = ?2 WHERE blob_hash = ?3",
                                     params![new_meta.ino() as i64, now_unix(), blob_hash],
@@ -4513,9 +4436,9 @@ impl TurboStore {
             .optional()?;
         let len = match recorded {
             Some(sz) => u64::try_from(sz)?,
-            None => open_regular_nofollow(src)?.1.len(),
+            None => open_store_regular_nofollow(&self.root, src)?.1.len(),
         };
-        verify_cas_source_or_evict_torn(src, blob_hash, len)?;
+        verify_cas_source_or_evict_torn(&self.root, src, blob_hash, len)?;
         Ok(len)
     }
 
@@ -4524,7 +4447,7 @@ impl TurboStore {
     pub fn restore_blob_to_path(&self, blob_hash: &str, dest_path: &Path) -> Result<&'static str> {
         let src = self.ensure_blob_uncompressed(blob_hash)?;
         let len = self.verify_blob_before_link(blob_hash, &src)?;
-        install_verified_blob_to_path(&src, dest_path, blob_hash, len)
+        install_verified_store_blob_to_path(&self.root, &src, dest_path, blob_hash, len)
     }
 
     /// Record an active worktree lease and its active file->blob mappings.
@@ -4626,18 +4549,9 @@ impl TurboStore {
             )
             .unwrap_or((0, 0));
 
-        let mut fastcheck_cached_bins = 0usize;
-        let mut fastcheck_cached_bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(self.root.join("fastcheck_bins")) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
-                        fastcheck_cached_bins += 1;
-                        fastcheck_cached_bytes += meta.len();
-                    }
-                }
-            }
-        }
+        let fc_bins = scan_store_fastcheck_bins(&self.root)?;
+        let (fastcheck_cached_bins, fastcheck_cached_bytes) =
+            (fc_bins.len(), fc_bins.iter().map(|(_, sz, _)| *sz).sum());
 
         let mut stmt = self
             .conn
@@ -4659,7 +4573,12 @@ impl TurboStore {
             let (hash, size, pin) = row?;
             total_logical_bytes += size;
             let path = self.blob_path(&hash);
-            let nlink = fs::metadata(&path).map(|m| m.nlink()).unwrap_or(1);
+            let nlink = match stat_store_nofollow(&self.root, &path) {
+                Ok((mode, nl, _)) if (mode & libc::S_IFMT) == libc::S_IFREG => nl,
+                Ok(_) => anyhow::bail!("Refusing non-regular CAS blob {}", path.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 1,
+                Err(e) => return Err(e.into()),
+            };
             if pin > 0 {
                 pinned_bytes += size;
             } else if nlink > 1 {
@@ -4692,9 +4611,8 @@ impl TurboStore {
     /// between a peer's `open` and its `flock` would let a second caller create and lock a new
     /// inode for the same action.
     fn remove_singleflight_markers(&self, action_key: &str) {
-        let locks = self.root.join("locks");
-        let _ = fs::remove_file(locks.join(format!("{}.done", action_key)));
-        let _ = fs::remove_file(locks.join(format!("{}.waiters", action_key)));
+        let _ = unlink_in_store_subdir(&self.root, "locks", &format!("{action_key}.done"), false);
+        let _ = unlink_in_store_subdir(&self.root, "locks", &format!("{action_key}.waiters"), false);
     }
 
     /// Exclusively lock `action_key`'s singleflight file without blocking (`None` if some peer
@@ -4702,16 +4620,7 @@ impl TurboStore {
     /// shares the same inode and blocks until the caller finishes.
     fn try_lock_singleflight(&self, action_key: &str) -> Option<File> {
         use std::os::unix::io::AsRawFd;
-        let locks = self.root.join("locks");
-        let _ = fs::create_dir_all(&locks);
-        let lock_path = locks.join(format!("{}.lock", action_key));
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .ok()?;
+        let f = open_store_lock_file(&self.root, &format!("{action_key}.lock"), true).ok()?;
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
             Some(f)
         } else {
@@ -4812,6 +4721,18 @@ impl TurboStore {
             .unwrap_or(false))
     }
 
+    fn evict_store_cas_blob(&self, p: &Path) -> Result<u64> {
+        match stat_store_nofollow(&self.root, p) {
+            Ok((_, nl, (dev, ino))) => {
+                #[cfg(unix)] if nl <= 1 { unseal_cas_inode(dev, ino); }
+                ignore_missing(unlink_store_nofollow(&self.root, p))?;
+                Ok(nl)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(1),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Smart multi-project Garbage Collector using Cost-Aware GDSF (Greedy-Dual-Size-Frequency):
     /// `KeepScore(Action) = last_accessed + alpha * (duration_ms / max(total_size_bytes, 1))`
     /// Also performs:
@@ -4834,6 +4755,13 @@ impl TurboStore {
         let mut evicted_actions = 0usize;
         let mut unlinked_blobs = 0usize;
 
+        let root_fd = open_dir_fd(&self.root, false)?;
+        for sub in ["locks", "blobs", "staging", "fastcheck_bins"] {
+            ignore_missing(child_directory(&root_fd, std::ffi::OsStr::new(sub), false).map(drop))
+                .with_context(|| format!("Refusing GC on non-directory store path {sub}"))?;
+        }
+        drop(root_fd);
+
         // 0a. Bound the nested `/dev/shm` eval reply cache (the flat scan skips subdirs)
         if let Ok((n, b)) = crate::shm_cache::enforce_shm_quota_lru(
             &self.fast_staging_dir().join("eval_shm_cache"),
@@ -4844,35 +4772,16 @@ impl TurboStore {
         }
 
         // 0b. Prune old binaries in `<store>/fastcheck_bins` when exceeding max_reclaimable_bytes
-        let fc_dir = self.root.join("fastcheck_bins");
-        if let Ok(entries) = fs::read_dir(&fc_dir) {
-            let mut fc_bins: Vec<(PathBuf, u64, u64)> = Vec::new();
-            let mut fc_total = 0u64;
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
-                        let mtime = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        fc_total += meta.len();
-                        fc_bins.push((entry.path(), meta.len(), mtime));
-                    }
-                }
-            }
-            if fc_total > max_reclaimable_bytes {
-                fc_bins.sort_by_key(|(_, _, mt)| *mt);
-                for (p, sz, _) in fc_bins {
-                    if fc_total <= max_reclaimable_bytes {
-                        break;
-                    }
-                    if fs::remove_file(&p).is_ok() {
-                        pruned_fastcheck_bins += 1;
-                        freed_bytes += sz;
-                        fc_total = fc_total.saturating_sub(sz);
-                    }
+        let mut fc_bins = scan_store_fastcheck_bins(&self.root)?;
+        let mut fc_total: u64 = fc_bins.iter().map(|(_, sz, _)| *sz).sum();
+        if fc_total > max_reclaimable_bytes {
+            fc_bins.sort_by_key(|(_, _, mt)| *mt);
+            for (name, sz, _) in fc_bins {
+                if fc_total <= max_reclaimable_bytes { break; }
+                if matches!(unlink_in_store_subdir(&self.root, "fastcheck_bins", &name, false), Ok(true)) {
+                    pruned_fastcheck_bins += 1;
+                    freed_bytes += sz;
+                    fc_total = fc_total.saturating_sub(sz);
                 }
             }
         }
@@ -4900,9 +4809,14 @@ impl TurboStore {
                     for (rel, bh) in rels {
                         let wt_file = Path::new(&root_path).join(&rel);
                         let cas_file = self.blob_path(&bh);
-                        if let (Ok(m1), Ok(m2)) = (fs::metadata(&wt_file), fs::metadata(&cas_file))
-                        {
-                            if m1.ino() == m2.ino() {
+                        let cas_key = match stat_store_nofollow(&self.root, &cas_file) {
+                            Ok((mode, _, key)) if (mode & libc::S_IFMT) == libc::S_IFREG => Some(key),
+                            Ok(_) => None,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => return Err(e.into()),
+                        };
+                        if let (Ok(m1), Some(key2)) = (fs::symlink_metadata(&wt_file), cas_key) {
+                            if m1.is_file() && (m1.dev(), m1.ino()) == key2 {
                                 let _ = fs::remove_file(&wt_file);
                             }
                         }
@@ -4945,80 +4859,24 @@ impl TurboStore {
         //    stale files in shared `/dev/shm/turbo-lean-staging-<uid>` (`age_secs >= 30` when shared
         //    outside `self.root` so `run_gc(0, ...)` on one store cannot delete another store's or
         //    live command's fresh 0-second temporary files in `/dev/shm`).
-        let store_staging = self.root.join("staging");
-        let fast_staging = self.fast_staging_dir();
-        let sweep_dirs: &[(&Path, bool)] = if same_dir_inode(&store_staging, &fast_staging) {
-            &[(&store_staging, true)]
+        let mut sweep_fds: Vec<(File, bool)> = Vec::with_capacity(2);
+        let store_st_key = if let Ok(sfd) = open_store_subdir_fd(&self.root, "staging", false) {
+            let k = sfd.metadata().ok().map(|m| (m.dev(), m.ino()));
+            sweep_fds.push((sfd, true));
+            k
         } else {
-            &[(&store_staging, true), (&fast_staging, false)]
+            None
         };
-        for &(st_dir, is_store_owned) in sweep_dirs {
-            if let Ok(entries) = fs::read_dir(st_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let fname = entry.file_name();
-                    let fname_str = fname.to_string_lossy();
-                    if fname_str.ends_with(".lock") {
-                        if let Ok(meta) = entry.metadata() {
-                            let age_secs = meta
-                                .modified()
-                                .ok()
-                                .and_then(|t| t.elapsed().ok())
-                                .map(|d| d.as_secs())
-                                .unwrap_or(120);
-                            if age_secs >= 30 || (is_store_owned && max_reclaimable_bytes == 0) {
-                                let _ = crate::shm_cache::reap_stale_lock_if_unheld(&path);
-                            }
-                        }
-                        continue;
-                    }
-                    if fname_str.starts_with('.') && fname_str.ends_with(".stgtmp") {
-                        let age_secs = entry
-                            .metadata()
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.elapsed().ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(120);
-                        if age_secs < 30 {
-                            continue;
-                        }
-                    }
-                    if fname_str.starts_with("git_head_tree_")
-                        || fname_str.starts_with("project_stat_splits_")
-                        || fname_str.starts_with("project_splits_")
-                        || fname_str.starts_with("lake_env_v1_")
-                        || fname_str.starts_with("zygote_daemon.")
-                        || fname_str == "zygote_lru_registry.json"
-                    {
-                        continue;
-                    }
-                    if let Ok(meta) = entry.metadata() {
-                        let age_secs = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.elapsed().ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(120);
-                        if meta.is_file() {
-                            if age_secs >= 30 || (is_store_owned && max_reclaimable_bytes == 0) {
-                                let sz = meta.len();
-                                if crate::shm_cache::try_remove_unleased_staged_file(&path) {
-                                    cleaned_staging_files += 1;
-                                    freed_bytes += sz;
-                                }
-                            }
-                        } else if meta.is_dir()
-                            && (fname_str.starts_with("turbo_audited_")
-                                || fname_str.starts_with("standalone_recheck_"))
-                            && (age_secs >= 30 || (is_store_owned && max_reclaimable_bytes == 0))
-                            && crate::shm_cache::try_remove_unleased_staged_dir(&path)
-                        {
-                            cleaned_staging_files += 1;
-                        }
-                    }
-                }
+        let fast_staging = self.fast_staging_dir();
+        if let Ok(ffd) = crate::shm_cache::open_staging_dir_nofollow(&fast_staging) {
+            if ffd.metadata().ok().map(|m| (m.dev(), m.ino())) != store_st_key {
+                sweep_fds.push((ffd, false));
             }
+        }
+        for (st_fd, is_store_owned) in &sweep_fds {
+            let (n, b) = sweep_staging_dir_fd(st_fd, *is_store_owned, max_reclaimable_bytes);
+            cleaned_staging_files += n;
+            freed_bytes += b;
         }
 
         // Step A (Immediate Supersession Eviction):
@@ -5093,6 +4951,7 @@ impl TurboStore {
                     return Ok(false);
                 }
                 let p = self.blob_path(&bh);
+                let _ = self.evict_store_cas_blob(&p)?;
                 for k in &live_keys {
                     self.remove_singleflight_markers(k);
                     self.conn
@@ -5114,11 +4973,6 @@ impl TurboStore {
                 )?;
                 self.conn
                     .execute("DELETE FROM blobs WHERE blob_hash = ?1", params![bh])?;
-                if p.exists() {
-                    #[cfg(unix)]
-                    unseal_cas_inode_at_path(&p);
-                    let _ = fs::remove_file(&p);
-                }
                 Ok(true)
             })();
             Self::unlock_singleflights(guards);
@@ -5213,14 +5067,7 @@ impl TurboStore {
                             continue;
                         }
                         let p = self.blob_path(&bh);
-                        let nlink = fs::metadata(&p).map(|m| m.nlink()).unwrap_or(1);
-                        if p.exists() {
-                            #[cfg(unix)]
-                            if nlink <= 1 {
-                                unseal_cas_inode_at_path(&p);
-                            }
-                            let _ = fs::remove_file(&p);
-                        }
+                        let nlink = self.evict_store_cas_blob(&p)?;
                         self.conn.execute(
                             "DELETE FROM worktree_installations WHERE blob_hash = ?1",
                             params![bh],
@@ -5292,14 +5139,7 @@ impl TurboStore {
                             return Ok(false);
                         }
                         let p = self.blob_path(&bh);
-                        let nlink = fs::metadata(&p).map(|m| m.nlink()).unwrap_or(1);
-                        if p.exists() {
-                            #[cfg(unix)]
-                            if nlink <= 1 {
-                                unseal_cas_inode_at_path(&p);
-                            }
-                            let _ = fs::remove_file(&p);
-                        }
+                        let nlink = self.evict_store_cas_blob(&p)?;
                         self.conn.execute(
                             "DELETE FROM worktree_installations WHERE blob_hash = ?1",
                             params![bh],
@@ -5342,8 +5182,10 @@ impl TurboStore {
                 continue;
             }
             let p = self.blob_path(&bh);
-            let Ok(meta) = fs::metadata(&p) else {
-                continue;
+            let (_, meta) = match open_store_regular_nofollow(&self.root, &p) {
+                Ok(pair) => pair,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             };
             if meta.nlink() != 1 || meta.len() < 512 {
                 continue;
@@ -5353,11 +5195,14 @@ impl TurboStore {
             let Some((guards, _)) = self.lock_blob_referencers(&bh)? else {
                 continue;
             };
-            let Ok(raw_bytes) = fs::read(&p) else {
+            let Ok((raw_bytes, meta)) = open_store_regular_nofollow(&self.root, &p).and_then(|(mut f, m)| {
+                let mut b = Vec::with_capacity(m.len().min(64 * 1024 * 1024) as usize);
+                f.read_to_end(&mut b).map(|_| (b, m))
+            }) else {
                 Self::unlock_singleflights(guards);
                 continue;
             };
-            if raw_bytes.len() < 512 || raw_bytes.starts_with(b"TLZ1") {
+            if meta.nlink() != 1 || raw_bytes.len() < 512 || raw_bytes.starts_with(b"TLZ1") {
                 Self::unlock_singleflights(guards);
                 continue;
             }
@@ -5371,9 +5216,9 @@ impl TurboStore {
                 let old_key = (meta.dev(), meta.ino());
                 if write_blob_bytes_checked(&self.root, &p, &bh, &compressed, true).is_ok() {
                     #[cfg(unix)]
-                    if fs::symlink_metadata(&p)
+                    if stat_store_nofollow(&self.root, &p)
                         .ok()
-                        .is_none_or(|nm| (nm.dev(), nm.ino()) != old_key)
+                        .is_none_or(|(_, _, key)| key != old_key)
                     {
                         unseal_cas_inode(old_key.0, old_key.1);
                     }
@@ -5919,11 +5764,9 @@ thread_local! {
     static STAGING_NANOS_HOOK: std::cell::RefCell<Option<u128>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
-    let f = File::open(dir)?;
-    durability_barrier(&f)?;
-    Ok(())
-}
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> { durability_barrier(&open_dir_fd(dir, false)?)?; Ok(()) }
+pub(crate) fn sync_store_dir(store_root: &Path, dir: &Path) -> Result<()> { durability_barrier(&open_store_dir_fd(store_root, dir, false)?)?; Ok(()) }
+pub(crate) fn sync_store_subdir(store_root: &Path, subdir: &str) -> Result<()> { sync_store_dir(store_root, &store_root.join(subdir)) }
 
 /// Allocate a unique staging file `<dir>/<stem>.<pid>.<seq>.<nanos>.tmp` with `O_CREAT | O_EXCL`
 /// (`create_new(true)`), retrying up to 8 times if a crashed predecessor with a recycled PID left
@@ -5954,9 +5797,14 @@ fn open_unique_staging_file_at(dir_fd: libc::c_int, stem: &str, mode: u32) -> st
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate a unique staging file"))
 }
 
-fn open_unique_staging_file(dir: &Path, stem: &str, mode: u32) -> std::io::Result<(File, PathBuf)> {
+fn open_unique_staging_file_anchored(
+    store_anchor: Option<&Path>,
+    dir: &Path,
+    stem: &str,
+    mode: u32,
+) -> std::io::Result<(File, PathBuf)> {
     use std::os::unix::io::AsRawFd;
-    let dfd = open_dir_fd(dir, false)?;
+    let dfd = open_anchored_dir_fd(store_anchor, dir, false)?;
     let (file, name) = open_unique_staging_file_at(dfd.as_raw_fd(), stem, mode)?;
     Ok((file, dir.join(name.to_string_lossy().as_ref())))
 }
@@ -6037,40 +5885,90 @@ thread_local! {
     static BEFORE_CI_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
-// Canonical CAS destinations are <root>/blobs/<prefix>/<digest>. The
-// publication helpers also serve unrelated paths. Only CAS swaps participate.
-// Take a shared, nonblocking lock just across rename, never across SQL or
-// ingest acquisition. A create-only link cannot evict an existing reference.
-fn cas_swap_locks(dst: &Path) -> std::io::Result<Option<(File, File)>> {
-    let blobs = dst.parent().and_then(Path::parent);
-    if let Some(dir) = blobs.filter(|p| p.ends_with("blobs")) {
-        let root = open_dir_fd(&dir.join(".."), false)?;
-        root.try_lock_shared()?;
-        let shard = open_dir_fd(dst.parent().expect("blob shard"), true)?;
-        shard.try_lock_shared()?;
-        Ok(Some((root, shard)))
-    } else {
-        Ok(None)
+const CAS_LOCK_STRIPES: u8 = 16;
+const CAS_LOCK_BACKOFF_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+struct CasSwapLocks { _shard: File, _stripe: File, _root: File }
+
+fn parse_cas_shard_prefix(name: &std::ffi::OsStr) -> std::io::Result<u8> {
+    let s = name.to_str().filter(|s| s.len() == 2 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid CAS shard prefix"))?;
+    u8::from_str_radix(s, 16).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid CAS shard"))
+}
+
+fn try_flock_fd(file: &File, exclusive: bool) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let op = (if exclusive { libc::LOCK_EX } else { libc::LOCK_SH }) | libc::LOCK_NB;
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 { return Ok(()); }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted { continue; }
+        if err.kind() == std::io::ErrorKind::WouldBlock || err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+        return Err(err);
     }
 }
 
-fn rename_cas_output(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn unlock_flock_fd(file: &File) {
+    use std::os::unix::io::AsRawFd;
+    unsafe { let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN); }
+}
+
+fn retry_cas_flock<F: FnMut() -> std::io::Result<()>>(wait: bool, mut try_acquire: F) -> std::io::Result<()> {
+    let (start, mut delay) = (std::time::Instant::now(), std::time::Duration::from_micros(250));
+    loop {
+        match try_acquire() {
+            Ok(()) => return Ok(()),
+            Err(e) if wait && e.kind() == std::io::ErrorKind::WouldBlock && start.elapsed() < CAS_LOCK_BACKOFF_BUDGET => {
+                let rem = CAS_LOCK_BACKOFF_BUDGET.saturating_sub(start.elapsed());
+                if rem.is_zero() { return Err(e); }
+                std::thread::sleep(delay.min(rem));
+                delay = (delay * 2).min(std::time::Duration::from_millis(4));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn cas_swap_locks_mode(dst: &Path, wait: bool) -> std::io::Result<Option<CasSwapLocks>> {
+    let Some(shard_dir) = dst.parent() else { return Ok(None) };
+    let Some(blobs_dir) = shard_dir.parent().filter(|p| p.file_name() == Some(std::ffi::OsStr::new("blobs"))) else { return Ok(None) };
+    let shard_name = shard_dir.file_name().ok_or_else(|| std::io::Error::other("missing CAS shard"))?;
+    let stripe = parse_cas_shard_prefix(shard_name)? % CAS_LOCK_STRIPES;
+    let store_root = blobs_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let root = open_dir_fd(store_root, false)?;
+    let shard = child_directory(&child_directory(&root, std::ffi::OsStr::new("blobs"), false)?, shard_name, false)?;
+    let stripe_fd = open_file_in_dir_nofollow(&child_directory(&root, std::ffi::OsStr::new("locks"), true)?, &format!("cas_stripe_{stripe:02x}.lock"), true, true)?;
+    retry_cas_flock(wait, || {
+        try_flock_fd(&root, false)?;
+        if let Err(e) = try_flock_fd(&stripe_fd, false) { unlock_flock_fd(&root); return Err(e); }
+        if let Err(e) = try_flock_fd(&shard, false) { unlock_flock_fd(&stripe_fd); unlock_flock_fd(&root); return Err(e); }
+        Ok(())
+    })?;
+    Ok(Some(CasSwapLocks { _shard: shard, _stripe: stripe_fd, _root: root }))
+}
+
+fn cas_swap_locks(dst: &Path) -> std::io::Result<Option<CasSwapLocks>> { cas_swap_locks_mode(dst, true) }
+
+fn rename_anchored(store_anchor: Option<&Path>, src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let ((src_dir, src_leaf), (dst_dir, dst_leaf)) = (open_anchored_parent_and_leaf(store_anchor, src, false)?, open_anchored_parent_and_leaf(store_anchor, dst, false)?);
+    if unsafe { libc::renameat(src_dir.as_raw_fd(), src_leaf.as_ptr(), dst_dir.as_raw_fd(), dst_leaf.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn rename_cas_output_anchored(store_anchor: Option<&Path>, src: &Path, dst: &Path) -> std::io::Result<()> {
+    let anchor = store_anchor.or_else(|| cas_blob_store_root(dst));
     let _locks = cas_swap_locks(dst)?;
     #[cfg(unix)]
-    let displaced = fs::symlink_metadata(dst)
-        .ok()
-        .filter(|m| m.is_file() && m.nlink() <= 1)
-        .map(|m| (m.dev(), m.ino()));
+    let displaced = stat_anchored_nofollow(anchor, dst).ok().filter(|&(m, nl, _)| (m & libc::S_IFMT) == libc::S_IFREG && nl <= 1).map(|(_, _, k)| k);
     #[cfg(unix)]
-    let src_key = fs::symlink_metadata(src)
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|m| (m.dev(), m.ino()));
-    fs::rename(src, dst)?;
+    let src_key = stat_anchored_nofollow(anchor, src).ok().filter(|&(m, _, _)| (m & libc::S_IFMT) == libc::S_IFREG).map(|(_, _, k)| k);
+    rename_anchored(anchor, src, dst)?;
     #[cfg(unix)]
-    if let Some((old_dev, old_ino)) = displaced.filter(|&k| Some(k) != src_key) {
-        unseal_cas_inode(old_dev, old_ino);
-    }
+    if let Some((old_dev, old_ino)) = displaced.filter(|&k| Some(k) != src_key) { unseal_cas_inode(old_dev, old_ino); }
     Ok(())
 }
 
@@ -6121,6 +6019,7 @@ impl Drop for PendingSlot {
 }
 
 struct NativeStaging {
+    store_root: PathBuf,
     path: PathBuf,
     created_key: ExclusivelyCreatedCasKey,
     created_mtime: (i64, i64),
@@ -6133,7 +6032,7 @@ struct NativeStaging {
 
 impl Drop for NativeStaging {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = unlink_store_nofollow(&self.store_root, &self.path);
     }
 }
 
@@ -6141,9 +6040,9 @@ impl NativeStaging {
     fn create(store: &TurboStore, hash: &str, bytes: &[u8], immediate: bool) -> Result<Self> {
         let stage = store.root.join("staging");
         ensure_dir_tracking(&stage, &store.root)?;
-        let (mut file, path) = open_unique_staging_file(&stage, hash, 0o600)?;
+        let (mut file, path) = open_unique_staging_file_anchored(Some(&store.root), &stage, hash, 0o600)?;
         let mut staged = Self {
-            path, created_key: (0, 0), created_mtime: (0, 0), created_size: 0,
+            store_root: store.root.clone(), path, created_key: (0, 0), created_mtime: (0, 0), created_size: 0,
             #[cfg(target_os = "linux")]
             created_handle: None,
             pin: None, slot: None,
@@ -6165,14 +6064,14 @@ impl NativeStaging {
             staged.slot = PendingSlot::reserve();
         }
         if immediate || staged.slot.is_some() {
-            staged.pin = Some(open_pinned_readonly_cas_fd(&file, &staged.path)?);
+            staged.pin = Some(open_pinned_readonly_cas_fd(Some(&store.root), &file, &staged.path)?);
         }
         Ok(staged)
     }
 
     fn open_verified(&self) -> Result<File> {
         use std::os::unix::io::AsRawFd;
-        let (ro, meta) = open_regular_nofollow(&self.path).context("Missing native snapshot")?;
+        let (ro, meta) = open_store_regular_nofollow(&self.store_root, &self.path).context("Missing native snapshot")?;
         #[cfg(target_os = "linux")]
         let handle_ok = self.created_handle.is_none_or(|h| linux_file_handle(&ro) == Some(h));
         #[cfg(not(target_os = "linux"))]
@@ -6203,7 +6102,8 @@ impl NativeStaging {
     }
 
     fn bytes(&self, entry: &BlobEntry) -> Result<Vec<u8>> {
-        let (bytes, _) = read_regular_nofollow(&self.path).context("Missing native snapshot")?;
+        let leaf = self.path.file_name().and_then(|s| s.to_str()).context("Invalid snapshot leaf")?;
+        let (bytes, _) = read_in_store_subdir(&self.store_root, "staging", leaf)?.context("Missing native snapshot")?;
         anyhow::ensure!(bytes.len() as u64 == entry.size_bytes
             && blake3::hash(&bytes).to_hex().as_str() == entry.blob_hash,
             "Native snapshot changed");
@@ -6217,8 +6117,8 @@ impl PreparedNativeBatch {
         if self.backup.is_none() {
             let dir = store.root.join("staging");
             ensure_dir_tracking(&dir, &store.root)?;
-            let (file, path) = open_unique_staging_file(&dir, "native-local", 0o600)?;
-            fs::remove_file(path)?;
+            let (file, path) = open_unique_staging_file_anchored(Some(&store.root), &dir, "native-local", 0o600)?;
+            unlink_store_nofollow(&store.root, &path)?;
             self.backup = Some(file);
         }
         let file = self.backup.as_mut().context("Missing native backup")?;
@@ -6301,12 +6201,12 @@ impl PreparedNativeBatch {
                 let mut pin = staged.pin.take().context("Missing private pin")?;
                 let meta = pin.metadata()?;
                 let key = (meta.dev(), meta.ino());
-                let current = fs::symlink_metadata(&staged.path)?;
+                let (_, current) = open_store_regular_nofollow(&store.root, &staged.path)?;
                 anyhow::ensure!(current.is_file() && current.mode() & 0o7777 == 0o444
                     && current.nlink() == 1 && (current.dev(), current.ino()) == key,
                     "Lost private staging ownership");
                 verify_fd_digest(&mut pin, Some(hash), Some(entry.size_bytes))?;
-                let links = match link_regular_nofollow(&staged.path, &dest) {
+                let links = match link_anchored_regular_nofollow(Some(&store.root), Some(&store.root), &staged.path, &dest) {
                     Ok(()) => 2,
                     Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                         match store.reference_checked_native_blob(
@@ -6317,9 +6217,9 @@ impl PreparedNativeBatch {
                                 if observed.as_ref().is_some_and(|prior| same_native_peer(prior, &m)) => {
                                 // Only the fresh, synced private inode may replace an
                                 // ineligible file. Never seal or promote the peer.
-                                anyhow::ensure!(same_native_peer(&m, &fs::symlink_metadata(&dest)?),
+                                anyhow::ensure!(same_native_peer(&m, &open_store_regular_nofollow(&store.root, &dest)?.1),
                                     "Native destination changed before repair");
-                                rename_cas_output(&staged.path, &dest)?;
+                                rename_cas_output_anchored(Some(&store.root), &staged.path, &dest)?;
                                 1
                             }
                             _ => anyhow::bail!("Unverified concurrent CAS publication"),
@@ -6327,7 +6227,7 @@ impl PreparedNativeBatch {
                     }
                     Err(err) => return Err(err.into()),
                 };
-                let (mut linked, m) = open_regular_nofollow(&dest)?;
+                let (mut linked, m) = open_store_regular_nofollow(&store.root, &dest)?;
                 anyhow::ensure!((m.dev(), m.ino()) == key && m.mode() == meta.mode()
                     && m.nlink() == links, "Lost native publication ownership");
                 verify_fd_digest(&mut linked, Some(hash), Some(entry.size_bytes))?;
@@ -6341,18 +6241,15 @@ impl PreparedNativeBatch {
         let mut dirs: Vec<_> = dirs.into_iter().collect();
         dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         for dir in dirs {
-            sync_dir(&dir)?;
+            sync_store_dir(&store.root, &dir)?;
         }
         result
     }
 }
 
-/// Stage into a unique temporary file `<stage_dir>/<stem>.<pid>.<seq>.<nanos>.tmp`, populate it via
-/// `populate`, optionally stamp immutable CAS ownership + `chmod 0o444`, `fsync` its bytes, run
-/// `publish` to install `dest` (`rename` or `link` + race resolution), `fsync` `dest`'s parent plus
-/// `created` ancestors, and unlink any leftover staging link on exit.
 #[allow(clippy::too_many_arguments)]
 fn stage_and_publish_durable_ext<T, P, Pub>(
+    store_anchor: Option<&Path>,
     stage_dir: &Path,
     stem: &str,
     mode: u32,
@@ -6366,12 +6263,8 @@ where
     P: FnOnce(&mut File) -> std::io::Result<()>,
     Pub: FnOnce(&File, &Path, &Path) -> std::io::Result<T>,
 {
-    let initial_mode = if immutable_cas_hash.is_some() {
-        0o600
-    } else {
-        mode
-    };
-    let (mut f, staging) = open_unique_staging_file(stage_dir, stem, initial_mode)?;
+    let initial_mode = if immutable_cas_hash.is_some() { 0o600 } else { mode };
+    let (mut f, staging) = open_unique_staging_file_anchored(store_anchor, stage_dir, stem, initial_mode)?;
     #[cfg(unix)]
     let mut sealed_key: Option<ExclusivelyCreatedCasKey> = None;
     #[cfg(unix)]
@@ -6381,7 +6274,7 @@ where
         #[cfg(unix)]
         if let Some(hash) = immutable_cas_hash {
             sealed_key = Some(seal_exclusively_created_cas_inode(
-                &f, &staging, mode, hash,
+                store_anchor, &f, &staging, mode, hash,
             )?);
         }
         durability_barrier(&f)?;
@@ -6389,16 +6282,16 @@ where
         #[cfg(unix)]
         if let Some(sk) = sealed_key {
             published_staged_inode =
-                fs::symlink_metadata(dest).is_ok_and(|dm| (dm.dev(), dm.ino()) == sk);
+                open_anchored_regular_nofollow(store_anchor, dest).is_ok_and(|(_, dm)| (dm.dev(), dm.ino()) == sk);
             if published_staged_inode {
                 update_sealed_cas_anchor(sk, Some(&staging), dest);
             }
         }
-        sync_published(dest, created)?;
+        sync_published_anchored(store_anchor, dest, created)?;
         Ok(out)
     })();
     drop(f);
-    let _ = fs::remove_file(&staging);
+    let _ = unlink_anchored_nofollow(store_anchor, &staging);
     #[cfg(unix)]
     if let Some((dev, ino)) = sealed_key {
         if res.is_err() || !published_staged_inode {
@@ -6422,7 +6315,7 @@ where
     Pub: FnOnce(&File, &Path, &Path) -> std::io::Result<T>,
 {
     stage_and_publish_durable_ext(
-        stage_dir, stem, mode, None, dest, created, populate, publish,
+        None, stage_dir, stem, mode, None, dest, created, populate, publish,
     )
 }
 
@@ -6452,7 +6345,7 @@ where
         dest,
         created,
         populate,
-        |_f, staging, dst| fs::rename(staging, dst),
+        |_f, staging, dst| rename_anchored(None, staging, dst),
     )
 }
 
@@ -6494,10 +6387,235 @@ pub(crate) fn clear_after_blob_verify_before_rename_hook() {
     AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
 }
 
-fn open_dir_fd(dir: &Path, nofollow: bool) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
-    OpenOptions::new().read(true).custom_flags(flags).open(dir)
+pub(crate) fn open_dir_fd(dir: &Path, nofollow: bool) -> std::io::Result<File> {
+    use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dir"))?;
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 }) };
+    if fd < 0 { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { File::from_raw_fd(fd) }) }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { if !out.pop() { out.push(comp.as_os_str()); } }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
+fn rel_inside_store(store_root: &Path, target: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(rel) = target.strip_prefix(store_root) { return Ok(rel.to_path_buf()); }
+    if store_root.as_os_str().is_empty() || store_root == Path::new(".") { return Ok(target.to_path_buf()); }
+    normalize_lexical_path(target).strip_prefix(normalize_lexical_path(store_root)).map(Path::to_path_buf)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path outside store root"))
+}
+
+pub(crate) fn open_store_dir_fd(store_root: &Path, dir: &Path, create: bool) -> std::io::Result<File> {
+    let rel = rel_inside_store(store_root, dir)?;
+    if create && !store_root.as_os_str().is_empty() && !store_root.exists() { fs::create_dir_all(store_root)?; }
+    let (mut cur, mut under_cas, mut depth) = (open_dir_fd(store_root, false)?, false, 0usize);
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => {
+                if depth == 0 && seg.to_str().is_some_and(|s| matches!(s, "blobs" | "pkg_cas") || s.starts_with("turbo_lean_shared_cas_blobs_")) { under_cas = true; }
+                else if depth == 1 && under_cas { let _ = parse_cas_shard_prefix(seg)?; }
+                cur = child_directory(&cur, seg, create)?;
+                depth += 1;
+            }
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-normal store subdir")),
+        }
+    }
+    Ok(cur)
+}
+
+pub(crate) fn open_store_subdir_fd(store_root: &Path, subdir: &str, create: bool) -> std::io::Result<File> {
+    open_store_dir_fd(store_root, &store_root.join(subdir), create)
+}
+fn open_anchored_dir_fd(store_anchor: Option<&Path>, dir: &Path, create: bool) -> std::io::Result<File> {
+    match store_anchor { Some(root) => open_store_dir_fd(root, dir, create), None => open_dir_fd(dir, false) }
+}
+pub(crate) fn c_store_leaf(name: &str) -> std::io::Result<std::ffi::CString> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid store leaf"));
+    }
+    std::ffi::CString::new(name).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in leaf"))
+}
+fn open_anchored_parent_and_leaf(store_anchor: Option<&Path>, path: &Path, create: bool) -> std::io::Result<(File, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let leaf = path.file_name().filter(|&l| l != "." && l != "..").ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid leaf"))?;
+    let c = std::ffi::CString::new(leaf.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    Ok((open_anchored_dir_fd(store_anchor, parent, create)?, c))
+}
+pub(crate) fn stat_in_dir_nofollow(dir_fd: &File, leaf: &std::ffi::CStr) -> std::io::Result<(libc::mode_t, u64, (u64, u64))> {
+    use std::os::unix::io::AsRawFd;
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstatat(dir_fd.as_raw_fd(), leaf.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((st.st_mode as libc::mode_t, st.st_nlink as u64, (st.st_dev as u64, st.st_ino as u64)))
+}
+fn verify_sqlite_files_in_dir_nofollow(root_fd: &File) -> std::io::Result<Option<u64>> {
+    use std::os::unix::io::AsRawFd;
+    let mut db_len = None;
+    for name in ["state.db", "state.db-wal", "state.db-shm"] {
+        let c = c_store_leaf(name)?;
+        match stat_in_dir_nofollow(root_fd, &c) {
+            Ok((m, _, _)) if (m & libc::S_IFMT) == libc::S_IFREG => {
+                if name == "state.db" { db_len = Some(open_regular_at_nofollow(root_fd.as_raw_fd(), &c)?.1.len()); }
+            }
+            Ok(_) => return Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(db_len)
+}
+pub(crate) fn check_store_sqlite_files_nofollow(store_root: &Path) -> std::io::Result<Option<u64>> {
+    match open_dir_fd(store_root, false) {
+        Ok(rfd) => verify_sqlite_files_in_dir_nofollow(&rfd),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn stat_anchored_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<(libc::mode_t, u64, (u64, u64))> {
+    open_anchored_parent_and_leaf(store_anchor, path, false).and_then(|(d, l)| stat_in_dir_nofollow(&d, &l))
+}
+pub(crate) fn stat_store_nofollow(store_root: &Path, path: &Path) -> std::io::Result<(libc::mode_t, u64, (u64, u64))> { stat_anchored_nofollow(Some(store_root), path) }
+fn unlink_anchored_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<()> {
+    open_anchored_parent_and_leaf(store_anchor, path, false).and_then(|(d, l)| unlinkat_in_dir(&d, &l))
+}
+fn unlink_store_nofollow(store_root: &Path, path: &Path) -> std::io::Result<()> { unlink_anchored_nofollow(Some(store_root), path) }
+fn open_anchored_regular_nofollow(store_anchor: Option<&Path>, path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    use std::os::unix::io::AsRawFd;
+    match store_anchor {
+        Some(root) => open_anchored_parent_and_leaf(Some(root), path, false).and_then(|(d, l)| open_regular_at_nofollow(d.as_raw_fd(), &l)),
+        None => open_regular_nofollow(path),
+    }
+}
+pub(crate) fn open_store_regular_nofollow(store_root: &Path, path: &Path) -> std::io::Result<(File, fs::Metadata)> { open_anchored_regular_nofollow(Some(store_root), path) }
+fn cas_blob_store_root(path: &Path) -> Option<&Path> {
+    let leaf = path.file_name()?.to_str()?;
+    if !canonical_digest(leaf) && !leaf.strip_prefix('.').is_some_and(|s| s.len() > 64 && canonical_digest(&s[..64])) { return None; }
+    let shard_dir = path.parent()?;
+    parse_cas_shard_prefix(shard_dir.file_name()?).ok()?;
+    let blobs_dir = shard_dir.parent()?;
+    blobs_dir.file_name()?.to_str()
+        .is_some_and(|s| matches!(s, "blobs" | "pkg_cas") || s.starts_with("turbo_lean_shared_cas_blobs_"))
+        .then(|| blobs_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")))
+}
+fn open_cas_or_regular_nofollow(path: &Path) -> std::io::Result<(File, fs::Metadata)> { open_anchored_regular_nofollow(cas_blob_store_root(path), path) }
+fn scan_store_fastcheck_bins(store_root: &Path) -> Result<Vec<(String, u64, i64)>> {
+    let fc_fd = match open_store_subdir_fd(store_root, "fastcheck_bins", false) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = Vec::new();
+    for (fname, _) in list_dir_entries_fd(&fc_fd)? {
+        let Some(name) = fname.to_str() else { continue; };
+        if let Ok((_, meta)) = c_store_leaf(name).and_then(|c| open_regular_at_nofollow(fc_fd.as_raw_fd(), &c)) {
+            out.push((name.to_owned(), meta.len(), meta.mtime()));
+        }
+    }
+    Ok(out)
+}
+
+fn open_file_in_dir_nofollow(dir_fd: &File, name: &str, create: bool, write: bool) -> std::io::Result<File> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let c = c_store_leaf(name)?;
+    let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | if write { libc::O_RDWR } else { libc::O_RDONLY } | if create { libc::O_CREAT } else { 0 };
+    let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let f = unsafe { File::from_raw_fd(fd) };
+    if !f.metadata()?.is_file() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-regular store file")); }
+    Ok(f)
+}
+pub(crate) fn open_store_lock_file(store_root: &Path, name: &str, create: bool) -> std::io::Result<File> {
+    open_file_in_dir_nofollow(&open_store_subdir_fd(store_root, "locks", create)?, name, create, true)
+}
+pub(crate) fn read_in_store_subdir(store_root: &Path, subdir: &str, leaf: &str) -> std::io::Result<Option<(Vec<u8>, fs::Metadata)>> {
+    use std::os::unix::io::AsRawFd;
+    let c = c_store_leaf(leaf)?;
+    let pair = open_store_subdir_fd(store_root, subdir, false).and_then(|sub_fd| open_regular_at_nofollow(sub_fd.as_raw_fd(), &c));
+    let (mut f, meta) = match pair {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+    f.read_to_end(&mut buf)?;
+    Ok(Some((buf, meta)))
+}
+pub(crate) fn unlink_in_store_subdir(store_root: &Path, subdir: &str, leaf: &str, sync_on_remove: bool) -> std::io::Result<bool> {
+    let c = c_store_leaf(leaf)?;
+    match open_store_subdir_fd(store_root, subdir, false).and_then(|sub_fd| {
+        unlinkat_in_dir(&sub_fd, &c)?;
+        if sync_on_remove { durability_barrier(&sub_fd)?; }
+        Ok(true)
+    }) {
+        Ok(v) => Ok(v),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+fn write_in_store_dir_durable(store_root: &Path, subdir: Option<&str>, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let leaf_c = c_store_leaf(leaf)?;
+    if !store_root.as_os_str().is_empty() && !store_root.exists() {
+        if fs::symlink_metadata(store_root).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()); }
+        fs::create_dir_all(store_root)?;
+    }
+    let root_fd = open_dir_fd(store_root, false)?;
+    let sub_opt = match subdir { Some(s) => Some(child_directory(&root_fd, std::ffi::OsStr::new(s), true)?), None => None };
+    let dir_fd = sub_opt.as_ref().unwrap_or(&root_fd);
+    let check_reg = || match stat_in_dir_nofollow(dir_fd, &leaf_c) {
+        Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    };
+    check_reg()?;
+    let (mut f, tmp_name) = open_unique_staging_file_at(dir_fd.as_raw_fd(), &format!(".{leaf}"), mode)?;
+    let res = f.write_all(bytes).and_then(|_| durability_barrier(&f)).and_then(|_| {
+        check_reg()?;
+        if unsafe { libc::renameat(dir_fd.as_raw_fd(), tmp_name.as_ptr(), dir_fd.as_raw_fd(), leaf_c.as_ptr()) } != 0 { return Err(std::io::Error::last_os_error()); }
+        if sub_opt.is_some() { durability_barrier(dir_fd)?; }
+        durability_barrier(&root_fd)
+    });
+    drop(f);
+    if res.is_err() { let _ = unlinkat_in_dir(dir_fd, &tmp_name); }
+    Ok(res?)
+}
+pub(crate) fn write_in_store_subdir_durable(store_root: &Path, subdir: &str, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, Some(subdir), leaf, mode, bytes) }
+pub(crate) fn write_in_store_root_durable(store_root: &Path, leaf: &str, mode: u32, bytes: &[u8]) -> Result<()> { write_in_store_dir_durable(store_root, None, leaf, mode, bytes) }
+pub(crate) fn list_dir_entries_fd(dir_fd: &File) -> std::io::Result<Vec<(std::ffi::OsString, u8)>> {
+    use std::os::unix::{ffi::OsStringExt, io::AsRawFd};
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() { let err = std::io::Error::last_os_error(); unsafe { libc::close(dup_fd); } return Err(err); }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard { fn drop(&mut self) { unsafe { libc::closedir(self.0); } } }
+    let (_guard, mut out) = (DirGuard(dirp), Vec::new());
+    unsafe { libc::rewinddir(dirp); }
+    loop {
+        unsafe { *libc::__errno_location() = 0; }
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let err = std::io::Error::last_os_error();
+            return if err.raw_os_error().unwrap_or(0) != 0 { Err(err) } else { Ok(out) };
+        }
+        let nb = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+        if nb != b"." && nb != b".." { out.push((std::ffi::OsString::from_vec(nb.to_vec()), unsafe { (*ent).d_type })); }
+    }
+}
+pub(crate) fn is_regular_in_dir_nofollow(dir_fd: &File, name: &str, dt: u8) -> bool {
+    dt == libc::DT_REG || (dt == libc::DT_UNKNOWN && c_store_leaf(name).and_then(|c| stat_in_dir_nofollow(dir_fd, &c)).is_ok_and(|(m, _, _)| (m & libc::S_IFMT) == libc::S_IFREG))
 }
 
 fn check_root_identity(path: &Path, pinned: &fs::Metadata) -> std::io::Result<()> {
@@ -6528,9 +6646,13 @@ fn anchor_worktree(path: &Path) -> std::io::Result<(PathBuf, File)> {
     }
 }
 
-fn child_directory(parent: &File, name: &std::ffi::OsStr, create: bool) -> std::io::Result<File> {
+pub(crate) fn child_directory(parent: &File, name: &std::ffi::OsStr, create: bool) -> std::io::Result<File> {
     use std::os::unix::{ffi::OsStrExt, io::FromRawFd};
-    let name = std::ffi::CString::new(name.as_bytes())?;
+    let b = name.as_bytes();
+    if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid child directory"));
+    }
+    let name = std::ffi::CString::new(b)?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let open = || unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
     let mut fd = open();
@@ -6541,7 +6663,13 @@ fn child_directory(parent: &File, name: &std::ffi::OsStr, create: bool) -> std::
         }
         fd = open();
     }
-    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOTDIR) && stat_in_dir_nofollow(parent, &name).is_ok_and(|(m, _, _)| (m & libc::S_IFMT) == libc::S_IFLNK) {
+            return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        return Err(err);
+    }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -6595,7 +6723,7 @@ fn open_rel_parent_dir_nofollow(root_fd: &File, rel_path: &str, create: bool) ->
     Ok((cur, leaf))
 }
 
-fn open_regular_at_nofollow(dir_fd: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<(File, fs::Metadata)> {
+pub(crate) fn open_regular_at_nofollow(dir_fd: libc::c_int, name: &std::ffi::CStr) -> std::io::Result<(File, fs::Metadata)> {
     use std::os::unix::io::FromRawFd;
     let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
     if fd < 0 { return Err(std::io::Error::last_os_error()); }
@@ -6647,8 +6775,9 @@ fn verified_cold_length(file: &mut File, expected_hash: &str) -> std::io::Result
         .map(|raw| raw.len() as u64))
 }
 
-fn verify_cas_source_or_evict_torn(src: &Path, expected_hash: &str, expected_len: u64) -> Result<fs::Metadata> {
-    let (mut f, meta) = open_regular_nofollow(src)
+fn verify_cas_source_or_evict_torn(store_root: &Path, src: &Path, expected_hash: &str, expected_len: u64) -> Result<fs::Metadata> {
+    let anchor = Some(store_root);
+    let (mut f, meta) = open_anchored_regular_nofollow(anchor, src)
         .with_context(|| format!("CAS blob {expected_hash} is missing or symlinked; refusing to link"))?;
     // A manifest controls the length claim, never the lifetime of a valid shared blob.
     if verify_fd_digest(&mut f, None, None)? == expected_hash {
@@ -6663,17 +6792,37 @@ fn verify_cas_source_or_evict_torn(src: &Path, expected_hash: &str, expected_len
         }
     }
     // Keep the descriptor pinned until unlink so the inode number cannot be reused.
-    let _locks = cas_swap_locks(src)?;
-    let (dev, ino) = (meta.dev(), meta.ino());
-    if fs::symlink_metadata(src).is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
-        unseal_cas_inode(dev, ino);
-        let _ = fs::remove_file(src);
+    match cas_swap_locks_mode(src, false) {
+        Ok(_locks) => {
+            let (dev, ino) = (meta.dev(), meta.ino());
+            if stat_anchored_nofollow(anchor, src).is_ok_and(|(mode, _, key)| {
+                (mode & libc::S_IFMT) == libc::S_IFREG && key == (dev, ino)
+            }) {
+                unseal_cas_inode(dev, ino);
+                let _ = unlink_anchored_nofollow(anchor, src);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        Err(e) => return Err(e.into()),
     }
     anyhow::bail!("CAS blob {expected_hash} is missing or torn; refusing to link")
 }
 
-fn link_regular_nofollow_at(src: &Path, dst_dir_fd: libc::c_int, dst_c: &std::ffi::CStr) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
+fn link_anchored_regular_nofollow_at(
+    src_anchor: Option<&Path>,
+    src: &Path,
+    dst_dir_fd: libc::c_int,
+    dst_c: &std::ffi::CStr,
+) -> std::io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    if let Some(root) = src_anchor {
+        let (src_dir, src_leaf) = open_anchored_parent_and_leaf(Some(root), src, false)?;
+        open_regular_at_nofollow(src_dir.as_raw_fd(), &src_leaf)?;
+        if unsafe { libc::linkat(src_dir.as_raw_fd(), src_leaf.as_ptr(), dst_dir_fd, dst_c.as_ptr(), 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(());
+    }
     open_regular_nofollow(src)?;
     let src_c = std::ffi::CString::new(src.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in source path"))?;
@@ -6683,20 +6832,95 @@ fn link_regular_nofollow_at(src: &Path, dst_dir_fd: libc::c_int, dst_c: &std::ff
     Ok(())
 }
 
+fn link_anchored_regular_nofollow(
+    src_anchor: Option<&Path>,
+    dst_anchor: Option<&Path>,
+    src: &Path,
+    dst: &Path,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let src_anchor = src_anchor.or_else(|| cas_blob_store_root(src));
+    let dst_anchor = dst_anchor.or_else(|| cas_blob_store_root(dst));
+    let (dst_dir, dst_leaf) = open_anchored_parent_and_leaf(dst_anchor, dst, false)?;
+    link_anchored_regular_nofollow_at(src_anchor, src, dst_dir.as_raw_fd(), &dst_leaf)
+}
+
 /// Create a hardlink at `dst` to `src` without following symlinks (`linkat(..., 0)`), rejecting
 /// non-regular source inodes.
-pub(crate) fn link_regular_nofollow(src: &Path, dst: &Path) -> std::io::Result<()> {
+#[cfg(test)] pub(crate) fn link_regular_nofollow(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let dst_c = std::ffi::CString::new(dst.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in dest path"))?;
-    link_regular_nofollow_at(src, libc::AT_FDCWD, &dst_c)
+    link_anchored_regular_nofollow_at(None, src, libc::AT_FDCWD, &dst_c)
 }
 
-fn unlinkat_in_dir(dir_fd: &File, name: &std::ffi::CStr) -> std::io::Result<()> {
+pub(crate) fn unlinkat_in_dir(dir_fd: &File, name: &std::ffi::CStr) -> std::io::Result<()> {
     if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+fn lock_sidecar_in_dir_fd(st_fd: &File, name: &str, create: bool) -> Option<File> {
+    let lf = open_file_in_dir_nofollow(st_fd, name, create, true).ok()?;
+    try_flock_fd(&lf, true).ok()?;
+    let ok = c_store_leaf(name).and_then(|c| stat_in_dir_nofollow(st_fd, &c)).ok().map(|(_, _, k)| k) == lf.metadata().ok().map(|m| (m.dev(), m.ino()));
+    if !ok { unlock_flock_fd(&lf); return None; }
+    Some(lf)
+}
+
+fn remove_dir_tree_in_fd_nofollow(parent_fd: &File, name: &str) -> bool {
+    let (Ok(leaf_c), Ok(sub_fd)) = (c_store_leaf(name), child_directory(parent_fd, std::ffi::OsStr::new(name), false)) else { return false };
+    let _ = sub_fd.set_permissions(fs::Permissions::from_mode(0o700));
+    let Ok(entries) = list_dir_entries_fd(&sub_fd) else { return false };
+    for (cf, _) in entries {
+        let Some((cn, cc)) = cf.to_str().and_then(|s| c_store_leaf(s).ok().map(|c| (s, c))) else { return false };
+        let Ok((cm, _, _)) = stat_in_dir_nofollow(&sub_fd, &cc) else { continue };
+        let ok = if (cm & libc::S_IFMT) == libc::S_IFDIR { remove_dir_tree_in_fd_nofollow(&sub_fd, cn) } else { unlinkat_in_dir(&sub_fd, &cc).is_ok() };
+        if !ok { return false; }
+    }
+    drop(sub_fd);
+    unsafe { libc::unlinkat(parent_fd.as_raw_fd(), leaf_c.as_ptr(), libc::AT_REMOVEDIR) == 0 }
+}
+
+fn sweep_staging_dir_fd(st_fd: &File, is_store_owned: bool, max_reclaimable_bytes: u64) -> (usize, u64) {
+    struct FdUnlock<'a>(&'a File);
+    impl Drop for FdUnlock<'_> { fn drop(&mut self) { unlock_flock_fd(self.0); } }
+    let Ok(entries) = list_dir_entries_fd(st_fd) else { return (0, 0) };
+    let (now, mut cleaned, mut freed) = (now_unix(), 0usize, 0u64);
+    for (fname, _) in entries {
+        let Some((name, leaf_c)) = fname.to_str().and_then(|s| c_store_leaf(s).ok().map(|c| (s, c))) else { continue };
+        let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+        if unsafe { libc::fstatat(st_fd.as_raw_fd(), leaf_c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 { continue; }
+        let (fmt, sz, age) = ((st.st_mode as libc::mode_t) & libc::S_IFMT, st.st_size.max(0) as u64, now.saturating_sub(st.st_mtime).max(0) as u64);
+        let old_enough = age >= 30 || (is_store_owned && max_reclaimable_bytes == 0);
+        if name.ends_with(".lock") {
+            if old_enough && fmt == libc::S_IFREG && try_flock_fd(st_fd, true).is_ok() {
+                let _du = FdUnlock(st_fd);
+                if let Some(lf) = lock_sidecar_in_dir_fd(st_fd, name, false) {
+                    let live = name.strip_prefix('.').and_then(|s| s.strip_suffix(".lease.lock")).and_then(|o| c_store_leaf(o).ok()).is_some_and(|oc| stat_in_dir_nofollow(st_fd, &oc).is_ok());
+                    if !live { let _ = unlinkat_in_dir(st_fd, &leaf_c); }
+                    unlock_flock_fd(&lf);
+                }
+            }
+            continue;
+        }
+        if (name.starts_with('.') && name.ends_with(".stgtmp") && age < 30) || !old_enough || name == "zygote_lru_registry.json"
+            || ["git_head_tree_", "project_stat_splits_", "project_splits_", "lake_env_v1_", "zygote_daemon."].iter().any(|p| name.starts_with(p)) { continue; }
+        let is_scratch_dir = fmt == libc::S_IFDIR && (name.starts_with("turbo_audited_") || name.starts_with("standalone_recheck_"));
+        if (fmt == libc::S_IFREG || is_scratch_dir) && try_flock_fd(st_fd, true).is_ok() {
+            let (_du, sidecar) = (FdUnlock(st_fd), format!(".{name}.lease.lock"));
+            if let Some(lf) = lock_sidecar_in_dir_fd(st_fd, &sidecar, true) {
+                let removed = if is_scratch_dir { remove_dir_tree_in_fd_nofollow(st_fd, name) } else { unlinkat_in_dir(st_fd, &leaf_c).is_ok() };
+                if matches!(stat_in_dir_nofollow(st_fd, &leaf_c), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                    if let Ok(sc) = c_store_leaf(&sidecar) { let _ = unlinkat_in_dir(st_fd, &sc); }
+                }
+                unlock_flock_fd(&lf);
+                if removed { cleaned += 1; if !is_scratch_dir { freed += sz; } }
+            }
+        }
+    }
+    (cleaned, freed)
 }
 
 #[cfg(unix)]
@@ -6789,13 +7013,14 @@ fn exclusively_created_cas_registry() -> &'static std::sync::Mutex<ExclusivelyCr
 }
 
 #[cfg(unix)]
-fn open_pinned_readonly_cas_fd(f: &File, staging_path: &Path) -> std::io::Result<File> {
+fn open_pinned_readonly_cas_fd(store_anchor: Option<&Path>, f: &File, staging_path: &Path) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     let target = f.metadata()?;
     #[cfg(target_os = "linux")]
     if let Ok(ro) = OpenOptions::new()
         .read(true)
+        .custom_flags(libc::O_CLOEXEC)
         .open(format!("/proc/self/fd/{}", f.as_raw_fd()))
     {
         if let Ok(m) = ro.metadata() {
@@ -6808,11 +7033,7 @@ fn open_pinned_readonly_cas_fd(f: &File, staging_path: &Path) -> std::io::Result
             }
         }
     }
-    let ro = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(staging_path)?;
-    let m = ro.metadata()?;
+    let (ro, m) = open_anchored_regular_nofollow(store_anchor, staging_path)?;
     if m.dev() != target.dev()
         || m.ino() != target.ino()
         || unsafe { libc::fcntl(ro.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE != libc::O_RDONLY
@@ -6827,6 +7048,7 @@ fn open_pinned_readonly_cas_fd(f: &File, staging_path: &Path) -> std::io::Result
 
 #[cfg(unix)]
 fn seal_exclusively_created_cas_inode(
+    store_anchor: Option<&Path>,
     f: &File,
     staging_path: &Path,
     mode: u32,
@@ -6835,7 +7057,7 @@ fn seal_exclusively_created_cas_inode(
     let mut perms = f.metadata()?.permissions();
     perms.set_mode(mode);
     f.set_permissions(perms)?;
-    let pinned_ro_fd = open_pinned_readonly_cas_fd(f, staging_path)?;
+    let pinned_ro_fd = open_pinned_readonly_cas_fd(store_anchor, f, staging_path)?;
     let meta = pinned_ro_fd.metadata()?;
     if !meta.is_file() || (meta.permissions().mode() & 0o222) != 0 {
         return Err(std::io::Error::new(
@@ -6952,15 +7174,6 @@ pub(crate) fn unseal_cas_inode(dev: u64, ino: u64) {
 }
 
 #[cfg(unix)]
-pub(crate) fn unseal_cas_inode_at_path(path: &Path) {
-    if let Ok(m) = fs::symlink_metadata(path) {
-        if m.is_file() {
-            unseal_cas_inode(m.dev(), m.ino());
-        }
-    }
-}
-
-#[cfg(unix)]
 pub(crate) fn is_exclusively_created_immutable_cas_inode(
     meta: &fs::Metadata,
     expected_hash: &str,
@@ -7021,7 +7234,7 @@ pub(crate) fn is_exclusively_created_immutable_cas_inode(
     if let Some((seq, mtime, size, hash_ok, maybe_handle, anchors)) = unpinned_probe {
         let anchor_alive = maybe_handle.is_some_and(|expected_handle| {
             anchors.iter().rev().any(|anchor| {
-                open_regular_nofollow(anchor).is_ok_and(|(af, am)| {
+                open_cas_or_regular_nofollow(anchor).is_ok_and(|(af, am)| {
                     (am.dev(), am.ino()) == key
                         && (am.permissions().mode() & 0o222) == 0
                         && (am.mtime(), am.mtime_nsec()) == mtime
@@ -7040,15 +7253,17 @@ pub(crate) fn is_exclusively_created_immutable_cas_inode(
     }
     false
 }
-fn reserve_unique_staging_path(dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
+fn reserve_unique_staging_path(store_anchor: Option<&Path>, dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static LINK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let dfd = open_anchored_dir_fd(store_anchor, dir, false)?;
     for _ in 0..16u64 {
         let nanos = next_staging_nanos();
         let seq = LINK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("{stem}.{}.{seq}.{nanos}.tmp", std::process::id()));
-        if fs::symlink_metadata(&path).is_err() {
-            return Ok(path);
+        let name = format!("{stem}.{}.{seq}.{nanos}.tmp", std::process::id());
+        let c = c_store_leaf(&name)?;
+        if matches!(stat_in_dir_nofollow(&dfd, &c), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(dir.join(name));
         }
     }
     Err(std::io::Error::new(
@@ -7088,7 +7303,7 @@ pub(crate) fn publish_durable_link(
     if link_regular_nofollow(src, dest).is_ok() {
         if let Ok((_, dst_meta)) = open_regular_nofollow(dest) {
             if dst_meta.dev() == src_meta.dev() && dst_meta.ino() == src_meta.ino() {
-                return sync_published(dest, created);
+                return sync_published_anchored(None, dest, created);
             }
         }
         let _ = fs::remove_file(dest);
@@ -7110,112 +7325,66 @@ pub(crate) fn publish_durable_link(
 /// snapshotted into a fresh `O_CREAT | O_EXCL` staging inode (via verified `FICLONE` or verified
 /// byte copy), `chmod 0o444`ed, fsynced, and atomically renamed onto `dest`. Returns the published
 /// destination inode.
-pub(crate) fn publish_verified_durable_blob(
-    src: &Path,
-    dest: &Path,
-    expected_hash: &str,
-    expected_len: u64,
-    created: &[PathBuf],
+#[cfg(test)] pub(crate) fn publish_verified_durable_blob(src: &Path, dest: &Path, expected_hash: &str, expected_len: u64, created: &[PathBuf]) -> std::io::Result<i64> {
+    publish_verified_durable_blob_anchored(None, None, src, dest, expected_hash, expected_len, created)
+}
+
+pub(crate) fn publish_verified_durable_blob_anchored(
+    src_anchor: Option<&Path>, dst_anchor: Option<&Path>, src: &Path, dest: &Path, expected_hash: &str, expected_len: u64, created: &[PathBuf],
 ) -> std::io::Result<i64> {
     #[cfg(test)]
     if let Some(hook) = BEFORE_BLOB_INSTALL_HOOK.with(|h| h.borrow().clone()) {
         hook(src, dest);
     }
+    let (src_anchor, dst_anchor) = (src_anchor.or_else(|| cas_blob_store_root(src)), dst_anchor.or_else(|| cas_blob_store_root(dest)));
     let parent = dest.parent().unwrap_or(dest);
-    let stem = format!(
-        ".{}",
-        dest.file_name().and_then(|s| s.to_str()).unwrap_or("blob")
-    );
-    // 1. Same-device fast path ONLY when the staged hardlink resolves to an inode exclusively
-    //    created in this process via `O_CREAT | O_EXCL` with no external writable fd ever exposed.
-    //    Filesystem metadata (`0o444`, user xattrs) alone never authorizes hardlinking.
+    let stem = format!(".{}", dest.file_name().and_then(|s| s.to_str()).unwrap_or("blob"));
     #[cfg(unix)]
-    if let Ok(staged_link) = reserve_unique_staging_path(parent, &stem) {
-        if link_regular_nofollow(src, &staged_link).is_ok() {
+    if let Ok(staged_link) = reserve_unique_staging_path(dst_anchor, parent, &stem) {
+        if link_anchored_regular_nofollow(src_anchor, dst_anchor, src, &staged_link).is_ok() {
             let link_ok = (|| -> std::io::Result<i64> {
-                let (mut f, meta) = open_regular_nofollow(&staged_link)?;
-                if !is_exclusively_created_immutable_cas_inode(&meta, expected_hash)
-                    || meta.len() != expected_len
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "staged hardlink is not an exclusively created immutable CAS inode",
-                    ));
+                let (mut f, meta) = open_anchored_regular_nofollow(dst_anchor, &staged_link)?;
+                if !is_exclusively_created_immutable_cas_inode(&meta, expected_hash) || meta.len() != expected_len {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "staged hardlink is not an exclusively created immutable CAS inode"));
                 }
                 let mut buf = Vec::with_capacity(expected_len.min(64 * 1024 * 1024) as usize);
                 f.read_to_end(&mut buf)?;
-                if buf.len() as u64 != expected_len
-                    || blake3::hash(&buf).to_hex().as_str() != expected_hash
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "staged hardlink digest mismatch",
-                    ));
+                if buf.len() as u64 != expected_len || blake3::hash(&buf).to_hex().as_str() != expected_hash {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "staged hardlink digest mismatch"));
                 }
                 durability_barrier(&f)?;
                 #[cfg(test)]
-                if let Some(hook) =
-                    AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone())
-                {
-                    hook(src, dest);
-                }
+                if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) { hook(src, dest); }
                 let ino = meta.ino() as i64;
                 drop(f);
-                rename_cas_output(&staged_link, dest)?;
+                rename_cas_output_anchored(dst_anchor, &staged_link, dest)?;
                 update_sealed_cas_anchor((meta.dev(), meta.ino()), None, dest);
-                sync_published(dest, created)?;
+                sync_published_anchored(dst_anchor, dest, created)?;
                 Ok(ino)
             })();
-            let _ = fs::remove_file(&staged_link);
-            if let Ok(ino) = link_ok {
-                return Ok(ino);
-            }
+            let _ = unlink_anchored_nofollow(dst_anchor, &staged_link);
+            if let Ok(ino) = link_ok { return Ok(ino); }
         }
     }
-
-    // 2. Snapshot into a fresh `O_CREAT | O_EXCL` store-owned staging inode: try `FICLONE` onto the
-    //    private staging inode and verify the independent cloned snapshot, or read + verify `src`
-    //    (`O_NOFOLLOW`, regular file, including `TLZ1` decompression) and write verified bytes.
-    let src_open = open_regular_nofollow(src).ok();
+    let src_open = open_anchored_regular_nofollow(src_anchor, src).ok();
     let mut raw_fallback: Option<Vec<u8>> = None;
+    let bad_src = || std::io::Error::new(std::io::ErrorKind::InvalidData, format!("CAS source {} failed digest verification", src.display()));
     let get_verified_raw = |cache: &mut Option<Vec<u8>>| -> std::io::Result<Vec<u8>> {
-        if let Some(b) = cache.take() {
-            return Ok(b);
-        }
-        read_cas_blob_verified(src, expected_hash, Some(expected_len)).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("CAS source {} failed digest verification", src.display()),
-            )
-        })
+        if let Some(b) = cache.take() { return Ok(b); }
+        read_cas_blob_verified_anchored(src_anchor, src, expected_hash, Some(expected_len)).ok_or_else(bad_src)
     };
-    if src_open.is_none() {
-        raw_fallback = Some(get_verified_raw(&mut raw_fallback)?);
-    }
+    if src_open.is_none() { raw_fallback = Some(get_verified_raw(&mut raw_fallback)?); }
     stage_and_publish_durable_ext(
-        parent,
-        &stem,
-        0o444,
-        Some(expected_hash),
-        dest,
-        created,
+        dst_anchor, parent, &stem, 0o444, Some(expected_hash), dest, created,
         |dst_file| {
             #[cfg(target_os = "linux")]
             if let Some((ref src_file, _)) = src_open {
-                use std::io::{Read, Seek};
-                use std::os::unix::io::AsRawFd;
+                use std::{io::{Read, Seek}, os::unix::io::AsRawFd};
                 const FICLONE: libc::c_ulong = 0x40049409;
-                if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0
-                {
-                    // Read from the private `O_CREAT | O_EXCL` `dst_file` descriptor to verify the
-                    // independent CoW snapshot itself (immune to subsequent source fd writes).
+                if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
                     if dst_file.seek(std::io::SeekFrom::Start(0)).is_ok() {
-                        let mut cloned =
-                            Vec::with_capacity(expected_len.min(64 * 1024 * 1024) as usize);
-                        if dst_file.read_to_end(&mut cloned).is_ok()
-                            && cloned.len() as u64 == expected_len
-                            && blake3::hash(&cloned).to_hex().as_str() == expected_hash
-                        {
+                        let mut cloned = Vec::with_capacity(expected_len.min(64 * 1024 * 1024) as usize);
+                        if dst_file.read_to_end(&mut cloned).is_ok() && cloned.len() as u64 == expected_len && blake3::hash(&cloned).to_hex().as_str() == expected_hash {
                             return Ok(());
                         }
                     }
@@ -7224,36 +7393,14 @@ pub(crate) fn publish_verified_durable_blob(
                 }
             }
             let raw = if let Some((mut src_file, src_meta)) = src_open {
-                let mut disk_bytes =
-                    Vec::with_capacity(src_meta.len().min(64 * 1024 * 1024) as usize);
+                let mut disk_bytes = Vec::with_capacity(src_meta.len().min(64 * 1024 * 1024) as usize);
                 src_file.read_to_end(&mut disk_bytes)?;
-                if disk_bytes.len() as u64 == expected_len
-                    && blake3::hash(&disk_bytes).to_hex().as_str() == expected_hash
-                {
+                if disk_bytes.len() as u64 == expected_len && blake3::hash(&disk_bytes).to_hex().as_str() == expected_hash {
                     disk_bytes
-                } else if disk_bytes.len() >= 12 && &disk_bytes[..4] == b"TLZ1" {
-                    let hdr_len = u64::from_le_bytes(disk_bytes[4..12].try_into().unwrap());
-                    let decomp = (hdr_len == expected_len)
-                        .then(|| decompress_tlz1(&disk_bytes))
-                        .flatten()
-                        .filter(|r| {
-                            r.len() as u64 == expected_len
-                                && blake3::hash(r).to_hex().as_str() == expected_hash
-                        });
-                    match decomp {
-                        Some(r) => r,
-                        None => {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidData,
-                                format!("CAS source {} failed digest verification", src.display()),
-                            ))
-                        }
-                    }
+                } else if disk_bytes.len() >= 12 && &disk_bytes[..4] == b"TLZ1" && u64::from_le_bytes(disk_bytes[4..12].try_into().unwrap()) == expected_len {
+                    decompress_tlz1(&disk_bytes).filter(|r| r.len() as u64 == expected_len && blake3::hash(r).to_hex().as_str() == expected_hash).ok_or_else(bad_src)?
                 } else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("CAS source {} failed digest verification", src.display()),
-                    ));
+                    return Err(bad_src());
                 }
             } else {
                 get_verified_raw(&mut raw_fallback)?
@@ -7262,11 +7409,9 @@ pub(crate) fn publish_verified_durable_blob(
         },
         |f, staging, dst| {
             #[cfg(test)]
-            if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) {
-                hook(src, dst);
-            }
+            if let Some(hook) = AFTER_BLOB_VERIFY_BEFORE_RENAME_HOOK.with(|h| h.borrow().clone()) { hook(src, dst); }
             let ino = f.metadata()?.ino() as i64;
-            rename_cas_output(staging, dst)?;
+            rename_cas_output_anchored(dst_anchor, staging, dst)?;
             Ok(ino)
         },
     )
@@ -7283,13 +7428,13 @@ pub(crate) fn write_bytes_durable(
     stage_and_rename_durable(dest, "file", 0o644, created, |f| f.write_all(bytes))
 }
 
-fn sync_published(dest: &Path, created: &[PathBuf]) -> std::io::Result<()> {
+fn sync_published_anchored(store_anchor: Option<&Path>, dest: &Path, created: &[PathBuf]) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
-        let f = File::open(parent)?;
+        let f = open_anchored_dir_fd(store_anchor, parent, false)?;
         durability_barrier(&f)?;
     }
     for dir in created {
-        let f = File::open(dir)?;
+        let f = open_anchored_dir_fd(store_anchor, dir, false)?;
         durability_barrier(&f)?;
     }
     Ok(())
@@ -7300,49 +7445,22 @@ fn sync_published(dest: &Path, created: &[PathBuf]) -> std::io::Result<()> {
 /// publication syncs its ancestor chain even when a concurrent peer created `dir` first without
 /// yet syncing its parent.
 pub(crate) fn ensure_dir_tracking(dir: &Path, stop_at: &Path) -> Result<Vec<PathBuf>> {
-    fn normalize_lexical(path: &Path) -> PathBuf {
-        use std::path::Component;
-        let mut out = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if !out.pop() {
-                        out.push(comp.as_os_str());
-                    }
-                }
-                _ => out.push(comp.as_os_str()),
-            }
+    let norm_dir = normalize_lexical_path(dir);
+    let norm_stop = normalize_lexical_path(stop_at);
+    if let Ok(rel) = rel_inside_store(stop_at, dir) {
+        if !rel.as_os_str().is_empty() && rel != Path::new(".") {
+            let _ = open_store_dir_fd(stop_at, dir, true)?;
         }
-        out
+    } else if norm_dir != norm_stop {
+        fs::create_dir_all(dir)?;
     }
-
-    let mut to_create = Vec::new();
-    let mut cur = Some(dir);
-    while let Some(p) = cur {
-        if p == stop_at || p.as_os_str().is_empty() || p.exists() {
-            break;
-        }
-        to_create.push(p.to_path_buf());
-        cur = p.parent();
-    }
-    for p in to_create.iter().rev() {
-        match fs::create_dir(p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-
-    let norm_dir = normalize_lexical(dir);
-    let norm_stop = normalize_lexical(stop_at);
     #[cfg(unix)]
     let stop_ino = {
         use std::os::unix::fs::MetadataExt;
         fs::metadata(stop_at).ok().map(|m| (m.dev(), m.ino()))
     };
     let is_stop = |p: &Path| -> bool {
-        if p == stop_at || normalize_lexical(p) == norm_stop {
+        if p == stop_at || normalize_lexical_path(p) == norm_stop {
             return true;
         }
         #[cfg(unix)]
@@ -7383,12 +7501,14 @@ pub(crate) enum BlobDisk {
 
 /// Read a CAS blob (raw or `TLZ1`-compressed) from a regular non-symlink file and verify its
 /// uncompressed length (when supplied) and BLAKE3 digest against `expected_hash`.
-pub(crate) fn read_cas_blob_verified(
-    path: &Path,
-    expected_hash: &str,
-    expected_len: Option<u64>,
-) -> Option<Vec<u8>> {
-    let (disk_bytes, _) = read_regular_nofollow(path)?;
+pub(crate) fn read_cas_blob_verified(path: &Path, expected_hash: &str, expected_len: Option<u64>) -> Option<Vec<u8>> {
+    read_cas_blob_verified_anchored(None, path, expected_hash, expected_len)
+}
+
+pub(crate) fn read_cas_blob_verified_anchored(store_anchor: Option<&Path>, path: &Path, expected_hash: &str, expected_len: Option<u64>) -> Option<Vec<u8>> {
+    let (mut f, meta) = open_anchored_regular_nofollow(store_anchor.or_else(|| cas_blob_store_root(path)), path).ok()?;
+    let mut disk_bytes = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+    f.read_to_end(&mut disk_bytes).ok()?;
     if let Some(exp) = expected_len {
         if disk_bytes.len() as u64 == exp
             && blake3::hash(&disk_bytes).to_hex().as_str() == expected_hash
@@ -7415,30 +7535,9 @@ pub(crate) fn read_cas_blob_verified(
 /// uncompressed length (`expected_len`) and its BLAKE3 digest (`expected_hash`), transparently
 /// decompressing cold `TLZ1` blobs.
 pub(crate) fn probe_blob_digest(path: &Path, expected_hash: &str, expected_len: u64) -> BlobDisk {
-    // Fast path for immutable read-only (`0444`) uncompressed CAS blobs via the unified
-    // stat+sample_key per-file hash cache (`file_hash_v1`). Symlinks, writable files, torn sizes,
-    // and compressed `TLZ1` blobs always fall through to full open+verify below.
     let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
-    if let Ok(sym_meta) = fs::symlink_metadata(path) {
-        if !sym_meta.file_type().is_symlink() && sym_meta.file_type().is_file() {
-            #[cfg(unix)]
-            let ro_ok = (sym_meta.permissions().mode() & 0o222) == 0;
-            #[cfg(not(unix))]
-            let ro_ok = true;
-            if ro_ok && sym_meta.len() == expected_len {
-                let cur_sig = crate::zygote::OleanFileStatSig::from_meta(&sym_meta);
-                if let Some(hit) = crate::module_builder::lookup_cached_artifact_file_hash(
-                    path, cur_sig, false, allow_shm,
-                ) {
-                    if blake3::Hash::from(hit.blake3).to_hex().as_str() == expected_hash {
-                        return BlobDisk::Intact;
-                    }
-                }
-            }
-        }
-    }
     let read_started_ns = crate::zygote::wall_clock_ns();
-    let (mut f, meta) = match open_regular_nofollow(path) {
+    let (mut f, meta) = match open_cas_or_regular_nofollow(path) {
         Ok(pair) => pair,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BlobDisk::Missing,
         Err(_) => return BlobDisk::Torn,
@@ -7446,6 +7545,16 @@ pub(crate) fn probe_blob_digest(path: &Path, expected_hash: &str, expected_len: 
     #[cfg(unix)]
     if (meta.permissions().mode() & 0o222) != 0 {
         return BlobDisk::Torn;
+    }
+    if meta.len() == expected_len {
+        let cur_sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+        if let Some(hit) = crate::module_builder::lookup_cached_artifact_file_hash(
+            path, cur_sig, false, allow_shm,
+        ) {
+            if blake3::Hash::from(hit.blake3).to_hex().as_str() == expected_hash {
+                return BlobDisk::Intact;
+            }
+        }
     }
     let fd_pre = crate::zygote::OleanFileStatSig::from_meta(&meta);
     let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
@@ -7531,6 +7640,7 @@ pub(crate) fn write_blob_bytes_checked(
     };
     created_dirs.extend(staging_dirs);
     let ino = stage_and_publish_durable_ext(
+        Some(store_root),
         &staging_dir,
         hash,
         0o444,
@@ -7541,17 +7651,17 @@ pub(crate) fn write_blob_bytes_checked(
         |f, staging_path, dst| {
             let staged_ino = f.metadata()?.ino() as i64;
             if replace {
-                rename_cas_output(staging_path, dst)?;
+                rename_cas_output_anchored(Some(store_root), staging_path, dst)?;
                 return Ok(staged_ino);
             }
-            match link_regular_nofollow(staging_path, dst) {
+            match link_anchored_regular_nofollow(Some(store_root), Some(store_root), staging_path, dst) {
                 Ok(()) => Ok(staged_ino),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     // Lost a race (or a pre-fix writer left a partial/corrupt/unstamped file): keep
                     // only a store-owned immutable `0o444` digest-verified blob (and still sync its
                     // bytes before `sync_published` syncs its directory chain), otherwise replace it
                     // with our freshly staged private inode.
-                    if let Ok((mut peer_f, m)) = open_regular_nofollow(dst) {
+                    if let Ok((mut peer_f, m)) = open_store_regular_nofollow(store_root, dst) {
                         let peer_owned = {
                             #[cfg(unix)]
                             {
@@ -7574,7 +7684,7 @@ pub(crate) fn write_blob_bytes_checked(
                             }
                         }
                     }
-                    rename_cas_output(staging_path, dst)?;
+                    rename_cas_output_anchored(Some(store_root), staging_path, dst)?;
                     Ok(staged_ino)
                 }
                 Err(e) => Err(e),
@@ -7624,7 +7734,7 @@ pub(crate) fn ensure_blob_file(
     }
     let len = bytes.len() as u64;
     if !known_missing {
-        if let Ok((mut f, meta)) = open_regular_nofollow(dest) {
+        if let Ok((mut f, meta)) = open_store_regular_nofollow(store_root, dest) {
             let owned_immutable = {
                 #[cfg(unix)]
                 {
@@ -7648,9 +7758,9 @@ pub(crate) fn ensure_blob_file(
                 durability_barrier(&f)?;
                 if let Some(parent) = dest.parent() {
                     let ancestors = ensure_dir_tracking(parent, store_root)?;
-                    sync_dir(parent)?;
+                    sync_store_dir(store_root, parent)?;
                     for dir in ancestors {
-                        sync_dir(&dir)?;
+                        sync_store_dir(store_root, &dir)?;
                     }
                 }
                 return Ok((meta.ino() as i64, len as i64));
@@ -7661,10 +7771,15 @@ pub(crate) fn ensure_blob_file(
             ));
         }
     }
-    let state = if known_missing || fs::symlink_metadata(dest).is_err() {
+    let state = if known_missing {
         BlobDisk::Missing
     } else {
-        BlobDisk::Torn
+        match stat_store_nofollow(store_root, dest) {
+            Ok((mode, _, _)) if (mode & libc::S_IFMT) == libc::S_IFREG => BlobDisk::Torn,
+            Ok(_) => anyhow::bail!("Refusing non-regular CAS destination {}", dest.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BlobDisk::Missing,
+            Err(e) => return Err(e.into()),
+        }
     };
     match state {
         BlobDisk::Intact => unreachable!(),
@@ -7709,7 +7824,7 @@ pub fn prestage_theorem_shard_blobs_at(
             let mut dirs: Vec<PathBuf> = created_parents.into_iter().collect();
             dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
             for dir in dirs {
-                let _ = sync_dir(&dir);
+                let _ = sync_store_dir(store_root, &dir);
             }
             return Err(e);
         }
@@ -7717,7 +7832,7 @@ pub fn prestage_theorem_shard_blobs_at(
     let mut dirs: Vec<PathBuf> = created_parents.into_iter().collect();
     dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for dir in dirs {
-        sync_dir(&dir)?;
+        sync_store_dir(store_root, &dir)?;
     }
     Ok(())
 }
@@ -7782,13 +7897,12 @@ pub(crate) fn is_lake_build_bin_executable_path(p: &Path) -> bool {
 
 /// Install a CAS blob `src` at `dst`, binding BLAKE3 digest (`expected_hash`) and byte length
 /// (`expected_len`) verification to the exact private staged inode/descriptor before atomic rename.
-pub(crate) fn install_verified_blob_to_path(
-    src: &Path,
-    dst: &Path,
-    expected_hash: &str,
-    expected_len: u64,
-) -> Result<&'static str> {
-    install_blob_to_path_checked(src, dst, Some(expected_hash), Some(expected_len), false)
+#[cfg(test)] pub(crate) fn install_verified_blob_to_path(src: &Path, dst: &Path, expected_hash: &str, expected_len: u64) -> Result<&'static str> {
+    install_blob_to_path_checked(None, src, dst, Some(expected_hash), Some(expected_len), false)
+}
+
+pub(crate) fn install_verified_store_blob_to_path(store_root: &Path, src: &Path, dst: &Path, expected_hash: &str, expected_len: u64) -> Result<&'static str> {
+    install_blob_to_path_checked(Some(store_root), src, dst, Some(expected_hash), Some(expected_len), false)
 }
 
 #[cfg(test)]
@@ -7797,7 +7911,7 @@ pub(crate) fn try_reflink_or_hardlink(
     dst: &Path,
     expected_len: Option<u64>,
 ) -> Result<&'static str> {
-    install_blob_to_path_checked(src, dst, None, expected_len, false)
+    install_blob_to_path_checked(None, src, dst, None, expected_len, false)
 }
 
 fn is_lake_native_object(path: &Path) -> bool {
@@ -7821,6 +7935,7 @@ fn is_mutable_sidecar_dest(dst: &Path, is_exe_bin: bool) -> bool {
 }
 
 fn install_blob_to_path_checked(
+    src_anchor: Option<&Path>,
     src: &Path,
     dst: &Path,
     expected_hash: Option<&str>,
@@ -7828,11 +7943,12 @@ fn install_blob_to_path_checked(
     force_executable: bool,
 ) -> Result<&'static str> {
     let (parent_fd, leaf_c) = artifact_parent(dst)?;
-    install_blob_in_dir_checked(src, &parent_fd, &leaf_c, dst, expected_hash, expected_len, force_executable, false, None)
+    install_blob_in_dir_checked(src_anchor, src, &parent_fd, &leaf_c, dst, expected_hash, expected_len, force_executable, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn install_blob_in_dir_checked(
+    src_anchor: Option<&Path>,
     src: &Path,
     parent_fd: &File,
     leaf_c: &std::ffi::CStr,
@@ -7920,7 +8036,11 @@ fn install_blob_in_dir_checked(
             Ok(false)
         };
 
-        if requested != Some(MaterializeMode::Copy) && !detached && link_regular_nofollow_at(src, stage_fd, &link).is_ok() {
+        let eff_anchor = src_anchor.or_else(|| cas_blob_store_root(src));
+        if requested != Some(MaterializeMode::Copy)
+            && !detached
+            && link_anchored_regular_nofollow_at(eff_anchor, src, stage_fd, &link).is_ok()
+        {
             let attempt = || -> Result<bool> {
                 let (mut file, meta) = open_regular_at_nofollow(stage_fd, &link)?;
                 let digest = verify_fd_digest(&mut file, expected_hash, expected_len)
@@ -7940,7 +8060,7 @@ fn install_blob_in_dir_checked(
 
         // Read and verify the regular source descriptor once; never re-open `src` by pathname afterward.
         let (src_bytes, src_file, effective_hash) = {
-            let (mut f, meta) = open_regular_nofollow(src)
+            let (mut f, meta) = open_anchored_regular_nofollow(eff_anchor, src)
                 .with_context(|| format!("CAS source {} is not a regular file", src.display()))?;
             let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
             f.read_to_end(&mut b)?;
@@ -7968,7 +8088,7 @@ fn install_blob_in_dir_checked(
             };
             if !detached {
                 let hint = dst.with_file_name(&name).join(tmp_name.to_string_lossy().as_ref());
-                sealed_key = Some(seal_exclusively_created_cas_inode(&dst_file, &hint, 0o444, &effective_hash)?);
+                sealed_key = Some(seal_exclusively_created_cas_inode(None, &dst_file, &hint, 0o444, &effective_hash)?);
             }
             publish(&dst_file, &tmp_name, &effective_hash)?;
             #[cfg(unix)]
@@ -8195,7 +8315,7 @@ mod tests {
         let leftover = dir.join(format!(".tl_tmp.{}.0.0", std::process::id()));
         fs::create_dir(&leftover)?;
         STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = Some(0));
-        let result = install_blob_in_dir_checked(&src, &parent, &leaf, &dst, Some(&hash), Some(4),
+        let result = install_blob_in_dir_checked(Some(&store.root), &src, &parent, &leaf, &dst, Some(&hash), Some(4),
             false, false, Some(crate::materialize_plan::MaterializeMode::Copy));
         STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = None);
         assert_ne!(result?, "hardlink");
@@ -10885,6 +11005,7 @@ mod tests {
                 fs::create_dir_all(&blocking_dest_dir)?;
                 let mut captured_sealed: Option<fs::Metadata> = None;
                 let stage_fail_res = stage_and_publish_durable_ext(
+                    None,
                     &fail_stage_dir,
                     "unseal_probe",
                     0o444,
@@ -11054,7 +11175,7 @@ mod tests {
                     let p = evict_dir.join(format!("ev_{idx}.bin"));
                     let mut ef = OpenOptions::new().create_new(true).read(true).write(true).mode(0o600).open(&p)?;
                     ef.write_all(&orig_b)?;
-                    evict_keys.push(seal_exclusively_created_cas_inode(&ef, &p, 0o444, &orig_hash)?);
+                    evict_keys.push(seal_exclusively_created_cas_inode(None, &ef, &p, 0o444, &orig_hash)?);
                     if idx == 0 { oldest_meta = Some(ef.metadata()?); }
                     if idx == cap + 3 { newest_meta = Some(ef.metadata()?); }
                 }
@@ -12072,7 +12193,7 @@ mod sealpolicy {
             .mode(0o600)
             .open(&corrupt_path)?;
         cf.write_all(b"TLZ1\x08\x00\x00\x00\x00\x00\x00\x00corrupt!")?;
-        seal_exclusively_created_cas_inode(&cf, &corrupt_path, 0o444, &corrupt_hash)?;
+        seal_exclusively_created_cas_inode(cas_blob_store_root(&corrupt_path), &cf, &corrupt_path, 0o444, &corrupt_hash)?;
         drop(cf);
         let corrupt_meta = corrupt_path.metadata()?;
         let corrupt_ino = corrupt_meta.ino();
@@ -12326,6 +12447,17 @@ mod sealpolicy {
 
     #[test]
     fn preflight() -> Result<()> {
+        if let Some(probe_root) = std::env::var_os("TURBO_SEALPOLICY_CLOEXEC_CHILD") {
+            let probe = PathBuf::from(probe_root);
+            for target in fs::read_dir("/proc/self/fd")?.flatten().filter_map(|e| fs::read_link(e.path()).ok()) {
+                let ts = target.to_string_lossy();
+                anyhow::ensure!(!target.starts_with(&probe) && !ts.ends_with(".lock"), "inherited fd -> {ts}");
+            }
+            println!("CLOEXEC_OK");
+            std::io::stdout().flush()?;
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            return Ok(());
+        }
         let s = store("refusal")?;
         let e = entry();
         let old = fixture(&s, &e, "module_unit", 1, DATA)?;
@@ -12926,6 +13058,686 @@ mod sealpolicy {
         s.sync_sqlite_durable()?;
         check_pragmas(&s.conn, 2)?;
         println!("bulkpragma paths=3 modes=ABORT,ROLLBACK sync_preserved=1,2 final_ino={ino}");
+        Ok(())
+    }
+
+    fn all_256_shard_specs(tag: &str) -> Vec<(BlobEntry, Vec<u8>)> {
+        let (e0, p0) = (entry(), u8::from_str_radix(&entry().blob_hash[..2], 16).unwrap());
+        (0u16..256).map(|p| {
+            let pb = p as u8;
+            if pb == p0 { return (e0.clone(), DATA.to_vec()); }
+            (0u32..).find_map(|k| {
+                let b = format!("{tag}-{pb:02x}-{k}").into_bytes();
+                let h = blake3::hash(&b);
+                (h.as_bytes()[0] == pb).then(|| (BlobEntry { blob_hash: h.to_hex().to_string(), size_bytes: b.len() as u64, kind: "ir_sig".into(), rel_path: format!("s_{pb:02x}.ir.sig") }, b))
+            }).unwrap()
+        }).collect()
+    }
+    fn snap_outside_tree(root: &Path) -> Result<Vec<(PathBuf, u64, Vec<u8>)>> {
+        let (mut out, mut stack) = (Vec::new(), vec![root.to_path_buf()]);
+        while let Some(d) = stack.pop() {
+            for ent in fs::read_dir(d)? {
+                let p = ent?.path();
+                let m = p.symlink_metadata()?;
+                if m.is_dir() { stack.push(p); } else { out.push((p.clone(), m.ino(), if m.is_file() { fs::read(&p)? } else { Vec::new() })); }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+    fn publish_unit_one(st: &mut TurboStore, e: &BlobEntry) -> Result<()> {
+        let (mut lease, _gc, g) = (unit_lease(st, "module_unit")?, acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
+        let ents = st.stage_blob_batch(&[(e.blob_hash.clone(), DATA.to_vec(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)], "trusted", 1, Some((&g, &mut lease)))?;
+        st.publish_action(&lease, &ents, 0, 0, 0, "trusted").map(|_| ())
+    }
+
+    #[test]
+    fn all_256_shards_under_rlimit_256_no_emfile() -> Result<()> {
+        // The registry cap is fixed per process at first use and the lowered fd limit
+        // would leak into later tests, so the body runs in a private child process.
+        const CHILD: &str = "TURBO_SEALPOLICY_ALL256_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "db::sealpolicy::all_256_shards_under_rlimit_256_no_emfile", "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("emfile=0"), "{}", String::from_utf8_lossy(&out.stderr));
+            return Ok(());
+        }
+        let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) }, 0);
+        if rl.rlim_cur > 256 { rl.rlim_cur = 256; assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) }, 0); }
+        let cap = exclusively_created_cas_registry_max_entries();
+        assert_eq!(cap, 64);
+        let (mut us, unit_specs) = (store("all256unit")?, all_256_shard_specs("u256"));
+        for (e, b) in unit_specs.iter().take(cap) { ensure_blob_file(&us.root, &us.blob_path(&e.blob_hash), &e.blob_hash, b, true)?; }
+        assert_eq!(exclusively_created_cas_registry().lock().unwrap().pinned_fds, cap);
+        let items: Vec<_> = unit_specs.iter().map(|(e, b)| (e.blob_hash.clone(), b.clone(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)).collect();
+        let (mut lease, _ugc, uguard) = (unit_lease(&mut us, "module_unit")?, acquire_cas_publication_guard(&us.root)?, us.native_ingest_guard()?);
+        let staged = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+        assert!(staged.len() == 256 && fs::read_dir("/proc/self/fd")?.count() < 256);
+        us.publish_action(&lease, &staged, 0, 0, 0, "trusted")?;
+        drop((uguard, _ugc, lease));
+        let probe = us.root.join("pkg_probe/.lake/packages/dep/.lake/build/lib/lean/Dep");
+        fs::create_dir_all(&probe)?;
+        for (i, (e, _)) in unit_specs.iter().enumerate() {
+            let p = us.blob_path(&e.blob_hash);
+            assert!(is_exclusively_created_immutable_cas_inode(&p.metadata()?, &e.blob_hash));
+            assert_eq!(install_verified_blob_to_path(&p, &probe.join(format!("U_{i}.olean")), &e.blob_hash, e.size_bytes)?, "hardlink");
+        }
+        fs::remove_dir_all(us.root.join("pkg_probe"))?;
+
+        let (mut fs_store, full_specs) = (store("all256full")?, all_256_shard_specs("f256"));
+        let (full_entries, _fgc, mut batch) = (full_specs.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>(), acquire_cas_publication_guard(&fs_store.root)?, PreparedNativeBatch::default());
+        for (e, b) in &full_specs { batch.prepare(&fs_store, e, b)?; }
+        assert_eq!(exclusively_created_cas_registry().lock().unwrap().pinned_fds, cap);
+        let (fguard, mut rows) = (fs_store.native_ingest_guard()?, Vec::new());
+        batch.publish(&fs_store, &fguard, &mut rows)?;
+        assert_eq!(rows.len(), 256);
+        let project = fs_store.root.join("fixture");
+        fs::create_dir_all(&project)?;
+        for (e, b) in &full_specs { fs::write(project.join(&e.rel_path), b)?; }
+        fs_store.publish_ingested_worktree_action(None, "full", "test", "module_full", &project, "fixture", &rows, &full_entries, 0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)))?;
+        fs::remove_dir_all(&project)?;
+        fs::create_dir(&project)?;
+        fs::write(project.join("out.ir.sig"), DATA)?;
+        println!("all256 unit=256 full=256 stripes={CAS_LOCK_STRIPES} pinned_cap={cap} emfile=0");
+        Ok(())
+    }
+
+    #[test]
+    fn cooperating_peer_contention_and_cloexec_hygiene() -> Result<()> {
+        use std::{io::BufRead, os::unix::io::AsRawFd, process::{Command, Stdio}};
+        let chk_ce = |fd: libc::c_int| assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
+        let probe_dir = std::env::temp_dir().join(format!("cloexec-probe-{}", std::process::id()));
+        fs::create_dir_all(&probe_dir)?;
+        {
+            let (mut ps, ps2) = (TurboStore::open(Some(&probe_dir.join("s1")))?, TurboStore::open(Some(&probe_dir.join("s2")))?);
+            let specs16: Vec<_> = all_256_shard_specs("ce").into_iter().take(16).map(|(e, _)| e).collect();
+            let (gc_g, sf_l, ing_g, root_g) = (acquire_cas_publication_guard(&ps.root)?, unit_lease(&mut ps, "module_unit")?, ps.native_ingest_guard()?, open_dir_fd(&ps.root, false)?);
+            try_flock_fd(&root_g, true)?;
+            let stripe_gs = ps.lock_unit_shards(&specs16)?;
+            assert_eq!(stripe_gs.len(), CAS_LOCK_STRIPES as usize);
+            let (def_g, shm_path) = (crate::pack::acquire_deferred_pack_lock(&ps.root)?, probe_dir.join("shm.lock"));
+            let (shm_g, e2) = (crate::shm_cache::acquire_flock(&shm_path, true, true)?.expect("shm lock"), entry());
+            ensure_blob_file(&ps2.root, &ps2.blob_path(&e2.blob_hash), &e2.blob_hash, DATA, true)?;
+            let swap_g = cas_swap_locks(&ps2.blob_path(&e2.blob_hash))?.expect("swap locks");
+            for fd in [gc_g.file.as_raw_fd(), sf_l.lock_file.as_raw_fd(), ing_g.as_raw_fd(), root_g.as_raw_fd(), swap_g._root.as_raw_fd(), swap_g._stripe.as_raw_fd(), swap_g._shard.as_raw_fd()] { chk_ce(fd); }
+            for f in &stripe_gs { chk_ce(f.as_raw_fd()); }
+            let mut child = Command::new(std::env::current_exe()?).args(["--exact", "db::sealpolicy::preflight", "--nocapture"])
+                .env("TURBO_SEALPOLICY_CLOEXEC_CHILD", &probe_dir).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+            let (mut rdr, mut line) = (std::io::BufReader::new(child.stdout.take().unwrap()), String::new());
+            while !line.contains("CLOEXEC_OK") { line.clear(); assert!(rdr.read_line(&mut line)? > 0, "child exited without CLOEXEC_OK"); }
+            drop((swap_g, shm_g, def_g, stripe_gs, root_g, ing_g, sf_l, gc_g));
+            try_flock_fd(&open_dir_fd(&ps.root, false)?, true)?;
+            drop(ps.lock_unit_shards(&specs16)?);
+            try_flock_fd(&open_store_subdir_fd(&ps.root, "blobs", false)?, true)?;
+            assert!(try_acquire_cas_gc_guard(&ps.root)?.is_some() && ps.try_lock_singleflight("unitkey").is_some() && crate::shm_cache::acquire_flock(&shm_path, true, true)?.is_some());
+            drop(child.stdin.take());
+            assert!(child.wait()?.success());
+        }
+        fs::remove_dir_all(&probe_dir)?;
+
+        let (mut s, e0) = (store("peerlock")?, entry());
+        full(&mut s, &e0)?;
+        let root = s.root.clone();
+        let same8c: Vec<_> = (0u32..).filter_map(|n| {
+            let b = format!("same8c-{n}").into_bytes();
+            let h = blake3::hash(&b);
+            (h.as_bytes()[0] == 0x8c).then(|| (BlobEntry { blob_hash: h.to_hex().to_string(), size_bytes: b.len() as u64, kind: "ir_sig".into(), rel_path: format!("p8c_{n}.ir.sig") }, b))
+        }).take(6).collect();
+        let multi16: Vec<_> = all_256_shard_specs("mp").into_iter().take(16).collect();
+        std::thread::scope(|scope| -> Result<()> {
+            let (r1, r2, r3, r4) = (root.clone(), root.clone(), root.clone(), root.clone());
+            let (s8c_a, s8c_b, e_full, m16) = (same8c[..3].to_vec(), same8c[3..].to_vec(), e0.clone(), multi16.clone());
+            let t1 = scope.spawn(move || -> Result<()> {
+                let st = TurboStore::open(Some(&r1))?;
+                for round in 0..4 {
+                    for (e, b) in &s8c_a {
+                        st.store_immutable_blob(b, &e.kind, "trusted", 0)?;
+                        let dst = st.blob_path(&e.blob_hash);
+                        if round % 2 == 0 { let _h = cas_swap_locks(&dst)?; std::thread::sleep(std::time::Duration::from_millis(8)); }
+                        write_blob_atomic(&r1, &dst, &e.blob_hash, b, true)?;
+                    }
+                }
+                Ok(())
+            });
+            let t2 = scope.spawn(move || -> Result<()> {
+                let mut st = TurboStore::open(Some(&r2))?;
+                let items: Vec<_> = s8c_b.iter().map(|(e, b)| (e.blob_hash.clone(), b.clone(), e.kind.clone(), e.rel_path.clone(), e.size_bytes)).collect();
+                for round in 0..4 {
+                    let SingleflightOutcome::Leader(mut l) = st.acquire_singleflight(&format!("u8c_{round}"), "test", "module_unit", "trusted")? else { anyhow::bail!("hit") };
+                    let (_gc, g) = (acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
+                    let ents = st.stage_blob_batch(&items, "trusted", 1, Some((&g, &mut l)))?;
+                    st.publish_action(&l, &ents, 0, 0, 0, "trusted")?;
+                }
+                Ok(())
+            });
+            let t3 = scope.spawn(move || -> Result<()> {
+                let mut st = TurboStore::open(Some(&r3))?;
+                for _ in 0..4 { full(&mut st, &e_full)?; }
+                Ok(())
+            });
+            let t4 = scope.spawn(move || -> Result<()> {
+                let (mut st, (e1, b1)) = (TurboStore::open(Some(&r4))?, &m16[0]);
+                let (items, all16) = ([(e1.blob_hash.clone(), b1.clone(), "csimp_posture".into(), "thm:csimp_posture".into(), e1.size_bytes)], m16.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>());
+                for round in 0..4 {
+                    let SingleflightOutcome::Leader(mut l) = st.acquire_singleflight(&format!("cs16_{round}"), "test", "csimp_obs", "trusted")? else { anyhow::bail!("hit") };
+                    let (_gc, g) = (acquire_cas_publication_guard(&st.root)?, st.native_ingest_guard()?);
+                    let ents = st.stage_blob_batch(&items, "trusted", 0, Some((&g, &mut l)))?;
+                    drop(st.lock_unit_shards(&all16)?);
+                    st.publish_action(&l, &ents, 0, 0, 0, "trusted")?;
+                }
+                Ok(())
+            });
+            for t in [t1, t2, t3, t4] { t.join().unwrap()?; }
+            Ok(())
+        })?;
+        for (e, b) in &same8c[..3] {
+            s.conn.execute("UPDATE blobs SET inode=?1 WHERE blob_hash=?2", params![s.blob_path(&e.blob_hash).metadata()?.ino() as i64, e.blob_hash])?;
+            assert_eq!(fs::read(s.blob_path(&e.blob_hash))?, *b);
+        }
+        println!("peerlock cloexec=true child_inherited=0 threads=4 aborts=0");
+        Ok(())
+    }
+
+    #[test]
+    fn symlinked_cas_and_lock_dirs_fail_closed() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (scratch, e) = (std::env::temp_dir().join(format!("sym-probe-{}", std::process::id())), entry());
+        let outside = scratch.join("outside");
+        for sub in ["blobs/8c", "shard", "staging", "locks"] { fs::create_dir_all(outside.join(sub))?; }
+        for (rel, body) in [(format!("blobs/8c/{}", e.blob_hash), b"ob".as_slice()), (format!("shard/{}", e.blob_hash), b"os"),
+            ("staging/canary.tmp".into(), b"ost"), ("locks/store_tree_durable.v1".into(), b"1\n"),
+            ("locks/gc_publish.lock".into(), b"ol"), ("locks/cas_stripe_0c.lock".into(), b"ostp"), ("locks/unitkey.lock".into(), b"osf")] { fs::write(outside.join(rel), body)?; }
+        let baseline = snap_outside_tree(&outside)?;
+        for sub in ["blobs", "staging", "locks"] {
+            let cold = scratch.join(format!("cold_{sub}"));
+            fs::create_dir_all(&cold)?;
+            symlink(outside.join(sub), cold.join(sub))?;
+            assert!(TurboStore::open(Some(&cold)).is_err());
+        }
+        for (rel, target) in [("blobs", "blobs"), ("blobs/8c", "shard")] {
+            let mut sw = TurboStore::open(Some(&scratch.join(format!("w_{target}"))))?;
+            fixture(&sw, &e, "olean", 0, DATA)?;
+            fs::remove_dir_all(sw.root.join(rel))?;
+            symlink(outside.join(target), sw.root.join(rel))?;
+            let dst = sw.blob_path(&e.blob_hash);
+            if rel == "blobs" { assert!(sw.native_ingest_guard().is_err()); }
+            assert!(cas_swap_locks(&dst).is_err() && sw.lock_unit_shards(std::slice::from_ref(&e)).is_err());
+            assert!(ensure_blob_file(&sw.root, &dst, &e.blob_hash, DATA, false).is_err() && write_blob_atomic(&sw.root, &dst, &e.blob_hash, DATA, true).is_err());
+            assert!(matches!(probe_blob_digest(&dst, &e.blob_hash, e.size_bytes), BlobDisk::Torn) && read_cas_blob_verified(&dst, &e.blob_hash, Some(e.size_bytes)).is_none());
+            assert!(sw.ensure_blob_uncompressed(&e.blob_hash).is_err() && verify_cas_source_or_evict_torn(&sw.root, &dst, &e.blob_hash, e.size_bytes).is_err() && sw.run_gc(0, 3600, false).is_err());
+        }
+        let mut st = TurboStore::open(Some(&scratch.join("w_stage")))?;
+        fs::remove_dir_all(st.root.join("staging"))?;
+        symlink(outside.join("staging"), st.root.join("staging"))?;
+        assert!(PreparedNativeBatch::default().prepare(&st, &e, DATA).is_err() && write_blob_atomic(&st.root, &st.blob_path(&e.blob_hash), &e.blob_hash, DATA, false).is_err() && st.run_gc(0, 3600, false).is_err());
+
+        let mut sl = TurboStore::open(Some(&scratch.join("w_locks")))?;
+        fs::remove_dir_all(sl.root.join("locks"))?;
+        symlink(outside.join("locks"), sl.root.join("locks"))?;
+        assert!(ensure_store_locks_dir_durable(&sl.root).is_err() && acquire_cas_publication_guard(&sl.root).is_err() && crate::pack::acquire_deferred_pack_lock(&sl.root).is_err());
+        assert!(sl.acquire_singleflight("unitkey", "test", "module_unit", "trusted").is_err() && sl.lock_unit_shards(std::slice::from_ref(&e)).is_err());
+
+        let mut slf = TurboStore::open(Some(&scratch.join("w_lockfiles")))?;
+        for lf in ["gc_publish.lock", "cas_stripe_0c.lock", "unitkey.lock"] { let p = slf.root.join("locks").join(lf); let _ = fs::remove_file(&p); symlink(outside.join("locks").join(lf), &p)?; }
+        assert!(acquire_cas_publication_guard(&slf.root).is_err() && slf.acquire_singleflight("unitkey", "test", "module_unit", "trusted").is_err());
+        assert!(slf.lock_unit_shards(std::slice::from_ref(&e)).is_err() && cas_swap_locks(&slf.blob_path(&e.blob_hash)).is_err());
+        assert_eq!(snap_outside_tree(&outside)?, baseline);
+        fs::remove_dir_all(&scratch)?;
+        publish_unit_one(&mut store("symlinkguard")?, &e)?;
+        println!("symlinkguard surfaces=4 outside_writes=0 outside_unlinks=0");
+        Ok(())
+    }
+
+    #[test]
+    fn b1_b2_b3_symlink_escapes_fail_closed() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (scratch, e, a64, b64) = (std::env::temp_dir().join(format!("b123-probe-{}", std::process::id())), entry(), "a".repeat(64), "b".repeat(64));
+        let outside = scratch.join("outside");
+        for sub in ["locks", "staging/eval_shm_cache", "shard", "blobs"] { fs::create_dir_all(outside.join(sub))?; }
+        for (rel, body) in [("locks/deferred_pack_v3.domain", b"dom".as_slice()), ("locks/cached_portable_manifest.json", b"{\"version\":2}"),
+            ("locks/last_full_export_0.bin", b"exp0"), ("locks/last_full_export_1.bin", b"exp1"), ("locks/imported_pack_attestations.json", b"{}"),
+            ("locks/verifier_replay_hmac_key.lock", b"kl"), ("staging/eval_shm_cache/a.bin", &vec![b'a'; 1024 * 1024]), ("staging/eval_shm_cache/b.bin", &vec![b'b'; 1024 * 1024])] {
+            fs::write(outside.join(rel), body)?;
+        }
+        fs::write(outside.join(format!("shard/{}", e.blob_hash)), DATA)?;
+        let baseline = snap_outside_tree(&outside)?;
+
+        let sl = TurboStore::open(Some(&scratch.join("b1_locks")))?;
+        fs::remove_dir_all(sl.root.join("locks"))?;
+        symlink(outside.join("locks"), sl.root.join("locks"))?;
+        assert!(sl.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod", &[]).is_err() && sl.record_kernel_audited_olean(&a64, &b64, 1, "tc", "pol", "Mod", &[]).is_err());
+
+        let sl_pre = TurboStore::open(Some(&scratch.join("b1_prekey")))?;
+        sl_pre.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod", &[])?;
+        assert!(sl_pre.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]));
+        fs::remove_dir_all(sl_pre.root.join("locks"))?;
+        symlink(outside.join("locks"), sl_pre.root.join("locks"))?;
+        assert!(!sl_pre.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]) && sl_pre.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod2", &[]).is_err());
+
+        let sl_lf = TurboStore::open(Some(&scratch.join("b1_lf")))?;
+        symlink(outside.join("locks/verifier_replay_hmac_key.lock"), sl_lf.root.join("locks/verifier_replay_hmac_key.lock"))?;
+        assert!(sl_lf.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod", &[]).is_err());
+        fs::remove_file(sl_lf.root.join("locks/verifier_replay_hmac_key.lock"))?;
+        symlink(outside.join("locks/deferred_pack_v3.domain"), sl_lf.root.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME))?;
+        assert!(sl_lf.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod", &[]).is_err());
+
+        for sub in ["locks", "blobs", "staging"] {
+            let warm = scratch.join(format!("b2_warm_{sub}"));
+            drop(TurboStore::open(Some(&warm))?);
+            fs::remove_dir_all(warm.join(sub))?;
+            symlink(outside.join(sub), warm.join(sub))?;
+            assert!(TurboStore::open(Some(&warm)).is_err());
+        }
+        let cold = scratch.join("b2_cold");
+        fs::create_dir_all(&cold)?;
+        symlink(outside.join("locks"), cold.join("locks"))?;
+        assert!(!crate::pack::try_stateless_noop_pull_sync(&cold, "http://127.0.0.1:1") && crate::pack::try_stateless_push_sync(&cold, "http://127.0.0.1:1").is_none());
+        assert!(crate::pack::purge_orphan_locks_sidecars_on_cold_db_durable(&cold).is_err());
+
+        let pub755 = scratch.join("pub_stage_755");
+        fs::create_dir_all(&pub755)?;
+        fs::set_permissions(&pub755, fs::Permissions::from_mode(0o755))?;
+        struct EnvRestore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.0 { Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v), None => std::env::remove_var("TURBO_LEAN_STAGING_DIR") }
+                match &self.1 { Some(v) => std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", v), None => std::env::remove_var("TURBO_LEAN_MAX_MEMORY_MB") }
+            }
+        }
+        {
+            let _env_g = EnvRestore(std::env::var_os("TURBO_LEAN_STAGING_DIR"), std::env::var_os("TURBO_LEAN_MAX_MEMORY_MB"));
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &pub755);
+            std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", "1");
+            let mut st = TurboStore::open(Some(&scratch.join("b3_stage")))?;
+            assert_eq!(st.fast_staging_dir(), st.root.join("staging"));
+            fs::remove_dir_all(st.root.join("staging"))?;
+            symlink(outside.join("staging"), st.root.join("staging"))?;
+            assert!(st.fast_staging_dir() != st.root.join("staging") && fs::create_dir_all(st.fast_staging_dir()).is_err() && crate::shm_cache::enforce_shm_quota_lru(&st.fast_staging_dir().join("eval_shm_cache"), 1)? == (0, 0) && st.run_gc(0, 3600, false).is_err());
+        }
+        let (mut swt, wt_dir) = (TurboStore::open(Some(&scratch.join("b3_wt")))?, scratch.join("wt_live"));
+        fs::create_dir_all(&wt_dir)?;
+        let wt_file = wt_dir.join("out.ir.sig");
+        fs::hard_link(outside.join(format!("shard/{}", e.blob_hash)), &wt_file)?;
+        fixture(&swt, &e, "olean", 0, DATA)?;
+        swt.conn.execute("INSERT INTO worktrees (worktree_id, root_path, project_name, last_seen) VALUES ('w1', ?1, 'p', 1)", params![wt_dir.to_string_lossy().to_string()])?;
+        swt.conn.execute("INSERT INTO worktree_installations (worktree_id, rel_path, blob_hash, link_mode) VALUES ('w1', 'out.ir.sig', ?1, 'hardlink')", params![e.blob_hash])?;
+        fs::remove_dir_all(swt.root.join("blobs/8c"))?;
+        symlink(outside.join("shard"), swt.root.join("blobs/8c"))?;
+        assert!(swt.run_gc(u64::MAX, 0, true).is_err() && wt_file.exists());
+        assert_eq!(snap_outside_tree(&outside)?, baseline);
+        fs::remove_dir_all(&scratch)?;
+        publish_unit_one(&mut store("b123guard")?, &e)?;
+        println!("b123guard b1=closed b2=closed b3=closed outside_writes=0 outside_unlinks=0");
+        Ok(())
+    }
+
+    #[test]
+    fn b4_anchored_symlink_store_roots_and_project_blobs() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (scratch, e, a64, b64) = (std::env::temp_dir().join(format!("b4-probe-{}", std::process::id())), entry(), "c".repeat(64), "d".repeat(64));
+        fs::create_dir_all(scratch.join("sym"))?;
+        let mut roots = Vec::new();
+        for leaf in ["locks", "staging", "blobs"] {
+            let (real, link) = (scratch.join(format!("real_{leaf}")), scratch.join("sym").join(leaf));
+            fs::create_dir_all(&real)?;
+            symlink(&real, &link)?;
+            roots.push(link);
+        }
+        for rel in ["dir_root/blobs", "nested_blobs/blobs/cache"] { let p = scratch.join(rel); fs::create_dir_all(&p)?; roots.push(p); }
+        for sr in &roots {
+            {
+                let mut st = TurboStore::open(Some(sr))?;
+                sync_dir(sr)?;
+                st.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod", &[])?;
+                assert!(st.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]));
+                publish_unit_one(&mut st, &e)?;
+                full(&mut st, &e)?;
+                let _ = st.run_gc(u64::MAX, 3600, true)?;
+            }
+            let reopened = TurboStore::open(Some(sr))?;
+            assert!(reopened.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]) && reopened.read_blob_verified(&e.blob_hash)? == DATA);
+        }
+        let proj_art = scratch.join("proj/.lake/build/lib/lean/blobs/sub/Foo.olean");
+        fs::create_dir_all(proj_art.parent().unwrap())?;
+        write_bytes_durable(&proj_art, DATA, &[])?;
+        sync_dir(proj_art.parent().unwrap())?;
+        assert!(open_regular_nofollow(&proj_art)?.1.len() == DATA.len() as u64 && read_regular_nofollow(&proj_art).map(|(b, _)| b) == Some(DATA.to_vec()));
+
+        let (real_retained, sym_locks_root) = (store("b4anchor")?.root, scratch.join("locks"));
+        symlink(&real_retained, &sym_locks_root)?;
+        {
+            let mut via_locks = TurboStore::open(Some(&sym_locks_root))?;
+            sync_dir(&sym_locks_root)?;
+            publish_unit_one(&mut via_locks, &e)?;
+            let dst_art = scratch.join("proj/.lake/build/lib/lean/blobs/sub/Installed.olean");
+            assert!(install_verified_blob_to_path(&via_locks.blob_path(&e.blob_hash), &dst_art, &e.blob_hash, e.size_bytes).is_ok());
+            assert_eq!(read_regular_nofollow(&dst_art).map(|(b, _)| b), Some(DATA.to_vec()));
+        }
+        fs::remove_dir_all(&scratch)?;
+        println!("b4anchor roots=5 project_blobs_sub=ok via_locks_symlink=ok");
+        Ok(())
+    }
+
+    fn is_eloop(err: &anyhow::Error) -> bool {
+        err.chain().any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|i| i.raw_os_error() == Some(libc::ELOOP)))
+    }
+    fn clean_tmp_shared_cas() {
+        let p = std::env::temp_dir().join(format!("turbo_lean_shared_cas_blobs_{}", unsafe { libc::geteuid() }));
+        if p.starts_with(std::env::temp_dir()) { let _ = fs::remove_dir_all(p); }
+    }
+
+    #[test]
+    fn b2_b4_stateless_pack_and_caller_anchors_fail_closed() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let (scratch, e, empty) = (std::env::temp_dir().join(format!("b24-probe-{}", std::process::id())), entry(), std::collections::HashSet::new());
+        let ep = BlobEntry { kind: "olean".into(), rel_path: "Mod.olean".into(), ..e.clone() };
+        let src_st = TurboStore::open(Some(&scratch.join("src_pack")))?;
+        fixture(&src_st, &ep, "olean", 1, DATA)?;
+        let (acts, blobs, _, pack_bytes) = crate::pack::export_pack_filtered_with_mode(&src_st, true, &empty, &empty, false)?;
+        assert_eq!((acts, blobs), (1, 1));
+        let pack_file = scratch.join("seed.tlpack");
+        fs::write(&pack_file, &pack_bytes)?;
+        let mut imp_st = TurboStore::open(Some(&scratch.join("warm_imp")))?;
+        assert_eq!(crate::pack::import_pack_with_policy(&mut imp_st, &pack_file, Some("trusted"), None, true)?, (1, 1));
+        assert_eq!(crate::pack::try_stateless_warm_import_with_domain(&imp_st.root, &pack_file, Some("trusted"), None, true), Some((1, 1)));
+        let (real_stamp, hlen) = (fs::read(imp_st.root.join("locks/last_import_stamp"))?, u64::from_le_bytes(pack_bytes[8..16].try_into().unwrap()) as usize);
+        let manifest: crate::pack::PackManifest = serde_json::from_slice(&pack_bytes[16..16 + hlen])?;
+        let (staged_blobs, _) = crate::pack::prestage_blobs_from_shared_cas(&imp_st.root, &manifest).context("prestage")?;
+
+        let outside = scratch.join("outside");
+        for sub in ["locks", "shard", "fastcheck_bins"] { fs::create_dir_all(outside.join(sub))?; }
+        for (rel, body) in [("locks/last_import_stamp", real_stamp.as_slice()), ("locks/forged_stamp", real_stamp.as_slice()),
+            ("locks/last_full_export_0.bin", b"out_exp0"), ("locks/last_full_export_1.bin", b"out_exp1"), ("fastcheck_bins/fc0", b"bin0")] { fs::write(outside.join(rel), body)?; }
+        fs::write(outside.join(format!("shard/{}", e.blob_hash)), DATA)?;
+        let (baseline, cold) = (snap_outside_tree(&outside)?, scratch.join("cold_stateless"));
+        fs::create_dir_all(&cold)?;
+        symlink(outside.join("locks"), cold.join("locks"))?;
+        assert!(crate::pack::try_stateless_warm_import_with_domain(&cold, Path::new("/nonexistent"), None, None, false).is_none());
+        assert!(crate::pack::try_stateless_warm_import_with_domain(&cold, &pack_file, Some("trusted"), None, true).is_none());
+
+        fs::remove_file(imp_st.root.join("locks/last_import_stamp"))?;
+        symlink(outside.join("locks/forged_stamp"), imp_st.root.join("locks/last_import_stamp"))?;
+        assert!(crate::pack::try_stateless_warm_import_with_domain(&imp_st.root, &pack_file, Some("trusted"), None, true).is_none());
+        for nw in [0usize, 1] { assert!(is_eloop(&crate::pack::finish_import_from_prestaged_shared_cas_inner(&mut imp_st, &manifest, &staged_blobs, nw, "trusted", None, true, None).unwrap_err())); }
+        let _ = (fs::remove_dir_all(imp_st.fast_staging_dir()), fs::remove_file(imp_st.root.join("locks/last_full_export_0.bin")));
+        symlink(outside.join("locks/last_full_export_0.bin"), imp_st.root.join("locks/last_full_export_0.bin"))?;
+        assert!(is_eloop(&crate::pack::export_pack_filtered_with_mode(&imp_st, true, &empty, &empty, false).unwrap_err()));
+        fs::remove_dir_all(imp_st.root.join("locks"))?;
+        symlink(outside.join("locks"), imp_st.root.join("locks"))?;
+        assert!(crate::pack::try_stateless_warm_import_with_domain(&imp_st.root, &pack_file, Some("trusted"), None, true).is_none());
+        assert!(is_eloop(&crate::pack::finish_import_from_prestaged_shared_cas_inner(&mut imp_st, &manifest, &staged_blobs, 1, "trusted", None, true, None).unwrap_err()));
+        assert!(is_eloop(&crate::pack::export_pack_filtered_with_mode(&imp_st, true, &empty, &empty, false).unwrap_err()));
+
+        let mut sh_st = TurboStore::open(Some(&scratch.join("warm_shard")))?;
+        fixture(&sh_st, &ep, "module_unit", 1, DATA)?;
+        let (mut ulease, _ugc, ug) = (unit_lease(&mut sh_st, "module_unit")?, acquire_cas_publication_guard(&sh_st.root)?, sh_st.native_ingest_guard()?);
+        fs::remove_dir_all(sh_st.root.join("blobs/8c"))?;
+        symlink(outside.join("shard"), sh_st.root.join("blobs/8c"))?;
+        assert!(sh_st.stage_blob_batch(&[(ep.blob_hash.clone(), DATA.to_vec(), ep.kind.clone(), ep.rel_path.clone(), ep.size_bytes)], "trusted", 1, Some((&ug, &mut ulease))).is_err());
+        drop((ug, _ugc, ulease));
+        assert!(sh_st.materialize_into_worktree(&scratch.join("wt_out"), "p", std::slice::from_ref(&ep)).is_err() && sh_st.storage_status().is_err());
+        assert!(crate::pack::prestage_blobs_from_shared_cas(&sh_st.root, &manifest).is_none() && crate::pack::import_pack_bytes_with_policy(&mut sh_st, &pack_bytes, Some("trusted"), None, true).is_err());
+
+        let fc_st = TurboStore::open(Some(&scratch.join("warm_fc")))?;
+        symlink(outside.join("fastcheck_bins"), fc_st.root.join("fastcheck_bins"))?;
+        assert!(fc_st.storage_status().is_err());
+
+        let (lb_st, proj) = (TurboStore::open(Some(&scratch.join("warm_lb")))?, scratch.join("lake_proj"));
+        let (lb_art, pkg_art) = (proj.join(".lake/build/lib/lean/Mod.olean"), proj.join(".lake/packages/dep/.lake/build/lib/lean/Dep.olean"));
+        for p in [&lb_art, &pkg_art] { fs::create_dir_all(p.parent().unwrap())?; fs::write(p, DATA)?; }
+        fs::create_dir_all(lb_st.root.join("pkg_cas"))?;
+        symlink(outside.join("shard"), lb_st.root.join("blobs/8c"))?;
+        symlink(outside.join("shard"), lb_st.root.join("pkg_cas/8c"))?;
+        assert!(crate::lake_build::stage_lake_build_outputs(&lb_st, &proj, None, None, Some(std::slice::from_ref(&lb_art)), true, None).is_err());
+        assert_eq!(crate::lake_build::dedup_worktree_packages(&lb_st, &proj)?["files_hardlinked"].as_u64(), Some(0));
+
+        assert_eq!(snap_outside_tree(&outside)?, baseline);
+        fs::remove_dir_all(&scratch)?;
+        clean_tmp_shared_cas();
+        publish_unit_one(&mut store("b24pack")?, &e)?;
+        println!("b24pack d1=closed d2=closed outside_writes=0 outside_unlinks=0");
+        Ok(())
+    }
+
+    #[test]
+    fn core_store_sqlite_spill_and_rss_anchors_fail_closed() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (scratch, e, empty) = (std::env::temp_dir().join(format!("b4core-probe-{}", std::process::id())), entry(), std::collections::HashSet::new());
+        let ep = BlobEntry { kind: "olean".into(), rel_path: "Mod.olean".into(), ..e.clone() };
+        let (outside, empty_proj) = (scratch.join("outside"), scratch.join("empty_proj"));
+        for sub in ["disk_spill", "peak_rss", "staging"] { fs::create_dir_all(outside.join(sub))?; }
+        fs::create_dir_all(&empty_proj)?;
+        for (rel, body) in [("state.db", vec![b'D'; 8192].as_slice()), ("state.db-wal", b"wal0"), ("state.db-shm", b"shm0"),
+            ("file_splits.sst", b"sst0"), ("disk_spill/sp0.json", b"out_sp0"), ("forged_rss.json", b"{\"peak_rss_kib\":99999999}")] { fs::write(outside.join(rel), body)?; }
+        let (baseline, src_st, pack_file) = (snap_outside_tree(&outside)?, TurboStore::open(Some(&scratch.join("src_pack")))?, scratch.join("seed.tlpack"));
+        fixture(&src_st, &ep, "olean", 1, DATA)?;
+        fs::write(&pack_file, crate::pack::export_pack_filtered_with_mode(&src_st, true, &empty, &empty, false)?.3)?;
+
+        for sq in ["state.db", "state.db-wal", "state.db-shm"] {
+            let (cold, wroot) = (scratch.join(format!("cold_{sq}")), scratch.join(format!("warm_{sq}")));
+            fs::create_dir_all(&cold)?;
+            symlink(outside.join(sq), cold.join(sq))?;
+            assert!(is_eloop(&TurboStore::open(Some(&cold)).err().unwrap()));
+            assert!(!crate::pack::try_stateless_noop_pull_sync(&cold, "http://127.0.0.1:1") && crate::pack::try_stateless_push_sync(&cold, "http://127.0.0.1:1").is_none());
+            assert!(crate::pack::try_stateless_cold_pull_sync_with_domain(&cold, "http://127.0.0.1:1", None, None, true).is_none());
+            assert!(crate::pack::try_stateless_cold_import_with_domain(&cold, &pack_file, Some("trusted"), None, true).is_none());
+            assert!(crate::pack::try_stateless_warm_import_with_domain(&cold, &pack_file, Some("trusted"), None, true).is_none());
+            assert!(is_eloop(&crate::lake_build::run_hydrate_traces_command_with_cache_root(false, empty_proj.clone(), Some(&cold)).unwrap_err()));
+
+            let mut live = TurboStore::open(Some(&wroot))?;
+            assert_eq!(crate::pack::import_pack_with_policy(&mut live, &pack_file, Some("trusted"), None, true)?, (1, 1));
+            let _ = (crate::pack::export_pack_filtered_with_mode(&live, true, &empty, &empty, false)?, fs::remove_file(wroot.join(sq)));
+            symlink(outside.join(sq), wroot.join(sq))?;
+            assert!(is_eloop(&live.sync_sqlite_durable().unwrap_err()));
+            drop(live);
+            assert!(is_eloop(&TurboStore::open(Some(&wroot)).err().unwrap()));
+            assert!(!crate::pack::try_stateless_noop_pull_sync(&wroot, "http://127.0.0.1:1") && crate::pack::try_stateless_push_sync(&wroot, "http://127.0.0.1:1").is_none());
+            assert!(crate::pack::try_stateless_warm_import_with_domain(&wroot, &pack_file, Some("trusted"), None, true).is_none());
+            assert!(is_eloop(&crate::lake_build::run_hydrate_traces_command_with_cache_root(false, empty_proj.clone(), Some(&wroot)).unwrap_err()));
+        }
+        let sst_st = TurboStore::open(Some(&scratch.join("sst_st")))?;
+        symlink(outside.join("file_splits.sst"), sst_st.root.join("file_splits.sst"))?;
+        assert!(is_eloop(&sst_st.leansys_sst_write_splits(&[("k1".into(), "v1".into())]).unwrap_err()) && sst_st.leansys_sst_lookup_splits(&["k1".into()]).is_empty());
+
+        let (shm_src, sp_root) = (scratch.join("shm_src"), scratch.join("sp_store"));
+        for d in [&shm_src, &sp_root] { fs::create_dir_all(d)?; }
+        fs::set_permissions(&shm_src, fs::Permissions::from_mode(0o700))?;
+        fs::write(shm_src.join("sp0.json"), [b'S'; 256])?;
+        let sp_dir = sp_root.join("disk_spill");
+        symlink(outside.join("disk_spill"), &sp_dir)?;
+        assert_eq!(crate::shm_cache::spill_shm_to_disk_dir(&shm_src, &sp_dir, 0).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+        assert!(crate::shm_cache::read_shm_or_disk_spill(&scratch.join("miss/sp0.json"), Some(&sp_dir)).is_none() && shm_src.join("sp0.json").is_file());
+        fs::remove_file(&sp_dir)?;
+        fs::create_dir_all(&sp_dir)?;
+        symlink(outside.join("disk_spill/sp0.json"), sp_dir.join("sp0.json"))?;
+        assert_eq!(crate::shm_cache::spill_shm_to_disk_dir(&shm_src, &sp_dir, 0).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+        assert!(crate::shm_cache::read_shm_or_disk_spill(&scratch.join("miss/sp0.json"), Some(&sp_dir)).is_none());
+        fs::remove_file(sp_dir.join("sp0.json"))?;
+        assert_eq!(crate::shm_cache::spill_shm_to_disk_dir(&shm_src, &sp_dir, 0)?, (1, 256));
+        assert_eq!(crate::shm_cache::read_shm_or_disk_spill(&shm_src.join("sp0.json"), Some(&sp_dir)).as_deref(), Some(&[b'S'; 256][..]));
+
+        struct HomeRestore(Option<std::ffi::OsString>);
+        impl Drop for HomeRestore { fn drop(&mut self) { match &self.0 { Some(v) => std::env::set_var("TURBO_LEAN_HOME", v), None => std::env::remove_var("TURBO_LEAN_HOME") } } }
+        {
+            let (_hg, rss_home, rss_proj) = (HomeRestore(std::env::var_os("TURBO_LEAN_HOME")), scratch.join("rss_home"), scratch.join("rss_proj"));
+            for d in [&rss_home, &rss_proj] { fs::create_dir_all(d)?; }
+            std::env::set_var("TURBO_LEAN_HOME", &rss_home);
+            symlink(outside.join("peak_rss"), rss_home.join("peak_rss"))?;
+            crate::shm_cache::record_project_peak_rss_kib(&rss_proj, 4096 * 1024);
+            assert_eq!(crate::shm_cache::read_project_peak_rss_mb(&rss_proj), None);
+            fs::remove_file(rss_home.join("peak_rss"))?;
+            crate::shm_cache::record_project_peak_rss_kib(&rss_proj, 2048 * 1024);
+            assert_eq!(crate::shm_cache::read_project_peak_rss_mb(&rss_proj), Some(2048));
+            let rss_leaf = fs::read_dir(rss_home.join("peak_rss"))?.next().unwrap()?.path();
+            fs::remove_file(&rss_leaf)?;
+            symlink(outside.join("forged_rss.json"), &rss_leaf)?;
+            assert_eq!(crate::shm_cache::read_project_peak_rss_mb(&rss_proj), None);
+            crate::shm_cache::record_project_peak_rss_kib(&rss_proj, 65536 * 1024);
+        }
+        symlink(outside.join("staging"), sp_root.join("staging"))?;
+        assert!(crate::shm_cache::ensure_private_dir_all(&sp_root.join("staging/sub")).is_err());
+
+        assert_eq!(snap_outside_tree(&outside)?, baseline);
+        fs::remove_dir_all(&scratch)?;
+        clean_tmp_shared_cas();
+        publish_unit_one(&mut store("b4core")?, &e)?;
+        println!("b4core sqlite=closed spill=closed rss=closed outside_writes=0 outside_unlinks=0");
+        Ok(())
+    }
+
+    #[test]
+    fn staging_chain_and_cas_caller_anchors_fail_closed() -> Result<()> {
+        use std::os::unix::{ffi::OsStrExt, fs::{symlink, PermissionsExt}};
+        let _env_lock = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (scratch, e, empty) = (std::env::temp_dir().join(format!("b5core-probe-{}", std::process::id())), entry(), std::collections::HashSet::new());
+        let ep = BlobEntry { kind: "olean".into(), rel_path: "Mod.olean".into(), ..e.clone() };
+        let (outside, pub755, d1_root, sym_stop) = (scratch.join("outside"), scratch.join("pub755"), scratch.join("d1_root"), scratch.join("sym_stop"));
+        for sub in ["staging/a", "splits", "shared_cas/8c", "blobs/8c", "aud_out"] { fs::create_dir_all(outside.join(sub))?; }
+        for d in [&pub755, &d1_root] { fs::create_dir_all(d)?; }
+        crate::shm_cache::register_store_root(&d1_root);
+        fs::set_permissions(&pub755, fs::Permissions::from_mode(0o755))?;
+        let d2_key = blake3::hash(b"Foo.bartheorem bar : True").to_hex();
+        for (rel, body) in [("splits/st_forged.json", b"{\"forged\":1}".as_slice()), ("forged.json", b"[1,2,3]"),
+            ("forged_hints.json", format!("{{\"{d2_key}\":[\"Forged.c\"]}}").as_bytes()),
+            ("forged_nodes.json", format!("{{\"{d2_key}\":999}}").as_bytes()),
+            ("forged_pack.bin", &[b'P'; 64]), ("aud_out/keep.txt", b"keep"), ("staging/canary.tmp", b"c0"),
+            (format!("shared_cas/8c/{}", e.blob_hash).as_str(), DATA), (format!("shared_cas/{}", e.blob_hash).as_str(), DATA),
+            (format!("blobs/8c/{}", e.blob_hash).as_str(), DATA)] { fs::write(outside.join(rel), body)?; }
+        let fifo_path = outside.join("outside.fifo");
+        assert_eq!(unsafe { libc::mkfifo(std::ffi::CString::new(fifo_path.as_os_str().as_bytes())?.as_ptr(), 0o600) }, 0);
+        let baseline = snap_outside_tree(&outside)?;
+
+        symlink(outside.join("staging"), d1_root.join("staging"))?;
+        symlink(outside.join("staging"), &sym_stop)?;
+        for p in [d1_root.join("staging"), d1_root.join("staging/sub"), d1_root.join("staging/a/b"), d1_root.join("staging/a/b/c"), sym_stop.join("missing/sub")] {
+            assert_eq!(crate::shm_cache::ensure_private_dir_all(&p).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+        }
+        fs::remove_file(d1_root.join("staging"))?;
+        crate::shm_cache::ensure_private_dir_all(&d1_root.join("staging/real_a/real_b"))?;
+        let deep_leaf = d1_root.join("staging/real_a/real_b/deep.json");
+        crate::shm_cache::atomic_write_shm(&deep_leaf, b"{\"ok\":true}")?;
+        assert_eq!(crate::shm_cache::read_verified_private_file_at(&deep_leaf).as_deref(), Some(&b"{\"ok\":true}"[..]));
+        symlink(outside.join("staging"), d1_root.join("staging/sym_a"))?;
+        assert_eq!(crate::shm_cache::ensure_private_dir_all(&d1_root.join("staging/sym_a/b")).unwrap_err().raw_os_error(), Some(libc::ELOOP));
+        assert!(crate::shm_cache::atomic_write_shm(&d1_root.join("staging/sym_a/b/x.json"), b"{}").is_err());
+        let moved_a = scratch.join("moved_real_a");
+        fs::rename(d1_root.join("staging/real_a"), &moved_a)?;
+        symlink(&moved_a, d1_root.join("staging/real_a"))?;
+        assert!(crate::shm_cache::read_verified_private_file_at(&deep_leaf).is_none() && crate::shm_cache::atomic_write_shm(&deep_leaf, b"{}").is_err());
+        fs::set_permissions(d1_root.join("staging"), fs::Permissions::from_mode(0o755))?;
+        assert!(crate::shm_cache::ensure_private_dir_all(&d1_root.join("staging/sub755")).is_err());
+
+        struct StagingEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for StagingEnvGuard { fn drop(&mut self) { match &self.0 { Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v), None => std::env::remove_var("TURBO_LEAN_STAGING_DIR") } } }
+        {
+            let (_eg, custom_sym) = (StagingEnvGuard(std::env::var_os("TURBO_LEAN_STAGING_DIR")), scratch.join("custom_shm_link"));
+            symlink(outside.join("staging"), &custom_sym)?;
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &custom_sym);
+            for rel in ["sub", "a/b"] { assert_eq!(crate::shm_cache::ensure_private_dir_all(&custom_sym.join(rel)).unwrap_err().raw_os_error(), Some(libc::ELOOP)); }
+
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &pub755);
+            crate::shm_cache::ensure_private_dir_all(&pub755.join("priv_sub"))?;
+            assert!(crate::shm_cache::ensure_private_dir_all(&pub755).is_err() && (fs::symlink_metadata(&pub755)?.permissions().mode() & 0o777) == 0o755 && (fs::symlink_metadata(pub755.join("priv_sub"))?.permissions().mode() & 0o777) == 0o700);
+            let mut st = TurboStore::open(Some(&scratch.join("d2_store")))?;
+            fixture(&st, &ep, "olean", 1, DATA)?;
+            let (fast_st, spill_dir) = (st.fast_staging_dir(), st.root.join("disk_spill"));
+            assert_eq!(fast_st, st.root.join("staging"));
+            fs::create_dir_all(&spill_dir)?;
+            fs::write(spill_dir.join("st_forged.json"), b"spill_fallback")?;
+            symlink(outside.join("splits"), fast_st.join("file_splits_v11"))?;
+            let forged_p = fast_st.join("file_splits_v11/st_forged.json");
+            assert!(crate::shm_cache::read_shm_or_disk_spill(&forged_p, Some(&spill_dir)).is_none() && crate::shm_cache::read_staging_nofollow(&forged_p).is_none() && !crate::shm_cache::staging_exists_nofollow(&forged_p));
+            fs::remove_file(fast_st.join("file_splits_v11"))?;
+            crate::shm_cache::ensure_private_dir_all(&fast_st.join("file_splits_v11"))?;
+            for (leaf, tgt) in [("st_sym.json", outside.join("forged.json")), ("st_fifo.json", fifo_path.clone())] {
+                let lp = fast_st.join("file_splits_v11").join(leaf);
+                symlink(&tgt, &lp)?;
+                assert!(crate::shm_cache::read_shm_or_disk_spill(&lp, Some(&spill_dir)).is_none() && crate::shm_cache::read_staging_nofollow(&lp).is_none() && !crate::shm_cache::staging_exists_nofollow(&lp));
+            }
+            let valid_st = fast_st.join("file_splits_v11/st_ok.json");
+            crate::shm_cache::atomic_write_shm(&valid_st, b"ok_split")?;
+            assert_eq!(crate::shm_cache::read_shm_or_disk_spill(&valid_st, Some(&spill_dir)).as_deref(), Some(&b"ok_split"[..]));
+            assert_eq!(crate::shm_cache::read_shm_or_disk_spill(&forged_p, Some(&spill_dir)).as_deref(), Some(&b"spill_fallback"[..]));
+
+            let (lproj, lfile, tfile) = (scratch.join("lproj"), scratch.join("lproj/Foo.lean"), scratch.join("lproj/.lake/build/lib/lean/Foo.trace"));
+            fs::create_dir_all(tfile.parent().unwrap())?;
+            fs::write(&lfile, "def foo : Nat := 1\n")?;
+            fs::write(&tfile, "{}")?;
+            assert_eq!(crate::lake_build::load_project_stat_summary_cached(&st, &lproj, std::slice::from_ref(&lfile))?.total_files, 1);
+            let _ = crate::lake_build::stage_lake_build_outputs(&st, &lproj, None, None, Some(std::slice::from_ref(&tfile)), true, None)?;
+            for dir in [&fast_st, &fast_st.join("file_splits_v11")] {
+                for ent in fs::read_dir(dir)?.flatten() {
+                    if ent.path().extension().and_then(|s| s.to_str()) == Some("json") { fs::remove_file(ent.path())?; symlink(&fifo_path, ent.path())?; }
+                }
+            }
+            assert_eq!(crate::lake_build::load_project_stat_summary_cached(&st, &lproj, std::slice::from_ref(&lfile))?.total_files, 1);
+            let _ = crate::lake_build::stage_lake_build_outputs(&st, &lproj, None, None, Some(std::slice::from_ref(&tfile)), true, None)?;
+
+            let lock_dir = scratch.join("lock_json");
+            fs::create_dir_all(&lock_dir)?;
+            symlink(outside.join("forged.json"), lock_dir.join("state.json"))?;
+            assert!(crate::shm_cache::update_locked_shm_json(&lock_dir.join("state.json"), &lock_dir.join("state.lock"), false, |v: &mut Vec<u8>| v.clone()).is_empty());
+
+            let (_, _, _, pack_bytes) = crate::pack::export_pack_filtered_with_mode(&st, true, &empty, &empty, false)?;
+            assert!(!pack_bytes.is_empty());
+            let cached_bin = fs::read_dir(&fast_st)?.flatten().map(|e| e.path()).find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.starts_with("pack_exp_v2_") && n.ends_with("_0.bin"))).unwrap();
+            fs::remove_file(&cached_bin)?;
+            symlink(outside.join("forged_pack.bin"), &cached_bin)?;
+            assert!(crate::pack::recover_packed_blob(&st, &ep.blob_hash).is_some());
+            let aud_dir = fast_st.join("turbo_audited_probe");
+            fs::create_dir_all(&aud_dir)?;
+            fs::write(fast_st.join("orphan.tmp"), b"reap_me")?;
+            fs::write(aud_dir.join("inner.tmp"), b"x")?;
+            symlink(outside.join("aud_out"), fast_st.join("turbo_audited_sym"))?;
+            let rep = st.run_gc(0, 86400, false)?;
+            assert!(rep.cleaned_staging_files >= 2 && !fast_st.join("orphan.tmp").exists() && !aud_dir.exists());
+            let _ = crate::pack::export_pack_filtered_with_mode(&st, true, &empty, &empty, false)?;
+            crate::shm_cache::assert_peerlock6_contracts(&scratch.join("pl6"), &outside, &fifo_path)?;
+        }
+
+        let cs_box = scratch.join("cs_box");
+        fs::create_dir_all(&cs_box)?;
+        let cs_st = TurboStore::open(Some(&cs_box.join("store")))?;
+        fixture(&cs_st, &ep, "olean", 1, DATA)?;
+        let shared_dir = crate::pack::shared_cas_blobs_dir_for_store(&cs_st.root);
+        let _ = fs::remove_dir_all(&shared_dir);
+        let cands_ok = crate::cache_sync::local_blob_candidates(&cs_st, &ep.blob_hash)?;
+        assert_eq!(crate::cache_sync::read_local_blob(&cands_ok, &ep.blob_hash, ep.size_bytes)?, DATA);
+        let store_blob = cs_st.blob_path(&ep.blob_hash);
+        fs::set_permissions(&store_blob, fs::Permissions::from_mode(0o600))?;
+        fs::write(&store_blob, b"corrupt-non-tlz1")?;
+        symlink(outside.join("shared_cas"), &shared_dir)?;
+        let cands_sym = crate::cache_sync::local_blob_candidates(&cs_st, &ep.blob_hash)?;
+        assert!(crate::cache_sync::read_local_blob(&cands_sym, &ep.blob_hash, ep.size_bytes).is_err());
+        fs::remove_file(&shared_dir)?;
+        fs::create_dir_all(&shared_dir)?;
+        symlink(outside.join("shared_cas/8c"), shared_dir.join("8c"))?;
+        symlink(outside.join(format!("shared_cas/{}", ep.blob_hash)), shared_dir.join(&ep.blob_hash))?;
+        assert!(crate::cache_sync::read_local_blob(&cands_sym, &ep.blob_hash, ep.size_bytes).is_err());
+        let _ = (fs::remove_file(shared_dir.join("8c")), fs::remove_file(shared_dir.join(&ep.blob_hash)), fs::create_dir_all(shared_dir.join("8c")));
+        symlink(&fifo_path, shared_dir.join("8c").join(&ep.blob_hash))?;
+        symlink(&fifo_path, shared_dir.join(&ep.blob_hash))?;
+        assert!(crate::cache_sync::read_local_blob(&cands_sym, &ep.blob_hash, ep.size_bytes).is_err());
+        fs::remove_file(shared_dir.join("8c").join(&ep.blob_hash))?;
+        fs::write(shared_dir.join("8c").join(&ep.blob_hash), DATA)?;
+        assert_eq!(crate::cache_sync::read_local_blob(&cands_sym, &ep.blob_hash, ep.size_bytes)?, DATA);
+        let _ = (fs::remove_dir_all(shared_dir.join("8c")), fs::remove_file(shared_dir.join(&ep.blob_hash)));
+        fs::write(shared_dir.join(&ep.blob_hash), DATA)?;
+        assert_eq!(crate::cache_sync::read_local_blob(&cands_sym, &ep.blob_hash, ep.size_bytes)?, DATA);
+        let _ = (fs::remove_dir_all(&shared_dir), fs::remove_dir_all(cs_st.root.join("blobs/8c")));
+        symlink(outside.join("blobs/8c"), cs_st.root.join("blobs/8c"))?;
+        assert!(crate::cache_sync::local_blob_candidates(&cs_st, &ep.blob_hash).is_err() && crate::cache_sync::read_local_blob(&cands_ok, &ep.blob_hash, ep.size_bytes).is_err());
+
+        assert_eq!(snap_outside_tree(&outside)?, baseline);
+        fs::remove_dir_all(&scratch)?;
+        clean_tmp_shared_cas();
+        publish_unit_one(&mut store("b5core")?, &e)?;
+        println!("b5core d1=closed d2=closed d3=closed outside_reads=0 outside_writes=0 outside_unlinks=0");
         Ok(())
     }
 }

@@ -756,8 +756,7 @@ pub(super) fn stage_build_candidates(
         &sh.finalize().to_hex()[..24]
     ));
 
-    let mut entries: Vec<BlobEntry> = fs::read(&ingest_cache_path)
-        .ok()
+    let mut entries: Vec<BlobEntry> = crate::shm_cache::read_staging_nofollow(&ingest_cache_path)
         .and_then(|b| serde_json::from_slice::<Vec<BlobEntry>>(&b).ok())
         .filter(|v| v.len() == candidates.len())
         .unwrap_or_default();
@@ -827,6 +826,14 @@ pub(super) fn stage_build_candidates(
     let has_distinct_fallback = fallback_shm_blobs != shared_blobs;
     let mut seen_prefix = [false; 256];
     let mut created_parents: Vec<PathBuf> = Vec::new();
+    let sync_created_parents = |dirs: &mut Vec<PathBuf>| -> Result<()> {
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        dirs.dedup();
+        for dir in dirs.drain(..) {
+            crate::db::sync_store_dir(&store.root, &dir)?;
+        }
+        Ok(())
+    };
     let mut seen_shared_prefix = [false; 256];
     let mut prepared_kinds = std::collections::HashMap::new();
     let mut seen_blobs = std::collections::HashSet::with_capacity(entries.len());
@@ -878,157 +885,71 @@ pub(super) fn stage_build_candidates(
                 created_parents.extend(crate::db::ensure_dir_tracking(parent, &store.root)?);
             }
         }
-        let shared_dir = shared_blobs.join(prefix);
+        let (shared_dir, fallback_p) = (shared_blobs.join(prefix), fallback_shm_blobs.join(prefix).join(&entry.blob_hash));
         let shared_p = shared_dir.join(&entry.blob_hash);
-        let fallback_p = fallback_shm_blobs.join(prefix).join(&entry.blob_hash);
+        let (shared_stop, fallback_stop) = (shared_blobs.parent().unwrap_or(&shared_blobs), fallback_shm_blobs.parent().unwrap_or(&fallback_shm_blobs));
         let mut sync_shared = |dest_p: &Path| {
-            let shared_stop = shared_blobs.parent().unwrap_or(&shared_blobs);
-            let shared_created = if !seen_shared_prefix[p_idx] {
-                let Ok(dirs) = crate::db::ensure_dir_tracking(&shared_dir, shared_stop) else {
-                    return;
-                };
-                seen_shared_prefix[p_idx] = true;
+            let shared_created = if !std::mem::replace(&mut seen_shared_prefix[p_idx], true) {
+                let Ok(dirs) = crate::db::ensure_dir_tracking(&shared_dir, shared_stop) else { return };
                 dirs
             } else {
                 Vec::new()
             };
-            let shared_intact = crate::db::open_regular_nofollow(&shared_p)
-                .ok()
-                .is_some_and(|(mut sf, sm)| {
-                    use std::io::Read;
-                    #[cfg(unix)]
-                    let owned = crate::db::is_exclusively_created_immutable_cas_inode(
-                        &sm,
-                        &entry.blob_hash,
-                    );
-                    #[cfg(not(unix))]
-                    let owned = true;
-                    if !owned {
-                        return false;
-                    }
-                    let mut b = Vec::with_capacity(sm.len().min(64 * 1024 * 1024) as usize);
-                    sf.read_to_end(&mut b).is_ok()
-                        && b.len() as u64 == entry.size_bytes
-                        && blake3::hash(&b).to_hex().as_str() == entry.blob_hash
-                });
+            let shared_intact = crate::db::open_store_regular_nofollow(shared_stop, &shared_p).ok().is_some_and(|(mut sf, sm)| {
+                use std::io::Read;
+                #[cfg(unix)]
+                if !crate::db::is_exclusively_created_immutable_cas_inode(&sm, &entry.blob_hash) { return false; }
+                let mut b = Vec::with_capacity(sm.len().min(64 * 1024 * 1024) as usize);
+                sf.read_to_end(&mut b).is_ok() && b.len() as u64 == entry.size_bytes && blake3::hash(&b).to_hex().as_str() == entry.blob_hash
+            });
             if !shared_intact {
-                let _ = crate::db::publish_verified_durable_blob(
-                    dest_p,
-                    &shared_p,
-                    &entry.blob_hash,
-                    entry.size_bytes,
-                    &shared_created,
-                );
+                let _ = crate::db::publish_verified_durable_blob_anchored(Some(&store.root), Some(shared_stop), dest_p, &shared_p, &entry.blob_hash, entry.size_bytes, &shared_created);
             } else {
-                for dir in &shared_created {
-                    let _ = crate::db::sync_dir(dir);
-                }
+                for dir in &shared_created { let _ = crate::db::sync_store_dir(shared_stop, dir); }
             }
         };
-        let existing_dest_ino =
-            crate::db::open_regular_nofollow(&dest)
-                .ok()
-                .and_then(|(mut f, m)| {
-                    use std::io::Read;
-                    #[cfg(unix)]
-                    if !crate::db::is_exclusively_created_immutable_cas_inode(&m, &entry.blob_hash)
-                    {
-                        return None;
-                    }
-                    let mut buf = Vec::with_capacity(m.len().min(64 * 1024 * 1024) as usize);
-                    if f.read_to_end(&mut buf).is_ok()
-                        && buf.len() as u64 == entry.size_bytes
-                        && blake3::hash(&buf).to_hex().as_str() == entry.blob_hash
-                    {
-                        crate::db::durability_barrier(&f).ok()?;
-                        Some(m.ino() as i64)
-                    } else {
-                        None
-                    }
-                });
+        let existing_dest_ino = match crate::db::open_store_regular_nofollow(&store.root, &dest) {
+            Ok((mut f, m)) => (|| -> Option<i64> {
+                use std::io::Read;
+                #[cfg(unix)]
+                if !crate::db::is_exclusively_created_immutable_cas_inode(&m, &entry.blob_hash) { return None; }
+                let mut buf = Vec::with_capacity(m.len().min(64 * 1024 * 1024) as usize);
+                (f.read_to_end(&mut buf).is_ok() && buf.len() as u64 == entry.size_bytes && blake3::hash(&buf).to_hex().as_str() == entry.blob_hash)
+                    .then(|| crate::db::durability_barrier(&f).ok().map(|_| m.ino() as i64)).flatten()
+            })(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => { let _ = sync_created_parents(&mut created_parents); return Err(e.into()); }
+        };
         let ino = if let Some(d_ino) = existing_dest_ino {
-            if let Some(parent) = dest.parent() {
-                crate::db::sync_dir(parent)?;
-            }
+            if let Some(parent) = dest.parent() { crate::db::sync_store_dir(&store.root, parent)?; }
             sync_shared(&dest);
             d_ino
-        } else if let Ok(published_ino) = crate::db::publish_verified_durable_blob(
-            &shared_p,
-            &dest,
-            &entry.blob_hash,
-            entry.size_bytes,
-            &[],
-        )
-        .or_else(|e| {
-            if has_distinct_fallback {
-                crate::db::publish_verified_durable_blob(
-                    &fallback_p,
-                    &dest,
-                    &entry.blob_hash,
-                    entry.size_bytes,
-                    &[],
-                )
-            } else {
-                Err(e)
-            }
-        }) {
+        } else if let Ok(published_ino) = crate::db::publish_verified_durable_blob_anchored(Some(shared_stop), Some(&store.root), &shared_p, &dest, &entry.blob_hash, entry.size_bytes, &[])
+            .or_else(|e| if has_distinct_fallback {
+                crate::db::publish_verified_durable_blob_anchored(Some(fallback_stop), Some(&store.root), &fallback_p, &dest, &entry.blob_hash, entry.size_bytes, &[])
+            } else { Err(e) })
+        {
             sync_shared(&dest);
             published_ino
         } else {
             let bytes = match fs::read(path) {
                 Ok(b) => b,
-                Err(e) => {
-                    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                    created_parents.dedup();
-                    for dir in &created_parents {
-                        let _ = crate::db::sync_dir(dir);
-                    }
-                    return Err(e.into());
-                }
+                Err(e) => { let _ = sync_created_parents(&mut created_parents); return Err(e.into()); }
             };
             if blake3::hash(&bytes).to_hex().as_str() != entry.blob_hash {
-                created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                created_parents.dedup();
-                for dir in &created_parents {
-                    let _ = crate::db::sync_dir(dir);
-                }
-                anyhow::bail!(
-                    "Concurrent mutation detected while staging `{}` into CAS",
-                    path.display()
-                );
+                let _ = sync_created_parents(&mut created_parents);
+                anyhow::bail!("Concurrent mutation detected while staging `{}` into CAS", path.display());
             }
-            let (ino, _) = match crate::db::ensure_blob_file(
-                &store.root,
-                &dest,
-                &entry.blob_hash,
-                &bytes,
-                false,
-            ) {
+            let (ino, _) = match crate::db::ensure_blob_file(&store.root, &dest, &entry.blob_hash, &bytes, false) {
                 Ok(v) => v,
-                Err(e) => {
-                    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                    created_parents.dedup();
-                    for dir in &created_parents {
-                        let _ = crate::db::sync_dir(dir);
-                    }
-                    return Err(e);
-                }
+                Err(e) => { let _ = sync_created_parents(&mut created_parents); return Err(e); }
             };
             sync_shared(&dest);
             ino
         };
-        reg_blobs.push((
-            entry.blob_hash.clone(),
-            entry.kind.clone(),
-            entry.size_bytes as i64,
-            ino,
-        ));
+        reg_blobs.push((entry.blob_hash.clone(), entry.kind.clone(), entry.size_bytes as i64, ino));
     }
-    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    created_parents.dedup();
-    for dir in created_parents {
-        crate::db::sync_dir(&dir)?;
-    }
+    sync_created_parents(&mut created_parents)?;
 
     Ok((entries, reg_blobs))
 }
@@ -1378,21 +1299,24 @@ pub fn dedup_worktree_packages(
 
                     if cas_ready {
                         #[cfg(unix)]
-                        let already_same_cas_inode = crate::db::open_regular_nofollow(&cas_file)
-                            .ok()
-                            .is_some_and(|(_cf, cm)| {
-                                cm.dev() == meta.dev()
-                                    && cm.ino() == meta.ino()
-                                    && crate::db::is_exclusively_created_immutable_cas_inode(
-                                        &cm, &hash_hex,
-                                    )
-                            });
+                        let already_same_cas_inode =
+                            crate::db::open_store_regular_nofollow(&store.root, &cas_file)
+                                .ok()
+                                .is_some_and(|(_cf, cm)| {
+                                    cm.dev() == meta.dev()
+                                        && cm.ino() == meta.ino()
+                                        && crate::db::is_exclusively_created_immutable_cas_inode(
+                                            &cm, &hash_hex,
+                                        )
+                                });
                         #[cfg(not(unix))]
                         let already_same_cas_inode = false;
 
                         if !already_same_cas_inode
-                            && crate::db::install_verified_blob_to_path(&cas_file, &path, &hash_hex, sz)
-                                .is_ok_and(|m| m == "hardlink")
+                            && crate::db::install_verified_store_blob_to_path(
+                                &store.root, &cas_file, &path, &hash_hex, sz,
+                            )
+                            .is_ok_and(|m| m == "hardlink")
                         {
                             hardlinked_files += 1;
                             deduped_bytes += sz;
@@ -2597,10 +2521,10 @@ pub fn run_hydrate_traces_command_with_cache_root(
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::shm_cache::cache_root);
     let has_pending_deferred =
-        crate::pack::list_pending_deferred_pack_files(&resolved_root.join("locks"))
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-    let store_opt = if resolved_root.join("state.db").is_file() || has_pending_deferred {
+        !crate::pack::list_pending_deferred_pack_files(&resolved_root.join("locks"))?.is_empty();
+    let store_opt = if crate::db::check_store_sqlite_files_nofollow(&resolved_root)?.is_some()
+        || has_pending_deferred
+    {
         TurboStore::open(Some(&resolved_root)).ok()
     } else {
         None

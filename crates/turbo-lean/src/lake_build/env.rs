@@ -605,7 +605,7 @@ pub(crate) fn resolve_lake_env(
         crate::build_epoch_short(),
         project_key
     ));
-    if let Ok(bytes) = fs::read(&shm_env_path) {
+    if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&shm_env_path) {
         if let Ok(mut env_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
             if !env_map.is_empty() {
                 let _ = store.put_lake_env(&project_key, &env_map);
@@ -644,7 +644,7 @@ pub(crate) fn resolve_or_share_lake_env(
         crate::build_epoch_short(),
         env_key
     ));
-    if let Ok(bytes) = fs::read(&shm_env_path) {
+    if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&shm_env_path) {
         if let Ok(mut env_map) = serde_json::from_slice::<HashMap<String, String>>(&bytes) {
             if !env_map.is_empty() {
                 sanitize_toolchain_env(canon_dir, &mut env_map)?;

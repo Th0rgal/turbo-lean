@@ -1759,7 +1759,7 @@ pub(super) fn load_project_stat_summary_with_inputs_tag(store: &TurboStore, proj
             "project_stat_summary_v10_{}.json",
             &stat_hash[..24]
         ));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(summary) = serde_json::from_slice::<ShmProjectStatSummary>(&bytes) {
                 if summary.total_files == paths.len() {
                     return Ok(summary);
@@ -2118,7 +2118,7 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         let p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(cached_entries) = serde_json::from_slice::<Vec<ShmCachedFileSplit>>(&bytes) {
                 if cached_entries.len() == paths.len()
                     && cached_entries.iter().zip(paths.iter()).all(|(c, path)| {
@@ -2152,7 +2152,7 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         if let Some((ref pk, ms, mn, sz)) = file_stats[idx] {
             let st_hash = compute_single_stat_hash(pk, ms, mn, sz);
             let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-            if let Ok(bytes) = fs::read(&st_path) {
+            if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&st_path) {
                 if let Ok(c) = serde_json::from_slice::<ShmCachedFileSplit>(&bytes) {
                     if !c.src_blake3.is_empty() {
                         let proj_dir = infer_project_dir_from_lean_file(p);
@@ -2298,7 +2298,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             "project_splits_v12_{}.json",
             &ch.finalize().to_hex()[..24]
         ));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(cached_splits) = serde_json::from_slice::<Vec<splitter::SplitResult>>(&bytes)
             {
                 if cached_splits.len() == files.len() {
@@ -2326,7 +2326,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
 
     for (idx, (_sb, fk)) in file_keys.iter().enumerate() {
         let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
-        if let Ok(bytes) = fs::read(&fk_path) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&fk_path) {
             if let Ok(sp) = serde_json::from_slice::<splitter::SplitResult>(&bytes) {
                 hits += 1;
                 results[idx] = Some(sp);
@@ -2395,7 +2395,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             if let Some(ref sp) = results[idx] {
                 let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-                if !st_path.exists() || !new_splits.is_empty() {
+                if !crate::shm_cache::staging_exists_nofollow(&st_path) || !new_splits.is_empty() {
                     let entry = ShmCachedFileSplit {
                         src_blake3: file_keys[idx].0.clone(),
                         split_key: String::new(),
@@ -2423,7 +2423,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         let stat_p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
-        if !stat_p.exists() || !new_splits.is_empty() {
+        if !crate::shm_cache::staging_exists_nofollow(&stat_p) || !new_splits.is_empty() {
             let compacts: Vec<ShmCachedFileSplit> = results
                 .iter()
                 .enumerate()
