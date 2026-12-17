@@ -11329,3 +11329,262 @@ mod tests {
         Ok(())
     }
 }
+#[cfg(test)]
+mod sealpolicy {
+    use super::*;
+
+    const DATA: &[u8] = b"private synthetic output";
+
+    fn store(label: &str) -> Result<TurboStore> {
+        let path = std::env::temp_dir().join(format!("sealpolicy-{label}-{}", std::process::id()));
+        fs::create_dir(&path)?;
+        TurboStore::open(Some(&path))
+    }
+
+    fn entry() -> BlobEntry {
+        BlobEntry {
+            blob_hash: blake3::hash(DATA).to_hex().to_string(),
+            size_bytes: DATA.len() as u64,
+            kind: "ir_sig".into(),
+            rel_path: "out.ir.sig".into(),
+        }
+    }
+
+    // Install test-only DB state and a file with no process-local ownership.
+    fn fixture(s: &TurboStore, e: &BlobEntry, kind: &str, pin: i64, data: &[u8]) -> Result<u64> {
+        let dest = s.blob_path(&e.blob_hash);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(&dest, data)?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o444))?;
+        let ino = dest.metadata()?.ino();
+        s.conn.execute(
+            "INSERT INTO blobs VALUES (?1,?2,?3,?4,0,0,?5,'trusted')",
+            params![e.blob_hash, e.kind, e.size_bytes, ino, pin],
+        )?;
+        s.conn.execute(
+            "INSERT INTO actions(action_key,toolchain_githash,kind,status,fencing_token,updated_at)
+                        VALUES ('seed','test',?1,'completed',1,0)",
+            [kind],
+        )?;
+        s.conn.execute(
+            "INSERT INTO action_outputs VALUES ('seed',?1,?2)",
+            params![e.rel_path, e.blob_hash],
+        )?;
+        Ok(ino)
+    }
+
+    fn full(s: &mut TurboStore, e: &BlobEntry) -> Result<()> {
+        let _gc = acquire_cas_publication_guard(&s.root)?;
+        let mut batch = PreparedNativeBatch::default();
+        batch.prepare(s, e, DATA)?;
+        commit(s, e, batch)
+    }
+
+    fn commit(s: &mut TurboStore, e: &BlobEntry, batch: PreparedNativeBatch) -> Result<()> {
+        let guard = s.native_ingest_guard()?;
+        let mut rows = Vec::new();
+        batch.publish(s, &guard, &mut rows)?;
+        finish(s, e, &rows)
+    }
+
+    fn finish(s: &mut TurboStore, e: &BlobEntry, rows: &[(String,String,i64,i64)]) -> Result<()> {
+        let project = s.root.join("fixture");
+        fs::create_dir_all(&project)?;
+        fs::write(project.join(&e.rel_path), DATA)?;
+        s.publish_ingested_worktree_action(
+            None,
+            "full",
+            "test",
+            "module_full",
+            &project,
+            "fixture",
+            rows,
+            std::slice::from_ref(e),
+            0,
+            "trusted",
+            1,
+            None,
+            Some(("turbo-lean-ci-gate", "test", &[], None)),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn eligibility() -> Result<()> {
+        for case in [
+            "eligible",
+            "foreign",
+            "mode",
+            "corrupt",
+            "short",
+            "compressed",
+            "unattested",
+            "zero",
+            "superseded",
+            "untrusted",
+            "unfinished",
+        ] {
+            let mut s = store(case)?;
+            let e = entry();
+            let dest = s.blob_path(&e.blob_hash);
+            let kind = if case == "unattested" {
+                "module_full"
+            } else {
+                "module_unit"
+            };
+            let pin = match case {
+                "zero" => 0,
+                "superseded" => -1,
+                _ => 1,
+            };
+            let data = match case {
+                "corrupt" => vec![42; DATA.len()],
+                "short" => DATA[..3].to_vec(),
+                "compressed" => compress_tlz1(DATA),
+                _ => DATA.to_vec(),
+            };
+            let old = fixture(&s, &e, kind, pin, &data)?;
+            match case {
+                "foreign" => s.conn.execute("UPDATE blobs SET inode=0", [])?,
+                "mode" => {
+                    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644))?;
+                    1
+                }
+                "untrusted" => s
+                    .conn
+                    .execute("UPDATE actions SET trust_domain='untrusted:test'", [])?,
+                "unfinished" => s.conn.execute("UPDATE actions SET status='failed'", [])?,
+                _ => 1,
+            };
+            let peer = File::open(&dest)?;
+            let eligible = case == "eligible";
+            assert_eq!(
+                s.reference_native_blob(&e.blob_hash, &e.kind, &e.rel_path, DATA, None)?,
+                eligible
+            );
+            full(&mut s, &e)?;
+            let m = dest.metadata()?;
+            assert_eq!(m.ino() == old, eligible);
+            assert_eq!(m.mode() & 0o7777, 0o444);
+            assert_eq!(fs::read(&dest)?, DATA);
+            assert!(!is_exclusively_created_immutable_cas_inode(
+                &peer.metadata()?,
+                &e.blob_hash
+            ));
+            assert_eq!(
+                is_exclusively_created_immutable_cas_inode(&m, &e.blob_hash),
+                !eligible
+            );
+            assert_eq!(
+                s.conn
+                    .query_row("SELECT inode,pin_level FROM blobs", [], |r| Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, i64>(1)?
+                    )))?,
+                (m.ino(), 1)
+            );
+            assert!(s.root.join("staging").read_dir()?.next().is_none());
+            println!("{case} old={old} final={} borrowed={eligible}", m.ino());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn orphan_after_rollback() -> Result<()> {
+        let mut s = store("rollback")?;
+        let root = s.root.clone();
+        let e = entry();
+        let dest = s.blob_path(&e.blob_hash);
+        s.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_gate BEFORE INSERT ON attestations
+                              BEGIN SELECT RAISE(ABORT,'gate rollback control'); END;",
+        )?;
+        let err = full(&mut s, &e).unwrap_err();
+        assert!(format!("{err:#}").contains("gate rollback control"));
+        for table in [
+            "actions",
+            "blobs",
+            "action_outputs",
+            "attestations",
+            "worktree_installations",
+        ] {
+            assert_eq!(
+                s.conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))?,
+                0
+            );
+        }
+        let old = dest.metadata()?.ino();
+        assert_eq!(fs::read(&dest)?, DATA);
+        drop(s);
+        let mut next = TurboStore::open(Some(&root))?;
+        full(&mut next, &e)?;
+        let repaired = dest.metadata()?.ino();
+        assert_ne!(old, repaired);
+        assert_eq!(
+            next.conn
+                .query_row("SELECT inode FROM blobs", [], |r| r.get::<_, u64>(0))?,
+            repaired
+        );
+        full(&mut next, &e)?;
+        assert_eq!(dest.metadata()?.ino(), repaired);
+        println!("rollback old={old} repaired={repaired} repeat preserved");
+        Ok(())
+    }
+
+    #[test]
+    fn preflight() -> Result<()> {
+        let s = store("refusal")?;
+        let e = entry();
+        let old = fixture(&s, &e, "module_unit", 1, DATA)?;
+        let mut batch = PreparedNativeBatch::default();
+        assert!(batch.prepare(&s, &e, b"wrong").is_err());
+        let mut conflict = e.clone();
+        conflict.kind = "hash".into();
+        assert!(batch.prepare(&s, &conflict, DATA).is_err());
+        assert!(batch.entries.is_empty());
+        batch.prepare(&s, &e, DATA)?;
+        assert!(matches!(batch.entries[0].1, NativeSource::Backup(0)));
+        // Losing eligibility alone is recoverable. A damaged fallback is not.
+        use std::os::unix::fs::FileExt;
+        batch.backup.as_ref().unwrap().write_all_at(b"X", 0)?;
+        s.conn.execute("UPDATE blobs SET pin_level=0", [])?;
+        let guard = s.native_ingest_guard()?;
+        let mut rows = Vec::new();
+        let err = batch.publish(&s, &guard, &mut rows).unwrap_err();
+        assert!(err.to_string().contains("Native local backup changed"));
+        assert!(rows.is_empty());
+        assert_eq!(s.blob_path(&e.blob_hash).metadata()?.ino(), old);
+        Ok(())
+    }
+
+    #[test]
+    fn saturation_control() -> Result<()> {
+        let s = store("saturated")?;
+        let cap = exclusively_created_cas_registry_max_entries();
+        for n in 0..cap {
+            let bytes = format!("cold-{n}");
+            let hash = blake3::hash(bytes.as_bytes()).to_hex().to_string();
+            ensure_blob_file(&s.root, &s.blob_path(&hash), &hash, bytes.as_bytes(), true)?;
+        }
+        let e = entry();
+        let _gc = acquire_cas_publication_guard(&s.root)?;
+        let mut batch = PreparedNativeBatch::default();
+        batch.prepare(&s, &e, DATA)?;
+        let NativeSource::Staged(stage) = &batch.entries[0].1 else { panic!("expected spill") };
+        assert!(stage.pin.is_none());
+        let spill = stage.path.metadata()?.ino();
+        let guard = s.native_ingest_guard()?;
+        let mut rows = Vec::new();
+        batch.publish(&s, &guard, &mut rows)?;
+        let dest = s.blob_path(&e.blob_hash);
+        assert_eq!(fs::read(&dest)?, DATA);
+        assert_ne!(dest.metadata()?.ino(), spill);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].3, dest.metadata()?.ino() as i64);
+        println!("cap={cap}, saturation still requires a second inode");
+        Ok(())
+    }
+
+}
