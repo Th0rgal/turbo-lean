@@ -8518,15 +8518,21 @@ pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig
 /// `.git` and `.lake/packages`), with `names` the file stem and every directory between. Returns
 /// false if a directory could not be read (a missing `dir` reads as empty).
 pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -> bool {
-    fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String])) -> bool {
+    walk_lean_names_watched(dir, f, &mut None)
+}
+
+/// `walk_lean_names`, also recording every directory it reads into `dirs`.
+pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
+    fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
         if !fs::canonicalize(d).is_ok_and(|c| seen.insert(c)) { return true; }
+        if let Some(dirs) = dirs { dirs.push(d.to_path_buf()); }
         let rd = match fs::read_dir(d) { Ok(rd) => rd, Err(e) => return e.kind() == std::io::ErrorKind::NotFound };
         let mut ok = true;
         for p in rd.map(|e| e.map(|e| e.path())) {
             let Ok(p) = p else { ok = false; continue };
             let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if n == ".git" || (n == "packages" && names.last().is_some_and(|l| l == ".lake")) { continue; }
-            if p.is_dir() { names.push(n); ok &= go(&p, names, seen, f); names.pop(); }
+            if p.is_dir() { names.push(n); ok &= go(&p, names, seen, f, dirs); names.pop(); }
             else if p.extension().is_some_and(|e| e == "lean" || e == "olean") {
                 names.push(p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
                 f(&p, names); names.pop();
@@ -8534,7 +8540,7 @@ pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -
         }
         ok
     }
-    go(dir, &mut Vec::new(), &mut HashSet::new(), f)
+    go(dir, &mut Vec::new(), &mut HashSet::new(), f, dirs)
 }
 
 /// Whether some identifier piece (split at anything but a letter, digit, `_`, `'`, `!`, `?`) of
@@ -8547,7 +8553,7 @@ pub(super) fn names_meet_import_heads(names: &[String], heads: &HashSet<String>)
 /// parsed header and, for a source whose header does not parse, the legacy over-approximation (the
 /// first name component of the 3 identifiers after every `import` token). `read_all` is false if a
 /// directory or source could not be read.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct SourceImports {
     rels: HashSet<String>,
     heads: HashSet<String>,
@@ -8555,12 +8561,34 @@ pub(super) struct SourceImports {
 }
 
 impl SourceImports {
+    /// Memoized per process (H-B3: a warm `check --decl` parsed cedar's root lakefile 7 times, and
+    /// each `meta if` gate re-read every root source). A hit requires every directory the walk read
+    /// and every source it parsed to keep its stat signature (dev, inode, size, mtime, ctime: an
+    /// added, removed, renamed or rewritten file changes one of them). A result whose inputs are
+    /// newer than the stat trust window, or on a filesystem without subsecond timestamps, or that
+    /// could not read everything, is never memoized.
     pub(super) fn of_packages<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
-        let mut out = SourceImports { read_all: true, ..Default::default() };
-        for root in roots {
-            let mut ok = true;
-            ok &= walk_lean_names(root, &mut |f, _| ok &= out.add_file(f));
+        type Memo = HashMap<Vec<PathBuf>, (Vec<(PathBuf, crate::zygote::OleanFileStatSig)>, SourceImports)>;
+        static MEMO: std::sync::OnceLock<std::sync::Mutex<Memo>> = std::sync::OnceLock::new();
+        let sig = |p: &Path| fs::metadata(p).ok().map(|m| crate::zygote::OleanFileStatSig::from_meta(&m));
+        let roots: Vec<PathBuf> = roots.into_iter().map(Path::to_path_buf).collect();
+        let memo = MEMO.get_or_init(Default::default);
+        if let Some((watch, hit)) = memo.lock().ok().and_then(|m| m.get(&roots).cloned()) {
+            if watch.iter().all(|(p, s)| sig(p) == Some(*s)) { return hit; }
+        }
+        #[cfg(test)]
+        SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
+        let started = crate::zygote::wall_clock_ns();
+        for root in &roots {
+            let (mut ok, mut dirs, mut files) = (true, Vec::new(), Vec::new());
+            ok &= walk_lean_names_watched(root, &mut |f, _| { ok &= out.add_file(f); if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); } }, &mut Some(&mut dirs));
             out.read_all &= ok;
+            watched.extend(dirs.into_iter().chain(files));
+        }
+        let watch: Option<Vec<_>> = watched.into_iter().map(|p| sig(&p).map(|s| (p, s))).collect();
+        if let Some(watch) = watch.filter(|w| out.read_all && w.iter().all(|(_, s)| crate::module_builder::olean_stat_sig_trusted_at(s, started))) {
+            if let Ok(mut m) = memo.lock() { if m.len() >= 64 { m.clear(); } m.insert(roots, (watch, out.clone())); }
         }
         out
     }
@@ -8617,6 +8645,9 @@ impl SourceImports {
         self.rels.iter().any(|r| claimed(r) || prebuilt(r)) || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
     }
 }
+
+#[cfg(test)]
+pub(super) static SOURCE_IMPORT_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One library name claim of `LeanLib.isLocalModule`, by module path components.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15519,5 +15550,42 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+    /// H-B3: the `meta if` source-import walk is memoized per process only while every directory and
+    /// source it read keeps its stat signature, and never for inputs inside the stat trust window.
+    #[test]
+    fn source_imports_memo_is_stat_guarded() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = std::env::temp_dir().join(format!("tl-srcimp-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("Sub"))?;
+        fs::write(dir.join("A.lean"), "import Foo\n")?;
+        fs::write(dir.join("Sub/B.lean"), "import Baz\n")?;
+        let walks = || SOURCE_IMPORT_WALKS.load(SeqCst);
+        let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
+        let age = || std::thread::sleep(std::time::Duration::from_millis(2300));
+        // Fresh inputs (inside the trust window) are never memoized.
+        let w0 = walks();
+        SourceImports::of_packages([dir.as_path()]);
+        SourceImports::of_packages([dir.as_path()]);
+        assert_eq!(walks() - w0, 2, "fresh inputs must not be reused");
+        age();
+        let w1 = walks();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "Foo"]);
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "Foo"]);
+        assert_eq!(walks() - w1, 1, "unchanged aged inputs are reused");
+        // An added source (its directory's mtime moves) is seen.
+        fs::write(dir.join("Sub/C.lean"), "import DocGen4.Output\n")?;
+        age();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "DocGen4/Output", "Foo"]);
+        // A same-size in-place rewrite (ctime moves) is seen.
+        fs::write(dir.join("A.lean"), "import Fox\n")?;
+        age();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "DocGen4/Output", "Fox"]);
+        // A removed source is seen.
+        fs::remove_file(dir.join("Sub/B.lean"))?;
+        age();
+        assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["DocGen4/Output", "Fox"]);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

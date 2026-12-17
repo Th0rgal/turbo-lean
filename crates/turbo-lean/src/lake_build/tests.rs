@@ -167,6 +167,27 @@ mod output_ownership {
         Ok(())
     }) }
 
+    /// H-B4 diagnostic (`TL_DIAG_TAINT=<dir>`, `--ignored --nocapture`): which default-target modules
+    /// are never cache-reused (host-effect taint roots vs. importers).
+    #[test]
+    #[ignore]
+    fn diag_cache_exclusion_roots() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_TAINT") else { return Ok(()) };
+        let cfg = crate::module_builder::resolve_project_config(Path::new(&dir))?;
+        let targets: Vec<String> = cfg.root_pkg.default_targets.clone();
+        let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false)?;
+        let all = crate::module_builder::compute_cache_exclusions(&cfg, &dag, false);
+        let roots: Vec<&String> = dag.topological_order.iter().filter(|m| all.contains(*m)
+            && dag.nodes[*m].direct_dag_deps.iter().all(|d| !all.contains(d))).collect();
+        eprintln!("TAINT total={} excluded={} roots={roots:?}", dag.nodes.len(), all.len());
+        for r in roots.iter().take(8) {
+            let src = fs::read_to_string(&dag.nodes[*r].src_path).unwrap_or_default();
+            let hits: Vec<&str> = src.lines().filter(|l| ["run_cmd", "#eval", "initialize", "IO.", "elab ", "macro ", "unsafe", "run_elab", "run_meta"].iter().any(|k| l.contains(k))).take(4).collect();
+            eprintln!("TAINT root {r}: {hits:?}");
+        }
+        Ok(())
+    }
+
     /// H-B8 diagnostic (`TL_DIAG_PROJECT=<dir>`, `--ignored --nocapture`): which root seed makes the
     /// Lake-file-input DAG build fail, and how long it takes.
     #[test]

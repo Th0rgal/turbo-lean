@@ -4075,8 +4075,17 @@ pub(crate) fn ensure_no_statement_changes_for_check(canon_dir: &Path, target: &P
 }
 
 fn check_project_dir_and_file(canon_dir: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
-    let dir = check_lake_root(canon_dir, target);
+    let (dir, file) = project_dir_and_file(canon_dir, target)?;
     validate_check_layout(&dir)?;
+    Ok((dir, file))
+}
+
+/// `check_project_dir_and_file` without the output-layout validation, for a caller that runs
+/// `validate_check_layout` itself right before its first write (H-B3: a warm `check --decl` cache
+/// hit with no non-local edit and unchanged Lake inputs writes nothing, and `check` already
+/// validated the layout during setup).
+fn project_dir_and_file(canon_dir: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
+    let dir = check_lake_root(canon_dir, target);
     let _ = crate::module_builder::try_project_lake_inputs_tag(&dir)?;
     let file = Some(dir.join(target))
         .filter(|f| f.exists())
@@ -4095,10 +4104,12 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
     decl_with_sorry_siblings: bool,
     scope_to_target_cone: bool,
 ) -> Result<()> {
-    let (dir, file) = check_project_dir_and_file(canon_dir, target)?;
+    let (dir, file) = project_dir_and_file(canon_dir, target)?;
     let files = collect_project_lean_files(&dir, false, Some(&file));
     let edits = nonlocal_edits(&files, "HEAD");
+    // Only the two branches below write (purge, Lake refresh, replay records); each validates first.
     if !edits.is_empty() {
+        validate_check_layout(&dir)?;
         if decl_mode && has_lake_config(&dir) {
             if let Ok(closure) = compute_project_dependent_closure(&dir, &edits, false) {
                 let canon_target = file.canonicalize().unwrap_or_else(|_| file.clone());
@@ -4294,6 +4305,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
             n
         );
     } else if lake_inputs_changed_since_manifest(&dir) {
+        validate_check_layout(&dir)?;
         if let Ok(cfg) = crate::module_builder::resolve_project_config(&dir) {
             let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
             let allowed = splitter::allowed_axioms();
