@@ -7470,13 +7470,16 @@ fn dep_pkg_plugins_or_precompile_in_cone(
 /// such a package config (`dp.unsupported`). The cone walk follows `import` headers only, so none
 /// of these edges is in any cone and no cone can be proven complete: the caller fails closed to a
 /// full scan of every dependency. Returns the offending target label.
+///
+/// `cone_mods` is every module name the walk matched in `dp`, whatever its source's file type.
+/// The per-dep file map records regular-file sources only, so a module whose source is a symlink
+/// or missing (only an `.olean`) is absent there although the walk reached it; reading the map
+/// here would let such a module's library keep every OTHER cone scoped while Lake still builds
+/// the library's `target_needs` outside them.
 fn dep_pkg_unscanned_reach_in_cone(
     dp: &crate::module_builder::PackageConfig,
-    cone: &DepConeFileMap,
+    cone_mods: &std::collections::BTreeSet<String>,
 ) -> Option<String> {
-    let mut cone_mods: Vec<&str> = cone.values().map(|(m, _)| m.as_str()).collect();
-    cone_mods.sort_unstable();
-    cone_mods.dedup();
     if cone_mods.is_empty() {
         return None;
     }
@@ -7501,8 +7504,33 @@ fn dep_pkg_unscanned_reach_in_cone(
         let reaches_unscanned = !exe.target_needs.is_empty()
             || exe.unread_field.is_some()
             || exe.unsupported.is_some();
-        if reaches_unscanned && cone_mods.iter().any(|m| *m == exe.root) {
+        if reaches_unscanned && cone_mods.contains(&exe.root) {
             return Some(format!("exe:{}", exe.name));
+        }
+    }
+    None
+}
+
+/// Why `pkg` can make Lake build more than any by-name target list shows, as the untracked-file
+/// exemption's Condition 3b reads it: an unsupported package config, a target with an unread
+/// field or an unsupported config, or a package-qualified `target_needs` entry (`@pkg/...`).
+/// `None` when every target's reach is spelled out by name.
+fn pkg_unscanned_reach(pkg: &crate::module_builder::PackageConfig) -> Option<String> {
+    if pkg.unsupported.is_some() {
+        return Some(format!("dep_unscanned_reach(pkg:{})", pkg.name));
+    }
+    for (t_name, needs, unread, unsupported) in pkg
+        .libs
+        .iter()
+        .map(|l| (l.name.as_str(), &l.target_needs, &l.unread_field, &l.unsupported))
+        .chain(
+            pkg.exes
+                .iter()
+                .map(|e| (e.name.as_str(), &e.target_needs, &e.unread_field, &e.unsupported)),
+        )
+    {
+        if unsupported.is_some() || unread.is_some() || needs.iter().any(|n| n.starts_with('@')) {
+            return Some(format!("dep_unscanned_reach({},{t_name})", pkg.name));
         }
     }
     None
@@ -7923,6 +7951,10 @@ fn compute_dep_import_cone(
     }
 
     let mut per_dep_maps: Vec<DepConeFileMap> = vec![BTreeMap::new(); dep_count];
+    // Every module name the walk matched in each dep, whatever its source's file type (the file
+    // maps above record regular-file sources only): what the unscanned-reach check below reads.
+    let mut per_dep_mods: Vec<std::collections::BTreeSet<String>> =
+        vec![std::collections::BTreeSet::new(); dep_count];
     // First dep-local fallback reason per dep (`None` = cone-scoped so far).
     let mut dep_err: Vec<Option<String>> = vec![None; dep_count];
     let mut queue: std::collections::VecDeque<(String, String)> = seed_imports.into_iter().collect();
@@ -7963,6 +7995,7 @@ fn compute_dep_import_cone(
                 continue;
             }
             matched_any_dep = true;
+            per_dep_mods[dp_idx].insert(mod_name.clone());
             let mut local_err: Option<String> = None;
             let mut imports_known = false;
             if has_olean {
@@ -8072,8 +8105,8 @@ fn compute_dep_import_cone(
     // A `needs` edge, an unread target field or an unsupported package config can make Lake
     // build targets no `import` header names, so once an in-cone target carries one, no cone
     // (of any dependency) can be proven complete: fail closed to a full scan everywhere.
-    for (dp, map) in cfg.dep_pkgs.iter().zip(per_dep_maps.iter()) {
-        if let Some(target) = dep_pkg_unscanned_reach_in_cone(dp, map) {
+    for (dp, mods) in cfg.dep_pkgs.iter().zip(per_dep_mods.iter()) {
+        if let Some(target) = dep_pkg_unscanned_reach_in_cone(dp, mods) {
             return DepImportCone::full_scan(
                 dep_count,
                 &format!("dep_target_needs_or_unread({},{target})", dp.name),
@@ -12128,27 +12161,19 @@ fn verify_untracked_lean_files_safely_base_excluded(
     }
 
     // Condition 3b: the name matching above can only bound what a build reaches when every
-    // dependency target's reach is spelled out by name. A package-qualified `target_needs` entry
+    // package target's reach is spelled out by name. A package-qualified `target_needs` entry
     // (`@pkg/...`, `@<root_pkg>/+Module:olean` included) names another package's target or module
-    // without matching any candidate name here, and an unread field or an unsupported config can
-    // make Lake build more than any list shows: no exemption is safe then.
-    for pkg in cur_cfg.dep_pkgs.iter() {
-        if pkg.unsupported.is_some() {
-            return Err(format!("dep_unscanned_reach(pkg:{})", pkg.name));
-        }
-        for (t_name, needs, unread) in pkg
-            .libs
-            .iter()
-            .map(|l| (l.name.as_str(), &l.target_needs, &l.unread_field))
-            .chain(
-                pkg.exes
-                    .iter()
-                    .map(|e| (e.name.as_str(), &e.target_needs, &e.unread_field)),
-            )
-        {
-            if unread.is_some() || needs.iter().any(|n| n.starts_with('@')) {
-                return Err(format!("dep_unscanned_reach({},{t_name})", pkg.name));
-            }
+    // without matching any candidate name here, and an unread field or an unsupported config —
+    // the package's or one target's — can make Lake build more than any list shows: no exemption
+    // is safe then. The root and base configs are walked too (Condition 3a compares their entries
+    // by exact name only, which a package-qualified key never matches), so the triggers mirror
+    // `dep_pkg_unscanned_reach_in_cone`'s.
+    for pkg in std::iter::once(&cur_cfg.root_pkg)
+        .chain(base_pkg_cfg.iter().copied())
+        .chain(cur_cfg.dep_pkgs.iter())
+    {
+        if let Some(reason) = pkg_unscanned_reach(pkg) {
+            return Err(reason);
         }
     }
 
@@ -30768,12 +30793,20 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
         )?;
         let run = || -> Result<()> {
-            let base_cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let mut base_cfg = crate::module_builder::resolve_project_config(&proj)?;
+            // A second, clean dependency over the same checkout: each mark below must fail EVERY
+            // cone closed, not only the carrying dependency's.
+            let mut second = base_cfg.dep_pkgs[0].clone();
+            second.name = "dep_pkg_b".to_string();
+            base_cfg.dep_pkgs.push(second);
 
             // The clean workspace is cone-scoped: each mark below is what flips it.
             let cone_clean =
                 compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
-            assert!(cone_clean.get(0).is_ok(), "clean dep must stay cone-scoped");
+            assert!(
+                cone_clean.get(0).is_ok() && cone_clean.get(1).is_ok(),
+                "clean deps must stay cone-scoped"
+            );
 
             // 1. Non-empty `target_needs` on the in-cone library -> full scan.
             let mut cfg_needs = base_cfg.clone();
@@ -30784,7 +30817,12 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 cone_needs.get(0).is_err(),
                 "`target_needs` on an in-cone lib must fail the cone closed"
             );
+            assert!(
+                cone_needs.get(1).is_err(),
+                "the clean sibling dependency's cone must fail closed too"
+            );
             assert_eq!(dep_cone_digest(cone_needs.get(0).ok()), "full_scan");
+            assert_eq!(dep_cone_digest(cone_needs.get(1).ok()), "full_scan");
 
             // 2. An unread field on the in-cone library -> full scan.
             let mut cfg_unread = base_cfg.clone();
@@ -30796,6 +30834,10 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 cone_unread.get(0).is_err(),
                 "an unread field on an in-cone lib must fail the cone closed"
             );
+            assert!(
+                cone_unread.get(1).is_err(),
+                "the clean sibling dependency's cone must fail closed too"
+            );
 
             // 3. A package config the reader could not take like Lake -> full scan.
             let mut cfg_unsup = base_cfg.clone();
@@ -30805,6 +30847,10 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             assert!(
                 cone_unsup.get(0).is_err(),
                 "an unsupported dep package config must fail the cone closed"
+            );
+            assert!(
+                cone_unsup.get(1).is_err(),
+                "the clean sibling dependency's cone must fail closed too"
             );
 
             // 4. The same marks on a lib owning no in-cone module keep the cone scoped.
@@ -30816,7 +30862,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             let cone_out =
                 compute_dep_import_cone(&cfg_out, RootImportSeedSource::WorktreeAt(&proj), None);
             assert!(
-                cone_out.get(0).is_ok(),
+                cone_out.get(0).is_ok() && cone_out.get(1).is_ok(),
                 "marks on a lib owning no in-cone module must keep the cone scoped"
             );
             Ok(())
@@ -30862,6 +30908,106 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             )
             .expect_err("untrusted mode must catch out-of-cone dep #eval");
             assert_eq!(err.first_offending_file, "DepPkg/UnusedEval.lean");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// A dependency module whose source is a symlink is matched into the cone but never into the
+    /// per-dep file map (which records regular-file sources only), so the unscanned-reach check
+    /// must read the matched module names: `target_needs` on the library owning that module still
+    /// fails EVERY cone closed, not only the carrying dependency's own (which its `dep_err`
+    /// already fails).
+    #[cfg(unix)]
+    #[test]
+    fn test_v3_symlinked_in_cone_source_still_fails_every_cone_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, dep_dir, _base_sha) = setup_v3_cone_dep_workspace(
+            "v3_symlink_src",
+            &[("DepPkg/Used.lean", "def usedVal : Nat := 1\n")],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            fs::rename(
+                dep_dir.join("DepPkg/Used.lean"),
+                dep_dir.join("DepPkg/UsedSrc.real"),
+            )?;
+            std::os::unix::fs::symlink("UsedSrc.real", dep_dir.join("DepPkg/Used.lean"))?;
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let mut second = cfg.dep_pkgs[0].clone();
+            second.name = "dep_pkg_b".to_string();
+            cfg.dep_pkgs.push(second);
+            cfg.dep_pkgs[0].libs[0].target_needs = vec!["someTarget".to_string()];
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(cone.get(0).is_err());
+            // The sibling must fail on the GLOBAL unscanned-reach scan, not on a symlink error of
+            // its own.
+            let err = cone.get(1).expect_err("the sibling cone must fail closed too");
+            assert!(err.contains("dep_target_needs_or_unread"), "{err}");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Condition 3b of the untracked-file exemption mirrors the cone check's triggers on every
+    /// package: an unsupported package config, a target-level unsupported config or unread field,
+    /// and a package-qualified `target_needs` entry each reject the exemption with a
+    /// `dep_unscanned_reach` reason, and a clean package (the root included) passes.
+    #[test]
+    fn test_untracked_exemption_rejects_unscanned_reach_configs() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, _base_sha) = setup_v3_cone_dep_workspace(
+            "v3_3b_unscanned",
+            &[("DepPkg/Used.lean", "def usedVal : Nat := 1\n")],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            assert_eq!(pkg_unscanned_reach(&cfg.root_pkg), None);
+            assert_eq!(pkg_unscanned_reach(&cfg.dep_pkgs[0]), None);
+            let dep = &cfg.dep_pkgs[0];
+            let expect = |t_name: &str| Some(format!("dep_unscanned_reach({},{t_name})", dep.name));
+
+            let mut qualified = dep.clone();
+            qualified.libs[0].target_needs =
+                vec!["@dep_pkg_b/+DepPkg.SideEffect:olean".to_string()];
+            assert_eq!(pkg_unscanned_reach(&qualified), expect(&qualified.libs[0].name));
+
+            let mut unsupported_pkg = dep.clone();
+            unsupported_pkg.unsupported = Some("Unsupported package field".to_string());
+            assert_eq!(
+                pkg_unscanned_reach(&unsupported_pkg),
+                Some(format!("dep_unscanned_reach(pkg:{})", dep.name))
+            );
+
+            let mut unsupported_target = dep.clone();
+            unsupported_target.libs[0].unsupported =
+                Some("Duplicate Lake executable root `Main`".to_string());
+            assert_eq!(
+                pkg_unscanned_reach(&unsupported_target),
+                expect(&unsupported_target.libs[0].name)
+            );
+
+            let mut unread = dep.clone();
+            unread.libs[0].unread_field =
+                Some("Unsupported lean_lib field `extraDepTargets`".to_string());
+            assert_eq!(pkg_unscanned_reach(&unread), expect(&unread.libs[0].name));
+
+            // A same-package entry carrying no mark (the parser never produces one: it marks the
+            // needing target unsupported) is Condition 3a's by-name territory; 3b keys on the
+            // recorded marks and the `@` prefix.
+            let mut sibling = dep.clone();
+            sibling.libs[0].target_needs = vec!["someTarget".to_string()];
+            sibling.libs[0].unsupported = None;
+            assert_eq!(pkg_unscanned_reach(&sibling), None);
             Ok(())
         };
         let res = run();
