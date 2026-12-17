@@ -5149,6 +5149,9 @@ fn compute_module_priorities(
     let names: Vec<_> = dag.nodes.keys().collect();
     let ids: HashMap<_, _> = names.iter().enumerate().map(|(id, name)| (*name, id)).collect();
     let mut nodes = Vec::with_capacity(names.len());
+    // EXP-A03: unit weights approximate remaining compiler launches instead of
+    // source bytes on a cold store. Keep measured weights and schedule admission.
+    let cold_depth = std::env::var("TURBO_LEAN_COLD_DEPTH").as_deref() == Ok("1");
     for (mod_name, node) in &dag.nodes {
         let mut cached_dur: Option<u64> = None;
         if !tainted_elab_host_effect_mods.contains(mod_name) {
@@ -5173,6 +5176,9 @@ fn compute_module_priorities(
             }
         }
         let weight = cached_dur.unwrap_or_else(|| {
+            if cold_depth {
+                return 1;
+            }
             fs::metadata(&node.src_path)
                 .map(|m| m.len().max(1))
                 .unwrap_or(1)

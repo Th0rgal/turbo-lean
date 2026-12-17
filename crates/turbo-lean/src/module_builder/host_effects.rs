@@ -3944,7 +3944,14 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(8);
-        let min_chunk = if coalesce_cold_audits(is_untrusted) { 16 } else { 8 };
+        // EXP-A03: amortize policy import only within already dispatched work.
+        // This branch excludes untrusted mode and explicit audit batch settings.
+        let min_chunk = match std::env::var("TURBO_LEAN_POLICY_CHUNK").as_deref() {
+            Ok("16") => 16,
+            Ok("32") => 32,
+            _ if coalesce_cold_audits(is_untrusted) => 16,
+            _ => 8,
+        };
         let parallelism = worker_budget
             .min(jobs_cap)
             .min(audit.len().div_ceil(min_chunk))
