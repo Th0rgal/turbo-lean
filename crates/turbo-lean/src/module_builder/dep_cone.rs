@@ -1129,7 +1129,7 @@ pub(crate) fn install_dep_cones(
     Ok(report)
 }
 
-fn store_csimp_observation_bytes(
+pub(crate) fn store_csimp_observation_bytes(
     store: &mut TurboStore,
     toolchain: &str,
     olean_digest: &str,
@@ -1151,12 +1151,22 @@ fn store_csimp_observation_bytes(
         "thm:csimp_posture".to_string(),
         bytes.len() as u64,
     )];
-    if let SingleflightOutcome::Leader(lease) =
+    if let SingleflightOutcome::Leader(mut lease) =
         store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
     {
-        let entries = store.batch_store_immutable_blobs(&items, trust_domain, 0)?;
+        let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+        let ingest = (trust_domain == "trusted")
+            .then(|| store.native_ingest_guard())
+            .transpose()?;
+        let entries = store.stage_blob_batch(
+            &items,
+            trust_domain,
+            0,
+            ingest.as_ref().map(|g| (g, &mut lease)),
+        )?;
         if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
             store.remove_singleflight_done(&lease.action_key);
+            drop(lease);
             return Err(e);
         }
     }

@@ -2399,11 +2399,14 @@ pub(crate) fn store_compiled_module_csimp_observation(
         "thm:csimp_posture".to_string(),
         sz,
     )];
-    if let crate::db::SingleflightOutcome::Leader(lease) =
+    if let crate::db::SingleflightOutcome::Leader(mut lease) =
         store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
     {
         let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-        let entries = store.batch_store_immutable_blobs(&items, trust_domain, 0)?;
+        let ingest = (trust_domain == "trusted")
+            .then(|| store.native_ingest_guard())
+            .transpose()?;
+        let entries = store.stage_blob_batch(&items, trust_domain, 0, ingest.as_ref().map(|g| (g, &mut lease)))?;
         if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
             store.remove_singleflight_done(&lease.action_key);
             drop(lease);

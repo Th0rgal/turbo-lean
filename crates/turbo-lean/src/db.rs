@@ -389,7 +389,17 @@ fn try_acquire_cas_gc_guard(store_root: &Path) -> Result<Option<CasExclusiveGcGu
     }
 }
 
+// Ephemeral staging snapshot required for checked native unit/csimp publication.
+// A freshly produced pin-zero unit is valid, but cannot justify borrowing.
+#[derive(Default)]
+struct UnitStage {
+    pin: i64,
+    inodes: std::collections::HashMap<String, u64>,
+    borrowed: std::collections::HashSet<String>,
+}
+
 pub struct SingleflightLease {
+    unit_stage: Option<UnitStage>,
     pub action_key: String,
     pub toolchain: String,
     pub kind: String,
@@ -2209,12 +2219,131 @@ impl TurboStore {
         }
 
         Ok(SingleflightOutcome::Leader(SingleflightLease {
+            unit_stage: None,
             action_key: action_key.to_string(),
             toolchain: toolchain.to_string(),
             kind: kind.to_string(),
             fencing_token: 0,
             lock_file,
         }))
+    }
+
+    // Publication acquires this after the action lease and GC guard. Never acquire
+    // another action lease while holding this lock. Contention must not
+    // send a competing writer down the unconditional replace path.
+    pub(crate) fn native_ingest_guard(&self) -> Result<File> {
+        let dir = open_dir_fd(&self.root.join("blobs"), true)?;
+        let start = std::time::Instant::now();
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return Ok(dir),
+                Err(fs::TryLockError::WouldBlock) => {
+                    anyhow::ensure!(start.elapsed().as_secs() < 2, "native CAS ingest busy");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
+    // Only borrow a completed output as a content reference. No new seal,
+    // registration or hardlink. The caller supplies independently read bytes.
+    pub(crate) fn reference_native_blob(
+        &self, hash: &str, kind: &str, rel: &str, bytes: &[u8],
+        batch_dirs: Option<&mut std::collections::BTreeSet<PathBuf>>,
+    ) -> Result<bool> {
+        anyhow::ensure!(blake3::hash(bytes).to_hex().as_str() == hash, "Local digest mismatch");
+        Ok(matches!(
+            self.reference_checked_native_blob(hash, kind, rel, bytes.len() as u64, batch_dirs)?,
+            NativePeer::Eligible
+        ))
+    }
+
+    fn reference_checked_native_blob(
+        &self, hash: &str, kind: &str, rel: &str, size: u64,
+        batch_dirs: Option<&mut std::collections::BTreeSet<PathBuf>>,
+    ) -> Result<NativePeer> {
+        let observed = self.inspect_native_peer(hash, kind, rel, size)?;
+        let NativePeer::Eligible = observed else {
+            return Ok(observed);
+        };
+        let dest = self.blob_path(hash);
+        let parent = dest.parent().expect("blob shard");
+        if let Some(dirs) = batch_dirs {
+            dirs.insert(parent.to_owned());
+            dirs.extend(ensure_dir_tracking(parent, &self.root)?);
+        } else {
+            sync_dir(parent)?;
+            for dir in ensure_dir_tracking(parent, &self.root)? {
+                sync_dir(&dir)?;
+            }
+        }
+        Ok(NativePeer::Eligible)
+    }
+
+    fn inspect_native_peer(
+        &self, hash: &str, kind: &str, rel: &str, size: u64,
+    ) -> Result<NativePeer> {
+        // The schema stores kind per digest, not per output. A conflicting
+        // kind would be read back incorrectly even after a physical rewrite.
+        let prior_kind: Option<String> = self.conn.query_row(
+            "SELECT kind FROM blobs WHERE blob_hash=?1", [hash], |r| r.get(0),
+        ).optional()?;
+        anyhow::ensure!(
+            prior_kind.as_deref().is_none_or(|k| k == kind),
+            "Ambiguous native CAS kind for {hash}"
+        );
+        let dest = self.blob_path(hash);
+        let (mut peer, meta) = match open_regular_nofollow(&dest) {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(NativePeer::Missing),
+            Err(e) => return Err(e.into()),
+        };
+        // Failure to qualify for borrowing is not a failure to produce.
+        // Never derive ownership, a new pin or audit authority from this FD.
+        if meta.mode() & 0o7777 != 0o444 || meta.len() != size {
+            return Ok(NativePeer::LocalCopy);
+        }
+        let registered: bool = self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM blobs b JOIN action_outputs o USING(blob_hash)
+                JOIN actions a USING(action_key)
+                WHERE b.blob_hash=?1 AND b.inode=?2 AND b.size_bytes=?3
+                  AND b.trust_domain='trusted' AND b.kind=?5
+                  AND a.status='completed' AND a.trust_domain='trusted'
+                  AND (
+                    (substr(?4,1,4)<>'thm:' AND substr(o.rel_path,1,4)<>'thm:'
+                       AND b.pin_level >= 1 AND (a.kind='module_unit' OR
+                         (a.kind='module_full' AND EXISTS (
+                            SELECT 1 FROM attestations t WHERE t.action_key=a.action_key
+                            AND t.checker_name='turbo-lean-ci-gate'))))
+                    OR (o.rel_path=?4 AND ?4='thm:trace_log' AND ?5='trace_log'
+                        AND a.kind='module_unit' AND b.pin_level >= 1)
+                    OR (o.rel_path=?4 AND ?4='thm:csimp_posture' AND ?5='csimp_posture'
+                        AND b.pin_level >= 0 AND a.kind IN ('csimp_obs','module_unit'))
+                  )
+            )",
+            params![hash, meta.ino() as i64, size, rel, kind],
+            |r| r.get(0),
+        )?;
+        if !registered {
+            return Ok(NativePeer::LocalCopy);
+        }
+        let mut digest = blake3::Hasher::new();
+        let length = std::io::copy(&mut peer, &mut digest)?;
+        anyhow::ensure!(length == meta.len(), "Native peer size changed");
+        if digest.finalize().to_hex().as_str() != hash {
+            return Ok(NativePeer::LocalCopy);
+        }
+        durability_barrier(&peer)?;
+        let current = fs::symlink_metadata(&dest)?;
+        anyhow::ensure!(
+            current.is_file() && current.mode() == meta.mode()
+                && (current.dev(), current.ino()) == (meta.dev(), meta.ino())
+                && (current.ctime(), current.ctime_nsec()) == (meta.ctime(), meta.ctime_nsec()),
+            "CAS output changed during reference verification: {hash}"
+        );
+        Ok(NativePeer::Eligible)
     }
 
     fn ensure_immutable_blob_on_disk(&self, hash: &str, bytes: &[u8]) -> Result<(i64, i64)> {
@@ -2267,6 +2396,16 @@ impl TurboStore {
         trust_domain: &str,
         pin_level: i64,
     ) -> Result<Vec<BlobEntry>> {
+        self.stage_blob_batch(items, trust_domain, pin_level, None)
+    }
+
+    pub(crate) fn stage_blob_batch(
+        &mut self,
+        items: &[(String, Vec<u8>, String, String, u64)],
+        trust_domain: &str,
+        pin_level: i64,
+        ingest: Option<(&File, &mut SingleflightLease)>,
+    ) -> Result<Vec<BlobEntry>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -2276,16 +2415,39 @@ impl TurboStore {
         let mut seen_blobs: std::collections::HashMap<String, (i64, i64, String)> =
             std::collections::HashMap::with_capacity(items.len());
 
+        let mut borrowed = std::collections::HashSet::new();
+        let mut kinds = std::collections::HashMap::new();
         for (pre_hash, bytes, kind, rel_path, size_bytes) in items {
             let hash = if pre_hash.is_empty() {
                 blake3::hash(bytes).to_hex().to_string()
             } else {
                 pre_hash.clone()
             };
-            if !seen_blobs.contains_key(&hash) {
-                let dest = self.blob_path(&hash);
-                let (ino, sz) = ensure_blob_file(&self.root, &dest, &hash, bytes, false)?;
-                seen_blobs.insert(hash.clone(), (ino, sz, kind.clone()));
+            let guarded = ingest.is_some() && trust_domain == "trusted";
+            if guarded {
+                anyhow::ensure!(
+                    !rel_path.starts_with("thm:")
+                        || (rel_path == "thm:csimp_posture" && kind == "csimp_posture")
+                        || (rel_path == "thm:trace_log" && kind == "trace_log"),
+                    "Unsupported native metadata kind"
+                );
+                anyhow::ensure!(
+                    *size_bytes == bytes.len() as u64
+                        && blake3::hash(bytes).to_hex().as_str() == hash,
+                    "Native batch payload mismatch"
+                );
+                if let Some(first) = kinds.insert(hash.clone(), kind.as_str()) {
+                    anyhow::ensure!(first == kind.as_str(), "Ambiguous native batch kind");
+                }
+            }
+            if !seen_blobs.contains_key(&hash) && !borrowed.contains(&hash) {
+                if guarded && self.reference_native_blob(&hash, kind, rel_path, bytes, None)? {
+                    borrowed.insert(hash.clone());
+                } else {
+                    let dest = self.blob_path(&hash);
+                    let (ino, sz) = ensure_blob_file(&self.root, &dest, &hash, bytes, false)?;
+                    seen_blobs.insert(hash.clone(), (ino, sz, kind.clone()));
+                }
             }
             let actual_size = if *size_bytes > 0 {
                 *size_bytes
@@ -2301,11 +2463,40 @@ impl TurboStore {
         }
 
         let tx = write_tx(&self.conn)?;
+        let mut stage = UnitStage { pin: pin_level, ..Default::default() };
+        let guarded = ingest.is_some() && trust_domain == "trusted";
+        let _shards = if guarded {
+            let locks = self.lock_unit_shards(&entries)?;
+            for out in &entries {
+                let hash = &out.blob_hash;
+                if borrowed.contains(hash) {
+                    self.require_unit_peer(out)?;
+                }
+                let (_, meta) = open_regular_nofollow(&self.blob_path(hash))?;
+                if let Some((ino, _, _)) = seen_blobs.get(hash) {
+                    anyhow::ensure!(*ino == meta.ino() as i64, "Unit staging inode changed");
+                }
+                stage.inodes.insert(hash.clone(), meta.ino());
+            }
+            locks
+        } else {
+            Vec::new()
+        };
+        for hash in &borrowed {
+            let count = tx.execute(
+                "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
+                 WHERE blob_hash=?3 AND trust_domain='trusted'",
+                params![pin_level, now, hash],
+            )?;
+            anyhow::ensure!(count == 1, "CAS reference disappeared");
+        }
         {
             let mut ins_blob = tx.prepare_cached(
                 "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
                  ON CONFLICT(blob_hash) DO UPDATE SET
+                    inode = CASE WHEN excluded.trust_domain = 'trusted'
+                                 THEN excluded.inode ELSE blobs.inode END,
                     last_accessed = excluded.last_accessed,
                     size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
                     pin_level = MAX(blobs.pin_level, excluded.pin_level),
@@ -2324,6 +2515,19 @@ impl TurboStore {
             }
         }
         tx.commit()?;
+        drop(_shards);
+        if let Some((_, lease)) = ingest {
+            stage.borrowed = borrowed;
+            lease.unit_stage = Some(stage);
+        }
+        #[cfg(test)]
+        if guarded {
+            AFTER_UNIT_STAGE.with(|hook| {
+                if let Some(run) = hook.take() {
+                    run();
+                }
+            });
+        }
 
         entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         Ok(entries)
@@ -2837,6 +3041,55 @@ impl TurboStore {
         let _ = fs::remove_file(&done_path);
     }
 
+    // One descriptor per distinct shard. Try-only after BEGIN IMMEDIATE,
+    // with no upgrade from the shared replacement side.
+    fn lock_unit_shards(&self, outputs: &[BlobEntry]) -> Result<Vec<File>> {
+        let mut dirs = std::collections::BTreeSet::new();
+        for out in outputs {
+            let path = self.blob_path(&out.blob_hash);
+            dirs.insert(path.parent().context("Invalid unit digest")?.to_owned());
+        }
+        dirs.into_iter().map(|dir| {
+            let fd = open_dir_fd(&dir, true)?;
+            fd.try_lock().context("Unit CAS shard busy")?;
+            Ok(fd)
+        }).collect()
+    }
+
+    fn require_unit_peer(&self, out: &BlobEntry) -> Result<()> {
+        anyhow::ensure!(matches!(
+            self.inspect_native_peer(&out.blob_hash, &out.kind, &out.rel_path, out.size_bytes)?,
+            NativePeer::Eligible
+        ), "Unit reference lost eligibility");
+        Ok(())
+    }
+
+    fn check_unit_output(&self, out: &BlobEntry, stage: &UnitStage) -> Result<()> {
+        let hash = &out.blob_hash;
+        let path = self.blob_path(hash);
+        let (file, meta) = open_regular_nofollow(&path)?;
+        anyhow::ensure!(
+            stage.inodes.get(hash) == Some(&meta.ino()),
+            "Unit staged inode changed"
+        );
+        let pin = stage.pin.max(0);
+        if stage.borrowed.contains(hash) {
+            self.require_unit_peer(out)?;
+        }
+        let registered: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_hash=?1 AND inode=?2
+             AND kind=?3 AND size_bytes=?4 AND trust_domain='trusted' AND pin_level>=?5)",
+            params![hash, meta.ino() as i64, out.kind, out.size_bytes, pin], |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            registered
+                && meta.mode() & 0o7777 == 0o444
+                && verify_open_cas_blob(file, hash, out.size_bytes)?,
+            "Unit CAS registration changed"
+        );
+        Ok(())
+    }
+
     /// Fence-checked publication of all outputs for an action.
     pub fn publish_action(
         &mut self,
@@ -2848,6 +3101,14 @@ impl TurboStore {
         trust_domain: &str,
     ) -> Result<String> {
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
+        let checked = trust_domain == "trusted"
+            && matches!(lease.kind.as_str(), "module_unit" | "csimp_obs");
+        let stage = if checked {
+            ensure_checked_integrity_pragmas(&self.conn)?;
+            Some(lease.unit_stage.as_ref().context("Unit stage missing")?)
+        } else {
+            None
+        };
         for o in outputs {
             if !matches!(
                 probe_blob_digest(&self.blob_path(&o.blob_hash), &o.blob_hash, o.size_bytes),
@@ -2872,10 +3133,17 @@ impl TurboStore {
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
+        let _pragma_guard = (!checked).then(|| lower_bulk_integrity_pragmas(&self.conn));
         let tx = write_tx(&self.conn)?;
+        let shards = if let Some(stage) = stage {
+            let locks = self.lock_unit_shards(outputs)?;
+            for out in outputs {
+                self.check_unit_output(out, stage)?;
+            }
+            locks
+        } else {
+            Vec::new()
+        };
         tx.execute(
             "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
             [],
@@ -2939,10 +3207,17 @@ impl TurboStore {
             )?;
         }
 
+        #[cfg(test)]
+        if checked {
+            BEFORE_UNIT_COMMIT.with(|hook| {
+                if let Some(run) = hook.take() {
+                    run();
+                }
+            });
+        }
         let commit_res = tx.commit();
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+        drop(shards);
+        drop(_pragma_guard);
         let _ = fs::remove_file(
             self.root
                 .join("locks")
@@ -3625,9 +3900,16 @@ impl TurboStore {
         let wt_id = blake3::hash(root_str.as_bytes()).to_hex().to_string();
         let now = now_unix();
 
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
+        let checked = trust_domain == "trusted" && attestation.is_some();
+        // Keep the connection's integrity settings through every checked exit,
+        // including refusal and rollback, and restore lowered settings on all
+        // unchecked exits before returning to the caller.
+        let _pragma_guard = if checked {
+            ensure_checked_integrity_pragmas(&self.conn)?;
+            None
+        } else {
+            Some(lower_bulk_integrity_pragmas(&self.conn))
+        };
         let tx = write_tx(&self.conn)?;
 
         tx.execute(
@@ -3756,9 +4038,7 @@ impl TurboStore {
         }
 
         let commit_res = tx.commit();
-        let _ = self
-            .conn
-            .execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
+        drop(_pragma_guard);
         let _ = fs::remove_file(
             self.root
                 .join("locks")
@@ -3878,13 +4158,19 @@ impl TurboStore {
             } else { None };
             let dst_dev = parent_open.as_ref().and_then(|(d, _)| d.metadata().ok()).map(|m| m.dev())
                 .unwrap_or(pinned.dev());
-            let same_fs = safe && src_meta.as_ref().is_some_and(|sm|
-                dst_dev == sm.dev() && sm.mode() & 0o777 == 0o444);
+            // A read-only blob from another process is not ours to hardlink.
+            // Replacing it to claim ownership races concurrent installers of the
+            // same digest. Plan a verified copy unless we already pin this inode.
+            let hardlink_ok = safe && src_meta.as_ref().is_some_and(|sm| {
+                dst_dev == sm.dev()
+                    && sm.mode() & 0o777 == 0o444
+                    && is_exclusively_created_immutable_cas_inode(sm, &out.blob_hash)
+            });
             reqs.push(ArtifactReq {
                 dest: out.rel_path.clone(), expected_digest: out.blob_hash.clone(), required: true,
                 expected_size: out.size_bytes,
-                require_detached: !safe || dst_in_lake_build,
-                same_fs_hardlink_ok: same_fs,
+                require_detached: !safe || dst_in_lake_build || is_mutable_sidecar_dest(&dst, is_exe_bin),
+                same_fs_hardlink_ok: hardlink_ok,
             });
             if !safe { continue; }
             if let Some(Ok((mut dst_f, dm))) = parent_open.as_ref().map(|(d, leaf)| open_regular_at_nofollow(d.as_raw_fd(), leaf)) {
@@ -3940,8 +4226,9 @@ impl TurboStore {
             }
             let &(out, ref dst, is_exe_bin, dst_in_lake_build) = out_by_dest
                 .get(op.dest.as_str()).ok_or_else(|| anyhow::anyhow!("Validated op `{}` missing", op.dest))?;
-            let src = self.ensure_blob_uncompressed_with_promote(
-                &op.source_digest, op.mode == MaterializeMode::Hardlink)?;
+            // Recover packed or compressed content, but never replace a raw
+            // blob for this plan. A hardlink still requires staged ownership.
+            let src = self.ensure_blob_uncompressed_with_promote(&op.source_digest, false)?;
             jobs.push((op, out, dst, is_exe_bin, dst_in_lake_build, src));
         }
         // Parallel pass (#793): the CAS blobs are ready, so verify skips and install blobs on
@@ -4092,11 +4379,12 @@ impl TurboStore {
         let mut magic = [0u8; 4];
         if f.read_exact(&mut magic).is_ok() && &magic == b"TLZ1" {
             let _pub_guard = acquire_cas_publication_guard(&self.root)?;
-            // Read the inode we sniffed (not the path again): a racing promotion swaps the path.
-            let opened_ino = f.metadata()?.ino();
+            // Read and pin the inode we sniffed until any self-heal unlink completes so its
+            // inode number cannot be recycled underneath the identity recheck.
+            let opened_meta = f.metadata()?;
+            let (opened_dev, opened_ino) = (opened_meta.dev(), opened_meta.ino());
             let mut compressed = magic.to_vec();
             f.read_to_end(&mut compressed)?;
-            drop(f);
             if blake3::hash(&compressed).to_hex().as_str() == blob_hash {
                 return Ok(src);
             }
@@ -4104,14 +4392,25 @@ impl TurboStore {
                 .filter(|b| blake3::hash(b).to_hex().as_str() == blob_hash)
             else {
                 // A truncated or corrupt cold body passes the header-only probe; drop it so it
-                // self-heals, unless a concurrent promotion already replaced it.
-                if fs::symlink_metadata(&src).is_ok_and(|m| m.is_file() && m.ino() == opened_ino) {
-                    #[cfg(unix)]
-                    unseal_cas_inode_at_path(&src);
-                    let _ = fs::remove_file(&src);
+                // self-heals when no shard/root LOCK_EX commit is active and no concurrent
+                // promotion has replaced it.
+                match cas_swap_locks(&src) {
+                    Ok(_locks) => {
+                        if fs::symlink_metadata(&src).is_ok_and(|m| {
+                            m.is_file() && m.dev() == opened_dev && m.ino() == opened_ino
+                        }) {
+                            #[cfg(unix)]
+                            unseal_cas_inode(opened_dev, opened_ino);
+                            let _ = fs::remove_file(&src);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
                 }
+                drop(f);
                 anyhow::bail!("Failed to decompress or verify TLZ1 blob {}", blob_hash);
             };
+            drop(f);
             #[cfg(unix)]
             let old_key = fs::symlink_metadata(&src)
                 .ok()
@@ -5628,6 +5927,97 @@ fn open_unique_staging_file(dir: &Path, stem: &str, mode: u32) -> std::io::Resul
     Ok((file, dir.join(name.to_string_lossy().as_ref())))
 }
 
+struct RestoreIntegrityPragmas<'a> {
+    conn: &'a Connection,
+    sync: i64,
+}
+
+impl Drop for RestoreIntegrityPragmas<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.execute_batch(&format!(
+            "PRAGMA synchronous = {}; PRAGMA foreign_keys = ON;",
+            self.sync.max(1)
+        ));
+    }
+}
+
+fn lower_bulk_integrity_pragmas(conn: &Connection) -> RestoreIntegrityPragmas<'_> {
+    let sync: i64 = conn
+        .query_row("PRAGMA synchronous", [], |r| r.get(0))
+        .unwrap_or(1);
+    let guard = RestoreIntegrityPragmas { conn, sync };
+    let _ = conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
+    guard
+}
+
+fn ensure_checked_integrity_pragmas(conn: &Connection) -> Result<()> {
+    let mut fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+    let mut sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+    if fk != 1 || sync < 1 {
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = ON; PRAGMA synchronous = {};",
+            sync.max(1)
+        ))?;
+        fk = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        sync = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+    }
+    anyhow::ensure!(
+        fk == 1 && sync >= 1,
+        "Checked publication requires foreign_keys=1 and synchronous>=1"
+    );
+    Ok(())
+}
+
+fn verify_open_cas_blob(mut file: File, hash: &str, expected_len: u64) -> Result<bool> {
+    let mut buf = Vec::with_capacity(expected_len.min(64 * 1024 * 1024) as usize);
+    file.read_to_end(&mut buf)?;
+    if buf.len() as u64 == expected_len && blake3::hash(&buf).to_hex().as_str() == hash {
+        return Ok(true);
+    }
+    if buf.len() >= 12
+        && &buf[..4] == b"TLZ1"
+        && u64::from_le_bytes(buf[4..12].try_into().unwrap()) == expected_len
+        && decompress_tlz1(&buf).is_some_and(|raw| blake3::hash(&raw).to_hex().as_str() == hash)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_UNIT_STAGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_UNIT_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+// Canonical CAS destinations are <root>/blobs/<prefix>/<digest>. The
+// publication helpers also serve unrelated paths. Only CAS swaps participate.
+// Take a shared, nonblocking lock just across rename, never across SQL or
+// ingest acquisition. A create-only link cannot evict an existing reference.
+fn cas_swap_locks(dst: &Path) -> std::io::Result<Option<(File, File)>> {
+    let blobs = dst.parent().and_then(Path::parent);
+    if let Some(dir) = blobs.filter(|p| p.ends_with("blobs")) {
+        let root = open_dir_fd(&dir.join(".."), false)?;
+        root.try_lock_shared()?;
+        let shard = open_dir_fd(dst.parent().expect("blob shard"), true)?;
+        shard.try_lock_shared()?;
+        Ok(Some((root, shard)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn rename_cas_output(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let _locks = cas_swap_locks(dst)?;
+    fs::rename(src, dst)
+}
+
+enum NativePeer {
+    Missing,
+    Eligible,
+    LocalCopy,
+}
+
 /// Stage into a unique temporary file `<stage_dir>/<stem>.<pid>.<seq>.<nanos>.tmp`, populate it via
 /// `populate`, optionally stamp immutable CAS ownership + `chmod 0o444`, `fsync` its bytes, run
 /// `publish` to install `dest` (`rename` or `link` + race resolution), `fsync` `dest`'s parent plus
@@ -5941,6 +6331,7 @@ fn verify_cas_source_or_evict_torn(src: &Path, expected_hash: &str, expected_len
         }
     }
     // Keep the descriptor pinned until unlink so the inode number cannot be reused.
+    let _locks = cas_swap_locks(src)?;
     let (dev, ino) = (meta.dev(), meta.ino());
     if fs::symlink_metadata(src).is_ok_and(|m| m.is_file() && m.dev() == dev && m.ino() == ino) {
         unseal_cas_inode(dev, ino);
@@ -6304,7 +6695,7 @@ pub(crate) fn publish_verified_durable_blob(
                 }
                 let ino = meta.ino() as i64;
                 drop(f);
-                fs::rename(&staged_link, dest)?;
+                rename_cas_output(&staged_link, dest)?;
                 sync_published(dest, created)?;
                 Ok(ino)
             })();
@@ -6408,7 +6799,7 @@ pub(crate) fn publish_verified_durable_blob(
                 hook(src, dst);
             }
             let ino = f.metadata()?.ino() as i64;
-            fs::rename(staging, dst)?;
+            rename_cas_output(staging, dst)?;
             Ok(ino)
         },
     )
@@ -6683,7 +7074,7 @@ pub(crate) fn write_blob_bytes_checked(
         |f, staging_path, dst| {
             let staged_ino = f.metadata()?.ino() as i64;
             if replace {
-                fs::rename(staging_path, dst)?;
+                rename_cas_output(staging_path, dst)?;
                 return Ok(staged_ino);
             }
             match link_regular_nofollow(staging_path, dst) {
@@ -6716,7 +7107,7 @@ pub(crate) fn write_blob_bytes_checked(
                             }
                         }
                     }
-                    fs::rename(staging_path, dst)?;
+                    rename_cas_output(staging_path, dst)?;
                     Ok(staged_ino)
                 }
                 Err(e) => Err(e),
