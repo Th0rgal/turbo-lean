@@ -3988,6 +3988,18 @@ pub(crate) fn check_lake_root(canon_dir: &Path, target: &Path) -> PathBuf {
 /// Ownership preflight for `check`, before any import refresh, purge, elaboration, `.olean`
 /// write or CAS commit: every module of every package inside `project` (library globs,
 /// executables and dependencies included) may be refreshed or rechecked as a dependent.
+/// `file` with its module name when a root library or executable owns it (Lake builds no other
+/// project `.lean` file): a stray `test/*.lean` in no target (verity's `test/ByteExternalCall`,
+/// #813) is not a module.
+/// The name is read relative to each library's and executable's source directory.
+pub(super) fn owned_root_module(cfg: &crate::module_builder::ProjectConfig, file: PathBuf) -> Option<(PathBuf, String)> {
+    let pkg = &cfg.root_pkg;
+    let src_dirs = std::iter::once(pkg.pkg_src_dir()).chain(pkg.libs.iter().map(|l| pkg.lib_src_dir(l))).chain(pkg.exes.iter().map(|e| pkg.exe_src_dir(e)));
+    let m = src_dirs.filter_map(|d| file.strip_prefix(&d).ok().map(|r| crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy())))
+        .find(|m| crate::module_builder::resolve_module_in_package(pkg, true, m).is_some_and(|spec| spec.src_path == file))?;
+    Some((file, m))
+}
+
 pub(crate) fn validate_check_layout(project: &Path) -> Result<()> {
     // Ownership is declared by a package config; a bare manifest declares no outputs.
     if crate::module_builder::package_config_path(project, None)?.is_none() {
@@ -4388,14 +4400,22 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 lib_seeds.sort();
                 lib_seeds.dedup();
 
+                // A partly excluded library contributes only its in-scope modules (H-B8).
+                let partly_excluded: std::collections::BTreeMap<&str, Vec<String>> = cfg
+                    .root_pkg
+                    .libs
+                    .iter()
+                    .filter(|l| keep_root_lib(l))
+                    .filter_map(|l| crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, l, &root_base).map(|s| (l.name.as_str(), s)))
+                    .collect();
                 let mut dag_seeds: Vec<String> = cfg
                     .root_pkg
                     .libs
                     .iter()
                     .filter(|l| keep_root_lib(l))
-                    .map(|l| format!("@{}/{}", root_base, l.name))
+                    .flat_map(|l| partly_excluded.get(l.name.as_str()).cloned().unwrap_or_else(|| vec![format!("@{}/{}", root_base, l.name)]))
                     .collect();
-                dag_seeds.extend(input_libs.iter().cloned());
+                dag_seeds.extend(input_libs.iter().filter(|l| !partly_excluded.contains_key(l.as_str())).cloned());
                 dag_seeds.extend(
                     cfg.root_pkg
                         .exes
@@ -4416,9 +4436,11 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 let mut bypass_lake_cache = false;
                 let closure_files: Vec<PathBuf>;
                 let closure_mods: Vec<String>;
-                if let Ok(dag) =
-                    crate::module_builder::build_module_dag_with_trust(&cfg, &dag_seeds, false)
-                {
+                let dag_result = crate::module_builder::build_module_dag_with_trust(&cfg, &dag_seeds, false);
+                if let Err(e) = &dag_result {
+                    eprintln!("[turbo-lean] Lake file inputs changed: module DAG unavailable ({e:#}); re-checking every module a library or executable owns");
+                }
+                if let Ok(dag) = dag_result {
                     let mut closure: std::collections::BTreeSet<String> = dag
                         .nodes
                         .iter()
@@ -4617,7 +4639,10 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                             ordered_targets.push(t);
                         }
                     }
-                    closure_files = collect_project_lean_files(&dir, false, None)
+                    // Only modules a root library or executable owns (Lake builds nothing else): a
+                    // stray `test/*.lean` in no target (verity's `test/ByteExternalCall`, #813) is
+                    // not a module, so it is neither replayed nor refreshed.
+                    (closure_files, closure_mods) = collect_project_lean_files(&dir, false, None)
                         .into_iter()
                         .filter(|f| {
                             target_in_assurance
@@ -4625,12 +4650,8 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                                     .canon_paths
                                     .contains(&f.canonicalize().unwrap_or_else(|_| f.clone()))
                         })
-                        .collect();
-                    closure_mods = closure_files
-                        .iter()
-                        .filter_map(|f| f.strip_prefix(&dir).ok())
-                        .map(|r| crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy()))
-                        .collect();
+                        .filter_map(|f| owned_root_module(&cfg, f))
+                        .unzip();
                 }
 
                 if !ordered_targets.is_empty() {

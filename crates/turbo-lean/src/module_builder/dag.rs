@@ -9514,6 +9514,18 @@ pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig)
     lib_sources_all_excluded_with(pkg, lib, &prefix, &crate::splitter::rel_path_excluded)
 }
 
+/// `@<base>/+Module` DAG seeds for the configured modules of `lib` outside `[project] exclude`, when
+/// some but not all of them are excluded (H-B8, verity's `Assurance`: root `UnionAxiomsControls`
+/// imports deliberately unsound negative-control fixtures, so seeding the whole library failed the
+/// DAG's hygiene gate and fell back to every project file). `None` when no module is excluded or
+/// the modules cannot be listed (the caller then seeds the whole library and fails closed).
+pub(crate) fn lib_kept_module_seeds(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
+    let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::active_exclude_patterns().is_empty())?;
+    let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, &prefix, rel, &crate::splitter::rel_path_excluded));
+    let (dropped, kept): (Vec<_>, Vec<_>) = expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p));
+    (!dropped.is_empty()).then(|| kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
+}
+
 /// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
 /// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, respects
 /// `EXCLUDE_ROOT_ENV`, and fails closed on path traversal (`..`), absolute paths, or symlinks.
