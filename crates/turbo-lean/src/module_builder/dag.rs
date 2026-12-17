@@ -5766,7 +5766,7 @@ pub(super) fn blank_inert_root_commands(raw: &str, pkg_root: &Path, lean_path: &
         let imports = imports.get_or_insert_with(|| SourceImports::of_packages([pkg_root]));
         for p in pkgs {
             let dir = manifest.as_ref().ok().and_then(|m| m.iter().find(|m| clean_lake_ident(&m.name) == *p)).map_or_else(|| pkg_root.join(".lake/packages").join(p), |m| m.dir.clone());
-            if manifest.is_err() || imports.may_name_module_under(&dir) {
+            if manifest.is_err() || imports.may_import_package(&dir, manifest.as_ref().ok().and_then(|m| m.iter().find(|m| clean_lake_ident(&m.name) == *p)).and_then(|m| m.config_file.as_deref())) {
                 let _ = c_abi::verify_static_lake_config(true, true, false, false);
                 anyhow::bail!("Conditionally required package `{p}` (`meta if` in {} at line {}) may be imported by a source of the package: fail-closed static Lake config gate", lean_path.display(), s + 1);
             }
@@ -8597,6 +8597,135 @@ impl SourceImports {
         });
         hit || !read
     }
+
+    /// Whether these imports may name a module of the package at `dir` whose configuration the
+    /// gate refused (#819 H-B9). Lake resolves a workspace import only through a registered
+    /// library's names (`LeanLib.isLocalModule`: a root is a name prefix, or a glob matches), so
+    /// when `lakefile_lean_import_namespaces` can enumerate them, only an import inside them (or a
+    /// prebuilt `.olean` at an imported path under the package's default build tree, which Lake
+    /// puts on `LEAN_PATH`) is a hit: verso's `Verso/Parser/Lean.lean` is `Verso.Parser.Lean`,
+    /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`).
+    pub(super) fn may_import_package(&self, dir: &Path, config_file: Option<&str>) -> bool {
+        if !self.read_all { return true; }
+        let claims = package_config_path(dir, config_file).ok().flatten()
+            .filter(|p| p.extension().is_some_and(|e| e == "lean"))
+            .and_then(|p| lakefile_lean_import_namespaces(&p));
+        let Some(claims) = claims else { return self.may_name_module_under(dir) };
+        let comps = |rel: &str| rel.split('/').map(str::to_string).collect::<Vec<_>>();
+        let claimed = |rel: &str| { let m = comps(rel); claims.iter().any(|c| c.claims(&m)) };
+        let prebuilt = |rel: &str| fs::symlink_metadata(dir.join(".lake/build/lib/lean").join(format!("{rel}.olean"))).is_ok();
+        self.rels.iter().any(|r| claimed(r) || prebuilt(r)) || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
+    }
+}
+
+/// One library name claim of `LeanLib.isLocalModule`, by module path components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NamespaceClaim {
+    /// A root, or `Glob.andSubmodules`: the name and everything below it.
+    Prefix(Vec<String>),
+    /// `Glob.one`.
+    Exact(Vec<String>),
+    /// `Glob.submodules`: strictly below the name.
+    Below(Vec<String>),
+}
+
+impl NamespaceClaim {
+    fn claims(&self, m: &[String]) -> bool {
+        match self {
+            Self::Prefix(p) => m.starts_with(p),
+            Self::Exact(p) => m == p.as_slice(),
+            Self::Below(p) => m.len() > p.len() && m.starts_with(p),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn claims_for_test(&self, m: &[String]) -> bool { self.claims(m) }
+    fn head(&self) -> Option<&str> {
+        let (Self::Prefix(p) | Self::Exact(p) | Self::Below(p)) = self;
+        p.first().map(String::as_str)
+    }
+}
+
+/// The module names a `lakefile.lean` can make importable, read from its literal `lean_lib` /
+/// `lean_exe` declarations (`roots` default to the target name; `globs`; an executable's `root`),
+/// even when the static gate refuses the file for its recipe code. `None` (fail closed) unless the
+/// file provably registers no other library: no command that can declare or alter one (`macro`,
+/// `syntax`, `elab`, `notation`, `attribute`, `run_cmd`, `initialize`, `meta`, `#eval`, ...), no
+/// other use of `lean_lib`/`lean_exe`/`LeanLibConfig`/`LeanExeConfig`, no `package` `buildDir`/`leanLibDir`,
+/// no import beyond `Lake`/`Lean`/`Std`/`Init`, and every header and `roots`/`globs`/`root` field
+/// literal and on one line.
+pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<NamespaceClaim>> {
+    const FORBIDDEN: [&str; 24] = [
+        "macro", "macro_rules", "syntax", "declare_syntax_cat", "elab", "elab_rules", "notation", "infix", "infixl",
+        "infixr", "prefix", "postfix", "attribute", "run_cmd", "run_elab", "run_meta", "initialize",
+        "builtin_initialize", "meta", "#eval", "#eval!", "#exit", "LeanLibConfig", "LeanExeConfig",
+    ];
+    let raw = fs::read_to_string(path).ok()?;
+    let code = splitter::strip_string_literals(&splitter::strip_lean_comments(&raw)).into_owned();
+    let lines: Vec<&str> = code.split('\n').collect();
+    let path_of = |name: &str| module_name_to_rel_slash(name).split('/').map(str::to_string).collect::<Vec<_>>();
+    let is_id = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '#');
+    let words = |line: &str| -> Vec<(usize, String)> {
+        let (mut out, mut start) = (Vec::new(), None);
+        for (k, c) in line.char_indices().chain(std::iter::once((line.len(), ' '))) {
+            match (is_id(c), start) {
+                (true, None) => start = Some(k),
+                (false, Some(s)) => { out.push((s, line[s..k].to_string())); start = None; }
+                _ => {}
+            }
+        }
+        out
+    };
+    // Pass 1, every line: nothing may declare or alter a library except a column-0 header.
+    let mut headers = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        let ws = words(line);
+        // `x.prefix` is a projection, not the `prefix` command.
+        if ws.iter().any(|(at, w)| FORBIDDEN.contains(&w.as_str()) && !line[..*at].ends_with('.')) { return None; }
+        if let Some(m) = line.strip_prefix("import ") {
+            if !m.split_whitespace().all(|m| ["Lake", "Lean", "Std", "Init"].iter().any(|r| m == *r || m.starts_with(&format!("{r}.")))) { return None; }
+        }
+        // The `package` block must keep the default build tree, which the prebuilt check reads.
+        if let Some(rest) = line.strip_prefix("package ") {
+            if rest.contains(['{', ':']) || !(rest.trim_end().ends_with("where") || words(rest).len() == 1) { return None; }
+            let body = lines[n + 1..].iter().take_while(|l| l.starts_with(char::is_whitespace) || l.trim().is_empty());
+            if body.flat_map(|l| l.split_once(":=").map(|(k, _)| k.trim().to_string())).any(|k| matches!(k.as_str(), "buildDir" | "leanLibDir")) { return None; }
+        }
+        if !ws.iter().any(|(_, w)| w == "lean_lib" || w == "lean_exe") { continue; }
+        let mut head = *line;
+        while let Some((rest, _, _)) = strip_lake_target_attr_block(head) { head = rest.trim_start(); }
+        let (is_lib, rest) = match (head.strip_prefix("lean_lib "), head.strip_prefix("lean_exe ")) {
+            (Some(r), _) => (true, r),
+            (_, Some(r)) => (false, r),
+            _ => return None,
+        };
+        if rest.contains(['{', '}', ':', '(']) || words(rest).iter().filter(|(_, w)| w == "lean_lib" || w == "lean_exe").count() > 0 { return None; }
+        let name = take_lake_decl_name_token(rest).trim();
+        let after = rest.trim_start().get(name.len()..).unwrap_or("").trim();
+        if name.is_empty() || !(after.is_empty() || after == "where") { return None; }
+        headers.push((n, is_lib, name.to_string()));
+    }
+    // Pass 2: each header's indented body (up to the next column-0 line) holds its name fields.
+    let mut claims = Vec::new();
+    for (n, is_lib, name) in headers {
+        let (mut roots, mut globs, mut exe_root) = (None, Vec::new(), None);
+        for field in lines[n + 1..].iter().take_while(|l| l.starts_with(char::is_whitespace) || l.trim().is_empty()) {
+            let Some((key, val)) = field.trim().split_once(":=") else { continue };
+            match key.trim() {
+                "roots" if is_lib => roots = Some(parse_lean_ident_array_expr(val.trim()).ok()?),
+                "globs" if is_lib => globs = parse_lean_globs_expr(val.trim()).ok()?,
+                "root" if !is_lib => exe_root = Some(lake_name_literal(val.trim(), val).ok()?),
+                _ => {}
+            }
+        }
+        let roots = if is_lib { roots.unwrap_or_else(|| vec![name.clone()]) } else { vec![exe_root.unwrap_or(name)] };
+        claims.extend(roots.iter().map(|r| NamespaceClaim::Prefix(path_of(r))));
+        claims.extend(globs.iter().map(|g| match g {
+            GlobSpec::One(n) => NamespaceClaim::Exact(path_of(n)),
+            GlobSpec::Submodules(n) => NamespaceClaim::Below(path_of(n)),
+            GlobSpec::AndSubmodules(n) => NamespaceClaim::Prefix(path_of(n)),
+        }));
+    }
+    Some(claims)
 }
 
 /// Whether the `.lean` or `.olean` `file` imports the module at `rel` (false if unreadable).
@@ -8735,7 +8864,7 @@ fn resolve_project_config_impl(
         if let Some(cfg_path) = package_config_path(&dep_dir, config_file)? {
             let mut dep_cfg = match resolve_package_config_file(&dep_dir, false, config_file) {
                 Ok(c) => c,
-                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, e)); continue; }
+                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, config_file, e)); continue; }
                 Err(e) => return Err(e),
             };
             if let Some(mn) = manifest_name {
@@ -8751,8 +8880,8 @@ fn resolve_project_config_impl(
     let skipped_dep = !deferred.is_empty();
     if skipped_dep {
         let imports = SourceImports::of_packages(std::iter::once(&root_pkg).chain(&dep_pkgs).map(|p| p.pkg_root.as_path()));
-        for (dir, e) in deferred {
-            if imports.may_name_module_under(&dir) { return Err(e.context(format!("Dependency `{}` may be imported by the workspace", dir.display()))); }
+        for (dir, config_file, e) in deferred {
+            if imports.may_import_package(&dir, config_file) { return Err(e.context(format!("Dependency `{}` may be imported by the workspace", dir.display()))); }
         }
     }
     if is_untrusted {

@@ -22751,7 +22751,9 @@ end Fixture
         fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(proj.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"verso\"\npath = \".lake/packages/verso\"\n[[lean_lib]]\nname = \"App\"\n")?;
         fs::write(proj.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "verso", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/verso", "configFile": "lakefile.lean"}]}"#)?;
-        fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage verso where\n  srcDir := \"src/verso\"\ndef «x» := 1\n")?;
+        // A `macro` could register a library, so verso's namespaces are unknown here (see H-B9 below).
+        let refused_cfg = "import Lake\nopen Lake DSL\npackage verso where\n  srcDir := \"src/verso\"\ndef «x» := 1\nmacro \"m\" : command => `(def y := 1)\n";
+        fs::write(dep.join("lakefile.lean"), refused_cfg)?;
         fs::write(dep.join("src/verso/Verso/Doc.lean"), "")?;
         fs::write(proj.join("App.lean"), "import App.A\n")?;
         fs::write(proj.join("App/A.lean"), "/- import Verso.Doc is a comment -/\ndef a := 1\n")?;
@@ -22791,6 +22793,51 @@ end Fixture
         fs::remove_file(dep.join(".lake/build/lib/lean/Verso/Parser/Lean.olean"))?;
         // A workspace source whose header does not parse keeps the legacy any-piece comparison.
         assert!(refused("import Lean\nimport all Parser\n")?);
+        // H-B9 (#819 analysis): with literal `lean_lib`s Lake resolves an import into verso only
+        // through their names. `Verso/Parser/Lean.lean` (importing `Lean.Parser`, not `Lean`) is
+        // `Verso.Parser.Lean`, so `import Lean` no longer marks verso as imported.
+        fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "import Lean.Parser\ndef p := 1\n")?;
+        let literal = format!("{}@[default_target]\nlean_lib Verso where\n  srcDir := \"src/verso\"\n  roots := #[`Verso]\nlean_lib Tests where\n  globs := #[Glob.andSubmodules `VersoTests]\nlean_exe «verso-cli» where\n  root := `Cli.Main\n", refused_cfg.replace("macro \"m\" : command => `(def y := 1)\n", ""));
+        fs::write(dep.join("lakefile.lean"), &literal)?;
+        for unrelated in ["import Lean\n", "import Lean.Parser\n", "import Doc\n", "import Cli\n", "import VersoX\n"] {
+            assert!(!refused(unrelated)?, "{unrelated}");
+        }
+        for importer in ["import Verso\n", "import Verso.Parser.Lean\n", "import VersoTests.A\n", "import Tests\n", "import Cli.Main.X\n", "public import all Verso.Doc\n"] {
+            assert!(refused(importer)?, "{importer}");
+        }
+        // Lake puts the package's `lib/lean` on `LEAN_PATH`: a prebuilt `.olean` at an imported path counts.
+        fs::create_dir_all(dep.join(".lake/build/lib/lean"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Lean.olean"), b"")?;
+        assert!(refused("import Lean\n")?);
+        fs::remove_file(dep.join(".lake/build/lib/lean/Lean.olean"))?;
+        // Anything that could register a library (or move outputs) falls back to path suffixes, which
+        // refuse `import Lean` here (`Verso/Parser/Lean.lean` does not import `Lean` itself).
+        for dynamic in ["macro \"m\" : command => `(def y := 1)\n", "attribute [lean_lib] x\n", "@[lean_lib] def cfg : LeanLibConfig := {}\n", "  lean_lib Hidden\n",
+            "run_cmd pure ()\n", "#eval 1\n", "lean_lib Dyn := {}\n", "lean_lib Multi where\n  roots := #[`A,\n    `B]\n", "import Mathlib\n", "package verso where\n  buildDir := \"o\"\n"] {
+            let cfg = if dynamic.starts_with("package ") { literal.replace("package verso where\n  srcDir := \"src/verso\"\n", dynamic) } else { format!("{literal}{dynamic}") };
+            fs::write(dep.join("lakefile.lean"), cfg)?;
+            assert!(refused("import Lean\n")?, "{dynamic}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// verso `6674cf83` (teorth/analysis' pin): the gate refuses its recipe code, but every library
+    /// is literal, so its importable namespaces are known and `Lean` is not among them.
+    #[test]
+    fn verso_lakefile_import_namespaces_are_literal_819() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/verso-6674cf83-lakefile.lean");
+        let claims = dag::lakefile_lean_import_namespaces(&path).context("verso namespaces must be enumerable")?;
+        let names = |m: &str| m.split('.').map(str::to_string).collect::<Vec<_>>();
+        let claimed = |m: &str| claims.iter().any(|c| c.claims_for_test(&names(m)));
+        for m in ["Verso", "Verso.Parser.Lean", "VersoManual", "VersoTests.Foo", "DemoTextbook.Meta.Lean", "Errata"] {
+            assert!(claimed(m), "{m}");
+        }
+        for m in ["Lean", "Lean.Parser", "Mathlib", "Batteries", "SubVerso", "Doc"] {
+            assert!(!claimed(m), "{m}");
+        }
+        let dir = make_temp_test_dir("verso_ns");
+        assert!(parse_lakefile_lean(&dir, &path, false).is_err(), "the static gate still refuses verso's lakefile");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
