@@ -4899,6 +4899,15 @@ pub fn run_ci_verify_command(
         hasher.update(bytes);
         standard_hasher.update(bytes);
     };
+    let native_sources = if is_untrusted {
+        None
+    } else {
+        crate::module_builder::native_ci_plan(&cfg, &ci_dag)?
+    };
+    if let Some(plan) = &native_sources {
+        update_both(b":native-ci-sources-setups-v2:");
+        update_both(plan.digest.as_bytes());
+    }
     if crate::module_builder::global_emit_c_enabled() {
         update_both(b":emit_c:1\n");
     }
@@ -5170,6 +5179,9 @@ pub fn run_ci_verify_command(
     let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(mut outputs) = cached_outputs {
         crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
         crate::lake_build::validate_cached_outputs(&canon_dir, Some(&cfg), Some(&ci_dag), true, &outputs)?;
+        if let Some(plan) = &native_sources {
+            plan.check_setups(&outputs)?;
+        }
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
@@ -5193,6 +5205,8 @@ pub fn run_ci_verify_command(
         ("cache_hit(coalesced=false)".to_string(), resolved_env, None)
     } else {
         let oleans_up_to_date = !is_untrusted
+            // Receipt-file freshness cannot validate a changed native graph.
+            && native_sources.is_none()
             && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
             && are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes);
         let mut singleflight_hit_status: Option<String> = None;
@@ -5208,6 +5222,9 @@ pub fn run_ci_verify_command(
                 SingleflightOutcome::CacheHit { mut outputs, coalesced } => {
                     crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
                     crate::lake_build::validate_cached_outputs(&canon_dir, Some(&cfg), Some(&ci_dag), true, &outputs)?;
+                    if let Some(plan) = &native_sources {
+                        plan.check_setups(&outputs)?;
+                    }
                     store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
                     if is_untrusted {
                         audit_untrusted_materialized(store)?;
