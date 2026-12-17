@@ -1613,9 +1613,17 @@ impl BuildCoverage {
     /// `audit` selects the cache-exclusion policy; host-effect tainted modules (and importers)
     /// make the whole build local-only. Only trusted audits publish `.turbo_verified_sources.json`.
     fn plan(cfg: &crate::module_builder::ProjectConfig, targets: &[String], audit: bool, trusted_audit: bool) -> Result<Self> {
+        Self::plan_inner(cfg, targets, Some(audit), trusted_audit)
+    }
+
+    fn plan_inner(cfg: &crate::module_builder::ProjectConfig, targets: &[String], audit: Option<bool>, trusted_audit: bool) -> Result<Self> {
         use crate::module_builder::{build_module_dag_with_trust, module_name_to_rel_slash, resolve_importable_module_in_package, spec_olean_path};
         let (mut plan, dag, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?, std::collections::BTreeMap::new());
-        plan.unsupported = !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
+        crate::module_builder::timeline!("coverage_dag", dag.nodes.len());
+        // Explicit targets never consume whole-build cache eligibility. Mark
+        // ineligible conservatively; the native builder computes actual exclusions.
+        plan.unsupported = audit.is_none_or(|mode| !crate::module_builder::compute_cache_exclusions(cfg, &dag, mode).is_empty());
+        crate::module_builder::timeline!("coverage_exclusions", audit);
         for n in dag.nodes.values() {
             plan.node_sources.push(n.src_path.clone());
             plan.sources.push(n.src_path.clone());
@@ -1856,9 +1864,12 @@ fn run_build(
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt, mut explicit_dag) = (Vec::new(), targets.clone(), None, None);
     if has_lake_config(&canon_dir) {
+        crate::module_builder::timeline!("output_config_start", ());
         let cfg = crate::module_builder::resolve_output_config(&canon_dir, is_untrusted, &targets)
             .with_context(|| format!("Static Lake config validation failed for {}", canon_dir.display()))?;
+        crate::module_builder::timeline!("output_config_end", ());
         let _ = crate::module_builder::workspace_lake_inputs_digest(&cfg)?;
+        crate::module_builder::timeline!("inputs_end", ());
         if is_untrusted && seed_shards {
             crate::module_builder::build_module_dag_with_trust(&cfg, &targets, true)?;
             anyhow::bail!("untrusted builds cannot seed shards");
@@ -1866,7 +1877,11 @@ fn run_build(
         let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets) };
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
-            let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets, effective_audit, trusted_audit)).transpose()?;
+            let planned = (!is_untrusted).then(|| {
+                let eligibility = (std::env::var("TURBO_LEAN_TARGET_COVERAGE").as_deref() != Ok("1")).then_some(effective_audit);
+                BuildCoverage::plan_inner(&cfg, &targets, eligibility, trusted_audit)
+            }).transpose()?;
+            crate::module_builder::timeline!("coverage_end", ());
             ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
             let build_report = crate::module_builder::build_project_modules_native_with_audit(
                 store, &canon_dir, &targets, &effective_trust_domain, pin_level, is_untrusted, json_output, None, effective_audit,
@@ -2731,12 +2746,20 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
         assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && matches!(resolve_import_site(&cfg, "Depd"), ImportSite::Module(_)) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
         // #769/#775: an imported host-reader wrapper keeps the whole build out of the CAS in both modes.
         assert!(!BuildCoverage::plan(&cfg, &[], false, false)?.unsupported && !BuildCoverage::plan(&cfg, &[], true, true)?.unsupported);
+        let targets = ["App".to_owned()];
+        let full = BuildCoverage::plan(&cfg, &targets, true, true)?;
+        let explicit = BuildCoverage::plan_inner(&cfg, &targets, None, true)?;
+        assert!(explicit.unsupported);
+        assert_eq!(explicit.oleans, full.oleans);
+        assert_eq!(explicit.root_sources, full.root_sources);
+        assert_eq!(explicit.node_sources, full.node_sources);
         fs::write(root.join("vendor/d/Depd.lean"), "def depVal : Nat := 7\ndef readKey (k : String) := IO.getEnv k\n")?;
         assert!(BuildCoverage::plan(&cfg, &[], false, false)?.unsupported && BuildCoverage::plan(&cfg, &[], true, true)?.unsupported);
         fs::write(root.join("vendor/d/Depd.lean"), "def depVal : Nat := 7\n")?;
         for (m, bytes) in [("Std", &b"rogue-std"[..]), ("Depd", &b"rogue-dep"[..])] {
             let rogue = root_lib.join(format!("{m}.olean"));
             fs::write(&rogue, bytes)?;
+            assert!(BuildCoverage::plan_inner(&cfg, &targets, None, true).is_err());
             assert!(matches!(resolve_import_site(&cfg, m), ImportSite::Unresolved) && !import_pin_current(&cfg, &DepImportMemo::default(), m, None));
             assert!(BuildCoverage::plan(&cfg, &[], true, true).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err());
             fs::remove_file(&rogue)?;

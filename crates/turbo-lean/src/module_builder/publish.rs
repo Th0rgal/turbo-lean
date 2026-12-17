@@ -654,7 +654,7 @@ fn compile_overlay_module(
     root: &Path,
 ) -> Result<()> {
     let staged = compile_single_module_staged_with_priority(
-        cfg, dag, node, root, lp, ld, false, None, true, 1, false,
+        cfg, dag, node, root, lp, ld, false, None, true, 1, false, None,
     )?;
     // Publication and rollback both constrain filesystem operations to
     // pkg_root. Never feed this storage-only copy back into the DAG or Lean.
@@ -5203,6 +5203,24 @@ fn compute_module_priorities(
 
 pub(super) type StagedCasBlobItems = Vec<(String, Vec<u8>, String, String, u64)>;
 
+fn spare_grant(free: usize, frontier: usize, cap: usize) -> usize {
+    (free / frontier.max(1)).max(1).min(cap.clamp(1, 8)).min(free)
+}
+
+#[test]
+fn spare_grants_never_overbook_a_changing_frontier() {
+    for jobs in 1..=16 {
+        let mut free = jobs;
+        for width in [3, 1, 20, 2, 1, 1, 0] {
+            let grant = spare_grant(free, width, 6);
+            assert!(grant <= 6 && grant <= free && (grant == 0) == (free == 0));
+            free -= grant;
+        }
+    }
+    assert_eq!(spare_grant(16, 2, 16), 8);
+    assert_eq!(spare_grant(16, 1, 1), 1);
+}
+
 pub(super) fn read_consistent_module_cas_blobs_locked(
     canon_project_dir: &Path,
     node: &ModuleNode,
@@ -5248,11 +5266,13 @@ pub(super) fn commit_staged_module_cas_entry(
 ) -> Result<Vec<BlobEntry>> {
     match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
         SingleflightOutcome::Leader(mut lease) => {
+            timeline!("cas_lease", mod_action_key);
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
             let ingest = (trust_domain == "trusted")
                 .then(|| store.native_ingest_guard())
                 .transpose()?;
             let entries = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))?;
+            timeline!("cas_staged", mod_action_key);
             if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
                 store.remove_singleflight_done(&lease.action_key);
                 drop(lease);
@@ -5946,6 +5966,7 @@ fn build_project_modules_native_inner(
     let t_cfg = std::time::Instant::now();
     let cfg = resolve_project_config_with_trust(&canon_dir, is_untrusted)?;
     let cfg_ms = t_cfg.elapsed().as_millis();
+    timeline!("config", cfg_ms);
     let t_dag = std::time::Instant::now();
     let dag = if allow_prebuilt_dep_pkgs && !is_untrusted {
         build_module_dag_for_trusted_statement(&cfg, targets)?
@@ -5953,6 +5974,12 @@ fn build_project_modules_native_inner(
         build_module_dag_with_trust(&cfg, targets, is_untrusted)?
     };
     let dag_ms = t_dag.elapsed().as_millis();
+    timeline!("dag", dag.nodes.len());
+    if BUILD_CLOCK.get().is_some() {
+        for node in dag.nodes.values() {
+            timeline!("node", (&node.module_name, &node.direct_dag_deps, node.src_path.to_string_lossy(), node.olean_path.to_string_lossy()));
+        }
+    }
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] after_dag: cfg={}ms dag={}ms dag_nodes={}",
@@ -6383,6 +6410,7 @@ fn build_project_modules_native_inner(
     #[allow(clippy::enum_variant_names)]
     enum SchedulerEvent {
         CompileFinished {
+            grant: Option<usize>,
             mod_name: String,
             mod_key: String,
             epoch: u64,
@@ -6532,7 +6560,7 @@ fn build_project_modules_native_inner(
     };
 
     let compile_pool_size = max_jobs.min(dag.nodes.len()).max(1);
-    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool)>> =
+    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool, Option<usize>)>> =
         std::sync::Mutex::new(VecDeque::new());
     let compile_work_cv = std::sync::Condvar::new();
     let compile_shutdown = std::sync::atomic::AtomicBool::new(false);
@@ -6550,6 +6578,9 @@ fn build_project_modules_native_inner(
     // parallelizes within `replay_worker_budget_with_jobs` so total concurrent audit
     // workers stay strictly memory-bounded without duplicate ClosureSnapshots.
     let audit_pool_size = 1;
+    // Per scheduler, not process-global. A stale sample can change grouping only.
+    let compile_load = std::sync::atomic::AtomicUsize::new(0);
+    let compile_load_ref = &compile_load;
     enum AuditWorkerJob {
         PrewarmZygote,
         Batch(Vec<(String, u64)>),
@@ -6596,12 +6627,14 @@ fn build_project_modules_native_inner(
                         guard.pop_front()
                     }
                 };
-                let Some((mod_name, mod_key, epoch, active_workers, is_critical_path)) = job_opt
+                let Some((mod_name, mod_key, epoch, active_workers, is_critical_path, grant)) = job_opt
                 else {
                     break;
                 };
+                timeline!("pickup", (&mod_name, epoch));
                 if compile_cancel_ref.load(Ordering::SeqCst) {
                     let _ = tx.send(SchedulerEvent::CompileFinished {
+                        grant,
                         mod_name,
                         mod_key,
                         epoch,
@@ -6626,8 +6659,11 @@ fn build_project_modules_native_inner(
                     preserve_lake,
                     active_workers,
                     is_critical_path,
+                    grant,
                 );
+                timeline!("enqueue", (&mod_name, epoch));
                 let _ = tx.send(SchedulerEvent::CompileFinished {
+                    grant,
                     mod_name,
                     mod_key,
                     epoch,
@@ -6690,6 +6726,7 @@ fn build_project_modules_native_inner(
                         AuditWorkerJob::Batch(batch_mods) => {
                             let batch_names: Vec<String> =
                                 batch_mods.iter().map(|(m, _)| m.clone()).collect();
+                            timeline!("audit_start", batch_names);
                             let res = ensure_zygote(&mut zygote_ready).and_then(|()| {
                                 run_audit_or_replay_batch_worker_with_epoch(
                                     store_root_ref,
@@ -6699,8 +6736,10 @@ fn build_project_modules_native_inner(
                                     lp_ref,
                                     is_untrusted,
                                     &mut epoch_closure,
+                                    Some(compile_load_ref),
                                 )
                             });
+                            timeline!("audit_end", batch_names);
                             let _ = tx.send(SchedulerEvent::AuditBatchFinished { batch_mods, res });
                         }
                     }
@@ -6798,11 +6837,13 @@ fn build_project_modules_native_inner(
                         "cas_hash_start",
                         std::slice::from_ref(&job.mod_name),
                     );
+                    timeline!("cas_hash_start", job.mod_name);
                     for item in &mut job.raw_items {
                         if item.0.is_empty() {
                             item.0 = blake3::hash(&item.1).to_hex().to_string();
                         }
                     }
+                    timeline!("cas_hash_end", job.mod_name);
                     record_scheduler_test_event(
                         "cas_hash_end",
                         std::slice::from_ref(&job.mod_name),
@@ -6838,9 +6879,40 @@ fn build_project_modules_native_inner(
             compute_dep_csimp_posture_for_node(&dag, node, active_obs)
         };
 
+        let responsive = !is_untrusted && std::env::var("TURBO_LEAN_RESPONSIVE").as_deref() == Ok("1");
+        let offpath = !is_untrusted && std::env::var("TURBO_LEAN_DEFER_CAS").as_deref() == Ok("1");
+        let dynamic = !is_untrusted && std::env::var("TURBO_LEAN_SPARE_THREADS").as_deref() == Ok("1");
+        let cores = max_jobs.min(std::thread::available_parallelism().map_or(1, usize::from));
+        let cap = std::env::var("LEAN_NUM_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(8);
+        let mut reserved = 0usize;
+        let mut cas_pending = VecDeque::new();
+        let mut cas_bytes = 0usize;
+        let mut deferred = VecDeque::new();
         loop {
+            let mut received = None;
+            timeline!("evaluate_start", ready_to_evaluate.len());
             if fatal_err.is_none() {
-                while let Some(mod_name) = ready_to_evaluate.pop_front() {
+                let mut evaluated = 0;
+                while !ready_to_evaluate.is_empty() {
+                    // Only a compiler result may interrupt frontier evaluation.
+                    if responsive && evaluated % 8 == 0 {
+                        while let Ok(event) = event_rx.try_recv() {
+                            if matches!(event, SchedulerEvent::CompileFinished { .. }) {
+                                received = Some(event);
+                                break;
+                            }
+                            deferred.push_back(event);
+                        }
+                        if let Some(SchedulerEvent::CompileFinished { mod_name, epoch, .. }) = &received {
+                            timeline!("dequeue", (mod_name, epoch));
+                        }
+                        if received.is_some() {
+                            break;
+                        }
+                    }
+                    evaluated += 1;
+                    let mod_name = ready_to_evaluate.pop_front().unwrap();
+                    timeline!("evaluate", mod_name);
                     if ext_blocked_mods.contains(&mod_name) {
                         continue;
                     }
@@ -7360,8 +7432,9 @@ fn build_project_modules_native_inner(
                 }
             }
 
+            timeline!("dispatch", ready_compile_heap.len());
             if fatal_err.is_none() {
-                while in_flight_compiles < max_jobs {
+                while received.is_none() && in_flight_compiles < max_jobs && (!dynamic || reserved < cores) {
                     let Some((prio, Reverse(mod_name))) = ready_compile_heap.pop() else {
                         break;
                     };
@@ -7412,6 +7485,9 @@ fn build_project_modules_native_inner(
                     let active_workers = (in_flight_compiles + 1 + ready_compile_heap.len())
                         .min(compile_pool_size)
                         .max(1);
+                    let grant = dynamic.then(|| spare_grant(cores - reserved, ready_compile_heap.len() + 1, cap));
+                    reserved += grant.unwrap_or(1);
+                    timeline!("dispatch_module", (&mod_name, epoch, grant, reserved));
                     let next_prio = ready_compile_heap.peek().map_or(0, |(priority, _)| priority.1);
                     let is_critical_path =
                         in_flight_compiles == 0 || ready_compile_heap.is_empty() || prio.1 > next_prio;
@@ -7425,10 +7501,11 @@ fn build_project_modules_native_inner(
                     {
                         let mut guard =
                             compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.push_back((mod_name, mod_key, epoch, active_workers, is_critical_path));
+                        guard.push_back((mod_name, mod_key, epoch, active_workers, is_critical_path, grant));
                     }
                     compile_work_cv.notify_one();
                     in_flight_compiles += 1;
+                    compile_load.store(reserved, Ordering::Relaxed);
                 }
             }
 
@@ -7655,8 +7732,10 @@ fn build_project_modules_native_inner(
                 {
                     let mut guard = compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
                     let dropped = guard.len();
+                    for job in guard.iter() { reserved -= job.5.unwrap_or(1); }
                     guard.clear();
                     in_flight_compiles = in_flight_compiles.saturating_sub(dropped);
+                    compile_load.store(reserved, Ordering::Relaxed);
                 }
                 {
                     let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -7681,7 +7760,32 @@ fn build_project_modules_native_inner(
                 break;
             }
 
-            let ev = match event_rx.recv() {
+            timeline!("receive", received.is_some());
+            if responsive && received.is_none() && in_flight_compiles > 0 {
+                while let Ok(event) = event_rx.try_recv() {
+                    if matches!(event, SchedulerEvent::CompileFinished { .. }) {
+                        received = Some(event);
+                        break;
+                    }
+                    deferred.push_back(event);
+                }
+                if let Some(SchedulerEvent::CompileFinished { mod_name, epoch, .. }) = &received {
+                    timeline!("dequeue", (mod_name, epoch));
+                }
+            }
+            let prefetched = received.is_some();
+            if responsive && received.is_none() && !ready_to_evaluate.is_empty() {
+                continue;
+            }
+            // Staged CAS items own their bytes. Keep them counted as outstanding
+            // through the actual commit. Flush FIFO at quiescence or under pressure.
+            let hold_cas = offpath && fatal_err.is_none() && in_flight_compiles > 0
+                && cas_bytes < 64 * 1024 * 1024 && cas_pending.len() < 64;
+            let flush = || cas_pending.pop_front().map(|(event, bytes)| {
+                cas_bytes -= bytes;
+                event
+            });
+            let ev = match received.or_else(|| (!hold_cas).then(flush).flatten()).or_else(|| deferred.pop_front()).map_or_else(|| event_rx.recv(), Ok) {
                 Ok(ev) => ev,
                 Err(_) => {
                     if fatal_err.is_none() {
@@ -7693,28 +7797,42 @@ fn build_project_modules_native_inner(
                 }
             };
 
-            match ev {
-                SchedulerEvent::CompileFinished {
+            if hold_cas {
+                if let SchedulerEvent::CasHashFinished { res: Ok(items), mod_name, .. } = &ev {
+                    let bytes = items.iter().map(|item| item.1.len()).sum::<usize>();
+                    cas_bytes += bytes;
+                    timeline!("cas_defer", (mod_name, cas_bytes));
+                    cas_pending.push_back((ev, bytes));
+                    continue;
+                }
+            }
+            let mut drain_err = None;
+            // Share the exact epoch check, speculative unlock and rollback bookkeeping
+            // at both service points. Expand in place to borrow scheduler state only
+            // for the duration of a publication, never across an acceptance step.
+            macro_rules! service_compile {
+                ($event:expr, $prefetched:expr) => {{
+                    let SchedulerEvent::CompileFinished {
+                    grant,
                     mod_name,
                     mod_key,
                     epoch,
                     res,
-                } => {
+                    } = $event else { unreachable!() };
+                    if !$prefetched { timeline!("dequeue", (&mod_name, epoch)); }
+                    timeline!("service", (&mod_name, epoch));
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
-                    if fatal_err.is_some() {
-                        continue;
-                    }
-                    if module_epoch.get(&mod_name).copied().unwrap_or(0) != epoch {
-                        // Discard stale compile completed after `mod_name` was rolled back so it
-                        // never republishes artifacts, re-inserts into `spec_unlocked`, or
-                        // double-decrements `spec_in_degree`.
-                        continue;
-                    }
+                    reserved -= grant.unwrap_or(1);
+                    compile_load.store(reserved, Ordering::Relaxed);
+                    // Stale results after ancestor rollback must never republish.
+                    if fatal_err.is_none() && module_epoch.get(&mod_name).copied().unwrap_or(0) == epoch {
                     match res {
                         Ok(staged) => {
                             let node = dag.nodes.get(&mod_name).expect("compiled module in dag");
+                            timeline!("publish_start", mod_name);
                             match publish_staged_module_compile_output(node, staged) {
                                 Ok((dur_ms, stdout_str, dig)) => {
+                                    timeline!("publish_end", mod_name);
                                     shared_exp_memo.remove(&(mod_name.clone(), false));
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
@@ -7806,7 +7924,28 @@ fn build_project_modules_native_inner(
                             fatal_err = Some(e);
                         }
                     }
-                }
+                    }
+                }};
+            }
+            // No dispatch during this drain: at most the already outstanding
+            // compiles can pass the batch. All other events retain FIFO order
+            // and their in-flight counts until the outer loop consumes them.
+            macro_rules! drain_compiles {
+                () => {{
+                    while responsive && fatal_err.is_none() && drain_err.is_none() && in_flight_compiles != 0 {
+                        match event_rx.try_recv() {
+                            Ok(done @ SchedulerEvent::CompileFinished { .. }) => {
+                                service_compile!(done, false);
+                                drain_err = fatal_err.take();
+                            }
+                            Ok(other) => deferred.push_back(other),
+                            Err(_) => break,
+                        }
+                    }
+                }};
+            }
+            match ev {
+                done @ SchedulerEvent::CompileFinished { .. } => service_compile!(done, prefetched),
                 SchedulerEvent::AuditBatchFinished { batch_mods, res } => {
                     in_flight_audits = in_flight_audits.saturating_sub(1);
                     if fatal_err.is_some() {
@@ -7834,10 +7973,14 @@ fn build_project_modules_native_inner(
                             continue;
                         }
                     };
+                    drain_compiles!();
+                    if fatal_err.is_some() { continue; }
+                    timeline!("validate_start", batch_mods.len());
                     if let Err(e) = validate_materialized_artifacts(&cfg) {
                         fatal_err = Some(e);
                         continue;
                     }
+                    timeline!("validate_end", batch_mods.len());
                     let mut finalize_queue: VecDeque<(String, PerModuleAuditOutcome)> =
                         VecDeque::with_capacity(batch_mods.len());
                     for (mod_name, ep) in batch_mods {
@@ -7870,6 +8013,9 @@ fn build_project_modules_native_inner(
                     while let Some((mod_name, (mod_audit_res, snap_auth_opt))) =
                         finalize_queue.pop_front()
                     {
+                        drain_compiles!();
+                        if fatal_err.is_some() { break; }
+                        timeline!("finalize", mod_name);
                         let Some(origin) = pending_audit_meta.remove(&mod_name) else {
                             continue;
                         };
@@ -8396,6 +8542,9 @@ fn build_project_modules_native_inner(
                                     && !cache_excluded_mods.contains(&mod_name)
                                     && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
                                 .then_some((mod_key, dur_ms, trace_log));
+                                if cas_store_opt.is_none() {
+                                    timeline!("cas_excluded", (&mod_name, audit_exempt, cache_excluded_mods.contains(&mod_name)));
+                                }
                                 Ok(Some((dig, cas_store_opt)))
                             })(),
                         };
@@ -8574,6 +8723,7 @@ fn build_project_modules_native_inner(
                                                 })
                                                 .is_ok()
                                             {
+                                                timeline!("cas_queued", mod_name);
                                                 in_flight_cas += 1;
                                             } else {
                                                 fatal_err = Some(anyhow::anyhow!(
@@ -8690,8 +8840,12 @@ fn build_project_modules_native_inner(
                             }
                         }
                     }
+                    timeline!("finalize_end", pending_snap_records.len());
                     if kernel_audit && fatal_err.is_none() && !pending_snap_records.is_empty() {
                         for (_, snap, rep_mods, aud_mods) in pending_snap_records {
+                            drain_compiles!();
+                            if fatal_err.is_some() { break; }
+                            timeline!("record_start", (rep_mods.len(), aud_mods.len()));
                             if let Err(e) = crate::zygote::record_snapshot_modules_in_store(
                                 store,
                                 &cfg,
@@ -8706,7 +8860,12 @@ fn build_project_modules_native_inner(
                             }
                         }
                         replay_batch.invalidate_memo();
+                        timeline!("record_end", ());
                     }
+                    // Catch arrivals during the final record or fast-local step
+                    // before returning to evaluation and audit dispatch.
+                    drain_compiles!();
+                    fatal_err = fatal_err.or(drain_err);
                 }
                 SchedulerEvent::CasHashFinished {
                     mod_name,
@@ -8720,7 +8879,8 @@ fn build_project_modules_native_inner(
                     }
                     match res {
                         Ok(hashed_items) => {
-                            if let Err(e) = commit_staged_module_cas_entry(
+                            timeline!("cas_start", mod_name);
+                            let committed = commit_staged_module_cas_entry(
                                 store,
                                 &mod_key,
                                 &cfg.toolchain,
@@ -8728,7 +8888,9 @@ fn build_project_modules_native_inner(
                                 pin_level,
                                 dur_ms,
                                 hashed_items,
-                            ) {
+                            );
+                            timeline!("cas_end", mod_name);
+                            if let Err(e) = committed {
                                 fatal_err = Some(e);
                             } else if kernel_audit && !is_untrusted && trust_domain == "trusted" {
                                 if let Some(ref rem_url) = remote_cache_url {
@@ -8799,6 +8961,8 @@ fn build_project_modules_native_inner(
         if let Some(err) = fatal_err {
             return Err(err);
         }
+        anyhow::ensure!(cas_pending.is_empty() && in_flight_cas == 0 && reserved == 0,
+            "Native scheduler exited with outstanding publication or compiler work");
         if completed_mods.len() != dag.nodes.len() {
             anyhow::bail!(
                 "Native module scheduler terminated before completing all DAG modules ({} of {} accepted)",
@@ -8811,6 +8975,7 @@ fn build_project_modules_native_inner(
     drop(_heartbeat_guard);
 
     let sched_ms = t_sched.elapsed().as_millis();
+    timeline!("scheduler_end", sched_ms);
     if let Err(err) = scheduler_res {
         wipe_unverified_candidates(&pending_audit_meta, &unverified_published_mods)?;
         return Err(err);
@@ -8877,7 +9042,9 @@ fn build_project_modules_native_inner(
             );
         }
     }
+    timeline!("end_validate_start", ());
     validate_materialized_artifacts(&cfg)?;
+    timeline!("artifacts_done", report.modules_compiled);
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] module_builder: cfg={}ms dag={}ms ext_digests={}ms ext_replay={}ms(n={}) scheduler={}ms staged_paths={}ms total={}ms (dag_nodes={} unique_ext={} compiled={} cached={})",

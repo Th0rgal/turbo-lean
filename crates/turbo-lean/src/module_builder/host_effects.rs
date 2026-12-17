@@ -910,6 +910,16 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
 ) -> Result<std::process::Output> {
+    run_timed_command(cmd, timeout, is_untrusted, pinned_dir_raw_fd, None)
+}
+
+fn run_timed_command(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+    is_untrusted: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    module: Option<&str>,
+) -> Result<std::process::Output> {
     struct InvalidateGitMemoOnDrop;
     impl Drop for InvalidateGitMemoOnDrop {
         fn drop(&mut self) {
@@ -1002,6 +1012,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
+    if let Some(name) = module {
+        timeline!("spawn", (name, child.id()));
+    }
     #[cfg(target_os = "linux")]
     drop(_inherited_dir_fd);
     let mut stdout_pipe = child.stdout.take();
@@ -1024,6 +1037,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     let mut poll_iter = 0u32;
     loop {
         if let Some(status) = child.try_wait()? {
+            if let Some(name) = module {
+                timeline!("exit", (name, child.id()));
+            }
             if !status.success() {
                 crate::shm_cache::record_child_exit_status(status);
             }
@@ -1486,6 +1502,7 @@ pub(super) fn build_module_compile_command(
         bwrap_bin,
         compile_pool_size,
         false,
+        None,
     )
 }
 
@@ -1504,6 +1521,7 @@ pub(super) fn build_module_compile_command_with_priority(
     bwrap_bin: Option<&Path>,
     active_workers: usize,
     is_critical_path: bool,
+    grant: Option<usize>,
 ) -> Result<Command> {
     let stack_kb = if is_untrusted {
         "262144".to_string()
@@ -1525,6 +1543,8 @@ pub(super) fn build_module_compile_command_with_priority(
         is_critical_path,
         is_untrusted,
     );
+    let lean_threads = if is_untrusted { lean_threads } else { grant.unwrap_or(lean_threads) };
+    timeline!("thread_budget", (&node.module_name, lean_threads));
     let lean_threads_str = lean_threads.to_string();
     let mut plugin_boot_env = HashMap::new();
     plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
@@ -1741,6 +1761,7 @@ pub(super) fn compile_single_module_staged(
         preserve_lake,
         compile_pool_size,
         false,
+        None,
     )
 }
 
@@ -1757,6 +1778,7 @@ pub(super) fn compile_single_module_staged_with_priority(
     preserve_lake: bool,
     active_workers: usize,
     is_critical_path: bool,
+    grant: Option<usize>,
 ) -> Result<StagedModuleCompileOutput> {
     let t0 = Instant::now();
     record_scheduler_test_event(
@@ -1784,12 +1806,14 @@ pub(super) fn compile_single_module_staged_with_priority(
     if let Some(parent) = tmp_olean.parent() {
         fs::create_dir_all(parent)?;
     }
+    timeline!("setup_start", node.module_name);
     let setup_json = build_setup_json(cfg, dag, node, None, None)?;
     let setup_bytes = serde_json::to_vec(&setup_json)?;
     fs::write(&tmp_setup, &setup_bytes)?;
     if !preserve_lake {
         write_ephemeral_sidecar_atomic(&module_setup_json_path(node), &setup_bytes)?;
     }
+    timeline!("setup_end", node.module_name);
     let mut cmd = build_module_compile_command_with_priority(
         cfg,
         node,
@@ -1804,12 +1828,15 @@ pub(super) fn compile_single_module_staged_with_priority(
         bwrap_bin,
         active_workers,
         is_critical_path,
+        grant,
     )?;
     let timeout_secs = module_compile_timeout_secs(is_untrusted);
-    let output = run_command_with_timeout(
+    let output = run_timed_command(
         &mut cmd,
         std::time::Duration::from_secs(timeout_secs),
         is_untrusted,
+        None,
+        Some(&node.module_name),
     )
     .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
     record_scheduler_test_event(
@@ -3606,10 +3633,110 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         snap,
         live_lean_path_env,
         is_untrusted,
+        None,
     )
     .map(|r| r.outcomes)
 }
 
+// Prefer import amortization under compiler load. With spare slots split evenly
+// into useful chunks, retaining the existing four-worker ceiling. The 32-module
+// ceiling is a per-process limit, not permission to spawn more than `slots`.
+fn tail_policy_plan(n: usize, jobs: usize, workers: usize, busy: usize) -> (usize, usize) {
+    let slots = workers.min(jobs.saturating_sub(busy)).min(n.div_ceil(4)).clamp(1, 4);
+    (slots, n.div_ceil(slots).clamp(4, 32))
+}
+
+#[test]
+fn tail_policy_respects_budget_when_draining() {
+    assert_eq!(tail_policy_plan(24, 16, 16, 16), (1, 24));
+    assert_eq!(tail_policy_plan(24, 16, 16, 0), (4, 6));
+    assert_eq!(tail_policy_plan(24, 16, 2, 0), (2, 12));
+    assert_eq!(tail_policy_plan(129, 16, 2, 0), (2, 32));
+    for n in 1usize..=256 {
+        for busy in 0usize..=16 {
+            let (slots, size) = tail_policy_plan(n, 8, 3, busy);
+            assert!((1..=3).contains(&slots) && slots <= 8usize.saturating_sub(busy).max(1));
+            assert!((4..=32).contains(&size));
+        }
+    }
+}
+
+fn join_readers<T: Send>(audit: &[String], slots: usize,
+    replay: impl FnOnce() -> Result<()> + Send,
+    policy: impl Fn(&[String]) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    std::thread::scope(|s| {
+        let replay = s.spawn(replay);
+        let handles: Vec<_> = audit.chunks(audit.len().div_ceil(slots))
+            .map(|chunk| s.spawn(|| policy(chunk))).collect();
+        let replay = replay.join();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        replay.map_err(|_| anyhow::anyhow!("union replay panicked"))??;
+        results.into_iter().map(|v| v.unwrap_or_else(|_| Err(anyhow::anyhow!("policy panicked")))).collect()
+    })
+}
+
+#[test]
+fn joined_readers_require_both_results() {
+    let names = ["A".to_string(), "B".to_string()];
+    let barrier = std::sync::Barrier::new(3);
+    let maps = join_readers(&names, 2, || { barrier.wait(); Ok(()) },
+        |chunk| { barrier.wait(); Ok(chunk[0].clone()) }).unwrap();
+    assert_eq!(maps, names);
+    assert!(join_readers(&names, 2, || anyhow::bail!("replay"), |_| Ok(())).is_err());
+    assert!(join_readers(&names, 2, || Ok(()), |chunk| {
+        anyhow::ensure!(chunk[0] != "B", "policy"); Ok(())
+    }).is_err());
+    assert!(join_readers::<()>(&names, 1, || Ok(()), |_| panic!("reader")).is_err());
+    assert!(join_readers(&names, 1, || panic!("replay"), |_| Ok(())).is_err());
+}
+
+fn accept_join<T>(maps: Result<Vec<T>>, record: impl FnMut(T)) -> bool {
+    match maps {
+        Ok(maps) => { maps.into_iter().for_each(record); true }
+        Err(_) => { timeline!("join_retry", ()); false }
+    }
+}
+
+#[test]
+fn joined_policy_failure_discards_successful_sibling() {
+    let names = ["Warm".into(), "Waived".into()];
+    for rejected in &names {
+        let maps = join_readers(&names, 2, || Ok(()), |chunk| {
+            anyhow::ensure!(&chunk[0] != rejected, "policy failed");
+            Ok(chunk[0].clone())
+        });
+        assert!(!accept_join(maps, |_| panic!("partial policy escaped")));
+    }
+}
+
+#[test]
+fn joined_replay_failure_requires_fresh_policy() {
+    let maps = join_readers(&["A".into()], 1, || anyhow::bail!("cap"), |_| Ok(1));
+    assert!(!accept_join(maps, |_| panic!("unreplayed policy escaped")));
+}
+
+fn overlap_slots(free: usize, workers: usize, memory: usize, n: usize) -> Option<(usize, usize)> {
+    let total = free.min(workers).min(memory);
+    if total < 2 || n < 8 { return None; }
+    let policy = (total / 2).min(n.div_ceil(8)).min(8);
+    Some((total - policy, policy))
+}
+
+#[test]
+fn overlap_preserves_combined_budget() {
+    assert_eq!(overlap_slots(16, 16, 1, 64), None);
+    assert_eq!(overlap_slots(16, 16, 16, 64), Some((8, 8)));
+    for free in 0..=16 {
+        for memory in 0..=16 {
+            if let Some((r, p)) = overlap_slots(free, 9, memory, 33) {
+                assert!(r > 0 && p > 0 && r + p <= free.min(memory).min(9));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     store_root: &Path,
     cfg: &ProjectConfig,
@@ -3618,6 +3745,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     snap: &std::sync::Arc<crate::zygote::ClosureSnapshot>,
     live_lean_path_env: &str,
     is_untrusted: bool,
+    compile_load: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<AuditBatchWorkerResult> {
     let (snap_lp, snap_dir) =
         crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_replay")?;
@@ -3703,6 +3831,15 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     // knob to raise; the diagnostic rides along so a module that still fails after the
     // smaller-unit retries below names the union-level cause beside its own error.
     let mut union_replay_diag: Option<String> = None;
+    let mut joined_policy = false;
+    let mut plan_failed = false;
+    // Test singletons too: a real scheduler can split the waived fixture
+    // into independent batches before the second compiler completes.
+    #[cfg(test)]
+    let inject_join = !is_untrusted && !audit.is_empty()
+        && std::env::var_os("TL_TEST_JOIN_FAILURE").is_some();
+    #[cfg(not(test))]
+    let inject_join = false;
     if is_untrusted && audit.len() > 1 {
         crate::zygote::kernel_replay_modules_exec_pinned(
             store_root,
@@ -3716,13 +3853,60 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         )?;
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
         pre_replayed = true;
-    } else if !is_untrusted && need_replay_audit.len() + need_replay_dep.len() > 1 {
+    } else if !is_untrusted && (need_replay_audit.len() + need_replay_dep.len() > 1 || inject_join) {
         let mut union_replay = Vec::with_capacity(need_replay_audit.len() + need_replay_dep.len());
         union_replay.extend(need_replay_audit.iter().cloned());
         union_replay.extend(need_replay_dep.iter().cloned());
         union_replay.sort();
         union_replay.dedup();
-        match crate::zygote::kernel_replay_modules_exec_pinned(
+        timeline!("union_start", union_replay.len());
+        let plan = compile_load.filter(|_| pinned_fd.is_some()
+            && std::env::var_os("TURBO_LEAN_AUDIT_BATCH_SIZE").is_none()
+            && std::env::var("TURBO_LEAN_JOIN_AUDIT").as_deref() == Ok("1"))
+            .and_then(|load| {
+                let cores = std::thread::available_parallelism().ok()?.get();
+                let jobs = std::env::var("TURBO_LEAN_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(cores);
+                let budget = crate::zygote::replay_worker_budget_with_jobs(crate::zygote::replay_jobs_env(), false);
+                let rss = std::env::var("TURBO_LEAN_REPLAY_WORKER_RSS_MB").ok()
+                    .and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0)
+                    .unwrap_or(crate::zygote::DEFAULT_REPLAY_WORKER_RSS_MB);
+                if cores.min(jobs) < 8 { return None; }
+                let memory = crate::shm_cache::policy_memory_headroom()? / rss.saturating_mul(1 << 20);
+                let free = cores.min(jobs).saturating_sub(load.load(Ordering::Relaxed));
+                overlap_slots(free, budget.parallelism, memory as usize, audit.len())
+                    .map(|slots| (slots, budget.per_worker_memory_mb.map(crate::zygote::rlimit_mb_for_worker_share)))
+            });
+        #[cfg(test)]
+        let plan = if inject_join {
+            Some(((1, 1), None))
+        } else { plan };
+        if let Some(((r, p), limit)) = plan {
+            timeline!("join_slots", (r, p));
+            // Policy observations stay private until the union and every reader
+            // succeed. Failed attempts discard all maps and re-prove the batch.
+            let maps = join_readers(&audit, p,
+                || crate::zygote::replay_with_slot_limit(
+                    store_root, cfg, &union_replay, &parent_snap_lp, &[], false, pinned_fd, None, r),
+                |chunk| {
+                    #[cfg(test)]
+                    if std::env::var_os("TL_TEST_JOIN_FAILURE").is_some() {
+                        record_scheduler_test_event("joined_retry", chunk);
+                        anyhow::bail!("injected joined policy failure");
+                    }
+                    crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
+                    timeline!("policy_start", chunk);
+                    let map = run_audit_chunk_subprocess_with_csimp(store_root, cfg, chunk,
+                        &snap_lp, &snap_binds, false, true, pinned_fd, limit)?;
+                    timeline!("policy_end", chunk);
+                    crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
+                    Ok::<_, anyhow::Error>(map)
+                });
+            crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_join")?;
+            joined_policy = accept_join(maps, record_mod_csimp);
+            plan_failed = !joined_policy;
+        }
+        let replay_result = if joined_policy { Ok(()) } else {
+            crate::zygote::kernel_replay_modules_exec_pinned(
             store_root,
             cfg,
             &union_replay,
@@ -3731,7 +3915,10 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             false,
             pinned_fd,
             None,
-        ) {
+            )
+        };
+        timeline!("union_end", union_replay.len());
+        match replay_result {
             Ok(()) => {
                 let _ =
                     crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
@@ -3865,6 +4052,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     };
 
     let audit_chunk_worker = |chunk: &[String]| -> Result<AuditBatchWorkerOutcome> {
+        timeline!("policy_start", chunk);
         let mut chunk_outcomes: AuditBatchWorkerOutcome = HashMap::with_capacity(chunk.len());
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
         let chunk_skip_replay = (is_untrusted && pre_replayed)
@@ -3925,10 +4113,16 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 );
             }
         }
+        timeline!("policy_end", chunk);
         Ok(chunk_outcomes)
     };
 
-    if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > 8 {
+    let adaptive = !is_untrusted && explicit_audit_batch.is_none() && compile_load.is_some()
+        && std::env::var("TURBO_LEAN_POLICY_CHUNK").as_deref() == Ok("adaptive");
+    let serial_threshold = if adaptive { 4 } else { 8 };
+    if joined_policy {
+        for m in &audit { record_snapshot_pass(&mut per_mod, m); }
+    } else if !plan_failed && !is_untrusted && explicit_audit_batch.is_none() && audit.len() > serial_threshold {
         // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase),
         // also bounded by `TURBO_LEAN_JOBS` so overlapped audit workers never oversubscribe
         // CPU cores alongside active compile workers.
@@ -3952,8 +4146,28 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             .min(audit.len().div_ceil(min_chunk))
             .clamp(1, 4);
         let chunk_sz = audit.len().div_ceil(parallelism).clamp(min_chunk, 64);
-        let chunks: Vec<&[String]> = audit.chunks(chunk_sz).collect();
-        if chunks.len() > 1 && parallelism > 1 {
+        let (parallelism, chunk_sz) = if adaptive {
+            let rss_mb = std::env::var("TURBO_LEAN_REPLAY_WORKER_RSS_MB").ok()
+                .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&v| v > 0)
+                .unwrap_or(crate::zygote::DEFAULT_REPLAY_WORKER_RSS_MB);
+            let headroom = crate::shm_cache::policy_memory_headroom();
+            let cap = headroom.map_or(worker_budget, |b| {
+                worker_budget.min((b / rss_mb.saturating_mul(1 << 20)) as usize)
+            });
+            let busy = compile_load.map_or(0, |v| v.load(Ordering::Relaxed));
+            let jobs = jobs_cap.min(std::thread::available_parallelism().map_or(1, usize::from));
+            timeline!("occupancy", (audit.len(), jobs, busy, cap, headroom));
+            tail_policy_plan(audit.len(), jobs, cap, busy)
+        } else {
+            (parallelism, chunk_sz)
+        };
+        // A capped chunk size can produce more chunks than slots on a large drain.
+        let groups: Vec<&[String]> = audit.chunks(chunk_sz).collect();
+        for chunks in groups.chunks(parallelism) {
+            if chunks.len() == 1 {
+                per_mod.extend(audit_chunk_worker(chunks[0])?);
+                continue;
+            }
             let chunk_results: Vec<Result<AuditBatchWorkerOutcome>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
@@ -3973,12 +4187,6 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             });
             for chunk_res in chunk_results {
                 for (m, outcome) in chunk_res? {
-                    per_mod.insert(m, outcome);
-                }
-            }
-        } else {
-            for chunk in chunks {
-                for (m, outcome) in audit_chunk_worker(chunk)? {
                     per_mod.insert(m, outcome);
                 }
             }
@@ -4223,6 +4431,7 @@ pub(super) fn run_audit_or_replay_batch_worker(
         lean_path_env,
         is_untrusted,
         &mut epoch,
+        None,
     )
     .map(|r| r.outcomes)
 }
@@ -4237,6 +4446,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     lean_path_env: &str,
     is_untrusted: bool,
     epoch: &mut crate::zygote::EpochAuditClosure,
+    compile_load: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<AuditBatchWorkerResult> {
     if mod_names.is_empty() {
         return Ok(AuditBatchWorkerResult {
@@ -4247,6 +4457,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     if is_untrusted {
         crate::zygote::validate_untrusted_audit_caller_paths(cfg, lean_path_env, &[])?;
     }
+    timeline!("snapshot_start", mod_names.len());
     match crate::zygote::materialize_bound_audit_closure_in_epoch(
         cfg,
         mod_names,
@@ -4254,6 +4465,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
         epoch,
     ) {
         Ok(snap) => {
+            timeline!("snapshot_end", mod_names.len());
             let snap = std::sync::Arc::new(snap);
             run_audit_or_replay_batch_worker_bound_with_csimp(
                 store_root,
@@ -4263,6 +4475,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                 &snap,
                 lean_path_env,
                 is_untrusted,
+                compile_load,
             )
         }
         // Too little disk for the batch: each module alone would copy again, draining it.
@@ -4296,6 +4509,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                             &snap,
                             lean_path_env,
                             is_untrusted,
+                            compile_load,
                         ) {
                             Ok(mut sub) => {
                                 if let Some(v) = sub.outcomes.remove(m) {
