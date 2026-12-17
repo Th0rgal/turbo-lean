@@ -64,3 +64,8 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 
 - **PARTIAL** (`f523648a` → `5ff77cff`). Synthetic release preflight exceeded the 1.5 s intervention threshold. Deduplication cut the single 15,020-module screen from 7.691 to 3.725 s, mostly in output validation.
 - **Keep coalescing opt-in.** Three interleaved Batteries rounds: audited wall vs `14edbd36` improved 5.03% at four jobs but regressed 2.18% at sixteen. The within-binary sixteen-job wall effect changed sign between campaigns. [Measurements, attribution and evidence limitations](programs/cold-build/EXP-A02.md).
+
+### `EXP-A03` — Policy indexing and cold parity (Program A, Epoch 3)
+
+- **PARTIAL** (`01113e59` → `0c40dd32`). Without queue holdback, policy chunk floor 32 vs E3 default cut median import + policy CPU from 15.72 to 9.01 s (4 jobs) and 10.86 to 7.10 s (16). Wall −13.70%/+3.03%; keep opt-in.
+- **Parity unconfirmed.** Default Turbo lost two of three paired rounds against Lake at each width. At 16 jobs 163/189 Turbo compiler processes received a one-thread budget. Neither a blanket cap nor depth weighting consistently helped. [Trial tables, diagnostics and archive limitation](programs/cold-build/EXP-A03.md).
