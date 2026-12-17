@@ -401,8 +401,12 @@ fn visit_workspace_outputs(
     dag: Option<&ModuleDag>,
     mut visit: impl FnMut(&Path, bool) -> Result<()>,
 ) -> Result<()> {
-    use crate::module_builder::{canonicalize_path_with_missing_tail as resolve, module_name_to_rel_slash, package_config_path, GlobSpec};
+    use crate::module_builder::{module_name_to_rel_slash, package_config_path, GlobSpec};
     use std::collections::BTreeSet;
+
+    // H-B11: one preflight resolves each directory prefix once (see the memo's doc).
+    let resolved = std::cell::RefCell::new(std::collections::HashMap::new());
+    let resolve = |p: &Path| crate::module_builder::canonicalize_path_with_missing_tail_memo(p, &mut resolved.borrow_mut());
 
     let present = |path: &Path| -> Result<bool> {
         match fs::symlink_metadata(path) {
@@ -484,11 +488,18 @@ fn visit_workspace_outputs(
     // owner and its output also ends ownership, even for a missing directory.
     let owner = |path: &Path| packages.iter().filter(|p| path.starts_with(p)).max_by_key(|p| p.components().count())
         .context("missing Lake output owner");
+    // Directories already shown to hold no package metadata during this preflight (H-B11).
+    let unconfigured = std::cell::RefCell::new(std::collections::HashSet::<PathBuf>::new());
     let check_dir = |root: &Path, dir: &Path| -> Result<()> {
         anyhow::ensure!(owner(dir)? == root && resolve(dir)? == dir
             && containers.iter().all(|c| !dir.starts_with(c) || root.starts_with(c)),
             "cannot infer Lake output ownership under {}", dir.display());
-        dir.ancestors().take_while(|p| *p != root).try_for_each(|p| check_metadata(p, false))
+        dir.ancestors().take_while(|p| *p != root).try_for_each(|p| {
+            if unconfigured.borrow().contains(p) { return Ok(()); }
+            check_metadata(p, false)?;
+            unconfigured.borrow_mut().insert(p.to_owned());
+            Ok(())
+        })
     };
     let (mut builds, mut destinations, mut binaries, mut binary_files) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let (mut protected, mut refresh) = (std::collections::HashSet::new(), BTreeSet::new());
@@ -595,12 +606,13 @@ fn visit_workspace_outputs(
     // a name the listing lacks but matches case-insensitively (casefolded or case-insensitive
     // filesystems) is decided by `lstat` as before.
     type Listing = Option<(std::collections::HashMap<std::ffi::OsString, fs::FileType>, std::collections::HashSet<String>)>;
-    let mut listings: std::collections::HashMap<PathBuf, Listing> = std::collections::HashMap::new();
+    let mut listings: std::collections::HashMap<PathBuf, std::rc::Rc<Listing>> = std::collections::HashMap::new();
+    let mut last_listing: Option<(PathBuf, std::rc::Rc<Listing>)> = None;
     let mut leaf_is_absent_or_file = |path: &Path| -> Result<bool> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(!present(path)? || fs::symlink_metadata(path)?.is_file());
         };
-        if !listings.contains_key(parent) {
+        if !last_listing.as_ref().is_some_and(|(p, _)| p.as_path() == parent) && !listings.contains_key(parent) {
             let listing = match fs::read_dir(parent) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
@@ -614,9 +626,13 @@ fn visit_workspace_outputs(
                     Some((types, lower))
                 }
             };
-            listings.insert(parent.to_owned(), listing);
+            listings.insert(parent.to_owned(), std::rc::Rc::new(listing));
         }
-        Ok(match &listings[parent] {
+        if !last_listing.as_ref().is_some_and(|(p, _)| p.as_path() == parent) {
+            last_listing = Some((parent.to_owned(), listings[parent].clone()));
+        }
+        let listing = last_listing.as_ref().map(|(_, l)| l.clone()).context("missing output listing")?;
+        Ok(match listing.as_ref() {
             None => true,
             Some((types, _)) if types.contains_key(name) => types[name].is_file(),
             Some((_, lower)) if lower.contains(&name.to_string_lossy().to_lowercase()) => {
@@ -630,22 +646,32 @@ fn visit_workspace_outputs(
     // child (the only entries a leaf's own or dotted-stem sibling lookup can hit).
     let protected_parents: std::collections::HashSet<&Path> = protected.iter().filter_map(|p| p.parent()).collect();
     let mut parents: std::collections::HashMap<PathBuf, (PathBuf, bool)> = std::collections::HashMap::new();
+    // A leaf can only be a package root if its file name is one (cheap prefilter of `packages`).
+    let package_names: std::collections::HashSet<&std::ffi::OsStr> = packages.iter().filter_map(|p| p.file_name()).collect();
+    // Consecutive leaves share a parent (a module's artifacts): reuse its decided state.
+    let mut last: Option<(PathBuf, PathBuf, PathBuf, bool)> = None;
     let mut check_file = |root: &Path, path: PathBuf| -> Result<()> {
         let parent = path.parent().context("missing output parent")?;
-        // Only the immutable namespace lookup is shared. Each leaf still has its own
-        // dotted-stem, package ownership and non-following type checks.
-        if !checked.get(parent).is_some_and(|roots| roots.iter().any(|r| r == root)) {
-            anyhow::ensure!(!protected_prefix(parent), "cannot infer Lake output ownership for {}", path.display());
-            check_dir(root, parent)?;
-            checked.entry(parent.to_owned()).or_default().push(root.to_owned());
+        let hit = last.as_ref().is_some_and(|(p, r, _, _)| p.as_path() == parent && r.as_path() == root);
+        if !hit {
+            // Only the immutable namespace lookup is shared. Each leaf still has its own
+            // dotted-stem, package ownership and non-following type checks.
+            if !checked.get(parent).is_some_and(|roots| roots.iter().any(|r| r == root)) {
+                anyhow::ensure!(!protected_prefix(parent), "cannot infer Lake output ownership for {}", path.display());
+                check_dir(root, parent)?;
+                checked.entry(parent.to_owned()).or_default().push(root.to_owned());
+            }
+            if !parents.contains_key(parent) {
+                let child = protected_parents.contains(parent);
+                parents.insert(parent.to_owned(), (owner(parent)?.clone(), child));
+            }
+            let (parent_owner, protected_child) = &parents[parent];
+            last = Some((parent.to_owned(), root.to_owned(), parent_owner.clone(), *protected_child));
         }
-        if !parents.contains_key(parent) {
-            let child = protected_parents.contains(parent);
-            parents.insert(parent.to_owned(), (owner(parent)?.clone(), child));
-        }
-        let (parent_owner, protected_child) = &parents[parent];
+        let (_, _, parent_owner, protected_child) = last.as_ref().context("missing output parent state")?;
         anyhow::ensure!(!(*protected_child && (protected.contains(&path) || protected_stem(&path))), "cannot infer Lake output ownership for {}", path.display());
-        let owner_ok = if packages.contains(&path) { path == root } else { parent_owner.as_path() == root };
+        let is_package = path.file_name().is_some_and(|n| package_names.contains(n)) && packages.contains(&path);
+        let owner_ok = if is_package { path == root } else { parent_owner.as_path() == root };
         anyhow::ensure!(owner_ok && leaf_is_absent_or_file(&path)?,
             "ambiguous Lake output ownership for {}", path.display());
         Ok(())

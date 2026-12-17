@@ -244,6 +244,40 @@ mod output_ownership {
         Ok(())
     }) }
 
+    /// H-B11: the per-preflight resolver memo returns exactly what the uncached resolver does for
+    /// paths sharing prefixes (missing tails, a symlinked directory, a file mid-path, a dangling
+    /// symlink that fails closed), and a build directory swapped for a symlink is still refused.
+    #[test]
+    fn preflight_resolver_memo_matches_uncached_resolution_hb11() -> Result<()> { fixture(|tmp, _store| {
+        use crate::module_builder::{canonicalize_path_with_missing_tail as plain, canonicalize_path_with_missing_tail_memo as memo};
+        use std::os::unix::fs::symlink;
+        let base = tmp.canonicalize()?.join("hb11-resolve");
+        fs::create_dir_all(base.join("real/sub"))?;
+        fs::write(base.join("real/file.txt"), b"x")?;
+        symlink(base.join("real"), base.join("link"))?;
+        symlink(base.join("gone"), base.join("dangling"))?;
+        let mut cache = std::collections::HashMap::new();
+        for rel in ["real/sub", "real/sub/missing/deeper", "link", "link/sub", "link/sub/missing", "link/file.txt", "real/file.txt/x", "missing/a/b", "link/missing.olean", "real/sub/Mod.olean"] {
+            let p = base.join(rel);
+            assert_eq!(memo(&p, &mut cache)?, plain(&p)?, "{rel}");
+            assert_eq!(memo(&p, &mut cache)?, plain(&p)?, "{rel} (memoized)");
+        }
+        assert!(memo(&base.join("link/sub"), &mut cache)?.starts_with(base.join("real")), "a symlinked prefix resolves to its target");
+        assert!(plain(&base.join("dangling")).is_err() && memo(&base.join("dangling"), &mut cache).is_err());
+        assert!(plain(&base.join("dangling/x")).is_err() && memo(&base.join("dangling/x"), &mut cache).is_err());
+
+        let root = project(tmp, "hb11-resolve-layout", "[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
+            &[("App/A.lean", "def a := 1\n")])?;
+        let (lib, elsewhere) = (root.join(".lake/build/lib/lean/App"), root.join(".lake/elsewhere"));
+        fs::create_dir_all(&lib)?;
+        assert!(super::freshness::validate_check_layout(&root).is_ok());
+        fs::remove_dir(&lib)?;
+        fs::create_dir_all(&elsewhere)?;
+        symlink(&elsewhere, &lib)?;
+        assert!(refused(super::freshness::validate_check_layout(&root)), "a symlinked artifact directory is refused");
+        Ok(())
+    }) }
+
     /// H-B11 diagnostic (`TL_DIAG_LAYOUT=<dir>`): wall time of `validate_check_layout` on a real tree.
     #[test]
     #[ignore]
