@@ -127,6 +127,7 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.nestedContainerAllowlist,
   `TurboLean.ZygoteWorker.plainContainerSort,
   `TurboLean.ZygoteWorker.plainContainerParamsOk,
+  `TurboLean.ZygoteWorker.nonLiftingPolySum,
   `TurboLean.ZygoteWorker.plainNestedContainer,
   `TurboLean.ZygoteWorker.plainCtorFieldsOk,
   `TurboLean.ZygoteWorker.plainFieldOk,
