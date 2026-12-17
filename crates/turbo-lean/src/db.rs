@@ -2302,7 +2302,7 @@ impl TurboStore {
         // Failure to qualify for borrowing is not a failure to produce.
         // Never derive ownership, a new pin or audit authority from this FD.
         if meta.mode() & 0o7777 != 0o444 || meta.len() != size {
-            return Ok(NativePeer::LocalCopy);
+            return Ok(NativePeer::LocalCopy(meta));
         }
         let registered: bool = self.conn.query_row(
             "SELECT EXISTS (
@@ -2327,13 +2327,13 @@ impl TurboStore {
             |r| r.get(0),
         )?;
         if !registered {
-            return Ok(NativePeer::LocalCopy);
+            return Ok(NativePeer::LocalCopy(meta));
         }
         let mut digest = blake3::Hasher::new();
         let length = std::io::copy(&mut peer, &mut digest)?;
         anyhow::ensure!(length == meta.len(), "Native peer size changed");
         if digest.finalize().to_hex().as_str() != hash {
-            return Ok(NativePeer::LocalCopy);
+            return Ok(NativePeer::LocalCopy(meta));
         }
         durability_barrier(&peer)?;
         let current = fs::symlink_metadata(&dest)?;
@@ -3911,6 +3911,21 @@ impl TurboStore {
             Some(lower_bulk_integrity_pragmas(&self.conn))
         };
         let tx = write_tx(&self.conn)?;
+        // BEGIN IMMEDIATE stabilizes the provenance rows. Exclude cooperating
+        // physical replacements through COMMIT as well. Neither lock alone
+        // suffices: a writer may have swapped identical bytes before its SQL.
+        let fence = if checked {
+            let root = open_dir_fd(&self.root, false)?;
+            root.try_lock().context("CAS replacement active at CI commit")?;
+            for (hash, _, _, inode) in reg_blobs {
+                let (_, meta) = open_regular_nofollow(&self.blob_path(hash))?;
+                anyhow::ensure!(meta.ino() as i64 == *inode,
+                    "Native CI registration changed before commit: {hash}");
+            }
+            Some(root)
+        } else {
+            None
+        };
 
         tx.execute(
             "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
@@ -3927,6 +3942,8 @@ impl TurboStore {
                 "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
                  ON CONFLICT(blob_hash) DO UPDATE SET
+                    inode = CASE WHEN excluded.trust_domain = 'trusted'
+                                 THEN excluded.inode ELSE blobs.inode END,
                     last_accessed = excluded.last_accessed,
                     size_bytes = CASE WHEN excluded.size_bytes > 0 THEN excluded.size_bytes ELSE blobs.size_bytes END,
                     pin_level = MAX(blobs.pin_level, excluded.pin_level),
@@ -3942,6 +3959,30 @@ impl TurboStore {
                     pin_level,
                     trust_domain
                 ])?;
+            }
+        }
+
+        // References are deliberately omitted from new inode registrations.
+        // Refresh their pin and access metadata within the same transaction.
+        if checked {
+            let mut accounted: std::collections::HashSet<&str> =
+                reg_blobs.iter().map(|b| b.0.as_str()).collect();
+            for out in outputs {
+                if accounted.insert(&out.blob_hash) {
+                    // Recheck the trusted join, matching open inode, pin,
+                    // immutable mode, raw bytes and durability inside the fence.
+                    anyhow::ensure!(matches!(
+                        self.inspect_native_peer(&out.blob_hash, &out.kind, &out.rel_path, out.size_bytes)?,
+                        NativePeer::Eligible
+                    ), "Native CI reference changed before commit: {}", out.blob_hash);
+                    let count = tx.execute(
+                        "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
+                         WHERE blob_hash=?3 AND trust_domain='trusted' AND kind=?4
+                           AND size_bytes=?5 AND pin_level >= 1",
+                        params![pin_level, now, out.blob_hash, out.kind, out.size_bytes],
+                    )?;
+                    anyhow::ensure!(count == 1, "Native CI reference disappeared");
+                }
             }
         }
 
@@ -4037,7 +4078,16 @@ impl TurboStore {
             )?;
         }
 
+        #[cfg(test)]
+        if checked {
+            BEFORE_CI_COMMIT.with(|hook| {
+                if let Some(run) = hook.take() {
+                    run();
+                }
+            });
+        }
         let commit_res = tx.commit();
+        drop(fence);
         drop(_pragma_guard);
         let _ = fs::remove_file(
             self.root
@@ -5988,6 +6038,7 @@ fn verify_open_cas_blob(mut file: File, hash: &str, expected_len: u64) -> Result
 thread_local! {
     static AFTER_UNIT_STAGE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     static BEFORE_UNIT_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    static BEFORE_CI_COMMIT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 // Canonical CAS destinations are <root>/blobs/<prefix>/<digest>. The
@@ -6015,7 +6066,222 @@ fn rename_cas_output(src: &Path, dst: &Path) -> std::io::Result<()> {
 enum NativePeer {
     Missing,
     Eligible,
-    LocalCopy,
+    // Identity observed on the opened file, never a later pathname sample.
+    LocalCopy(fs::Metadata),
+}
+
+fn same_native_peer(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    a.is_file() && b.is_file() && a.dev() == b.dev() && a.ino() == b.ino()
+        && a.ctime() == b.ctime() && a.ctime_nsec() == b.ctime_nsec()
+}
+
+/// Retain the independently checked local bytes until the guarded recheck.
+/// Eligible hints share one unlinked data file. It supplies no link authority.
+#[derive(Default)]
+pub(crate) struct PreparedNativeBatch {
+    entries: Vec<(BlobEntry, NativeSource)>,
+    backup: Option<File>,
+}
+
+enum NativeSource {
+    Staged(NativeStaging),
+    Backup(u64),
+}
+
+struct PendingSlot;
+
+impl PendingSlot {
+    fn reserve() -> Option<Self> {
+        let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let cap = exclusively_created_cas_registry_max_entries();
+        // Keep one regular insertion slot available even with no live seals.
+        if reg.pending + reg.entries.len() >= cap || reg.pending >= cap - 1 {
+            return None;
+        }
+        reg.pending += 1;
+        Some(Self)
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.pending -= 1;
+    }
+}
+
+struct NativeStaging {
+    path: PathBuf,
+    pin: Option<File>,
+    slot: Option<PendingSlot>,
+}
+
+impl Drop for NativeStaging {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl NativeStaging {
+    fn create(store: &TurboStore, hash: &str, bytes: &[u8], immediate: bool) -> Result<Self> {
+        let stage = store.root.join("staging");
+        ensure_dir_tracking(&stage, &store.root)?;
+        let (mut file, path) = open_unique_staging_file(&stage, hash, 0o600)?;
+        let mut staged = Self { path, pin: None, slot: None };
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o444))?;
+        durability_barrier(&file)?;
+        // An immediate publication uses only a transient descriptor. A
+        // retained pin consumes one slot until transferred or discarded.
+        if !immediate {
+            staged.slot = PendingSlot::reserve();
+        }
+        if immediate || staged.slot.is_some() {
+            staged.pin = Some(open_pinned_readonly_cas_fd(&file, &staged.path)?);
+        }
+        Ok(staged)
+    }
+
+    fn bytes(&self, entry: &BlobEntry) -> Result<Vec<u8>> {
+        let (bytes, _) = read_regular_nofollow(&self.path).context("Missing native snapshot")?;
+        anyhow::ensure!(bytes.len() as u64 == entry.size_bytes
+            && blake3::hash(&bytes).to_hex().as_str() == entry.blob_hash,
+            "Native snapshot changed");
+        Ok(bytes)
+    }
+}
+
+impl PreparedNativeBatch {
+    fn save_local(&mut self, store: &TurboStore, bytes: &[u8]) -> Result<u64> {
+        use std::io::Seek;
+        if self.backup.is_none() {
+            let dir = store.root.join("staging");
+            ensure_dir_tracking(&dir, &store.root)?;
+            let (file, path) = open_unique_staging_file(&dir, "native-local", 0o600)?;
+            fs::remove_file(path)?;
+            self.backup = Some(file);
+        }
+        let file = self.backup.as_mut().context("Missing native backup")?;
+        let offset = file.stream_position()?;
+        file.write_all(bytes)?;
+        Ok(offset)
+    }
+
+    fn load_local(backup: Option<&File>, offset: u64, entry: &BlobEntry) -> Result<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let file = backup.context("Missing native backup")?;
+        let mut bytes = vec![0; usize::try_from(entry.size_bytes)?];
+        file.read_exact_at(&mut bytes, offset)?;
+        anyhow::ensure!(blake3::hash(&bytes).to_hex().as_str() == entry.blob_hash,
+            "Native local backup changed");
+        Ok(bytes)
+    }
+
+    pub(crate) fn prepare(
+        &mut self, store: &TurboStore, entry: &BlobEntry, bytes: &[u8],
+    ) -> Result<()> {
+        let hash = &entry.blob_hash;
+        anyhow::ensure!(entry.size_bytes == bytes.len() as u64
+            && blake3::hash(bytes).to_hex().as_str() == hash, "Local digest mismatch");
+        let source = match store.inspect_native_peer(hash, &entry.kind, &entry.rel_path, entry.size_bytes)? {
+            NativePeer::Eligible => NativeSource::Backup(self.save_local(store, bytes)?),
+            _ => NativeSource::Staged(NativeStaging::create(store, hash, bytes, false)?),
+        };
+        self.entries.push((entry.clone(), source));
+        Ok(())
+    }
+
+    pub(crate) fn publish(
+        self,
+        store: &TurboStore,
+        _guard: &File,
+        registrations: &mut Vec<(String, String, i64, i64)>,
+    ) -> Result<()> {
+        let Self { entries, backup } = self;
+        let mut dirs = std::collections::BTreeSet::new();
+        let result = (|| -> Result<()> {
+            let mut work = Vec::new();
+            // Fail on ambiguous kinds, missing peers and changed snapshots
+            // before linking any full-action outputs.
+            for (entry, source) in entries {
+                let e = &entry;
+                let observed = match store.reference_checked_native_blob(
+                    &e.blob_hash, &e.kind, &e.rel_path, e.size_bytes, Some(&mut dirs),
+                )? {
+                    NativePeer::Eligible => continue,
+                    NativePeer::Missing => None,
+                    NativePeer::LocalCopy(meta) => Some(meta),
+                };
+                // Validate the entire batch before publishing its first file.
+                match &source {
+                    NativeSource::Staged(staged) => { staged.bytes(e)?; }
+                    NativeSource::Backup(offset) => { Self::load_local(backup.as_ref(), *offset, e)?; }
+                }
+                work.push((entry, source, observed));
+            }
+            for (entry, source, observed) in work {
+                let hash = &entry.blob_hash;
+                let dest = store.blob_path(hash);
+                let parent = dest.parent().expect("blob shard");
+                dirs.insert(parent.to_owned());
+                dirs.extend(ensure_dir_tracking(parent, &store.root)?);
+                let mut staged = match source {
+                    NativeSource::Staged(snapshot) if snapshot.pin.is_some() => snapshot,
+                    NativeSource::Staged(snapshot) => {
+                        NativeStaging::create(store, hash, &snapshot.bytes(&entry)?, true)?
+                    }
+                    NativeSource::Backup(offset) => {
+                        let bytes = Self::load_local(backup.as_ref(), offset, &entry)?;
+                        NativeStaging::create(store, hash, &bytes, true)?
+                    }
+                };
+                let mut pin = staged.pin.take().context("Missing private pin")?;
+                let meta = pin.metadata()?;
+                let key = (meta.dev(), meta.ino());
+                let current = fs::symlink_metadata(&staged.path)?;
+                anyhow::ensure!(current.is_file() && current.mode() & 0o7777 == 0o444
+                    && current.nlink() == 1 && (current.dev(), current.ino()) == key,
+                    "Lost private staging ownership");
+                verify_fd_digest(&mut pin, Some(hash), Some(entry.size_bytes))?;
+                let links = match link_regular_nofollow(&staged.path, &dest) {
+                    Ok(()) => 2,
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        match store.reference_checked_native_blob(
+                            hash, &entry.kind, &entry.rel_path, entry.size_bytes, Some(&mut dirs),
+                        )? {
+                            NativePeer::Eligible => continue,
+                            NativePeer::LocalCopy(m)
+                                if observed.as_ref().is_some_and(|prior| same_native_peer(prior, &m)) => {
+                                // Only the fresh, synced private inode may replace an
+                                // ineligible file. Never seal or promote the peer.
+                                anyhow::ensure!(same_native_peer(&m, &fs::symlink_metadata(&dest)?),
+                                    "Native destination changed before repair");
+                                rename_cas_output(&staged.path, &dest)?;
+                                1
+                            }
+                            _ => anyhow::bail!("Unverified concurrent CAS publication"),
+                        }
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                let (mut linked, m) = open_regular_nofollow(&dest)?;
+                anyhow::ensure!((m.dev(), m.ino()) == key && m.mode() == meta.mode()
+                    && m.nlink() == links, "Lost native publication ownership");
+                verify_fd_digest(&mut linked, Some(hash), Some(entry.size_bytes))?;
+                drop(staged.slot.take());
+                register_sealed_cas_inode(pin, &m, hash);
+                let ino = m.ino() as i64;
+                registrations.push((hash.clone(), entry.kind, entry.size_bytes as i64, ino));
+            }
+            Ok(())
+        })();
+        let mut dirs: Vec<_> = dirs.into_iter().collect();
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        for dir in dirs {
+            sync_dir(&dir)?;
+        }
+        result
+    }
 }
 
 /// Stage into a unique temporary file `<stage_dir>/<stem>.<pid>.<seq>.<nanos>.tmp`, populate it via
@@ -6381,6 +6647,7 @@ struct ExclusivelyCreatedCasEntry {
 
 #[cfg(unix)]
 struct ExclusivelyCreatedCasRegistry {
+    pending: usize,
     entries: std::collections::HashMap<ExclusivelyCreatedCasKey, ExclusivelyCreatedCasEntry>,
     order: std::collections::VecDeque<(ExclusivelyCreatedCasKey, u64)>,
     next_seq: u64,
@@ -6407,6 +6674,7 @@ fn exclusively_created_cas_registry() -> &'static std::sync::Mutex<ExclusivelyCr
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| {
         std::sync::Mutex::new(ExclusivelyCreatedCasRegistry {
+            pending: 0,
             entries: std::collections::HashMap::new(),
             order: std::collections::VecDeque::new(),
             next_seq: 1,
@@ -6469,6 +6737,13 @@ fn seal_exclusively_created_cas_inode(
             "sealed CAS staging inode remained writable or non-regular",
         ));
     }
+    Ok(register_sealed_cas_inode(pinned_ro_fd, &meta, expected_hash))
+}
+
+// Accept only an existing read-only pin obtained from our exclusive creation.
+fn register_sealed_cas_inode(
+    pinned_ro_fd: File, meta: &fs::Metadata, expected_hash: &str,
+) -> ExclusivelyCreatedCasKey {
     let key = (meta.dev(), meta.ino());
     let cap = exclusively_created_cas_registry_max_entries();
     let mut evicted_fds: Vec<File> = Vec::new();
@@ -6479,7 +6754,7 @@ fn seal_exclusively_created_cas_inode(
         if let Some(prev) = reg.entries.remove(&key) {
             evicted_fds.push(prev.pinned_ro_fd);
         }
-        while reg.entries.len() >= cap {
+        while reg.entries.len() + reg.pending >= cap {
             let Some((old_key, old_seq)) = reg.order.pop_front() else {
                 break;
             };
@@ -6508,7 +6783,7 @@ fn seal_exclusively_created_cas_inode(
         );
     }
     drop(evicted_fds);
-    Ok(key)
+    key
 }
 
 #[cfg(unix)]
@@ -7623,9 +7898,9 @@ mod tests {
         assert_eq!(fs::read(root.join(&c.rel_path))?, b"code");
         assert_eq!(fs::read(&dst)?, b"hash");
         assert!(reuse_worktree_outputs(&root, &pair).is_err());
-        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, None, None, None, true).is_ok());
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, None, None, None, true, None).is_ok());
         fs::remove_file(root.join(&c.rel_path))?;
-        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, None, None, None, true).is_err());
+        assert!(crate::lake_build::stage_lake_build_outputs(&store, &root, None, None, None, true, None).is_err());
         fs::write(root.join(&c.rel_path), b"stale")?;
         store.materialize_into_worktree(&root, "proj", &[trace])?;
         assert!(!dst.exists() && !root.join(&c.rel_path).exists());
