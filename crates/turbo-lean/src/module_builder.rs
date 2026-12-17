@@ -22766,4 +22766,163 @@ end Fixture
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// cedar-spec `b182068f` `cedar-lean/lakefile.lean` (license header and six more identical
+    /// `lean_lib ... defaultFacets` blocks dropped).
+    const CEDAR_LAKEFILE: &str = r##"import Lake
+open Lake DSL
+
+meta if get_config? env = some "dev" then -- dev is so not everyone has to build it
+require "leanprover" / "doc-gen4" @ git "v4.36.0"
+
+require "leanprover-community" / "batteries" @ git "v4.36.0"
+
+package Cedar
+
+@[default_target]
+lean_lib Cedar where
+  defaultFacets := #[LeanLib.staticFacet]
+
+@[default_target]
+lean_lib SymCC where
+  defaultFacets := #[LeanLib.staticFacet]
+
+lean_lib Cedar.SymCC where
+  defaultFacets := #[LeanLib.staticFacet]
+
+lean_exe CedarUnitTests where
+  root := `UnitTest.Main
+
+lean_exe CedarSymTests where
+  root := `SymTest.Main
+
+lean_exe Cli where
+  root := `Cli.Main
+
+-- Check that a .lean file imports all files in its corresponding directory
+partial def checkThmFile (module : String) (paths : List System.FilePath) : IO Nat := do
+  let path := paths.head!
+  let dir := path.withExtension ""
+  if ← dir.isDir then
+    let contents ← paths.mapM IO.FS.readFile
+    let mod_files ← dir.readDir
+    let mut exitCode := 0
+
+    for file in mod_files.toList do
+      let file_name := file.fileName
+      if file_name.endsWith ".lean" then
+        let subModule := s!"{module}.{file_name.dropEnd 5}"
+        let expectedImports := [s!"import {subModule}\n", s!"import all {subModule}\n"]
+        if contents.all λ content =>
+            expectedImports.all λ expected => content.replace expected "" == content
+        then
+          IO.println s!"{path} missing import: import {subModule}"
+          exitCode := 1
+        let subExitCode ← checkThmFile subModule (dir / file_name :: paths)
+        if subExitCode != 0 then
+          exitCode := subExitCode
+
+    return exitCode
+  else
+    return 0
+
+/--
+Check that Cedar.Thm imports all top level proofs recursively.
+
+USAGE:
+  lake run checkThm
+  lake lint
+-/
+@[lint_driver]
+script checkThm do
+  let exitCode ← checkThmFile "Cedar.Thm" [⟨"Cedar/Thm.lean"⟩, ⟨"SymCC.lean"⟩]
+  return ⟨exitCode⟩
+"##;
+    /// teorth/analysis `554b68e7` `lakefile.lean`, verbatim.
+    const ANALYSIS_LAKEFILE: &str = r##"import Lake
+open Lake DSL
+
+package «Analysis» where
+  -- Settings applied to both builds and interactive editing
+  leanOptions := #[
+    ⟨`pp.unicode.fun, true⟩, -- pretty-prints `fun a ↦ b`
+    ⟨`doc.verso, true⟩ -- use Verso-format docstrings
+  ]
+  -- Settings applied only to command line builds
+  moreLeanArgs := #[
+    "-Dwarn.sorry=false" -- suppress warnings about `sorry` on the command line; remove when project is complete
+  ]
+  -- add any additional package configuration options here
+
+meta if get_config? env = some "dev" then
+require «doc-gen4» from git "https://github.com/leanprover/doc-gen4" @ "v4.36.0"
+
+require verso from git
+  "https://github.com/leanprover/verso" @ "v4.36.0"
+
+-- Require Mathlib (the comprehensive library of mathematics in Lean)
+require mathlib from git
+  "https://github.com/leanprover-community/mathlib4.git" @ "v4.36.0"
+
+
+@[default_target]
+lean_lib «Analysis» where
+  -- add any library configuration options here
+"##;
+
+    /// #810: the cedar-spec and teorth/analysis lakefiles pass as written; every construct that
+    /// would let Lake's elaboration of the lakefile diverge from the static reading still fails
+    /// closed, with its line, and all such lines are reported at once.
+    #[test]
+    fn lakefile_compat_810_inert_scripts_helpers_and_meta_if_require() -> Result<()> {
+        let dir = make_temp_test_dir("compat_810");
+        let lean = |body: &str| -> Result<PackageConfig> { fs::write(dir.join("lakefile.lean"), body)?; parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), true) };
+        let manifest = |pkgs: &[&str]| fs::write(dir.join("lake-manifest.json"), serde_json::json!({"version": "1.1.0", "packagesDir": ".lake/packages",
+            "packages": pkgs.iter().map(|n| serde_json::json!({"type": "path", "scope": "", "name": n, "inherited": false, "dir": format!(".lake/packages/{}", n.trim_matches(['«', '»'])), "configFile": "lakefile.lean"})).collect::<Vec<_>>()}).to_string());
+        manifest(&["batteries"])?;
+        let cedar = lean(CEDAR_LAKEFILE)?;
+        assert!(cedar.unsupported.is_none() && cedar.libs.len() == 3 && cedar.exes.len() == 3, "{cedar:?}");
+        assert_eq!(cedar.default_targets, ["Cedar", "SymCC"]);
+        // teorth/analysis lists the `-K env=dev` package `«doc-gen4»` in its manifest; no source imports it.
+        fs::create_dir_all(dir.join(".lake/packages/doc-gen4/DocGen4"))?;
+        fs::write(dir.join(".lake/packages/doc-gen4/DocGen4/Output.lean"), "")?;
+        manifest(&["mathlib", "verso", "«doc-gen4»"])?;
+        fs::write(dir.join("Analysis.lean"), "import Mathlib\n")?;
+        let analysis = lean(ANALYSIS_LAKEFILE)?;
+        assert!(analysis.unsupported.is_none() && analysis.lean_options.len() == 2, "{analysis:?}");
+        fs::write(dir.join("Analysis.lean"), "import Mathlib\nimport DocGen4.Output\n")?;
+        let err = lean(ANALYSIS_LAKEFILE).unwrap_err().to_string();
+        assert!(err.contains("`doc-gen4` (`meta if` in") && err.contains("at line 16)"), "{err}");
+        fs::write(dir.join("Analysis.lean"), "import Mathlib\n")?;
+        let tail = "package demo\nlean_lib Demo\n";
+        for (bad, line) in [
+            ("def myRoots := #[`Demo]\nlean_lib Other where\n  roots := myRoots\n", "at line 3"),
+            ("script s do\n  return 0\n  instance : Inhabited Nat := ⟨1⟩\n", ""),
+            ("def two : Nat := by exact 2\n", "at line 3"),
+            ("partial def go : IO Unit := do\n  IO.println s!\"{(← IO.getEnv \"X\")}\"\n", ""),
+            ("@[implemented_by go] def x : Nat := 1\n", ""),
+            ("meta if get_config? env = some \"dev\" then\nlean_lib Extra\n", "`meta if` in"),
+            ("meta if get_config? env = none then\nrequire foo from git \"u\"\n", "`meta if` in"),
+            ("meta if get_config? env = some \"dev\" then\nrequire foo from git \"u\"\nelse\nrequire bar from git \"u\"\n", "line 5"),
+            // Lexer desyncs and hidden commands (adversarial review): each stays refused.
+            ("def h : String := r\"\\\"\n#eval IO.println 1\ndef h2 : Char := '\"'\n", "raw string"),
+            ("def «h\"» : Nat := 1\n#eval IO.println 1\n", ""),
+            ("@[default_target]\ndef h : Nat := 1\n", ""),
+            ("def s : String := s!\"{ {x := 1 : Foo}.x } {(by exact 1 : Nat)}\"\n", ""),
+            ("def h :=\n    1\n  future_cmd Foo\n", ""),
+            ("def f : Bool :=\n  match (IO.FS.writeFile \"/tmp/x\" \"x\" : IO Unit).run () with\n  | _ => true\ndef g : f = true := Lean.ofReduceBool f true rfl\n", ""),
+            ("@[default_target]\n@[lint_driver]\nscript s do\n  return 0\n", ""),
+        ] {
+            let err = lean(&format!("import Lake\nopen Lake DSL\n{bad}{tail}")).map(|p| p.unsupported).unwrap_err().to_string();
+            assert!(err.contains(line), "{bad}: {err}");
+        }
+        // Every refusal at once: two lexical errors, then both `meta if` lines.
+        let many = "import Lake\nopen Lake DSL\npackage demo where\n  version := s!\"{a b}\"\nlean_lib Demo where\n  moreLeanArgs := #['x']\nmeta if get_config? a = some \"x\" then\nlean_lib A\nmeta if get_config? b = none then\nlean_lib B\n";
+        let err = lean(many).unwrap_err().to_string();
+        for part in ["(line 4)", "char literal (line 6)", "`meta if` in", "at line 7", "at line 9"] { assert!(err.contains(part), "{part}: {err}"); }
+        let err = lean(&many.replace("s!\"{a b}\"", "\"1\"").replace("#['x']", "#[]")).unwrap_err().to_string();
+        assert!(err.contains("not plain at line 7") && err.contains(";\n  Unsupported dynamic Lake construct `meta if`") && err.contains("at line 9"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
