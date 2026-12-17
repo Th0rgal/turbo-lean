@@ -12189,4 +12189,353 @@ mod sealpolicy {
         Ok(())
     }
 
+    fn refused(s: &TurboStore) -> Result<()> {
+        assert!(s.conn.is_autocommit());
+        for name in ["foreign_keys", "synchronous"] {
+            let v: i64 = s
+                .conn
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?;
+            assert_eq!(v, 1);
+        }
+        for table in [
+            "attestations",
+            "worktree_installations",
+            "actions WHERE action_key='full'",
+            "action_outputs WHERE action_key='full'",
+        ] {
+            let count: i64 = s
+                .conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(count, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn after_snapshot_before_transaction() -> Result<()> {
+        for case in [
+            "swapLocal",
+            "swapTrusted",
+            "swapFresh",
+            "lostPin",
+            "lostAction",
+            "busy",
+            "stable",
+        ] {
+            let mut s = store(case)?;
+            let e = entry();
+            let dst = s.blob_path(&e.blob_hash);
+            let seed = fixture(&s, &e, "module_unit", 1, DATA)?;
+            let _gc = acquire_cas_publication_guard(&s.root)?;
+            let batch = hot(&s, &e)?;
+            if case == "swapFresh" {
+                s.conn.execute("UPDATE blobs SET pin_level=0", [])?;
+            }
+            let guard = s.native_ingest_guard()?;
+            let mut rows = Vec::new();
+            batch.publish(&s, &guard, &mut rows)?;
+            assert_eq!(rows.len(), usize::from(case == "swapFresh"));
+            let first = File::open(&dst)?;
+            let before = first.metadata()?.ino();
+            let mut held = None;
+            match case {
+                "swapLocal" | "swapTrusted" => {
+                    let domain = if case == "swapLocal" {
+                        "local_unaudited"
+                    } else {
+                        "trusted"
+                    };
+                    s.store_immutable_blob(DATA, &e.kind, domain, 0)?;
+                    assert_ne!(before, dst.metadata()?.ino());
+                    let ledger: (u64, i64) =
+                        s.conn
+                            .query_row("SELECT inode,pin_level FROM blobs", [], |r| {
+                                Ok((r.get(0)?, r.get(1)?))
+                            })?;
+                    assert_eq!(ledger, (seed, 1));
+                }
+                "swapFresh" => {
+                    write_blob_atomic(&s.root, &dst, &e.blob_hash, DATA, true)?;
+                    assert_ne!(before, dst.metadata()?.ino());
+                }
+                "lostPin" => {
+                    s.conn.execute("UPDATE blobs SET pin_level=0", [])?;
+                }
+                "lostAction" => {
+                    s.conn
+                        .execute("UPDATE actions SET trust_domain='local_unaudited'", [])?;
+                }
+                "busy" => {
+                    let f = open_dir_fd(&s.root, false)?;
+                    f.try_lock_shared()?;
+                    held = Some(f);
+                }
+                "stable" => {}
+                _ => unreachable!(),
+            }
+            let observed = dst.metadata()?.ino();
+            assert!(matches!(
+                probe_blob_digest(&dst, &e.blob_hash, e.size_bytes),
+                BlobDisk::Intact
+            ));
+            if case != "stable" {
+                let err = finish(&mut s, &e, &rows).unwrap_err();
+                let reason = match case {
+                    "busy" => "CAS replacement active",
+                    "swapFresh" => "Native CI registration changed",
+                    _ => "Native CI reference changed",
+                };
+                assert!(err.to_string().contains(reason), "{err:#}");
+                refused(&s)?;
+                assert_eq!(observed, dst.metadata()?.ino());
+                println!("refused {case} before={before} observed={observed} reason={err}");
+            } else {
+                finish(&mut s, &e, &rows)?;
+            }
+            drop(held);
+            drop(guard);
+            if case != "stable" {
+                full(&mut s, &e)?;
+            }
+            let end = dst.metadata()?.ino();
+            assert_eq!(end == observed, matches!(case, "stable" | "busy"));
+            assert_eq!(fs::read(&dst)?, DATA);
+            println!("postcheck {case} observed={observed} end={end}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_commit_denies_both_physical_writers() -> Result<()> {
+        let mut s = store("during")?;
+        let e = entry();
+        let dst = s.blob_path(&e.blob_hash);
+        let ino = fixture(&s, &e, "module_unit", 1, DATA)?;
+        let dir = s.root.clone();
+        let hash = e.blob_hash.clone();
+        let path = dst.clone();
+        let called = std::rc::Rc::new(std::cell::Cell::new(false));
+        let marker = called.clone();
+        BEFORE_CI_COMMIT.with(|h| {
+            h.set(Some(Box::new(move || {
+                let err = write_blob_atomic(&dir, &path, &hash, DATA, true).unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+                let source = dir.join("fixture/out.ir.sig");
+                let err = publish_verified_durable_blob(&source, &path, &hash, DATA.len() as u64, &[])
+                    .unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                assert_eq!(path.metadata().unwrap().ino(), ino);
+                marker.set(true);
+            })))
+        });
+        full(&mut s, &e)?;
+        assert!(called.get());
+        assert_eq!(dst.metadata()?.ino(), ino);
+        let f = open_dir_fd(&s.root, false)?;
+        f.try_lock_shared()?;
+        println!("during both physical swaps refused, fence released, inode={ino}");
+        Ok(())
+    }
+
+    fn hot(s: &TurboStore, e: &BlobEntry) -> Result<PreparedNativeBatch> {
+        let mut batch = PreparedNativeBatch::default();
+        batch.prepare(s, e, DATA)?;
+        assert!(matches!(batch.entries[0].1, NativeSource::Backup(0)));
+        assert_eq!(batch.backup.as_ref().unwrap().metadata()?.nlink(), 0);
+        Ok(batch)
+    }
+
+    #[test]
+    fn drift_between_prepare_and_guard() -> Result<()> {
+        for case in [
+            "localWriter",
+            "trustedWriter",
+            "registeredWriter",
+            "localAction",
+            "pinLoss",
+            "removed",
+            "changed",
+        ] {
+            let mut s = store(case)?;
+            let e = entry();
+            let dest = s.blob_path(&e.blob_hash);
+            let first = fixture(&s, &e, "module_unit", 1, DATA)?;
+            let _gc = acquire_cas_publication_guard(&s.root)?;
+            let original = File::open(&dest)?;
+            let batch = hot(&s, &e)?;
+            match case {
+                "localWriter" | "trustedWriter" | "registeredWriter" => {
+                    let domain = if case == "localWriter" {
+                        "local_unaudited"
+                    } else {
+                        "trusted"
+                    };
+                    s.store_immutable_blob(DATA, &e.kind, domain, 0)?;
+                    let ino = dest.metadata()?.ino();
+                    assert_ne!(ino, first);
+                    if case == "registeredWriter" {
+                        // Model completion of a trusted registration for the new inode.
+                        s.conn.execute("UPDATE blobs SET inode=?1", [ino])?;
+                    }
+                }
+                "pinLoss" => {
+                    s.conn.execute("UPDATE blobs SET pin_level=-1", [])?;
+                }
+                "localAction" => {
+                    s.conn
+                        .execute("UPDATE actions SET trust_domain='local_unaudited'", [])?;
+                }
+                "removed" => fs::remove_file(&dest)?,
+                "changed" => {
+                    let other = dest.with_extension("other");
+                    fs::write(&other, vec![b'X'; DATA.len()])?;
+                    fs::set_permissions(&other, fs::Permissions::from_mode(0o444))?;
+                    fs::rename(other, &dest)?;
+                }
+                _ => unreachable!(),
+            }
+            let peer = File::open(&dest).ok();
+            let prior = peer
+                .as_ref()
+                .map(|f| f.metadata().unwrap().ino())
+                .unwrap_or(0);
+            let eligible = case == "registeredWriter";
+            let observed = s.inspect_native_peer(&e.blob_hash, &e.kind, &e.rel_path, e.size_bytes)?;
+            assert_eq!(matches!(observed, NativePeer::Eligible), eligible);
+            assert_eq!(matches!(observed, NativePeer::Missing), case == "removed");
+            commit(&mut s, &e, batch)?;
+            let new = dest.metadata()?.ino();
+            assert_eq!(prior == new, eligible);
+            assert_ne!(new, original.metadata()?.ino());
+            assert_eq!(fs::read(&dest)?, DATA);
+            assert_eq!(
+                s.conn
+                    .query_row("SELECT inode FROM blobs", [], |r| r.get::<_, u64>(0))?,
+                new
+            );
+            assert!(s.root.join("staging").read_dir()?.next().is_none());
+            println!("drift {case} first={first} prior={prior} final={new} borrowed={eligible}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuse_corrupt_second_range_before_replacing_first() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let s = store("range")?;
+        let e = entry();
+        let old = fixture(&s, &e, "module_unit", 1, DATA)?;
+        let _gc = acquire_cas_publication_guard(&s.root)?;
+        let mut batch = hot(&s, &e)?;
+        let bytes = b"second";
+        let mut other = e.clone();
+        other.rel_path = "second.ir.sig".into();
+        other.blob_hash = blake3::hash(bytes).to_hex().to_string();
+        other.size_bytes = bytes.len() as u64;
+        let dest = s.blob_path(&other.blob_hash);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(&dest, bytes)?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o444))?;
+        let second = dest.metadata()?.ino();
+        s.conn.execute(
+            "INSERT INTO blobs VALUES (?1,?2,?3,?4,0,0,1,'trusted')",
+            params![other.blob_hash, other.kind, other.size_bytes, second],
+        )?;
+        s.conn.execute(
+            "INSERT INTO action_outputs VALUES ('seed',?1,?2)",
+            params![other.rel_path, other.blob_hash],
+        )?;
+        batch.prepare(&s, &other, bytes)?;
+        let NativeSource::Backup(offset) = batch.entries[1].1 else {
+            panic!("expected local range")
+        };
+        assert_eq!(offset, DATA.len() as u64);
+        assert_eq!(
+            PreparedNativeBatch::load_local(batch.backup.as_ref(), offset, &other)?,
+            bytes
+        );
+        batch.backup.as_ref().unwrap().write_all_at(b"X", offset)?;
+        s.conn.execute("UPDATE blobs SET pin_level=0", [])?;
+        let guard = s.native_ingest_guard()?;
+        let mut rows = Vec::new();
+        let err = batch.publish(&s, &guard, &mut rows).unwrap_err();
+        assert!(err.to_string().contains("Native local backup changed"));
+        assert!(rows.is_empty());
+        assert_eq!(s.blob_path(&e.blob_hash).metadata()?.ino(), old);
+        assert_eq!(dest.metadata()?.ino(), second);
+        println!("invalid second range refused, both original inodes preserved");
+        Ok(())
+    }
+
+    #[test]
+    fn drift_rollback_leaves_stale_row_until_republication() -> Result<()> {
+        let mut s = store("stale")?;
+        let e = entry();
+        let root = s.root.clone();
+        let dest = s.blob_path(&e.blob_hash);
+        let old = fixture(&s, &e, "module_unit", 1, DATA)?;
+        let _gc = acquire_cas_publication_guard(&s.root)?;
+        let batch = hot(&s, &e)?;
+        s.conn.execute("UPDATE blobs SET pin_level=0", [])?;
+        s.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_gate BEFORE INSERT ON attestations
+                                 BEGIN SELECT RAISE(ABORT,'drift rollback control'); END;",
+        )?;
+        let err = commit(&mut s, &e, batch).unwrap_err();
+        assert!(format!("{err:#}").contains("drift rollback control"));
+        let replaced = dest.metadata()?.ino();
+        assert_ne!(old, replaced);
+        assert_eq!(fs::read(&dest)?, DATA);
+        assert_eq!(
+            s.conn
+                .query_row("SELECT inode,pin_level FROM blobs", [], |r| Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, i64>(1)?
+                )))?,
+            (old, 0)
+        );
+        for table in ["attestations", "worktree_installations"] {
+            assert_eq!(
+                s.conn
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))?,
+                0
+            );
+        }
+        assert_eq!(
+            s.conn.query_row(
+                "SELECT count(*) FROM actions WHERE action_key='full'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        let fk: i64 = s.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        let sync: i64 = s.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+        assert_eq!((fk, sync), (1, 1));
+        assert!(s.conn.is_autocommit());
+        assert!(matches!(s.inspect_native_peer(&e.blob_hash, &e.kind, &e.rel_path, e.size_bytes)?, NativePeer::LocalCopy(_)));
+        s.conn.execute_batch("DROP TRIGGER fail_gate")?;
+        full(&mut s, &e)?;
+        let same_connection = dest.metadata()?.ino();
+        assert_ne!(same_connection, replaced);
+        println!("same connection recovered={same_connection}");
+        drop(s);
+        let mut reopened = TurboStore::open(Some(&root))?;
+        full(&mut reopened, &e)?;
+        let recovered = dest.metadata()?.ino();
+        assert_eq!(same_connection, recovered);
+        assert_ne!(recovered, replaced);
+        assert_eq!(
+            reopened
+                .conn
+                .query_row("SELECT inode FROM blobs", [], |r| r.get::<_, u64>(0))?,
+            recovered
+        );
+        println!("rollback ledger={old} disk={replaced} foreign_keys={fk} synchronous={sync} recovered={recovered}");
+        Ok(())
+    }
 }
