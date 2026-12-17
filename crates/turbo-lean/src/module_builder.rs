@@ -21832,7 +21832,11 @@ end Fixture
         std::thread::sleep(std::time::Duration::from_nanos(ns));
     }
 
-    /// [`IMPORT_PREFETCH_FIXTURE`] built with Lake once per test process, for each test to copy.
+    /// [`IMPORT_PREFETCH_FIXTURE`] built with Lake once, for each test to copy. The built
+    /// template lives at a stable fixture-keyed path under the cargo target directory and is
+    /// reused across runs and processes, so a run leaks no built Lean project into the system
+    /// temp dir and a one-process-per-test runner pays the Lake build at most once per fixture
+    /// change.
     enum PrefetchTemplate {
         Built(PathBuf),
         /// No `lake` runs in the fixture's `app/`, for this reason.
@@ -21840,12 +21844,44 @@ end Fixture
         Failed(String),
     }
 
-    /// Left in place for the life of the test process.
+    /// Resolved once per process; the directory itself persists across processes.
     static IMPORT_PREFETCH_TEMPLATE: std::sync::OnceLock<PrefetchTemplate> = std::sync::OnceLock::new();
 
+    /// Where the built template lives: keyed by a hash of [`IMPORT_PREFETCH_FIXTURE`], so a
+    /// fixture change builds a fresh template instead of reusing a stale one. Stale keys go with
+    /// the target directory (`cargo clean`).
+    fn import_prefetch_template_dir() -> PathBuf {
+        let mut fixture = blake3::Hasher::new();
+        for (rel, body) in IMPORT_PREFETCH_FIXTURE {
+            fixture.update(rel.as_bytes());
+            fixture.update(&[0]);
+            fixture.update(body.as_bytes());
+            fixture.update(&[0]);
+        }
+        let hex = fixture.finalize().to_hex();
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("CARGO_TARGET_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+                    .join("tmp")
+            });
+        base.join(format!("import_prefetch_template_{}", &hex.as_str()[..16]))
+    }
+
     fn build_import_prefetch_template() -> PrefetchTemplate {
-        let dir = make_temp_test_dir("import_prefetch_template");
+        let stable = import_prefetch_template_dir();
+        let ok_marker = |d: &Path| d.join(".template-ok");
+        if ok_marker(&stable).is_file() {
+            return PrefetchTemplate::Built(stable);
+        }
+        // Build in a process-private sibling and move it into place, so a concurrent test
+        // process never reads a half-built template; the builder that renames first wins.
+        let dir = stable.with_extension(format!("build-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let built = (|| -> Result<Option<String>> {
+            fs::create_dir_all(&dir)?;
             for (rel, body) in IMPORT_PREFETCH_FIXTURE {
                 let path = dir.join(rel);
                 fs::create_dir_all(path.parent().unwrap())?;
@@ -21867,15 +21903,30 @@ end Fixture
                 .current_dir(dir.join("app"))
                 .output()?;
             anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
+            fs::write(ok_marker(&dir), "built\n")?;
             Ok(None)
         })();
-        if !matches!(built, Ok(None)) {
-            let _ = fs::remove_dir_all(&dir);
-        }
         match built {
-            Ok(None) => PrefetchTemplate::Built(dir),
-            Ok(Some(why)) => PrefetchTemplate::NoLake(why),
-            Err(e) => PrefetchTemplate::Failed(format!("{e:#}")),
+            Ok(None) => {
+                if fs::rename(&dir, &stable).is_ok() {
+                    PrefetchTemplate::Built(stable)
+                } else if ok_marker(&stable).is_file() {
+                    // A concurrent builder won the rename; use its template.
+                    let _ = fs::remove_dir_all(&dir);
+                    PrefetchTemplate::Built(stable)
+                } else {
+                    // The stable slot is unusable (a stale half-build): keep the private copy.
+                    PrefetchTemplate::Built(dir)
+                }
+            }
+            Ok(Some(why)) => {
+                let _ = fs::remove_dir_all(&dir);
+                PrefetchTemplate::NoLake(why)
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                PrefetchTemplate::Failed(format!("{e:#}"))
+            }
         }
     }
 
