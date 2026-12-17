@@ -1770,11 +1770,30 @@ def plainContainerParamsOk (poly : Bool := false) : Nat → Expr → Bool
     (d == plainContainerSort || (poly && d.isSort && d.sortLevel!.isNeverZero)) && plainContainerParamsOk poly n b
   | _, _ => false
 
+/-- A non-lifting polymorphic sum, the allowlisted `Option.{u} (α : Type u) : Type u` shape (cedar's
+`Qualified (α : Type u) | optional (a : α) | required (a : α)`): at least two constructors (never
+structure-like, so no structure eta through the nested translation; a one-constructor `Poly`/`ULift`
+stays rejected), every parameter in `Type u` with `u` a single universe parameter or `0` (never
+`Sort u`, never `Prop`), every universe parameter bound by a parameter, and a result universe equal
+to the `max` of the parameter universes, so the container never lifts its contents. -/
+def nonLiftingPolySum (cv : InductiveVal) : Bool := Id.run do
+  if cv.ctors.length < 2 || cv.levelParams.isEmpty then return false
+  let mut e := cv.type
+  let mut lvls : Array Level := #[]
+  for _ in [0:cv.numParams] do
+    let .forallE _ (.sort (.succ l)) b _ := e | return false
+    unless l == .zero || l.isParam do return false
+    lvls := lvls.push l
+    e := b
+  let .sort (.succ r) := e | return false
+  let bound := cv.levelParams.all fun p => lvls.contains (.param p)
+  return bound && r.isEquiv (lvls.foldl mkLevelMax' .zero)
+
 mutual
 /-- A container the nested-inductive translation treats like `Option` or `Prod`: declared in the
 same module as the nested type (`home`, so the same audit covers it), a safe,
-monomorphic (no universe parameters), non-indexed, single, non-recursive, non-nested inductive in
-`Type` whose parameters all have type `Type` (e.g. `Alt (Code : Type)`), and whose constructor
+non-indexed, single, non-recursive, non-nested inductive that is either monomorphic in `Type` with
+parameters of type `Type` (e.g. `Alt (Code : Type)`) or a `nonLiftingPolySum`, and whose constructor
 fields are each closed, a parameter, or an allowlisted or plain container applied to such fields.
 No field may mention a parameter under a binder (function domains, lambdas) or depend on an earlier
 field, so a plain wrapper can never smuggle in a recursive or indexed container. `fuel` (2: a plain
@@ -1791,7 +1810,8 @@ partial def plainNestedContainer (env : Environment) (home : Option ModuleIdx) (
   match fuel, env.find? c with
   | fuel + 1, some (.inductInfo cv) =>
       !cv.isUnsafe && cv.numIndices == 0 && !cv.isRec && !cv.isNested && cv.all.length == 1 &&
-        (imported || cv.levelParams.isEmpty) && cv.numParams > 0 && plainContainerParamsOk imported cv.numParams cv.type &&
+        cv.numParams > 0 && (if imported then plainContainerParamsOk true cv.numParams cv.type
+          else cv.levelParams.isEmpty && plainContainerParamsOk false cv.numParams cv.type || nonLiftingPolySum cv) &&
         cv.ctors.all fun ctor => match env.find? ctor with
           | some ci => plainCtorFieldsOk env home cv.numParams fuel 0 ci.type imported
           | none => false
