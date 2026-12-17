@@ -2474,6 +2474,12 @@ pub(super) fn compute_project_dependent_closure_inner(
         cfg.root_pkg
             .libs
             .iter()
+            // A library whose configured roots cannot be found where turbo-lean reads its
+            // `srcDir` (riemann-hypothesis' `Challenge`, `srcDir = ".."`, recorded unsupported) is
+            // not seeded: one unresolvable seed failed the whole DAG and `impact` fell back to
+            // invalidating the project (#792). Its files are discovered as standalone modules and
+            // their imports tracked like any other project file.
+            .filter(|l| crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l).is_ok())
             .filter(|l| {
                 let excluded = assurance.lib_names.contains(&l.name)
                     || crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l);
