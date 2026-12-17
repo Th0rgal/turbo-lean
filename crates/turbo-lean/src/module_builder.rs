@@ -2900,7 +2900,15 @@ lean_lib Later where
         for entry in [
             "`@helper/+Helper.Code:«high-lighted»",
             "`@helper/tool:«exe»",
+            "`@helper/tool:exe.«bad»",
         ] {
+            // The lexical guard itself refuses a `«»` after the facet's `:` (the reference
+            // machine resets there), dotted facet components included, so the build-key
+            // grammar's plain-facet rule never sees one.
+            assert!(
+                lakefile_lexical_guard(&src(entry), false).is_err(),
+                "{entry}"
+            );
             fs::write(&lf, src(entry)).unwrap();
             let err = resolve_as_dependency(&dir).unwrap_err().to_string();
             assert!(err.contains("fail-closed"), "{entry}\n=> {err}");
@@ -2908,13 +2916,39 @@ lean_lib Later where
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A dotted `«»` component of a package-qualified reference is admitted only through the
+    /// reference machine, which records its line: outside a `needs` array (here an unread
+    /// field's value) the recorded line is not claimed and the lakefile fails closed, instead
+    /// of the `«»` passing as an ordinary dotted name literal.
+    #[test]
+    fn test_dotted_guillemet_reference_outside_needs_fails_closed() {
+        let dir = make_temp_test_dir("needs_dotted_guillemet_lines");
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            concat!(
+                "import Lake\nopen Lake DSL\npackage demo\n",
+                "lean_lib Slides where\n  extraDepTargets := #[`@helper/+Helper.«code-x»]\n",
+            ),
+        )
+        .unwrap();
+        let err = resolve_as_dependency(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("outside a `needs` array") && err.contains("fail-closed"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A facet in a package-qualified build key is a plain (dotted) name: the lexical guard
-    /// admits no `«»` after the `:`, and the key reader agrees with it.
+    /// admits no `«»` after the `:` (the reference machine resets there, so a dotted facet
+    /// component gets no reference admission either), and the key reader agrees with it.
     #[test]
     fn test_package_qualified_build_key_facet_is_a_plain_name() {
         for entry in [
             "`@helper/+Helper.Code:«high-lighted»",
             "`@helper/tool:«exe»",
+            "`@helper/tool:exe.«bad»",
         ] {
             assert!(!is_package_qualified_build_key(entry), "{entry}");
             let src = format!(
@@ -3072,18 +3106,13 @@ lean_lib Later where
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Known gap, tracked and pinned as it is; it does not describe intended design. Two callers
-    /// read a root directory's `needs` on one of its own libraries or executables as a non-root
-    /// package does: the needing library is recorded as unsupported and the read resolves, while
-    /// the root reading (and so `resolve_project_config`) fails closed. That non-root reading
-    /// accepts a sibling-target entry that nothing hashes. It is kept because refusing it fails
-    /// `try_resolve_lean_args_for_path` (through `optional_package_config`) for every single-file
-    /// check of a project whose own lakefile needs a sibling target, as ProofWidgets' does at
-    /// Mathlib's pin. Reading package-qualified references leaves this as it was before. A later
-    /// fix that makes these callers refuse every target entry of a root directory is not a
-    /// regression: change this test with it.
+    /// The gap this test used to pin is closed: `optional_package_config` (and with it
+    /// `try_resolve_lean_args_for_path`) and the cache action key read a root directory as the
+    /// root, so a `needs` on one of the root's own libraries or executables fails closed in every
+    /// root-directory reading. Only an explicit standalone read still records the sibling entry
+    /// in `target_needs` and marks the needing library unsupported.
     #[test]
-    fn test_known_gap_root_directory_resolve_accepts_sibling_target_needs() {
+    fn test_root_directory_readings_refuse_sibling_target_needs() {
         let dir = make_temp_test_dir("needs_sibling_root_dir");
         let lf = dir.join("lakefile.lean");
         for sibling in ["lean_lib Main\n", "lean_exe Main\n"] {
@@ -3098,13 +3127,10 @@ lean_lib Later where
             assert_eq!(test.target_needs, vec!["Main"], "{sibling}");
             let why = test.unsupported.as_deref().unwrap();
             assert!(why.contains("sibling target `Main`"), "{why}");
-            assert_eq!(
-                try_resolve_lean_args_for_path(&dir, None).unwrap(),
-                Vec::<String>::new()
-            );
             let root_readings = [
                 resolve_package_config(&dir, true),
                 resolve_project_config(&dir).map(|cfg| cfg.root_pkg),
+                try_resolve_lean_args_for_path(&dir, None).map(|_| unreachable!()),
             ];
             for refusal in root_readings {
                 let err = format!("{:#}", refusal.unwrap_err());
@@ -4100,9 +4126,9 @@ lean_lib Later where
 
     /// A reached package directory is read as a workspace dependency only when it and the root
     /// both canonicalize and differ. The same lakefile, with a package-qualified `needs`, is read
-    /// as a dependency from another root, and is read standalone (so the entry is refused for that
-    /// reason) when the root cannot be canonicalized (it no longer exists) or when the root is a
-    /// symlink that canonicalizes to the package directory itself.
+    /// as a dependency from another root, and the read fails closed before any parse — never
+    /// falling back to a standalone read — when the root cannot be canonicalized (it no longer
+    /// exists) or when the root is a symlink that canonicalizes to the package directory itself.
     #[test]
     fn test_reached_package_is_a_dependency_only_for_two_distinct_canonical_dirs() {
         let dir = make_temp_test_dir("needs_reached_uncanonical");
@@ -4118,23 +4144,26 @@ lean_lib Later where
         .unwrap();
         let pkg = resolve_reached_package_config_file(&dir, &pkg_dir, None).unwrap();
         assert_eq!(pkg.libs[0].target_needs, vec!["@helper/helper-tool"]);
-        let mut standalone_roots = vec![dir.join("missing-root")];
+        let err = format!(
+            "{:#}",
+            resolve_reached_package_config_file(&dir.join("missing-root"), &pkg_dir, None)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("Unresolvable package directory") && err.contains("fail-closed"),
+            "{err}"
+        );
         #[cfg(unix)]
         {
             let alias = dir.join("alias-of-dep");
             std::os::unix::fs::symlink(&pkg_dir, &alias).unwrap();
-            standalone_roots.push(alias);
-        }
-        for root in standalone_roots {
             let err = format!(
                 "{:#}",
-                resolve_reached_package_config_file(&root, &pkg_dir, None).unwrap_err()
+                resolve_reached_package_config_file(&alias, &pkg_dir, None).unwrap_err()
             );
             assert!(
-                err.contains(needs_refusal_reason("@helper/helper-tool", false))
-                    && err.contains("fail-closed"),
-                "{}: {err}",
-                root.display()
+                err.contains("aliases the workspace root") && err.contains("fail-closed"),
+                "{err}"
             );
         }
         let _ = fs::remove_dir_all(&dir);
@@ -4211,9 +4240,10 @@ lean_lib Later where
     }
 
     /// A manifest entry that leads back to the project root under another spelling (here `.`
-    /// with its own config file) is not a dependency, so its config may not record another
-    /// package's target either: the workspace fails closed instead of reading the root's
-    /// directory as a dependency.
+    /// with its own config file) is not a dependency: the workspace fails closed on the aliasing
+    /// entry itself — never reading it standalone, and never deferring it like an unreadable
+    /// dependency checkout — so its config cannot shadow the root package or record another
+    /// package's target.
     #[test]
     fn test_manifest_entry_aliasing_the_root_refuses_package_qualified_needs() {
         let dir = make_temp_test_dir("needs_target_keys_root_alias");
@@ -4242,11 +4272,11 @@ lean_lib Later where
         .unwrap();
         let err = format!("{:#}", resolve_project_config(&dir).unwrap_err());
         assert!(
-            err.contains("`@helper/helper-tool`") && err.contains("fail-closed"),
+            err.contains("aliases the workspace root") && err.contains("fail-closed"),
             "{err}"
         );
-        // The `.olean` directory reader agrees: the alias is read standalone, so it falls back to
-        // Lake's default directory instead of the alias's own.
+        // The `.olean` directory reader agrees: the aliasing read fails closed, so it falls back
+        // to Lake's default directory instead of the alias's own.
         assert_eq!(
             resolve_package_lean_lib_dir(&dir, &dir, Some("alias.lean")),
             dir.join(".lake/build/lib/lean")

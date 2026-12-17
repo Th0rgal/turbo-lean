@@ -30826,6 +30826,50 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
         res
     }
 
+    /// A package-qualified `target_needs` entry on an in-cone dependency target fails EVERY
+    /// dependency cone closed: the named target lives in another package no import header shows,
+    /// so the host-effects scan must run full everywhere and the stock `lake build` fallback
+    /// cannot elaborate the referenced package unscanned.
+    #[test]
+    fn test_v3_package_qualified_target_needs_fail_every_dep_cone_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, _base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p3_pkg_qualified",
+            &[("DepPkg/Used.lean", "def usedVal : Nat := 1\n")],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            // A second dependency over the same checkout, whose cone the first one's entry must
+            // also fail closed.
+            let mut second = cfg.dep_pkgs[0].clone();
+            second.name = "dep_pkg_b".to_string();
+            cfg.dep_pkgs.push(second);
+            let cone_clean =
+                compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_clean.get(0).is_ok() && cone_clean.get(1).is_ok(),
+                "clean deps must stay cone-scoped"
+            );
+            cfg.dep_pkgs[0].libs[0].target_needs =
+                vec!["@dep_pkg_b/+DepPkg.SideEffect:olean".to_string()];
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(cone.get(0).is_err(), "the needing dep's cone must fail closed");
+            assert!(
+                cone.get(1).is_err(),
+                "every other dep's cone must fail closed too"
+            );
+            assert_eq!(dep_cone_digest(cone.get(0).ok()), "full_scan");
+            assert_eq!(dep_cone_digest(cone.get(1).ok()), "full_scan");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     #[test]
     fn test_v3_part1_untrusted_mode_fails_closed_on_out_of_cone_dep_file() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
