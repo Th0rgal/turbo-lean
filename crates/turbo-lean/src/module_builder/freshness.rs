@@ -826,10 +826,41 @@ pub(crate) fn dir_claims_module_prefix(dir: &Path, pkg_head: &str) -> bool {
         && (dir.join(pkg_head).is_dir() || fs::symlink_metadata(dir.join(format!("{pkg_head}.olean"))).is_ok())
 }
 
+// Every valid Lake glob fixes the first filesystem component, even for `«A.B».C`.
+// Only an actual expansion can establish ownership (empty .+, missing sibling roots,
+// etc.). Remember positive shadow vetoes only: a generated source can add a claim
+// mid-command. Output directories and exe roots are always probed live.
+type LibClaims = BTreeMap<(PathBuf, Vec<GlobSpec>), HashSet<String>>;
+static LIB_CLAIMS: OnceLock<Mutex<LibClaims>> = OnceLock::new();
+
 pub(crate) fn pkg_libs_claim_module_prefix(pkg: &PackageConfig, pkg_head: &str) -> bool {
+    let matches_head = |m: &str| module_first_rel_segment(m) == pkg_head;
     !pkg_head.is_empty() && pkg.libs.iter().any(|lib| {
-        expand_lib_configured_modules(pkg, lib).ok().into_iter().flatten()
-            .any(|(m, _)| module_name_to_rel_slash(&m).split('/').next() == Some(pkg_head))
+        let possible = if lib.globs.is_empty() {
+            lib.roots.iter().any(|m| matches_head(m))
+        } else {
+            lib.globs.iter().any(|g| match g {
+                GlobSpec::One(m) | GlobSpec::Submodules(m) | GlobSpec::AndSubmodules(m) => matches_head(m),
+            })
+        };
+        if !possible { return false; }
+        if lib.globs.iter().all(|g| matches!(g, GlobSpec::One(_))) {
+            return expand_lib_configured_modules(pkg, lib).is_ok();
+        }
+        let mut src = pkg.pkg_root.join(&pkg.src_dir);
+        if let Some(dir) = &lib.src_dir { src.push(dir); }
+        let key = (src, lib.globs.clone());
+        let window = current_memo_window();
+        let memo = LIB_CLAIMS.get_or_init(Default::default);
+        if memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key).is_some_and(|s| s.contains(pkg_head)) {
+            return true;
+        }
+        let Ok(modules) = expand_lib_configured_modules(pkg, lib) else { return false };
+        let heads: HashSet<_> = modules.iter().map(|(m, _)| module_first_rel_segment(m)).collect();
+        let claimed = heads.contains(pkg_head);
+        let mut cache = memo.lock().unwrap_or_else(|e| e.into_inner());
+        if current_memo_window() == window { cache.insert(key, heads); }
+        claimed
     })
 }
 
@@ -5402,6 +5433,9 @@ pub(crate) fn clear_search_dir_canonical_memo() {
     // Advance the memo window before clearing so any in-flight computation started before this
     // invalidation observes a mismatched window and never stores stale entries on completion.
     LAKE_INPUTS_TAG_MEMO_WINDOW.fetch_add(1, Ordering::SeqCst);
+    if let Some(m) = LIB_CLAIMS.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     if let Some(m) = SEARCH_DIR_CANON_MEMO.get() {
         if let Ok(mut g) = m.lock() {
             g.clear();
