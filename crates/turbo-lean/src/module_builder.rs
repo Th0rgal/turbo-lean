@@ -2193,19 +2193,23 @@ lean_exe paretoTests where
         assert!(crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
         fs::remove_file(canon_ws.join(".lake/build/ir/Foo-Bar.c"))?;
         assert!(!crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
-        std::env::set_var(crate::splitter::EXCLUDE_ENV, "vendor/**");
-        std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_ws);
         let key_for = |s: &crate::TurboStore| crate::lake_build::compute_project_interface_key_fast_summary(s, &canon_ws, tc.trim(), &["«Foo-Bar»".into()], "trusted").map(|r| r.0);
-        let k0 = key_for(&store)?;
-        fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v2\"\n")?;
-        let k1 = key_for(&store)?;
-        fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg ++ \"!\"\n")?;
-        let k2 = key_for(&store)?;
-        fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "def v := 2\n")?;
-        let k3 = key_for(&store)?;
-        std::env::remove_var(crate::splitter::EXCLUDE_ENV);
-        std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV);
-        assert!(k0 != k1 && k1 != k2 && k2 != k3, "Defect 1 stale key: {k0} {k1} {k2} {k3}");
+        {
+            // Scoped guards: an early `?` return must not leave the exclusion settings behind
+            // for later tests in this binary, and whatever values the environment carried come
+            // back when the block ends (before the symlink-cycle check below).
+            let _exclude = ScopedEnvVar::set(crate::splitter::EXCLUDE_ENV, "vendor/**");
+            let _exclude_root =
+                ScopedEnvVar::set(crate::splitter::EXCLUDE_ROOT_ENV, &canon_ws.to_string_lossy());
+            let k0 = key_for(&store)?;
+            fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v2\"\n")?;
+            let k1 = key_for(&store)?;
+            fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg ++ \"!\"\n")?;
+            let k2 = key_for(&store)?;
+            fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "def v := 2\n")?;
+            let k3 = key_for(&store)?;
+            assert!(k0 != k1 && k1 != k2 && k2 != k3, "stale interface key: {k0} {k1} {k2} {k3}");
+        }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(".", vendor_dep.join(".src/loop"))?;
