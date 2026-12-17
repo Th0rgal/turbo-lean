@@ -5648,13 +5648,21 @@ lean_lib Smoke where
     #[test]
     fn provenance_b1_indented_facets_semicolons_and_unknown_decls() -> Result<()> {
         let dir = make_temp_test_dir("prov_b1");
-        fs::write(dir.join("A.lean"), "def a := 1\n")?; fs::write(dir.join("B.lean"), "def b := 1\n")?;
+        fs::write(dir.join("A.lean"), "def a := 1\n")?;
+        fs::write(dir.join("B.lean"), "def b := 1\n")?;
         let (lf, tf) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"));
         for (also_root, ok_src) in [
             (false, "package d\nrequire a from git\n  \"https://example.invalid/a\" @ \"main\" / \"sub\"\n  with NameMap.empty\ndef helper : Array String := #[\n  \"-O2\"\n]\npost_update pkg do\n  let _ := pkg.dir\n  let x : String := let a := \"ok\"\n    a\n  let _ := x\n  if true then\n    return ()\n  pure ()\nscript s (args) do\n  let mut r := 0\n  dbg_trace \"ok\"\n  assert! true\n  pure r\nlean_lib A\n"), (false, "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure (pkg.dir / \"x\"))\ndef multi\n  : Array String := #[\n    \"-O2\"\n  ] ++\n    #[\"-O3\"]\n@[default_target] @[test_driver] lean_lib A where\n  needs := #[gen]\n"), (true, "/-- Package doc -/\npackage d where\n  releaseRepo? := get_config? repo\n  description := toString `Foo.«Bar» ++ toString ``Nat.add\n/-! Module doc -/\n/-- Lib doc -/\nlean_lib A\n"), (true, "package d where\n  description := if let some x := some \"\" then x else \"\"\n  homepage := if let some x := some \"\"\n    then x\n    else \"\"\nlean_lib A\n"), (true, "package d where\n  releaseRepo? := do pure \"x\"\n  buildArchive? := do\n    pure \"y\"\n  description := id \"\" ..\n  testDriver := (fun _ : UInt32 -> UInt32 => \"\") <| fun m => ~~~m\n  lintDriver := toString `with ++ toString `do ++ toString `where ++ toString `Foo.+ ++ toString `Foo.*\n  homepage := (\"\").with\n  moreLeanArgs := #[\n    \"-DautoImplicit=false\"\n  ]\nlean_lib A\n"), (true, "package d where\n  releaseRepo? := /- αααααα -/ do\n                                  pure \"x\"\n  buildArchive? := /- αααααα -/ do pure \"x\"\n                                   pure \"y\"\nlean_lib A\n"),
             (true, "package d where\n  releaseRepo? := do\n    let some x := get_config? repo | return none\n    return some x\n  buildArchive? := do\n    let some x := if true then some \"a\" else none | return none\n    let some y ← pure (some x) | return none\n    return some y\n  description := do\n    let f : Unit -> Option String\n      | () =>\n        let a : Option String := none\n        a\n    let g : Nat -> Nat\n      | 0 => 1\n      | n => n\n    let _ := g 0\n    f ()\n  homepage := let x :\n    let T : Type := String\n    T := \"ok\"\n    x\nlean_lib A\n"),
             (false, "package d\ndef h1 := (\"\").with\ndef h2 (m : UInt32) : UInt32 := ~~~m\ndef h3 := 1...5\ndef h4 :=\n  id \"\"\n    ..\ndef h5 : Nat := 1+\n  2\ndef h6 : Nat -> Nat := id ∘\n  id\ndef h7 : String := \"a\" ++do\n  return \"b\"\ndef h8 := fun\n  x => let y:\n    Nat := 1\n  x + y\ndef h9 (x : Nat) := match x with\n  | 0\n    => 1\n  | n => n\ndef h10 : String := assert! true\n  \"ok\"\ndef h11 : String := dbg_trace \"hi\"\n  \"ok\"\ndef h12 : Nat := let a := let b := 1\n    b + 1\n  a + 1\ndef h13 (c : Bool) : Nat := if c then let x := 1\n  x\nelse 0\ndef h14 : Lean.Name := `Foo++do\n  return `Bar\ndef h15 (foodecl_name : Nat) : Nat := foodecl_name%\n  2\ndef h16 := (decl_name%)\ndef h17 := decl_name%\ndef h18 : True := suffices h : True from True.intro\n  h\ndef h19 : True := suffices True by trivial\n  this\ndef h20 : True := suffices h : True\n  from True.intro\n  h\ndef h21 : True :=\n  suffices h : True\n    by trivial\n  h\ndef h22 : Prop := forall x,\n  True\ndef h23 : Prop := forall\n  (x : Nat), x = x\ndef h24 : Prop := exists\n  x : Nat, x = x\ndef h25 : Id Nat :=\n  do let x := 1\n     dbg_trace \"ok\"\n     assert! true\n     pure x\ndef h26 : Id Unit :=\n  let a : Id Unit := do\n    pure ()\n  a\ndef h27 (c1 c2 : Bool) : Id String :=\n  if c1 then\n  do if c2 then pure ()\n     pure \"a\"\nelse\n  pure \"b\"\ndef h28 (c : Bool) : String :=\n  if c then match 0 with\n    | _ => \"\"\n  else \"b\"\ndef h29 : Prop :=\n  forall _x :\n    let rec T : Type := Prop, U : Type := Prop\n    T,\n    True\ndef h30 (c : Bool) (y : Nat) : String :=\n  let a := if c then 1\n    else 2\n  let b := match y\n    with | _ => a\n  let s := id\n      \"ok\"\n  let _ := b\n  s\ndef h31 : Id Unit := do\n  letI x : Id Unit := do\n    pure ()\n    pure ()\n  x\ndef h32 : Id Unit := do\n  let mut u : Unit := ()\n  u ← dbg_trace \"hi\"\n  ← pure (pure ())\ndef h33 (y : Nat) : Id Unit :=\n  match y with\n  | 0 => do\n    let _x := 1\n  | 1 => do\n  let _x : Nat := 1\n  | 2 => do\n  let _y ← pure 1\n  | 3 => do\n  let some _z := some 1\n  | return ()\n  | _ => pure ()\ndef h34 : Id Unit := do\n  let mut xs : List Nat := [1]\n  while let _ :: tl := xs do\n    xs := tl\n  repeat\n    if true then break\n    xs := []\n  if true then do\n    pure ()\ndef h35 : Nat := let f x\n  | 0 => x\n  | n => n\n  f 1 0\npost_update pkg do\n  try\n    pure ()\n  catch e\n    => pure ()\nlean_lib A\n"),
-        ] { fs::write(&lf, format!("import Lake\nopen Lake DSL\n{ok_src}"))?; assert!(parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known && (!also_root || parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known), "{ok_src}"); }
+        ] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{ok_src}"))?;
+            assert!(
+                parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known
+                    && (!also_root || parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known),
+                "{ok_src}"
+            );
+        }
         for open_ok in ["open scoped Lake.DSL", "open Lake\nopen scoped DSL", "open Lake\nopen DSL", "open Lake.DSL hiding packageDeclName", "open Lake.DSL (packageDeclName)\nopen Lake DSL", "open Lake.DSL renaming packageDeclName -> pkgName\nopen Lake DSL"] {
             fs::write(&lf, format!("import Lake\n{open_ok}\npackage d\nlean_lib A\n"))?;
             assert!(parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known && parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known, "{open_ok}");
@@ -5690,7 +5698,19 @@ lean_lib Smoke where
             assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && !dep.output_ownership_known && dep.unsupported.is_some() && dep.default_targets.is_empty() && !dep.libs[0].is_default_target && dep.extern_libs.is_empty() && dep.custom_targets.is_empty(), "{semi_dt}: {dep:?}");
         }
         for (src, exp) in [("toString `«a»lean_exe HiddenExe", vec!["toString", "lean_exe", "HiddenExe"]), ("id `a...Lean.Name.«anonymous»lean_exe HiddenExe", vec!["id", "Lean.Name", "«anonymous»", "lean_exe", "HiddenExe"]), ("id `a...*future_cmd Foo", vec!["id", "future_cmd", "Foo"]), ("toString ```lean_exe HiddenExe", vec!["toString", "lean_exe", "HiddenExe"]), ("toString 1future_cmd Foo 0b1def Bar 0xdef", vec!["toString", "future_cmd", "Foo", "def", "Bar"])] { assert_eq!(dag::lean_tokens_by_line(src), vec![exp]); }
-        assert!(!dag::has_trailing_op("id \"\" ..") && !dag::has_trailing_op("fun m => ~~~m") && !dag::has_trailing_op("foo~m") && !dag::has_trailing_op("toString `Foo.+") && !dag::has_trailing_op("toString `Foo.*") && !dag::has_trailing_op("a...*") && !dag::has_trailing_op("decl_name%") && !dag::has_trailing_op("(decl_name%") && !dag::has_trailing_op("x := decl_name%") && !dag::has_trailing_op("\"a,\"") && ["a ~m", "1...", "1+", "(fun _ : String => \"\")$", "(\"a\" : System.FilePath)/", "let x:", "forall x,", "f ∘", "(f)∘", "a•", "x⊕", "5%", "foodecl_name%", "Foo.decl_name%", "`decl_name%"].iter().all(|s| dag::has_trailing_op(s)) && ["\"a\" ++do", "x +do", "`Foo++do", "`+Foo++do"].iter().all(|s| dag::has_open_block(s)) && !dag::has_open_block("toString `with") && !dag::has_open_block("toString `do") && !dag::has_open_block("toString `where") && !dag::has_open_block("toString `+do") && !dag::has_open_block("toString `Foo.+") && !dag::has_open_block("x.with") && !dag::has_open_block("x.do") && dag::scan_top_expr("id \"\" ..", false, true) == Some(true));
+        for no_op in ["id \"\" ..", "fun m => ~~~m", "foo~m", "toString `Foo.+", "toString `Foo.*", "a...*", "decl_name%", "(decl_name%", "x := decl_name%", "\"a,\""] {
+            assert!(!dag::has_trailing_op(no_op), "has_trailing_op must not fire: {no_op}");
+        }
+        for op in ["a ~m", "1...", "1+", "(fun _ : String => \"\")$", "(\"a\" : System.FilePath)/", "let x:", "forall x,", "f ∘", "(f)∘", "a•", "x⊕", "5%", "foodecl_name%", "Foo.decl_name%", "`decl_name%"] {
+            assert!(dag::has_trailing_op(op), "has_trailing_op must fire: {op}");
+        }
+        for open_block in ["\"a\" ++do", "x +do", "`Foo++do", "`+Foo++do"] {
+            assert!(dag::has_open_block(open_block), "has_open_block must fire: {open_block}");
+        }
+        for closed in ["toString `with", "toString `do", "toString `where", "toString `+do", "toString `Foo.+", "x.with", "x.do"] {
+            assert!(!dag::has_open_block(closed), "has_open_block must not fire: {closed}");
+        }
+        assert_eq!(dag::scan_top_expr("id \"\" ..", false, true), Some(true));
         for inc in ["fun", "fun x", "λ x", "forall", "forall x", "∀ x", "exists x", "∃ x", "Σ x", "Σ' x", "forall x,", "| 0", "match x with | 0", "match x with", "try pure () catch e", "let x", "let x:", "let x : Nat", "let x := 1", "dbg_trace \"hi\"", "idbg 1", "assert! true", "debug_assert! true", "dbg_trace \"a\"; assert! true", "do letI x := 1", "do haveI x := 1", "do let_fun x := 1", "do let_delayed x := 1", "do let_tmp x := 1", "do clear% x", "do suffices True from True.intro", "do pure <| dbg_trace \"hi\"", "do return assert! true", "do let x := let a := 1", "do let y := if true then 1", "do letI x := 1; dbg_trace \"hi\"", "do while let some x := some 1", "do while let some x := some 1 do", "by", "by exact", "by apply", "by refine", "suffices True", "suffices True from True.intro", "show Nat", "if true", "if true then 1", "if let some x := some \"\"", "`Foo++do", "foodecl_name%", "\"a\" ++do", "x +do", "1+", "(fun _ : String => \"\")$", "f ∘"] { assert!(!dag::ExprState::from_rhs(inc, 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()), "{inc}"); }
         for comp in ["if let some x := some \"\" then x else \"\"", "let x := 1; x", "dbg_trace \"a\"; assert! true; 1", "do let x := 1", "do have x := 1", "do dbg_trace \"hi\"", "do assert! true", "do let x := 1; dbg_trace \"hi\"", "do letI x := 1; dbg_trace \"hi\"; pure x", "do let x ← dbg_trace \"hi\"", "do pure <| ← dbg_trace \"hi\"", "do while let some x := some 1 do pure x", "by trivial", "by exact 0", "forall x : Nat, x = x", "forall {α : Type} [Inhabited α] (x : α), x = x", "exists x : Nat, x = x", "Σ x : Type, x", "decl_name%", "(decl_name%)"] { assert!(dag::ExprState::from_rhs(comp, 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()), "{comp}"); }
         for capped_ok in ["get_config? repo", "println! \"hi\"", "nat_lit 0", "eval_prec max", "eval_prio default", "throwError \"e\"", "throwErrorAt s \"e\"", "by? exact 0", "include_str \"a\"", "trace[Meta.debug] \"hi\"", "Macro.trace[Meta.debug] \"hi\"", "reportIssue! \"hi\"", "json% null", "~~~0"] {
@@ -5699,7 +5719,8 @@ lean_lib Smoke where
         }
         for bad_expr in ["toString `«a»lean_exe HiddenExe", "id `a...Lean.Name.«anonymous»lean_exe HiddenExe", "id `a...*future_cmd Foo", "toString ```lean_exe HiddenExe", "id \"\"future_cmd Foo", "id (\"\")future_cmd Foo", "toString ()future_cmd Foo", "toString #[0]future_cmd Foo", "toString 1future_cmd Foo", "1future_zero_cmd", "0x", "1e", "1_future_cmd", "foo~m", "id \"\".."] { assert_eq!(dag::scan_top_expr(bad_expr, false, true), None, "{bad_expr}"); }
         let assert_bad_lean = |body: &str| -> Result<()> {
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{body}"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err(), "root must reject: {body}");
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{body}"))?;
+            assert!(parse_lakefile_lean(&dir, &lf, true).is_err(), "root must reject: {body}");
             if let Ok(dep) = parse_lakefile_lean(&dir, &lf, false) { assert!(!dep.output_ownership_known && dep.unsupported.is_some(), "dep must clear provenance: {body}"); }
             Ok(())
         };
@@ -5714,23 +5735,43 @@ lean_lib Smoke where
         ] { assert_bad_lean(bad)?; }
         let (d36_if, d36_else, d36_m) = ("if true then ".repeat(36), " else 0".repeat(36), "match 0 with | _ => ".repeat(36));
         assert!(dag::ExprState::from_rhs(&format!("{d36_if}1{d36_else}"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && !dag::ExprState::from_rhs(&format!("{d36_if}1{}", " else 0".repeat(35)), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && dag::ExprState::from_rhs(&format!("do {d36_if}pure ()"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && dag::ExprState::from_rhs(&format!("{d36_m}1"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && !dag::ExprState::from_rhs(&format!("{d36_m}match 0 with"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()));
-        fs::write(&lf, "import Lake\npackage d\nlean_lib A\n")?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_ok_and(|d| !d.output_ownership_known && d.unsupported.is_some() && d.libs.is_empty()));
+        fs::write(&lf, "import Lake\npackage d\nlean_lib A\n")?;
+        assert!(
+            parse_lakefile_lean(&dir, &lf, true).is_err()
+                && parse_lakefile_lean(&dir, &lf, false)
+                    .is_ok_and(|d| !d.output_ownership_known && d.unsupported.is_some() && d.libs.is_empty())
+        );
         for kw_stmt in [
             "module_facet mf (m : Module) : Unit := pure (Job.pure ())", "package_facet pf (p : Package) : Unit := pure (Job.pure ())", "library_facet lf (l : LeanLib) : Unit := pure (Job.pure ())", "data_type mykind : ULift Nat", "configuration MyCfg where", "coinductive Co : Prop where", "recall a", "recall? a", "with_weak_namespace Ns def z := 1", "unlock_limits", "docs_to_verso a", "deprecated_module", "register_tactic_tag t \"t\"", "tactic_extension t", "recommended_spelling \"a\" for \"b\" in [a]", "register_option myOpt : Bool := { defValue := false, descr := \"x\" }", "register_builtin_option myOpt : Bool := { defValue := false, descr := \"x\" }", "register_linter_set mySet := {}", "register_simp_attr my_simp", "register_label_attr my_lbl", "register_grind_attr my_grind", "register_sym_simp_attr my_sym", "seal Nat.add", "unseal Nat.add", "grind_pattern Nat.add_comm => a + b", "init_grind_norm", "grind_annotated \"2026-01-01\"", "reset_grind_attrs%", "simproc_decl my_sp (_) := fun _ => pure .continue", "dsimproc_decl my_dsp (_) := fun _ => pure .continue", "cbv_simproc_decl my_csp (_) := fun _ => pure .continue", "grind_propagator my_prop ↑And := fun _ => pure ()", "builtin_grind_propagator my_bprop ↑And := fun _ => pure ()", "unif_hint (x : Nat) where |- x =?= x", "register_sym_simp my_ss", "register_sym_dsimp my_sds", "norm_cast_add_elim foo", "register_try?_tactic (priority := 100) trivial", "set_library_suggestions (fun _ _ => pure #[])", "def_eval_config_item cfg_i", "declare_config_elab elabCfg MyCfg", "elab_stx_quot Term.ident", "gen_injective_theorems% Nat", "reprove Nat.add_comm by rfl", "test_extern Nat.add 1 2", "show_panel_widgets [local GoalTypePanel]", "aux_def aux1 : Nat := 1", "ensure_eval_expr_instance Nat", "derive_eval_expr_instance_using_meta_eval Nat", "postprocess_traces (fun _ => pure ())", "store_traces_as my_tr",
-        ] { assert_bad_lean(&format!("package d\n{kw_stmt}\nlean_lib A\n"))?; assert_bad_lean(&format!("package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  {kw_stmt}\nlean_lib A\n"))?; }
+        ] {
+            assert_bad_lean(&format!("package d\n{kw_stmt}\nlean_lib A\n"))?;
+            assert_bad_lean(&format!("package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  {kw_stmt}\nlean_lib A\n"))?;
+        }
         assert!(parse_lakefile_lean(&dir, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mathlib-0df444a3-lakefile.lean"), false)?.output_ownership_known);
         fs::write(&tf, "name = \"d\"\nbuildType = \"debug\"\n[[lean_lib]]\nname = \"A\"\n")?;
-        let co = parse_lakefile_toml(&dir, &tf, false)?; assert!(co.output_ownership_known && co.unsupported.is_some());
+        let co = parse_lakefile_toml(&dir, &tf, false)?;
+        assert!(co.output_ownership_known && co.unsupported.is_some());
         for bad_toml in [
             "name = \"d\"\nbuildType = \"debug\"\nunknownKey = 1\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nunknownKey = 1\nbuildType = \"debug\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[lean_lib]]\nname = \"A\"\ndefaultFacets = [\"custom_facet\"]\n", "name = \"d\"\ndescription = \"unclosed\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\n\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nkeywords = [\"\"\" \" \"\"\"]\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\nmoreLinkArgs = [\"\"\" \" \"\"\"]\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nkeywords = [''' ' ''']\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\nmoreLinkArgs = [''' ' ''']\n[[lean_lib]]\nname = \"A\"\n",
-        ] { fs::write(&tf, bad_toml)?; assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && !parse_lakefile_toml(&dir, &tf, false).is_ok_and(|p| p.output_ownership_known), "{bad_toml}"); }
+        ] {
+            fs::write(&tf, bad_toml)?;
+            assert!(
+                parse_lakefile_toml(&dir, &tf, true).is_err()
+                    && !parse_lakefile_toml(&dir, &tf, false).is_ok_and(|p| p.output_ownership_known),
+                "{bad_toml}"
+            );
+        }
         for closed in ["[\"\"\" \" \"\"\"]", "[''' ' ''']", "\"\"\"\"\"\"", "''''''", "[\"\"\"a\"\"\"\" , '''b'''']"] { assert!(!dag::toml_expr_is_unclosed(closed), "{closed}"); }
         for unclosed in ["\"\"\" \" ", "''' ' ", "[\"\"\" \" \"\"\",", "\"a\\"] { assert!(dag::toml_expr_is_unclosed(unclosed), "{unclosed}"); }
         assert_eq!(dag::split_top_level_comma("\"\"\" \" , ] \"\"\", ''' ' , ] ''', \"\"\"\"\"\"")?, vec!["\"\"\" \" , ] \"\"\"", "''' ' , ] '''", "\"\"\"\"\"\""]);
         assert_eq!((dag::parse_toml_string("\"\"\" \" \"\"\"")?, dag::parse_toml_string("''' ' '''")?, dag::parse_toml_string("\"\"\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"\"")?), (" \" ".into(), " ' ".into(), "".into(), "a\"".into(), "a\"\"".into()));
         assert!(dag::parse_toml_string("\"\"\"\"\"\"\"\"\"").is_err() && crate::shm_cache::strip_toml_comment("k = [\"\"\" \" # in \"\"\", ''' ' # in '''] # out").trim() == "k = [\"\"\" \" # in \"\"\", ''' ' # in ''']");
-        let mut tq = 0u8; assert_eq!(crate::shm_cache::strip_toml_comment_state("d = \"\"\" # s1", &mut tq), "d = \"\"\" # s1");
-        assert_eq!((tq, crate::shm_cache::strip_toml_comment_state("# \"\"\" # out", &mut tq)), (2, "# \"\"\" ")); assert_eq!(tq, 0); fs::remove_dir_all(dir)?; Ok(())
+        let mut tq = 0u8;
+        assert_eq!(crate::shm_cache::strip_toml_comment_state("d = \"\"\" # s1", &mut tq), "d = \"\"\" # s1");
+        assert_eq!((tq, crate::shm_cache::strip_toml_comment_state("# \"\"\" # out", &mut tq)), (2, "# \"\"\" "));
+        assert_eq!(tq, 0);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn provenance_b2_b3_b4_and_defaults() -> Result<()> {
