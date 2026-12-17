@@ -24,6 +24,34 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use walkdir::WalkDir;
+
+// Diagnostic only. One clock across the driver, scheduler and scoped workers.
+static BUILD_CLOCK: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn start_build_timeline(start: Instant) {
+    if std::env::var("TURBO_LEAN_BUILD_TIMELINE").as_deref() == Ok("1") {
+        let _ = BUILD_CLOCK.set(start);
+    }
+}
+
+macro_rules! timeline {
+    ($event:literal, $data:expr) => {
+        if let Some(start) = crate::module_builder::BUILD_CLOCK.get() {
+            eprintln!("[build-us] {} {} {}", start.elapsed().as_micros(), $event, serde_json::json!($data));
+        }
+    };
+}
+
+fn timed_hash(kind: &str, path: &Path, bytes: &[u8]) -> [u8; 32] {
+    let start = BUILD_CLOCK.get().map(|_| Instant::now());
+    let digest = *blake3::hash(bytes).as_bytes();
+    if let Some(start) = start {
+        let ns = start.elapsed().as_nanos();
+        timeline!("hash", (kind, path.to_string_lossy(), ns));
+    }
+    digest
+}
+
 mod dag;
 pub use self::dag::*;
 mod freshness;

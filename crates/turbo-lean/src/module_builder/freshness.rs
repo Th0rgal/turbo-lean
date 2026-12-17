@@ -5773,7 +5773,7 @@ pub(crate) fn hash_single_artifact_file_cached(
         .with_context(|| format!("Failed to read artifact `{}`", path.display()))?;
     let canon_bytes = canon_artifact_path_bytes(path)
         .unwrap_or_else(|| path.as_os_str().as_encoded_bytes().to_vec());
-    let blake3_hash = *blake3::hash(&bytes).as_bytes();
+    let blake3_hash = timed_hash("artifact", path, &bytes);
     let lake_hash = lake_hash_bytes(&bytes);
     let olean_magic_ok = bytes.len() >= 32 && bytes.starts_with(b"olean");
     let olean_imports = if parse_imports
@@ -5965,7 +5965,7 @@ pub(super) fn resolve_artifact_bundle_hashes(
                             p.display()
                         );
                     }
-                    let h32 = *blake3::hash(&bytes).as_bytes();
+                    let h32 = timed_hash("artifact", p, &bytes);
                     let lh = lake_hash_bytes(&bytes);
                     let magic_ok = bytes.len() >= 32 && bytes.starts_with(b"olean");
                     let parsed_imp = if *tag == "olean" {
@@ -6916,7 +6916,7 @@ pub(crate) fn load_source_analysis_cached(
 
     let read_started_ns = crate::zygote::wall_clock_ns();
     let (fd_pre, raw_bytes, fd_post) = read_regular_file_bound_stat(src_path)?;
-    let b3 = *blake3::hash(&raw_bytes).as_bytes();
+    let b3 = timed_hash("source", src_path, &raw_bytes);
     let sample_key = (raw_bytes.len() > 65536)
         .then(|| compute_single_file_sample_key_bytes(&raw_bytes));
     let src = String::from_utf8(raw_bytes)

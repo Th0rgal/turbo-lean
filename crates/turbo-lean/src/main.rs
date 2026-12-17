@@ -650,6 +650,7 @@ enum DaemonCommands {
 
 fn main() -> Result<()> {
     let process_t0 = std::time::Instant::now();
+    module_builder::start_build_timeline(process_t0);
     let cli = Cli::parse();
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
         for k in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {

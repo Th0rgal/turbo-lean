@@ -910,6 +910,16 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
 ) -> Result<std::process::Output> {
+    run_timed_command(cmd, timeout, is_untrusted, pinned_dir_raw_fd, None)
+}
+
+fn run_timed_command(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+    is_untrusted: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    module: Option<&str>,
+) -> Result<std::process::Output> {
     struct InvalidateGitMemoOnDrop;
     impl Drop for InvalidateGitMemoOnDrop {
         fn drop(&mut self) {
@@ -1002,6 +1012,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
+    if let Some(name) = module {
+        timeline!("spawn", (name, child.id()));
+    }
     #[cfg(target_os = "linux")]
     drop(_inherited_dir_fd);
     let mut stdout_pipe = child.stdout.take();
@@ -1024,6 +1037,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     let mut poll_iter = 0u32;
     loop {
         if let Some(status) = child.try_wait()? {
+            if let Some(name) = module {
+                timeline!("exit", (name, child.id()));
+            }
             if !status.success() {
                 crate::shm_cache::record_child_exit_status(status);
             }
@@ -1784,12 +1800,14 @@ pub(super) fn compile_single_module_staged_with_priority(
     if let Some(parent) = tmp_olean.parent() {
         fs::create_dir_all(parent)?;
     }
+    timeline!("setup_start", node.module_name);
     let setup_json = build_setup_json(cfg, dag, node, None, None)?;
     let setup_bytes = serde_json::to_vec(&setup_json)?;
     fs::write(&tmp_setup, &setup_bytes)?;
     if !preserve_lake {
         write_ephemeral_sidecar_atomic(&module_setup_json_path(node), &setup_bytes)?;
     }
+    timeline!("setup_end", node.module_name);
     let mut cmd = build_module_compile_command_with_priority(
         cfg,
         node,
@@ -1806,10 +1824,12 @@ pub(super) fn compile_single_module_staged_with_priority(
         is_critical_path,
     )?;
     let timeout_secs = module_compile_timeout_secs(is_untrusted);
-    let output = run_command_with_timeout(
+    let output = run_timed_command(
         &mut cmd,
         std::time::Duration::from_secs(timeout_secs),
         is_untrusted,
+        None,
+        Some(&node.module_name),
     )
     .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
     record_scheduler_test_event(
@@ -3610,10 +3630,35 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         snap,
         live_lean_path_env,
         is_untrusted,
+        None,
     )
     .map(|r| r.outcomes)
 }
 
+// Prefer import amortization under compiler load. With spare slots split evenly
+// into useful chunks, retaining the existing four-worker ceiling. The 32-module
+// ceiling is a per-process limit, not permission to spawn more than `slots`.
+fn tail_policy_plan(n: usize, jobs: usize, workers: usize, busy: usize) -> (usize, usize) {
+    let slots = workers.min(jobs.saturating_sub(busy)).min(n.div_ceil(4)).clamp(1, 4);
+    (slots, n.div_ceil(slots).clamp(4, 32))
+}
+
+#[test]
+fn tail_policy_respects_budget_when_draining() {
+    assert_eq!(tail_policy_plan(24, 16, 16, 16), (1, 24));
+    assert_eq!(tail_policy_plan(24, 16, 16, 0), (4, 6));
+    assert_eq!(tail_policy_plan(24, 16, 2, 0), (2, 12));
+    assert_eq!(tail_policy_plan(129, 16, 2, 0), (2, 32));
+    for n in 1usize..=256 {
+        for busy in 0usize..=16 {
+            let (slots, size) = tail_policy_plan(n, 8, 3, busy);
+            assert!((1..=3).contains(&slots) && slots <= 8usize.saturating_sub(busy).max(1));
+            assert!((4..=32).contains(&size));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     store_root: &Path,
     cfg: &ProjectConfig,
@@ -3622,6 +3667,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     snap: &std::sync::Arc<crate::zygote::ClosureSnapshot>,
     live_lean_path_env: &str,
     is_untrusted: bool,
+    compile_load: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<AuditBatchWorkerResult> {
     let (snap_lp, snap_dir) =
         crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_replay")?;
@@ -3869,6 +3915,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     };
 
     let audit_chunk_worker = |chunk: &[String]| -> Result<AuditBatchWorkerOutcome> {
+        timeline!("policy_start", chunk);
         let mut chunk_outcomes: AuditBatchWorkerOutcome = HashMap::with_capacity(chunk.len());
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
         let chunk_skip_replay = (is_untrusted && pre_replayed)
@@ -3929,10 +3976,14 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 );
             }
         }
+        timeline!("policy_end", chunk);
         Ok(chunk_outcomes)
     };
 
-    if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > 8 {
+    let adaptive = !is_untrusted && explicit_audit_batch.is_none() && compile_load.is_some()
+        && std::env::var("TURBO_LEAN_POLICY_CHUNK").as_deref() == Ok("adaptive");
+    let serial_threshold = if adaptive { 4 } else { 8 };
+    if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > serial_threshold {
         // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase),
         // also bounded by `TURBO_LEAN_JOBS` so overlapped audit workers never oversubscribe
         // CPU cores alongside active compile workers.
@@ -3957,8 +4008,28 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             .min(audit.len().div_ceil(min_chunk))
             .clamp(1, 4);
         let chunk_sz = audit.len().div_ceil(parallelism).clamp(min_chunk, 64);
-        let chunks: Vec<&[String]> = audit.chunks(chunk_sz).collect();
-        if chunks.len() > 1 && parallelism > 1 {
+        let (parallelism, chunk_sz) = if adaptive {
+            let rss_mb = std::env::var("TURBO_LEAN_REPLAY_WORKER_RSS_MB").ok()
+                .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&v| v > 0)
+                .unwrap_or(crate::zygote::DEFAULT_REPLAY_WORKER_RSS_MB);
+            let headroom = crate::shm_cache::policy_memory_headroom();
+            let cap = headroom.map_or(worker_budget, |b| {
+                worker_budget.min((b / rss_mb.saturating_mul(1 << 20)) as usize)
+            });
+            let busy = compile_load.map_or(0, |v| v.load(Ordering::Relaxed));
+            let jobs = jobs_cap.min(std::thread::available_parallelism().map_or(1, usize::from));
+            timeline!("occupancy", (audit.len(), jobs, busy, cap, headroom));
+            tail_policy_plan(audit.len(), jobs, cap, busy)
+        } else {
+            (parallelism, chunk_sz)
+        };
+        // A capped chunk size can produce more chunks than slots on a large drain.
+        let groups: Vec<&[String]> = audit.chunks(chunk_sz).collect();
+        for chunks in groups.chunks(parallelism) {
+            if chunks.len() == 1 {
+                per_mod.extend(audit_chunk_worker(chunks[0])?);
+                continue;
+            }
             let chunk_results: Vec<Result<AuditBatchWorkerOutcome>> = std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(chunks.len());
                 for chunk in chunks {
@@ -3978,12 +4049,6 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             });
             for chunk_res in chunk_results {
                 for (m, outcome) in chunk_res? {
-                    per_mod.insert(m, outcome);
-                }
-            }
-        } else {
-            for chunk in chunks {
-                for (m, outcome) in audit_chunk_worker(chunk)? {
                     per_mod.insert(m, outcome);
                 }
             }
@@ -4228,6 +4293,7 @@ pub(super) fn run_audit_or_replay_batch_worker(
         lean_path_env,
         is_untrusted,
         &mut epoch,
+        None,
     )
     .map(|r| r.outcomes)
 }
@@ -4242,6 +4308,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     lean_path_env: &str,
     is_untrusted: bool,
     epoch: &mut crate::zygote::EpochAuditClosure,
+    compile_load: Option<&std::sync::atomic::AtomicUsize>,
 ) -> Result<AuditBatchWorkerResult> {
     if mod_names.is_empty() {
         return Ok(AuditBatchWorkerResult {
@@ -4268,6 +4335,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                 &snap,
                 lean_path_env,
                 is_untrusted,
+                compile_load,
             )
         }
         // Too little disk for the batch: each module alone would copy again, draining it.
@@ -4301,6 +4369,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
                             &snap,
                             lean_path_env,
                             is_untrusted,
+                            compile_load,
                         ) {
                             Ok(mut sub) => {
                                 if let Some(v) = sub.outcomes.remove(m) {
