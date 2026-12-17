@@ -105,6 +105,16 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_count(
         .map(|(n, _)| n)
 }
 
+pub(crate) const LEAN_OUTPUTS: &[&str] = &[
+    "olean", "olean.hash", "olean.server", "olean.server.hash", "olean.private", "olean.private.hash",
+    "ilean", "ilean.hash", "ir", "ir.hash", "ir.sig", "ir.sig.hash", "trace",
+];
+
+fn root_output_dirs(cfg: &ProjectConfig) -> (PathBuf, PathBuf) {
+    let build = cfg.root_pkg.build_root();
+    (build.join(&cfg.root_pkg.lean_lib_dir), build.join(&cfg.root_pkg.ir_dir))
+}
+
 pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
     src_cfg: &ProjectConfig,
     dst_project: &Path,
@@ -127,26 +137,8 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
     }
     let dst_dag = build_module_dag_for_trusted_statement(&dst_cfg, targets)?;
     let tainted_mods = compute_tainted_elab_host_effect_modules(&dst_cfg, &dst_dag);
-    let src_root_lib = src_cfg
-        .root_pkg
-        .pkg_root
-        .join(&src_cfg.root_pkg.build_dir)
-        .join(&src_cfg.root_pkg.lean_lib_dir);
-    let src_root_ir = src_cfg
-        .root_pkg
-        .pkg_root
-        .join(&src_cfg.root_pkg.build_dir)
-        .join(&src_cfg.root_pkg.ir_dir);
-    let dst_root_lib = dst_cfg
-        .root_pkg
-        .pkg_root
-        .join(&dst_cfg.root_pkg.build_dir)
-        .join(&dst_cfg.root_pkg.lean_lib_dir);
-    let dst_root_ir = dst_cfg
-        .root_pkg
-        .pkg_root
-        .join(&dst_cfg.root_pkg.build_dir)
-        .join(&dst_cfg.root_pkg.ir_dir);
+    let (src_root_lib, src_root_ir) = root_output_dirs(src_cfg);
+    let (dst_root_lib, dst_root_ir) = root_output_dirs(&dst_cfg);
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(dst_cfg.lean_githash.as_bytes()));
     let mut exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
     let mut dirty_mods: HashSet<String> = HashSet::new();
@@ -250,11 +242,11 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                         .external_olean_deps
                         .iter()
                         .any(|(m, _)| m == &imp.module)
-                    || resolve_module_in_package(&dst_cfg.root_pkg, true, &imp.module).is_some()
+                    || resolve_importable_module_in_package(&dst_cfg.root_pkg, true, &imp.module).is_some()
                     || dst_cfg
                         .dep_pkgs
                         .iter()
-                        .any(|dp| resolve_module_in_package(dp, false, &imp.module).is_some());
+                        .any(|dp| resolve_importable_module_in_package(dp, false, &imp.module).is_some());
                 if !is_ws_or_pkg {
                     if is_builtin_toolchain_module(
                         &dst_cfg.toolchain_lib_lean,
@@ -343,11 +335,8 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                 } else {
                     &node.pkg_base_name
                 };
-                let pkg_base_ident = if base_pkg_name.contains('-') {
-                    format!("«{}»", base_pkg_name)
-                } else {
-                    base_pkg_name.clone()
-                };
+                let pkg_base_ident =
+                    lake_module_ident(base_pkg_name).unwrap_or_else(|_| base_pkg_name.clone());
                 let actual_extra_ptr = if nested {
                     "/inputs/0/1/0/1/0/1"
                 } else {
@@ -430,24 +419,10 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
             }
             let dst_olean = dst_root_lib.join(format!("{rel_slash}.olean"));
             let newly_seeded = dst_olean.symlink_metadata().is_err();
-            for suffix in [
-                ".olean",
-                ".olean.hash",
-                ".olean.server",
-                ".olean.server.hash",
-                ".olean.private",
-                ".olean.private.hash",
-                ".ilean",
-                ".ilean.hash",
-                ".ir",
-                ".ir.hash",
-                ".ir.sig",
-                ".ir.sig.hash",
-                ".trace",
-            ] {
-                let s = src_root_lib.join(format!("{rel_slash}{suffix}"));
+            for suffix in LEAN_OUTPUTS {
+                let s = src_root_lib.join(format!("{rel_slash}.{suffix}"));
                 if s.is_file() {
-                    let d = dst_root_lib.join(format!("{rel_slash}{suffix}"));
+                    let d = dst_root_lib.join(format!("{rel_slash}.{suffix}"));
                     copy_artifact(&s, &d)?;
                 }
             }
@@ -468,6 +443,379 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
     Ok((seeded_count, first_skip_reason))
 }
 
+/// A warm DAG may flatten a dependency into oleans. Reconstruct the native
+/// graph from source before deriving any library identities or load order.
+fn native_posture_sources(cfg: &ProjectConfig, warm: &ModuleDag) -> Result<Option<ModuleDag>> {
+    anyhow::ensure!(!cfg.is_untrusted, "Trusted posture overlay required");
+    let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    if !packages().any(|pkg| {
+        pkg.precompile_modules || pkg.libs.iter().any(|l| l.precompile_modules == Some(true))
+    }) && warm.shared_libs.is_empty()
+        && !warm
+            .nodes
+            .values()
+            .any(|n| n.needs_dynlib || n.precompile_modules)
+    {
+        return Ok(None);
+    }
+    let source = build_posture_source_dag(cfg)?;
+    // Expansion may supply hidden dependencies but cannot discard a known
+    // provider, change its role, or reverse its original load or link order.
+    fn retained<T: PartialEq>(old: Vec<T>, new: Vec<T>) -> bool {
+        let mut expanded = new.iter();
+        old.iter().all(|item| expanded.any(|next| next == item))
+    }
+    for old in &warm.shared_libs {
+        let new = source
+            .shared_libs
+            .iter()
+            .find(|s| s.pkg_root == old.pkg_root && s.lib_name == old.lib_name)
+            .context("Lost posture shared library")?;
+        anyhow::ensure!(
+            new.path == old.path
+                && new.is_plugin == old.is_plugin
+                && retained(old.local_modules.clone(), new.local_modules.clone())
+                && retained(
+                    compute_shared_lib_link_libs(warm, old),
+                    compute_shared_lib_link_libs(&source, new)
+                ),
+            "Changed shared posture provider {}",
+            old.lib_name
+        );
+    }
+    for (name, old) in &warm.nodes {
+        let new = source.nodes.get(name).context("Lost posture source")?;
+        anyhow::ensure!(
+            new.pkg_root == old.pkg_root
+                && new.src_path == old.src_path
+                && new.olean_path == old.olean_path
+                && new.target_name == old.target_name
+                && new.precompile_modules == old.precompile_modules,
+            "Changed posture provider for {name}"
+        );
+        let before = compute_module_raw_import_dynlibs(warm, old);
+        let after = compute_module_raw_import_dynlibs(&source, new);
+        anyhow::ensure!(
+            retained(
+                mk_load_order_paths(warm, &before)?,
+                mk_load_order_paths(&source, &after)?
+            ) && retained(before, after)
+                && (!old.needs_dynlib
+                    || (new.needs_dynlib
+                        && retained(
+                            compute_module_dynlib_link_libs(warm, old),
+                            compute_module_dynlib_link_libs(&source, new),
+                        ))),
+            "Lost native posture input for {name}"
+        );
+        for (dep, path) in &old.external_olean_deps {
+            anyhow::ensure!(
+                source.nodes.get(dep).is_some_and(|n| n.olean_path == *path),
+                "Cannot expand posture provider {dep} from {}",
+                path.display()
+            );
+        }
+    }
+    Ok(Some(source))
+}
+
+pub(crate) struct NativeCiPlan {
+    pub digest: blake3::Hash,
+    setups: BTreeMap<String, blake3::Hash>,
+}
+
+impl NativeCiPlan {
+    // Match by destination and content, never by the manifest's kind alone.
+    pub(crate) fn check_setups(&self, outputs: &[BlobEntry]) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for entry in outputs {
+            let path = &entry.rel_path;
+            if entry.kind == "setup_json" || path.ends_with(".setup.json") {
+                anyhow::ensure!(
+                    seen.insert(path)
+                        && self.setups.get(path).is_some_and(|expected| {
+                            expected.to_hex().as_str() == entry.blob_hash
+                        }),
+                    "Unexpected native CI setup at {path}"
+                );
+            }
+        }
+        anyhow::ensure!(
+            seen.len() == self.setups.len(),
+            "Incomplete native CI setups"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn native_ci_checks_the_complete_destination_setup_set() {
+    let entry = |path: &str, data: &[u8]| BlobEntry {
+        blob_hash: blake3::hash(data).to_hex().to_string(),
+        kind: "setup_json".into(),
+        size_bytes: data.len() as u64,
+        rel_path: path.into(),
+    };
+    let app = entry("ir/App.setup.json", b"local importArts");
+    let dep = entry("dep/ir/M.setup.json", b"local plugins");
+    let plan = NativeCiPlan {
+        digest: blake3::hash(b"plan"),
+        setups: BTreeMap::from([
+            (app.rel_path.clone(), blake3::hash(b"local importArts")),
+            (dep.rel_path.clone(), blake3::hash(b"local plugins")),
+        ]),
+    };
+    let check = |rows: &[BlobEntry]| plan.check_setups(rows).is_ok();
+    assert!(check(&[dep.clone(), app.clone()]));
+    assert!(!check(&[
+        app.clone(),
+        entry(&dep.rel_path, b"foreign plugins")
+    ]));
+    assert!(!check(&[
+        dep.clone(),
+        entry(&app.rel_path, b"foreign importArts")
+    ]));
+    assert!(!check(std::slice::from_ref(&app)));
+    assert!(!check(&[dep.clone(), app.clone(), app.clone()]));
+    let mut extra = entry("ir/Other.setup.json", b"unowned");
+    extra.kind = "trace".into();
+    assert!(!check(&[dep, app, extra]));
+}
+
+/// Full native actions install more than the receipt scope. Bind the same
+/// source graph used by posture replay, including the order of imports.
+pub(crate) fn native_ci_plan(
+    cfg: &ProjectConfig,
+    warm: &ModuleDag,
+) -> Result<Option<NativeCiPlan>> {
+    let Some(source) = native_posture_sources(cfg, warm)? else {
+        return Ok(None);
+    };
+    let mut h = blake3::Hasher::new();
+    let mut setups = BTreeMap::new();
+    for (name, node) in &source.nodes {
+        let rel = node
+            .src_path
+            .strip_prefix(&node.pkg_root)?
+            .to_str()
+            .context("Non-UTF8 native CI source")?;
+        for field in [
+            name.as_str(),
+            &node.pkg_base_name,
+            &node.pkg_name,
+            &node.pkg_config_digest,
+            &node.target_name,
+            rel,
+        ] {
+            update_hasher_lp(&mut h, field.as_bytes());
+        }
+        let hash = blake3::hash(&fs::read(&node.src_path)?);
+        anyhow::ensure!(
+            hash.to_hex().as_str() == node.src_blake3,
+            "Native CI source changed during planning: {name}"
+        );
+        h.update(hash.as_bytes());
+
+        // Setup is installed verbatim. Bind the actual destination generator's
+        // importArts, dynlibs and ordered plugins, including dependency setups.
+        let setup = module_setup_json_path(node);
+        // Out-of-tree builds already bypass full caching. An absolute
+        // destination cannot match any valid project-relative manifest.
+        let path = setup
+            .strip_prefix(&cfg.root_pkg.pkg_root)
+            .unwrap_or(&setup)
+            .to_str()
+            .context("Non-UTF8 native CI setup")?
+            .replace('\\', "/");
+        let bytes = serde_json::to_vec(&build_setup_json(cfg, &source, node, None, None)?)?;
+        let expected = blake3::hash(&bytes);
+        update_hasher_lp(&mut h, path.as_bytes());
+        h.update(expected.as_bytes());
+        anyhow::ensure!(
+            setups.insert(path, expected).is_none(),
+            "Duplicate native CI setup"
+        );
+    }
+    Ok(Some(NativeCiPlan {
+        digest: h.finalize(),
+        setups,
+    }))
+}
+
+// Keep the package identity used for cwd, manifest policy and native lookups.
+// Only staging and publication need a separate root. The caller has
+// already redirected the node's output paths into this overlay.
+fn compile_overlay_module(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    node: &ModuleNode,
+    lp: &str,
+    ld: &str,
+    root: &Path,
+) -> Result<()> {
+    let staged = compile_single_module_staged_with_priority(
+        cfg, dag, node, root, lp, ld, false, None, true, 1, false,
+    )?;
+    // Publication and rollback both constrain filesystem operations to
+    // pkg_root. Never feed this storage-only copy back into the DAG or Lean.
+    let mut publication = node.clone();
+    publication.pkg_root = root.to_path_buf();
+    publish_staged_module_compile_output(&publication, staged)?;
+    Ok(())
+}
+
+pub(crate) fn compile_posture_overlay(
+    cfg: &ProjectConfig,
+    warm: &ModuleDag,
+    dirty: &[String],
+    root: &Path,
+) -> Result<PathBuf> {
+    let Some(source) = native_posture_sources(cfg, warm)? else {
+        return compile_overlay_modules(cfg, warm, dirty, root, true);
+    };
+    let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    let (_, _, _, _, custom_cc) = lake_cc_and_flags(cfg)?;
+    anyhow::ensure!(
+        !custom_cc && packages().all(|p| p.extern_libs.is_empty()),
+        "Native posture overlay requires bundled compiler and no external archives"
+    );
+
+    // Retain original package roots for DAG lookups and Lean compilation.
+    let lib = root.join("lib/lean");
+    let ir = root.join("ir");
+    fs::create_dir_all(&lib)?;
+    fs::create_dir_all(&ir)?;
+    let mut private = source.clone();
+    let mut paths = BTreeMap::new();
+    let mut destinations = BTreeSet::new();
+    let mut register = |old: PathBuf, new: PathBuf| -> Result<()> {
+        anyhow::ensure!(
+            old.file_name() == new.file_name()
+                && new.parent() == Some(&lib)
+                && destinations.insert(new.clone())
+                && paths.insert(old, new).is_none(),
+            "Ambiguous native posture output"
+        );
+        Ok(())
+    };
+    for (name, node) in &mut private.nodes {
+        anyhow::ensure!(
+            node.external_olean_deps.is_empty(),
+            "Opaque native posture input for {name}"
+        );
+        let rel = module_name_to_rel_slash(name);
+        let suffix = format!("{rel}.olean");
+        anyhow::ensure!(
+            crate::materialize_plan::is_safe_rel_path(&suffix),
+            "Invalid overlay module {name}"
+        );
+        node.olean_path = lib.join(suffix);
+        node.ilean_path = lib.join(format!("{rel}.ilean"));
+        node.c_path = ir.join(format!("{rel}.c"));
+        if node.needs_dynlib {
+            register(
+                module_dynlib_so_path(&source.nodes[name]).context("Missing plugin")?,
+                module_dynlib_so_path(node).context("Missing private plugin")?,
+            )?;
+        }
+    }
+    for sl in &mut private.shared_libs {
+        let dst = lib.join(sl.path.file_name().context("Missing shared library name")?);
+        register(sl.path.clone(), dst.clone())?;
+        sl.path = dst;
+    }
+    let relocate = |p: &PathBuf| {
+        paths
+            .get(p)
+            .cloned()
+            .with_context(|| format!("Unbound native input {}", p.display()))
+    };
+    let mapped = |ps: Vec<PathBuf>| ps.iter().map(relocate).collect::<Result<Vec<_>>>();
+    let lp = format!("{}:{}", lib.display(), cfg.toolchain_lib_lean.display());
+    let ld = format!("{lp}:{}", cfg.toolchain_lib.display());
+    let mut built = BTreeSet::new();
+    let mut objects = BTreeMap::new();
+    for name in &source.topological_order {
+        let original = &source.nodes[name];
+        let node = &private.nodes[name];
+        let raw = compute_module_raw_import_dynlibs(&source, original);
+        let redirected = compute_module_raw_import_dynlibs(&private, node);
+        anyhow::ensure!(
+            mapped(raw.clone())? == redirected,
+            "Changed native imports for {name}"
+        );
+        let order = mk_load_order_paths(&source, &raw)?;
+        let expected = order
+            .iter()
+            .map(|(p, plugin)| Ok((relocate(p)?, *plugin)))
+            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(
+            expected == mk_load_order_paths(&private, &redirected)?
+                && redirected
+                    .iter()
+                    .all(|p| expected.iter().any(|(q, _)| q == p)),
+            "Changed native load order for {name}"
+        );
+
+        // Link on demand, in dependency order. Only objects produced in this
+        // overlay may supply a module plugin or a whole shared library.
+        for ((path, _), (dst, _)) in order.iter().zip(&expected) {
+            if built.contains(dst) {
+                continue;
+            }
+            let (members, links, private_links) =
+                if let Some(i) = source.shared_libs.iter().position(|sl| sl.path == *path) {
+                    let sl = &source.shared_libs[i];
+                    (
+                        sl.local_modules.clone(),
+                        compute_shared_lib_link_libs(&source, sl),
+                        compute_shared_lib_link_libs(&private, &private.shared_libs[i]),
+                    )
+                } else {
+                    let provider = source
+                        .nodes
+                        .values()
+                        .find(|n| n.needs_dynlib && module_dynlib_so_path(n).as_ref() == Some(path))
+                        .context("Missing posture plugin provider")?;
+                    (
+                        vec![provider.module_name.clone()],
+                        compute_module_dynlib_link_libs(&source, provider),
+                        compute_module_dynlib_link_libs(
+                            &private,
+                            &private.nodes[&provider.module_name],
+                        ),
+                    )
+                };
+            anyhow::ensure!(
+                mapped(links)? == private_links && private_links.iter().all(|p| built.contains(p)),
+                "Missing or changed posture link inputs for {}",
+                path.display()
+            );
+            let objs = members
+                .iter()
+                .map(|m| {
+                    objects
+                        .get(m)
+                        .cloned()
+                        .with_context(|| format!("Missing fresh object for {m}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                !objs.is_empty() && !dst.exists(),
+                "Invalid posture output {}",
+                dst.display()
+            );
+            build_shared_object(cfg, &private, dst, &objs, &private_links)?;
+            built.insert(dst.clone());
+        }
+        compile_overlay_module(cfg, &private, node, &lp, &ld, root)?;
+        if node.needs_co_export {
+            objects.insert(name.clone(), build_module_co_export(cfg, node)?);
+        }
+    }
+    Ok(lib)
+}
+
 /// Compile `dirty_mods` (already in topological wave order) into `overlay_root/{lib/lean,ir}`
 /// after seeding fresh non-dirty root-package artifacts so `overlay_lib_dir/<pkg>/` never shadows
 /// sibling `.lake/build` modules under Lean's package-root `findOLean` rule, without mutating
@@ -478,15 +826,25 @@ pub(crate) fn compile_overlay_modules_direct(
     dirty_mods: &[String],
     overlay_root: &Path,
 ) -> Result<PathBuf> {
+    compile_overlay_modules(cfg, dag, dirty_mods, overlay_root, false)
+}
+
+fn compile_overlay_modules(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    dirty_mods: &[String],
+    overlay_root: &Path,
+    posture: bool,
+) -> Result<PathBuf> {
     let overlay_lib_dir = overlay_root.join("lib/lean");
     let overlay_ir_dir = overlay_root.join("ir");
     fs::create_dir_all(&overlay_lib_dir)?;
     fs::create_dir_all(&overlay_ir_dir)?;
     let dirty_set: HashSet<&str> = dirty_mods.iter().map(String::as_str).collect();
-    let dag_top_roots: HashSet<&str> = dag
+    let dag_top_roots: HashSet<String> = dag
         .nodes
         .keys()
-        .filter_map(|m| m.split('.').next())
+        .map(|m| module_first_rel_segment(m))
         .collect();
     let mut overlay_dag = dag.clone();
     let seed_olean_into_overlay = |mod_name: &str, src_olean: &Path| -> Result<PathBuf> {
@@ -516,10 +874,7 @@ pub(crate) fn compile_overlay_modules_direct(
         // (e.g. `DepPkg.Z` when `DepPkg.A` is in `dag.nodes`) so creating `overlay_lib_dir/DepPkg/`
         // never shadows those sibling `.olean`s under Lean's package-root `findOLean` rule.
         for (ext_mod, ext_path) in &orig_node.external_olean_deps {
-            if ext_mod
-                .split('.')
-                .next()
-                .is_some_and(|root| dag_top_roots.contains(root))
+            if dag_top_roots.contains(&module_first_rel_segment(ext_mod))
                 && !dag.nodes.contains_key(ext_mod)
                 && ext_path.is_file()
             {
@@ -532,7 +887,9 @@ pub(crate) fn compile_overlay_modules_direct(
         let rel_slash = module_name_to_rel_slash(mod_name);
         let dst_olean = seed_olean_into_overlay(mod_name, &orig_node.olean_path)?;
         let mut seeded_node = orig_node.clone();
-        seeded_node.pkg_root = overlay_root.to_path_buf();
+        if !posture {
+            seeded_node.pkg_root = overlay_root.to_path_buf();
+        }
         seeded_node.olean_path = dst_olean;
         seeded_node.ilean_path = overlay_lib_dir.join(format!("{rel_slash}.ilean"));
         overlay_dag.nodes.insert(mod_name.clone(), seeded_node);
@@ -547,22 +904,13 @@ pub(crate) fn compile_overlay_modules_direct(
             .clone();
         let rel_slash = module_name_to_rel_slash(mod_name);
         let mut node = orig_node;
-        node.pkg_root = overlay_root.to_path_buf();
+        if !posture {
+            node.pkg_root = overlay_root.to_path_buf();
+        }
         node.olean_path = overlay_lib_dir.join(format!("{}.olean", rel_slash));
         node.ilean_path = overlay_lib_dir.join(format!("{}.ilean", rel_slash));
         node.c_path = overlay_ir_dir.join(format!("{}.c", rel_slash));
-        let staged = compile_single_module_staged(
-            cfg,
-            &overlay_dag,
-            &node,
-            &overlay_lp,
-            &ld_lp,
-            false,
-            None,
-            true,
-            1,
-        )?;
-        let _ = publish_staged_module_compile_output(&node, staged)?;
+        compile_overlay_module(cfg, &overlay_dag, &node, &overlay_lp, &ld_lp, overlay_root)?;
         overlay_dag.nodes.insert(mod_name.clone(), node);
     }
     Ok(overlay_lib_dir)
@@ -573,16 +921,7 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
     dag: &ModuleDag,
     dirty_mods: &[String],
 ) -> Result<()> {
-    let root_lib_lean = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.lean_lib_dir);
-    let root_ir_dir = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.ir_dir);
+    let (root_lib_lean, root_ir_dir) = root_output_dirs(cfg);
     fs::create_dir_all(&root_lib_lean)?;
     fs::create_dir_all(&root_ir_dir)?;
     let (lean_lp, ld_lp) = build_lean_search_path(cfg, false);
@@ -592,22 +931,8 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
             .get(mod_name)
             .ok_or_else(|| anyhow::anyhow!("Snapshot module `{}` missing from DAG", mod_name))?;
         let rel_slash = module_name_to_rel_slash(mod_name);
-        for suffix in [
-            ".olean",
-            ".olean.hash",
-            ".olean.server",
-            ".olean.server.hash",
-            ".olean.private",
-            ".olean.private.hash",
-            ".ilean",
-            ".ilean.hash",
-            ".ir",
-            ".ir.hash",
-            ".ir.sig",
-            ".ir.sig.hash",
-            ".trace",
-        ] {
-            let p = root_lib_lean.join(format!("{rel_slash}{suffix}"));
+        for suffix in LEAN_OUTPUTS {
+            let p = root_lib_lean.join(format!("{rel_slash}.{suffix}"));
             if p.symlink_metadata().is_ok() {
                 let _ = fs::remove_file(&p);
             }
@@ -621,6 +946,74 @@ pub(crate) fn compile_disposable_snapshot_dirty_modules_direct(
         let staged =
             compile_single_module_staged(cfg, dag, node, &lean_lp, &ld_lp, false, None, true, 1)?;
         let _ = publish_staged_module_compile_output(node, staged)?;
+    }
+    Ok(())
+}
+
+/// Which planned module outputs to visit. Preflight runs before any write and
+/// includes stale files that cleanup may remove; Stage lists produced files;
+/// Restore lists produced facets that may be absent from a clean checkout.
+pub(crate) enum OutputPass {
+    Preflight,
+    Stage,
+    Restore,
+}
+
+pub(crate) fn visit_module_outputs(
+    dag: &ModuleDag, project: &Path, pass: OutputPass, mut visit: impl FnMut(&Path, PathBuf) -> Result<()>,
+) -> Result<()> {
+    let preflight = matches!(pass, OutputPass::Preflight);
+    let include = |p: &Path| !matches!(pass, OutputPass::Stage) || p.is_file();
+    let mut emit = |root: &Path, path: &Path, suffixes: &[&str]| -> Result<()> {
+        for suffix in suffixes {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            visit(root, file.into())?;
+        }
+        Ok(())
+    };
+    let mut manifests = HashSet::new();
+    let mut shared = Vec::new();
+    for n in dag.nodes.values().filter(|n| n.pkg_root.starts_with(project)) {
+        let root = &n.pkg_root;
+        if manifests.insert(root) {
+            emit(root, &root.join(".lake/build/.turbo_verified_sources.json"), &[""])?;
+        }
+        // Preflight's refresh inventory below already includes every LEAN_OUTPUTS
+        // suffix. Keep both inventories if a node carries a different output path.
+        let refresh_rel = preflight.then(|| module_name_to_rel_slash(&n.module_name));
+        if !refresh_rel.as_ref().is_some_and(|rel| {
+            n.build_lib_lean_dir.join(format!("{rel}.olean")).as_os_str() == n.olean_path.as_os_str()
+        }) {
+            for ext in LEAN_OUTPUTS {
+                emit(root, &n.olean_path.with_extension(ext), &[""])?;
+            }
+        }
+        // A handwritten C file beside the sources is never staged for a module that emits none.
+        if n.needs_c || preflight {
+            emit(root, &n.c_path, &["", ".hash"])?;
+            let obj = module_co_export_path(n);
+            if include(&obj) { emit(root, &obj, &["", ".hash", ".trace"])?; }
+        }
+        if let Some(rel) = refresh_rel {
+            crate::lake_build::visit_refresh_artifacts(&n.build_lib_lean_dir, &n.build_ir_dir, &rel, |p| emit(root, &p, &[""]))?;
+            for (_, file) in olean_artifact_paths(&n.olean_path) { emit(root, &file, &[".trace"])?; }
+            emit(root, &n.c_path, &[".trace"])?;
+            for path in [n.c_path.with_extension("ltar"), n.c_path.with_extension("bc"), module_co_noexport_path(n), n.ilean_path.clone()] {
+                emit(root, &path, &["", ".hash", ".trace"])?;
+            }
+        }
+        let setup = module_setup_json_path(n);
+        if include(&setup) { emit(root, &setup, &[""])?; }
+        if let Some(path) = module_dynlib_so_path(n) { shared.push((root, path)); }
+    }
+    shared.extend(dag.shared_libs.iter().map(|sl| (&sl.pkg_root, sl.path.clone())));
+    for (root, path) in shared {
+        if root.starts_with(project) && include(&path) {
+            emit(root, &path, &["", ".hash"])?;
+            emit(root, &path.with_extension("trace"), &[""])?;
+            if preflight { emit(root, &path, &[".trace", ".rsp"])?; }
+        }
     }
     Ok(())
 }
@@ -844,11 +1237,9 @@ pub fn lake_hash_text(s: &str) -> u64 {
 }
 
 pub fn lake_hash_name(mod_name: &str) -> u64 {
-    let mut h = LAKE_NIL_HASH;
-    for part in mod_name.split('.').filter(|p| !p.is_empty()) {
-        h = lake_mix_hash(h, lake_murmur64a(part.as_bytes(), 11));
-    }
-    lake_mix_hash(LAKE_NIL_HASH, h)
+    let name = LeanName::from_str_to_name(mod_name)
+        .unwrap_or_else(|_| LeanName::from_strs(module_name_to_rel_slash(mod_name).split('/')));
+    lake_mix_hash(LAKE_NIL_HASH, name.lean_hash())
 }
 
 pub fn lake_hash_pkg_id(pkg_name: &str) -> u64 {
@@ -2315,7 +2706,10 @@ pub(super) fn compute_shared_lib_link_libs(dag: &ModuleDag, sl: &SharedLibSpec) 
     out
 }
 
-pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(PathBuf, bool)> {
+pub(super) fn mk_load_order_paths(
+    dag: &ModuleDag,
+    paths: &[PathBuf],
+) -> Result<Vec<(PathBuf, bool)>> {
     let mut by_path: HashMap<PathBuf, &SharedLibSpec> = HashMap::new();
     for sl in &dag.shared_libs {
         by_path.insert(sl.path.clone(), sl);
@@ -2338,7 +2732,7 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
                 .to_string()
         }
     };
-    let mut visited: HashSet<String> = HashSet::new();
+    let mut visited = HashMap::new();
     let mut order = Vec::new();
     #[allow(clippy::too_many_arguments)]
     fn go(
@@ -2348,16 +2742,25 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
         dynlib_name: &dyn Fn(&Path) -> String,
         p: &Path,
         visiting: &mut HashSet<String>,
-        visited: &mut HashSet<String>,
+        visited: &mut HashMap<String, PathBuf>,
         order: &mut Vec<(PathBuf, bool)>,
-    ) {
+    ) -> Result<()> {
         let name = dynlib_name(p);
-        if visited.contains(&name) {
-            return;
+        // Lake deduplicates loads by stem. A second provider cannot be
+        // represented by that order without silently dropping an input.
+        if let Some(first) = visited.get(&name) {
+            anyhow::ensure!(
+                first == p,
+                "Ambiguous native load stem {name}: {} and {}",
+                first.display(),
+                p.display()
+            );
+            return Ok(());
         }
-        if !visiting.insert(name.clone()) {
-            return;
-        }
+        anyhow::ensure!(
+            visiting.insert(name.clone()),
+            "Cyclic native load at {name}"
+        );
         if let Some(sl) = by_path.get(p) {
             for dep_p in compute_shared_lib_link_libs(dag, sl) {
                 go(
@@ -2369,7 +2772,7 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
                     visiting,
                     visited,
                     order,
-                );
+                )?;
             }
             order.push((sl.path.clone(), sl.is_plugin));
         } else if let Some(mn) = mod_by_dynlib.get(p) {
@@ -2383,14 +2786,15 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
                     visiting,
                     visited,
                     order,
-                );
+                )?;
             }
             order.push((p.to_path_buf(), true));
         } else {
             order.push((p.to_path_buf(), true));
         }
         visiting.remove(&name);
-        visited.insert(name);
+        visited.insert(name, p.to_path_buf());
+        Ok(())
     }
     let mut visiting = HashSet::new();
     for p in paths {
@@ -2403,17 +2807,17 @@ pub(super) fn mk_load_order_paths(dag: &ModuleDag, paths: &[PathBuf]) -> Vec<(Pa
             &mut visiting,
             &mut visited,
             &mut order,
-        );
+        )?;
     }
-    order
+    Ok(order)
 }
 
 pub(super) fn compute_module_setup_load_order(
     dag: &ModuleDag,
     node: &ModuleNode,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let raw = compute_module_raw_import_dynlibs(dag, node);
-    let ordered = mk_load_order_paths(dag, &raw);
+    let ordered = mk_load_order_paths(dag, &raw)?;
     let mut dynlibs = Vec::new();
     let mut plugins = Vec::new();
     for (p, is_plugin) in ordered {
@@ -2423,7 +2827,7 @@ pub(super) fn compute_module_setup_load_order(
             dynlibs.push(p);
         }
     }
-    (dynlibs, plugins)
+    Ok((dynlibs, plugins))
 }
 
 /// Setup-JSON import information of modules outside the DAG (dependency packages), keyed by
@@ -2455,7 +2859,7 @@ pub(super) fn build_setup_json(
             verification_lake_option(k, v).to_json_value(),
         );
     }
-    let (mut dynlibs, mut plugins) = compute_module_setup_load_order(dag, node);
+    let (mut dynlibs, mut plugins) = compute_module_setup_load_order(dag, node)?;
     if let Some(paths) = import_dynlib_paths {
         for p in paths {
             if !dynlibs.contains(p) && !plugins.contains(p) {
@@ -4125,20 +4529,15 @@ pub(super) fn store_module_artifacts_in_cas(
             Ok(items)
         })?
     };
-    match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
-        SingleflightOutcome::Leader(lease) => {
-            let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-            let entries =
-                store.batch_store_immutable_blobs(&blob_items, trust_domain, pin_level)?;
-            if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
-                store.remove_singleflight_done(&lease.action_key);
-                drop(lease);
-                return Err(e);
-            }
-            Ok(entries)
-        }
-        SingleflightOutcome::CacheHit { outputs, .. } => Ok(outputs),
-    }
+    commit_staged_module_cas_entry(
+        store,
+        mod_action_key,
+        toolchain,
+        trust_domain,
+        pin_level,
+        dur_ms,
+        blob_items,
+    )
 }
 
 /// Orchestrate native Lean module compilation across the resolved DAG without invoking `lake build`.
@@ -4848,10 +5247,12 @@ pub(super) fn commit_staged_module_cas_entry(
     blob_items: StagedCasBlobItems,
 ) -> Result<Vec<BlobEntry>> {
     match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
-        SingleflightOutcome::Leader(lease) => {
+        SingleflightOutcome::Leader(mut lease) => {
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-            let entries =
-                store.batch_store_immutable_blobs(&blob_items, trust_domain, pin_level)?;
+            let ingest = (trust_domain == "trusted")
+                .then(|| store.native_ingest_guard())
+                .transpose()?;
+            let entries = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))?;
             if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
                 store.remove_singleflight_done(&lease.action_key);
                 drop(lease);
@@ -5176,6 +5577,7 @@ pub(crate) fn hydrate_project_traces_with_store(
         (st, replay_lp, batch)
     });
 
+    let mut rss_tick = 0u32;
     for (
         pkg_root,
         mod_name,
@@ -5188,10 +5590,11 @@ pub(crate) fn hydrate_project_traces_with_store(
         stat_fp,
     ) in ready_mods
     {
+        super::freshness::host_rss_guard(&mut rss_tick, "trace hydration")?;
         let mut import_pins: BTreeMap<String, String> = BTreeMap::new();
         let mut all_pins_resolved = true;
         for imp in &imports {
-            let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
+            let site = match resolve_importable_module_in_package(&cfg.root_pkg, true, imp) {
                 Some(rs) => ImportSite::Module(Box::new(rs)),
                 None => resolve_import_site(&cfg, imp),
             };
@@ -5514,6 +5917,7 @@ fn build_project_modules_native_inner(
     kernel_audit: bool,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
+    validate_audit_domain(trust_domain, kernel_audit)?;
     if !kernel_audit {
         anyhow::ensure!(
             trust_domain == "local_unaudited",
@@ -5558,6 +5962,7 @@ fn build_project_modules_native_inner(
         );
     }
     validate_build_write_dirs(&cfg, &dag, &canon_dir, is_untrusted)?;
+    crate::lake_build::validate_module_outputs(&cfg, &dag)?;
     let mut report = NativeBuildReport {
         modules_total: dag.nodes.len(),
         modules_compiled: 0,
@@ -5585,9 +5990,9 @@ fn build_project_modules_native_inner(
     // Opted-out packages must not acquire new build directories either.
     for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
         if !preserve_project && !package_is_read_only(&canon_dir, &pkg.pkg_root) {
-            fs::create_dir_all(pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir))?;
-            fs::create_dir_all(pkg.pkg_root.join(&pkg.build_dir).join(&pkg.native_lib_dir))?;
-            fs::create_dir_all(pkg.pkg_root.join(&pkg.build_dir).join(&pkg.ir_dir))?;
+            fs::create_dir_all(pkg.build_root().join(&pkg.lean_lib_dir))?;
+            fs::create_dir_all(pkg.build_root().join(&pkg.native_lib_dir))?;
+            fs::create_dir_all(pkg.build_root().join(&pkg.ir_dir))?;
         }
     }
     let (lean_path_env, ld_library_path_env) = build_lean_search_path(&cfg, is_untrusted);
@@ -5643,6 +6048,13 @@ fn build_project_modules_native_inner(
             if seen_ext_mods.insert(ext_mod.clone()) {
                 unique_ext_paths.push((ext_mod.clone(), ext_path.clone()));
             }
+        }
+    }
+    let allowed_axioms = crate::splitter::allowed_axioms();
+    let mut ext_needs_audit: HashSet<String> = HashSet::new();
+    for (ext_mod, ext_path) in &unique_ext_paths {
+        if verify_imported_package_module_source_hygiene(&cfg, ext_mod, ext_path, &allowed_axioms)? {
+            ext_needs_audit.insert(ext_mod.clone());
         }
     }
     if unique_ext_paths.len() >= 2 && max_jobs > 1 {
@@ -5714,7 +6126,10 @@ fn build_project_modules_native_inner(
         for node in dag.nodes.values() {
             for (ext_mod, ext_path) in &node.external_olean_deps {
                 if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
-                    if crate::splitter::module_has_allowed_ffi(ext_mod) {
+                    if ext_needs_audit.contains(ext_mod)
+                        || crate::splitter::module_has_allowed_ffi(ext_mod)
+                    {
+                        unverified_external_deps.remove(ext_mod);
                         if !replay_batch
                             .is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
                         {
@@ -5924,12 +6339,12 @@ fn build_project_modules_native_inner(
             shared_lib_local_mods.insert(lm.clone());
         }
     }
-    let tainted_elab_host_effect_mods = compute_tainted_elab_host_effect_modules(&cfg, &dag);
+    let cache_excluded_mods = compute_cache_exclusions(&cfg, &dag, kernel_audit);
     let priorities = compute_module_priorities(
         store,
         &cfg,
         &dag,
-        &tainted_elab_host_effect_mods,
+        &cache_excluded_mods,
         &dependents,
         trust_domain,
         preserve_project,
@@ -6156,7 +6571,7 @@ fn build_project_modules_native_inner(
             compiled: std::sync::Arc::clone(&hb_compiled),
             cached: std::sync::Arc::clone(&hb_cached),
             total: dag.nodes.len(),
-            tainted: tainted_elab_host_effect_mods.len(),
+            tainted: cache_excluded_mods.len(),
         },
     );
     let scheduler_res: Result<()> = std::thread::scope(|s| {
@@ -6203,6 +6618,7 @@ fn build_project_modules_native_inner(
                     cfg_ref,
                     dag_ref,
                     node,
+                    &node.pkg_root,
                     lp_ref,
                     ld_ref,
                     is_untrusted,
@@ -6476,24 +6892,8 @@ fn build_project_modules_native_inner(
                                 &dynlib_digests,
                                 dep_csimp_posture_digest.as_deref(),
                             )?;
-                        let node_has_elab_host_effects = tainted_elab_host_effect_mods
-                            .contains(&mod_name)
-                            || load_source_analysis_cached(&node.src_path)
-                                .ok()
-                                .map(|an| {
-                                    node_source_has_disallowed_elab_host_effects_from_analysis(
-                                        &cfg, node, &an,
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .map(|s| {
-                                            node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, &s,
-                                            )
-                                        })
-                                        .unwrap_or(true)
-                                });
+                        let node_has_elab_host_effects = cache_excluded_mods.contains(&mod_name)
+                            || node_cache_excluded_for_mode(&cfg, node, kernel_audit);
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
@@ -6567,9 +6967,8 @@ fn build_project_modules_native_inner(
                                     outputs.iter().filter(|e| e.rel_path == "thm:trace_log")
                                 {
                                     let parsed = store
-                                        .ensure_blob_uncompressed(&entry.blob_hash)
+                                        .read_blob_verified(&entry.blob_hash)
                                         .ok()
-                                        .and_then(|p| fs::read(p).ok())
                                         .filter(|b| {
                                             b.len() as u64 == entry.size_bytes
                                                 && blake3::hash(b).to_hex().as_str()
@@ -6830,6 +7229,14 @@ fn build_project_modules_native_inner(
                             }
                         } else {
                             if !is_untrusted && !node_has_elab_host_effects {
+                                let wait_for_import_sidecars = !kernel_audit
+                                    && !verified_ready
+                                    && node.olean_path.with_extension("trace").is_file();
+                                if wait_for_import_sidecars {
+                                    evaluated_mods.remove(&mod_name);
+                                    parked_for_compile.insert(mod_name);
+                                    return Ok(());
+                                }
                                 let warm_opt = {
                                     let (active_digests, active_tiers) = if verified_ready {
                                         (&olean_digests, &tier_digests)
@@ -6847,6 +7254,7 @@ fn build_project_modules_native_inner(
                                         &mut shared_exp_memo,
                                         &mut probe_manifest_cache,
                                         cached_ws_inputs_digest.as_deref(),
+                                        !kernel_audit,
                                     )
                                 };
                                 if let Some(warm_dig) = warm_opt {
@@ -7683,12 +8091,12 @@ fn build_project_modules_native_inner(
                                         &trace_log,
                                         &mut shared_exp_memo,
                                     )?;
-                                    if !is_untrusted {
+                                    if kernel_audit && !is_untrusted {
                                         record_verified_dep_source_cached(
                                             &cfg,
                                             &dag,
                                             node,
-                                            tainted_elab_host_effect_mods.contains(&mod_name),
+                                            cache_excluded_mods.contains(&mod_name),
                                             &dig,
                                             node.is_root_pkg,
                                             &olean_digests,
@@ -7870,19 +8278,21 @@ fn build_project_modules_native_inner(
                                         &existing_log,
                                         &mut shared_exp_memo,
                                     )?;
-                                    record_verified_dep_source_cached(
-                                        &cfg,
-                                        &dag,
-                                        node,
-                                        tainted_elab_host_effect_mods.contains(&mod_name),
-                                        &dig,
-                                        node.is_root_pkg,
-                                        &olean_digests,
-                                        &tier_digests,
-                                        &mut verified_manifest_cache,
-                                        true,
-                                        cached_ws_inputs_digest.as_deref(),
-                                    );
+                                    if kernel_audit && !is_untrusted {
+                                        record_verified_dep_source_cached(
+                                            &cfg,
+                                            &dag,
+                                            node,
+                                            cache_excluded_mods.contains(&mod_name),
+                                            &dig,
+                                            node.is_root_pkg,
+                                            &olean_digests,
+                                            &tier_digests,
+                                            &mut verified_manifest_cache,
+                                            true,
+                                            cached_ws_inputs_digest.as_deref(),
+                                        );
+                                    }
                                     write_ephemeral_sidecar_atomic(
                                         &module_setup_json_path(node),
                                         &serde_json::to_vec(&build_setup_json(
@@ -7892,19 +8302,9 @@ fn build_project_modules_native_inner(
                                 }
                                 report.modules_up_to_date_reused += 1;
                                 hb_cached.fetch_add(1, Ordering::Relaxed);
-                                let warm_cas_store_opt = (!tainted_elab_host_effect_mods
-                                    .contains(&mod_name))
-                                .then(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .ok()
-                                        .filter(|s| {
-                                            !node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, s,
-                                            )
-                                        })
-                                        .map(|_| (mod_key, 0, existing_log))
-                                })
-                                .flatten();
+                                let warm_cas_store_opt = (!cache_excluded_mods.contains(&mod_name)
+                                    && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
+                                .then_some((mod_key, 0, existing_log));
                                 Ok(Some((dig, warm_cas_store_opt)))
                             })(
                             ),
@@ -7920,7 +8320,7 @@ fn build_project_modules_native_inner(
                                 // gate; Lean's kernel still checked every declaration it added.
                                 // Decided from the frozen classification: tainted when the DAG was
                                 // built, and still the analysed bytes the DAG keyed.
-                                let waived_test_module = tainted_elab_host_effect_mods.contains(&mod_name)
+                                let waived_test_module = cache_excluded_mods.contains(&mod_name)
                                     && (crate::splitter::hygiene_test_module(&mod_name)
                                         || crate::splitter::hygiene_negative_control_module(&mod_name))
                                     && load_source_analysis_cached(&node.src_path).is_ok_and(|an| {
@@ -7973,12 +8373,12 @@ fn build_project_modules_native_inner(
                                         &trace_log,
                                         &mut shared_exp_memo,
                                     )?;
-                                    if !is_untrusted {
+                                    if kernel_audit && !is_untrusted {
                                         record_verified_dep_source_cached(
                                             &cfg,
                                             &dag,
                                             node,
-                                            tainted_elab_host_effect_mods.contains(&mod_name),
+                                            cache_excluded_mods.contains(&mod_name),
                                             &dig,
                                             node.is_root_pkg,
                                             &olean_digests,
@@ -7993,18 +8393,9 @@ fn build_project_modules_native_inner(
                                 hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
                                 let cas_store_opt = (!audit_exempt
-                                    && !tainted_elab_host_effect_mods.contains(&mod_name))
-                                .then(|| {
-                                    fs::read_to_string(&node.src_path)
-                                        .ok()
-                                        .filter(|s| {
-                                            !node_source_has_disallowed_elab_host_effects(
-                                                &cfg, node, s,
-                                            )
-                                        })
-                                        .map(|_| (mod_key, dur_ms, trace_log))
-                                })
-                                .flatten();
+                                    && !cache_excluded_mods.contains(&mod_name)
+                                    && !node_cache_excluded_for_mode(&cfg, node, kernel_audit))
+                                .then_some((mod_key, dur_ms, trace_log));
                                 Ok(Some((dig, cas_store_opt)))
                             })(),
                         };
@@ -8427,62 +8818,10 @@ fn build_project_modules_native_inner(
     let t_staged_paths = std::time::Instant::now();
     if !targets.is_empty() && emit_lake_sidecars {
         let mut staged = Vec::new();
-        let mut seen_manifests = HashSet::new();
-        for node in dag.nodes.values() {
-            if !node.pkg_root.starts_with(&canon_dir) {
-                continue;
-            }
-            let srv_path = PathBuf::from(format!("{}.server", node.olean_path.display()));
-            let priv_path = PathBuf::from(format!("{}.private", node.olean_path.display()));
-            let ir_path = node.olean_path.with_extension("ir");
-            let ir_sig_path = PathBuf::from(format!("{}.sig", ir_path.display()));
-            for p in [
-                &node.olean_path,
-                &node.ilean_path,
-                &srv_path,
-                &priv_path,
-                &ir_path,
-                &ir_sig_path,
-            ] {
-                staged.push(p.clone());
-                staged.push(PathBuf::from(format!("{}.hash", p.display())));
-            }
-            if node.needs_c || node.c_path.is_file() {
-                staged.push(node.c_path.clone());
-                staged.push(PathBuf::from(format!("{}.hash", node.c_path.display())));
-                let c_o_exp = PathBuf::from(format!("{}.o.export", node.c_path.display()));
-                if c_o_exp.is_file() {
-                    staged.push(PathBuf::from(format!("{}.hash", c_o_exp.display())));
-                    staged.push(PathBuf::from(format!("{}.trace", c_o_exp.display())));
-                    staged.push(c_o_exp);
-                }
-            }
-            if let Some(so_p) = module_dynlib_so_path(node) {
-                if so_p.is_file() {
-                    staged.push(PathBuf::from(format!("{}.hash", so_p.display())));
-                    staged.push(so_p.with_extension("trace"));
-                    staged.push(so_p);
-                }
-            }
-            staged.push(node.olean_path.with_extension("trace"));
-            let setup_p = module_setup_json_path(node);
-            if setup_p.is_file() {
-                staged.push(setup_p);
-            }
-            if seen_manifests.insert(node.pkg_root.clone()) {
-                staged.push(
-                    node.pkg_root
-                        .join(".lake/build/.turbo_verified_sources.json"),
-                );
-            }
-        }
-        for sl in &dag.shared_libs {
-            if sl.path.starts_with(&canon_dir) && sl.path.is_file() {
-                staged.push(PathBuf::from(format!("{}.hash", sl.path.display())));
-                staged.push(sl.path.with_extension("trace"));
-                staged.push(sl.path.clone());
-            }
-        }
+        visit_module_outputs(&dag, &canon_dir, OutputPass::Stage, |_, path| {
+            staged.push(path);
+            Ok(())
+        })?;
         report.staged_target_paths = staged;
     }
 

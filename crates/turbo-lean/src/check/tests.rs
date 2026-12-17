@@ -4479,3 +4479,52 @@ fn test_check_phase_timings_cover_at_least_90_percent_of_wall() -> Result<()> {
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
+
+#[test]
+fn static_preflight_refuses_bad_lakefile_and_unknown_decl_with_suggestions() {
+    let dir =
+        session_fixture_root().join(format!("turbo_preflight_{}", crate::pack::next_tmp_id()));
+    fs::create_dir_all(dir.join("P")).unwrap();
+    for (name, text) in [
+        ("lean-toolchain", "leanprover/lean4:v4.36.0\n"),
+        ("P/Base.lean", "theorem base_thm : True := trivial\n"),
+        ("P/Main.lean", "import P.Base\nnamespace Chapter2\ntheorem Nat.add_comm' : True := trivial\n\
+          end Chapter2\nnamespace List\ntheorem canonicalize_idempotent : True := trivial\nend List\n"),
+    ] {
+        fs::write(dir.join(name), text).unwrap();
+    }
+    let file = Path::new("P/Main.lean");
+    // No lakefile: a standalone file is never refused for its config. A declaration of a
+    // workspace import is resolved there later, never refused here.
+    for decl in [None, Some("canonicalize_idempotent"), Some("base_thm")] {
+        check_static_preflight(file, &dir, decl).unwrap();
+    }
+    let miss = |decl| {
+        check_static_preflight(file, &dir, decl)
+            .unwrap_err()
+            .to_string()
+    };
+    let err = miss(Some("Cedar.Data.List.canonicalize_idempotent"));
+    assert!(err.contains("not found in P/Main.lean"), "{err}");
+    assert!(
+        err.contains("did you mean `List.canonicalize_idempotent`?"),
+        "{err}"
+    );
+    assert!(miss(Some("Nat.add_comm'")).contains("did you mean `Chapter2.Nat.add_comm'`?"));
+    assert!(miss(Some("canonicalise_idempotent")).contains("`List.canonicalize_idempotent`"));
+    assert!(!miss(Some("unrelated_lemma_name")).contains("did you mean"));
+
+    fs::write(
+        dir.join("lakefile.lean"),
+        "import Lake\nopen Lake DSL\npackage p\nmeta if get_config? env = some \"dev\" then\n  require foo from git \"https://example.invalid/foo\"\nlean_lib P\n",
+    )
+    .unwrap();
+    let started = Instant::now();
+    let err = miss(None);
+    assert!(
+        err.contains("Failed to resolve Lean options and workspace"),
+        "{err}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let _ = fs::remove_dir_all(&dir);
+}

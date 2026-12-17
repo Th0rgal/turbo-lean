@@ -668,6 +668,9 @@ pub fn serve_cas_http_with_auth(
 ) -> Result<()> {
     let is_loopback_bind = is_loopback_listen_addr(listen_addr);
     let is_daemon = std::env::var("TURBO_LEAN_DAEMON").is_ok();
+    for key in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {
+        std::env::remove_var(key);
+    }
     if is_daemon {
         for key in crate::zygote::REQUEST_POLICY_KEYS
             .into_iter()
@@ -707,9 +710,10 @@ pub fn serve_cas_http_with_auth(
     let listener = TcpListener::bind(listen_addr)
         .with_context(|| format!("Failed to bind turbo-lean server on {}", listen_addr))?;
     let socket_path = is_daemon.then(|| std::env::var_os("TURBO_LEAN_DAEMON_SOCKET")).flatten().map(std::path::PathBuf::from);
+    if let Some(sr) = store_root { crate::shm_cache::register_store_root(sr); }
     let unix_listener = socket_path.as_ref().map(|path| -> Result<_> {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::remove_file(path);
+        let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root, path);
         let (bind_path, _directory) = crate::zygote::unix_socket_path(path)?;
         let listener = std::os::unix::net::UnixListener::bind(bind_path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
@@ -730,7 +734,7 @@ pub fn serve_cas_http_with_auth(
                 build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
             };
             if let Ok(json_bytes) = serde_json::to_vec(&info) {
-                let _ = fs::write(&state_path, &json_bytes);
+                let _ = crate::zygote::write_daemon_state_file_private(store_root, Path::new(&state_path), &json_bytes);
             }
         }
     }
@@ -869,18 +873,17 @@ pub fn serve_cas_http_with_auth(
                     // Withdraw every discovery file before committing to shutdown.
                     drop(listener.take());
                     drop(unix_listener.take());
-                    if let Some(path) = &socket_path { let _ = fs::remove_file(path); }
+                    if let Some(path) = &socket_path {
+                        let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root_buf.as_deref(), path);
+                    }
                     let lifecycle = crate::zygote::lifecycle_exclusive_lock()?;
-                    for key in [
-                        "TURBO_LEAN_DAEMON_STATE_FILE",
-                        "TURBO_LEAN_DAEMON_PARENT_STATE_FILE",
-                    ] {
+                    for key in ["TURBO_LEAN_DAEMON_STATE_FILE", "TURBO_LEAN_DAEMON_PARENT_STATE_FILE"] {
                         if let Some(path) = std::env::var_os(key) {
-                            let _ = fs::remove_file(path);
+                            let _ = crate::zygote::unlink_daemon_state_file_nofollow(store_root_buf.as_deref(), Path::new(&path));
                         }
                     }
                     if let Some(root) = &store_root_buf {
-                        let _ = fs::remove_file(root.join("zygote_daemon.json"));
+                        let _ = crate::zygote::unlink_daemon_state_file_nofollow(Some(root.as_path()), &root.join("zygote_daemon.json"));
                     }
                     drop(state);
                     crate::zygote::shutdown_local_daemon(&lifecycle);
@@ -1076,23 +1079,27 @@ pub fn serve_cas_http_with_auth(
                         project_dir: Option<std::path::PathBuf>,
                         cache_dir: std::path::PathBuf,
                         caller_cwd: std::path::PathBuf,
+                        #[serde(default)]
+                        lean_path: Option<String>,
                     }
-                    match serde_json::from_slice::<McpRequest>(&body) {
-                        Ok(mut req) => {
-                            let explicit_project_dir = normalize_mcp_workspace(
-                                &mut req.request,
-                                req.project_dir.as_deref(),
-                                &req.caller_cwd,
-                            );
-                            apply_mcp_timeout(&mut req.request, request_timeout_ms);
-                            let reply = crate::mcp::handle_mcp_jsonrpc_request(
-                                &req.request,
-                                explicit_project_dir.as_deref().or(Some(&req.caller_cwd)),
-                                Some(&req.cache_dir),
-                            );
-                            let _ = write_json_response(&mut stream, 200, &reply);
-                        }
-                        Err(error) => { let _ = write_json_response(&mut stream, 400, &serde_json::json!({"error": error.to_string()})); }
+                    let handled = serde_json::from_slice::<McpRequest>(&body).map_err(anyhow::Error::from).and_then(|mut req| {
+                        anyhow::ensure!(req.caller_cwd.is_absolute(), "MCP caller_cwd must be absolute");
+                        crate::module_builder::path_to_utf8_lean_path_entry(&req.caller_cwd)?;
+                        let scoped_lp = req.lean_path.as_deref()
+                            .map(|lp| crate::module_builder::anchor_lean_path_str(lp, Some(&req.caller_cwd)))
+                            .transpose()?;
+                        let _lp_guard = crate::module_builder::ScopedCallerEnvGuard::new(scoped_lp, Some(req.caller_cwd.clone()));
+                        let explicit_project_dir = normalize_mcp_workspace(&mut req.request, req.project_dir.as_deref(), &req.caller_cwd);
+                        apply_mcp_timeout(&mut req.request, request_timeout_ms);
+                        Ok(crate::mcp::handle_mcp_jsonrpc_request(
+                            &req.request,
+                            explicit_project_dir.as_deref().or(Some(&req.caller_cwd)),
+                            Some(&req.cache_dir),
+                        ))
+                    });
+                    match handled {
+                        Ok(reply) => { let _ = write_json_response(&mut stream, 200, &reply); }
+                        Err(error) => { let _ = write_json_response(&mut stream, 400, &serde_json::json!({"error": format!("{error:#}")})); }
                     }
                 }
                 ("GET", "/health") | ("GET", "/status") => {
@@ -1248,11 +1255,12 @@ pub fn serve_cas_http_with_auth(
                         Ok((val, deferred_pop)) => {
                             let _ = write_json_response(&mut stream, 200, &val);
                             drop(stream);
-                            if let Some((staging, cgen_src, cached_bin)) = deferred_pop {
+                            if let Some((staging, cgen_src, pop_root, bin_key)) = deferred_pop {
                                 let _ = try_populate_cached_bin_from_shared(
                                     &staging,
                                     &cgen_src,
-                                    &cached_bin,
+                                    &pop_root,
+                                    &bin_key,
                                 );
                             }
                         }
@@ -1275,8 +1283,14 @@ pub fn serve_cas_http_with_auth(
                     }
                 }
                 ("POST", "/check-shard") => {
-                    let req: CheckShardHttpRequest =
+                    let mut req: CheckShardHttpRequest =
                         serde_json::from_slice(&body).unwrap_or_default();
+                    let req_cwd = serde_json::from_slice::<serde_json::Value>(&body).ok()
+                        .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from));
+                    let Ok(anchored) = crate::module_builder::anchor_lean_path_str(&req.lean_path, req_cwd.as_deref())
+                        .map_err(|e| write_json_response(&mut stream, 400, &serde_json::json!({"status": "error", "error": format!("{e:#}")})))
+                    else { return; };
+                    req.lean_path = anchored;
                     let Ok(mut req_store) = TurboStore::open(store_root_clone.as_deref()) else {
                         return;
                     };
@@ -1324,6 +1338,16 @@ pub fn serve_cas_http_with_auth(
                 ("POST", "/check-shards-batch") => {
                     let mut req: CheckShardsBatchRequest =
                         serde_json::from_slice(&body).unwrap_or_default();
+                    let req_cwd = serde_json::from_slice::<serde_json::Value>(&body).ok()
+                        .and_then(|v| v.get("cwd").and_then(|c| c.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from));
+                    let Ok(anchored) = crate::module_builder::anchor_lean_path_str(&req.lean_path, req_cwd.as_deref()).map_err(|e| {
+                        write_json_response(&mut stream, 400, &CheckShardsBatchResponse {
+                            ok: false, verified_count: 0, cache_hits: 0, elapsed_ms: 0.0, exit_code: -1,
+                            stdout: String::new(), stderr: String::new(), error: Some(format!("{e:#}")),
+                            verified_decl_types: std::collections::BTreeMap::new(),
+                        })
+                    }) else { return; };
+                    req.lean_path = anchored;
                     if !caller_authorized_trusted {
                         req.trust_domain = "untrusted".to_string();
                     }
@@ -1466,10 +1490,28 @@ pub fn serve_cas_http_with_auth(
                         );
                         return;
                     }
+                    let raw_eval_cwd = req.cwd.as_deref().filter(|s| !s.is_empty()).or_else(|| {
+                        req.env_vars.as_ref().and_then(|m| m.get("TURBO_LEAN_CALLER_CWD").map(String::as_str)).filter(|s| !s.is_empty())
+                    });
+                    let Ok((eval_cwd_path, anchored_req_lp)) = (|| -> Result<(Option<std::path::PathBuf>, String)> {
+                        let cwd_pb = match raw_eval_cwd {
+                            Some(c) => {
+                                let pb = std::path::PathBuf::from(c);
+                                anyhow::ensure!(pb.is_absolute(), "eval cwd must be an absolute path");
+                                crate::module_builder::path_to_utf8_lean_path_entry(&pb)?;
+                                Some(pb)
+                            }
+                            None => None,
+                        };
+                        let lp = crate::module_builder::anchor_lean_path_str(&req.lean_path, cwd_pb.as_deref())?;
+                        Ok((cwd_pb, lp))
+                    })().map_err(|error| {
+                        write_json_response(&mut stream, 400, &serde_json::json!({"ok": false, "status": "error", "error": format!("{error:#}")}))
+                    }) else { return; };
                     let (mut env_vars, lean_bin) = match resolve_server_lean_env_and_bin(
                         &req_store,
                         tc,
-                        &req.lean_path,
+                        &anchored_req_lp,
                     ) {
                         Ok(resolved) => resolved,
                         Err(error) => {
@@ -1498,8 +1540,8 @@ pub fn serve_cas_http_with_auth(
                             env_vars.insert(k, v);
                         }
                     }
-                    if let Some(ref c) = req.cwd {
-                        env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), c.clone());
+                    if let Some(ref c) = eval_cwd_path {
+                        env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), c.to_string_lossy().into_owned());
                     }
                     let eval_proj_opt = env_vars
                         .get("TURBO_LEAN_PROJECT_DIR")
@@ -1561,11 +1603,7 @@ pub fn serve_cas_http_with_auth(
                             .entry("TURBO_LEAN_PROJECT_DIR".to_string())
                             .or_insert_with(|| proj_dir.to_string_lossy().to_string());
                     }
-                    if !req.lean_path.is_empty() {
-                        env_vars.insert("LEAN_PATH".to_string(), req.lean_path.clone());
-                    } else {
-                        env_vars.remove("LEAN_PATH");
-                    }
+                    env_vars.insert("LEAN_PATH".to_string(), anchored_req_lp.clone());
                     let eval_trust_domain = if caller_authorized_trusted {
                         "trusted"
                     } else {
@@ -1588,13 +1626,19 @@ pub fn serve_cas_http_with_auth(
                     }
                     let pre_resolved = if let Some(expected) = req.execution_identity.as_deref() {
                         let (imports, _) = crate::zygote::split_shard_for_zygote(src);
-                        let actual = crate::zygote::resolve_zygote_context(
+                        let actual = match crate::zygote::try_resolve_zygote_context(
                             tc,
-                            &req.lean_path,
+                            &anchored_req_lp,
                             &env_vars,
                             &lean_bin,
                             &imports,
-                        );
+                        ) {
+                            Ok(ctx) => ctx,
+                            Err(error) => {
+                                let _ = write_json_response(&mut stream, 400, &serde_json::json!({"ok": false, "status": "error", "error": format!("{error:#}")}));
+                                return;
+                            }
+                        };
                         if expected != actual.identity {
                             let _ = write_json_response(
                                 &mut stream,
@@ -1610,7 +1654,7 @@ pub fn serve_cas_http_with_auth(
                     match crate::zygote::eval_with_resolved_context_opts_with_args(
                         &req_store,
                         tc,
-                        &req.lean_path,
+                        &anchored_req_lp,
                         &env_vars,
                         &lean_bin,
                         src,
@@ -1654,7 +1698,7 @@ pub fn serve_cas_http_with_auth(
                                     &req_store,
                                     &lean_bin,
                                     &env_vars,
-                                    req.cwd.as_deref().map(Path::new),
+                                    eval_cwd_path.as_deref(),
                                     src,
                                     &audit,
                                     &filtered_eval_args,
@@ -1779,10 +1823,8 @@ pub(crate) fn resolve_server_lean_env_and_bin(
 )> {
     let tools =
         crate::module_builder::ToolchainExecutables::resolve(&std::env::current_dir()?, toolchain)?;
-    let mut env_vars = std::collections::HashMap::new();
-    if !lean_path.is_empty() {
-        env_vars.insert("LEAN_PATH".to_string(), lean_path.to_string());
-    }
+    let mut env_vars =
+        std::collections::HashMap::from([("LEAN_PATH".to_string(), lean_path.to_string())]);
     tools.apply_env(&mut env_vars);
     Ok((env_vars, tools.lean))
 }
@@ -1935,8 +1977,10 @@ impl HttpShardReceiptContext {
         std::collections::HashMap<String, String>,
         std::path::PathBuf,
     )> {
+        let anchored_lp = crate::module_builder::anchor_lean_path_str(req_lean_path, None)?;
         let (mut env_vars, lean_bin) =
-            resolve_server_lean_env_and_bin(store, toolchain, req_lean_path)?;
+            resolve_server_lean_env_and_bin(store, toolchain, &anchored_lp)?;
+        env_vars.insert("LEAN_PATH".to_string(), anchored_lp.clone());
         for (key, value) in crate::zygote::request_policy(&env_vars) {
             env_vars.insert(key, if trust_domain == "trusted" { value } else { String::new() });
         }
@@ -1945,13 +1989,13 @@ impl HttpShardReceiptContext {
             allowed_axioms_csv.to_string(),
         );
         let (raw_imports_csv, _) = crate::zygote::split_shard_for_zygote(shard_source);
-        let zctx = crate::zygote::resolve_zygote_context(
+        let zctx = crate::zygote::try_resolve_zygote_context(
             toolchain,
-            req_lean_path,
+            &anchored_lp,
             &env_vars,
             &lean_bin,
             &raw_imports_csv,
-        );
+        )?;
         let mut canon_axioms: Vec<String> = allowed_axioms
             .iter()
             .map(|s| s.trim())
@@ -2786,15 +2830,17 @@ fn execute_check_shards_batch_payload_deferred(
 
     if !zygote_handled {
         if !req.lean_path.is_empty() {
-            let mut full_lean_path = req.lean_path.clone();
+            let mut full_lean_path = crate::module_builder::anchor_lean_path_str(&req.lean_path, None)?;
             if let Some(tc_lib_lean) = lean_bin
                 .parent()
                 .and_then(|b| b.parent())
                 .map(|tc| tc.join("lib").join("lean"))
                 .filter(|p| p.exists())
             {
-                let tc_lib_str = tc_lib_lean.to_string_lossy();
-                if !full_lean_path.split(':').any(|e| e == tc_lib_str) {
+                let tc_lib_str = crate::module_builder::path_to_utf8_lean_path_entry(&tc_lib_lean)?;
+                if !crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(&full_lean_path))
+                    .any(|e| e == tc_lib_lean)
+                {
                     full_lean_path = format!("{}:{}", full_lean_path, tc_lib_str);
                 }
             }
@@ -2917,8 +2963,8 @@ pub(crate) fn execute_fastcheck_payload(
     req: &FastCheckHttpRequest,
 ) -> Result<serde_json::Value> {
     let (metrics, deferred) = execute_fastcheck_payload_deferred(store, req)?;
-    if let Some((staging, cgen_src, cached_bin)) = deferred {
-        let _ = try_populate_cached_bin_from_shared(&staging, &cgen_src, &cached_bin);
+    if let Some((staging, cgen_src, pop_root, bin_key)) = deferred {
+        try_populate_cached_bin_from_shared(&staging, &cgen_src, &pop_root, &bin_key)?;
     }
     Ok(metrics)
 }
@@ -2929,7 +2975,7 @@ fn execute_fastcheck_payload_deferred(
     req: &FastCheckHttpRequest,
 ) -> Result<(
     serde_json::Value,
-    Option<(std::path::PathBuf, String, std::path::PathBuf)>,
+    Option<(std::path::PathBuf, String, std::path::PathBuf, String)>,
 )> {
     let t0 = std::time::Instant::now();
     if !req.local_path.is_empty() {
@@ -2947,31 +2993,19 @@ fn execute_fastcheck_payload_deferred(
     }
     let is_cu = req.gpu || req.filename.ends_with(".cu");
     let staging = store.fast_staging_dir();
-    let bin_dir = store.root.join("fastcheck_bins");
-    fs::create_dir_all(&bin_dir)?;
-    let canon_root = fs::canonicalize(&store.root).unwrap_or_else(|_| store.root.clone());
-    let canon_bin_dir = fs::canonicalize(&bin_dir).unwrap_or_else(|_| bin_dir.clone());
-    if !canon_bin_dir.starts_with(&canon_root) {
-        anyhow::bail!("fastcheck_bins directory escaped store root");
-    }
+    let _ = crate::db::open_store_subdir_fd(&store.root, "fastcheck_bins", true)?;
     let pid = std::process::id();
     let ts = next_tmp_id();
 
     if is_cu {
-        fs::create_dir_all(&staging)?;
+        crate::shm_cache::ensure_private_dir_all(&staging)?;
         let expected_bin_key = compute_fastcheck_binary_key(true, &req.source);
         if !req.precomputed_bin_key.is_empty() && req.precomputed_bin_key != expected_bin_key {
             anyhow::bail!("precomputed_bin_key mismatch against server-computed CUDA source key");
         }
         let bin_key = expected_bin_key;
         validate_precomputed_bin_key(&bin_key)?;
-        let cached_bin = canon_bin_dir.join(&bin_key);
-        if cached_bin.parent() != Some(canon_bin_dir.as_path()) {
-            anyhow::bail!("cached_bin path escaped fastcheck_bins");
-        }
-        let compile_cache_hit = fs::symlink_metadata(&cached_bin)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false);
+        let compile_cache_hit = crate::pack::probe_store_fastcheck_bin_hit(&store.root, &bin_key)?;
 
         if !compile_cache_hit {
             let nvcc_bin = if Path::new("/usr/local/cuda/bin/nvcc").exists() {
@@ -3004,16 +3038,12 @@ fn execute_fastcheck_payload_deferred(
                 let stdout = String::from_utf8_lossy(&compile_out.stdout);
                 anyhow::bail!("`nvcc -O3` failed:\n{}\n{}", stdout, stderr);
             }
-            if fs::rename(&tmp_bin, &cached_bin).is_err() {
-                let tmp_dest = crate::shm_cache::StagedTempFile::reserve(
-                    canon_bin_dir.join(format!("http_fc_{}_{}.dest.tmp", pid, ts)),
-                )?;
-                fs::copy(&tmp_bin, &tmp_dest)?;
-                fs::rename(&tmp_dest, &cached_bin)?;
-            }
+            crate::pack::install_store_fastcheck_bin(&store.root, &bin_key, &tmp_bin)?;
             drop(tmp_bin);
         }
 
+        let cached_bin = store.root.join("fastcheck_bins").join(&bin_key);
+        crate::db::open_store_regular_nofollow(&store.root, &cached_bin)?;
         let run_t0 = std::time::Instant::now();
         let mut run_cmd = Command::new(&cached_bin);
         crate::module_builder::scrub_untrusted_env(&mut run_cmd);
@@ -3053,53 +3083,54 @@ fn execute_fastcheck_payload_deferred(
         }
         let bin_key = expected_bin_key;
         validate_precomputed_bin_key(&bin_key)?;
-        let cached_bin = canon_bin_dir.join(&bin_key);
-        if cached_bin.parent() != Some(canon_bin_dir.as_path()) {
-            anyhow::bail!("cached_bin path escaped fastcheck_bins");
-        }
-        let compile_cache_hit = fs::symlink_metadata(&cached_bin)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false);
+        let compile_cache_hit = crate::pack::probe_store_fastcheck_bin_hit(&store.root, &bin_key)?;
         let mut deferred_pop = None;
 
         if !compile_cache_hit {
             if !has_main {
+                use std::os::unix::io::AsRawFd;
                 let shared_bin = shared_fastcheck_cgen_path(&staging, FASTCHECK_PRELUDE_HARNESS);
-                if shared_bin.exists() {
-                    ensure_shared_fastcheck_out(&shared_bin);
-                }
                 let shared_out = shared_bin.with_extension("out");
-                if shared_bin.exists() && shared_out.exists() {
-                    let run_t0 = std::time::Instant::now();
-                    if let Ok(cached_text) = fs::read_to_string(&shared_out) {
-                        if let Some((status_ok, body)) =
-                            is_valid_cached_fastcheck_out(&cached_text, true)
-                        {
-                            let exec_us = run_t0.elapsed().as_micros().max(1);
-                            deferred_pop =
-                                Some((staging, FASTCHECK_PRELUDE_HARNESS.to_string(), cached_bin));
-                            return Ok((
-                                serde_json::json!({
-                                    "status": if status_ok { "ok" } else { "execution_failed" },
-                                    "ok": status_ok,
-                                    "mode": "http_remote_cpu_perceus",
-                                    "server_arch": std::env::consts::ARCH,
-                                    "compile_cache_hit": false,
-                                    "binary_cache_key": bin_key,
-                                    "exec_us": exec_us,
-                                    "total_ms": t0.elapsed().as_millis(),
-                                    "lean_native_certified": false,
-                                    "certification": "unavailable",
-                                    "output": body.trim()
-                                }),
-                                deferred_pop,
-                            ));
+                if let (Ok(sfd), Some(bl), Some(ol)) = (
+                    crate::pack::open_shared_bins_fd(&staging, false),
+                    shared_bin.file_name().and_then(|s| s.to_str()),
+                    shared_out.file_name().and_then(|s| s.to_str()),
+                ) {
+                    if crate::db::c_store_leaf(bl).and_then(|c| crate::db::open_regular_at_nofollow(sfd.as_raw_fd(), &c)).is_ok() {
+                        ensure_shared_fastcheck_out(&shared_bin);
+                    }
+                    if crate::db::c_store_leaf(bl).and_then(|c| crate::db::open_regular_at_nofollow(sfd.as_raw_fd(), &c)).is_ok() {
+                        let run_t0 = std::time::Instant::now();
+                        if let Ok((mut of, _)) = crate::db::c_store_leaf(ol).and_then(|c| crate::db::open_regular_at_nofollow(sfd.as_raw_fd(), &c)) {
+                            let mut cached_text = String::new();
+                            if std::io::Read::read_to_string(&mut of, &mut cached_text).is_ok() {
+                                if let Some((status_ok, body)) = is_valid_cached_fastcheck_out(&cached_text, true) {
+                                    let exec_us = run_t0.elapsed().as_micros().max(1);
+                                    deferred_pop = Some((staging, FASTCHECK_PRELUDE_HARNESS.to_string(), store.root.clone(), bin_key.clone()));
+                                    return Ok((
+                                        serde_json::json!({
+                                            "status": if status_ok { "ok" } else { "execution_failed" },
+                                            "ok": status_ok,
+                                            "mode": "http_remote_cpu_perceus",
+                                            "server_arch": std::env::consts::ARCH,
+                                            "compile_cache_hit": false,
+                                            "binary_cache_key": bin_key,
+                                            "exec_us": exec_us,
+                                            "total_ms": t0.elapsed().as_millis(),
+                                            "lean_native_certified": false,
+                                            "certification": "unavailable",
+                                            "output": body.trim()
+                                        }),
+                                        deferred_pop,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            fs::create_dir_all(&staging)?;
+            crate::shm_cache::ensure_private_dir_all(&staging)?;
             let raw_source = req.source.clone();
             let src_text = if has_main {
                 raw_source.clone()
@@ -3114,11 +3145,10 @@ fn execute_fastcheck_payload_deferred(
                 None
             };
 
-            let shared_populated = cgen_fast_src
-                .as_deref()
-                .map(|s| try_populate_cached_bin_from_shared(&staging, s, &cached_bin))
-                .unwrap_or(false)
-                || try_populate_cached_bin_from_shared(&staging, &src_text, &cached_bin);
+            let shared_populated = match cgen_fast_src.as_deref() {
+                Some(s) => try_populate_cached_bin_from_shared(&staging, s, &store.root, &bin_key)?,
+                None => false,
+            } || try_populate_cached_bin_from_shared(&staging, &src_text, &store.root, &bin_key)?;
 
             if !shared_populated {
                 let tmp_lean = crate::shm_cache::StagedTempFile::reserve(
@@ -3192,16 +3222,12 @@ fn execute_fastcheck_payload_deferred(
                 } else {
                     save_compiled_bin_to_shared(&staging, &src_text, &tmp_bin);
                 }
-                if fs::rename(&tmp_bin, &cached_bin).is_err() {
-                    let tmp_dest = bin_dir.join(format!("http_fc_{}_{}.dest.tmp", pid, ts));
-                    fs::copy(&tmp_bin, &tmp_dest)?;
-                    let _ = fs::rename(&tmp_dest, &cached_bin);
-                }
+                crate::pack::install_store_fastcheck_bin(&store.root, &bin_key, &tmp_bin)?;
                 drop(tmp_bin);
             }
         }
 
-        let (status_ok, stdout, exec_us) = run_or_read_cached_fastcheck_bin(&cached_bin)?;
+        let (status_ok, stdout, exec_us) = run_or_read_cached_fastcheck_bin(&store.root, &bin_key)?;
 
         Ok((
             serde_json::json!({

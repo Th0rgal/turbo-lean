@@ -377,74 +377,88 @@ fn warn_unmaterialized(closure: &ClosureSnapshot) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_zygote_context(
+pub(crate) fn try_resolve_zygote_context(
     toolchain: &str,
     req_lean_path: &str,
     env_vars: &std::collections::HashMap<String, String>,
     lean_bin: &Path,
     raw_imports_csv: &str,
-) -> ResolvedZygoteContext {
+) -> Result<ResolvedZygoteContext> {
     let env_lp = env_vars.get("LEAN_PATH").cloned().unwrap_or_default();
+    anyhow::ensure!(
+        !req_lean_path.contains('\0') && !env_lp.contains('\0'),
+        "non-UTF8 LEAN_PATH is unsupported"
+    );
+    let caller_cwd_opt = match env_vars.get("TURBO_LEAN_CALLER_CWD").filter(|s| !s.is_empty()) {
+        Some(c) => {
+            let pb = PathBuf::from(c);
+            anyhow::ensure!(pb.is_absolute(), "TURBO_LEAN_CALLER_CWD must be absolute");
+            crate::module_builder::path_to_utf8_lean_path_entry(&pb)?;
+            Some(pb)
+        }
+        None => crate::module_builder::default_lean_path_anchor_cwd()?,
+    };
+    let cwd_key = caller_cwd_opt
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let lp_cache_key = (
-        req_lean_path.to_string(),
+        format!("{cwd_key}|{req_lean_path}"),
         env_lp.clone(),
         lean_bin.to_path_buf(),
     );
     let lp_cache_mutex = ZYGOTE_LEAN_PATH_CACHE
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let cached_lp = lp_cache_mutex
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&lp_cache_key).cloned());
-
+    let cached_lp = lp_cache_mutex.lock().ok().and_then(|g| g.get(&lp_cache_key).cloned());
     let tc_lib = toolchain_lib_dir(lean_bin);
-    let effective_lean_path = if let Some(eff) = cached_lp {
-        eff
-    } else {
-        let mut path_parts: Vec<String> = Vec::new();
-        let mut add_part = |p: &str| {
-            for seg in p.split(':') {
-                let s = seg.trim();
-                if !s.is_empty() {
-                    let norm = fs::canonicalize(s)
-                        .map(|c| c.to_string_lossy().to_string())
-                        .unwrap_or_else(|_| s.to_string());
-                    if is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref()) {
-                        continue;
-                    }
-                    if !path_parts.iter().any(|x| x == &norm) {
-                        path_parts.push(norm);
-                    }
-                }
-            }
-        };
-        if !req_lean_path.is_empty() {
-            add_part(req_lean_path);
-        }
-        if !env_lp.is_empty() {
-            add_part(&env_lp);
-        }
-        if req_lean_path.is_empty() && env_lp.is_empty() {
-            if let Some(repo_lean_dir) = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|r| r.join("lean"))
-                .filter(|p| p.join(".lake/build/lib/lean").exists())
-            {
-                add_part(&crate::lake_build::resolve_remote_lean_path(
-                    &repo_lean_dir,
-                    None,
-                ));
-            }
-        }
-        if let Some(ref tc_lib_lean) = tc_lib {
-            let norm = fs::canonicalize(tc_lib_lean)
-                .map(|c| c.to_string_lossy().to_string())
-                .unwrap_or_else(|_| tc_lib_lean.to_string_lossy().to_string());
-            if !path_parts.iter().any(|x| x == &norm) {
+    let mut path_parts: Vec<String> = Vec::new();
+    let mut add_part = |p: &str| -> Result<()> {
+        for dir in split_lean_path(p) {
+            let anchored = crate::module_builder::anchor_lean_path_entry_with_base(
+                dir,
+                caller_cwd_opt.as_deref(),
+            )?;
+            let norm_pb = fs::canonicalize(&anchored).unwrap_or(anchored);
+            let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+            if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref()) && !path_parts.contains(&norm) {
                 path_parts.push(norm);
             }
         }
+        Ok(())
+    };
+    if !req_lean_path.is_empty() {
+        add_part(req_lean_path)?;
+    }
+    if !env_lp.is_empty() {
+        add_part(&env_lp)?;
+    }
+    if req_lean_path.is_empty() && env_lp.is_empty() {
+        if std::env::var_os("TURBO_LEAN_DAEMON").is_none() && !env_vars.contains_key("LEAN_PATH") {
+            crate::module_builder::ensure_caller_lean_path_utf8()?;
+        }
+        if let Some(repo_lean_dir) = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|r| r.join("lean"))
+            .filter(|p| p.join(".lake/build/lib/lean").exists())
+        {
+            for d in crate::lake_build::collect_project_lean_lib_dirs(&repo_lean_dir) {
+                if d.exists() {
+                    add_part(&crate::module_builder::path_to_utf8_lean_path_entry(&d)?)?;
+                }
+            }
+        }
+    }
+    if let Some(ref tc_lib_lean) = tc_lib {
+        let norm_pb = fs::canonicalize(tc_lib_lean).unwrap_or_else(|_| tc_lib_lean.clone());
+        let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+        if !path_parts.contains(&norm) {
+            path_parts.push(norm);
+        }
+    }
+    let effective_lean_path = if let Some(eff) = cached_lp {
+        eff
+    } else {
         let eff = path_parts.join(":");
         if let Ok(mut g) = lp_cache_mutex.lock() {
             if g.len() >= 512 {
@@ -534,7 +548,7 @@ pub(crate) fn resolve_zygote_context(
     .to_hex()
     .to_string();
     let toolchain_policy = format!("{}#{}", toolchain_policy, compiler_identity);
-    ResolvedZygoteContext {
+    Ok(ResolvedZygoteContext {
         worker_lean_path: closure.worker_lean_path(),
         lean_path: effective_lean_path,
         imports_csv,
@@ -545,7 +559,26 @@ pub(crate) fn resolve_zygote_context(
         lake_inputs_uncacheable,
         identity,
         closure,
-    }
+    })
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn resolve_zygote_context(
+    toolchain: &str,
+    req_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    lean_bin: &Path,
+    raw_imports_csv: &str,
+) -> ResolvedZygoteContext {
+    try_resolve_zygote_context(toolchain, req_lean_path, env_vars, lean_bin, raw_imports_csv).unwrap_or_else(|_| {
+        let bad = crate::module_builder::INVALID_LEAN_PATH_SENTINEL.to_string();
+        ResolvedZygoteContext {
+            worker_lean_path: bad.clone(), lean_path: bad.clone(), imports_csv: raw_imports_csv.to_string(),
+            olean_digest: bad.clone(), closure_pool_digest: bad.clone(), host_closure_digest: String::new(),
+            toolchain_policy: toolchain.to_string(), lake_inputs_uncacheable: true, identity: bad.clone(),
+            closure: ClosureSnapshot::take("", &bad, None),
+        }
+    })
 }
 
 pub(super) const CLOSURE_CHANGED_ERR: &str = "[turbo-lean] imported .olean closure changed while it was \
@@ -928,15 +961,16 @@ pub(super) fn eval_with_zygote_pool_attempt(
     };
     let owned_context;
     let context = match pre_resolved_context {
-        Some(ctx) => ctx,
-        None => {
-            owned_context = resolve_zygote_context(
-                toolchain,
-                req_lean_path,
-                env_vars,
-                lean_bin,
-                &raw_imports_csv,
+        Some(ctx) => {
+            anyhow::ensure!(
+                !ctx.lean_path.contains('\0') && !ctx.worker_lean_path.contains('\0'),
+                "non-UTF8 LEAN_PATH is unsupported"
             );
+            ctx
+        }
+        None => {
+            owned_context =
+                try_resolve_zygote_context(toolchain, req_lean_path, env_vars, lean_bin, &raw_imports_csv)?;
             &owned_context
         }
     };
@@ -3097,13 +3131,13 @@ pub fn ensure_prefix_outline_olean(
     if raw_imports_csv == "__HEADER_ERR__" {
         anyhow::bail!("Unsupported header in prefix outline source");
     }
-    let context = resolve_zygote_context(
+    let context = try_resolve_zygote_context(
         toolchain,
         req_lean_path,
         env_vars,
         lean_bin,
         &raw_imports_csv,
-    );
+    )?;
     let args_digest = crate::module_builder::compute_lean_args_digest(lean_args)?;
     let mut key_hasher = blake3::Hasher::new();
     key_hasher.update(b"turbo-prefix-outline:v2\0");
@@ -3247,9 +3281,9 @@ pub(crate) fn coalesce_proofkit_imports(imports_csv: &str, lean_path: &str) -> S
     if !is_mod
         && has_midnight
         && !has_proofkit
-        && lean_path
-            .split(':')
-            .any(|d| !d.is_empty() && Path::new(d).join("ProofKit.olean").exists())
+        && split_lean_path(lean_path)
+            .into_iter()
+            .any(|d| d.join("ProofKit.olean").exists())
     {
         format!("{},ProofKit", imports_csv)
     } else {
@@ -3334,7 +3368,7 @@ pub(super) fn read_cached_eval_shm_reply(path: &Path) -> Option<ZygoteEvalReply>
     let mut cached_rep: ZygoteEvalReply = serde_json::from_slice(&bytes).ok()?;
     // Fail closed on entries without current provenance (older hosts, foreign writers).
     if !eval_reply_cacheable(&cached_rep) {
-        let _ = fs::remove_file(path);
+        let _ = crate::shm_cache::unlink_staging_nofollow(path);
         return None;
     }
     cached_rep.env_cache_hit = true;
@@ -3361,18 +3395,17 @@ pub fn try_stateless_eval_shm_cache(
         crate::module_builder::try_project_lake_inputs_tag(&proj_dir).ok()?;
     }
     let may_declare_inputs = crate::module_builder::workspace_may_declare_lake_inputs(&proj_dir);
-    let explicit_lp: Option<String> = lean_path
-        .map(str::to_string)
-        .or_else(|| std::env::var("LEAN_PATH").ok());
-    let req_lp = match explicit_lp {
-        Some(lp) => lp,
-        None if !crate::lake_build::has_lake_config(&proj_dir) => String::new(),
+    let req_lp = match lean_path {
+        Some(lp) => lp.to_string(),
+        None if !crate::lake_build::has_lake_config(&proj_dir) => {
+            crate::module_builder::caller_lean_path_utf8().ok()?.unwrap_or_default()
+        }
         None if !may_declare_inputs
             && !proj_dir.join(".lake/packages").is_dir()
             && proj_dir.join(".lake/build/lib/lean").exists() =>
         {
             let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
-            crate::lake_build::resolve_remote_lean_path(&canon_proj, None)
+            crate::lake_build::try_resolve_remote_lean_path(&canon_proj, None).ok()?
         }
         None => return None,
     };
@@ -3381,11 +3414,17 @@ pub fn try_stateless_eval_shm_cache(
         crate::module_builder::try_resolve_lean_args_for_path(&proj_dir, Some(file)).ok()?;
     let caller_cwd = std::env::current_dir()
         .ok()
-        .map(|p| p.to_string_lossy().to_string());
+        .map(|p| crate::module_builder::path_to_utf8_lean_path_entry(&p))
+        .transpose()
+        .ok()?;
     let file_display = file.to_string_lossy();
     let (lean_bin, _, _, _) =
         crate::module_builder::resolve_toolchain_compiler(&proj_dir, &toolchain).ok()?;
     let mut env_vars: std::collections::HashMap<String, String> = std::env::vars().collect();
+    env_vars.insert("LEAN_PATH".to_string(), req_lp.clone());
+    if let Some(ref c) = caller_cwd {
+        env_vars.insert("TURBO_LEAN_CALLER_CWD".to_string(), c.clone());
+    }
     if crate::lake_build::has_lake_config(&proj_dir) {
         let canon_proj = proj_dir.canonicalize().unwrap_or_else(|_| proj_dir.clone());
         env_vars.insert(
@@ -3394,7 +3433,8 @@ pub fn try_stateless_eval_shm_cache(
         );
     }
     let (imports_csv, _) = split_shard_for_zygote(&source);
-    let context = resolve_zygote_context(&toolchain, &req_lp, &env_vars, &lean_bin, &imports_csv);
+    let context =
+        try_resolve_zygote_context(&toolchain, &req_lp, &env_vars, &lean_bin, &imports_csv).ok()?;
     if context.lake_inputs_uncacheable {
         return None;
     }
@@ -3406,6 +3446,7 @@ pub fn try_stateless_eval_shm_cache(
         &resolved_lean_args,
     )
     .ok()?;
+    crate::shm_cache::register_store_root(cache_root);
     let base_staging =
         if Path::new("/dev/shm").is_dir() || std::env::var("TURBO_LEAN_STAGING_DIR").is_ok() {
             crate::shm_cache::ensure_verified_private_staging_dir(None)
@@ -3413,6 +3454,11 @@ pub fn try_stateless_eval_shm_cache(
         } else {
             cache_root.join("staging")
         };
+    if base_staging.starts_with(cache_root)
+        && crate::db::open_store_dir_fd(cache_root, &base_staging.join("eval_shm_cache"), false).is_err()
+    {
+        return None;
+    }
     let path = base_staging.join("eval_shm_cache").join(filename);
     let cached_rep = read_cached_eval_shm_reply(&path)?;
     Some((source, cached_rep))
@@ -3510,7 +3556,8 @@ pub fn try_local_zygote_eval_with_args(
         lean_bin
     };
     let (imports_csv, _) = split_shard_for_zygote(source);
-    let context = resolve_zygote_context(effective_tc, lean_path, env_vars, lean_bin, &imports_csv);
+    let context =
+        try_resolve_zygote_context(effective_tc, lean_path, env_vars, lean_bin, &imports_csv)?;
     let timeout_ms = if timeout_ms > 0 {
         timeout_ms
     } else {
@@ -3549,19 +3596,13 @@ pub fn try_local_zygote_eval_with_args(
     } else {
         current_exe_daemon_paths(store)
             .and_then(|(_, exe_mtime_sec, exe_mtime_nsec, _, state_file)| {
+                check_store_daemon_json_ok(&store.root).ok()?;
                 #[cfg(test)]
-                if let Some(injected) = check_existing_daemon_state(&store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false) {
+                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false) {
                     return Some(injected);
                 }
-                check_existing_daemon_state(&state_file, exe_mtime_sec, exe_mtime_nsec, false)
-        .or_else(|| {
-            check_existing_daemon_state(
-                            &store.root.join("zygote_daemon.json"),
-                            exe_mtime_sec,
-                            exe_mtime_nsec,
-                            false,
-                        )
-                    })
+                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, false)
+                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false))
             })
             .or_else(|| ensure_local_zygote_daemon_with_token(store, env_vars))
     };
@@ -3669,7 +3710,7 @@ pub fn try_local_zygote_eval_with_args(
                 return Err(extract_http_error_detail(e));
             }
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                terminate_and_remove_daemon_state_file(&state_file);
+                terminate_and_remove_daemon_state_file(Some(&store.root), &state_file);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)
@@ -3905,63 +3946,61 @@ fn cow_pool_effective_lean_path(
     lean_path_override: Option<&str>,
     lean_bin: &Path,
 ) -> Result<String> {
+    crate::module_builder::ensure_caller_lean_path_utf8()?;
     let tc_lib = toolchain_lib_dir(lean_bin);
     let mut parts: Vec<String> = Vec::new();
     let mut add_raw = |raw: &str, strict: bool| -> Result<()> {
-        for seg in raw.split(':') {
-            let trimmed = seg.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let p = Path::new(trimmed);
+        anyhow::ensure!(!raw.contains('\0'), "non-UTF8 LEAN_PATH is unsupported");
+        for p in split_lean_path(raw) {
             if strict {
                 anyhow::ensure!(
                     !p.components()
                         .any(|c| c == std::path::Component::ParentDir),
-                    "Invalid `lean_path` entry containing `..`: `{trimmed}`"
+                    "Invalid `lean_path` entry containing `..`: `{}`",
+                    p.display()
                 );
                 let resolved = if p.is_relative() {
-                    worktree.join(p)
+                    worktree.join(&p)
                 } else {
-                    p.to_path_buf()
+                    p.clone()
                 };
+                crate::module_builder::path_to_utf8_lean_path_entry(&resolved)?;
                 let canon = fs::canonicalize(&resolved)
-                    .with_context(|| format!("Invalid `lean_path` directory: `{trimmed}`"))?;
+                    .with_context(|| format!("Invalid `lean_path` directory: `{}`", p.display()))?;
                 anyhow::ensure!(
                     canon.is_dir(),
                     "`lean_path` entry must be a directory: `{}`",
                     canon.display()
                 );
-                let norm = canon.to_string_lossy().to_string();
+                let norm = crate::module_builder::path_to_utf8_lean_path_entry(&canon)?;
                 if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
                     && !parts.iter().any(|x| x == &norm)
                 {
                     parts.push(norm);
                 }
             } else {
-                let norm = fs::canonicalize(trimmed)
-                    .map(|c| c.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| trimmed.to_string());
-                if is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref()) {
-                    continue;
-                }
-                if !parts.iter().any(|x| x == &norm) {
+                let anchored = crate::module_builder::anchor_lean_path_entry(p)?;
+                let norm_pb = fs::canonicalize(&anchored).unwrap_or(anchored);
+                let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
+                if !is_toolchain_dir_match(Path::new(&norm), tc_lib.as_deref())
+                    && !parts.iter().any(|x| x == &norm)
+                {
                     parts.push(norm);
                 }
             }
         }
         Ok(())
     };
-    if let Some(lp) = lean_path_override.filter(|s| !s.trim().is_empty()) {
+    if let Some(lp) = lean_path_override.filter(|s| !s.is_empty()) {
         add_raw(lp, true)?;
     } else {
-        let resolved = crate::lake_build::resolve_remote_lean_path(worktree, None);
+        let resolved = crate::lake_build::try_resolve_remote_lean_path(worktree, None)?;
         if !resolved.is_empty() {
             add_raw(&resolved, false)?;
         }
         let local_lib = worktree.join(".lake/build/lib/lean");
         if local_lib.is_dir() {
-            add_raw(&local_lib.to_string_lossy(), false)?;
+            add_raw(&crate::module_builder::path_to_utf8_lean_path_entry(&local_lib)?, false)?;
         }
         let pkgs_dir = worktree.join(".lake/packages");
         if let Ok(entries) = fs::read_dir(&pkgs_dir) {
@@ -3970,15 +4009,14 @@ fn cow_pool_effective_lean_path(
             for pkg in pkg_dirs {
                 let lib = pkg.join(".lake/build/lib/lean");
                 if lib.is_dir() {
-                    add_raw(&lib.to_string_lossy(), false)?;
+                    add_raw(&crate::module_builder::path_to_utf8_lean_path_entry(&lib)?, false)?;
                 }
             }
         }
     }
     if let Some(ref tc) = tc_lib {
-        let norm = fs::canonicalize(tc)
-            .map(|c| c.to_string_lossy().to_string())
-            .unwrap_or_else(|_| tc.to_string_lossy().to_string());
+        let norm_pb = fs::canonicalize(tc).unwrap_or_else(|_| tc.clone());
+        let norm = crate::module_builder::path_to_utf8_lean_path_entry(&norm_pb)?;
         if !parts.iter().any(|x| x == &norm) {
             parts.push(norm);
         }
@@ -4044,7 +4082,7 @@ fn lean_path_to_module_name(lean_path: &Path, src_roots: &[PathBuf]) -> Option<S
             if let Some(stem) = rel_str.strip_suffix(".lean") {
                 let trimmed = stem.trim_start_matches('/');
                 if !trimmed.is_empty() {
-                    return Some(trimmed.replace('/', "."));
+                    return Some(crate::module_builder::rel_slash_to_module_name(trimmed));
                 }
             }
         }
@@ -4185,7 +4223,7 @@ fn scan_worktree_modules_and_sources(
             let Some(stem) = rel_str.strip_suffix(".olean") else {
                 continue;
             };
-            let mod_name = stem.replace('/', ".");
+            let mod_name = crate::module_builder::rel_slash_to_module_name(stem);
             if modules.contains_key(&mod_name) {
                 continue;
             }
@@ -4429,6 +4467,8 @@ fn build_synthetic_project_config(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: false,
+        output_dirs_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -4642,10 +4682,10 @@ fn audit_cow_pool_closure_oleans(
 
     match crate::module_builder::resolve_project_config(canon_wt) {
         Ok(cfg) => {
-            let (pkg_lp, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+            let (pkg_lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
             let pkg_dirs: std::collections::HashSet<PathBuf> = split_lean_path(&pkg_lp)
                 .into_iter()
-                .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+                .map(|p| fs::canonicalize(&p).unwrap_or(p))
                 .collect();
             let has_extra_dirs = search_dirs.iter().any(|d| {
                 !is_toolchain_dir_match(d, tc_lib.as_deref())
@@ -5863,8 +5903,11 @@ fn cow_pool_check_impl(
                     }
                 }
             }
+            let expected_lp =
+                cow_pool_effective_lean_path(&canon_wt, existing_lp_override.as_deref(), &lean_bin)?;
             let same_policy_and_tc = att.toolchain == toolchain
-                && att.toolchain_policy == eff_policy.toolchain_policy;
+                && att.toolchain_policy == eff_policy.toolchain_policy
+                && att.lean_path == expected_lp;
             if !base_collides && closure_inputs_unchanged && same_policy_and_tc {
                 closure_memo_hit = true;
                 false

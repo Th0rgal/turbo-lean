@@ -726,38 +726,35 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
             search_dirs.push(pb);
         }
     };
-    let push_lean_path = |search_dirs: &mut Vec<PathBuf>, lp: &str| {
-        for part in lp.split(':') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let p = Path::new(trimmed);
-            push_search_dir(
-                search_dirs,
-                if p.is_absolute() || project_dir.as_os_str().is_empty() {
-                    p.to_path_buf()
-                } else {
-                    project_dir.join(p)
-                },
-            );
+    let push_lean_path = |search_dirs: &mut Vec<PathBuf>, lp: &str| -> Result<()> {
+        for p in crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lp)) {
+            push_search_dir(search_dirs, crate::module_builder::anchor_lean_path_entry(p)?);
         }
+        Ok(())
+    };
+    let caller_lp = match lean_path.filter(|s| !s.is_empty()) {
+        Some(s) => Ok(Some(s.to_string())),
+        None => crate::module_builder::caller_lean_path_utf8(),
+    };
+    let Ok(lp_owned) = caller_lp else {
+        return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
     };
     for dir in collect_project_lean_lib_dirs(project_dir) {
         push_search_dir(&mut search_dirs, dir);
     }
-    let lp_owned: Option<String> = lean_path
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| std::env::var("LEAN_PATH").ok().filter(|s| !s.is_empty()));
-    if let Some(ref lp) = lp_owned {
-        push_lean_path(&mut search_dirs, lp);
+    if let Some(ref lp) = lp_owned.filter(|s| !s.is_empty()) {
+        if push_lean_path(&mut search_dirs, lp).is_err() {
+            return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
+        }
     }
-    let search_key = search_dirs
+    let Ok(utf8_dirs) = search_dirs
         .iter()
-        .map(|d| d.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(":");
+        .map(|d| crate::module_builder::path_to_utf8_lean_path_entry(d))
+        .collect::<Result<Vec<_>>>()
+    else {
+        return (Vec::new(), "__invalid_non_utf8_lean_path__".to_string(), None);
+    };
+    let search_key = utf8_dirs.join(":");
     (search_dirs, search_key, resolved_tc)
 }
 
@@ -1712,6 +1709,12 @@ pub(crate) fn load_project_stat_summary_cached(
     project_dir: &Path,
     paths: &[PathBuf],
 ) -> Result<ShmProjectStatSummary> {
+    let tag = if paths.is_empty() { None } else { crate::module_builder::try_project_lake_inputs_tag(project_dir)? };
+    load_project_stat_summary_with_inputs_tag(store, project_dir, tag.as_deref(), paths)
+}
+
+/// Caller-tagged variant: a dependency resolved under the root must never be re-resolved with its own `lean-toolchain`.
+pub(super) fn load_project_stat_summary_with_inputs_tag(store: &TurboStore, project_dir: &Path, lake_inputs_tag: Option<&str>, paths: &[PathBuf]) -> Result<ShmProjectStatSummary> {
     if paths.is_empty() {
         return Ok(ShmProjectStatSummary {
             file_hashes: BTreeMap::new(),
@@ -1725,7 +1728,6 @@ pub(crate) fn load_project_stat_summary_cached(
     let valid_stats: Vec<(String, i64, i64, i64)> =
         file_stats.iter().filter_map(|s| s.clone()).collect();
 
-    let lake_inputs_tag = crate::module_builder::try_project_lake_inputs_tag(project_dir)?;
     let cfg_candidates = crate::module_builder::workspace_lake_config_candidates(project_dir)?;
 
     let summary_path = if paths.len() <= 2048 && valid_stats.len() == paths.len() {
@@ -1735,7 +1737,7 @@ pub(crate) fn load_project_stat_summary_cached(
         key_h.update(b"\n");
         key_h.update(compute_stat_slice_hash(&valid_stats).as_bytes());
         key_h.update(b"\n");
-        if let Some(ref tag) = lake_inputs_tag {
+        if let Some(tag) = lake_inputs_tag {
             key_h.update(tag.as_bytes());
             key_h.update(b"\n");
         }
@@ -1757,7 +1759,7 @@ pub(crate) fn load_project_stat_summary_cached(
             "project_stat_summary_v10_{}.json",
             &stat_hash[..24]
         ));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(summary) = serde_json::from_slice::<ShmProjectStatSummary>(&bytes) {
                 if summary.total_files == paths.len() {
                     return Ok(summary);
@@ -1850,6 +1852,9 @@ pub(crate) fn compute_project_interface_key_fast_summary(
     targets: &[String],
     trust_domain: &str,
 ) -> Result<(String, String, BTreeMap<String, String>)> {
+    if !trust_domain.starts_with("untrusted") {
+        crate::module_builder::ensure_caller_lean_path_utf8()?;
+    }
     let mut hasher = blake3::Hasher::new();
     // v3: `module_full` outputs must come from kernel-replayed (non-toolchain) modules; v2
     // outputs predate the replay. The provenance versions retire outputs across later bumps.
@@ -1877,6 +1882,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         hasher.update(b"\n");
     }
     let effective_targets: Vec<String>;
+    let mut resolved_cfg = None;
     let targets_for_hash: &[String] = if has_lake_config(project_dir) {
         let cfg = crate::module_builder::resolve_project_config_with_trust(
             project_dir,
@@ -1897,9 +1903,14 @@ pub(crate) fn compute_project_interface_key_fast_summary(
             hasher.update(inputs_digest.as_bytes());
         }
         effective_targets = crate::module_builder::normalize_build_targets(&cfg, targets);
-        if !trust_domain.starts_with("untrusted") {
-            let (exe_targets, _) =
-                crate::module_builder::resolve_requested_exe_link_targets(&cfg, &effective_targets);
+        let is_untrusted = trust_domain.starts_with("untrusted");
+        let (exe_targets, prep_targets) = if is_untrusted {
+            (Vec::new(), effective_targets.clone())
+        } else {
+            crate::module_builder::resolve_requested_exe_link_targets(&cfg, &effective_targets)
+        };
+        let _ = crate::module_builder::build_module_dag_with_trust(&cfg, &prep_targets, is_untrusted)?;
+        if !is_untrusted {
             if !exe_targets.is_empty() {
                 hasher.update(b"exe_link:v1\n");
                 for exe_t in &exe_targets {
@@ -1914,6 +1925,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
                 }
             }
         }
+        resolved_cfg = Some(cfg);
         &effective_targets
     } else {
         targets
@@ -1962,6 +1974,11 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         ("ffi_cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
         ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
+        ("test_modules", splitter::HYGIENE_TEST_MODULES_ENV),
+        (
+            "negative_control_modules",
+            splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+        ),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
@@ -2002,75 +2019,84 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         }
     }
 
-    if !targets.is_empty() {
-        let mut selected_dep_names: HashSet<String> = HashSet::new();
-        if let Ok(cfg) = crate::module_builder::resolve_project_config(project_dir) {
-            for raw_t in targets {
-                let mut t = raw_t.trim();
-                if let Some(rest) = t.strip_prefix('@') {
-                    t = rest;
-                } else if let Some(rest) = t.strip_prefix('+') {
-                    t = rest;
-                }
-                if let Some((base, _)) = t.rsplit_once(':') {
-                    t = base;
-                }
-                if let Some((pkg_part, _)) = t.split_once('/') {
-                    let clean_p = crate::module_builder::clean_lake_ident(pkg_part);
-                    if cfg.dep_pkgs.iter().any(|d| d.name == clean_p) {
-                        selected_dep_names.insert(clean_p);
-                    }
-                } else {
-                    let clean_item = crate::module_builder::clean_lake_ident(t);
-                    for dp in &cfg.dep_pkgs {
-                        if dp.libs.iter().any(|l| l.name == clean_item) {
-                            selected_dep_names.insert(dp.name.clone());
-                        }
-                    }
-                }
-            }
-            if !selected_dep_names.is_empty() {
-                for dp in &cfg.dep_pkgs {
-                    if !selected_dep_names.contains(&dp.name) || !dp.pkg_root.is_dir() {
-                        continue;
-                    }
-                    let dep_files = collect_project_lean_files(&dp.pkg_root, true, None);
-                    if dep_files.is_empty() {
-                        continue;
-                    }
-                    let dep_summary =
-                        load_project_stat_summary_cached(store, &dp.pkg_root, &dep_files)?;
-                    for lf in &dep_files {
-                        let rel = lf.strip_prefix(&dp.pkg_root).unwrap_or(lf);
-                        let rel_str = rel.to_string_lossy().replace('\\', "/");
-                        let scoped_key = format!("dep:{}:{}", dp.name, rel_str);
-                        if let Some(src_hash_hex) = dep_summary.file_hashes.get(&rel_str) {
-                            hasher.update(scoped_key.as_bytes());
-                            hasher.update(b":");
-                            if let Ok(raw) = blake3::Hash::from_hex(src_hash_hex.as_bytes()) {
-                                hasher.update(raw.as_bytes());
-                            } else {
-                                hasher.update(src_hash_hex.as_bytes());
-                            }
-                            hasher.update(b"\n");
-                        }
-                        if let Some(ih) = dep_summary.per_file_interfaces.get(&rel_str) {
-                            interface_hasher.update(scoped_key.as_bytes());
-                            interface_hasher.update(b":");
-                            interface_hasher.update(ih.as_bytes());
-                            interface_hasher.update(b"\n");
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(cfg) = resolved_cfg {
+        hash_workspace_dep_packages(store, project_dir, &cfg, &mut hasher, &mut interface_hasher)?;
     }
 
-    Ok((
-        hasher.finalize().to_hex().to_string(),
-        interface_hasher.finalize().to_hex().to_string(),
-        summary.file_hashes,
-    ))
+    Ok((hasher.finalize().to_hex().to_string(), interface_hasher.finalize().to_hex().to_string(), summary.file_hashes))
+}
+
+fn hash_workspace_dep_packages(
+    store: &TurboStore,
+    project_dir: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    hasher: &mut blake3::Hasher,
+    interface_hasher: &mut blake3::Hasher,
+) -> Result<()> {
+    let canon_proj = project_dir.canonicalize().unwrap_or_else(|_| project_dir.to_path_buf());
+    for dp in &cfg.dep_pkgs {
+        let hdr = format!("dep_pkg:v2:{}:{}:{}\n", dp.name, dp.base_name, dp.config_digest);
+        hasher.update(hdr.as_bytes());
+        interface_hasher.update(hdr.as_bytes());
+        let mut roots = vec![dp.pkg_src_dir()];
+        for d in dp.libs.iter().map(|l| dp.lib_src_dir(l)).chain(dp.exes.iter().map(|e| dp.exe_src_dir(e))) {
+            if !roots.contains(&d) { roots.push(d); }
+        }
+        let canon_dp = dp.pkg_root.canonicalize().unwrap_or_else(|_| dp.pkg_root.clone());
+        let (dp_build, dp_pkgs) = (dp.build_root(), dp.pkg_root.join(&dp.packages_dir));
+        let (dp_build_c, dp_pkgs_c) = (dp_build.canonicalize().ok(), dp_pkgs.canonicalize().ok());
+        let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for (r_idx, walk_root) in roots.iter().enumerate() {
+            match fs::symlink_metadata(walk_root) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+                Ok(_) => { fs::canonicalize(walk_root).with_context(|| format!("Unresolvable source root `{}` in dependency `{}`", walk_root.display(), dp.name))?; }
+            }
+            for entry_res in WalkDir::new(walk_root).follow_links(true).into_iter().filter_entry(|e| {
+                if e.depth() == 0 { return true; }
+                let name = e.file_name().to_string_lossy();
+                if matches!(name.as_ref(), ".git" | ".lake" | ".elan" | ".cargo" | ".benchmark-tools" | "target" | "node_modules") {
+                    return false;
+                }
+                let p = e.path();
+                p != dp_build && p != dp_pkgs && !p.canonicalize().ok().is_some_and(|cp| dp_build_c.as_ref() == Some(&cp) || dp_pkgs_c.as_ref() == Some(&cp))
+            }) {
+                let entry = entry_res.map_err(|err| anyhow::anyhow!("Dependency `{}` scan failed at `{}`: {err}", dp.name, walk_root.display()))?;
+                if !entry.file_type().is_file() { continue; }
+                let p = entry.path();
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if p.extension().and_then(|s| s.to_str()) != Some("lean") || fname.starts_with(".turbo_statement_dump_") {
+                    continue;
+                }
+                let canon_p = fs::canonicalize(p)?;
+                let rel_str = p.strip_prefix(&dp.pkg_root).or_else(|_| p.strip_prefix(&canon_dp))
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| format!("root{r_idx}/{}", p.strip_prefix(walk_root).unwrap_or(p).to_string_lossy().replace('\\', "/")));
+                discovered.insert(rel_str, canon_p);
+            }
+        }
+        let cnt = format!("dep_count:{}:{}\n", dp.name, discovered.len());
+        hasher.update(cnt.as_bytes());
+        interface_hasher.update(cnt.as_bytes());
+        if discovered.is_empty() { continue; }
+        let mut unique_canons: Vec<PathBuf> = discovered.values().cloned().collect();
+        unique_canons.sort();
+        unique_canons.dedup();
+        let dep_summary = load_project_stat_summary_with_inputs_tag(store, &canon_dp, Some(&dp.config_digest), &unique_canons)?;
+        for (rel_str, canon_p) in &discovered {
+            let sum_key = canon_p.strip_prefix(&canon_dp).unwrap_or(canon_p).to_string_lossy().replace('\\', "/");
+            let canon_target = canon_p.strip_prefix(&canon_proj).unwrap_or(canon_p).to_string_lossy().replace('\\', "/");
+            let src_hex = match dep_summary.file_hashes.get(&sum_key) {
+                Some(h) => h.clone(),
+                None => blake3::hash(&fs::read(canon_p)?).to_hex().to_string(),
+            };
+            let iface_hex = dep_summary.per_file_interfaces.get(&sum_key).map(String::as_str).unwrap_or(&src_hex);
+            let rec = format!("dep:{}:{}:{rel_str}->{canon_target}:", dp.name, dp.config_digest);
+            hasher.update(format!("{rec}{src_hex}:{iface_hex}\n").as_bytes());
+            interface_hasher.update(format!("{rec}{iface_hex}\n").as_bytes());
+        }
+    }
+    Ok(())
 }
 
 /// Zero-read stat-backed file split loader returning `(path, src_blake3_hex, optional_src, SplitResult)`.
@@ -2092,7 +2118,7 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         let p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(cached_entries) = serde_json::from_slice::<Vec<ShmCachedFileSplit>>(&bytes) {
                 if cached_entries.len() == paths.len()
                     && cached_entries.iter().zip(paths.iter()).all(|(c, path)| {
@@ -2126,7 +2152,7 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         if let Some((ref pk, ms, mn, sz)) = file_stats[idx] {
             let st_hash = compute_single_stat_hash(pk, ms, mn, sz);
             let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-            if let Ok(bytes) = fs::read(&st_path) {
+            if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&st_path) {
                 if let Ok(c) = serde_json::from_slice::<ShmCachedFileSplit>(&bytes) {
                     if !c.src_blake3.is_empty() {
                         let proj_dir = infer_project_dir_from_lean_file(p);
@@ -2272,7 +2298,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             "project_splits_v12_{}.json",
             &ch.finalize().to_hex()[..24]
         ));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(cached_splits) = serde_json::from_slice::<Vec<splitter::SplitResult>>(&bytes)
             {
                 if cached_splits.len() == files.len() {
@@ -2300,7 +2326,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
 
     for (idx, (_sb, fk)) in file_keys.iter().enumerate() {
         let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
-        if let Ok(bytes) = fs::read(&fk_path) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&fk_path) {
             if let Ok(sp) = serde_json::from_slice::<splitter::SplitResult>(&bytes) {
                 hits += 1;
                 results[idx] = Some(sp);
@@ -2369,7 +2395,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             if let Some(ref sp) = results[idx] {
                 let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-                if !st_path.exists() || !new_splits.is_empty() {
+                if !crate::shm_cache::staging_exists_nofollow(&st_path) || !new_splits.is_empty() {
                     let entry = ShmCachedFileSplit {
                         src_blake3: file_keys[idx].0.clone(),
                         split_key: String::new(),
@@ -2397,7 +2423,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         let stat_p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
-        if !stat_p.exists() || !new_splits.is_empty() {
+        if !crate::shm_cache::staging_exists_nofollow(&stat_p) || !new_splits.is_empty() {
             let compacts: Vec<ShmCachedFileSplit> = results
                 .iter()
                 .enumerate()
@@ -2632,3 +2658,100 @@ pub(crate) fn nonlocal_edits(files: &[PathBuf], rev: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(test)]
+mod slice1a_tests {
+    use super::*;
+    use crate::module_builder::{
+        build_module_dag_with_trust, build_project_modules_native_with_audit,
+        ensure_imported_oleans_replayed_with_roots_and_axioms, import_pin_current,
+        prebuilt_olean_export_info, resolve_import_site, resolve_project_config,
+        resolve_project_config_with_trust, verify_imported_package_module_source_hygiene,
+        DepImportMemo, ImportSite, LakeClosureCache,
+    };
+
+    #[test]
+    fn pkg_authority_and_exe_roots_fail_closed_cold_and_warm() -> Result<()> {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("LEAN_PATH");
+        std::env::remove_var("LEAN_PATH");
+        let dir = std::env::temp_dir().join(format!("s1a-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        for sub in ["app/vendor/a", "app/vendor/d"] { fs::create_dir_all(dir.join(sub))?; }
+        let root = dir.join("app").canonicalize()?;
+        for (p, s) in [("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lake-manifest.json", "{\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"name\":\"a\",\"dir\":\"vendor/a\",\"configFile\":\"lakefile.toml\",\"inherited\":false},{\"type\":\"path\",\"name\":\"d\",\"dir\":\"vendor/d\",\"configFile\":\"lakefile.toml\",\"inherited\":false}],\"name\":\"app\"}\n"), ("vendor/a/lakefile.toml", "name = \"a\"\n[[lean_lib]]\nname = \"Depa\"\n"), ("vendor/a/Depa.lean", "def depaVal : Nat := 1\n"), ("vendor/d/lakefile.toml", "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n"), ("vendor/d/Depd.lean", "def depVal : Nat := 7\n"), ("App.lean", "import Std\nimport Depd\ntheorem ok : depVal = 7 := rfl\n")] { fs::write(root.join(p), s)?; }
+        let reqs = "[[require]]\nname = \"a\"\npath = \"vendor/a\"\n[[require]]\nname = \"d\"\npath = \"vendor/d\"\n";
+        let res = (|| -> Result<()> {
+            fs::write(root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n{reqs}"))?;
+            let (root_lib, depa_lib, depd_lib) = (root.join(".lake/build/lib/lean"), root.join("vendor/a/.lake/build/lib/lean"), root.join("vendor/d/.lake/build/lib/lean"));
+            for d in [&root_lib, &depa_lib, &depd_lib] { fs::create_dir_all(d)?; }
+            let (cfg, ucfg, mut store) = (resolve_project_config(&root)?, resolve_project_config_with_trust(&root, true)?, TurboStore::open(Some(&dir.join("store")))?);
+            assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && matches!(resolve_import_site(&cfg, "Depd"), ImportSite::Module(_)));
+            for (lib_dir, mods) in [(&root_lib, &["Std", "Depd"][..]), (&depa_lib, &["Std", "Depd"][..]), (&depd_lib, &["Std"][..])] {
+                for &m in mods {
+                    let rogue = lib_dir.join(format!("{m}.olean"));
+                    fs::write(&rogue, b"rogue")?;
+                    assert!(matches!(resolve_import_site(&cfg, m), ImportSite::Unresolved) && !import_pin_current(&cfg, &DepImportMemo::default(), m, None) && prebuilt_olean_export_info(&cfg, false, &rogue, &mut LakeClosureCache::default()).is_none());
+                    assert!(verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err() && build_module_dag_with_trust(&cfg, &[], false).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err());
+                    assert!(crate::lake_build::ensure_project_imports_fresh_for_check_with_options(&root, &[root.join("App.lean")], true, None).is_err() && build_project_modules_native_with_audit(&mut store, &root, &[], "trusted", 0, false, true, None, true).is_err());
+                    fs::remove_file(&rogue)?;
+                }
+                fs::create_dir_all(lib_dir.join("Std"))?;
+                fs::write(root.join("App.lean"), "import Std.Data.HashSet\ntheorem ok : True := trivial\n")?;
+                assert!(matches!(resolve_import_site(&cfg, "Std.Data.HashSet"), ImportSite::Unresolved) && build_module_dag_with_trust(&cfg, &[], false).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && crate::lake_build::ensure_project_imports_fresh_for_check_with_options(&root, &[root.join("App.lean")], true, None).is_err());
+                fs::remove_dir_all(lib_dir.join("Std"))?;
+                fs::write(root.join("App.lean"), "import Std\nimport Depd\ntheorem ok : depVal = 7 := rfl\n")?;
+            }
+            for (exe_root, src_rel) in [("Std", "Std.lean"), ("Std.Tool", "Std/Tool.lean"), ("Depd", "Depd.lean"), ("App", "bin/App.lean")] {
+                let _ = fs::remove_dir_all(root.join(".lake"));
+                let (src_file, exe_sd) = (root.join(src_rel), if src_rel.starts_with("bin/") { "srcDir = \"bin\"\n" } else { "" });
+                fs::create_dir_all(src_file.parent().unwrap())?;
+                fs::write(&src_file, "def main : IO Unit := pure ()\n")?;
+                fs::write(root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\", \"tool\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"tool\"\n{exe_sd}root = \"{exe_root}\"\n{reqs}"))?;
+                let (ecfg, eucfg) = (resolve_project_config(&root)?, resolve_project_config_with_trust(&root, true)?);
+                assert!(build_module_dag_with_trust(&ecfg, &[], false).is_err() && build_module_dag_with_trust(&ecfg, &["tool".into()], false).is_err() && build_module_dag_with_trust(&eucfg, &[], true).is_err());
+                if exe_root != "App" {
+                    let probe_imp = if exe_root == "Std.Tool" { "Std.Data.HashSet" } else { exe_root };
+                    assert!(matches!(resolve_import_site(&ecfg, probe_imp), ImportSite::Unresolved) && build_module_dag_with_trust(&ecfg, &["App".into()], false).is_err());
+                    let fake = root.join(".lake/build/lib/lean").join(format!("{}.olean", exe_root.replace('.', "/")));
+                    fs::create_dir_all(fake.parent().unwrap())?;
+                    fs::write(&fake, b"exe-olean")?;
+                    assert!(verify_imported_package_module_source_hygiene(&ecfg, exe_root, &fake, &[]).is_err());
+                }
+                fs::remove_file(&src_file)?;
+            }
+            for (p, s) in [("vendor/d/lakefile.toml", "name = \"d\"\n[[lean_lib]]\nname = \"Depd\"\n[[lean_exe]]\nname = \"d-cli\"\nroot = \"Main\"\n"), ("vendor/d/Main.lean", "def main : IO Unit := pure ()\n"), ("Main.lean", "import App\ndef main : IO Unit := pure ()\n"), ("Rogue.lean", "def main : IO Unit := pure ()\n"), ("Helper.lean", "def h : Nat := 1\n"), ("Consumer.lean", "import Helper\ntheorem t : h = 1 := rfl\n"), ("BadExe.lean", "import Helper\nimport Main\ntheorem t : True := trivial\n")] { fs::write(root.join(p), s)?; }
+            let write_exe = |r: &str| fs::write(root.join("lakefile.toml"), format!("name = \"app\"\ndefaultTargets = [\"App\", \"app\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"app\"\nroot = \"{r}\"\n{reqs}"));
+            write_exe("Main")?;
+            let mcfg = resolve_project_config(&root)?;
+            assert!(build_module_dag_with_trust(&mcfg, &[], false).is_ok() && build_module_dag_with_trust(&mcfg, &["app".into(), "@d/d-cli".into()], false).is_err());
+            fs::create_dir_all(&depd_lib)?;
+            fs::write(depd_lib.join("Main.olean"), b"dep-exe")?;
+            assert!(build_module_dag_with_trust(&mcfg, &[], false).is_ok());
+            fs::write(depd_lib.join("Rogue.olean"), b"rogue")?;
+            write_exe("Rogue")?;
+            assert!(build_module_dag_with_trust(&resolve_project_config(&root)?, &[], false).is_err());
+            fs::remove_file(depd_lib.join("Rogue.olean"))?;
+            write_exe("Main")?;
+            fs::create_dir_all(&root_lib)?;
+            fs::write(root_lib.join("Main.olean"), b"root-exe")?;
+            assert!(build_module_dag_with_trust(&mcfg, &["@d/d-cli".into()], false).is_err());
+            assert!(ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("Consumer.lean")], &[], &[]).is_ok() && ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("BadExe.lean")], &[], &[]).is_err());
+            assert!(crate::lake_build::build_imported_standalone_modules_overlay(&mut store, &root, &[root.join("BadExe.lean")], true, "untrusted", false, None).is_err());
+            fs::write(root.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+            assert!(std::process::Command::new("lean").current_dir(&root).args(["Main.lean", "-o", ".lake/build/lib/lean/Main.olean"]).status()?.success() && ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("Consumer.lean")], &["Main".into()], &[]).is_ok() && ensure_imported_oleans_replayed_with_roots_and_axioms(&store, &root, &[root.join("BadExe.lean")], &["Main".into()], &[]).is_err());
+            let (_bg, p3) = (crate::module_builder::BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()), dir.join("s1a3"));
+            fs::create_dir_all(&p3)?;
+            for (p, s) in [(".gitignore", ".lake/\n"), ("lean-toolchain", "leanprover/lean4:v4.36.0\n"), ("lakefile.toml", "name = \"p\"\ndefaultTargets = [\"App\", \"tool\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"OnlyExe\"\n"), ("App.lean", "def a : Nat := 1\n"), ("OnlyExe.lean", "def exeSecret : Nat := 99\ndef main : IO Unit := pure ()\n"), ("Helper.lean", "def h : Nat := 1\n"), ("Probe.lean", "import Helper\nimport OnlyExe\ntheorem t : exeSecret + h = 100 := by decide\n")] { fs::write(p3.join(p), s)?; }
+            let git = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".into());
+            for a in [&["init", "-q"][..], &["config", "user.name", "t"], &["config", "user.email", "t@t"], &["add", "."], &["commit", "-q", "--no-gpg-sign", "-m", "b"]] { assert!(std::process::Command::new(&git).args(a).current_dir(&p3).status()?.success()); }
+            fs::write(p3.join("Probe.lean"), "import Helper\nimport OnlyExe\ntheorem t : exeSecret + h = 100 := rfl\n")?;
+            let fb = crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(&dir)?;
+            let _bw = crate::module_builder::ScopedTestBwrapOverride::set(fb.to_string_lossy());
+            let err = format!("{:#}", crate::pr_verify::run_pr_verify_command(&mut store, true, p3, "HEAD".into(), "untrusted".into(), false, None, None, None, None, false, 0, None).unwrap_err());
+            assert!(err.contains("OnlyExe"), "BF-S1A-3 untrusted pr-verify must reject OnlyExe: {err}");
+            Ok(())
+        })();
+        match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+}
