@@ -5781,7 +5781,8 @@ lean_lib Smoke where
     #[test]
     fn provenance_neon_open_in_pending_hdr_scope_header_and_attr_in() -> Result<()> {
         let dir = make_temp_test_dir("prov_neon");
-        fs::write(dir.join("A.lean"), "def a := 1\n")?; fs::write(dir.join("foo-bar"), "x\n")?;
+        fs::write(dir.join("A.lean"), "def a := 1\n")?;
+        fs::write(dir.join("foo-bar"), "x\n")?;
         let lf = dir.join("lakefile.lean");
         let parse = |src: &str, root: bool| { fs::write(&lf, format!("import Lake\n{src}")).map_err(anyhow::Error::from).and_then(|_| parse_lakefile_lean(&dir, &lf, root)) };
         let fail_closed = |src: &str| parse(src, true).is_err() && !parse(src, false).is_ok_and(|p| p.output_ownership_known);
@@ -5796,8 +5797,10 @@ lean_lib Smoke where
         for (first, want) in [("AB", "AB"), ("«A.B»", "«A.B»")] {
             let hdr = format!("open Lake DSL\npackage d\n@[default_target]\ntarget {first} pkg := do\n  pure (Job.pure ())\n");
             let src = format!("{hdr}open Lake in\n@[default_target]\n{c}");
-            if parse(&hdr, true).is_err() { assert!(fail_closed(&src), "{src}"); continue; } // guillemet target names need c-quotefull
-            let pb = parse(&src, true)?; eprintln!("NEON(b) default_targets={:?}", pb.default_targets);
+            // A regression that stops the header parsing at all must fail here, not pass through
+            // a fail-closed hedge (a broken parser also fails closed).
+            assert!(parse(&hdr, true).is_ok(), "{hdr}");
+            let pb = parse(&src, true)?;
             assert!(pb.output_ownership_known && pb.default_targets == [want, "C"], "{src}");
         }
         // (c) `open ... in` / `open ...\nin` inside `namespace N` / `section S` pops cleanly and keeps the enclosing `open Lake DSL`.
@@ -5807,7 +5810,8 @@ lean_lib Smoke where
         } }
         // (d) `@[default_target]\nin` is a syntax error: fail closed.
         assert!(fail_closed("open Lake DSL\n@[default_target]\nin\nlean_lib A\n"));
-        fs::remove_dir_all(dir)?; Ok(())
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn provenance_recipe_materialization_tags_only_recipe_outputs() -> Result<()> {
