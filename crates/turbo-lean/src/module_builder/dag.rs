@@ -5752,15 +5752,13 @@ pub(super) fn blank_inert_root_commands(raw: &str, pkg_root: &Path, lean_path: &
         cands.retain(|c| c.3.is_empty() || !refs.contains(c.3.rsplit('.').next().unwrap_or(&c.3)));
         if cands.len() == n { break; }
     }
-    let mut heads: Option<(HashSet<String>, bool)> = None;
+    let mut imports: Option<SourceImports> = None;
     for (s, _, _, _, _, pkgs) in cands.iter().filter(|c| !c.5.is_empty()) {
         let manifest = parse_lake_manifest(pkg_root, false).map(|m| m.1);
-        let (heads, read_all) = heads.get_or_insert_with(|| { let (mut h, mut ok) = (HashSet::new(), true); ok &= walk_lean_names(pkg_root, &mut |f, _| ok &= lean_import_heads(f, &mut h)); (h, ok) });
+        let imports = imports.get_or_insert_with(|| SourceImports::of_packages([pkg_root]));
         for p in pkgs {
             let dir = manifest.as_ref().ok().and_then(|m| m.iter().find(|m| clean_lake_ident(&m.name) == *p)).map_or_else(|| pkg_root.join(".lake/packages").join(p), |m| m.dir.clone());
-            let mut hit = !*read_all || manifest.is_err();
-            hit |= !walk_lean_names(&dir, &mut |_, names| hit |= names_meet_import_heads(names, heads));
-            if hit {
+            if manifest.is_err() || imports.may_name_module_under(&dir) {
                 let _ = c_abi::verify_static_lake_config(true, true, false, false);
                 anyhow::bail!("Conditionally required package `{p}` (`meta if` in {} at line {}) may be imported by a source of the package: fail-closed static Lake config gate", lean_path.display(), s + 1);
             }
@@ -5805,9 +5803,53 @@ pub(super) fn dynamic_lake_constructs(clean: &str, is_root_pkg: bool, lean_path:
     hits
 }
 
+/// Lake 4.37+ `cache_service <name> := CacheService.downloadService "<url>" "<url>"` (upstream
+/// Mathlib `b19a33db`), the `lakefile.lean` form of the passive `[[cache_service]]` the TOML reader
+/// accepts: it only declares a remote artifact service, never what `lake build` compiles. Such a
+/// block (with a `/-- -/` doc comment directly above it) is blanked, keeping line numbers, only in
+/// exactly that shape: a column-0 header outside comments and strings, plain string literals
+/// without escapes or braces, and no other line naming `CacheService` (so a lakefile cannot
+/// redefine the constructor). Anything else is left to the lexical gate, which refuses it.
+pub(super) fn blank_inert_cache_services(raw: &str) -> String {
+    if !raw.contains("cache_service") { return raw.to_string(); }
+    let (stripped, code_text) = (splitter::strip_lean_comments(raw), splitter::strip_string_literals(raw));
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let (plain, code): (Vec<&str>, Vec<&str>) = (stripped.split('\n').collect(), code_text.split('\n').collect());
+    if plain.len() != lines.len() || code.len() != lines.len() { return raw.to_string(); }
+    let lit = |s: &str| s.len() >= 2 && s.starts_with('"') && s.ends_with('"') && !s[1..s.len() - 1].contains(['"', '\\', '{', '}']);
+    let mut blank = vec![false; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        let Some(rest) = code[i].strip_prefix("cache_service ") else { i += 1; continue };
+        let Some((name, _)) = rest.split_once(":=") else { return raw.to_string() };
+        let name = name.trim();
+        let plain_name = name.strip_prefix('«').and_then(|n| n.strip_suffix('»')).unwrap_or(name);
+        if plain_name.is_empty() || !plain_name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) { return raw.to_string(); }
+        let mut end = i + 1;
+        while end < lines.len() && lines[end].starts_with([' ', '\t']) && !lines[end].trim().is_empty() { end += 1; }
+        // No comment on the block itself: its raw and comment-stripped lines agree.
+        if (i..end).any(|j| plain[j] != lines[j]) { return raw.to_string(); }
+        let rhs = (i..end).map(|j| if j == i { lines[j].split_once(":=").map_or("", |p| p.1) } else { lines[j] }).collect::<Vec<_>>().join(" ");
+        let toks: Vec<&str> = rhs.split_whitespace().collect();
+        if !(toks.len() == 3 && toks[0] == "CacheService.downloadService" && toks[1..].iter().all(|t| lit(t))) { return raw.to_string(); }
+        let mut start = i;
+        if i > 0 && lines[i - 1].trim_end().ends_with("-/") {
+            let Some(k) = (0..i).rev().find(|&k| lines[k].starts_with("/--")) else { return raw.to_string() };
+            let body = lines[k..i].join("\n");
+            if body.matches("/-").count() != 1 || body.matches("-/").count() != 1 { return raw.to_string(); }
+            start = k;
+        }
+        blank[start..end].iter_mut().for_each(|b| *b = true);
+        i = end;
+    }
+    if (0..lines.len()).any(|j| !blank[j] && code[j].contains("CacheService")) { return raw.to_string(); }
+    lines.iter().zip(&blank).map(|(l, &b)| if b { if l.ends_with('\r') { "\r" } else { "" } } else { l }).collect::<Vec<_>>().join("\n")
+}
+
 pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
     let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
     let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
+    let raw = blank_inert_cache_services(&raw);
     let raw = if is_root_pkg { blank_inert_root_commands(&raw, pkg_root, lean_path)? } else { raw };
     let (guarded, flat, multiline_lines) = match lakefile_lexical_guard(&raw, is_root_pkg) {
         Ok(g) => g,
@@ -8471,18 +8513,70 @@ pub(super) fn names_meet_import_heads(names: &[String], heads: &HashSet<String>)
     names.iter().any(|n| n.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?'))).any(|p| heads.contains(p)))
 }
 
-/// Adds the first name component of every module an `import` in `file` can name: comments are
-/// dropped and the 3 identifiers after each `import` token (`import all X`, `«X».Y`) all count.
-/// Returns false if `file` could not be read.
-pub(super) fn lean_import_heads(file: &Path, out: &mut HashSet<String>) -> bool {
-    if file.extension().is_none_or(|e| e != "lean") { return true; }
-    let Ok(src) = fs::read_to_string(file) else { return false };
-    let norm: String = splitter::strip_lean_comments(&src).chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '.') { c } else { ' ' }).collect();
-    let toks: Vec<&str> = norm.split_whitespace().collect();
-    for (i, _) in toks.iter().enumerate().filter(|(_, t)| **t == "import") {
-        out.extend(toks.iter().skip(i + 1).take(3).filter_map(|t| t.split('.').find(|h| !h.is_empty())).map(str::to_string));
+/// The modules the `import`s of some package sources name: exact module paths (`A/B/C`) from each
+/// parsed header and, for a source whose header does not parse, the legacy over-approximation (the
+/// first name component of the 3 identifiers after every `import` token). `read_all` is false if a
+/// directory or source could not be read.
+#[derive(Default)]
+pub(super) struct SourceImports {
+    rels: HashSet<String>,
+    heads: HashSet<String>,
+    read_all: bool,
+}
+
+impl SourceImports {
+    pub(super) fn of_packages<'a>(roots: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut out = SourceImports { read_all: true, ..Default::default() };
+        for root in roots {
+            let mut ok = true;
+            ok &= walk_lean_names(root, &mut |f, _| ok &= out.add_file(f));
+            out.read_all &= ok;
+        }
+        out
     }
-    true
+
+    fn add_file(&mut self, file: &Path) -> bool {
+        if file.extension().is_none_or(|e| e != "lean") { return true; }
+        let Ok(src) = fs::read_to_string(file) else { return false };
+        let header = parse_header_info(&src);
+        if header.header_error.is_none() {
+            self.rels.extend(header.imports.iter().map(|m| module_name_to_rel_slash(m)));
+            return true;
+        }
+        let norm: String = splitter::strip_lean_comments(&src).chars().map(|c| if c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '.') { c } else { ' ' }).collect();
+        let toks: Vec<&str> = norm.split_whitespace().collect();
+        for (i, _) in toks.iter().enumerate().filter(|(_, t)| **t == "import") {
+            self.heads.extend(toks.iter().skip(i + 1).take(3).filter_map(|t| t.split('.').find(|h| !h.is_empty())).map(str::to_string));
+        }
+        true
+    }
+
+    /// Whether a `.lean`/`.olean` under `dir`, a package whose configuration is unknown (so every
+    /// path suffix of a file may be its module name), can be a module these imports name. A file
+    /// that itself imports a module cannot be that module, since Lake refuses the import cycle:
+    /// verso's `Verso/Parser/Lean.lean` (#819) is never `Lean`. An unreadable `dir`, file or
+    /// `.olean` header counts as a hit.
+    pub(super) fn may_name_module_under(&self, dir: &Path) -> bool {
+        if !self.read_all { return true; }
+        let mut hit = false;
+        let read = walk_lean_names(dir, &mut |f, names| {
+            hit = hit || names_meet_import_heads(names, &self.heads) || (0..names.len()).any(|i| {
+                let rel = names[i..].join("/");
+                self.rels.contains(&rel) && !file_imports_rel(f, &rel)
+            });
+        });
+        hit || !read
+    }
+}
+
+/// Whether the `.lean` or `.olean` `file` imports the module at `rel` (false if unreadable).
+fn file_imports_rel(file: &Path, rel: &str) -> bool {
+    if file.extension().is_some_and(|e| e == "olean") {
+        return fs::read(file).ok().and_then(|b| parse_olean_binary_imports(&b))
+            .is_some_and(|(imps, _)| imps.iter().any(|i| module_name_to_rel_slash(&i.module) == rel));
+    }
+    fs::read_to_string(file).ok().map(|s| parse_header_info(&s))
+        .is_some_and(|h| h.header_error.is_none() && h.imports.iter().any(|m| module_name_to_rel_slash(m) == rel))
 }
 
 /// Lake loads every package of a workspace, so turbo-lean runs it only when
@@ -8626,12 +8720,9 @@ fn resolve_project_config_impl(
     // only if no `import` in any other package's sources can name one of its modules.
     let skipped_dep = !deferred.is_empty();
     if skipped_dep {
-        let (mut imported, mut read_all) = (HashSet::new(), true);
-        for p in std::iter::once(&root_pkg).chain(&dep_pkgs) { read_all &= walk_lean_names(&p.pkg_root, &mut |f, _| read_all &= lean_import_heads(f, &mut imported)); }
+        let imports = SourceImports::of_packages(std::iter::once(&root_pkg).chain(&dep_pkgs).map(|p| p.pkg_root.as_path()));
         for (dir, e) in deferred {
-            let mut hit = !read_all;
-            hit |= !walk_lean_names(&dir, &mut |_, names| hit |= names_meet_import_heads(names, &imported));
-            if hit { return Err(e.context(format!("Dependency `{}` may be imported by the workspace", dir.display()))); }
+            if imports.may_name_module_under(&dir) { return Err(e.context(format!("Dependency `{}` may be imported by the workspace", dir.display()))); }
         }
     }
     if is_untrusted {
