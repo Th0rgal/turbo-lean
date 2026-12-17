@@ -3718,7 +3718,7 @@ pub fn try_local_zygote_eval_with_args(
                 return Err(extract_http_error_detail(e));
             }
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                terminate_and_remove_daemon_state_file(Some(&store.root), &state_file);
+                retire_dead_daemon_record(&store.root, &state_file);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)

@@ -705,6 +705,19 @@ pub fn serve_cas_http_with_auth(
             let _ = libc::syscall(libc::SYS_close_range, 3usize, !0u32 as usize, 0usize);
         }
     }
+    // One daemon per discovery record: a second one exits before touching the leader's socket
+    // or records, and the spawning client adopts the leader.
+    let mut leadership = if is_daemon {
+        match crate::zygote::claim_daemon_leadership() {
+            Some(guard) => guard,
+            None => {
+                eprintln!("turbo-lean: another daemon already serves this store; exiting");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let startup_lifecycle = crate::zygote::lifecycle_lock(false)?;
     crate::zygote::ensure_staging_namespace_dir(true)?;
     let listener = TcpListener::bind(listen_addr)
@@ -876,7 +889,6 @@ pub fn serve_cas_http_with_auth(
                     if let Some(path) = &socket_path {
                         let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root_buf.as_deref(), path);
                     }
-                    let lifecycle = crate::zygote::lifecycle_exclusive_lock()?;
                     for key in ["TURBO_LEAN_DAEMON_STATE_FILE", "TURBO_LEAN_DAEMON_PARENT_STATE_FILE"] {
                         if let Some(path) = std::env::var_os(key) {
                             let _ = crate::zygote::unlink_daemon_state_file_nofollow(store_root_buf.as_deref(), Path::new(&path));
@@ -885,6 +897,11 @@ pub fn serve_cas_http_with_auth(
                     if let Some(root) = &store_root_buf {
                         let _ = crate::zygote::unlink_daemon_state_file_nofollow(Some(root.as_path()), &root.join("zygote_daemon.json"));
                     }
+                    // Withdrawn and no longer serving: a successor may lead (and publish its own
+                    // records, which this shutdown must not unlink) from here on. Released before
+                    // the exclusive lifecycle lock, which a client waiting on leadership shares.
+                    drop(leadership.take());
+                    let lifecycle = crate::zygote::lifecycle_exclusive_lock()?;
                     drop(state);
                     crate::zygote::shutdown_local_daemon(&lifecycle);
                     break;

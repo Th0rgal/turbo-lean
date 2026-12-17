@@ -2111,6 +2111,226 @@ use super::*;
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn daemon_lock_test_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "turbo_daemon_{tag}_{}_{}",
+            std::process::id(),
+            next_tmp_id()
+        ));
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    /// D6/D8: one leader per store record. A second daemon on the same home cannot take the
+    /// leader lock while the first holds it (and refuses to start), probes see the live leader,
+    /// and leadership passes on only once the first releases it.
+    #[test]
+    fn test_daemon_leader_lock_admits_exactly_one_daemon_per_store() {
+        let home = daemon_lock_test_home("leader");
+        let state = home.join("staging/zygote_daemon_cas_0123456789ab/zygote_daemon.json");
+        let zero = std::time::Duration::ZERO;
+        let first = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        assert!(!first.held(), "no daemon yet");
+        let leader = first.acquire(zero).unwrap().expect("first daemon leads");
+        assert!(first.held());
+        let second = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        assert!(second.held(), "a second attempt sees the live leader");
+        assert!(second.acquire(std::time::Duration::from_millis(50)).unwrap().is_none());
+        // The serving daemon's entry point: refuse (exit) while the leader lives.
+        let claim = |patience| claim_daemon_leadership_for(Some(&home), Some(&state), patience);
+        assert!(claim(zero).is_none(), "second daemon must refuse to start");
+        // A foreground `serve` (no record) is not a shared daemon and is never refused.
+        assert!(matches!(claim_daemon_leadership_for(Some(&home), None, zero), Some(None)));
+        // Another staging namespace is another record with its own leader.
+        let other = home.join("other/zygote_daemon_cas_0123456789ab/zygote_daemon.json");
+        assert!(DaemonLeaderLock::for_record(&home, &other).unwrap().acquire(zero).unwrap().is_some());
+        drop(leader);
+        assert!(!first.held(), "leadership ends with the leader");
+        let successor = claim(zero).expect("successor may lead").expect("lock taken");
+        assert!(second.held());
+        drop(successor);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// D6: a socket read timeout (EAGAIN) while the leader lock is held is a busy daemon, not a
+    /// dead one: no recovery, no respawn, and the error says the daemon is still working.
+    #[test]
+    fn test_daemon_timeout_with_live_leader_is_busy_not_dead() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = released.recv(); // Accept, then never answer while the client waits.
+        });
+        let url = format!("http://{addr}");
+        let send = |url: &str, token: &str| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("{url}/mcp"),
+                "application/json",
+                b"{}",
+                Some(200),
+                Some(token),
+                || {},
+            )
+        };
+        let err = send(&url, "tok").unwrap_err();
+        let eagain = err.chain().any(|c| {
+            c.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        });
+        assert!(eagain, "expected EAGAIN: {err:#}");
+        assert!(!is_expired_daemon_transport_error(&err));
+        assert_eq!(classify_daemon_transport_error(&err, true), DaemonFault::Busy);
+        assert_eq!(classify_daemon_transport_error(&err, false), DaemonFault::Other);
+        let timed_out = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert_eq!(classify_daemon_transport_error(&timed_out, true), DaemonFault::Busy);
+        // The recovery loop never replaces a busy leader.
+        let recovered = std::cell::Cell::new(0);
+        let result = request_with_daemon_recovery(
+            (url.clone(), "tok".into()),
+            |_, _| Err(anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EAGAIN))),
+            || true,
+            |_| {
+                recovered.set(recovered.get() + 1);
+                anyhow::bail!("must not recover a busy daemon")
+            },
+        );
+        let err = result.unwrap_err();
+        assert_eq!(recovered.get(), 0);
+        assert!(format!("{err:#}").contains("still working"), "{err:#}");
+        // A long request gets a long read timeout: a tool `timeout_ms` only lengthens it.
+        let floor = daemon_read_timeout_ms(None);
+        assert!(daemon_read_timeout_ms(Some(1)) == floor && floor >= 60_000);
+        assert_eq!(daemon_read_timeout_ms(Some(floor)), floor + 60_000);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        // A refused connection is a dead daemon only without a leader.
+        let refused = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(classify_daemon_transport_error(&refused, false), DaemonFault::Dead);
+        assert_eq!(classify_daemon_transport_error(&refused, true), DaemonFault::StaleRoute);
+    }
+
+    /// Serve `replies` `/mcp` requests, answering 200 only to `X-Turbo-Token: good`, 404
+    /// `not_found` (the reply a client of another daemon generation gets, D8) otherwise.
+    fn spawn_token_routed_daemon(replies: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut tokens = Vec::new();
+            for _ in 0..replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut len, mut token, mut line) = (0usize, String::new(), String::new());
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap_or((&line, ""));
+                    if key.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    } else if key.eq_ignore_ascii_case("x-turbo-token") {
+                        token = value.trim().to_string();
+                    }
+                }
+                std::io::Read::read_exact(&mut reader, &mut vec![0; len]).unwrap();
+                let (status, body) = if token == "good" {
+                    ("200 OK", "{\"ok\":true}")
+                } else {
+                    ("404 Not Found", "{\"error\":\"not_found\"}")
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                tokens.push(token);
+            }
+            tokens
+        });
+        (url, server)
+    }
+
+    fn write_daemon_record(state: &Path, url: &str, token: &str) {
+        let info = LocalZygoteDaemonInfo {
+            addr: url.trim_start_matches("http://").to_string(),
+            pid: std::process::id(),
+            exe_mtime_sec: 0,
+            exe_mtime_nsec: 0,
+            auth_token: token.to_string(),
+            policy: daemon_policy(),
+            build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        };
+        fs::write(state, serde_json::to_vec(&info).unwrap()).unwrap();
+    }
+
+    /// D8: a `/mcp` 404 (stale token/port of another daemon generation) re-reads the record
+    /// and retries once against the current leader instead of failing; a persistent 404 is
+    /// retried exactly once.
+    #[test]
+    fn test_mcp_404_rereads_daemon_record_and_retries_once() {
+        let home = daemon_lock_test_home("reroute");
+        let state = home.join("zygote_daemon.json");
+        let send = |url: &str, token: &str| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("{url}/mcp"),
+                "application/json",
+                b"{\"request\":{}}",
+                Some(5000),
+                Some(token),
+                || {},
+            )
+        };
+        let reread = |fault| -> Result<(String, String)> {
+            assert_eq!(fault, DaemonFault::StaleRoute);
+            check_existing_daemon_state_anchored(Some(&home), &state, 0, 0, false)
+                .context("record")
+        };
+        let (url, server) = spawn_token_routed_daemon(3);
+        let err = send(&url, "stale").unwrap_err();
+        assert_eq!(classify_daemon_transport_error(&err, true), DaemonFault::StaleRoute);
+        assert_eq!(classify_daemon_transport_error(&err, false), DaemonFault::StaleRoute);
+        // The leader re-published its record (current token) since this client read it.
+        write_daemon_record(&state, &url, "good");
+        let recoveries = std::cell::Cell::new(0);
+        let bytes = request_with_daemon_recovery(
+            (url.clone(), "stale".into()),
+            send,
+            || true,
+            |fault| {
+                recoveries.set(recoveries.get() + 1);
+                reread(fault)
+            },
+        )
+        .expect("retry against the current leader succeeds");
+        assert_eq!(bytes, b"{\"ok\":true}");
+        assert_eq!(recoveries.get(), 1);
+        assert_eq!(server.join().unwrap(), ["stale", "stale", "good"]);
+        // A record that still names a rejected token: one retry, then the 404 is final.
+        let (url, server) = spawn_token_routed_daemon(2);
+        write_daemon_record(&state, &url, "still-stale");
+        recoveries.set(0);
+        let err = request_with_daemon_recovery(
+            (url.clone(), "stale".into()),
+            send,
+            || true,
+            |fault| {
+                recoveries.set(recoveries.get() + 1);
+                reread(fault)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(recoveries.get(), 1);
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        assert_eq!(server.join().unwrap(), ["stale", "still-stale"]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn test_daemon_stop_recognizes_the_serve_subcommand_only() {
         for args in [

@@ -1472,6 +1472,136 @@ pub(crate) fn has_active_local_zygote_daemon(store: &TurboStore) -> bool {
         .is_some()
 }
 
+/// The leadership of one daemon discovery record (`state_file`): the serving daemon holds
+/// `LOCK_EX` on `<store>/locks/<namespace>-<record digest>.leader.lock` for its whole life, so a
+/// second daemon for the same store and record refuses to start and no client replaces a live
+/// one (D6/D8). The inode lives under the store, never in staging, which cleanup may delete.
+pub(crate) struct DaemonLeaderLock {
+    store_root: PathBuf,
+    leaf: String,
+}
+
+impl DaemonLeaderLock {
+    pub(crate) fn for_record(store_root: &Path, state_file: &Path) -> Option<Self> {
+        let namespace = state_file.parent()?.file_name()?.to_str()?;
+        let digest = blake3::hash(state_file.as_os_str().as_encoded_bytes()).to_hex();
+        let namespace = namespace.strip_prefix("zygote_daemon_cas_").unwrap_or(namespace);
+        let leaf = format!("zygote_daemon_{namespace}-{}.leader.lock", &digest[..12]);
+        crate::db::c_store_leaf(&leaf).ok()?;
+        // Client and daemon run in different directories: name the store absolutely.
+        let store_root = std::path::absolute(store_root).ok()?;
+        Some(Self { store_root, leaf })
+    }
+
+    fn flock(file: &fs::File, op: libc::c_int) -> std::io::Result<bool> {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            if unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) } == 0 {
+                return Ok(true);
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => return Ok(false),
+                _ => return Err(error),
+            }
+        }
+    }
+
+    /// Take leadership for the caller's lifetime. Clients only probe with a momentary shared
+    /// lock, so a free lock is retried for `patience`; `Ok(None)` means a live leader holds it.
+    pub(crate) fn acquire(
+        &self,
+        patience: std::time::Duration,
+    ) -> std::io::Result<Option<crate::shm_cache::FlockGuard>> {
+        let file = crate::db::open_store_lock_file(&self.store_root, &self.leaf, true)?;
+        let deadline = std::time::Instant::now() + patience;
+        loop {
+            if Self::flock(&file, libc::LOCK_EX)? {
+                return Ok(Some(crate::shm_cache::FlockGuard(file)));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Whether a live daemon (possibly this process) holds leadership. Never blocks and never
+    /// creates the lock file; an unreadable lock reports no leader, the pre-lock behavior.
+    pub(crate) fn held(&self) -> bool {
+        let Ok(file) = crate::db::open_store_lock_file(&self.store_root, &self.leaf, false) else {
+            return false;
+        };
+        // The probe's shared lock is released when `file` drops.
+        matches!(Self::flock(&file, libc::LOCK_SH), Ok(false))
+    }
+}
+
+/// The serving daemon's half of [`DaemonLeaderLock`]: `None` when another live daemon already
+/// leads this record (the caller must exit without touching its socket or records),
+/// `Some(None)` when no record applies (a foreground `serve`) or the lock cannot be opened.
+pub(crate) fn claim_daemon_leadership() -> Option<Option<crate::shm_cache::FlockGuard>> {
+    let var = |key| std::env::var_os(key).filter(|s| !s.is_empty()).map(PathBuf::from);
+    claim_daemon_leadership_for(
+        var("TURBO_LEAN_HOME").as_deref(),
+        var("TURBO_LEAN_DAEMON_STATE_FILE").as_deref(),
+        std::time::Duration::from_secs(2),
+    )
+}
+
+pub(super) fn claim_daemon_leadership_for(
+    home: Option<&Path>,
+    state_file: Option<&Path>,
+    patience: std::time::Duration,
+) -> Option<Option<crate::shm_cache::FlockGuard>> {
+    let Some(lock) = home.zip(state_file).and_then(|(h, s)| DaemonLeaderLock::for_record(h, s))
+    else {
+        return Some(None);
+    };
+    match lock.acquire(patience) {
+        Ok(Some(guard)) => Some(Some(guard)),
+        Ok(None) => None,
+        Err(_) => Some(None),
+    }
+}
+
+/// Wait for a live leader's discovery record instead of replacing the leader: `None` once the
+/// leader is gone or `TURBO_LEAN_DAEMON_ADOPT_WAIT_MS` (default 15 s) passes without a record.
+fn await_leader_record(
+    leader: &DaemonLeaderLock,
+    read_record: impl Fn() -> Option<(String, String)>,
+) -> Option<(String, String)> {
+    let wait = env_ms("TURBO_LEAN_DAEMON_ADOPT_WAIT_MS").unwrap_or(15_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait);
+    loop {
+        if let Some(hit) = read_record() {
+            return Some(hit);
+        }
+        if !leader.held() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn env_ms(key: &str) -> Option<u64> {
+    std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// Remove a dead daemon's record (and socket) so the next spawn starts clean. Under the spawn
+/// lock, and only while no leader holds the record: a live leader is never signalled.
+pub(super) fn retire_dead_daemon_record(store_root: &Path, state_file: &Path) {
+    let Some(dir) = state_file.parent() else { return };
+    crate::shm_cache::with_shm_flock(&dir.join("zygote_daemon.lock"), false, || {
+        if DaemonLeaderLock::for_record(store_root, state_file).is_some_and(|l| l.held()) {
+            return;
+        }
+        terminate_and_remove_daemon_state_file(Some(store_root), state_file);
+        let _ = unlink_daemon_socket_nofollow(Some(store_root), &dir.join("daemon.sock"));
+    });
+}
+
 pub(crate) fn ensure_local_zygote_daemon_with_token(
     store: &TurboStore,
     env_vars: &std::collections::HashMap<String, String>,
@@ -1480,6 +1610,16 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
     let _lifecycle = lifecycle_lock(false).ok()?;
     let (current_exe, exe_mtime_sec, exe_mtime_nsec, daemon_cache_dir, state_file) =
         current_exe_daemon_paths(store)?;
+    let leader = DaemonLeaderLock::for_record(&store.root, &state_file);
+    let read_record = || {
+        check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, false)
+    };
+    // A live leader without a readable record is starting or publishing: adopt it, never replace it.
+    let adopt_live_leader = || {
+        let leader = leader.as_ref().filter(|l| l.held())?;
+        await_leader_record(leader, read_record)
+    };
+    let leader_held = || leader.as_ref().is_some_and(DaemonLeaderLock::held);
 
     if let Some(hit) = check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, true)
         .or_else(|| {
@@ -1496,6 +1636,14 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
         check_store_daemon_json_ok(&store.root).ok()?;
         if let Some(hit) = check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, true) {
             return Some(hit);
+        }
+        if leader_held() {
+            if let Some(hit) = adopt_live_leader() {
+                return Some(hit);
+            }
+            if leader_held() {
+                return None; // Never replace a live leader, even a silent one.
+            }
         }
         let port = TcpListener::bind("127.0.0.1:0")
             .ok()?
@@ -1522,7 +1670,8 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
             .env_remove("TURBO_LEAN_PROJECT_DIR")
             .env_remove("TURBO_LEAN_CALLER_CWD")
             .env_remove("TURBO_LEAN_TIMEOUT_MS");
-        cmd.env("TURBO_LEAN_HOME", &store.root)
+        // The daemon runs in `daemon_cache_dir`: a relative home would name another store.
+        cmd.env("TURBO_LEAN_HOME", std::path::absolute(&store.root).unwrap_or_else(|_| store.root.clone()))
             .env("TURBO_LEAN_DAEMON", "1")
             .env("TURBO_LEAN_DAEMON_TOKEN", &auth_token)
             .stdin(std::process::Stdio::null())
@@ -1566,7 +1715,8 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
         if !connected {
             let _ = child.kill();
             let _ = child.wait();
-            return None;
+            // The child refuses to start while another daemon leads this record: use that one.
+            return adopt_live_leader();
         }
         let info = LocalZygoteDaemonInfo {
             addr: addr.clone(),
@@ -1684,7 +1834,7 @@ pub(crate) fn forward_mcp_request(
         .join("daemon.sock");
     let existing = check_existing_daemon_state_anchored(Some(&cache_root), &state_file, sec, nsec, false)
         .filter(|_| socket_path.exists());
-    let (mut url, mut token, just_spawned) = match existing {
+    let (url, token, just_spawned) = match existing {
         Some((u, t)) => (u, t, false),
         None => {
             let store = open_store_with_retry(cache_dir)?;
@@ -1720,62 +1870,125 @@ pub(crate) fn forward_mcp_request(
         .get("timeout_ms")
         .and_then(|v| v.as_u64())
         .or_else(invocation_timeout_ms);
-    let started = std::time::Instant::now();
-    let mut respawns = 0u8;
-    let bytes = loop {
-        match http_request_with_timeout_and_token(
-            "POST",
-            &format!("{url}/mcp"),
-            "application/json",
-            &body,
-            timeout,
-            Some(&token),
-            || {},
-        ) {
-            Ok(bytes) => break bytes,
-            Err(error)
-                if started.elapsed() < std::time::Duration::from_secs(10)
-                    && (is_expired_daemon_transport_error(&error)
-                        || error.to_string().contains("(401)")
-                        || error.to_string().contains("(404)")) =>
-            {
-                let err_msg = error.to_string();
-                let auth_mismatch = err_msg.contains("(401)");
-                if respawns < 2 {
-                    // Check whether another client already respawned a healthy daemon with a new token.
-                    let refreshed = check_existing_daemon_state_anchored(Some(&cache_root), &state_file, sec, nsec, false)
-                        .filter(|(u, t)| socket_path.exists() && (u != &url || t != &token));
-                    if let Some((new_u, new_t)) = refreshed {
-                        url = new_u;
-                        token = new_t;
-                        let _ = wait_for_mcp_transport(&url, &token, &socket_path);
-                        respawns += 1;
-                        continue;
-                    }
-                    if auth_mismatch || is_expired_daemon_transport_error(&error) {
-                        terminate_and_remove_daemon_state_file(Some(&cache_root), &state_file);
-                        let _ = unlink_daemon_socket_nofollow(Some(&cache_root), &socket_path);
-                    }
-                    if let Ok(store) = open_store_with_retry(cache_dir) {
-                        let mut env = std::collections::HashMap::new();
-                        env.insert("TURBO_LEAN_REQUIRE_UNIX_DAEMON".into(), "1".into());
-                        if let Some((new_u, new_t)) =
-                            ensure_local_zygote_daemon_with_token(&store, &env)
-                        {
-                            url = new_u;
-                            token = new_t;
-                            let _ = wait_for_mcp_transport(&url, &token, &socket_path);
-                            respawns += 1;
-                            continue;
-                        }
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10))
+    let read_timeout = Some(daemon_read_timeout_ms(timeout));
+    let leader = DaemonLeaderLock::for_record(&cache_root, &state_file);
+    let bytes = request_with_daemon_recovery(
+        (url, token),
+        |url, token| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("{url}/mcp"),
+                "application/json",
+                &body,
+                read_timeout,
+                Some(token),
+                || {},
+            )
+        },
+        || leader.as_ref().is_some_and(DaemonLeaderLock::held),
+        |fault| {
+            if fault == DaemonFault::Dead {
+                retire_dead_daemon_record(&cache_root, &state_file);
             }
-            Err(error) => return Err(error),
-        }
-    };
+            let store = open_store_with_retry(cache_dir)?;
+            let mut env = std::collections::HashMap::new();
+            env.insert("TURBO_LEAN_REQUIRE_UNIX_DAEMON".into(), "1".into());
+            let (url, token) = ensure_local_zygote_daemon_with_token(&store, &env)
+                .context("Shared daemon recovery failed")?;
+            wait_for_mcp_transport(&url, &token, &socket_path)?;
+            Ok((url, token))
+        },
+    )?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Client read timeout for a forwarded `/mcp` request. A tool's `timeout_ms` may bound one
+/// theorem of a request that runs for hours (`pool.attach`), and the daemon enforces it itself,
+/// so it only lengthens `TURBO_LEAN_DAEMON_READ_TIMEOUT_MS` (default 6 h); a socket-level EAGAIN
+/// before then would abandon a request the daemon is still working on (D6).
+pub(crate) fn daemon_read_timeout_ms(request_timeout_ms: Option<u64>) -> u64 {
+    let floor = env_ms("TURBO_LEAN_DAEMON_READ_TIMEOUT_MS")
+        .filter(|ms| *ms > 0)
+        .unwrap_or(6 * 3600 * 1000);
+    request_timeout_ms.map_or(floor, |ms| floor.max(ms.saturating_add(60_000)))
+}
+
+/// What a failed daemon request says about the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonFault {
+    /// Timed out (EAGAIN/EWOULDBLOCK) while the leader lock is held: alive and still working.
+    Busy,
+    /// The request reached a route or token of another daemon generation (404/401), or the
+    /// connection failed while a live leader holds the lock: re-read the record and retry.
+    StaleRoute,
+    /// The connection failed and no leader holds the lock: the daemon is gone.
+    Dead,
+    /// Any other answer, final.
+    Other,
+}
+
+/// The HTTP status of a `... failed (<status>): ...` error from either daemon transport.
+fn daemon_http_status(err: &anyhow::Error) -> Option<u16> {
+    let s = err.to_string();
+    let (_, rest) = s.split_once("failed (")?;
+    let head = rest.split(')').next()?;
+    head.split_whitespace().find_map(|t| (t.len() == 3).then(|| t.parse().ok()).flatten())
+}
+
+pub(crate) fn classify_daemon_transport_error(err: &anyhow::Error, leader_held: bool) -> DaemonFault {
+    let timed_out = err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        })
+    });
+    if timed_out {
+        // Without a leader the timeout stays final, exactly as before: never a respawn reason.
+        return if leader_held { DaemonFault::Busy } else { DaemonFault::Other };
+    }
+    if matches!(daemon_http_status(err), Some(401 | 404)) {
+        return DaemonFault::StaleRoute;
+    }
+    if is_expired_daemon_transport_error(err) {
+        return if leader_held { DaemonFault::StaleRoute } else { DaemonFault::Dead };
+    }
+    DaemonFault::Other
+}
+
+/// Send to the current daemon; on a stale route re-read the record (`recover`) and retry once
+/// against the current leader, on a dead daemon recover at most twice within 10 s. A busy or
+/// otherwise failing daemon is never replaced.
+pub(crate) fn request_with_daemon_recovery(
+    mut target: (String, String),
+    send: impl Fn(&str, &str) -> Result<Vec<u8>>,
+    leader_held: impl Fn() -> bool,
+    mut recover: impl FnMut(DaemonFault) -> Result<(String, String)>,
+) -> Result<Vec<u8>> {
+    let started = std::time::Instant::now();
+    let (mut rerouted, mut respawns) = (false, 0u8);
+    loop {
+        let error = match send(&target.0, &target.1) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => error,
+        };
+        let fault = classify_daemon_transport_error(&error, leader_held());
+        let retry = match fault {
+            DaemonFault::StaleRoute => !std::mem::replace(&mut rerouted, true),
+            DaemonFault::Dead => {
+                respawns += 1;
+                respawns <= 2 && started.elapsed() < std::time::Duration::from_secs(10)
+            }
+            DaemonFault::Busy | DaemonFault::Other => false,
+        };
+        if !retry {
+            return Err(match fault {
+                DaemonFault::Busy => error.context(
+                    "Shared daemon is alive (leader lock held) and still working; not replacing it",
+                ),
+                _ => error,
+            });
+        }
+        target = recover(fault).with_context(|| format!("after: {error:#}"))?;
+    }
 }
 
 pub fn ensure_local_zygote_daemon(
@@ -1957,8 +2170,9 @@ pub fn try_local_zygote_check_shard_detailed(
         || {},
     ) {
         Err(e) if is_expired_daemon_transport_error(&e) => {
+            // A connection failure is not proof of death: a live leader is never signalled.
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                terminate_and_remove_daemon_state_file(Some(&store.root), &state_file);
+                retire_dead_daemon_record(&store.root, &state_file);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)
