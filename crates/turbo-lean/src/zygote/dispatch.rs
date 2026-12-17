@@ -4468,6 +4468,7 @@ fn build_synthetic_project_config(
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
         output_ownership_known: false,
+        output_dirs_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,

@@ -2427,7 +2427,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
     }
     let computed = (|| -> Option<bool> {
         let mut allowed_gitlinks: Vec<PathBuf> = Vec::new();
-        if crate::trusted_tools::reject_gitlinks_filtered(
+        if crate::trusted_tools::reject_gitlinks_readonly(
             &canon,
             &[expected],
             Path::new("."),
@@ -2445,7 +2445,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
         }
         allowed_gitlinks.sort();
         allowed_gitlinks.dedup();
-        let mut rev_cmd = crate::trusted_tools::git(&canon).ok()?;
+        let mut rev_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let rev_out = rev_cmd
             .args([
                 "--no-optional-locks",
@@ -2463,7 +2463,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
         if !head_rev.trim().eq_ignore_ascii_case(expected) {
             return Some(false);
         }
-        let mut st_cmd = crate::trusted_tools::git(&canon).ok()?;
+        let mut st_cmd = crate::trusted_tools::git_readonly_checkout(&canon).ok()?;
         let st_out = st_cmd
             .args([
                 "--no-optional-locks",
@@ -10197,6 +10197,7 @@ mod tests {
             config_digest: "cfg_digest_test".to_string(),
             pre_recipe_config_digest: "cfg_digest_test".to_string(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,

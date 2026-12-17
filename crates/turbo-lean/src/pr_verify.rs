@@ -346,7 +346,7 @@ fn git_head_tree_cache_paths(
     if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
         h.update(b":wscfg:");
         h.update(cfg.canonical_config_digest.as_bytes());
-    } else if let Ok(pkg) = crate::module_builder::resolve_package_config(canon_dir, false) {
+    } else if let Ok(pkg) = crate::module_builder::resolve_package_config(canon_dir, true) {
         if !pkg.config_digest.is_empty() {
             h.update(b":cfg:");
             h.update(pkg.config_digest.as_bytes());
@@ -4508,6 +4508,7 @@ fn resolve_untrusted_pr_project_config(
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
         output_ownership_known: false,
+        output_dirs_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -26420,6 +26421,7 @@ end ParityNs
             config_digest: "folded_post_recipe_digest".to_string(),
             pre_recipe_config_digest: "pre_recipe_digest".to_string(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,

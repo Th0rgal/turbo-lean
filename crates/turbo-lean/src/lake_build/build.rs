@@ -445,6 +445,14 @@ fn visit_workspace_outputs(
                 }), "invalid or changed Lake output ownership manifest");
             containers.insert(project.join(dir));
             for entry in entries {
+                // Lake accepts a manifest entry it has not cloned yet (#819). It owns nothing while
+                // missing, and a path inside a package container is never a root output either.
+                if !present(&entry.dir)? {
+                    let missing = resolve(&entry.dir)?;
+                    anyhow::ensure!(containers.iter().any(|c| resolve(c).is_ok_and(|c| missing.starts_with(&c) && missing != c)),
+                        "cannot resolve Lake output ownership for unmaterialized package {}", entry.dir.display());
+                    continue;
+                }
                 let root = entry.dir.canonicalize()?;
                 anyhow::ensure!(packages.insert(root.clone())
                     && package_config_path(&root, entry.config_file.as_deref())?.is_some(), unknown(&root));
@@ -490,8 +498,10 @@ fn visit_workspace_outputs(
         for pkg in all().filter(|p| p.pkg_root.starts_with(project)) {
             let root = pkg.pkg_root.as_path();
             check_metadata(root, true)?;
-            // Without a complete static reading, outputs could land anywhere.
-            anyhow::ensure!(pkg.output_ownership_known, unknown(root));
+            // Without a complete static reading, outputs could land anywhere. A dependency only needs
+            // its output directories read like Lake (a recipe body it could not read sets none of
+            // them); `check_dir` below still confines its build root to the package (R-04, #819).
+            anyhow::ensure!(pkg.output_ownership_known || (root != project && pkg.output_dirs_known), unknown(root));
             let build = pkg.build_root();
             for dir in [root.join(".lake/build"), build.clone()] {
                 check_dir(root, &dir)?;

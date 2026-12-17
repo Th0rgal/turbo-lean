@@ -647,7 +647,8 @@ fn merge_monotonic_filter_keys(gitdir: &Path, new_keys: &[String]) -> Vec<String
 }
 
 /// The trusted Git binary, outside `repo` and allowed to run on it (`lazy_fetch_gate`).
-fn git_program_for(repo: &Path) -> Result<PathBuf> {
+/// The trusted Git program and its version, before the lazy-fetch gate.
+fn trusted_git_program(repo: &Path) -> Result<(PathBuf, (u32, u32))> {
     static GIT: OnceLock<std::result::Result<(PathBuf, (u32, u32)), String>> = OnceLock::new();
     let (program, version) = GIT
         .get_or_init(|| {
@@ -659,8 +660,12 @@ fn git_program_for(repo: &Path) -> Result<PathBuf> {
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("Trusted Git unavailable: {e}"))?;
-    let program = outside_checkout(program, repo)?;
-    if let Err(err) = lazy_fetch_gate(&program, *version, repo) {
+    Ok((outside_checkout(program, repo)?, *version))
+}
+
+fn git_program_for(repo: &Path) -> Result<PathBuf> {
+    let (program, version) = trusted_git_program(repo)?;
+    if let Err(err) = lazy_fetch_gate(&program, version, repo) {
         warn_git_unavailable_once(repo, &format!("{err:#}"));
         anyhow::bail!("Trusted Git unavailable: {err:#}");
     }
@@ -677,17 +682,15 @@ pub(crate) fn git_with(project: &Path, repos: &[&Path]) -> Result<GitCommand> {
     git(project)
 }
 
-pub(crate) fn git(project: &Path) -> Result<GitCommand> {
-    let program = git_program_for(project)?;
-    let home = PrivateHome::new()?;
-    let sys_path = trusted_sys_path();
-    let prepare = |extra: &[String]| {
-        let mut command = Command::new(&program);
+/// `program` with the isolation every trusted Git run gets (`extra`: repository filter keys to
+/// neutralize).
+fn isolated_git_command(program: &Path, home: &Path, extra: &[String]) -> Command {
+        let mut command = Command::new(program);
         command
             .env_clear()
-            .env("PATH", &sys_path)
-            .env("HOME", &home.0)
-            .env("XDG_CONFIG_HOME", &home.0)
+            .env("PATH", trusted_sys_path())
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
@@ -713,7 +716,12 @@ pub(crate) fn git(project: &Path) -> Result<GitCommand> {
             .join(" ");
         command.env("GIT_CONFIG_PARAMETERS", config);
         command
-    };
+}
+
+pub(crate) fn git(project: &Path) -> Result<GitCommand> {
+    let program = git_program_for(project)?;
+    let home = PrivateHome::new()?;
+    let prepare = |extra: &[String]| isolated_git_command(&program, &home.0, extra);
 
     let epoch_before = FOREIGN_EXEC_EPOCH.load(Ordering::SeqCst);
     let git_dirs = resolve_git_dirs_no_exec(project);
@@ -847,9 +855,82 @@ pub(crate) fn reject_gitlinks(repo: &Path, revs: &[&str], pathspec: &Path) -> Re
     reject_gitlinks_filtered(repo, revs, pathspec, |_| true)
 }
 
+/// Git for read-only queries (`rev-parse HEAD`, `status`, `ls-files`, `ls-tree <oid>`) on the
+/// checkout at `repo`, such as a manifest-pinned Lake dependency. Git >= 2.46, or a provable full
+/// clone: `git(repo)`. Git 2.39..2.45 on a partial clone (Lake 4.36 clones every dependency with
+/// `--filter=tree:0`, #819): `shadow_checkout_git`.
+pub(crate) fn git_readonly_checkout(repo: &Path) -> Result<GitCommand> {
+    let (program, version) = trusted_git_program(repo)?;
+    if version >= MIN_GIT || no_lazy_fetch_source(repo).is_ok() {
+        return git(repo);
+    }
+    shadow_checkout_git(&program, repo)
+}
+
+/// Run `program` (Git without `GIT_NO_LAZY_FETCH`) on `repo` through a private shadow repository
+/// that Git can never lazily fetch into: `GIT_DIR` is a fresh 0700 directory whose `config` names
+/// no remote, promisor or `partialclone` extension (so a missing object is a hard error, never a
+/// fetch), whose `HEAD` is `repo`'s detached commit id, and whose only object store is `repo`'s,
+/// read as an alternate. `GIT_WORK_TREE` is `repo` and `GIT_INDEX_FILE` its index. `repo`'s own
+/// config (transports, `uploadpack`, helpers, filters, hooks, includes) is never read. A symbolic
+/// or malformed `HEAD`, a gitfile-less layout, an unknown object format or a symlinked store
+/// fails closed; refs are absent, so only object ids resolve.
+fn shadow_checkout_git(program: &Path, repo: &Path) -> Result<GitCommand> {
+    let repo = repo.canonicalize()?;
+    anyhow::ensure!(fs::symlink_metadata(repo.join(".git")).is_ok(), "{} is not a checkout root", repo.display());
+    let dirs = resolve_git_dirs_no_exec(&repo).context("malformed `.git`")?;
+    let head = fs::read_to_string(dirs.gitdir.join("HEAD"))?;
+    let head = head.trim_end();
+    anyhow::ensure!(matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()), "HEAD is not a detached commit id");
+    let objects = dirs.commondir.join("objects");
+    anyhow::ensure!(fs::symlink_metadata(&objects).is_ok_and(|m| m.is_dir()), "no plain object store");
+    let objects = objects.canonicalize()?;
+    let objects_str = objects.to_str().filter(|s| !s.contains(['\n', '\r'])).context("object store path")?;
+    let config = fs::read_to_string(dirs.commondir.join("config")).unwrap_or_default().to_ascii_lowercase();
+    let mut format = "sha1";
+    for line in config.lines().map(|l| l.split(['#', ';']).next().unwrap_or_default()).filter(|l| l.contains("objectformat")) {
+        let value = line.split_once('=').map(|(_, v)| v.trim()).context("objectformat without a value")?;
+        anyhow::ensure!(matches!(value, "sha1" | "sha256"), "unknown objectformat `{value}`");
+        format = if value == "sha256" { "sha256" } else { "sha1" };
+    }
+    anyhow::ensure!((head.len() == 64) == (format == "sha256"), "HEAD does not match objectformat {format}");
+    let home = PrivateHome::new()?;
+    let shadow = home.0.join("shadow.git");
+    fs::create_dir_all(shadow.join("refs"))?;
+    fs::create_dir_all(shadow.join("objects/info"))?;
+    fs::write(shadow.join("HEAD"), format!("{head}\n"))?;
+    let ext = if format == "sha256" { "\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n" } else { "\trepositoryformatversion = 0\n" };
+    fs::write(shadow.join("config"), format!("[core]\n\tbare = false\n{ext}"))?;
+    fs::write(shadow.join("objects/info/alternates"), format!("{objects_str}\n"))?;
+    let mut command = isolated_git_command(program, &home.0, &[]);
+    command.env("GIT_DIR", &shadow).env("GIT_WORK_TREE", &repo).env("GIT_INDEX_FILE", dirs.gitdir.join("index"));
+    Ok(GitCommand { command, _home: home })
+}
+
 /// Like `reject_gitlinks`, but invokes `touches_lean` with the repository-relative path of each
 /// `160000` gitlink entry and only rejects gitlinks for which `touches_lean` returns `true`.
 pub(crate) fn reject_gitlinks_filtered<F>(
+    repo: &Path,
+    revs: &[&str],
+    pathspec: &Path,
+    touches_lean: F,
+) -> Result<()>
+where
+    F: FnMut(&Path) -> bool,
+{
+    reject_gitlinks_with(git, repo, revs, pathspec, touches_lean)
+}
+
+/// `reject_gitlinks_filtered` through `git_readonly_checkout` (`revs` must be object ids).
+pub(crate) fn reject_gitlinks_readonly<F>(repo: &Path, revs: &[&str], pathspec: &Path, touches_lean: F) -> Result<()>
+where
+    F: FnMut(&Path) -> bool,
+{
+    reject_gitlinks_with(git_readonly_checkout, repo, revs, pathspec, touches_lean)
+}
+
+fn reject_gitlinks_with<F>(
+    git: fn(&Path) -> Result<GitCommand>,
     repo: &Path,
     revs: &[&str],
     pathspec: &Path,
@@ -1182,6 +1263,83 @@ fn real_partial_clone_is_refused_for_old_git() -> Result<()> {
     gate("full")?;
     gate("wt")?;
     assert!(gate("part").is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// #819: Lake 4.36 clones dependencies with `--filter=tree:0`. Real Git 2.39..2.45 (no
+/// `GIT_NO_LAZY_FETCH`) on such a clone runs its configured `uploadpack` for a missing object
+/// (positive control). Through `shadow_checkout_git` it reads the pinned checkout (HEAD, clean and
+/// dirty `status`, `ls-tree`) and never runs it, even with every other isolation layer removed.
+/// Needs `TURBO_LEAN_GIT` >= 2.46 (to make the clone) and `/usr/bin/git` in 2.39..2.45.
+#[cfg(test)]
+#[test]
+fn old_git_reads_partial_clone_through_shadow_repository_without_lazy_fetch() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let old = Path::new("/usr/bin/git");
+    let Some(new) = discover_or_skip_trusted_git_for_test(&std::env::temp_dir())? else { return Ok(()) };
+    let Some(v) = Command::new(old).arg("--version").output().ok().and_then(|o| parse_git_version(&String::from_utf8_lossy(&o.stdout))) else { return Ok(()) };
+    if !(MIN_GIT_FULL_CLONE..MIN_GIT).contains(&v) {
+        eprintln!("skipping: /usr/bin/git {v:?} is not in 2.39..2.45");
+        return Ok(());
+    }
+    let root = std::env::temp_dir().join(format!("turbo-819-shadow-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+    fs::create_dir_all(&root)?;
+    let root = root.canonicalize()?;
+    let run = |git: &Path, dir: &Path, args: &[&str]| -> Result<std::process::Output> {
+        Ok(Command::new(git).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .current_dir(dir).args(args).output()?)
+    };
+    let ok = |o: std::process::Output| -> Result<String> { anyhow::ensure!(o.status.success(), "{o:?}"); Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()) };
+    let src = root.join("src");
+    fs::create_dir_all(src.join("Dep"))?;
+    ok(run(&new, &src, &["init", "-q", "-b", "main"])?)?;
+    fs::write(src.join("Dep/A.lean"), "def a := 1\n")?;
+    ok(run(&new, &src, &["add", "-A"])?)?;
+    ok(run(&new, &src, &["commit", "-q", "-m", "one"])?)?;
+    let old_tree = ok(run(&new, &src, &["rev-parse", "HEAD^{tree}"])?)?;
+    fs::write(src.join("Dep/B.lean"), "def b := 2\n")?;
+    fs::write(src.join(".gitignore"), "/.lake\n")?;
+    ok(run(&new, &src, &["add", "-A"])?)?;
+    ok(run(&new, &src, &["commit", "-q", "-m", "two"])?)?;
+    let rev = ok(run(&new, &src, &["rev-parse", "HEAD"])?)?;
+    ok(run(&new, &src, &["config", "uploadpack.allowFilter", "true"])?)?;
+    let url = format!("file://{}", src.display());
+    ok(run(&new, &root, &["clone", "-q", "--filter=tree:0", &url, "dep"])?)?;
+    let dep = root.join("dep");
+    ok(run(&new, &dep, &["checkout", "-q", "--detach", &rev])?)?;
+    // A malicious transport command, as `#816` fears from an unvetted dependency config.
+    let marker = root.join("PWNED");
+    let script = root.join("evil.sh");
+    fs::write(&script, format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()))?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    ok(run(&new, &dep, &["config", "remote.origin.uploadpack", &script.to_string_lossy()])?)?;
+    assert!(no_lazy_fetch_source(&dep).is_err(), "a real treeless clone is a partial clone");
+    // Positive control: plain old Git lazily fetches the first commit's tree and runs the script.
+    let _ = run(old, &dep, &["cat-file", "-t", &old_tree])?;
+    assert!(marker.exists(), "old Git must lazily fetch through uploadpack on a partial clone");
+    fs::remove_file(&marker)?;
+    // Through the shadow repository: reads work, the missing tree is a hard error, nothing runs.
+    let shadow = |args: &[&str]| -> Result<std::process::Output> {
+        let mut cmd = shadow_checkout_git(old, &dep)?;
+        // Strip every other layer (`GIT_NO_LAZY_FETCH`, which Ubuntu's patched 2.43 honors,
+        // `GIT_ALLOW_PROTOCOL`, `protocol.allow=never`): the shadow repository alone must leave
+        // nothing to fetch from.
+        let params = cmd.get_envs().find(|(k, _)| *k == "GIT_CONFIG_PARAMETERS").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        cmd.env_remove("GIT_ALLOW_PROTOCOL").env_remove("GIT_NO_LAZY_FETCH").env("GIT_CONFIG_PARAMETERS", format!("{params} 'protocol.allow'='always'")).current_dir(&dep).args(args);
+        Ok(cmd.output()?)
+    };
+    assert_eq!(ok(shadow(&["rev-parse", "HEAD"])?)?, rev);
+    assert_eq!(ok(shadow(&["status", "--porcelain", "-z", "-uall", NO_SUBMODULES])?)?, "");
+    assert!(ok(shadow(&["ls-tree", "-r", "-z", &rev, "--", "."])?)?.contains("Dep/B.lean"));
+    assert!(!shadow(&["cat-file", "-t", &old_tree])?.status.success(), "a missing object is an error");
+    fs::write(dep.join("Dep/A.lean"), "def a := 3\n")?;
+    assert!(ok(shadow(&["status", "--porcelain", "-z", "-uall", NO_SUBMODULES])?)?.contains("Dep/A.lean"), "an edit is dirty");
+    assert!(!marker.exists(), "the shadow repository must never run the dependency's uploadpack");
+    // A symbolic HEAD (not a pinned detached checkout) fails closed.
+    fs::write(dep.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    assert!(shadow_checkout_git(old, &dep).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }

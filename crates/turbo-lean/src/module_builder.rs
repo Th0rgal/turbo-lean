@@ -15939,6 +15939,7 @@ root = "Main"
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -16145,6 +16146,7 @@ root = "Main"
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -22758,11 +22760,37 @@ end Fixture
         // ... and turbo-lean never runs Lake on that workspace: Lake would elaborate Verso's lakefile.
         assert!(ensure_lake_may_load_workspace(&cfg).unwrap_err().to_string().contains("`verso`"));
         assert!(resolve_project_config_with_trust(&proj, true).is_err(), "untrusted runs keep failing closed");
-        for importer in ["import Verso.Doc\n", "import «Verso».Doc\n", "import/- c -/Verso\n", "public import all Verso.Doc\n", "import\n  Doc\n", "import «Verso-Doc».X\n"] {
+        // Any path suffix of a dependency source may be its module name (its `srcDir` is unknown).
+        fs::write(dep.join("src/verso/Verso.lean"), "")?;
+        fs::create_dir_all(dep.join("src/verso/Verso-Doc"))?;
+        fs::write(dep.join("src/verso/Verso-Doc/X.lean"), "")?;
+        let refused = |importer: &str| -> Result<bool> {
             fs::write(proj.join("App/A.lean"), importer)?;
-            let err = format!("{:#}", resolve_project_config(&proj).unwrap_err());
-            assert!(err.contains("may be imported") && err.contains("`«»` outside a target name"), "{importer}: {err}");
+            Ok(match resolve_project_config(&proj) {
+                Ok(cfg) => { assert!(cfg.dep_pkgs.is_empty(), "{importer}"); false }
+                Err(e) => { let err = format!("{e:#}"); assert!(err.contains("may be imported") && err.contains("`«»` outside a target name"), "{importer}: {err}"); true }
+            })
+        };
+        for importer in ["import Verso.Doc\n", "import «Verso».Doc\n", "import/- c -/Verso\n", "public import all Verso.Doc\n", "import\n  Doc\n", "import «Verso-Doc».X\n"] {
+            assert!(refused(importer)?, "{importer}");
         }
+        // #819: imports compare as whole module names, and only from the header. `import Lean` does
+        // not name verso's `Verso/Parser/Lean.lean`, which imports `Lean` itself (Lake refuses the cycle).
+        fs::create_dir_all(dep.join("src/verso/Verso/Parser"))?;
+        fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        for unrelated in ["import Lean\n", "import Lean.Elab\n", "def s := \"import Verso.Doc\"\n", "import Init\n/-- import Verso -/\ndef d := 1\n"] {
+            assert!(!refused(unrelated)?, "{unrelated}");
+        }
+        // A suffix that does not import the module may be it; an unreadable `.olean` header too.
+        fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "def p := 1\n")?;
+        assert!(refused("import Lean\n")?);
+        fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        fs::create_dir_all(dep.join(".lake/build/lib/lean/Verso/Parser"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Verso/Parser/Lean.olean"), b"not an olean")?;
+        assert!(refused("import Lean\n")?);
+        fs::remove_file(dep.join(".lake/build/lib/lean/Verso/Parser/Lean.olean"))?;
+        // A workspace source whose header does not parse keeps the legacy any-piece comparison.
+        assert!(refused("import Lean\nimport all Parser\n")?);
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -22922,6 +22950,68 @@ lean_lib «Analysis» where
         for part in ["(line 4)", "char literal (line 6)", "`meta if` in", "at line 7", "at line 9"] { assert!(err.contains(part), "{part}: {err}"); }
         let err = lean(&many.replace("s!\"{a b}\"", "\"1\"").replace("#['x']", "#[]")).unwrap_err().to_string();
         assert!(err.contains("not plain at line 7") && err.contains(";\n  Unsupported dynamic Lake construct `meta if`") && err.contains("at line 9"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// #819 finding 2: the identity probe and `optional_package_config` read the workspace root as
+    /// the root package, so cedar's root-only `meta if … require` passes there as in the resolver,
+    /// while an unsupported root field still fails closed instead of being recorded.
+    #[test]
+    fn optional_package_config_parses_workspace_root_as_root_819() -> Result<()> {
+        let dir = make_temp_test_dir("root_pkg_819");
+        fs::write(dir.join("lake-manifest.json"), serde_json::json!({"version": "1.1.0", "packagesDir": ".lake/packages",
+            "packages": [{"type": "path", "scope": "", "name": "batteries", "inherited": false, "dir": ".lake/packages/batteries", "configFile": "lakefile.lean"}]}).to_string())?;
+        fs::write(dir.join("lakefile.lean"), CEDAR_LAKEFILE)?;
+        let pkg = optional_package_config(&dir)?.context("root config")?;
+        assert!(pkg.unsupported.is_none() && pkg.libs.len() == 3, "{pkg:?}");
+        assert!(resolve_package_config(&dir, false).is_err(), "dependency mode refuses the root-only `meta if`");
+        try_resolve_lean_args_for_path(&dir, Some(&dir.join("Cedar/Thm.lean")))?;
+        fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\ndef myRoots := #[`Demo]\npackage demo\nlean_lib Demo where\n  roots := myRoots\n")?;
+        assert!(optional_package_config(&dir).is_err(), "an unsupported root field fails closed");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Upstream Mathlib `b19a33db` declares `cache_service «mathlib-lakecache» :=
+    /// CacheService.downloadService "<url>" "<url>"`, the `lakefile.lean` form of the passive
+    /// `[[cache_service]]`: as a dependency it now reads with known output ownership. Any other
+    /// shape (interpolation, other constructors, trailing terms, attributes, escapes, a second
+    /// mention of `CacheService`) is still refused by the lexical gate.
+    #[test]
+    fn lakefile_lean_cache_service_is_passive_only_in_literal_shape() -> Result<()> {
+        let dir = make_temp_test_dir("lean_cache_service");
+        let lf = dir.join("lakefile.lean");
+        let mathlib = parse_lakefile_lean(&dir, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mathlib-b19a33db-lakefile.lean"), false)?;
+        assert!(mathlib.output_ownership_known && mathlib.unsupported.is_none() && mathlib.libs.iter().any(|l| l.name == "Mathlib"), "{mathlib:?}");
+        let parse = |svc: &str, root: bool| -> Result<PackageConfig> {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A\n{svc}"))?;
+            parse_lakefile_lean(&dir, &lf, root)
+        };
+        let good = "/-- Lake's cache.\nSecond line. -/\ncache_service «m-x» :=\n  CacheService.downloadService \"https://a/artifacts\"\n    \"https://a/revisions\"\n";
+        for root in [false, true] {
+            let p = parse(good, root)?;
+            assert!(p.output_ownership_known && p.unsupported.is_none() && p.libs.len() == 1, "{root}: {p:?}");
+            assert!(parse(&good.replace("«m-x»", "plain"), root).is_ok());
+        }
+        for bad in [
+            "cache_service x := CacheService.downloadService s!\"{(← IO.getEnv \"X\")}\" \"b\"\n",
+            "cache_service x := CacheService.uploadService \"a\" \"b\"\n",
+            "cache_service x := CacheService.downloadService \"a\" \"b\" |>.withScopes\n",
+            "cache_service x := CacheService.downloadService \"a\\\" \\\"b\" \"c\"\n",
+            "cache_service x := CacheService.downloadService \"a\"\n",
+            "cache_service x := CacheService.downloadService \"a\" \"b\" \"c\"\n",
+            "@[default_target]\ncache_service x := CacheService.downloadService \"a\" \"b\"\n",
+            "cache_service x := CacheService.downloadService \"a\" \"b\" -- c\n",
+            "def CacheService.downloadService (a b : String) : Nat := 0\ncache_service x := CacheService.downloadService \"a\" \"b\"\n",
+            "cache_service x := downloadService \"a\" \"b\"\n",
+            "cache_service x.y := CacheService.downloadService \"a\" \"b\"\n",
+        ] {
+            for root in [false, true] {
+                let r = parse(bad, root);
+                assert!(r.is_err() || r.is_ok_and(|p| !p.output_ownership_known && p.unsupported.is_some()), "{root}: {bad}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
