@@ -11713,6 +11713,351 @@ mod sealpolicy {
     }
 
     #[test]
+    fn unit_csimp_obs_migration() -> Result<()> {
+        let e = unit_input(true);
+        let action_key = crate::zygote::csimp_observation_cache_action_key("unitobs");
+        for case in ["borrow", "swap", "demote", "gc"] {
+            let name = format!("csobs{case}");
+            let mut s = store(&name)?;
+            let dest = s.blob_path(&e.blob_hash);
+            let before = if matches!(case, "borrow" | "demote") {
+                fixture(&s, &e, "csimp_obs", 0, DATA)?
+            } else {
+                0
+            };
+            if case == "gc" {
+                let mut seed_e = entry();
+                let seed_bytes = b"gcseed";
+                seed_e.blob_hash = blake3::hash(seed_bytes).to_hex().to_string();
+                seed_e.size_bytes = seed_bytes.len() as u64;
+                seed_e.rel_path = "seed.ir.sig".into();
+                fixture(&s, &seed_e, "olean", 0, seed_bytes)?;
+                assert!(s.storage_status()?.reclaimable_bytes > 0);
+            }
+            let root = s.root.clone();
+            let dest_cl = dest.clone();
+            let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+            let marker = ran.clone();
+            let swapped_ino = std::rc::Rc::new(std::cell::Cell::new(0u64));
+            let swapped_cl = swapped_ino.clone();
+            let expected_err = match case {
+                "swap" => {
+                    let hash_cl = e.blob_hash.clone();
+                    AFTER_UNIT_STAGE.with(|h| {
+                        h.set(Some(Box::new(move || {
+                            let prev = dest_cl.metadata().unwrap().ino();
+                            write_blob_atomic(&root, &dest_cl, &hash_cl, DATA, true).unwrap();
+                            let next = dest_cl.metadata().unwrap().ino();
+                            assert_ne!(prev, next);
+                            swapped_cl.set(next);
+                            marker.set(true);
+                        })))
+                    });
+                    "Unit staged inode changed"
+                }
+                "demote" => {
+                    AFTER_UNIT_STAGE.with(|h| {
+                        h.set(Some(Box::new(move || {
+                            let writer = TurboStore::open(Some(&root)).unwrap();
+                            writer
+                                .conn
+                                .execute("UPDATE blobs SET pin_level=-1", [])
+                                .unwrap();
+                            swapped_cl.set(dest_cl.metadata().unwrap().ino());
+                            marker.set(true);
+                        })))
+                    });
+                    "Unit reference lost eligibility"
+                }
+                "gc" => {
+                    AFTER_UNIT_STAGE.with(|h| {
+                        h.set(Some(Box::new(move || {
+                            assert!(try_acquire_cas_gc_guard(&root).unwrap().is_none());
+                            let mut gc_store = TurboStore::open(Some(&root)).unwrap();
+                            let rep = gc_store.run_gc(0, 3600, true).unwrap();
+                            assert_eq!(rep.evicted_actions, 0);
+                            assert_eq!(rep.unlinked_blobs, 0);
+                            swapped_cl.set(dest_cl.metadata().unwrap().ino());
+                            marker.set(true);
+                        })))
+                    });
+                    ""
+                }
+                _ => "",
+            };
+            let res = crate::module_builder::store_csimp_observation_bytes(
+                &mut s,
+                "test",
+                "unitobs",
+                DATA,
+                "trusted",
+            );
+            assert_eq!(ran.get(), case != "borrow");
+            if expected_err.is_empty() {
+                res?;
+            } else {
+                let err = res.unwrap_err();
+                assert!(format!("{err:#}").contains(expected_err), "{err:#}");
+                assert!(s.conn.is_autocommit());
+                assert_eq!(
+                    s.conn.query_row(
+                        "SELECT count(*) FROM actions WHERE action_key=?1",
+                        [&action_key],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    0
+                );
+                assert!(!s.root.join("locks").join(format!("{action_key}.done")).exists());
+                for key in ["foreign_keys", "synchronous"] {
+                    assert_eq!(
+                        s.conn
+                            .query_row(&format!("PRAGMA {key}"), [], |r| r.get::<_, i64>(0))?,
+                        1
+                    );
+                }
+                println!("csobs refusal {name} reason={expected_err}");
+                crate::module_builder::store_csimp_observation_bytes(
+                    &mut s,
+                    "test",
+                    "unitobs",
+                    DATA,
+                    "trusted",
+                )?;
+            }
+            if case == "gc" {
+                assert!(try_acquire_cas_gc_guard(&s.root)?.is_some());
+            }
+            let end = dest.metadata()?.ino();
+            match case {
+                "borrow" => {
+                    assert_eq!(before, end);
+                    assert!(!is_exclusively_created_immutable_cas_inode(
+                        &dest.metadata()?,
+                        &e.blob_hash
+                    ));
+                }
+                "swap" => assert_eq!(end, swapped_ino.get()),
+                "demote" => assert_ne!(before, end),
+                "gc" => assert_eq!(end, swapped_ino.get()),
+                _ => unreachable!(),
+            }
+            assert_eq!(fs::read(&dest)?, DATA);
+            assert_eq!(
+                s.conn.query_row(
+                    "SELECT inode,pin_level,trust_domain FROM blobs WHERE blob_hash=?1",
+                    [&e.blob_hash],
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+                )?,
+                (end, 0, "trusted".to_string())
+            );
+            assert!(s.root.join("locks").join(format!("{action_key}.done")).is_file());
+            println!("csobs final {name} before={before} mid={} end={end}", swapped_ino.get());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unit_corrupt_tlz1_unlink_fenced() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut s = store("tlz1fence")?;
+        let e = unit_input(false);
+        let items = [(
+            e.blob_hash.clone(),
+            DATA.to_vec(),
+            e.kind.clone(),
+            e.rel_path.clone(),
+            e.size_bytes,
+        )];
+        let corrupt_hash = blake3::hash(b"other282").to_hex().to_string();
+        let corrupt_path = s.blob_path(&corrupt_hash);
+        assert_eq!(
+            corrupt_path.parent(),
+            s.blob_path(&e.blob_hash).parent(),
+            "corrupt TLZ1 probe must share the active 8c shard"
+        );
+        fs::create_dir_all(corrupt_path.parent().unwrap())?;
+        let mut cf = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&corrupt_path)?;
+        cf.write_all(b"TLZ1\x08\x00\x00\x00\x00\x00\x00\x00corrupt!")?;
+        seal_exclusively_created_cas_inode(&cf, &corrupt_path, 0o444, &corrupt_hash)?;
+        drop(cf);
+        let corrupt_meta = corrupt_path.metadata()?;
+        let corrupt_ino = corrupt_meta.ino();
+        assert!(is_exclusively_created_immutable_cas_inode(
+            &corrupt_meta,
+            &corrupt_hash
+        ));
+
+        // 1. Direct shard LOCK_EX blocks opportunistic corrupt-TLZ1 unlink.
+        {
+            let shard_lock = open_dir_fd(corrupt_path.parent().unwrap(), true)?;
+            shard_lock.try_lock()?;
+            let err = s.ensure_blob_uncompressed(&corrupt_hash).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Failed to decompress or verify TLZ1 blob"),
+                "{err:#}"
+            );
+            assert_eq!(corrupt_path.metadata()?.ino(), corrupt_ino);
+            assert!(is_exclusively_created_immutable_cas_inode(
+                &corrupt_path.metadata()?,
+                &corrupt_hash
+            ));
+        }
+
+        // 2. Direct root LOCK_EX blocks opportunistic corrupt-TLZ1 unlink.
+        {
+            let root_lock = open_dir_fd(&s.root, false)?;
+            root_lock.try_lock()?;
+            let err = s.ensure_blob_uncompressed(&corrupt_hash).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("Failed to decompress or verify TLZ1 blob"),
+                "{err:#}"
+            );
+            assert_eq!(corrupt_path.metadata()?.ino(), corrupt_ino);
+        }
+
+        // 3. Active checked unit commit holding shard LOCK_EX blocks concurrent corrupt-TLZ1 unlink.
+        let mut lease = unit_lease(&mut s, "module_unit")?;
+        let _gc = acquire_cas_publication_guard(&s.root)?;
+        let guard = s.native_ingest_guard()?;
+        let entries = s.stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?;
+        let root = s.root.clone();
+        let chash = corrupt_hash.clone();
+        let cpath = corrupt_path.clone();
+        let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let marker = ran.clone();
+        BEFORE_UNIT_COMMIT.with(|h| {
+            h.set(Some(Box::new(move || {
+                let reader = TurboStore::open(Some(&root)).unwrap();
+                let err = reader.ensure_blob_uncompressed(&chash).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("Failed to decompress or verify TLZ1 blob"),
+                    "{err:#}"
+                );
+                assert_eq!(cpath.metadata().unwrap().ino(), corrupt_ino);
+                marker.set(true);
+            })))
+        });
+        s.publish_action(&lease, &entries, 0, 0, 0, "trusted")?;
+        assert!(ran.get());
+        assert_eq!(corrupt_path.metadata()?.ino(), corrupt_ino);
+
+        // 4. Once shard/root LOCK_EX is released, self-heal unseals and unlinks the corrupt file.
+        let err = s.ensure_blob_uncompressed(&corrupt_hash).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to decompress or verify TLZ1 blob"),
+            "{err:#}"
+        );
+        assert!(!corrupt_path.exists());
+        assert!(!is_exclusively_created_immutable_cas_inode(
+            &corrupt_meta,
+            &corrupt_hash
+        ));
+        let final_ino = s.blob_path(&e.blob_hash).metadata()?.ino();
+        println!("tlz1fence blocked_ino={corrupt_ino} final_ino={final_ino} healed=true");
+        Ok(())
+    }
+
+    #[test]
+    fn unit_pragma_restore_and_enforce() -> Result<()> {
+        let mut s = store("pragmaleak")?;
+        let e = unit_input(false);
+        let items = [(
+            e.blob_hash.clone(),
+            DATA.to_vec(),
+            e.kind.clone(),
+            e.rel_path.clone(),
+            e.size_bytes,
+        )];
+        let unchecked_entries = s.batch_store_immutable_blobs(&items, "trusted", 0)?;
+        s.conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_unchecked BEFORE INSERT ON action_outputs
+             WHEN NEW.action_key LIKE 'unchecked%'
+             BEGIN SELECT RAISE(ABORT,'unchecked abort'); END;",
+        )?;
+
+        // 1. Failed !checked publish_action restores (foreign_keys=1, synchronous>=1) for both NORMAL (1) and FULL (2).
+        for (idx, target_sync) in [(1, 1i64), (2, 2i64)] {
+            s.conn.execute_batch(&format!(
+                "PRAGMA foreign_keys = ON; PRAGMA synchronous = {target_sync};"
+            ))?;
+            let SingleflightOutcome::Leader(ulease) = s.acquire_singleflight(
+                &format!("unchecked{idx}"),
+                "test",
+                "standalone_stmt_olean",
+                "trusted",
+            )?
+            else {
+                anyhow::bail!("unexpected hit");
+            };
+            let err = s
+                .publish_action(&ulease, &unchecked_entries, 0, 0, 0, "trusted")
+                .unwrap_err();
+            assert!(format!("{err:#}").contains("unchecked abort"), "{err:#}");
+            assert!(s.conn.is_autocommit());
+            let fk: i64 = s.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            let sync: i64 = s.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+            assert_eq!((fk, sync), (1, target_sync));
+        }
+
+        // 2. Checked publish_action on the same connection actively repairs & enforces foreign_keys=1
+        //    and synchronous>=1 inside its write transaction, even after explicit (0, 0) poisoning
+        //    or a preceding failed !checked call.
+        let mut lease = unit_lease(&mut s, "module_unit")?;
+        let _gc = acquire_cas_publication_guard(&s.root)?;
+        let guard = s.native_ingest_guard()?;
+        let entries = s.stage_blob_batch(&items, "trusted", 1, Some((&guard, &mut lease)))?;
+
+        s.conn
+            .execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;")?;
+        s.conn.execute_batch(
+            "CREATE TEMP TRIGGER check_fk_active BEFORE INSERT ON action_outputs
+             WHEN NEW.action_key='unitkey'
+             BEGIN INSERT INTO attestations VALUES ('missing_action','c','v','[]',NULL,0); END;",
+        )?;
+        let fk_err = s
+            .publish_action(&lease, &entries, 0, 0, 0, "trusted")
+            .unwrap_err();
+        assert!(
+            format!("{fk_err:#}").contains("FOREIGN KEY constraint failed"),
+            "{fk_err:#}"
+        );
+        assert!(s.conn.is_autocommit());
+        let fk_repaired: i64 = s.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        let sync_repaired: i64 = s.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+        assert_eq!((fk_repaired, sync_repaired), (1, 1));
+        s.conn.execute_batch("DROP TRIGGER check_fk_active;")?;
+
+        // 3. Direct sequence: failed !checked publish_action (with synchronous=FULL=2) followed
+        //    immediately on the same connection by checked publish_action.
+        s.conn.execute_batch("PRAGMA synchronous = FULL;")?;
+        let SingleflightOutcome::Leader(ulease3) =
+            s.acquire_singleflight("unchecked3", "test", "standalone_stmt_olean", "trusted")?
+        else {
+            anyhow::bail!("unexpected hit");
+        };
+        let err3 = s
+            .publish_action(&ulease3, &unchecked_entries, 0, 0, 0, "trusted")
+            .unwrap_err();
+        assert!(format!("{err3:#}").contains("unchecked abort"), "{err3:#}");
+        s.conn.execute_batch("DROP TRIGGER fail_unchecked;")?;
+
+        s.publish_action(&lease, &entries, 0, 0, 0, "trusted")?;
+        let fk_final: i64 = s.conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+        let sync_final: i64 = s.conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+        assert_eq!((fk_final, sync_final), (1, 2));
+        let final_ino = s.blob_path(&e.blob_hash).metadata()?.ino();
+        println!(
+            "pragmaleak restored=1,1 full_preserved={fk_final},{sync_final} fk_enforced=true final_ino={final_ino}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unit_low_pin() -> Result<()> {
         for metadata in [false, true] {
             let mut s = store(if metadata { "trace" } else { "unit" })?;
