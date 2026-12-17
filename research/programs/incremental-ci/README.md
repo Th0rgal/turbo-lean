@@ -37,3 +37,18 @@ Program B optimizes end-to-end latency, cache hit rate, resource footprint, comp
 
 ### Context Recovery
 On session start or resumption, read: (1) your mission board, (2) [`../../CHARTER.md`](../../CHARTER.md), [`../../FRONTIER.md`](../../FRONTIER.md), and [`../../EXPERIMENTS.md`](../../EXPERIMENTS.md), and (3) your active `exp/incremental-ci/*` branch state.
+
+---
+
+## 4. Epoch 1 Outcome & Ranked Epoch 2 Hypotheses
+
+Epoch 1 (`EXP-B01`, branch `exp/incremental-ci/epoch1-realrepo-compat`): all five `B1` blockers fixed with regression tests and killed mutants; the `B2` warm-hit cost was traced to a quadratic ownership scan and made linear. Details and receipts: [`EXPERIMENTS.md`](../../EXPERIMENTS.md) `EXP-B01`.
+
+Ranked by expected value (impact × confidence ÷ cost):
+
+1. **`H-B3` — One layout validation per command, memoized root config.** `validate_check_layout` still runs twice per warm `check --decl` (before the hit and in the post-hit dependent recheck, which only needs it before a write), and the root `meta if` source walk re-reads every root `.lean` on each of ≥ 6 root parses per command. Validate once per command (or only on write branches) and memoize the root `PackageConfig` per memo window keyed on lakefile stat. *Expected*: `cedar-spec` warm hit `→ < 0.5 s`. *Test*: `--json` `phase_timings` on the VM receipt; stop if warm hit is already `< 0.5 s` after `e3f99ace`.
+2. **`H-B4` — Hash once on CAS restore.** Clean-worktree restore reads and hashes each artifact 3–4 times (install verify, re-open verify, `read_consistent`, sidecar murmur) plus one SQLite write transaction per module and two DAG builds. Seed the hash cache from install-verified bytes bound to the new inode, batch the per-module transactions, build the DAG once. *Expected*: `batteries` `0.93 s → ~0.4–0.5 s`. *Test*: `TURBO_LEAN_PROFILE_PHASES=1` + `strace -c`, N ≥ 5 on an isolated VM.
+3. **`H-B5` — Parallel restore across modules.** Derive every module key from CAS digests first, then materialize in one parallel pass (reflink/hardlink where detached copies are not required). *Expected*: approach `LAKE_ARTIFACT_CACHE` (`0.125 s`). Higher risk (authority ordering); prototype after `H-B4`.
+4. **`H-B6` — Behavioral `GIT_NO_LAZY_FETCH` probe.** Ubuntu 24.04's `git 2.43.0` already honors `GIT_NO_LAZY_FETCH` (observed in `EXP-B01`); a one-time probe on a synthetic partial clone (does it refuse to lazily fetch?) would admit patched distro Git everywhere (root partial clones, `pr-verify`) without the shadow repository. Must keep `#816` semantics for unpatched builds.
+5. **`H-B7` — boost.ci end-to-end receipt.** Measure clean worktree + `cache pull` + `pr-verify` + `ci-verify` on a real PR of a Mathlib-dependent repo against `lake exe cache get && lake build` and `lake serve` (missing baseline from `EXP-002`).
+6. **Residual compatibility**: `#813` stray `test/*.lean` import in verity (`BuildCoverage::plan` → `external_identity`); Mathlib-as-root `post_update` hook (blocks `ci-verify` *on* Mathlib).

@@ -45,6 +45,8 @@ This document tracks the compact, current performance frontier across all three 
 
 ---
 
+- **`EXP-B01` real-repo compatibility + warm-hit fix (`exp/incremental-ci/epoch1-realrepo-compat`)**: all five `B1` blockers fixed with regression tests and killed mutants, no `C04` / `#816` / `KernelGate` test weakened; `validate_check_layout` (run twice per warm `check --decl`) is now linear (`17.3×` at 800 modules, debug build). Real-repo VM receipt: see `EXP-B01`.
+
 ## 3. Dominant Remaining Bottlenecks on `14edbd36`
 
 ### A. Cold Build Bottlenecks
@@ -80,4 +82,6 @@ This document tracks the compact, current performance frontier across all three 
 - **`R-01` — SQLite `mmap_size = 256 MiB` with per-module point `SELECT`s on FUSE/NFS (`#814`)**: Falsified. Causes millions of 4 KiB FUSE page-fault round trips (`33.4 GB` read for a `1.18 GB` DB). Bulk batch snapshots + `mmap_size = 0` on remote/FUSE filesystems strictly dominates (`#885`).
 - **`R-02` — Materializing full-workspace `.olean` `ClosureSnapshot` per `check --decl` (`#835`)**: Falsified. Allocates `> 28 GiB` RSS on 15k-module Mathlib closures and OOMs 32 GiB hosts. Target-cone closure (`337 MiB` RSS) is mandatory.
 - **`R-03` — Unauthenticated cached NDJSON warm hits for external kernel replay (`#761` B1–B3)**: Rejected on soundness grounds. Fast hits without cryptographic binding to `(exporter_digest, olean_closure_digest, search_path)` admit stale/spoofed acceptance (`#764` authenticated manifest required).
+- **`R-05` — Matching only a deferred dependency's first path component against import heads (`#819` suggestion for `names_meet_import_heads`)**: Rejected (`EXP-B01`). With the dependency's config refused its `srcDir` is unknown, so any path suffix may be a module name (unsound), and it would not unblock `teorth/analysis` anyway (Verso's top-level `doc/`, `test-projects/` collide with the noisy head set). Exact header imports + "a file importing `X` is not `X`" is sound and sufficient.
+- **`R-06` — "Warm `SHARD CACHE HIT` cost on `cedar-spec` comes from the patched identity path / Lake re-elaboration"** (`#819` note): Falsified (`EXP-B01`). No Lake child runs (22.8 MB max RSS); the cost is the quadratic ownership scan in `visit_workspace_outputs` (fixed `e3f99ace`).
 - **`R-04` — Enforcing root `output_ownership_known` uniformly on `.lake/packages/*` dependencies (`#871`)**: Falsified on real corpora (`EXP-003`). Dependencies such as `proofwidgets` and `evmyul` routinely contain custom targets/defs while remaining confined inside `.lake/packages/<dep>/.lake/build`; root workspace output ownership only requires root-package ownership + confinement of dependency `build_root()`.
