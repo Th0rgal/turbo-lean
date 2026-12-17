@@ -2048,8 +2048,10 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Quoted (`«»`) Lake names parse like Lake 4.36: canonicalization, name hashes, rel-path
+    /// round-trips, and TOML glob parsing.
     #[test]
-    fn quoted_findings_1_to_5_and_b1_to_b5_lake_436_parity() -> Result<()> {
+    fn quoted_lake_names_canonicalize_hash_and_glob_parse() -> Result<()> {
         let _guard = native_build_env_guard();
         for (raw, canonical, hash) in [
             ("Tree.Ring", "Tree.Ring", 0x2846f807b5c37ea2),
@@ -2059,13 +2061,13 @@ lean_exe paretoTests where
             ("0Foo", "«0Foo»", 0xe380ee592308f1eb),
             ("«123»", "«123»", 0x12db83b2a7129588),
         ] {
-            assert_eq!(lake_module_ident(raw)?, canonical);
-            assert_eq!(lake_hash_name(canonical), hash);
-            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(canonical)), canonical);
+            assert_eq!(lake_module_ident(raw)?, canonical, "{raw}");
+            assert_eq!(lake_hash_name(canonical), hash, "{raw}");
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(canonical)), canonical, "{raw}");
         }
         for ok_seg in ["«Foo.'Bar»", "«Foo.-Bar»", "Sub.«Foo.-Bar»"] {
-            assert_eq!(lake_module_name(ok_seg)?, ok_seg);
-            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(ok_seg)), ok_seg);
+            assert_eq!(lake_module_name(ok_seg)?, ok_seg, "{ok_seg}");
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(ok_seg)), ok_seg, "{ok_seg}");
         }
         assert!(lake_module_name("Foo.-Bar").is_err() && lake_module_name("Sub.Foo.-Bar").is_err());
         assert_eq!(lake_module_ident("Foo-Bar.X")?, "«Foo-Bar.X»");
@@ -2078,7 +2080,15 @@ lean_exe paretoTests where
             assert!(parse_toml_globs(bad_glob).is_err(), "{bad_glob}");
         }
         assert_eq!(parse_toml_globs("[\"123\", \"123.+\", \"A.123.*\"]")?, vec![GlobSpec::One("123".into()), GlobSpec::Submodules("123".into()), GlobSpec::AndSubmodules("A.123".into())]);
+        Ok(())
+    }
 
+    /// Quoted target declarations parse like Lake 4.36: executable binary paths, duplicate-target
+    /// refusals, package base names, multi-line `needs` on quoted inputs, and module selection by
+    /// quoted name through the resolved config.
+    #[test]
+    fn quoted_target_declarations_dedupe_and_resolve() -> Result<()> {
+        let _guard = native_build_env_guard();
         let dir = make_temp_test_dir("quoted_b2345");
         let (lf, tf, tc) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"), include_str!("../../../lean/lean-toolchain"));
         let parse_lean = |body: &str| -> Result<_> {
@@ -2135,8 +2145,16 @@ lean_exe paretoTests where
         assert!(build_module_dag(&cfg_b2b, &["Lib".into()]).is_err() && build_module_dag(&cfg_b2b, &["+«123»".into()]).is_err());
         assert!(build_module_dag(&cfg_b2b, &["+Sub.«Foo.-Bar»".into()]).is_ok() && build_module_dag(&cfg_b2b, &["+Sub.Foo.-Bar".into()]).is_err());
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
-        // Defects 1, 2(a/c) & 4(b): custom pruned/symlinked/excluded dep srcDirs, prebuilt olean taint + exe C sidecar, input_file «dep.alias» precedence.
+    /// Custom pruned, symlinked and excluded dependency `srcDir`s; prebuilt-`.olean` taint and
+    /// the executable C sidecar; `input_file «dep.alias»` precedence over the same-named package
+    /// selector; and interface keys that move when any dependency or vendored source changes.
+    #[test]
+    fn quoted_dep_src_dirs_prebuilt_oleans_and_interface_keys() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let tc = include_str!("../../../lean/lean-toolchain");
         let ws = make_temp_test_dir("quoted_d124");
         let (dep_a, dep_b, ext_src, vendor_dep) = (ws.join(".lake/packages/dep.alias"), ws.join(".lake/packages/dep-b"), ws.join("ext_src"), ws.join("vendor/dep"));
         for p in [&dep_a, &dep_b.join("target"), &ext_src, &vendor_dep.join(".src")] { fs::create_dir_all(p)?; }
@@ -2196,8 +2214,15 @@ lean_exe paretoTests where
         }
         let _ = fs::remove_dir_all(&store.root);
         fs::remove_dir_all(ws)?;
+        Ok(())
+    }
 
-        // quotefull4 Repros 1–3: cas_module_name non-regression, lakeless ensure_statement_lake_project TOML roots without globs, and @[default_target] on input_file/input_dir/extern_lib.
+    /// `cas_module_name` reads a quoted module name out of an artifact path, and a lakeless
+    /// project's generated statement config builds quoted module names without globs.
+    #[test]
+    fn quoted_cas_module_names_and_lakeless_projects() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let tc = include_str!("../../../lean/lean-toolchain");
         assert_eq!(crate::cache_sync::cas_module_name(&[crate::db::BlobEntry { blob_hash: "0".into(), kind: "olean".into(), size_bytes: 1, rel_path: ".lake/build/lib/lean/Foo-Bar.olean".into() }]), "Foo-Bar");
         let lk = make_temp_test_dir("quoted_lakeless");
         fs::create_dir_all(lk.join("Sub"))?;
@@ -2211,7 +2236,15 @@ lean_exe paretoTests where
         let lk_dag = build_module_dag(&lk_cfg, &[])?;
         for m in ["«Foo-Bar»", "«Tree.Ring»", "«123»", "Sub.«A.B»"] { assert!(lk_dag.nodes.contains_key(m), "{m}"); }
         fs::remove_dir_all(lk)?;
+        Ok(())
+    }
 
+    /// `@[default_target]` (stacked attributes included) on `input_file` / `input_dir` /
+    /// `extern_lib` declarations selects that target and never links an executable.
+    #[test]
+    fn quoted_default_target_attrs_on_inputs_and_extern_libs() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let tc = include_str!("../../../lean/lean-toolchain");
         let dt_dir = make_temp_test_dir("quoted_dt_inputs_ext");
         fs::create_dir_all(dt_dir.join("Tree.Dir"))?;
         fs::write(dt_dir.join("lean-toolchain"), tc)?;
