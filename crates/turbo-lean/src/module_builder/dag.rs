@@ -8571,27 +8571,34 @@ pub(super) fn resolve_package_config_file(
 
 /// [`resolve_package_config_file`] for a package directory `dir` that the workspace rooted at
 /// `root` reached through its manifest or packages directory. It is read as a dependency
-/// ([`LakefileRole::WorkspaceDependency`]) only when both directories canonicalize and differ: an
-/// entry that leads back to the root under another spelling (`.`, an absolute path, a symlinked
-/// packages directory) is not a dependency, and a directory that cannot be canonicalized is never
-/// read as one, so neither may record another package's target. Where the directory sits is not
-/// checked: a `path` dependency outside the root (`../lib`, which Lake allows) is a dependency
-/// because the workspace reached it.
+/// ([`LakefileRole::WorkspaceDependency`]) only when both directories canonicalize and differ;
+/// anything else fails closed. Where the directory sits is not checked: a `path` dependency
+/// outside the root (`../lib`, which Lake allows) is a dependency because the workspace reached
+/// it.
 pub(super) fn resolve_reached_package_config_file(
     root: &Path,
     dir: &Path,
     config_file: Option<&str>,
 ) -> Result<PackageConfig> {
-    let is_dependency = matches!(
-        (fs::canonicalize(dir), fs::canonicalize(root)),
-        (Ok(dir), Ok(root)) if dir != root
-    );
-    let role = if is_dependency {
-        LakefileRole::WorkspaceDependency
-    } else {
-        LakefileRole::Standalone
+    // Fail closed rather than fall back to a standalone read: an entry that aliases the root
+    // (`.`, an absolute path, a symlinked packages directory) read as `Standalone` would push a
+    // second `PackageConfig` whose `pkg_root` is the root's and shadow the root package, and a
+    // directory that cannot be canonicalized cannot be told apart from one.
+    let (canon_dir, canon_root) = match (fs::canonicalize(dir), fs::canonicalize(root)) {
+        (Ok(d), Ok(r)) => (d, r),
+        _ => anyhow::bail!(
+            "Unresolvable package directory `{}` reached from workspace root `{}`: fail-closed static Lake config gate",
+            dir.display(),
+            root.display()
+        ),
     };
-    resolve_package_config_file_as(dir, role, config_file)
+    anyhow::ensure!(
+        canon_dir != canon_root,
+        "Package directory `{}` aliases the workspace root `{}`: fail-closed static Lake config gate",
+        dir.display(),
+        root.display()
+    );
+    resolve_package_config_file_as(dir, LakefileRole::WorkspaceDependency, config_file)
 }
 
 fn resolve_package_config_file_as(
