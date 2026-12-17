@@ -6637,6 +6637,7 @@ fn build_project_modules_native_inner(
                     active_workers,
                     is_critical_path,
                 );
+                timeline!("enqueue", (&mod_name, epoch));
                 let _ = tx.send(SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
@@ -6853,9 +6854,28 @@ fn build_project_modules_native_inner(
             compute_dep_csimp_posture_for_node(&dag, node, active_obs)
         };
 
+        let responsive = !is_untrusted && std::env::var("TURBO_LEAN_RESPONSIVE").as_deref() == Ok("1");
         loop {
+            let mut received = None;
+            timeline!("evaluate_start", ready_to_evaluate.len());
             if fatal_err.is_none() {
-                while let Some(mod_name) = ready_to_evaluate.pop_front() {
+                let mut evaluated = 0;
+                while !ready_to_evaluate.is_empty() {
+                    // Yield to the oldest completion, including audit and CAS. Fill idle
+                    // slots after one window without blocking on the remaining frontier.
+                    if responsive && evaluated % 8 == 0 {
+                        received = event_rx.try_recv().ok();
+                        if let Some(SchedulerEvent::CompileFinished { mod_name, epoch, .. }) = &received {
+                            timeline!("dequeue", (mod_name, epoch));
+                        }
+                        if received.is_some() || (evaluated > 0 && in_flight_compiles < max_jobs
+                            && ready_compile_heap.len() >= max_jobs - in_flight_compiles) {
+                            break;
+                        }
+                    }
+                    evaluated += 1;
+                    let mod_name = ready_to_evaluate.pop_front().unwrap();
+                    timeline!("evaluate", mod_name);
                     if ext_blocked_mods.contains(&mod_name) {
                         continue;
                     }
@@ -7375,6 +7395,7 @@ fn build_project_modules_native_inner(
                 }
             }
 
+            timeline!("dispatch", ready_compile_heap.len());
             if fatal_err.is_none() {
                 while in_flight_compiles < max_jobs {
                     let Some((prio, Reverse(mod_name))) = ready_compile_heap.pop() else {
@@ -7698,7 +7719,12 @@ fn build_project_modules_native_inner(
                 break;
             }
 
-            let ev = match event_rx.recv() {
+            timeline!("receive", received.is_some());
+            let prefetched = received.is_some();
+            if responsive && received.is_none() && !ready_to_evaluate.is_empty() {
+                continue;
+            }
+            let ev = match received.map_or_else(|| event_rx.recv(), Ok) {
                 Ok(ev) => ev,
                 Err(_) => {
                     if fatal_err.is_none() {
@@ -7717,6 +7743,8 @@ fn build_project_modules_native_inner(
                     epoch,
                     res,
                 } => {
+                    if !prefetched { timeline!("dequeue", (&mod_name, epoch)); }
+                    timeline!("service", (&mod_name, epoch));
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
                     compile_load.store(in_flight_compiles, Ordering::Relaxed);
                     if fatal_err.is_some() {
@@ -7854,10 +7882,12 @@ fn build_project_modules_native_inner(
                             continue;
                         }
                     };
+                    timeline!("validate_start", batch_mods.len());
                     if let Err(e) = validate_materialized_artifacts(&cfg) {
                         fatal_err = Some(e);
                         continue;
                     }
+                    timeline!("validate_end", batch_mods.len());
                     let mut finalize_queue: VecDeque<(String, PerModuleAuditOutcome)> =
                         VecDeque::with_capacity(batch_mods.len());
                     for (mod_name, ep) in batch_mods {
@@ -7890,6 +7920,7 @@ fn build_project_modules_native_inner(
                     while let Some((mod_name, (mod_audit_res, snap_auth_opt))) =
                         finalize_queue.pop_front()
                     {
+                        timeline!("finalize", mod_name);
                         let Some(origin) = pending_audit_meta.remove(&mod_name) else {
                             continue;
                         };
@@ -8710,8 +8741,10 @@ fn build_project_modules_native_inner(
                             }
                         }
                     }
+                    timeline!("finalize_end", pending_snap_records.len());
                     if kernel_audit && fatal_err.is_none() && !pending_snap_records.is_empty() {
                         for (_, snap, rep_mods, aud_mods) in pending_snap_records {
+                            timeline!("record_start", (rep_mods.len(), aud_mods.len()));
                             if let Err(e) = crate::zygote::record_snapshot_modules_in_store(
                                 store,
                                 &cfg,
@@ -8726,6 +8759,7 @@ fn build_project_modules_native_inner(
                             }
                         }
                         replay_batch.invalidate_memo();
+                        timeline!("record_end", ());
                     }
                 }
                 SchedulerEvent::CasHashFinished {
@@ -8901,6 +8935,7 @@ fn build_project_modules_native_inner(
             );
         }
     }
+    timeline!("end_validate_start", ());
     validate_materialized_artifacts(&cfg)?;
     timeline!("artifacts_done", report.modules_compiled);
     if profile_phases {

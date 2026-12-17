@@ -1846,9 +1846,12 @@ fn run_build(
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt, mut explicit_dag) = (Vec::new(), targets.clone(), None, None);
     if has_lake_config(&canon_dir) {
+        crate::module_builder::timeline!("output_config_start", ());
         let cfg = crate::module_builder::resolve_output_config(&canon_dir, is_untrusted, &targets)
             .with_context(|| format!("Static Lake config validation failed for {}", canon_dir.display()))?;
+        crate::module_builder::timeline!("output_config_end", ());
         let _ = crate::module_builder::workspace_lake_inputs_digest(&cfg)?;
+        crate::module_builder::timeline!("inputs_end", ());
         if is_untrusted && seed_shards {
             crate::module_builder::build_module_dag_with_trust(&cfg, &targets, true)?;
             anyhow::bail!("untrusted builds cannot seed shards");
@@ -1857,6 +1860,7 @@ fn run_build(
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
             let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets, effective_audit, trusted_audit)).transpose()?;
+            crate::module_builder::timeline!("coverage_end", ());
             ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
             let build_report = crate::module_builder::build_project_modules_native_with_audit(
                 store, &canon_dir, &targets, &effective_trust_domain, pin_level, is_untrusted, json_output, None, effective_audit,

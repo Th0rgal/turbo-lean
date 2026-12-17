@@ -78,6 +78,8 @@ pub(crate) fn scrape_raw_csimp_decls(src: &str) -> Vec<(String, bool)> {
     let comment_free = crate::splitter::strip_lean_comments(src);
     let clean = crate::splitter::strip_string_literals(&comment_free);
     let clean: &str = clean.as_ref();
+    // attr_list_has_csimp requires this exact word in the cleaned stream.
+    if !clean.contains("csimp") { return Vec::new(); }
     let mut out: BTreeSet<(String, bool)> = BTreeSet::new();
     let mut scopes: Vec<LeanScope> = Vec::new();
     let mut private_decls: HashSet<String> = HashSet::new();
@@ -608,12 +610,14 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
                 Ok(cfg) => cfg,
                 Err(_) => return Ok(()),
             };
+            crate::module_builder::timeline!("preflight_config_end", cfg.dep_pkgs.len());
             let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
             let mut entries = Vec::new();
             for dp in &cfg.dep_pkgs {
                 // A Mathlib-sized dependency has thousands of sources: scrape them in parallel
                 // (input order preserved) rather than adding seconds to every `check`.
                 let srcs = dep_package_sources(dp);
+                crate::module_builder::timeline!("dep_sources", srcs.len());
                 let scraped = super::env::par_map_indexed(srcs.len(), 64, workers, |i| {
                     fs::read_to_string(&srcs[i]).ok().map(|src_text| {
                         let module = module_label_for_dep_source(dp, &srcs[i]);
@@ -621,6 +625,7 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
                     })
                 });
                 entries.extend(scraped.into_iter().flatten().flatten());
+                crate::module_builder::timeline!("dep_scraped", entries.len());
             }
             (BTreeSet::new(), entries)
         }

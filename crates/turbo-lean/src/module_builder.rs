@@ -26,7 +26,7 @@ use std::time::Instant;
 use walkdir::WalkDir;
 
 // Diagnostic only. One clock across the driver, scheduler and scoped workers.
-static BUILD_CLOCK: OnceLock<Instant> = OnceLock::new();
+pub(crate) static BUILD_CLOCK: OnceLock<Instant> = OnceLock::new();
 
 pub(crate) fn start_build_timeline(start: Instant) {
     if std::env::var("TURBO_LEAN_BUILD_TIMELINE").as_deref() == Ok("1") {
@@ -41,6 +41,8 @@ macro_rules! timeline {
         }
     };
 }
+
+pub(crate) use timeline;
 
 fn timed_hash(kind: &str, path: &Path, bytes: &[u8]) -> [u8; 32] {
     let start = BUILD_CLOCK.get().map(|_| Instant::now());

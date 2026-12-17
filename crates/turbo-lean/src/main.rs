@@ -1532,11 +1532,13 @@ fn run(cli: Cli) -> Result<()> {
     // policy machinery and do not opt in.
     if matches!(&cli.command, Commands::Check { .. } | Commands::Build { .. }) {
         if let Some(ref dir) = dir {
+            module_builder::timeline!("preflight_start", ());
             lake_build::preflight_zero_config_csimp_import_policy(
                 std::path::Path::new(dir),
                 lake_build::CsimpPreflightScope::AllDependencyPackages,
                 true,
             )?;
+            module_builder::timeline!("preflight_end", ());
         }
     }
     if matches!(

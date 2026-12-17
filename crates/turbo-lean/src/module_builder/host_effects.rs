@@ -3654,6 +3654,56 @@ fn tail_policy_respects_budget_when_draining() {
     }
 }
 
+fn join_readers<T: Send>(audit: &[String], slots: usize,
+    replay: impl FnOnce() -> Result<()> + Send,
+    policy: impl Fn(&[String]) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    std::thread::scope(|s| {
+        let replay = s.spawn(replay);
+        let handles: Vec<_> = audit.chunks(audit.len().div_ceil(slots))
+            .map(|chunk| s.spawn(|| policy(chunk))).collect();
+        let replay = replay.join();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        replay.map_err(|_| anyhow::anyhow!("union replay panicked"))??;
+        results.into_iter().map(|v| v.unwrap_or_else(|_| Err(anyhow::anyhow!("policy panicked")))).collect()
+    })
+}
+
+#[test]
+fn joined_readers_require_both_results() {
+    let names = ["A".to_string(), "B".to_string()];
+    let barrier = std::sync::Barrier::new(3);
+    let maps = join_readers(&names, 2, || { barrier.wait(); Ok(()) },
+        |chunk| { barrier.wait(); Ok(chunk[0].clone()) }).unwrap();
+    assert_eq!(maps, names);
+    assert!(join_readers(&names, 2, || anyhow::bail!("replay"), |_| Ok(())).is_err());
+    assert!(join_readers(&names, 2, || Ok(()), |chunk| {
+        anyhow::ensure!(chunk[0] != "B", "policy"); Ok(())
+    }).is_err());
+    assert!(join_readers::<()>(&names, 1, || Ok(()), |_| panic!("reader")).is_err());
+    assert!(join_readers(&names, 1, || panic!("replay"), |_| Ok(())).is_err());
+}
+
+fn overlap_slots(free: usize, workers: usize, memory: usize, n: usize) -> Option<(usize, usize)> {
+    let total = free.min(workers).min(memory);
+    if total < 2 || n < 8 { return None; }
+    let policy = (total / 2).min(n.div_ceil(8)).min(8);
+    Some((total - policy, policy))
+}
+
+#[test]
+fn overlap_preserves_combined_budget() {
+    assert_eq!(overlap_slots(16, 16, 1, 64), None);
+    assert_eq!(overlap_slots(16, 16, 16, 64), Some((8, 8)));
+    for free in 0..=16 {
+        for memory in 0..=16 {
+            if let Some((r, p)) = overlap_slots(free, 9, memory, 33) {
+                assert!(r > 0 && p > 0 && r + p <= free.min(memory).min(9));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     store_root: &Path,
@@ -3749,6 +3799,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     // knob to raise; the diagnostic rides along so a module that still fails after the
     // smaller-unit retries below names the union-level cause beside its own error.
     let mut union_replay_diag: Option<String> = None;
+    let mut joined_policy = false;
     if is_untrusted && audit.len() > 1 {
         crate::zygote::kernel_replay_modules_exec_pinned(
             store_root,
@@ -3768,7 +3819,44 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         union_replay.extend(need_replay_dep.iter().cloned());
         union_replay.sort();
         union_replay.dedup();
-        match crate::zygote::kernel_replay_modules_exec_pinned(
+        timeline!("union_start", union_replay.len());
+        let plan = compile_load.filter(|_| pinned_fd.is_some()
+            && std::env::var_os("TURBO_LEAN_AUDIT_BATCH_SIZE").is_none()
+            && std::env::var("TURBO_LEAN_JOIN_AUDIT").as_deref() == Ok("1"))
+            .and_then(|load| {
+                let cores = std::thread::available_parallelism().ok()?.get();
+                let jobs = std::env::var("TURBO_LEAN_JOBS").ok()?.parse::<usize>().ok()?;
+                let budget = crate::zygote::replay_worker_budget_with_jobs(crate::zygote::replay_jobs_env(), false);
+                let rss = std::env::var("TURBO_LEAN_REPLAY_WORKER_RSS_MB").ok()
+                    .and_then(|v| v.parse::<u64>().ok()).filter(|&v| v > 0)
+                    .unwrap_or(crate::zygote::DEFAULT_REPLAY_WORKER_RSS_MB);
+                let memory = crate::shm_cache::policy_memory_headroom()? / rss.saturating_mul(1 << 20);
+                let free = cores.min(jobs).saturating_sub(load.load(Ordering::Relaxed));
+                overlap_slots(free, budget.parallelism, memory as usize, audit.len())
+                    .map(|slots| (slots, budget.per_worker_memory_mb.map(crate::zygote::rlimit_mb_for_worker_share)))
+            });
+        let replay_result = if let Some(((r, p), limit)) = plan {
+            timeline!("join_slots", (r, p));
+            // Policy observations stay private until the union and every reader
+            // succeed. A failed join aborts the batch without issuing authority.
+            let maps = join_readers(&audit, p,
+                || crate::zygote::replay_with_slot_limit(
+                    store_root, cfg, &union_replay, &parent_snap_lp, &[], false, pinned_fd, None, r),
+                |chunk| {
+                    crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
+                    timeline!("policy_start", chunk);
+                    let map = run_audit_chunk_subprocess_with_csimp(store_root, cfg, chunk,
+                        &snap_lp, &snap_binds, false, true, pinned_fd, limit)?;
+                    timeline!("policy_end", chunk);
+                    crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
+                    Ok::<_, anyhow::Error>(map)
+                })?;
+            crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_join")?;
+            maps.into_iter().for_each(record_mod_csimp);
+            joined_policy = true;
+            Ok(())
+        } else {
+            crate::zygote::kernel_replay_modules_exec_pinned(
             store_root,
             cfg,
             &union_replay,
@@ -3777,7 +3865,10 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
             false,
             pinned_fd,
             None,
-        ) {
+            )
+        };
+        timeline!("union_end", union_replay.len());
+        match replay_result {
             Ok(()) => {
                 let _ =
                     crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
@@ -3979,7 +4070,9 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
     let adaptive = !is_untrusted && explicit_audit_batch.is_none() && compile_load.is_some()
         && std::env::var("TURBO_LEAN_POLICY_CHUNK").as_deref() == Ok("adaptive");
     let serial_threshold = if adaptive { 4 } else { 8 };
-    if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > serial_threshold {
+    if joined_policy {
+        for m in &audit { record_snapshot_pass(&mut per_mod, m); }
+    } else if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > serial_threshold {
         // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase),
         // also bounded by `TURBO_LEAN_JOBS` so overlapped audit workers never oversubscribe
         // CPU cores alongside active compile workers.
@@ -4314,6 +4407,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
     if is_untrusted {
         crate::zygote::validate_untrusted_audit_caller_paths(cfg, lean_path_env, &[])?;
     }
+    timeline!("snapshot_start", mod_names.len());
     match crate::zygote::materialize_bound_audit_closure_in_epoch(
         cfg,
         mod_names,
@@ -4321,6 +4415,7 @@ pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
         epoch,
     ) {
         Ok(snap) => {
+            timeline!("snapshot_end", mod_names.len());
             let snap = std::sync::Arc::new(snap);
             run_audit_or_replay_batch_worker_bound_with_csimp(
                 store_root,
