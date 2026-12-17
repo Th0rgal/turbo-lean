@@ -1731,9 +1731,11 @@ fn run(cli: Cli) -> Result<()> {
             Some(&resolved_cache_root),
         );
     }
-    let db_warm_on_open = fs::metadata(resolved_cache_root.join("state.db"))
-        .map(|m| m.len() >= 4096)
-        .unwrap_or(false);
+    let db_warm_on_open = db::open_store_regular_nofollow(
+        &resolved_cache_root,
+        &resolved_cache_root.join("state.db"),
+    )
+    .is_ok_and(|(_, m)| m.len() >= 4096);
 
     if let Commands::AgentStep {
         ref file,

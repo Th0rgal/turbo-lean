@@ -3967,21 +3967,25 @@ fn collect_portable_actions(store: &TurboStore) -> Result<Vec<crate::db::ActionR
     Ok(actions)
 }
 
+type LocalBlobCandidates = Vec<(PathBuf, PathBuf)>;
+
 /// Where a local CAS blob's raw bytes may live (inflating cold `TLZ1` bodies first).
-fn local_blob_candidates(store: &TurboStore, hash: &str) -> Result<Vec<PathBuf>> {
+pub(crate) fn local_blob_candidates(store: &TurboStore, hash: &str) -> Result<LocalBlobCandidates> {
+    anyhow::ensure!(crate::db::canonical_digest(hash), "Invalid CAS blob digest `{hash}`");
     let shared = pack::shared_cas_blobs_dir_for_store(&store.root);
+    let shared_stop = shared.parent().unwrap_or(&shared).to_path_buf();
     Ok(vec![
-        store.ensure_blob_uncompressed(hash)?,
-        shared.join(&hash[..2]).join(hash),
-        shared.join(hash),
+        (store.root.clone(), store.ensure_blob_uncompressed(hash)?),
+        (shared_stop.clone(), shared.join(&hash[..2]).join(hash)),
+        (shared_stop, shared.join(hash)),
     ])
 }
 
-/// Raw bytes of a local CAS blob, BLAKE3- and size-checked.
-fn read_local_blob(candidates: &[PathBuf], hash: &str, size: u64) -> Result<Vec<u8>> {
-    for path in candidates {
-        if let Ok(bytes) = fs::read(path) {
-            if bytes.len() as u64 == size && blake3::hash(&bytes).to_hex().as_str() == hash {
+/// Raw bytes of a local CAS blob, `O_NOFOLLOW`-anchored, BLAKE3- and size-checked.
+pub(crate) fn read_local_blob(candidates: &[(PathBuf, PathBuf)], hash: &str, size: u64) -> Result<Vec<u8>> {
+    if crate::db::canonical_digest(hash) {
+        for (anchor, path) in candidates {
+            if let Some(bytes) = crate::db::read_cas_blob_verified_anchored(Some(anchor), path, hash, Some(size)) {
                 return Ok(bytes);
             }
         }
@@ -4180,7 +4184,7 @@ fn cas_push(
     let mut dep_files: HashMap<String, PathBuf> = HashMap::new();
     let mut by_cone_key: BTreeMap<&str, Vec<&crate::module_builder::DepConePublication>> =
         BTreeMap::new();
-    let mut csimp_cands: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut csimp_cands: HashMap<String, LocalBlobCandidates> = HashMap::new();
     for c in dep_cones {
         by_cone_key.entry(c.key.as_str()).or_default().push(c);
         if let Some(cs) = &c.csimp_posture {
@@ -4270,7 +4274,7 @@ fn cas_push(
         .iter()
         .map(|h| {
             let candidates = match dep_files.get(h) {
-                Some(p) => vec![p.clone()],
+                Some(p) => vec![(pack_stage.path().to_path_buf(), p.clone())],
                 None => local_blob_candidates(store, h)?,
             };
             Ok((h.clone(), sizes[h], candidates))

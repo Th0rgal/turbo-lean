@@ -833,7 +833,7 @@ fn load_cached_head_entry(
     let repo_root = resolve_git_toplevel(canon_dir).ok()?;
     let sha = resolve_git_head_sha(&repo_root, "HEAD")?;
     let (cache_file, _) = git_head_tree_cache_paths(store, &repo_root, canon_dir, &sha, toolchain)?;
-    let bytes = fs::read(&cache_file).ok()?;
+    let bytes = crate::shm_cache::read_staging_nofollow(&cache_file)?;
     let mut cached_map =
         serde_json::from_slice::<std::collections::HashMap<String, CachedHeadFileEntry>>(&bytes)
             .ok()?;
@@ -981,8 +981,8 @@ pub(crate) fn warm_git_head_tree_cache(
     else {
         return;
     };
-    if cache_file.exists() {
-        if let Ok(stat_bytes) = fs::read(&stats_file) {
+    if crate::shm_cache::staging_exists_nofollow(&cache_file) {
+        if let Some(stat_bytes) = crate::shm_cache::read_staging_nofollow(&stats_file) {
             if let Ok(stat_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, (i64, i64, i64)>,
             >(&stat_bytes)
@@ -1002,7 +1002,7 @@ pub(crate) fn warm_git_head_tree_cache(
                 }
             }
         }
-        if let Ok(bytes) = fs::read(&cache_file) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
             >(&bytes)
@@ -3477,12 +3477,12 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
         let stats_file_opt = head_tree_cache_paths_opt.as_ref().map(|(_, sf)| sf.clone());
         let prechecked_stats = stats_file_opt
             .as_ref()
-            .and_then(|sf| fs::read(sf).ok())
+            .and_then(|sf| crate::shm_cache::read_staging_nofollow(sf))
             .and_then(|sb| {
                 serde_json::from_slice::<std::collections::HashMap<String, (i64, i64, i64)>>(&sb)
                     .ok()
             });
-        if let Ok(bytes) = fs::read(cache_file) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
             >(&bytes)

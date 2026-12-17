@@ -70,6 +70,10 @@ pub(crate) fn shared_cas_blobs_dir() -> std::path::PathBuf {
     base.join(format!("turbo_lean_shared_cas_blobs_{}", uid))
 }
 
+pub(crate) fn shared_cas_blobs_dir_exists() -> bool {
+    crate::db::open_dir_fd(&shared_cas_blobs_dir(), true).is_ok()
+}
+
 pub(crate) fn shared_cas_blobs_dir_for_store(store_root: &Path) -> std::path::PathBuf {
     #[cfg(unix)]
     let uid = unsafe { libc::geteuid() };
@@ -128,54 +132,44 @@ pub(super) fn ensure_blob_in_shared_cas(
     let shared_dir = shared_blobs.join(prefix);
     let stop_at = shared_blobs.parent().unwrap_or(shared_blobs);
     let created = if !seen_prefix[p_idx] {
-        let Ok(dirs) = crate::db::ensure_dir_tracking(&shared_dir, stop_at) else {
-            return false;
-        };
+        let Ok(dirs) = crate::db::ensure_dir_tracking(&shared_dir, stop_at) else { return false };
         seen_prefix[p_idx] = true;
         dirs
     } else {
         Vec::new()
     };
     let shared_dest = shared_dir.join(bh);
-    if let Ok((mut f, meta)) = crate::db::open_regular_nofollow(&shared_dest) {
+    if let Ok((mut f, meta)) = crate::db::open_store_regular_nofollow(stop_at, &shared_dest) {
         #[cfg(unix)]
         let owned = crate::db::is_exclusively_created_immutable_cas_inode(&meta, bh);
         #[cfg(not(unix))]
         let owned = true;
         if owned {
             let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
-            if f.read_to_end(&mut buf).is_ok()
-                && buf.len() as u64 == expected_len
-                && blake3::hash(&buf).to_hex().as_str() == bh
-            {
-                let ok = crate::db::durability_barrier(&f).is_ok()
-                    && crate::db::sync_dir(&shared_dir).is_ok();
+            if f.read_to_end(&mut buf).is_ok() && buf.len() as u64 == expected_len && blake3::hash(&buf).to_hex().as_str() == bh {
+                let ok = crate::db::durability_barrier(&f).is_ok() && crate::db::sync_store_dir(stop_at, &shared_dir).is_ok();
                 for dir in &created {
-                    if crate::db::sync_dir(dir).is_err() {
-                        return false;
-                    }
+                    if crate::db::sync_store_dir(stop_at, dir).is_err() { return false; }
                 }
-                if ok {
-                    return true;
-                }
+                if ok { return true; }
             }
         }
     }
     let Ok(src) = store.ensure_blob_uncompressed(bh) else {
-        for dir in &created {
-            let _ = crate::db::sync_dir(dir);
-        }
+        for dir in &created { let _ = crate::db::sync_store_dir(stop_at, dir); }
         return false;
     };
-    let ok =
-        crate::db::publish_verified_durable_blob(&src, &shared_dest, bh, expected_len, &created)
-            .is_ok();
+    let ok = crate::db::publish_verified_durable_blob_anchored(Some(&store.root), Some(stop_at), &src, &shared_dest, bh, expected_len, &created).is_ok();
     if !ok {
-        for dir in &created {
-            let _ = crate::db::sync_dir(dir);
-        }
+        for dir in &created { let _ = crate::db::sync_store_dir(stop_at, dir); }
     }
     ok
+}
+
+fn write_last_full_export_durable(store_root: &Path, header_only: bool, n_acts: usize, n_blobs: usize, raw_bytes: u64, stream: &[u8]) -> Result<()> {
+    let leaf = if header_only { "last_full_export_1.bin" } else { "last_full_export_0.bin" };
+    let buf = encode_last_full_export_with_epoch(n_acts, n_blobs, raw_bytes, stream, crate::TURBO_LEAN_BUILD_EPOCH);
+    crate::db::write_in_store_subdir_durable(store_root, "locks", leaf, 0o644, &buf)
 }
 
 pub(super) fn verify_cached_pack_stream_integrity_at_root(
@@ -209,6 +203,7 @@ pub(super) fn verify_cached_pack_stream_integrity_at_root(
     if is_v2 {
         let mut cursor = 16 + hlen;
         for b in &m.blobs {
+            if !crate::db::canonical_digest(&b.blob_hash) { return false; }
             let prefix = blob_hash_prefix(&b.blob_hash);
             let sz = b.size_bytes as usize;
             let Some(end) = cursor.checked_add(sz) else {
@@ -241,7 +236,7 @@ pub(super) fn verify_cached_pack_stream_integrity_at_root(
         let shared_blobs = shared_cas_blobs_dir_for_store(store_root);
         let shared_shm = shared_cas_blobs_dir();
         for b in &m.blobs {
-            if b.blob_hash.len() < 2 {
+            if !crate::db::canonical_digest(&b.blob_hash) {
                 return false;
             }
             let prefix = &b.blob_hash[..2];
@@ -336,11 +331,14 @@ pub(crate) fn recover_packed_blob(store: &TurboStore, hash: &str) -> Option<Vec<
     }
     let tag = blake3::hash(store.root.to_string_lossy().as_bytes()).to_hex();
     let prefix = format!("pack_exp_v2_{}_", &tag[..16]);
-    fs::read_dir(store.fast_staging_dir()).ok()?.flatten().find_map(|entry| {
-        let name = entry.file_name();
-        let name = name.to_str()?;
+    use std::os::unix::io::AsRawFd;
+    let st_fd = crate::shm_cache::open_staging_dir_nofollow(&store.fast_staging_dir()).ok()?;
+    crate::db::list_dir_entries_fd(&st_fd).ok()?.into_iter().find_map(|(fname, _)| {
+        let name = fname.to_str()?;
         if !name.starts_with(&prefix) || !name.ends_with("_0.bin") { return None; }
-        let (file, _) = crate::db::open_regular_nofollow(&entry.path()).ok()?;
+        let (file, _) = crate::db::c_store_leaf(name)
+            .and_then(|c| crate::db::open_regular_at_nofollow(st_fd.as_raw_fd(), &c))
+            .ok()?;
         let mut buf = Vec::new();
         file.take(24 + 64 * 1024 * 1024).read_to_end(&mut buf).ok()?;
         let stream = buf.get(24..)?;
@@ -475,9 +473,9 @@ pub fn export_pack_with_options(
                     if only_portable { 1 } else { 0 },
                     if header_only_shared_cas { 1 } else { 0 }
                 ));
-                if !header_only_shared_cas || shared_cas_blobs_dir().exists() {
-                    if let Some((mut cached_bytes, _)) =
-                        crate::db::read_regular_nofollow(&cache_file)
+                if !header_only_shared_cas || shared_cas_blobs_dir_exists() {
+                    if let Some(mut cached_bytes) =
+                        crate::shm_cache::read_staging_nofollow(&cache_file)
                     {
                         if cached_bytes.len() >= 24 {
                             let n_acts = read_u64_le_at(&cached_bytes, 0) as usize;
@@ -492,40 +490,8 @@ pub fn export_pack_with_options(
                                 raw_bytes,
                                 replay_cnt as usize,
                             ) {
-                                if only_portable {
-                                    let locks_dir = store.root.join("locks");
-                                    if let Ok(created) =
-                                        crate::db::ensure_dir_tracking(&locks_dir, &store.root)
-                                    {
-                                        let last_file = locks_dir.join(format!(
-                                            "last_full_export_{}.bin",
-                                            if header_only_shared_cas { 1 } else { 0 }
-                                        ));
-                                        if read_last_full_export_with_epoch(
-                                            &store.root,
-                                            header_only_shared_cas,
-                                            crate::TURBO_LEAN_BUILD_EPOCH,
-                                        )
-                                        .is_none()
-                                        {
-                                            let full_cache = encode_last_full_export_with_epoch(
-                                                n_acts,
-                                                n_blobs,
-                                                raw_bytes,
-                                                &stream,
-                                                crate::TURBO_LEAN_BUILD_EPOCH,
-                                            );
-                                            let _ = crate::db::write_bytes_durable(
-                                                &last_file,
-                                                &full_cache,
-                                                &created,
-                                            );
-                                        } else {
-                                            for dir in &created {
-                                                let _ = crate::db::sync_dir(dir);
-                                            }
-                                        }
-                                    }
+                                if only_portable && read_last_full_export_with_epoch(&store.root, header_only_shared_cas, crate::TURBO_LEAN_BUILD_EPOCH).is_none() {
+                                    write_last_full_export_durable(&store.root, header_only_shared_cas, n_acts, n_blobs, raw_bytes, &stream)?;
                                 }
                                 if load_cached_portable_manifest_with_epoch(
                                     &store.root,
@@ -548,7 +514,7 @@ pub fn export_pack_with_options(
                                 }
                                 return Ok((n_acts, n_blobs, raw_bytes, stream));
                             }
-                            let _ = fs::remove_file(&cache_file);
+                            let _ = crate::shm_cache::unlink_staging_nofollow(&cache_file);
                         }
                     }
                 }
@@ -567,8 +533,8 @@ pub fn export_pack_with_options(
         if let Some(ref cf) = full_export_cache_path {
             if let Some(s) = cf.to_str().and_then(|s| s.strip_suffix("_0.bin")) {
                 let v3_file = std::path::PathBuf::from(format!("{}_1.bin", s));
-                if shared_cas_blobs_dir().exists() {
-                    if let Some((v3_cached, _)) = crate::db::read_regular_nofollow(&v3_file) {
+                if shared_cas_blobs_dir_exists() {
+                    if let Some(v3_cached) = crate::shm_cache::read_staging_nofollow(&v3_file) {
                         if v3_cached.len() >= 40 && &v3_cached[24..32] == b"TLPK\x00\x00\x00\x03" {
                             let n_acts = read_u64_le_at(&v3_cached, 0) as usize;
                             let n_blobs = read_u64_le_at(&v3_cached, 8) as usize;
@@ -636,48 +602,9 @@ pub fn export_pack_with_options(
                                         cache_buf.extend_from_slice(&stream);
                                         let _ = crate::shm_cache::atomic_write_shm(cf, &cache_buf);
                                         if only_portable {
-                                            let locks_dir = store.root.join("locks");
-                                            if let Ok(created) = crate::db::ensure_dir_tracking(
-                                                &locks_dir,
-                                                &store.root,
-                                            ) {
-                                                let last_0 =
-                                                    locks_dir.join("last_full_export_0.bin");
-                                                let last_0_buf = encode_last_full_export_with_epoch(
-                                                    n_acts,
-                                                    n_blobs,
-                                                    raw_bytes,
-                                                    &stream,
-                                                    crate::TURBO_LEAN_BUILD_EPOCH,
-                                                );
-                                                let _ = crate::db::write_bytes_durable(
-                                                    &last_0,
-                                                    &last_0_buf,
-                                                    &created,
-                                                );
-                                                let last_1 =
-                                                    locks_dir.join("last_full_export_1.bin");
-                                                if read_last_full_export_with_epoch(
-                                                    &store.root,
-                                                    true,
-                                                    crate::TURBO_LEAN_BUILD_EPOCH,
-                                                )
-                                                .is_none()
-                                                {
-                                                    let last_1_buf =
-                                                        encode_last_full_export_with_epoch(
-                                                            n_acts,
-                                                            n_blobs,
-                                                            raw_bytes,
-                                                            &v3_cached[24..],
-                                                            crate::TURBO_LEAN_BUILD_EPOCH,
-                                                        );
-                                                    let _ = crate::db::write_bytes_durable(
-                                                        &last_1,
-                                                        &last_1_buf,
-                                                        &created,
-                                                    );
-                                                }
+                                            write_last_full_export_durable(&store.root, false, n_acts, n_blobs, raw_bytes, &stream)?;
+                                            if read_last_full_export_with_epoch(&store.root, true, crate::TURBO_LEAN_BUILD_EPOCH).is_none() {
+                                                write_last_full_export_durable(&store.root, true, n_acts, n_blobs, raw_bytes, &v3_cached[24..])?;
                                             }
                                         }
                                         if load_cached_portable_manifest_with_epoch(
@@ -1006,56 +933,21 @@ pub fn export_pack_with_options(
             cache_buf.extend_from_slice(&pack_stream);
             let _ = crate::shm_cache::atomic_write_shm(&cache_file, &cache_buf);
             if only_portable {
-                let locks_dir = store.root.join("locks");
-                if let Ok(created) = crate::db::ensure_dir_tracking(&locks_dir, &store.root) {
-                    let last_file = locks_dir.join(format!(
-                        "last_full_export_{}.bin",
-                        if header_only_shared_cas { 1 } else { 0 }
-                    ));
-                    let last_buf = encode_last_full_export_with_epoch(
-                        n_acts,
-                        n_blobs,
-                        total_raw_bytes,
-                        &pack_stream,
-                        crate::TURBO_LEAN_BUILD_EPOCH,
-                    );
-                    let _ = crate::db::write_bytes_durable(&last_file, &last_buf, &created);
-                }
+                write_last_full_export_durable(&store.root, header_only_shared_cas, n_acts, n_blobs, total_raw_bytes, &pack_stream)?;
             }
             if !header_only_shared_cas {
-                if let Some(s) = cache_file.to_str() {
-                    if let Some(v3_str) = s.strip_suffix("_0.bin") {
-                        let v3_file = std::path::PathBuf::from(format!("{}_1.bin", v3_str));
-                        let mut v3_stream = Vec::with_capacity(16 + header_json.len());
-                        v3_stream.extend_from_slice(b"TLPK\x00\x00\x00\x03");
-                        v3_stream.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
-                        v3_stream.extend_from_slice(&header_json);
-                        let mut v3_buf = Vec::with_capacity(24 + v3_stream.len());
-                        v3_buf.extend_from_slice(&(n_acts as u64).to_le_bytes());
-                        v3_buf.extend_from_slice(&(n_blobs as u64).to_le_bytes());
-                        v3_buf.extend_from_slice(&total_raw_bytes.to_le_bytes());
-                        v3_buf.extend_from_slice(&v3_stream);
-                        let _ = crate::shm_cache::atomic_write_shm(&v3_file, &v3_buf);
-                        if only_portable {
-                            let locks_dir = store.root.join("locks");
-                            if let Ok(created) =
-                                crate::db::ensure_dir_tracking(&locks_dir, &store.root)
-                            {
-                                let last_v3 = locks_dir.join("last_full_export_1.bin");
-                                let last_v3_buf = encode_last_full_export_with_epoch(
-                                    n_acts,
-                                    n_blobs,
-                                    total_raw_bytes,
-                                    &v3_stream,
-                                    crate::TURBO_LEAN_BUILD_EPOCH,
-                                );
-                                let _ = crate::db::write_bytes_durable(
-                                    &last_v3,
-                                    &last_v3_buf,
-                                    &created,
-                                );
-                            }
-                        }
+                if let Some(v3_str) = cache_file.to_str().and_then(|s| s.strip_suffix("_0.bin")) {
+                    let v3_file = std::path::PathBuf::from(format!("{v3_str}_1.bin"));
+                    let mut v3_stream = Vec::with_capacity(16 + header_json.len());
+                    v3_stream.extend_from_slice(b"TLPK\x00\x00\x00\x03");
+                    v3_stream.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+                    v3_stream.extend_from_slice(&header_json);
+                    let mut v3_buf = Vec::with_capacity(24 + v3_stream.len());
+                    for v in [n_acts as u64, n_blobs as u64, total_raw_bytes] { v3_buf.extend_from_slice(&v.to_le_bytes()); }
+                    v3_buf.extend_from_slice(&v3_stream);
+                    let _ = crate::shm_cache::atomic_write_shm(&v3_file, &v3_buf);
+                    if only_portable {
+                        write_last_full_export_durable(&store.root, true, n_acts, n_blobs, total_raw_bytes, &v3_stream)?;
                     }
                 }
             }
@@ -1398,147 +1290,90 @@ pub fn prestage_blobs_from_shared_cas(
     }
     let mut created_parents: Vec<std::path::PathBuf> = Vec::new();
     let root_preexisted = store_root.exists();
-    if fs::create_dir_all(store_root).is_err() {
-        return None;
-    }
-    if !root_preexisted {
-        if let Some(parent) = store_root.parent().filter(|p| !p.as_os_str().is_empty()) {
-            created_parents.push(parent.to_path_buf());
-        }
-    }
-    let shared_blobs = shared_cas_blobs_dir_for_store(store_root);
-    let shared_blobs_shm = shared_cas_blobs_dir();
-    let store_blobs = store_root.join("blobs");
-
+    if fs::create_dir_all(store_root).is_err() { return None; }
+    let root_parent = (!root_preexisted).then(|| store_root.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)).flatten();
+    let sync_created_parents = |dirs: &mut Vec<std::path::PathBuf>| -> bool {
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        dirs.dedup();
+        let mut ok = dirs.drain(..).fold(true, |acc, dir| acc & crate::db::sync_store_dir(store_root, &dir).is_ok());
+        if let Some(ref rp) = root_parent { ok &= crate::db::sync_dir(rp).is_ok(); }
+        ok
+    };
+    let (shared_blobs, shared_blobs_shm, store_blobs) = (shared_cas_blobs_dir_for_store(store_root), shared_cas_blobs_dir(), store_root.join("blobs"));
     let mut seen_prefix = [false; 256];
     for b in &manifest.blobs {
         let prefix = blob_hash_prefix(&b.blob_hash);
         let p_idx = u8::from_str_radix(prefix, 16).unwrap_or(0) as usize;
-        if !seen_prefix[p_idx] {
-            seen_prefix[p_idx] = true;
-            match crate::db::ensure_dir_tracking(&store_blobs.join(prefix), store_root) {
-                Ok(parents) => created_parents.extend(parents),
-                Err(_) => {
-                    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                    created_parents.dedup();
-                    for dir in &created_parents {
-                        let _ = crate::db::sync_dir(dir);
-                    }
-                    return None;
-                }
-            }
+        if !std::mem::replace(&mut seen_prefix[p_idx], true) {
+            let Ok(parents) = crate::db::ensure_dir_tracking(&store_blobs.join(prefix), store_root) else {
+                let _ = sync_created_parents(&mut created_parents);
+                return None;
+            };
+            created_parents.extend(parents);
         }
     }
 
-    let mut staged_blobs = Vec::with_capacity(manifest.blobs.len());
-    let mut total_newly_written = 0usize;
+    let (mut staged_blobs, mut total_newly_written) = (Vec::with_capacity(manifest.blobs.len()), 0usize);
     for b in &manifest.blobs {
         let prefix = blob_hash_prefix(&b.blob_hash);
         let dest = store_blobs.join(prefix).join(&b.blob_hash);
         #[cfg(unix)]
         let inode = {
             use std::os::unix::fs::MetadataExt;
-            let sync_created_parents = |dirs: &mut Vec<std::path::PathBuf>| {
-                dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                dirs.dedup();
-                for dir in dirs.iter() {
-                    let _ = crate::db::sync_dir(dir);
-                }
-            };
             let mut existing_local_verified: Option<Vec<u8>> = None;
-            if let Ok((mut f, m)) = crate::db::open_regular_nofollow(&dest) {
-                let mut buf = Vec::with_capacity(m.len().min(64 * 1024 * 1024) as usize);
-                if f.read_to_end(&mut buf).is_ok() {
-                    if buf.len() as u64 == b.size_bytes
-                        && blake3::hash(&buf).to_hex().as_str() == b.blob_hash
-                    {
-                        if crate::db::is_exclusively_created_immutable_cas_inode(&m, &b.blob_hash) {
-                            let durable = crate::db::durability_barrier(&f).is_ok()
-                                && crate::db::sync_dir(dest.parent().unwrap_or(&store_blobs))
-                                    .is_ok();
-                            if !durable {
-                                sync_created_parents(&mut created_parents);
-                                return None;
-                            }
-                            staged_blobs.push((
-                                b.blob_hash.clone(),
-                                b.kind.clone(),
-                                b.size_bytes as i64,
-                                m.ino() as i64,
-                            ));
-                            continue;
-                        }
-                        existing_local_verified = Some(buf);
-                    } else if buf.len() >= 12 && &buf[..4] == b"TLZ1" {
-                        let hdr_len = u64::from_le_bytes(buf[4..12].try_into().unwrap());
-                        if hdr_len == b.size_bytes {
-                            if let Some(raw) = crate::db::decompress_tlz1(&buf) {
-                                if raw.len() as u64 == b.size_bytes
-                                    && blake3::hash(&raw).to_hex().as_str() == b.blob_hash
+            match crate::db::open_store_regular_nofollow(store_root, &dest) {
+                Ok((mut f, m)) => {
+                    let mut buf = Vec::with_capacity(m.len().min(64 * 1024 * 1024) as usize);
+                    if f.read_to_end(&mut buf).is_ok() {
+                        if buf.len() as u64 == b.size_bytes && blake3::hash(&buf).to_hex().as_str() == b.blob_hash {
+                            if crate::db::is_exclusively_created_immutable_cas_inode(&m, &b.blob_hash) {
+                                if crate::db::durability_barrier(&f).is_err()
+                                    || crate::db::sync_store_dir(store_root, dest.parent().unwrap_or(&store_blobs)).is_err()
                                 {
-                                    existing_local_verified = Some(raw);
+                                    let _ = sync_created_parents(&mut created_parents);
+                                    return None;
                                 }
+                                staged_blobs.push((b.blob_hash.clone(), b.kind.clone(), b.size_bytes as i64, m.ino() as i64));
+                                continue;
+                            }
+                            existing_local_verified = Some(buf);
+                        } else if buf.len() >= 12 && &buf[..4] == b"TLZ1" && u64::from_le_bytes(buf[4..12].try_into().unwrap()) == b.size_bytes {
+                            if let Some(raw) = crate::db::decompress_tlz1(&buf).filter(|r| r.len() as u64 == b.size_bytes && blake3::hash(r).to_hex().as_str() == b.blob_hash) {
+                                existing_local_verified = Some(raw);
                             }
                         }
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => { let _ = sync_created_parents(&mut created_parents); return None; }
             }
             if let Some(local_raw) = existing_local_verified {
-                let Ok(re_sealed_ino) =
-                    crate::db::write_blob_atomic(store_root, &dest, &b.blob_hash, &local_raw, true)
-                else {
-                    sync_created_parents(&mut created_parents);
+                let Ok(re_sealed_ino) = crate::db::write_blob_atomic(store_root, &dest, &b.blob_hash, &local_raw, true) else {
+                    let _ = sync_created_parents(&mut created_parents);
                     return None;
                 };
                 total_newly_written += 1;
-                staged_blobs.push((
-                    b.blob_hash.clone(),
-                    b.kind.clone(),
-                    b.size_bytes as i64,
-                    re_sealed_ino,
-                ));
+                staged_blobs.push((b.blob_hash.clone(), b.kind.clone(), b.size_bytes as i64, re_sealed_ino));
                 continue;
             }
-            let shared_p = shared_blobs.join(prefix).join(&b.blob_hash);
-            let shared_p_alt = shared_blobs_shm.join(prefix).join(&b.blob_hash);
+            let (shared_p, shared_p_alt) = (shared_blobs.join(prefix).join(&b.blob_hash), shared_blobs_shm.join(prefix).join(&b.blob_hash));
+            let (shared_stop, shared_alt_stop) = (shared_blobs.parent().unwrap_or(&shared_blobs), shared_blobs_shm.parent().unwrap_or(&shared_blobs_shm));
             let mut from_alt = false;
-            let published_ino = match crate::db::publish_verified_durable_blob(
-                &shared_p,
-                &dest,
-                &b.blob_hash,
-                b.size_bytes,
-                &[],
-            ) {
+            let published_ino = match crate::db::publish_verified_durable_blob_anchored(Some(shared_stop), Some(store_root), &shared_p, &dest, &b.blob_hash, b.size_bytes, &[]) {
                 Ok(ino) => Ok(ino),
                 Err(_) if shared_p_alt != shared_p => {
                     from_alt = true;
-                    crate::db::publish_verified_durable_blob(
-                        &shared_p_alt,
-                        &dest,
-                        &b.blob_hash,
-                        b.size_bytes,
-                        &[],
-                    )
+                    crate::db::publish_verified_durable_blob_anchored(Some(shared_alt_stop), Some(store_root), &shared_p_alt, &dest, &b.blob_hash, b.size_bytes, &[])
                 }
                 Err(e) => Err(e),
             };
             let Ok(ino) = published_ino else {
-                sync_created_parents(&mut created_parents);
+                let _ = sync_created_parents(&mut created_parents);
                 return None;
             };
             if from_alt {
-                let shared_parent = shared_p.parent().unwrap_or(&shared_blobs);
-                let shared_stop = shared_blobs.parent().unwrap_or(&shared_blobs);
-                if let Ok(shared_created) =
-                    crate::db::ensure_dir_tracking(shared_parent, shared_stop)
-                {
-                    let _ = crate::db::publish_verified_durable_blob(
-                        &dest,
-                        &shared_p,
-                        &b.blob_hash,
-                        b.size_bytes,
-                        &shared_created,
-                    );
+                if let Ok(shared_created) = crate::db::ensure_dir_tracking(shared_p.parent().unwrap_or(&shared_blobs), shared_stop) {
+                    let _ = crate::db::publish_verified_durable_blob_anchored(Some(store_root), Some(shared_stop), &dest, &shared_p, &b.blob_hash, b.size_bytes, &shared_created);
                 }
             }
             total_newly_written += 1;
@@ -1548,28 +1383,14 @@ pub fn prestage_blobs_from_shared_cas(
         let inode = {
             let shared_p = shared_blobs.join(prefix).join(&b.blob_hash);
             if !dest.exists() {
-                if fs::hard_link(&shared_p, &dest).is_err() {
-                    return None;
-                }
+                if fs::hard_link(&shared_p, &dest).is_err() { return None; }
                 total_newly_written += 1;
             }
             0i64
         };
-        staged_blobs.push((
-            b.blob_hash.clone(),
-            b.kind.clone(),
-            b.size_bytes as i64,
-            inode,
-        ));
+        staged_blobs.push((b.blob_hash.clone(), b.kind.clone(), b.size_bytes as i64, inode));
     }
-    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    created_parents.dedup();
-    for dir in created_parents {
-        if crate::db::sync_dir(&dir).is_err() {
-            return None;
-        }
-    }
-    Some((staged_blobs, total_newly_written))
+    sync_created_parents(&mut created_parents).then_some((staged_blobs, total_newly_written))
 }
 
 pub fn try_stateless_cold_import_with_domain(
@@ -1579,6 +1400,7 @@ pub fn try_stateless_cold_import_with_domain(
     trusted_pubkey: Option<&str>,
     allow_unattested_trusted: bool,
 ) -> Option<(usize, usize)> {
+    crate::db::check_store_sqlite_files_nofollow(store_root).ok()?;
     let (file_len, magic, header_buf) = read_pack_header_from_file(input_path)?;
     let header_len = header_buf.len();
     let manifest = serde_json::from_slice::<PackManifest>(&header_buf).ok()?;
@@ -1644,20 +1466,20 @@ pub(crate) fn try_stateless_warm_import_with_domain_and_epoch(
     allow_unattested_trusted: bool,
     expected_epoch: &str,
 ) -> Option<(usize, usize)> {
-    let locks_dir = store_root.join("locks");
-    let db_warm = fs::metadata(store_root.join("state.db"))
-        .map(|m| m.len() >= 4096)
-        .unwrap_or(false);
-    if !db_warm {
-        if fs::remove_file(locks_dir.join("last_import_stamp")).is_ok() {
-            let _ = crate::db::sync_dir(&locks_dir);
-        }
+    if crate::db::open_store_subdir_fd(store_root, "locks", false)
+        .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+    {
         return None;
     }
-    if list_pending_deferred_pack_files(&locks_dir)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
+    let locks_dir = store_root.join("locks");
+    let db_warm = crate::db::check_store_sqlite_files_nofollow(store_root)
+        .ok()?
+        .is_some_and(|len| len >= 4096);
+    if !db_warm {
+        let _ = crate::db::unlink_in_store_subdir(store_root, "locks", "last_import_stamp", true);
+        return None;
+    }
+    if !matches!(list_pending_deferred_pack_files(&locks_dir), Ok(v) if v.is_empty()) {
         return None;
     }
     let (saved_stamp, n_acts, n_blobs, saved_td) =
@@ -1721,11 +1543,14 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
     );
     let store_root = store.root.clone();
     let locks_dir = store_root.join("locks");
-    let stamp_file = locks_dir.join("last_import_stamp");
     let write_stamp = || -> Result<()> {
-        let created = crate::db::ensure_dir_tracking(&locks_dir, &store_root)?;
-        crate::db::write_bytes_durable(&stamp_file, stamp_val.as_bytes(), &created)?;
-        Ok(())
+        crate::db::write_in_store_subdir_durable(
+            &store_root,
+            "locks",
+            "last_import_stamp",
+            0o644,
+            stamp_val.as_bytes(),
+        )
     };
     let mut effective_blobs: std::borrow::Cow<'_, [(String, String, i64, i64)]> =
         std::borrow::Cow::Borrowed(staged_blobs);
@@ -1773,9 +1598,7 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
         effective_newly_written = effective_newly_written.max(restaged_new.max(1));
     }
 
-    let has_pending_deferred = list_pending_deferred_pack_files(&locks_dir)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false);
+    let has_pending_deferred = !list_pending_deferred_pack_files(&locks_dir)?.is_empty();
     let installed_replayed = if td == "trusted"
         && !manifest.replayed_oleans.is_empty()
         && pack_manifest_has_verified_ed25519(manifest, trusted_pubkey)
@@ -1810,9 +1633,8 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
                             .unwrap_or(false))
             })
         {
-            if fs::read_to_string(&stamp_file)
-                .map(|s| s == stamp_val)
-                .unwrap_or(false)
+            if crate::db::read_in_store_subdir(&store.root, "locks", "last_import_stamp")?
+                .is_some_and(|(b, _)| b == stamp_val.as_bytes())
             {
                 if installed_replayed > 0 {
                     store.sync_sqlite_durable()?;
@@ -1924,6 +1746,7 @@ pub fn try_read_and_prestage_pack(
     store_root: &Path,
     input_path: &Path,
 ) -> Option<PrefetchedPackPrestage> {
+    crate::db::check_store_sqlite_files_nofollow(store_root).ok()?;
     let (file_len, magic, header_buf) = read_pack_header_from_file(input_path)?;
     let header_len = header_buf.len();
     let manifest = serde_json::from_slice::<PackManifest>(&header_buf).ok()?;
@@ -2140,36 +1963,30 @@ pub fn import_pack_bytes_with_policy(
             let inode = {
                 use crate::db::{
                     durability_barrier, is_exclusively_created_immutable_cas_inode,
-                    open_regular_nofollow, sync_dir, write_blob_atomic,
+                    open_store_regular_nofollow, stat_store_nofollow, sync_store_dir, write_blob_atomic,
                 };
                 use std::os::unix::fs::MetadataExt;
                 let len = blob_bytes.len() as u64;
-                let existing_intact = (|| -> Option<(fs::File, fs::Metadata)> {
-                    let (mut f, m) = open_regular_nofollow(&dest).ok()?;
-                    if m.len() != len
-                        || !is_exclusively_created_immutable_cas_inode(&m, &b.blob_hash)
-                    {
-                        return None;
-                    }
-                    let mut buf = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
-                    f.read_to_end(&mut buf).ok()?;
-                    if buf.len() as u64 != len
-                        || blake3::hash(&buf).to_hex().as_str() != b.blob_hash
-                    {
-                        return None;
-                    }
-                    Some((f, m))
-                })();
+                let existing_intact = match open_store_regular_nofollow(root_dir, &dest) {
+                    Ok((mut f, m)) => (m.len() == len && is_exclusively_created_immutable_cas_inode(&m, &b.blob_hash)).then(|| {
+                        let mut buf = Vec::with_capacity(len.min(64 * 1024 * 1024) as usize);
+                        (f.read_to_end(&mut buf).is_ok() && buf.len() as u64 == len && blake3::hash(&buf).to_hex().as_str() == b.blob_hash).then_some((f, m))
+                    }).flatten(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                };
                 match existing_intact {
                     Some((f, m)) => {
                         durability_barrier(&f)?;
-                        if let Some(parent) = dest.parent() {
-                            sync_dir(parent)?;
-                        }
+                        if let Some(parent) = dest.parent() { sync_store_dir(root_dir, parent)?; }
                         m.ino() as i64
                     }
                     None => {
-                        let replace = fs::symlink_metadata(&dest).is_ok();
+                        let replace = match stat_store_nofollow(root_dir, &dest) {
+                            Ok(_) => true,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(e) => return Err(e.into()),
+                        };
                         newly_written += 1;
                         write_blob_atomic(root_dir, &dest, &b.blob_hash, blob_bytes, replace)?
                     }
@@ -2208,7 +2025,7 @@ pub fn import_pack_bytes_with_policy(
         dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
         dirs.dedup();
         for dir in dirs.drain(..) {
-            crate::db::sync_dir(&dir)?;
+            crate::db::sync_store_dir(&store.root, &dir)?;
         }
         Ok(())
     };
