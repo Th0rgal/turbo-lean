@@ -28,6 +28,7 @@ pub const GOOD_OPTIONS: &[(&str, &str)] = &[
     ("autoImplicit", "false"),
     ("pp.unicode.fun", "true"),
     ("pp.mvars.anonymous", "false"),
+    ("doc.verso", "true"),
     ("linter.unusedVariables", "false"),
     ("warn.sorry", "true"),
 ];

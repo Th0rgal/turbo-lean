@@ -22687,4 +22687,83 @@ end Fixture
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// #811: `doc.verso`, the quoted-TOML-key hint and the exact non-plain line.
+    #[test]
+    fn lakefile_compat_811_doc_verso_quoted_key_and_non_plain_line() -> Result<()> {
+        let dir = make_temp_test_dir("compat_811");
+        let lean = |body: &str| -> Result<PackageConfig> { fs::write(dir.join("lakefile.lean"), body)?; parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), true) };
+        let analysis = "import Lake\nopen Lake DSL\npackage «Analysis» where\n  leanOptions := #[\n    ⟨`pp.unicode.fun, true⟩,\n    ⟨`doc.verso, true⟩\n  ]\n@[default_target]\nlean_lib Analysis\n";
+        let pkg = lean(analysis)?;
+        assert_eq!(pkg.lean_options.len(), 2);
+        assert!(lean(&analysis.replace("`doc.verso, true", "`doc.verso, \"yes\"")).is_err(), "doc.verso takes a Bool only");
+        let toml = |body: &str| -> Result<PackageConfig> { fs::write(dir.join("lakefile.toml"), body)?; parse_lakefile_toml(&dir, &dir.join("lakefile.toml"), true) };
+        let quoted = toml("name = \"Analysis\"\n[leanOptions]\n\"pp.unicode.fun\" = true\n").unwrap_err().to_string();
+        assert!(quoted.contains("write `pp.unicode.fun = true` without quotes"), "{quoted}");
+        let unsafe_quoted = toml("name = \"Analysis\"\n[leanOptions]\n\"debug.skipKernelTC\" = true\n").unwrap_err().to_string();
+        assert!(!unsafe_quoted.contains("without quotes"), "no hint for a refused split form: {unsafe_quoted}");
+        assert!(toml("name = \"Analysis\"\n[leanOptions]\npp.unicode.fun = true\ndoc.verso = true\n").is_ok());
+        let scoped = "import Lake\nopen Lake DSL\nnamespace Other\nabbrev opts : Array LeanOption := #[⟨`autoImplicit, true⟩]\nend Other\npackage demo\nlean_lib Demo where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n";
+        let err = lean(scoped).unwrap_err().to_string();
+        assert!(err.contains("not plain at line 3 (`namespace Other`)"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// #798: riemann-hypothesis' `[cache]` / `[[cache.service]]` tables and non-default
+    /// `srcDir = ".."` targets; the same targets still fail closed once selected.
+    #[test]
+    fn lakefile_compat_798_cache_tables_and_unselected_parent_src_dir() -> Result<()> {
+        let dir = make_temp_test_dir("compat_798");
+        let toml = |body: &str, root: bool| -> Result<PackageConfig> { fs::write(dir.join("lakefile.toml"), body)?; parse_lakefile_toml(&dir, &dir.join("lakefile.toml"), root) };
+        let grh = "name = \"GRH\"\nsrcDir = \"src\"\ndefaultTargets = [\"Lib\", \"Main\"]\n[leanOptions]\nautoImplicit = false\n[[lean_lib]]\nname = \"Lib\"\nglobs = [\"Lib.+\"]\n[[lean_lib]]\nname = \"Main\"\nroots = [\"Statements\", \"Main\"]\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"..\"\n[[lean_exe]]\nname = \"cache\"\nroot = \"scripts.Cache\"\nsrcDir = \"..\"\n[cache]\ndefaultService = \"grh-lean\"\n[[cache.service]]\nname = \"grh-lean\"\nkind = \"s3\"\nartifactEndpoint = \"https://rh-cache.example/artifacts\"\nrevisionEndpoint = \"https://rh-cache.example/revisions\"\n[[cache.service]]\nname = \"tauceti-public\"\nkind = \"s3\"\nartifactEndpoint = \"https://cache.example/artifacts\"\nrevisionEndpoint = \"https://cache.example/revisions\"\n";
+        let pkg = toml(grh, true)?;
+        let challenge = pkg.libs.iter().find(|l| l.name == "Challenge").unwrap();
+        assert!(challenge.src_dir.is_none() && challenge.unsupported.as_deref().is_some_and(|w| w.contains("..")));
+        assert!(pkg.exes[0].src_dir.is_none() && pkg.exes[0].unsupported.is_some());
+        assert!(pkg.libs.iter().filter(|l| l.name != "Challenge").all(|l| l.unsupported.is_none()));
+        // The deferred targets still own their modules (no file at the fallback path is needed), so
+        // building one fails closed instead of resolving it elsewhere.
+        assert!(["Challenge", "scripts.Cache"].iter().all(|m| resolve_module_in_package(&pkg, true, m).is_some_and(|s| s.unsupported.is_some())));
+        for selected in [grh.replace("\"Lib\", \"Main\"]", "\"Lib\", \"Challenge\"]"), grh.replace("defaultTargets = [\"Lib\", \"Main\"]\n", ""), grh.replace("\"Main\"]\n[leanOptions]", "\"Main\", \"cache\"]\n[leanOptions]")] {
+            let err = toml(&selected, true).unwrap_err().to_string();
+            assert!(err.contains("free of `..`") && err.contains("default target"), "{err}");
+        }
+        assert!(toml(grh, false).is_err(), "dependencies keep failing closed at once");
+        for bad in ["[cache]\nartifactDir = \"x\"\n", "[cache]\ndefaultService = 1\n", "[[cache.service]]\nname = \"x\"\ndownloadArgs = \"y\"\n", "[[cache.other]]\nname = \"x\"\n"] {
+            assert!(toml(&format!("name = \"GRH\"\n{bad}"), true).is_err(), "{bad}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// #810/#798: a dependency whose config the gate refuses (teorth/analysis' Verso) is left out
+    /// of a trusted workspace only while no source can import it; untrusted runs keep failing.
+    #[test]
+    fn unimported_dependency_with_refused_lakefile_is_deferred() -> Result<()> {
+        let dir = make_temp_test_dir("compat_unimported_dep");
+        let proj = dir.join("app");
+        let dep = proj.join(".lake/packages/verso");
+        fs::create_dir_all(proj.join("App"))?;
+        fs::create_dir_all(dep.join("src/verso/Verso"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(proj.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"verso\"\npath = \".lake/packages/verso\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(proj.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "verso", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/verso", "configFile": "lakefile.lean"}]}"#)?;
+        fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage verso where\n  srcDir := \"src/verso\"\ndef «x» := 1\n")?;
+        fs::write(dep.join("src/verso/Verso/Doc.lean"), "")?;
+        fs::write(proj.join("App.lean"), "import App.A\n")?;
+        fs::write(proj.join("App/A.lean"), "/- import Verso.Doc is a comment -/\ndef a := 1\n")?;
+        let cfg = resolve_project_config(&proj)?;
+        assert!(cfg.dep_pkgs.is_empty(), "unimported Verso is left out");
+        // ... and turbo-lean never runs Lake on that workspace: Lake would elaborate Verso's lakefile.
+        assert!(ensure_lake_may_load_workspace(&cfg).unwrap_err().to_string().contains("`verso`"));
+        assert!(resolve_project_config_with_trust(&proj, true).is_err(), "untrusted runs keep failing closed");
+        for importer in ["import Verso.Doc\n", "import «Verso».Doc\n", "import/- c -/Verso\n", "public import all Verso.Doc\n", "import\n  Doc\n", "import «Verso-Doc».X\n"] {
+            fs::write(proj.join("App/A.lean"), importer)?;
+            let err = format!("{:#}", resolve_project_config(&proj).unwrap_err());
+            assert!(err.contains("may be imported") && err.contains("`«»` outside a target name"), "{importer}: {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

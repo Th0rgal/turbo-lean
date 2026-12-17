@@ -2457,6 +2457,7 @@ fn verify_target_quoted_macro_cmd_parse(
                     String::from_utf8_lossy(&gate_out.stderr)
                 );
             }
+            if let Some(c) = cfg { ensure_lake_may_load_workspace(c)?; }
             let prebuild_out = Command::new(&tools.lake)
                 .env("PATH", tools.lake_build_path(&work_dir))
                 .env("LEAN", &tools.lean)
