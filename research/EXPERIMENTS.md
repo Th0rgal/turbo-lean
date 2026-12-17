@@ -73,5 +73,17 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 - **Falsified / rejected**: see `R-05`, `R-06` in FRONTIER §4.
 - **Open**: `#813` stray `test/*.lean` (`BuildCoverage::plan` → `external_identity`) needs the verity tree; `0.93 s` vs `0.125 s` CAS restore (`batteries`) traced but not prototyped (Epoch 2 `H-B4`/`H-B5`).
 - **Full unit suite** (`cargo test --bin turbo-lean`, 2 threads, `TURBO_LEAN_GIT` = Git 2.47.1, shared host without `bwrap`/`lean-native-core`): `1164 passed / 7 failed / 3 ignored` (29m48s). 5 failures reproduce identically on base `dda74e72` (2 untrusted `dep_cone` tests need `bwrap`; 2 `fast_check` tests need `lean-native-core`; `mcp` tools-list assertion). The other 2 (`db::sealpolicy::saturation_control`, `pr_verify_manifest_renamed_git_dep_and_path_excludes`) pass in isolation on the branch: load-sensitive, not regressions.
-- **VM validation**: pending.
-- **Outcome**: **`PARTIAL`** (all five `B1` blockers fixed and unit-proven; `B2` dominant cost confirmed and cut; real-repo VM receipt pending).
+- **VM validation** (clean lean.ci `large` 8 vCPU / 31 GiB, Lean v4.36.0, `147cf715` release, system Git **2.53.0** — so `B1.4` was *not* exercised on the VM, only by its real-2.43 unit test; unmodified repos, porcelain clean; `#819` `bench.sh` with GNU time built from source; $0.34): **3/5 PASS**.
+  | theorem (wall s) | cold | warm ×3 | edit | revert | verdict |
+  | --- | --- | --- | --- | --- | --- |
+  | cedar `applicative_none` | 21.13 (incl. one-time worker build) | 0.78 / 0.64 / 0.74 | 0.92 | 0.70 | **PASS** |
+  | cedar `and_bool_operands_is_boolean_and` | 6.49 | 1.01 / 0.91 / 0.74 | 1.09 | 1.17 | **PASS** |
+  | cedar `lub_comm` (`CedarType`, `B1.5`) | 10.11 | 0.98 / 1.41 / 1.01 | 1.74 | 0.98 | **PASS** |
+  | verity `Uint256.add_comm` | 820.8 (rc 1) | 741.4 (rc 1) | – | – | **FAIL** (theorem verifies/hits, post-check refresh fails) |
+  | analysis `Chapter2.Nat.add_comm` | 2.15 (rc 1) | ~2.0–2.5 (rc 1) | 2.24 | 2.05 | **FAIL** (verso gate) |
+
+  Baseline `14edbd36`: 0/4 on the `#819` table; cedar warm hit `10.7–10.9 s` with the 2-line control patch. **Warm cache hit now `0.64–1.41 s` (≈ 8–17×)**; `--json` phases on a 1.64 s hit: `identity_probe` 588 ms, `dependent_recheck` 500 ms, `setup` 368 ms (→ `H-B3`).
+  - *verity*: `SHARD VERIFIED` 8.7 s / `CACHE HIT` 4.9 s, then "Lake file inputs changed" refreshes 6 libraries: ~12–14 min of pre-Lake validation in `lake_build_modules_opts` (`lake_build/freshness.rs:2185-2222`; no Lake child, 0 bytes read, user ≈ sys), then `unidentified or shadowed prebuilt module test.ByteExternalCall.TransactionBoundary`. Deduced (not observed): `build_module_dag_with_trust` (`freshness.rs:4419`) returns `Err`, and the fallback (`4613-4633`) seeds every library and `collect_project_lean_files` (including the unowned `test/`), whose replay cannot resolve the `test/` module (`#813`).
+  - *analysis*: `B1.3`'s self-import exemption is **insufficient**: `verso/src/verso/Verso/Parser/Lean.lean` imports `Lean.Parser` (not `Lean`) and `verso/test-projects/textbook/DemoTextbook/Meta/Lean.lean` imports `VersoManual`, so `import Lean` (e.g. `batteries/BatteriesTest/import_lean.lean`) still names a possible verso module.
+  - *#836 handoff*: with `--no-rebuild-upstream`, verity's `lake exe cache get` Mathlib cone (same pins as analysis; all `--filter=tree:0` partial clones, HEAD = manifest rev, clean) was **accepted** cold and warm — the `.ltar` unpack-order false staleness did **not** reproduce. analysis never reached the frozen-cone logic (inconclusive).
+- **Outcome**: **`PARTIAL`**. `H-B1` "4/4 green" **falsified as stated**: 2 of the 4 `#819` theorems (cedar `applicative_none`, `lub_comm`) plus cedar `Value` now pass unmodified (was 0/4); verity and analysis expose two deeper blockers (Epoch 2 `H-B8`, `H-B9`). `H-B2` **confirmed** on a real repo (warm hit 10.7 s → 0.64–1.41 s; `< 0.5 s` not yet reached).
