@@ -73,7 +73,7 @@ mod output_ownership {
             let outcome = cfg.and_then(|cfg| {
                 validate_output_layout(&cfg, &["App".into()])?;
                 validate_module_outputs(&cfg, &build_module_dag(&cfg, &["App".into()])?)?;
-                stage_lake_build_outputs(store, &root, Some(&cfg), None, Some(&[]), true)
+                stage_lake_build_outputs(store, &root, Some(&cfg), None, Some(&[]), true, None)
             });
             assert_eq!(outcome.is_ok(), ok, "{case}: {outcome:?}");
             if !ok { assert!(refused(outcome), "{case}"); }
@@ -119,7 +119,7 @@ mod output_ownership {
                 None => { put(&tmp.join(case).join(rel), "payload")?; tmp.join(case) }
             };
             let cfg = config.map(|_| snapshot(&root)).transpose()?;
-            let rows = stage_lake_build_outputs(store, &root, cfg.as_ref(), None, None, true)?.0;
+            let rows = stage_lake_build_outputs(store, &root, cfg.as_ref(), None, None, true, None)?.0;
             assert_eq!(rows.iter().map(|r| (r.rel_path.as_str(), r.kind.as_str())).collect::<Vec<_>>(), [(rel, kind)]);
             fs::remove_dir_all(root.join(rel).parent().unwrap())?;
             validate_cached_outputs(&root, cfg.as_ref(), None, true, &rows)?;
@@ -137,7 +137,7 @@ mod output_ownership {
             let node = &dag.nodes["App"];
             let files = [crate::module_builder::module_setup_json_path(node), crate::module_builder::module_co_export_path(node), dag.shared_libs[0].path.clone()];
             for file in &files { put(file, "generated")?; }
-            let rows = stage_lake_build_outputs(store, &root, Some(&cfg), Some(&dag), Some(&files), true)?.0;
+            let rows = stage_lake_build_outputs(store, &root, Some(&cfg), Some(&dag), Some(&files), true, None)?.0;
             assert_eq!(rows.len(), 3);
             assert!(rows.iter().all(|r| crate::materialize_plan::is_safe_rel_path(&r.rel_path)), "{rows:?}");
             for file in &files { fs::remove_file(file)?; }
@@ -169,7 +169,7 @@ mod output_ownership {
             let checked = validate_output_layout(&cfg, &target).and_then(|_| validate_module_outputs(&cfg, &build_module_dag(&cfg, &target)?));
             assert_eq!(checked.is_ok(), ok, "{case}: {checked:?}");
             // A full walk of a build root that is the package itself is refused by design.
-            if case != "ir" { assert_eq!(stage_lake_build_outputs(store, &root, Some(&cfg), None, None, true).is_ok(), ok, "{case}"); }
+            if case != "ir" { assert_eq!(stage_lake_build_outputs(store, &root, Some(&cfg), None, None, true, None).is_ok(), ok, "{case}"); }
         }
         // The refresh namespace is `A.B.C`, not `A/B/C`: its IR beside the source is refused by name.
         let root = project(tmp, "refresh", &format!("srcDir = \".\"\nbuildDir = \".\"\nirDir = \".\"\n{lib}"), &[("A.B.C.lean", "def x := 1")])?;
@@ -1556,7 +1556,7 @@ mod check_ownership {
             }
             assert_eq!(auto_hardlink_worktree_oleans_from_main_repo(&project), 0);
             // Same staging function used by build and pr-verify. It still ingests CAS bytes.
-            let (outputs, blobs) = stage_lake_build_outputs(&store, &project, None, None, None, true)?;
+            let (outputs, blobs) = stage_lake_build_outputs(&store, &project, None, None, None, true, None)?;
             assert_eq!(outputs.len(), 2);
             assert_eq!(blobs.len(), 1);
             // Shared CAS restore used by build, ci-verify and module builds.
@@ -1600,7 +1600,7 @@ mod check_ownership {
             "[worktree]\nauto_link = true\n",
         )?;
         std::env::remove_var("TURBO_LEAN_NO_WORKTREE_LINK");
-        stage_lake_build_outputs(&store, &project, None, None, None, true)?;
+        stage_lake_build_outputs(&store, &project, None, None, None, true, None)?;
         for rel in ["Readonly.olean", "Linked.ilean"] {
             let m = fs::metadata(project.join(".lake/build/lib/lean").join(rel))?;
             assert_eq!(m.nlink(), 1);

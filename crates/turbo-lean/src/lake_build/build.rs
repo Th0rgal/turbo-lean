@@ -681,6 +681,7 @@ pub(crate) fn stage_lake_build_outputs(
     dag: Option<&ModuleDag>,
     explicit: Option<&[PathBuf]>,
     trusted_audit: bool,
+    prepared: Option<&mut crate::db::PreparedNativeBatch>,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -714,7 +715,7 @@ pub(crate) fn stage_lake_build_outputs(
         candidates.push((path.to_owned(), kind, rel, ms, mn, size as u64, mode, ino));
         Ok(())
     })?;
-    stage_build_candidates(store, project_dir, candidates)
+    stage_build_candidates(store, project_dir, candidates, prepared)
 }
 
 #[allow(clippy::type_complexity)]
@@ -722,6 +723,7 @@ pub(super) fn stage_build_candidates(
     store: &TurboStore,
     project_dir: &Path,
     mut candidates: Vec<(PathBuf, &'static str, String, i64, i64, u64, u32, i64)>,
+    mut prepared: Option<&mut crate::db::PreparedNativeBatch>,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
     let preserve_lake = worktree_auto_link_disabled(project_dir);
     #[cfg(unix)]
@@ -759,6 +761,15 @@ pub(super) fn stage_build_candidates(
         .and_then(|b| serde_json::from_slice::<Vec<BlobEntry>>(&b).ok())
         .filter(|v| v.len() == candidates.len())
         .unwrap_or_default();
+
+    if prepared.is_some() && !entries.is_empty() {
+        for (memo, (_, kind, rel, ..)) in entries.iter().zip(&candidates) {
+            anyhow::ensure!(
+                memo.rel_path == *rel && memo.kind == *kind,
+                "Native ingest memo identity mismatch"
+            );
+        }
+    }
 
     let entries = if entries.len() == candidates.len() {
         // Revalidate mutable sidecars directly from bytes rather than trusting stat metadata.
@@ -817,6 +828,7 @@ pub(super) fn stage_build_candidates(
     let mut seen_prefix = [false; 256];
     let mut created_parents: Vec<PathBuf> = Vec::new();
     let mut seen_shared_prefix = [false; 256];
+    let mut prepared_kinds = std::collections::HashMap::new();
     let mut seen_blobs = std::collections::HashSet::with_capacity(entries.len());
     let mut reg_blobs = Vec::with_capacity(entries.len());
 
@@ -833,6 +845,22 @@ pub(super) fn stage_build_candidates(
                 if is_exec { fs::set_permissions(path, fs::Permissions::from_mode(0o755))?; }
                 anyhow::ensure!(fs::metadata(path)?.nlink() == 1, "Failed to detach `.lake/build` artifact `{}` from CAS hard-link", path.display());
             }
+        }
+        if let Some(batch) = prepared.as_deref_mut() {
+            // Validate every path before digest deduplication, including memo hits.
+            let (bytes, _) = crate::db::read_regular_nofollow(path)
+                .context("Cannot read native CI output")?;
+            anyhow::ensure!(
+                bytes.len() as u64 == entry.size_bytes
+                    && blake3::hash(&bytes).to_hex().as_str() == entry.blob_hash,
+                "Native CI output changed before staging: {}", entry.rel_path
+            );
+            if let Some(first) = prepared_kinds.insert(&entry.blob_hash, &entry.kind) {
+                anyhow::ensure!(first == &entry.kind, "Ambiguous native output kind");
+            } else {
+                batch.prepare(store, entry, &bytes)?;
+            }
+            continue;
         }
         if !seen_blobs.insert(entry.blob_hash.clone()) {
             continue;
@@ -2116,7 +2144,7 @@ fn run_build(
                 }
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
                 let selected = (!targets.is_empty()).then_some(build_report.staged_target_paths.as_slice());
-                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(cfg), explicit_dag.as_ref(), selected, trusted_audit)?;
+                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(cfg), explicit_dag.as_ref(), selected, trusted_audit, None)?;
                 let required = &build_report.staged_target_paths[link_start..];
                 if !required.is_empty() {
                     let staged: std::collections::HashSet<_> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();

@@ -9,7 +9,7 @@ use crate::lake_build::{
     load_and_split_files_with_hashes_cached, load_project_stat_summary_cached, resolve_lake_env,
     resolve_lean_bin, resolve_or_share_lake_env, resolve_remote_lean_path,
     resolve_replayed_prebuilt_module_import, resolve_replayed_proof_only_module_import,
-    seed_project_theorem_shards, seed_project_theorem_shards_from_splits, stage_lake_build_outputs,
+    seed_project_theorem_shards, seed_project_theorem_shards_from_splits,
     FileSplitsWithCacheHits, SourceFileSplit,
 };
 use crate::pack;
@@ -5258,6 +5258,11 @@ pub fn run_ci_verify_command(
         if let Some(hit_status) = singleflight_hit_status {
             (hit_status, None, None)
         } else {
+            // Detect an already busy store before module hits install files.
+            // Release before taking any module lease. Publication locks again.
+            if native_sources.is_some() && !has_external_dep_build {
+                drop(store.native_ingest_guard()?);
+            }
             if !oleans_up_to_date {
                 let build_rep = crate::module_builder::build_project_modules_native(
                     store,
@@ -5309,7 +5314,21 @@ pub fn run_ci_verify_command(
             let dur_ms = t0.elapsed().as_millis() as i64;
             if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(&cfg), None, None, trusted_manifest)?;
+                let mut prepared = crate::db::PreparedNativeBatch::default();
+                let (outputs, mut reg_blobs) = crate::lake_build::stage_lake_build_outputs(
+                    store, &canon_dir, Some(&cfg), None, None, trusted_manifest,
+                    native_sources.as_ref().map(|_| &mut prepared),
+                )?;
+                if let Some(plan) = &native_sources {
+                    plan.check_setups(&outputs)?;
+                }
+                let ingest = native_sources
+                    .as_ref()
+                    .map(|_| store.native_ingest_guard())
+                    .transpose()?;
+                if let Some(guard) = &ingest {
+                    prepared.publish(store, guard, &mut reg_blobs)?;
+                }
                 store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
@@ -5330,6 +5349,7 @@ pub fn run_ci_verify_command(
                         None,
                     )),
                 )?;
+                drop(ingest);
                 drop(_pub_guard);
             }
             ("built_and_verified".to_string(), resolved_env, ci_transitive_csimp_posture)
@@ -16068,10 +16088,10 @@ mod pr_verify_tests {
             .join(".lake/build/.turbo_verified_sources.json");
         fs::write(&manifest, b"{}")?;
         let (untrusted, _) =
-            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, false)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, false, None)?;
         assert!(untrusted.iter().all(|entry| entry.kind != "manifest"));
         let (outputs, blobs) =
-            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, true)?;
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, true, None)?;
         assert!(outputs.iter().any(|entry| entry.kind == "manifest"));
         fs::remove_file(manifest)?;
         store.batch_register_linked_blobs(&blobs, "untrusted:ci", 1)?;
