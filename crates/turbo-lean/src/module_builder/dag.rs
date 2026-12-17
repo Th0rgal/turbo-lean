@@ -2923,7 +2923,6 @@ pub(super) fn validate_toml_value_keys(val: &str) -> Result<()> {
     }
     Ok(())
 }
-#[allow(dead_code)]
 pub(super) fn parse_toml_inline_table(val: &str) -> Result<BTreeMap<String, String>> {
     validate_toml_value_keys(val)?;
     let s = val.trim();
@@ -3578,7 +3577,6 @@ pub(super) fn classify_native_unsupported_field(scope: LakeScope, key: &str, val
         (_, "moreLinkObjs" | "moreLinkLibs" | "moreLinkArgs" | "weakLinkArgs") if !empty_array => (None, Some(format!("Non-empty native linker field `{key}` in {}", location()))),
         (_, "buildType") => if toml_str.as_ref().is_some_and(|t| t.eq_ignore_ascii_case("release")) || (toml_str.is_none() && v == ".release") { (None, None) }
             else { (Some(format!("Non-release `buildType` (`{v}`) for native precompilation in {}", location())), None) },
-        (LakeScope::Lib, "libName") => (None, Some(format!("Custom `libName` (`{v}`) for native precompilation in {}", location()))),
         (_, "libPrefixOnWindows") if v != "false" => (None, Some(format!("Non-default `libPrefixOnWindows` (`{v}`) for native precompilation in {}", location()))),
         _ => (None, None),
     }
@@ -4591,6 +4589,13 @@ fn parse_lean_name_array_expr(
     }
     let mut out = Vec::new();
     for item in split_top_level_comma(&s[1..s.len() - 1])? {
+        // Read before the `needs` arm below: `lake_module_name` cannot read a `@pkg/target` key
+        // (the `@` is no Lean name), so a key checked after it would always fail that arm and a
+        // package-qualified `needs` entry could never parse on the `lakefile.lean` path.
+        if allow_package_qualified && is_package_qualified_build_key(&item) {
+            out.push(clean_lake_ident(&item));
+            continue;
+        }
         if field == "needs" {
             let t = item.trim();
             let Ok(n) = lake_module_name(t.strip_prefix('`').unwrap_or(t)) else {
@@ -4605,10 +4610,6 @@ fn parse_lean_name_array_expr(
             continue;
         }
         let cleaned = clean_lake_ident(&item);
-        if allow_package_qualified && is_package_qualified_build_key(&item) {
-            out.push(cleaned);
-            continue;
-        }
         if cleaned.is_empty()
             || !cleaned
                 .chars()
@@ -8344,10 +8345,25 @@ pub(super) fn finalize_package_config(
             anyhow::bail!("Duplicate Lake input target `{}` in {}: fail-closed static Lake config gate", input.name, config_path.display());
         }
     }
-    let mut exe_roots = BTreeSet::new();
-    for exe in &pkg.exes {
-        let root = if exe.root.is_empty() { &exe.name } else { &exe.root };
-        anyhow::ensure!(root.is_empty() || exe_roots.insert(root), "Duplicate Lake executable root `{root}` in {}", config_path.display());
+    // Two `lean_exe`s may share a `root` module in Lake (same module, different `exeName` or
+    // link arguments), but turbo-lean resolves an executable by its root module, so the pair is
+    // ambiguous here. The root package keeps the hard error; a dependency records the ambiguity
+    // on both executables instead, so only building one of them fails closed rather than the
+    // whole workspace resolve.
+    let mut exe_roots: BTreeMap<String, usize> = BTreeMap::new();
+    for i in 0..pkg.exes.len() {
+        let root = if pkg.exes[i].root.is_empty() { pkg.exes[i].name.clone() } else { pkg.exes[i].root.clone() };
+        if root.is_empty() {
+            continue;
+        }
+        if let Some(&first) = exe_roots.get(&root) {
+            let why = format!("Duplicate Lake executable root `{root}` in {}", config_path.display());
+            anyhow::ensure!(!is_root_pkg, "{why}");
+            unsupported_lake_field(&mut pkg.exes[first].unsupported, false, why.clone())?;
+            unsupported_lake_field(&mut pkg.exes[i].unsupported, false, why)?;
+        } else {
+            exe_roots.insert(root, i);
+        }
     }
     for (i, lib) in pkg.libs.iter_mut().enumerate() {
         // Lake's default `roots` is `#[name]`; an explicit `roots = []` stays empty.
@@ -8361,7 +8377,18 @@ pub(super) fn finalize_package_config(
             pkg.default_targets.push(lib.name.clone());
         }
     }
+    for exe in &mut pkg.exes {
+        if exe.root.is_empty() && !exe.name.is_empty() {
+            exe.root = exe.name.clone();
+        }
+        if exe.is_default_target && !pkg.default_targets.contains(&exe.name) {
+            pkg.default_targets.push(exe.name.clone());
+        }
+    }
     // A root target refused by `target_src_dir` fails closed once it is selected by default.
+    // Checked after BOTH default-target loops above: with only `@[default_target] lean_exe`
+    // entries, `default_targets` would otherwise still be empty here and a non-default refused
+    // library would read as selected.
     if is_root_pkg {
         let selected = |name: &str, is_def: bool| is_def || pkg.default_targets.is_empty() || pkg.default_targets.iter().any(|t| t == name);
         let libs = pkg.libs.iter().map(|l| (l.unsupported.as_ref(), selected(&l.name, l.is_default_target)));
@@ -8455,14 +8482,6 @@ pub(super) fn finalize_package_config(
             )))
         })?;
         (input.blake3, input.lake_hash) = (blake3, lake_hash);
-    }
-    for exe in &mut pkg.exes {
-        if exe.root.is_empty() && !exe.name.is_empty() {
-            exe.root = exe.name.clone();
-        }
-        if exe.is_default_target && !pkg.default_targets.contains(&exe.name) {
-            pkg.default_targets.push(exe.name.clone());
-        }
     }
     let build_root = pkg.build_root();
     for ext in &mut pkg.extern_libs {
@@ -9720,6 +9739,15 @@ pub(crate) fn input_bearing_libs_for_module(cfg: &ProjectConfig, mod_name: &str)
     out
 }
 
+/// The Lake build key that evaluates and links `exe` of `pkg`: `@<pkg>/<exe>:exe`. The one place
+/// the key's spelling is decided, so every caller and every comparison between their outputs
+/// agrees: the executable keeps its canonicalized name (`«check-yaml»` stays `«check-yaml»`, as
+/// `resolve_requested_exe_link_targets` has always spelled it), where dropping the `«»` for a
+/// name that is no plain identifier would give the same target two spellings.
+pub(crate) fn exe_lake_build_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
+    format!("@{}/{}:exe", pkg_target_base_name(pkg), exe.name)
+}
+
 /// Every `lean_exe` target (formatted as `@<pkg>/<exe>:exe`) whose root module is `mod_name`.
 ///
 /// Passing `<Mod>` directly to `lake build` only refreshes `<Mod>.olean` and never relinks
@@ -9728,17 +9756,15 @@ pub(crate) fn input_bearing_libs_for_module(cfg: &ProjectConfig, mod_name: &str)
 /// `extraDep` (`needs`) trace and relinks the executable binary.
 pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let root_base = pkg_target_base_name(&cfg.root_pkg);
     for exe in &cfg.root_pkg.exes {
         if exe.root == mod_name {
-            out.push(format!("@{}/{}:exe", root_base, pkg_base_from_canon(&exe.name)));
+            out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
         }
     }
     for dp in &cfg.dep_pkgs {
-        let dp_base = pkg_target_base_name(dp);
         for exe in &dp.exes {
             if exe.root == mod_name {
-                out.push(format!("@{}/{}:exe", dp_base, pkg_base_from_canon(&exe.name)));
+                out.push(exe_lake_build_spec(dp, exe));
             }
         }
     }
@@ -9749,11 +9775,10 @@ pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec
 /// whose root module is `mod_name`.
 pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let root_base = pkg_target_base_name(&cfg.root_pkg);
     if !cfg.root_pkg.inputs.is_empty() {
         for exe in &cfg.root_pkg.exes {
             if !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(format!("@{}/{}:exe", root_base, pkg_base_from_canon(&exe.name)));
+                out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
             }
         }
     }
@@ -9761,10 +9786,9 @@ pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str)
         if dp.inputs.is_empty() {
             continue;
         }
-        let dp_base = pkg_target_base_name(dp);
         for exe in &dp.exes {
             if !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(format!("@{}/{}:exe", dp_base, pkg_base_from_canon(&exe.name)));
+                out.push(exe_lake_build_spec(dp, exe));
             }
         }
     }
@@ -11123,7 +11147,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
     let mut exe_targets: Vec<ResolvedExeLinkTarget> = Vec::new();
     let mut seen_specs: BTreeSet<String> = BTreeSet::new();
     let mut push_exe = |pkg: &PackageConfig, exe: &LeanExeConfig| {
-        let lake_spec = format!("@{}/{}:exe", pkg_target_base_name(pkg), exe.name);
+        let lake_spec = exe_lake_build_spec(pkg, exe);
         if seen_specs.insert(lake_spec.clone()) {
             exe_targets.push(ResolvedExeLinkTarget {
                 pkg_root: pkg.pkg_root.clone(),
@@ -14914,6 +14938,120 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tl-prescan-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir(&dir)?;
         Ok(TempDirGuard(dir))
+    }
+
+    /// `needs := #[...]` on the `lakefile.lean` path: a package-qualified key parses into the
+    /// qualified arm (before the bare-name split, which cannot read a `@`), a workspace
+    /// dependency records it on the needing target, and a root or standalone read refuses it
+    /// with the package-qualified reason.
+    #[test]
+    fn needs_reads_package_qualified_keys_before_the_bare_name_split() -> Result<()> {
+        assert_eq!(
+            parse_lean_needs_array_expr(
+                "#[webAssets, `@helper/«helper-tool», `@helper/+Helper.Code:highlighted]",
+                "needs"
+            )?,
+            vec!["webAssets", "@helper/helper-tool", "@helper/+Helper.Code:highlighted"]
+        );
+        // The bare-name reader (`defaultFacets`, ...) still refuses the same key.
+        assert!(parse_lean_bare_name_array_expr("#[`@helper/«helper-tool»]", "defaultFacets").is_err());
+        let loc = || "lakefile.lean at line 1".to_string();
+        let mut unsupported = None;
+        let (needs, target_needs) = split_target_needs(
+            vec!["@helper/helper-tool".to_string()],
+            &[],
+            &[],
+            &[],
+            &[],
+            LakefileRole::WorkspaceDependency,
+            &mut unsupported,
+            ("library", "Slides"),
+            &loc,
+        )?;
+        assert_eq!((needs, target_needs), (Vec::new(), vec!["@helper/helper-tool".to_string()]));
+        let why = unsupported.as_deref().unwrap_or_default();
+        assert!(why.contains("package-qualified target `@helper/helper-tool`"), "{why}");
+        // The reason `needs_refusal_reason` feeds for every non-dependency role.
+        for role in [LakefileRole::Root, LakefileRole::Standalone] {
+            let err = split_target_needs(
+                vec!["@helper/helper-tool".to_string()],
+                &[],
+                &[],
+                &[],
+                &[],
+                role,
+                &mut None,
+                ("library", "Slides"),
+                &loc,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("a package-qualified target is read only in a dependency package"),
+                "{role:?}: {err}"
+            );
+        }
+        // The same refusal through a parsed lakefile: a standalone read of a real file.
+        let dir = prescan_fixture()?;
+        let lf = dir.0.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+        )?;
+        let err = parse_lakefile_lean(&dir.0, &lf, false).unwrap_err().to_string();
+        assert!(
+            err.contains("a package-qualified target is read only in a dependency package"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    /// A root target whose `srcDir` was refused fails closed only once it is a default target.
+    /// The executable default-target loop must run before that check: with only a
+    /// `@[default_target] lean_exe`, `default_targets` would otherwise still be empty when the
+    /// check runs and a non-default refused library would read as selected.
+    #[test]
+    fn src_dir_refusal_fails_closed_only_for_selected_root_targets() -> Result<()> {
+        let dir = prescan_fixture()?;
+        let lf = dir.0.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\n@[default_target] lean_exe main\nlean_lib Challenge where\n  srcDir := \"..\"\n",
+        )?;
+        let pkg = parse_lakefile_lean(&dir.0, &lf, true)?;
+        let lib = pkg.libs.iter().find(|l| l.name == "Challenge").unwrap();
+        assert!(lib.src_dir_refused && lib.unsupported.is_some());
+        assert_eq!(pkg.default_targets, vec!["main"]);
+        // The same refused library as a default target still fails closed.
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\n@[default_target] lean_lib Challenge where\n  srcDir := \"..\"\n",
+        )?;
+        let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
+        assert!(err.contains("(a default target)"), "{err}");
+        Ok(())
+    }
+
+    /// Lake accepts two `lean_exe`s sharing a root module; turbo-lean resolves an executable by
+    /// its root module and cannot tell the pair apart, so the root package fails closed while a
+    /// dependency records the ambiguity on both executables and still resolves.
+    #[test]
+    fn duplicate_exe_roots_fail_only_the_executables_in_a_dependency() -> Result<()> {
+        let dir = prescan_fixture()?;
+        let lf = dir.0.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_exe first where\n  root := `Main\nlean_exe second where\n  root := `Main\n",
+        )?;
+        let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
+        assert!(err.contains("Duplicate Lake executable root"), "{err}");
+        let dep = parse_lakefile_lean(&dir.0, &lf, false)?;
+        assert_eq!(dep.exes.len(), 2);
+        for exe in &dep.exes {
+            let why = exe.unsupported.as_deref().unwrap_or_default();
+            assert!(why.contains("Duplicate Lake executable root `Main`"), "{}: {why}", exe.name);
+        }
+        Ok(())
     }
 
     #[test]
