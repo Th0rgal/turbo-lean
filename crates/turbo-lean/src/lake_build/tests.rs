@@ -123,6 +123,142 @@ mod output_ownership {
         Ok(())
     }) }
 
+    /// H-B8 (verity #813): a partly `[project] exclude`d library seeds only its in-scope modules, and
+    /// the DAG-failure fallback re-checks only modules a library or executable owns, never a stray
+    /// `test/*.lean`.
+    #[test]
+    fn lake_input_seeds_skip_excluded_roots_and_fallback_skips_unowned_files_813() -> Result<()> { fixture(|tmp, _store| {
+        let config = "[[lean_lib]]\nname = \"App\"\n[[lean_lib]]\nname = \"Assurance\"\nsrcDir = \"scripts\"\nroots = [\"Audit\", \"Controls\"]\n[[lean_exe]]\nname = \"tool\"\nroot = \"Tool\"\n";
+        let root = project(tmp, "hb8", config, &[("App.lean", "import App.Core\n"), ("App/Core.lean", "def c := 1\n"), ("scripts/Audit.lean", "def a := 1\n"),
+            ("scripts/Controls.lean", "def k := 1\n"), ("Tool.lean", "def main : IO Unit := pure ()\n"), ("test/Byte/Boundary.lean", "def t := 1\n")])?;
+        let cfg = snapshot(&root)?;
+        let lib = |n: &str| cfg.root_pkg.libs.iter().find(|l| l.name == n).cloned().unwrap();
+        // `fixture` already holds the env test lock.
+        std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts/Controls.lean");
+        let partly = crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("Assurance"), "app");
+        let untouched = crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("App"), "app");
+        std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+        assert_eq!(partly, Some(vec!["@app/+Audit".to_string()]));
+        assert_eq!(untouched, None, "a library with nothing excluded keeps its library seed");
+        assert_eq!(crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, &lib("Assurance"), "app"), None, "no excludes, no change");
+        let owned: Vec<String> = crate::lake_build::cache::collect_project_lean_files(&root, false, None).into_iter()
+            .filter_map(|f| super::freshness::owned_root_module(&cfg, f)).map(|(_, m)| m).collect();
+        for m in ["App", "App.Core", "Audit", "Controls", "Tool"] { assert!(owned.contains(&m.to_string()), "{m}: {owned:?}"); }
+        assert!(!owned.iter().any(|m| m.starts_with("test")), "a stray test/ file is no module: {owned:?}");
+        Ok(())
+    }) }
+
+    /// B02-03: with a target whose `srcDir` the gate refused, a file that may be its module is
+    /// `Unknown` (kept for the conservative refresh), never silently unowned; a stray file stays out.
+    #[test]
+    fn fallback_ownership_is_three_valued_for_refused_src_dir_b0203() -> Result<()> { fixture(|tmp, _store| {
+        let config = "srcDir = \"src\"\ndefaultTargets = [\"Main\"]\n[[lean_lib]]\nname = \"Main\"\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"..\"\n";
+        let root = project(tmp, "b0203", config, &[("src/Main.lean", "import Main.A\n"), ("src/Main/A.lean", "def a := 1\n"),
+            ("Challenge.lean", "import Main.A\n"), ("Challenge/Part.lean", "def p := 1\n"), ("test/Stray.lean", "def t := 1\n")])?;
+        let cfg = snapshot(&root)?;
+        assert!(cfg.root_pkg.libs.iter().any(|l| l.name == "Challenge" && l.src_dir_refused), "{:?}", cfg.root_pkg.libs);
+        use super::freshness::{root_module_ownership as own, RootOwnership as O};
+        assert!(matches!(own(&cfg, &root.join("src/Main/A.lean")), O::Owned(m) if m == "Main.A"));
+        assert!(matches!(own(&cfg, &root.join("Challenge.lean")), O::Unknown(m) if m == "Challenge"));
+        assert!(matches!(own(&cfg, &root.join("Challenge/Part.lean")), O::Unknown(m) if m == "Challenge.Part"));
+        assert!(matches!(own(&cfg, &root.join("test/Stray.lean")), O::ProvenUnowned));
+        Ok(())
+    }) }
+
+    /// B02-04: only a refused `srcDir` defers a library; a missing root beside a present one keeps
+    /// the strict closure failing instead of silently dropping the present root's reverse edges.
+    #[test]
+    fn dependent_closure_keeps_mixed_present_missing_roots_strict_b0204() -> Result<()> { fixture(|tmp, _store| {
+        let config = "[[lean_lib]]\nname = \"Base\"\n[[lean_lib]]\nname = \"Consumers\"\nroots = [\"Present\", \"Missing\"]\n";
+        let root = project(tmp, "b0204", config, &[("Base.lean", "def b := 1\n"), ("Present.lean", "import Base\n")])?;
+        match super::freshness::compute_project_dependent_closure_inner(&root, &["Base.lean".to_string()], false, true) {
+            Err(_) => {}
+            Ok(c) => {
+                let mut all = c.dag_modules.clone().unwrap_or_default();
+                all.extend(c.standalone_modules.iter().map(|s| s.module_name.clone()));
+                assert!(all.contains(&"Present".to_string()), "Present imports the edit: {all:?}");
+            }
+        }
+        Ok(())
+    }) }
+
+    /// H-B8 / #792 (riemann-hypothesis `[[lean_lib]] Challenge` with `srcDir = ".."`): the strict
+    /// dependent closure `impact` uses no longer fails on the unresolvable library; its root file is
+    /// tracked as a standalone module, so an edit below it still reaches it and nothing else breaks.
+    #[test]
+    fn dependent_closure_tracks_unresolvable_src_dir_lib_as_standalone_792() -> Result<()> { fixture(|tmp, _store| {
+        let config = "srcDir = \"src\"\ndefaultTargets = [\"Main\"]\n[[lean_lib]]\nname = \"Main\"\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"..\"\n";
+        let root = project(tmp, "riemann-shaped", config, &[("src/Main.lean", "import Main.A\n"), ("src/Main/A.lean", "def a := 1\n"),
+            ("src/Main/B.lean", "def b := 2\n"), ("Challenge.lean", "import Main.A\ntheorem c : True := trivial\n")])?;
+        let closure = super::freshness::compute_project_dependent_closure_inner(&root, &["src/Main/A.lean".to_string()], false, true)?;
+        let dag = closure.dag_modules.clone().unwrap_or_default();
+        let standalone: Vec<String> = closure.standalone_modules.iter().map(|s| s.module_name.clone()).collect();
+        eprintln!("HB8 dag={dag:?} standalone={standalone:?} seeds={:?}", closure.dag_seeds);
+        assert!(dag.contains(&"Main.A".to_string()) && dag.contains(&"Main".to_string()), "{dag:?}");
+        assert!(standalone.contains(&"Challenge".to_string()), "Challenge imports the edit: {standalone:?}");
+        assert!(!dag.contains(&"Main.B".to_string()) && !standalone.contains(&"Main.B".to_string()), "Main.B is pruned");
+        assert!(!closure.dag_seeds.iter().any(|s| s.ends_with("/Challenge")), "{:?}", closure.dag_seeds);
+        Ok(())
+    }) }
+
+    /// H-B4 diagnostic (`TL_DIAG_TAINT=<dir>`, `--ignored --nocapture`): which default-target modules
+    /// are never cache-reused (host-effect taint roots vs. importers).
+    #[test]
+    #[ignore]
+    fn diag_cache_exclusion_roots() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_TAINT") else { return Ok(()) };
+        let cfg = crate::module_builder::resolve_project_config(Path::new(&dir))?;
+        let targets: Vec<String> = cfg.root_pkg.default_targets.clone();
+        let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false)?;
+        let all = crate::module_builder::compute_cache_exclusions(&cfg, &dag, false);
+        let roots: Vec<&String> = dag.topological_order.iter().filter(|m| all.contains(*m)
+            && dag.nodes[*m].direct_dag_deps.iter().all(|d| !all.contains(d))).collect();
+        eprintln!("TAINT total={} excluded={} roots={roots:?}", dag.nodes.len(), all.len());
+        for r in roots.iter().take(8) {
+            let src = fs::read_to_string(&dag.nodes[*r].src_path).unwrap_or_default();
+            let hits: Vec<&str> = src.lines().filter(|l| ["run_cmd", "#eval", "initialize", "IO.", "elab ", "macro ", "unsafe", "run_elab", "run_meta"].iter().any(|k| l.contains(k))).take(4).collect();
+            eprintln!("TAINT root {r}: {hits:?}");
+        }
+        Ok(())
+    }
+
+    /// H-B8 diagnostic (`TL_DIAG_PROJECT=<dir>`, `--ignored --nocapture`): which root seed makes the
+    /// Lake-file-input DAG build fail, and how long it takes.
+    #[test]
+    #[ignore]
+    fn diag_lake_input_dag_seeds() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_PROJECT") else { return Ok(()) };
+        let t = std::time::Instant::now();
+        let cfg = crate::module_builder::resolve_project_config(Path::new(&dir))?;
+        eprintln!("DIAG config {:.2}s libs={} exes={} deps={}", t.elapsed().as_secs_f64(), cfg.root_pkg.libs.len(), cfg.root_pkg.exes.len(), cfg.dep_pkgs.len());
+        let base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
+        let keep = |l: &&crate::module_builder::LeanLibConfig| !crate::module_builder::lib_all_roots_missing(&cfg.root_pkg, l) && !crate::module_builder::lib_sources_all_excluded(&cfg.root_pkg, l);
+        for l in cfg.root_pkg.libs.iter().filter(keep) {
+            if let Some(s) = crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, l, &base) { eprintln!("DIAG partly excluded {}: {s:?}", l.name); }
+        }
+        let mut seeds: Vec<String> = cfg.root_pkg.libs.iter().filter(keep)
+            .flat_map(|l| crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, l, &base).unwrap_or_else(|| vec![format!("@{base}/{}", l.name)])).collect();
+        seeds.extend(cfg.root_pkg.exes.iter().map(|e| format!("@{base}/{}:default", e.name)));
+        let all = crate::lake_build::cache::collect_project_lean_files(Path::new(&dir), false, None);
+        let owned: Vec<String> = all.iter().cloned().filter_map(|f| super::freshness::owned_root_module(&cfg, f)).map(|(_, m)| m).collect();
+        eprintln!("DIAG files all={} owned={} owned_test={} sample_unowned={:?}", all.len(), owned.len(), owned.iter().filter(|m| m.starts_with("test")).count(),
+            all.iter().filter(|f| super::freshness::owned_root_module(&cfg, (*f).clone()).is_none()).take(4).collect::<Vec<_>>());
+        if std::env::var("TL_DIAG_SKIP_DAG").is_ok() { return Ok(()); }
+        let t = std::time::Instant::now();
+        match crate::module_builder::build_module_dag_with_trust(&cfg, &seeds, false) {
+            Ok(dag) => eprintln!("DIAG all-seeds OK {:.2}s nodes={}", t.elapsed().as_secs_f64(), dag.nodes.len()),
+            Err(e) => {
+                eprintln!("DIAG all-seeds ERR {:.2}s: {e:#}", t.elapsed().as_secs_f64());
+                for s in &seeds {
+                    let t = std::time::Instant::now();
+                    let r = crate::module_builder::build_module_dag_with_trust(&cfg, std::slice::from_ref(s), false);
+                    eprintln!("DIAG seed {s} {:.2}s {}", t.elapsed().as_secs_f64(), r.map(|d| format!("ok nodes={}", d.nodes.len())).unwrap_or_else(|e| format!("ERR {e:#}")).chars().take(400).collect::<String>());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// #819 / R-04: a dependency whose recipe bodies (`def`, `target`) the static reader cannot
     /// follow (verity's `evmyul`, Mathlib's `proofwidgets`) keeps its confined build root owned. An
     /// unread statement in its `package` block, an unknown field, a column-0 `;` or an escaping

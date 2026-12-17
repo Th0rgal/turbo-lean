@@ -31205,7 +31205,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
     }
 
     fn v4_lib(name: &str, glob: &str, precompile: Option<bool>) -> crate::module_builder::LeanLibConfig {
-        crate::module_builder::LeanLibConfig {
+        crate::module_builder::LeanLibConfig { src_dir_refused: false,
             name: name.to_string(),
             src_dir: None,
             roots: vec![name.to_string()],
@@ -31245,6 +31245,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             cfg.dep_pkgs[a]
                 .exes
                 .push(crate::module_builder::LeanExeConfig {
+                    src_dir_refused: false,
                     name: "cache".to_string(),
                     exe_name: None,
                     src_dir: None,

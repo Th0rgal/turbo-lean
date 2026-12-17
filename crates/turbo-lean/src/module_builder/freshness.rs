@@ -10757,7 +10757,7 @@ mod tests {
     }
 
     fn make_test_lean_lib(name: &str, globs: Vec<GlobSpec>, needs: Vec<&str>) -> LeanLibConfig {
-        LeanLibConfig {
+        LeanLibConfig { src_dir_refused: false,
             name: name.to_string(),
             src_dir: None,
             roots: Vec::new(),
@@ -11411,6 +11411,7 @@ mod tests {
         );
         pkg.custom_targets = vec!["widgetJs".to_string()];
         pkg.exes.push(LeanExeConfig {
+            src_dir_refused: false,
             name: "tool".to_string(),
             exe_name: None,
             src_dir: None,
@@ -11680,6 +11681,7 @@ mod tests {
         pkg.name = "dep".to_string();
         pkg.base_name = "dep".to_string();
         pkg.exes.push(LeanExeConfig {
+            src_dir_refused: false,
             name: "Tool2".to_string(),
             exe_name: None,
             src_dir: None,
@@ -11994,6 +11996,7 @@ mod tests {
         base_pkg.base_name = "dep".to_string();
         base_pkg.custom_targets.push("widgetJsAll".to_string());
         base_pkg.exes.push(LeanExeConfig {
+            src_dir_refused: false,
             name: "CandTool".to_string(),
             exe_name: None,
             src_dir: None,
