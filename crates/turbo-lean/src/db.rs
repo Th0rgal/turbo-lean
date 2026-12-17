@@ -559,6 +559,16 @@ fn path_is_inside_any_disallowed_root(candidate: &Path, disallowed_roots: &[Path
     false
 }
 
+/// Constant-time comparison of two hex MACs.
+fn mac_eq(stored: &str, expected: &str) -> bool {
+    stored.len() == expected.len()
+        && stored
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
 fn compute_kernel_replay_mac(
     key: &[u8; 32],
     artifact_digest: &str,
@@ -911,6 +921,65 @@ pub struct TurboStore {
     pub conn: Connection,
     inflight_staged_shards: std::cell::RefCell<Option<StagedTheoremShards>>,
     cas_rollback_journal: std::cell::RefCell<Vec<CasRollbackEntry>>,
+    authority_snapshot: std::cell::RefCell<AuthoritySnapshot>,
+}
+
+/// Per-batch snapshot of the replay / audit authority rows for one `(toolchain_hash,
+/// replay_version)` (#814). After `AUTHORITY_SNAPSHOT_THRESHOLD` single-row lookups in a batch,
+/// both tables are read once into memory instead of one `SELECT` per module; a cold check on a
+/// FUSE home spent hours on those small reads. A row is still only honoured when its MAC
+/// verifies under the caller's key. `ReplayLookupBatchCache::new` starts a fresh batch, this
+/// process's writes update the snapshot, and other processes' writes made after the load are
+/// only seen by the next batch (a miss re-replays; it never grants authority).
+#[derive(Default)]
+struct AuthoritySnapshot {
+    lookups: u32,
+    sql_queries: u64,
+    loaded: Option<(String, u32)>,
+    replayed: std::collections::HashMap<(String, String), String>,
+    audited: std::collections::HashMap<(String, String, String), String>,
+}
+
+const AUTHORITY_SNAPSHOT_THRESHOLD: u32 = 8;
+
+/// `statfs(2)` magic numbers of filesystems where each SQLite page read is a round trip to
+/// user space or the network (#814).
+const REMOTE_FS_MAGICS: [(u64, &str); 4] = [
+    (0x6573_5546, "FUSE"),
+    (0x6969, "NFS"),
+    (0xFF53_4D42, "CIFS"),
+    (0xFE53_4D42, "SMB2"),
+];
+
+/// The FUSE / network filesystem `dir` is on, or `None` for a local one (or off Linux).
+pub(crate) fn remote_fs_kind(dir: &Path) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        let magic = (st.f_type as u64) & 0xFFFF_FFFF;
+        REMOTE_FS_MAGICS.iter().find(|(m, _)| *m == magic).map(|(_, n)| *n)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Connection pragmas for a store on a local (`remote = false`) or FUSE / network filesystem.
+/// On the latter, mmap reads fault page by page through the FUSE daemon, so mmap is off and the
+/// in-process page cache is 256 MiB instead of 64 MiB.
+pub(crate) fn sqlite_tuning_pragmas(remote: bool) -> &'static str {
+    if remote {
+        "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA mmap_size = 0; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -262144;"
+    } else {
+        "PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;"
+    }
 }
 
 impl Drop for TurboStore {
@@ -980,6 +1049,7 @@ impl TurboStore {
             conn,
             inflight_staged_shards: std::cell::RefCell::new(None),
             cas_rollback_journal: std::cell::RefCell::new(Vec::new()),
+            authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
         };
         crate::pack::replay_pending_deferred_packs(&mut store)?;
 
@@ -1021,7 +1091,7 @@ impl TurboStore {
         let conn = Connection::open(&db_path).with_context(|| format!("Failed to open SQLite DB at {}", db_path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA mmap_size = 268435456; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;")?;
+        conn.execute_batch(sqlite_tuning_pragmas(remote_fs_kind(root).is_some()))?;
         verify_sqlite_files_in_dir_nofollow(&root_fd)?;
         let version = || conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
         if version()? < 8 {
@@ -3377,6 +3447,11 @@ impl TurboStore {
                 now
             ],
         )?;
+        self.note_authority_row(
+            (artifact_digest, environment_digest, replay_version, toolchain_hash),
+            None,
+            replay_mac,
+        );
         Ok(())
     }
 
@@ -3478,21 +3553,12 @@ impl TurboStore {
         {
             return false;
         }
-        let Ok(mut stmt) = self.conn.prepare_cached(
-            "SELECT replay_mac FROM kernel_replayed_oleans_auth
-             WHERE artifact_digest = ?1 AND environment_digest = ?2 AND replay_version = ?3 AND toolchain_hash = ?4
-             LIMIT 1",
-        ) else {
-            return false;
-        };
-        let Ok(stored_mac) = stmt.query_row(
-            params![
-                artifact_digest,
-                environment_digest,
-                i64::from(replay_version),
-                toolchain_hash
-            ],
-            |r| r.get::<_, String>(0),
+        let Some(stored_mac) = self.authority_row_mac(
+            artifact_digest,
+            environment_digest,
+            replay_version,
+            toolchain_hash,
+            None,
         ) else {
             return false;
         };
@@ -3503,13 +3569,7 @@ impl TurboStore {
             replay_version,
             toolchain_hash,
         );
-        stored_mac.len() == expected_mac.len()
-            && stored_mac
-                .as_bytes()
-                .iter()
-                .zip(expected_mac.as_bytes().iter())
-                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
-                == 0
+        mac_eq(&stored_mac, &expected_mac)
     }
 
     #[cfg(test)]
@@ -3586,6 +3646,11 @@ impl TurboStore {
                 now
             ],
         )?;
+        self.note_authority_row(
+            (artifact_digest, environment_digest, replay_version, toolchain_hash),
+            Some(policy_digest),
+            audit_mac,
+        );
         Ok(())
     }
 
@@ -3605,22 +3670,12 @@ impl TurboStore {
         {
             return false;
         }
-        let Ok(mut stmt) = self.conn.prepare_cached(
-            "SELECT audit_mac FROM kernel_audited_oleans_auth
-             WHERE artifact_digest = ?1 AND environment_digest = ?2 AND replay_version = ?3 AND toolchain_hash = ?4 AND policy_digest = ?5
-             LIMIT 1",
-        ) else {
-            return false;
-        };
-        let Ok(stored_mac) = stmt.query_row(
-            params![
-                artifact_digest,
-                environment_digest,
-                i64::from(replay_version),
-                toolchain_hash,
-                policy_digest
-            ],
-            |r| r.get::<_, String>(0),
+        let Some(stored_mac) = self.authority_row_mac(
+            artifact_digest,
+            environment_digest,
+            replay_version,
+            toolchain_hash,
+            Some(policy_digest),
         ) else {
             return false;
         };
@@ -3632,13 +3687,122 @@ impl TurboStore {
             toolchain_hash,
             policy_digest,
         );
-        stored_mac.len() == expected_mac.len()
-            && stored_mac
-                .as_bytes()
-                .iter()
-                .zip(expected_mac.as_bytes().iter())
-                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
-                == 0
+        mac_eq(&stored_mac, &expected_mac)
+    }
+
+    /// Starts a new authority-lookup batch (see `AuthoritySnapshot`).
+    pub(crate) fn reset_authority_snapshot(&self) {
+        let mut snap = self.authority_snapshot.borrow_mut();
+        *snap = AuthoritySnapshot { sql_queries: snap.sql_queries, ..Default::default() };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authority_sql_queries(&self) -> u64 {
+        self.authority_snapshot.borrow().sql_queries
+    }
+
+    /// Stored MAC of the replay row (`policy_digest = None`) or audit row: from the batch
+    /// snapshot once it is loaded, else from one single-row `SELECT`.
+    fn authority_row_mac(
+        &self,
+        artifact_digest: &str,
+        environment_digest: &str,
+        replay_version: u32,
+        toolchain_hash: &str,
+        policy_digest: Option<&str>,
+    ) -> Option<String> {
+        let mut snap = self.authority_snapshot.borrow_mut();
+        let is_loaded = |snap: &AuthoritySnapshot| {
+            snap.loaded
+                .as_ref()
+                .is_some_and(|(tc, v)| tc == toolchain_hash && *v == replay_version)
+        };
+        if !is_loaded(&snap) {
+            snap.lookups += 1;
+            if snap.lookups > AUTHORITY_SNAPSHOT_THRESHOLD {
+                snap.sql_queries += 2;
+                if let Ok((replayed, audited)) = self.load_authority_rows(toolchain_hash, replay_version) {
+                    snap.replayed = replayed;
+                    snap.audited = audited;
+                    snap.loaded = Some((toolchain_hash.to_string(), replay_version));
+                }
+            }
+        }
+        if is_loaded(&snap) {
+            let (a, e) = (artifact_digest.to_string(), environment_digest.to_string());
+            return match policy_digest {
+                None => snap.replayed.get(&(a, e)).cloned(),
+                Some(p) => snap.audited.get(&(a, e, p.to_string())).cloned(),
+            };
+        }
+        snap.sql_queries += 1;
+        drop(snap);
+        let v = i64::from(replay_version);
+        let row = match policy_digest {
+            None => self.conn.prepare_cached(
+                "SELECT replay_mac FROM kernel_replayed_oleans_auth
+                 WHERE artifact_digest = ?1 AND environment_digest = ?2 AND replay_version = ?3 AND toolchain_hash = ?4
+                 LIMIT 1",
+            ).and_then(|mut st| {
+                st.query_row(params![artifact_digest, environment_digest, v, toolchain_hash], |r| r.get(0))
+            }),
+            Some(p) => self.conn.prepare_cached(
+                "SELECT audit_mac FROM kernel_audited_oleans_auth
+                 WHERE artifact_digest = ?1 AND environment_digest = ?2 AND replay_version = ?3 AND toolchain_hash = ?4 AND policy_digest = ?5
+                 LIMIT 1",
+            ).and_then(|mut st| {
+                st.query_row(params![artifact_digest, environment_digest, v, toolchain_hash, p], |r| r.get(0))
+            }),
+        };
+        row.ok()
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load_authority_rows(
+        &self,
+        toolchain_hash: &str,
+        replay_version: u32,
+    ) -> rusqlite::Result<(
+        std::collections::HashMap<(String, String), String>,
+        std::collections::HashMap<(String, String, String), String>,
+    )> {
+        let v = i64::from(replay_version);
+        let replayed = self
+            .conn
+            .prepare(
+                "SELECT artifact_digest, environment_digest, replay_mac FROM kernel_replayed_oleans_auth
+                 WHERE toolchain_hash = ?1 AND replay_version = ?2",
+            )?
+            .query_map(params![toolchain_hash, v], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let audited = self
+            .conn
+            .prepare(
+                "SELECT artifact_digest, environment_digest, policy_digest, audit_mac FROM kernel_audited_oleans_auth
+                 WHERE toolchain_hash = ?1 AND replay_version = ?2",
+            )?
+            .query_map(params![toolchain_hash, v], |r| {
+                Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok((replayed, audited))
+    }
+
+    /// Keeps a loaded snapshot in step with a row this process just wrote.
+    fn note_authority_row(
+        &self,
+        key: (&str, &str, u32, &str),
+        policy_digest: Option<&str>,
+        mac: String,
+    ) {
+        let (a, e, v, tc) = key;
+        let mut snap = self.authority_snapshot.borrow_mut();
+        if snap.loaded.as_ref().is_some_and(|(t, ver)| t == tc && *ver == v) {
+            match policy_digest {
+                None => snap.replayed.insert((a.to_string(), e.to_string()), mac),
+                Some(p) => snap.audited.insert((a.to_string(), e.to_string(), p.to_string()), mac),
+            };
+        }
     }
 
     pub(crate) fn export_verified_kernel_replayed_oleans(
@@ -3770,6 +3934,7 @@ impl TurboStore {
             }
         }
         tx.commit()?;
+        self.reset_authority_snapshot();
         Ok(installed)
     }
 
@@ -11542,6 +11707,83 @@ mod tests {
         drop(ro);
         drop(store);
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn authority_lookups_bulk_load_once_per_batch() -> Result<()> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_db_authority_bulk_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let cache_dir = tmp_dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        let store = TurboStore::open(Some(&cache_dir))?;
+        const N: usize = 500;
+        for i in 0..N {
+            store.record_kernel_replayed_olean(&format!("d{i}"), "env", 2, "tc", &format!("M{i}"), &[])?;
+            if i % 2 == 0 {
+                store.record_kernel_audited_olean(&format!("d{i}"), "env", 2, "tc", "pol", "M", &[])?;
+            }
+        }
+        let key = store.load_verified_replay_hmac_key(&[]).expect("hmac key");
+        store.reset_authority_snapshot();
+        let q0 = store.authority_sql_queries();
+        for i in 0..N {
+            let d = format!("d{i}");
+            assert!(store.has_kernel_replayed_olean_with_key(&key, &d, "env", 2, "tc"));
+            assert!(!store.has_kernel_replayed_olean_with_key(&key, &d, "env2", 2, "tc"));
+            assert_eq!(store.has_kernel_audited_olean_with_key(&key, &d, "env", 2, "tc", "pol"), i % 2 == 0);
+            assert!(!store.has_kernel_audited_olean_with_key(&key, &d, "env", 2, "tc", "pol2"));
+        }
+        // N = 500 modules, 4 lookups each: the threshold's single-row SELECTs plus one bulk load.
+        let bulk = u64::from(AUTHORITY_SNAPSHOT_THRESHOLD) + 2;
+        assert_eq!(store.authority_sql_queries() - q0, bulk);
+        // Rows are filtered by version and toolchain, and a wrong key matches no MAC.
+        assert!(!store.has_kernel_replayed_olean_with_key(&key, "d1", "env", 3, "tc"));
+        assert!(!store.has_kernel_replayed_olean_with_key(&[7u8; 32], "d1", "env", 2, "tc"));
+        // A row this process records in the batch is seen without another query.
+        let q1 = store.authority_sql_queries();
+        store.record_kernel_replayed_olean("new", "env", 2, "tc", "New", &[])?;
+        store.record_kernel_audited_olean("new", "env", 2, "tc", "pol", "New", &[])?;
+        assert!(store.has_kernel_replayed_olean_with_key(&key, "new", "env", 2, "tc"));
+        assert!(store.has_kernel_audited_olean_with_key(&key, "new", "env", 2, "tc", "pol"));
+        assert_eq!(store.authority_sql_queries(), q1);
+        // A forged row is loaded by the next batch but its MAC is refused.
+        store.conn.execute(
+            "INSERT INTO kernel_replayed_oleans_auth (artifact_digest, environment_digest, replay_version, toolchain_hash, module_name, replay_mac, verified_at)
+             VALUES ('forged', 'env', 2, 'tc', 'F', '00', 1)",
+            [],
+        )?;
+        store.reset_authority_snapshot();
+        for i in 0..=AUTHORITY_SNAPSHOT_THRESHOLD as usize {
+            assert!(store.has_kernel_replayed_olean_with_key(&key, &format!("d{i}"), "env", 2, "tc"));
+        }
+        assert!(!store.has_kernel_replayed_olean_with_key(&key, "forged", "env", 2, "tc"));
+        assert_eq!(store.authority_sql_queries() - q1, bulk);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_fs_pragmas_disable_mmap_and_grow_page_cache() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_db_fs_pragmas_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let read = |remote: bool| -> Result<(i64, i64)> {
+            let c = Connection::open(dir.join(format!("{remote}.db")))?;
+            c.execute_batch(sqlite_tuning_pragmas(remote))?;
+            let get = |p: &str| c.query_row(&format!("PRAGMA {p}"), [], |r| r.get::<_, i64>(0));
+            Ok((get("mmap_size")?, get("cache_size")?))
+        };
+        assert_eq!(read(true)?, (0, -262144));
+        assert_eq!(read(false)?, (268435456, -65536));
+        assert_eq!(remote_fs_kind(Path::new("/proc")), None);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 
