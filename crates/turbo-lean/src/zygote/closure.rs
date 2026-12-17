@@ -494,8 +494,8 @@ pub(crate) fn is_toolchain_dir_match(dir: &Path, toolchain_lib: Option<&Path>) -
     }
 }
 
-pub(crate) fn is_resolved_toolchain_builtin_with_githash(
-    search_dirs: &[&Path],
+pub(crate) fn is_resolved_toolchain_builtin_with_githash<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
     toolchain_githash: Option<&str>,
@@ -514,12 +514,12 @@ pub(crate) fn is_resolved_toolchain_builtin_with_githash(
         };
         return crate::module_builder::is_builtin_toolchain_module(tc, gh, mod_name);
     }
-    if !search_dirs.iter().copied().any(is_sysroot_lib_lean_dir) {
+    if !search_dirs.iter().map(AsRef::as_ref).any(is_sysroot_lib_lean_dir) {
         return true;
     }
     search_dirs
         .iter()
-        .copied()
+        .map(AsRef::as_ref)
         .filter(|d| is_sysroot_lib_lean_dir(d))
         .any(|d| {
             let owned_gh;
@@ -534,8 +534,8 @@ pub(crate) fn is_resolved_toolchain_builtin_with_githash(
         })
 }
 
-pub(crate) fn is_resolved_toolchain_builtin(
-    search_dirs: &[&Path],
+pub(crate) fn is_resolved_toolchain_builtin<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
 ) -> bool {
@@ -547,8 +547,8 @@ pub(crate) fn is_resolved_toolchain_builtin(
 /// so a closure snapshot with one search root resolves every module exactly as the live
 /// search path did. `None` for a toolchain builtin no other directory shadows, or for a
 /// missing module.
-pub(crate) fn resolve_closure_module_with_githash(
-    search_dirs: &[&Path],
+pub(crate) fn resolve_closure_module_with_githash<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
     toolchain_githash: Option<&str>,
@@ -558,6 +558,7 @@ pub(crate) fn resolve_closure_module_with_githash(
     let pkg = rel.split('/').next().unwrap_or_default();
     let root = search_dirs
         .iter()
+        .map(AsRef::as_ref)
         .find(|d| d.join(pkg).is_dir() || d.join(format!("{pkg}.olean")).exists());
     if is_resolved_toolchain_builtin_with_githash(
         search_dirs,
@@ -571,21 +572,16 @@ pub(crate) fn resolve_closure_module_with_githash(
     resolved
 }
 
-pub(crate) fn resolve_closure_module(
-    search_dirs: &[&Path],
+pub(crate) fn resolve_closure_module<P: AsRef<Path>>(
+    search_dirs: &[P],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
 ) -> Option<PathBuf> {
     resolve_closure_module_with_githash(search_dirs, mod_name, toolchain_lib, None)
 }
 
-pub(super) fn split_lean_path(lean_path: &str) -> Vec<&Path> {
-    lean_path
-        .split(':')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(Path::new)
-        .collect()
+pub(super) fn split_lean_path(lean_path: &str) -> Vec<PathBuf> {
+    crate::module_builder::split_lean_path_entries(std::ffi::OsStr::new(lean_path)).collect()
 }
 
 /// The imported `.olean` closure of `imports_csv`: its digest, and per module the resolved
@@ -608,6 +604,8 @@ pub(crate) struct ClosureSnapshot {
     pub(super) materialize_changed: bool,
     /// Materialization was refused before writing (low disk space): the actionable reason.
     pub(crate) materialize_error: Option<String>,
+    /// Materialization failed with an I/O error (#711: reported, no longer swallowed).
+    pub(super) materialize_io_error: Option<String>,
     /// Shared `lock_blob_links` lease, held from before the first read for as long as this
     /// snapshot lives when its live closure resolves to files that share an inode with blobs
     /// (a search path through another snapshot, e.g. the CoW pool's base): a link or unlink
@@ -917,7 +915,13 @@ impl ClosureSnapshot {
         toolchain_lib: Option<&Path>,
         mut epoch: Option<&mut EpochAuditClosure>,
     ) -> Self {
-        let search_dirs = split_lean_path(lean_path);
+        let anchored_res: Result<Vec<PathBuf>> = (!lean_path.contains('\0'))
+            .then(|| split_lean_path(lean_path).into_iter().map(crate::module_builder::anchor_lean_path_entry).collect())
+            .unwrap_or_else(|| Err(anyhow::anyhow!("invalid LEAN_PATH")));
+        let (lp_valid, search_dirs) = match anchored_res {
+            Ok(v) => (true, v),
+            Err(_) => (false, Vec::new()),
+        };
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut live_links_lease = live_closure_links_lease(&search_dirs);
         let taken_at_ns = wall_clock_ns();
@@ -928,8 +932,8 @@ impl ClosureSnapshot {
         let mut entries = std::collections::BTreeMap::new();
         let mut reused_mods: std::collections::HashMap<String, i128> =
             std::collections::HashMap::new();
-        let mut complete = true;
-        if !root_is_module {
+        let mut complete = lp_valid;
+        if lp_valid && !root_is_module {
             let mut worklist: Vec<String> = imports_csv
                 .split(',')
                 .filter_map(|m| parse_zygote_import_entry(m).map(|e| e.0))
@@ -1185,6 +1189,7 @@ impl ClosureSnapshot {
             materialized: None,
             materialize_changed: false,
             materialize_error: None,
+            materialize_io_error: None,
             live_links_lease,
         }
     }
@@ -1199,7 +1204,9 @@ impl ClosureSnapshot {
         match materialize_closure(&self.entries, toolchain_lib) {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
-            Err(SnapshotError::Io) => {}
+            Err(SnapshotError::Io(e)) => {
+                self.materialize_io_error = Some(e.unwrap_or_else(|| "unknown I/O error".into()))
+            }
             Err(SnapshotError::LowDisk(msg)) => self.materialize_error = Some(msg),
         }
     }
@@ -1217,7 +1224,9 @@ impl ClosureSnapshot {
         match materialize_closure_with_epoch(&self.entries, toolchain_lib, epoch) {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
-            Err(SnapshotError::Io) => {}
+            Err(SnapshotError::Io(e)) => {
+                self.materialize_io_error = Some(e.unwrap_or_else(|| "unknown I/O error".into()))
+            }
             Err(SnapshotError::LowDisk(msg)) => self.materialize_error = Some(msg),
         }
     }
@@ -1257,6 +1266,62 @@ impl ClosureSnapshot {
             ClosureBinding::Changed => ClosureBinding::Changed,
             _ if self.materialize_changed => ClosureBinding::Changed,
             _ => ClosureBinding::Unproven,
+        }
+    }
+
+    /// Why this snapshot did not bind (#711): the unresolved modules of an incomplete walk, the
+    /// first module whose `.olean` now resolves or reads differently (expected vs actual path,
+    /// stat and BLAKE3), or the materialization I/O error.
+    pub(crate) fn bind_failure_detail(&self, binding: ClosureBinding) -> String {
+        if !self.complete {
+            let missing: Vec<&str> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.is_none())
+                .map(|(m, _)| m.as_str())
+                .collect();
+            return match missing.is_empty() {
+                true => "incomplete closure: a module's `.olean` read differently across the two scan passes".into(),
+                false => format!("incomplete closure: no `.olean` found for {missing:?} on the search path"),
+            };
+        }
+        if let Some(e) = &self.materialize_io_error {
+            return format!("I/O error while materializing the closure snapshot: {e}");
+        }
+        let search_dirs = split_lean_path(&self.lean_path);
+        for (mod_name, entry) in &self.entries {
+            let Some((path, prev)) = entry else { continue };
+            let now = resolve_closure_module(&search_dirs, mod_name, self.toolchain_lib.as_deref());
+            let Some(now_path) = now.clone().filter(|p| p == path) else {
+                return format!(
+                    "module `{mod_name}`: `{}` now resolves to {now:?}",
+                    path.display()
+                );
+            };
+            let cur = digest_olean_path_entry_tiered(&now_path, prev.export_only);
+            if let Some(i) = (0..prev.stats.len())
+                .find(|&i| prev.stats[i] != cur.stats[i] || prev.hashes[i] != cur.hashes[i])
+            {
+                return format!(
+                    "module `{mod_name}` changed at `{}` (file #{i}): expected stat {:?} blake3 {:?}, actual stat {:?} blake3 {:?}",
+                    path.display(), prev.stats[i], prev.hashes[i], cur.stats[i], cur.hashes[i]
+                );
+            }
+        }
+        match (
+            binding,
+            self.materialized.is_some(),
+            self.materialize_changed,
+        ) {
+            (_, false, true) => {
+                "a source `.olean` changed while it was copied into the snapshot".into()
+            }
+            (ClosureBinding::Changed, true, _) => {
+                "the materialized snapshot directory changed after verification".into()
+            }
+            (b, _, _) => format!(
+                "binding {b:?}: no change observed but none can be excluded (no ctime fence)"
+            ),
         }
     }
 
@@ -1316,7 +1381,8 @@ impl ClosureSnapshot {
 pub(super) enum SnapshotError {
     /// A source file no longer holds the bytes the scan hashed.
     Changed,
-    Io,
+    /// An I/O error, with its text when one was available.
+    Io(Option<String>),
     /// Refused before writing: too little free disk space (the actionable message).
     LowDisk(String),
 }
@@ -1334,8 +1400,8 @@ impl std::fmt::Display for ClosureLowDisk {
 impl std::error::Error for ClosureLowDisk {}
 
 impl From<std::io::Error> for SnapshotError {
-    fn from(_: std::io::Error) -> Self {
-        SnapshotError::Io
+    fn from(e: std::io::Error) -> Self {
+        SnapshotError::Io(Some(e.to_string()))
     }
 }
 
@@ -1560,7 +1626,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<PathBuf, SnapshotError> {
             if p == dir || p == cache_base || p.starts_with(&cache_base) {
                 let m = fs::symlink_metadata(p)?;
                 if !m.is_dir() || m.uid() != uid {
-                    return Err(SnapshotError::Io);
+                    return Err(SnapshotError::Io(None));
                 }
                 if m.mode() & 0o077 != 0 {
                     fs::set_permissions(p, fs::Permissions::from_mode(0o700))?;
@@ -1574,7 +1640,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<PathBuf, SnapshotError> {
         let canon = fs::canonicalize(dir)?;
         let meta = fs::symlink_metadata(&canon)?;
         if !meta.is_dir() || meta.uid() != uid {
-            return Err(SnapshotError::Io);
+            return Err(SnapshotError::Io(None));
         }
         if meta.mode() & 0o077 != 0 {
             fs::set_permissions(&canon, fs::Permissions::from_mode(0o700))?;
@@ -1584,7 +1650,7 @@ pub(super) fn ensure_private_dir(dir: &Path) -> Result<PathBuf, SnapshotError> {
     #[cfg(not(unix))]
     {
         let _ = dir;
-        Err(SnapshotError::Io)
+        Err(SnapshotError::Io(None))
     }
 }
 
@@ -1636,7 +1702,7 @@ pub(super) fn stat_snapshot_ancestors(
     canon_cache_base: &Path,
 ) -> Result<Vec<(PathBuf, u64, u64, i128, bool, bool)>, SnapshotError> {
     let _ = (dir, canon_cache_base);
-    Err(SnapshotError::Io)
+    Err(SnapshotError::Io(None))
 }
 
 #[cfg(target_os = "linux")]
@@ -1658,7 +1724,7 @@ pub(super) fn open_pinned_snapshot_dir(
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
     let c_dir =
-        std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| SnapshotError::Io)?;
+        std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| SnapshotError::Io(None))?;
     let raw = unsafe {
         libc::open(
             c_dir.as_ptr(),
@@ -1835,7 +1901,7 @@ fn materialize_closure_inner(
         let verify_one = |(rel, hash, _): &(PathBuf, Option<String>, PathBuf)|
          -> Result<Option<(PathBuf, OleanFileStatSig)>, SnapshotError> {
             let path = dir.join(rel);
-            match read_file_digest_opts(&path, false).map_err(|_| SnapshotError::Io)? {
+            match read_file_digest_opts(&path, false).map_err(|_| SnapshotError::Io(None))? {
                 // Opened by its canonical path: a symlink inside the snapshot is not ours. A
                 // writable file is not sealed: its inode may be shared with a blob.
                 Some(r)
@@ -2174,8 +2240,8 @@ fn check_closure_disk_space(dir: &Path, need: u64) -> Result<(), SnapshotError> 
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let c_dir =
-            std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| SnapshotError::Io)?;
+        let c_dir = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| SnapshotError::Io(None))?;
         let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
         if need > 0 && unsafe { libc::statvfs(c_dir.as_ptr(), st.as_mut_ptr()) } == 0 {
             let st = unsafe { st.assume_init() };
@@ -2232,12 +2298,12 @@ pub(super) fn lock_blob_links(blobs: &Path, exclusive: bool) -> Option<LinksLock
 /// the first read, it keeps any run from linking a blob, so moving a `ctime` the closure
 /// records, until it is dropped: such a run, the closure's own materialization included,
 /// clones or copies instead.
-fn live_closure_links_lease(search_dirs: &[&Path]) -> Option<LinksLock> {
+fn live_closure_links_lease<P: AsRef<Path>>(search_dirs: &[P]) -> Option<LinksLock> {
     let root = closure_snapshot_root();
     let realm = fs::canonicalize(&root).ok()?;
     search_dirs
         .iter()
-        .any(|d| fs::canonicalize(d).is_ok_and(|c| c.starts_with(&realm)))
+        .any(|d| fs::canonicalize(d.as_ref()).is_ok_and(|c| c.starts_with(&realm)))
         .then(|| lock_blob_links(&root.join(CLOSURE_BLOB_DIR), false))
         .flatten()
 }
@@ -2291,7 +2357,10 @@ fn par_try_map<T: Send>(
             });
         }
     });
-    if let Some(e) = first_err.into_inner().unwrap_or(Some(SnapshotError::Io)) {
+    if let Some(e) = first_err
+        .into_inner()
+        .unwrap_or(Some(SnapshotError::Io(None)))
+    {
         return Err(e);
     }
     slots
@@ -2402,7 +2471,7 @@ fn ensure_closure_blob_inner(
             let _ = fs::remove_file(&blob);
         }
         // Unreadable, or read while another run linked it: never unlink a possibly good blob.
-        _ => return Err(SnapshotError::Io),
+        _ => return Err(SnapshotError::Io(None)),
     }
     let tmp = blobs.join(format!(".tmp-{}-{}", std::process::id(), next_tmp_id()));
     let res = (|| -> Result<(), SnapshotError> {
@@ -2420,9 +2489,9 @@ fn ensure_closure_blob_inner(
         {
             use std::os::unix::ffi::OsStrExt;
             let c_tmp = std::ffi::CString::new(tmp.as_os_str().as_bytes())
-                .map_err(|_| SnapshotError::Io)?;
+                .map_err(|_| SnapshotError::Io(None))?;
             let c_blob = std::ffi::CString::new(blob.as_os_str().as_bytes())
-                .map_err(|_| SnapshotError::Io)?;
+                .map_err(|_| SnapshotError::Io(None))?;
             // On Linux one no-replace rename publishes it: the blob never has a second name
             // whose later unlink would move its `ctime` once a snapshot links it.
             #[cfg(target_os = "linux")]
@@ -2451,7 +2520,7 @@ fn ensure_closure_blob_inner(
                         return Ok(());
                     }
                     Ok(Some(r)) if r.stable => {}
-                    _ => return Err(SnapshotError::Io),
+                    _ => return Err(SnapshotError::Io(None)),
                 }
             }
         }
@@ -2812,7 +2881,7 @@ pub(super) fn compute_lean_path_lake_inputs_digest(
     match project_root {
         Some(root) => record_workspace(&root),
         None => {
-            for part in effective_lean_path.split(':').filter(|p| !p.is_empty()) {
+            for part in split_lean_path(effective_lean_path) {
                 // Walk every ancestor without an arbitrary depth cap so deeply nested custom
                 // `buildDir` / `leanLibDir` layouts still resolve their enclosing package root.
                 // Skip Lake-managed dependencies under `<workspace>/.lake/packages/<dep>` when
@@ -2820,7 +2889,7 @@ pub(super) fn compute_lean_path_lake_inputs_digest(
                 // enclosing workspace's toolchain (and `resolve_project_config(<workspace>)`
                 // already covers every `dep_pkg`), whereas treating `<dep>` as a standalone root
                 // evaluates `<dep>`'s own potentially-older `lean-toolchain` and custom targets.
-                for anc in Path::new(part).ancestors() {
+                for anc in part.ancestors() {
                     if !crate::lake_build::has_lake_config(anc) {
                         continue;
                     }
@@ -2882,12 +2951,19 @@ pub(super) fn compute_search_path_oleans_digest_with_toolchain(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"turbo-zygote-search-path-oleans:v2:");
     let mut olean_files = Vec::new();
-    for seg in effective_lean_path.split(':') {
-        let s = seg.trim();
-        if s.is_empty() {
+    if effective_lean_path.contains('\0') {
+        hasher.update(b"\0invalid-lean-path:");
+        hasher.update(effective_lean_path.as_bytes());
+    }
+    for dir_pb in split_lean_path(effective_lean_path) {
+        let Ok((anchored, s)) = crate::module_builder::anchor_lean_path_entry(dir_pb.clone())
+            .and_then(|a| crate::module_builder::path_to_utf8_lean_path_entry(&a).map(|s| (a, s)))
+        else {
+            hasher.update(b"\0non-utf8-dir:");
+            hasher.update(dir_pb.as_os_str().as_encoded_bytes());
             continue;
-        }
-        let dir = Path::new(s);
+        };
+        let dir = anchored.as_path();
         if !dir.is_dir() || is_toolchain_dir_match(dir, toolchain_lib) {
             continue;
         }

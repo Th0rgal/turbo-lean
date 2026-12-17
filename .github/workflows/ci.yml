@@ -9,13 +9,21 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR branch (including force-pushes) cancels that PR's superseded run.
+# `push` / `workflow_dispatch` runs get a per-run group, so `main` runs never cancel
+# each other (GitHub also drops a pending run when a newer one queues in the same
+# group, even with `cancel-in-progress: false`). Job-level release groups below are unaffected.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}', github.event_name, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   # lean.ci guests boot at 4 vCPU and hot-plug more afterwards (`live_resize`); `cargo`
   # samples `available_parallelism()` once at t=0, so pin the compile fan-out on those
   # guests instead of letting it lock to the boot width. GitHub-hosted 4-vCPU fallbacks
   # (fork PRs, arm64) keep cargo's own default so they cannot run out of memory.
-  CARGO_BUILD_JOBS: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && '16' || '4' }}
+  CARGO_BUILD_JOBS: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && '16' || '4' }}
   LEAN_NUM_THREADS: "4"
   TURBO_LEAN_HOME: ${{ github.workspace }}/.turbo-cache
   # lean.ci guests export their remote cache to every job; turbo-lean's own tests must
@@ -37,7 +45,7 @@ env:
 jobs:
   impact:
     name: Fast inventory and impact gates
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max4g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max4g-ubuntu-2604' || 'ubuntu-latest' }}
     outputs:
       run_lean_build: ${{ steps.plan.outputs.run_lean_build }}
       impact_digest: ${{ steps.plan.outputs.impact_digest }}
@@ -86,7 +94,7 @@ jobs:
     needs: impact
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Build Core (Lean + turbo-lean CLI)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max10g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max8c-max10g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -259,13 +267,13 @@ jobs:
         run: scripts/release_binary.sh gate target/release/turbo-lean linux
 
       - name: Package prebuilt turbo-lean release asset (main push only)
-        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           COMMIT: ${{ github.sha }}
         run: scripts/release_binary.sh package target/release/turbo-lean x86_64 linux release-binary
 
       - name: Upload prebuilt turbo-lean release asset (main push only)
-        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-binary-x86_64
@@ -275,7 +283,7 @@ jobs:
           compression-level: 0
 
       - name: Save Lean toolchain, Cargo registry, and build artifacts (main push only)
-        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-cache.outputs.cache-hit != 'true'
+        if: github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -303,7 +311,7 @@ jobs:
     name: Rust Tests (Shard 1/6)
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
-    runs-on: &rust-runner ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max10g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: &rust-runner ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max10g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps: &rust-steps
       - name: Checkout repository
@@ -454,7 +462,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Lean Gates (ci_verify, AxiomAudit 0 sorryAx, aarch64 Cross-Check)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max8g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -549,7 +557,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Self-Verify CI (ci-verify & verify-receipt)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max7g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max7g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -625,7 +633,7 @@ jobs:
       - name: Download, verify SHA-256 and unpack build-core artifact
         uses: ./.github/actions/build-core-artifact
 
-      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in lfglabs-dev/turbo-lean.
       - name: Restore per-module Lean cache (read-only)
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
@@ -637,14 +645,14 @@ jobs:
         run: |
           set -euo pipefail
           TRUST_DOMAIN="untrusted"
-          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             TRUST_DOMAIN="trusted"
           fi
           ./target/release/turbo-lean --json cache pull --project-dir lean --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
             || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
           echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
 
-      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in lfglabs-dev/turbo-lean.
       - name: Import cached .tlpack bundle if present
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -655,7 +663,7 @@ jobs:
           t0=$(date +%s)
           mkdir -p .turbo-pack
           if [ -f .turbo-pack/cache.tlpack ]; then
-            if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
             else
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --trust-domain untrusted --json
@@ -663,7 +671,7 @@ jobs:
           fi
           echo "[timing] tlpack import: $(($(date +%s) - t0))s"
 
-      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main in lfglabs-dev/turbo-lean.
       - name: Run turbo-lean ci-verify and verify-receipt
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -674,7 +682,7 @@ jobs:
           set -euo pipefail
           VERIFY_MODE="untrusted"
           PR_BASE_REF="HEAD"
-          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             VERIFY_MODE="trusted"
           elif [ -n "$PR_BASE_SHA" ]; then
             git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
@@ -696,7 +704,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Self-Verify PR (pr-verify)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max6g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max4c-max6g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -772,7 +780,7 @@ jobs:
       - name: Download, verify SHA-256 and unpack build-core artifact
         uses: ./.github/actions/build-core-artifact
 
-      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in lfglabs-dev/turbo-lean.
       - name: Restore per-module Lean cache (read-only)
         env:
           LEANCI_CACHE_PROXY_URL: https://cas.lean.ci
@@ -784,14 +792,14 @@ jobs:
         run: |
           set -euo pipefail
           TRUST_DOMAIN="untrusted"
-          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             TRUST_DOMAIN="trusted"
           fi
           ./target/release/turbo-lean --json cache pull --project-dir lean --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
             || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
           echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
 
-      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in lfglabs-dev/turbo-lean.
       - name: Import cached .tlpack bundle if present
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -802,7 +810,7 @@ jobs:
           t0=$(date +%s)
           mkdir -p .turbo-pack
           if [ -f .turbo-pack/cache.tlpack ]; then
-            if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
             else
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --trust-domain untrusted --json
@@ -810,7 +818,7 @@ jobs:
           fi
           echo "[timing] tlpack import: $(($(date +%s) - t0))s"
 
-      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
+      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main in lfglabs-dev/turbo-lean.
       - name: Run turbo-lean pr-verify
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -821,7 +829,7 @@ jobs:
           set -euo pipefail
           VERIFY_MODE="untrusted"
           PR_BASE_REF="HEAD"
-          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             VERIFY_MODE="trusted"
           elif [ -n "$PR_BASE_SHA" ]; then
             git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
@@ -868,7 +876,7 @@ jobs:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
     name: Dogfood & Sharding Verify (build, sharding, agent-step, action.yml)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max6g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-auto-max2c-max6g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - name: Checkout repository
@@ -961,7 +969,7 @@ jobs:
         run: |
           set -euo pipefail
           TRUST_DOMAIN="untrusted"
-          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             TRUST_DOMAIN="trusted"
           fi
           ./target/release/turbo-lean --json cache pull --project-dir lean --tag turbo-lean-cache --trust-domain "$TRUST_DOMAIN" \
@@ -977,7 +985,7 @@ jobs:
           set -euo pipefail
           mkdir -p .turbo-pack
           if [ -f .turbo-pack/cache.tlpack ]; then
-            if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
             else
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --trust-domain untrusted --json
@@ -1025,15 +1033,15 @@ jobs:
           command: check
           check-file: lean/TurboLean/Spec.lean
 
-  # I1: GC + .tlpack export, cache save & rolling Pre-Release push run ONLY on push to refs/heads/main in Th0rgal/turbo-lean strictly after green self-verify-ci + self-verify-pr.
+  # I1: GC + .tlpack export, cache save & rolling Pre-Release push run ONLY on push to refs/heads/main in lfglabs-dev/turbo-lean strictly after green self-verify-ci + self-verify-pr.
   publish-tlpack:
     needs: [impact, build-core, self-verify-ci, self-verify-pr]
-    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Publish Portable CAS Bundle (.tlpack, main push only)
     permissions:
       id-token: write
       contents: write
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && 'lean-auto-max4c-max12g-ubuntu-2604' || 'ubuntu-latest' }}
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && 'lean-auto-max4c-max12g-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -1123,7 +1131,7 @@ jobs:
   # without bubblewrap (asserted below). `macos-14` is no longer offered, hence `macos-15`.
   build-macos:
     needs: impact
-    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Build macOS arm64 binary (main push only)
     runs-on: macos-15
     timeout-minutes: 60
@@ -1240,11 +1248,11 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
 
   # Rolling `turbo-lean-bin` pre-release of the prebuilt CLI (installed by the root `install.sh`).
-  # Runs on push to main in Th0rgal/turbo-lean only after every verification job, x86_64 and arm64,
+  # Runs on push to main in lfglabs-dev/turbo-lean only after every verification job, x86_64 and arm64,
   # is green. Deliberately not in the `verify` roll-up: that would put arm64 on its critical path.
   publish-binaries:
     needs: [impact, build-core, rust-tests-1, rust-tests-2, rust-tests-3, rust-tests-4, rust-tests-5, rust-tests-6, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, build-test-arm64, rust-tests-arm64]
-    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Publish prebuilt binaries (main push only)
     permissions:
       contents: write
@@ -1271,7 +1279,7 @@ jobs:
           merge-multiple: true
           path: release-binary
 
-      # Users can check a download with `gh attestation verify <asset>.tar.gz --repo Th0rgal/turbo-lean`.
+      # Users can check a download with `gh attestation verify <asset>.tar.gz --repo lfglabs-dev/turbo-lean`.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -1291,7 +1299,7 @@ jobs:
   # group: a pending run in a shared group would cancel the other job's pending run.
   publish-darwin:
     needs: [impact, build-core, rust-tests-1, rust-tests-2, rust-tests-3, rust-tests-4, rust-tests-5, rust-tests-6, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, build-test-arm64, rust-tests-arm64, build-macos]
-    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Publish darwin binary (main push only)
     permissions:
       contents: write
@@ -1377,7 +1385,7 @@ jobs:
             fi
           done
           echo "  publish-tlpack:${RES_PUBLISH_TLPACK}"
-          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "lfglabs-dev/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             if [ "$RES_PUBLISH_TLPACK" != "success" ]; then
               FAILED=1
             fi
@@ -1493,13 +1501,13 @@ jobs:
         run: scripts/release_binary.sh gate target/release/turbo-lean linux
 
       - name: Package prebuilt turbo-lean release asset (main push only)
-        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           COMMIT: ${{ github.sha }}
         run: scripts/release_binary.sh package target/release/turbo-lean aarch64 linux release-binary
 
       - name: Upload prebuilt turbo-lean release asset (main push only)
-        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-binary-aarch64
@@ -1534,7 +1542,7 @@ jobs:
           retention-days: 1
 
       - name: Save arm64 Lean toolchain, Cargo registry, and build artifacts (main push only)
-        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-arm64-cache.outputs.cache-hit != 'true'
+        if: github.repository == 'lfglabs-dev/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-arm64-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |

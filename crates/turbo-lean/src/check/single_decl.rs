@@ -838,6 +838,163 @@ theorem good : Witness.value = 7 := rfl
         Ok(())
     }
 
+    fn cone_for(src: &str, decl: &str) -> Result<String> {
+        let split = split_lean_source(src, &[]);
+        let idx = splitter::find_decl_shard_index(&split.shards, decl)?.context(src.to_string())?;
+        Ok(build_cone_scoped_decl_audit_source(src, &split.shards[idx]))
+    }
+
+    /// #790: a dotted declaration's body resolves short names in its implicit namespace first.
+    #[test]
+    fn test_cone_dotted_decl_implicit_namespace() -> Result<()> {
+        for (inner_dirty, user) in [
+            (true, "theorem Nat.user : True := helper"),
+            (false, "theorem Nat.user : True := helper"),
+            (true, "theorem _root_.Nat.user : True := helper"),
+            (
+                true,
+                "mutual\ntheorem Nat.user : True := helper\ndef Nat.b := 0\nend",
+            ),
+            (
+                false,
+                "coinductive Nat.P | k : helper → P\ntheorem Nat.user : P := .k",
+            ),
+        ] {
+            // `coinductive` keeps both scopes' candidates; `_root_` opens no namespace.
+            let exact = !user.starts_with("coinductive");
+            let uses_inner = exact && !user.contains("_root_");
+            let (outer, inner) = [("sorry", "trivial"), ("trivial", "sorry")][inner_dirty as usize];
+            let src = format!(
+                "namespace ChC\ntheorem wip : False := sorry\ntheorem helper : True := {outer}\n\
+                 theorem Nat.helper : True := {inner}\n{user}\nend ChC\n"
+            );
+            let decl = ["ChC.Nat.user", "Nat.user"][user.contains("_root_") as usize];
+            let cone = cone_for(&src, decl)?;
+            let names = ["theorem helper", "theorem Nat.helper"];
+            let (keep, other) = (names[uses_inner as usize], names[!uses_inner as usize]);
+            assert!(cone.contains(keep), "{cone}");
+            assert!(!cone.contains("theorem wip"), "{cone}");
+            assert!(!exact || !cone.contains(other), "{cone}");
+        }
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scratch =
+            PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_dotted")?;
+        let dir = &scratch.path;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let src = "namespace ChC\ntheorem wip : False := sorry\n\
+                   inductive Nat where\n  | zero : Nat\n  | succ : Nat → Nat\n\
+                   postfix:100 \"++\" => Nat.succ\n\
+                   abbrev Nat.add : Nat → Nat → Nat\n  | .zero, m => m\n  \
+                   | .succ n, m => (Nat.add n m)++\n\
+                   instance Nat.instAdd : Add Nat where add := add\n\
+                   theorem Nat.succ_add (n m : Nat) : n++ + m = (n + m)++ := by rfl\n\
+                   theorem Nat.add_zero (n : Nat) : n + .zero = n := by\n  induction n with\n  \
+                   | zero => rfl\n  | succ n ih => rw [succ_add, ih]\nend ChC\n";
+        assert!(!cone_for(src, "ChC.Nat.add_zero")?.contains("theorem wip"));
+        // Neon's counterexamples: Lean skips a `protected` match for an atomic name; escaped
+        // field notation and unspaced/escaped selective `open`s keep the sorry'd declaration.
+        let ce1 = |m| {
+            format!(
+                "theorem helper : True := trivial\ntheorem keep_root : True := helper\n\
+                 namespace ChC\ntheorem helper : True := sorry\n\
+                 {m} theorem Nat.helper : True := trivial\ntheorem Nat.user : True := by\n  \
+                 have _ := keep_root\n  exact helper\nend ChC\n"
+            )
+        };
+        let op = |ns: &str, open: &str| {
+            format!(
+                "def Op := Nat\nnamespace {ns}\ntheorem ux (s : Op) : True := sorry\n\
+                 end {ns}\nopen {open}\ntheorem target (s : Op) : True := "
+            )
+        };
+        let child = "structure Base where\n  x : Nat := 0\ntheorem Base.ux (_ : Base) : True := \
+             trivial\ntheorem keep : True := Base.ux {}\nstructure Child extends Base\ntheorem \
+             Child.ux (_ : Child) : True := sorry\ntheorem target (s : Child) : True := by\n  \
+             have _ := keep\n  exact s.«ux»\n";
+        // Neon (s837a2): `s!"{..}"` interpolations are live code naming the sorry'd `Child.ux`.
+        // Keeping `Base.ux` without writing `.ux` (`k1`) is what made the s837a2 cone clean.
+        let neon = |keep: &str| {
+            format!(
+                "structure Base where\n  x : Nat := 0\ndef Base.ux (_ : Base) : String := \"ok\"\n\
+                 {keep}\nstructure Child extends Base\ndef Child.ux (_ : Child) : String := sorry\n\
+                 theorem target (s : Child) : True := by\n  have _ := keep\n  "
+            )
+        };
+        let k0 = "theorem keep : Base.ux {} = \"ok\" := rfl";
+        let k1 = "namespace Base\ntheorem keep : ux {} = \"ok\" := rfl\nend Base\nopen Base";
+        let have = |e: &str| format!("have _ : String := {e}\n  trivial\n");
+        let op_in = r#"s!"{open Op(ux) in (fun _ => 0) (ux s)}""#;
+        for (src, decl) in [
+            (src.into(), "ChC.Nat.add_zero"),
+            (ce1("protected"), "ChC.Nat.user"),
+            (ce1("@[simp] protected"), "ChC.Nat.user"),
+            (ce1("private protected"), "ChC.Nat.user"),
+            (child.into(), "target"),
+            (op("Op", "Op(ux)") + "ux s\n", "target"),
+            (op("«A B»", "«A B» renaming ux → wx") + "wx s\n", "target"),
+            (op("«A B»", "«A B» hiding ux") + "«A B».ux s\n", "target"),
+            (neon(k0) + &have(r#"s!"{s.ux}""#), "target"),
+            (neon(k1) + &have(r#"s!"{s.ux}""#), "target"),
+            (neon(k1) + &have(r#"s!"{s!"{s.«ux»}"}""#), "target"),
+            (op("Op", "Nat") + "by\n  " + &have(op_in), "target"),
+        ] {
+            let cone = cone_for(&src, decl)?;
+            fs::write(dir.join("C.lean"), format!("{cone}\n#print axioms {decl}"))?;
+            let mut lean = Command::new("lean");
+            let out = lean.arg("C.lean").current_dir(dir).output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // Lean resolves `helper` to a `private protected` `ChC.Nat.helper` (clean).
+            let dirty = decl != "ChC.Nat.add_zero" && !src.contains("private");
+            let ok = stdout.contains("[sorryAx]") == dirty;
+            assert!(out.status.success() && ok, "{cone}\n{stdout}");
+        }
+        scratch.remove()?;
+        Ok(())
+    }
+
+    /// A dropped unclean declaration that `export`, `open ... renaming/hiding/(..)` or field
+    /// notation could still denote forces a whole-file audit.
+    #[test]
+    fn test_cone_unmodeled_resolution_fails_closed() -> Result<()> {
+        for ns in ["Op", "«A B»"] {
+            let op = format!("def Op := Nat\nnamespace {ns}\ntheorem ux : Op → True := sorry\n");
+            for (pre, proof, whole_file) in [
+                ("export Op (ux)", "ux s", true),
+                ("open NS renaming ux → vx", "vx s", true),
+                ("open NS hiding ux", "trivial", true),
+                ("", "by open NS(ux) in exact ux s", true),
+                ("open Nat NS (ux) in", "ux s", true),
+                ("alias vx := ux", "trivial", true),
+                ("", "s.ux", true),
+                ("", "s.«ux»", true),
+                ("", "s. «ux»", true),
+                ("", r#"s!"{s.ux}""#, true),
+                ("", r#"m!"{s.«ux»}""#, true),
+                ("", r#"s!"{s!"{s.ux}"}""#, true),
+                ("", r#"s!"{open NS(ux) in ux s}""#, true),
+                ("", r#"s!"{s}.{ux}""#, false),
+                ("", "(s : Op).uxy", false),
+                ("open NS", "trivial", false),
+            ] {
+                let pre = format!("end {ns}\n{}", pre.replace("NS", ns));
+                let src = format!("{op}{pre}\ntheorem target (s : Op) : True := {proof}\n");
+                let cone = cone_for(&src, "target")?;
+                assert_eq!(cone == src, whole_file, "{cone}");
+                assert!(whole_file || !cone.contains("theorem ux"), "{cone}");
+            }
+        }
+        let neon = "structure Base where\n  ux : True := trivial\nstructure Sub extends Base\n\
+                    namespace Sub\ntheorem ux (s : Sub) : True := sorry\nend Sub\n\
+                    theorem target (s : Sub) : True := s.«ux»\n";
+        assert_eq!(cone_for(neon, "target")?, neon);
+        for cmd in ["class inductive\nA.B : Prop", "class abbrev\tA.B := Nat"] {
+            assert_eq!(cone_classify_decl(cmd).unwrap().1, "A.B", "{cmd}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_cone_hygiene_boundary() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
@@ -2512,6 +2669,7 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
         "class",
         "inductive",
         "coinductive",
+        "irreducible_def",
         "instance",
         "axiom",
         "opaque",
@@ -2533,6 +2691,11 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
             if after.is_empty() || after.starts_with(char::is_whitespace) || after.starts_with('[')
             {
                 after = after.trim_start();
+                if let (Some(("inductive" | "abbrev", r)), "class") =
+                    (after.split_once(char::is_whitespace), kw)
+                {
+                    after = r.trim_start();
+                }
                 if kw == "instance" && after.starts_with('(') {
                     if let Some((group, tail)) = cone_split_top_level(&after[1..], &[")"]) {
                         if group
@@ -2572,6 +2735,144 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
     None
 }
 
+/// Namespace Lean opens around a dotted declaration's body (`expandDeclNamespace?`), and whether
+/// that is certain: other kinds (`coinductive`, `irreducible_def`) keep both scopes' candidates.
+fn cone_decl_implicit_namespace(clean_cmd: &str) -> (Vec<String>, bool) {
+    let Some((kw, raw_name)) = cone_classify_decl(clean_cmd) else {
+        return (Vec::new(), true);
+    };
+    let mut components = splitter::split_lean_name_components(&raw_name);
+    if components.first().is_some_and(|c| *c == "_root_") {
+        return (Vec::new(), true);
+    }
+    components.pop();
+    let certain = "theorem lemma def abbrev structure class inductive instance axiom opaque"
+        .split(' ')
+        .any(|k| k == kw);
+    let canon = splitter::canonical_lean_name_component;
+    (components.into_iter().map(canon).collect(), certain)
+}
+
+/// The namespace Lean adds around a `mutual` block (`expandMutualNamespace`): the common prefix
+/// of its declarations' namespaces when every declaration is expanded, else none. Any other
+/// command in the block (a preamble Lean may hoist) makes the result uncertain.
+fn cone_mutual_implicit_namespace(subs: &[ConeTopSpan<'_>]) -> (Vec<String>, bool) {
+    let mut common: Option<Vec<String>> = None;
+    let mut certain = true;
+    for sub in subs {
+        if cone_classify_decl(sub.clean_text).is_none() {
+            certain = false;
+            continue;
+        }
+        let (namespace, sure) = cone_decl_implicit_namespace(sub.clean_text);
+        if namespace.is_empty() {
+            return (Vec::new(), true);
+        }
+        certain &= sure;
+        let prev = common.get_or_insert_with(|| namespace.clone());
+        while !namespace.starts_with(prev) {
+            prev.pop();
+        }
+    }
+    (common.unwrap_or_default(), certain)
+}
+
+/// Lookup prefixes of `namespace` extended by a declaration's implicit namespace, innermost
+/// first, then the root (`ChC` + `[Nat]` gives `ChC.Nat.`, `ChC.`, `""`).
+fn cone_scope_prefixes(namespace: &str, implicit: &[String]) -> Vec<String> {
+    let components: Vec<&str> = splitter::split_lean_name_components(namespace)
+        .into_iter()
+        .chain(implicit.iter().map(String::as_str))
+        .collect();
+    (0..=components.len())
+        .rev()
+        .map(|len| components[..len].iter().map(|c| format!("{c}.")).collect())
+        .collect()
+}
+
+/// Identifiers (dotted, `«...»` kept whole) and symbol characters of `clean_text`, sans literals.
+/// Interpolations (`s!"{e}"`, nested too) are scanned as segments, each starting with `;`.
+fn cone_words(clean_text: &str) -> Vec<&str> {
+    let mut words = vec![";"];
+    let mut i = 0;
+    while i < clean_text.len() {
+        let rest = &clean_text[i..];
+        let lexeme = splitter::skip_lean_lexeme(clean_text, i).filter(|s| s.is_literal);
+        if let Some(end) = splitter::scan_lean_interpolated_string_end(clean_text, i) {
+            let slices = cone_interpolations(clean_text, i, end);
+            words.extend(slices.into_iter().flat_map(cone_words));
+            i = end;
+        } else if let Some(span) = lexeme {
+            i = span.end;
+        } else if let Some((ident, _)) = cone_take_leading_ident(rest) {
+            words.push(ident);
+            i += ident.len();
+        } else {
+            let len = rest.chars().next().map_or(1, char::len_utf8);
+            if !rest.starts_with(char::is_whitespace) {
+                words.push(&rest[..len]);
+            }
+            i += len;
+        }
+    }
+    words
+}
+
+/// `export` or `open X renaming/hiding/(y)`: aliases the prefix resolver does not model.
+fn cone_has_alias_command(clean_text: &str) -> bool {
+    let words = cone_words(clean_text);
+    words.iter().enumerate().any(|(i, w)| {
+        *w == "export"
+            || (*w == "open"
+                && words[i + 1..]
+                    .iter()
+                    .take_while(|w| {
+                        **w != "in" && (**w == "(" || cone_take_leading_ident(w).is_some())
+                    })
+                    .any(|w| matches!(*w, "(" | "renaming" | "hiding")))
+    })
+}
+
+/// The `{...}` expression slices of the interpolated string `text[start..end]`.
+fn cone_interpolations(text: &str, start: usize, end: usize) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut slices = Vec::new();
+    let mut j = start + 1;
+    while j < end {
+        match bytes[j] {
+            b'\\' => {
+                j += 1;
+                if j < end {
+                    j += text[j..].chars().next().unwrap().len_utf8();
+                }
+            }
+            b'{' => {
+                let start = j + 1;
+                j = start;
+                let mut depth = 1usize;
+                while j < end && depth > 0 {
+                    if let Some(span) = splitter::skip_lean_lexeme(text, j) {
+                        j = span.end;
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth > 0 {
+                        j += text[j..].chars().next().unwrap().len_utf8();
+                    }
+                }
+                slices.push(&text[start..j]);
+                j = (j + 1).min(end);
+            }
+            _ => j += text[j..].chars().next().unwrap().len_utf8(),
+        }
+    }
+    slices
+}
+
 fn cone_extract_ident_tokens(clean_text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -2581,39 +2882,7 @@ fn cone_extract_ident_tokens(clean_text: &str) -> Vec<String> {
         let mut i = 0usize;
         while i < bytes.len() {
             if let Some(end) = splitter::scan_lean_interpolated_string_end(text, i) {
-                let mut j = i + 1;
-                while j < end {
-                    match bytes[j] {
-                        b'\\' => {
-                            j += 1;
-                            if j < end {
-                                j += text[j..].chars().next().unwrap().len_utf8();
-                            }
-                        }
-                        b'{' => {
-                            let start = j + 1;
-                            j = start;
-                            let mut depth = 1usize;
-                            while j < end && depth > 0 {
-                                if let Some(span) = splitter::skip_lean_lexeme(text, j) {
-                                    j = span.end;
-                                    continue;
-                                }
-                                match bytes[j] {
-                                    b'{' => depth += 1,
-                                    b'}' => depth -= 1,
-                                    _ => {}
-                                }
-                                if depth > 0 {
-                                    j += text[j..].chars().next().unwrap().len_utf8();
-                                }
-                            }
-                            pending.push(&text[start..j]);
-                            j = (j + 1).min(end);
-                        }
-                        _ => j += text[j..].chars().next().unwrap().len_utf8(),
-                    }
-                }
+                pending.extend(cone_interpolations(text, i, end));
                 i = end;
                 continue;
             }
@@ -2931,8 +3200,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         attachment: bool,
         runtime_attachment: bool,
         prefixes: Vec<String>,
+        uncertain_prefixes: usize,
+        protected_decl: bool,
         names: Vec<String>,
         deps: Vec<String>,
+        unclean: bool,
+        text: String,
     }
 
     let mut nodes: Vec<DeclNode> = Vec::new();
@@ -2946,6 +3219,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                               top_idx: usize,
                               sub_idx: Option<usize>,
                               stack: &[splitter::ScopeFrame],
+                              implicit: &(Vec<String>, bool),
                               opens: &[(usize, String)],
                               nodes: &mut Vec<DeclNode>,
                               target_node_idx: &mut Option<usize>,
@@ -2989,7 +3263,10 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         if !qual_name.is_empty() {
             names.push(qual_name.clone());
         }
-        if matches!(kw, "inductive" | "coinductive") {
+        if kw == "irreducible_def" && !qual_name.is_empty() {
+            names.push(format!("{qual_name}_def"));
+        }
+        if matches!(kw, "inductive" | "coinductive" | "class") {
             for ctor in cone_extract_inductive_ctors(sub_span.clean_text) {
                 if !qual_name.is_empty() {
                     let qctor = format!("{qual_name}.{ctor}");
@@ -3122,13 +3399,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 )
         });
         let namespace = splitter::qualified_decl_name("", stack);
-        let mut prefixes = Vec::new();
-        let mut prefix = namespace.as_str();
-        while !prefix.is_empty() {
-            prefixes.push(format!("{prefix}."));
-            prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-        }
-        prefixes.push(String::new());
+        let mut prefixes = cone_scope_prefixes(&namespace, &implicit.0);
         prefixes.extend(opens.iter().rev().map(|(_, name)| format!("{name}.")));
         let idx = nodes.len();
         if is_target {
@@ -3155,19 +3426,25 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             attachment,
             runtime_attachment,
             prefixes,
+            uncertain_prefixes: if implicit.1 { 0 } else { implicit.0.len() },
+            protected_decl: attributes.iter().any(|t| t == "protected"),
             names,
             deps: tokens,
+            unclean: !splitter::audit_hygiene(sub_span.clean_text).is_clean_for_certification(),
+            text: sub_span.clean_text.replacen(raw_name.as_str(), "", 1),
         });
     };
 
     for (top_idx, span) in spans.iter().enumerate() {
         if let Some((hdr, inner, ftr)) = cone_split_mutual_subspans(span) {
+            let implicit = cone_mutual_implicit_namespace(&inner);
             for (s_idx, sub) in inner.iter().enumerate() {
                 register_decl_span(
                     sub,
                     top_idx,
                     Some(s_idx),
                     &scope_stack,
+                    &implicit,
                     &opens,
                     &mut nodes,
                     &mut target_node_idx,
@@ -3181,6 +3458,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 top_idx,
                 None,
                 &scope_stack,
+                &cone_decl_implicit_namespace(span.clean_text),
                 &opens,
                 &mut nodes,
                 &mut target_node_idx,
@@ -3234,9 +3512,10 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     }
     let resolve = |node: &DeclNode, dep: &str| -> Vec<usize> {
         let rooted = dep.strip_prefix("_root_.");
+        let atomic = splitter::split_lean_name_components(dep).len() == 1;
         let mut opened = Vec::new();
         let mut in_opens = false;
-        for prefix in &node.prefixes {
+        for (p_idx, prefix) in node.prefixes.iter().enumerate() {
             let key = rooted
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{prefix}{dep}"));
@@ -3247,10 +3526,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     .filter(|&i| nodes[i].top_idx <= node.top_idx)
                     .collect();
                 if !candidates.is_empty() {
-                    if !in_opens {
-                        return candidates;
-                    }
+                    // Atomic names skip `protected` matches; uncertain namespaces keep looking.
+                    let skipped = atomic && candidates.iter().any(|&i| nodes[i].protected_decl);
                     opened.extend(candidates);
+                    if !in_opens && !skipped && p_idx >= node.uncertain_prefixes {
+                        return opened;
+                    }
                 }
             }
             if rooted.is_some() {
@@ -3452,6 +3733,36 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
     }
 
+    // Fail closed (audit the whole file) when a dropped unclean declaration could be named in a
+    // way the resolver does not model: aliasing `open`/`export`, `x.f`/`x.«f»`/`. f`, `alias`.
+    let unquote = |c: &&str| c.replace(['«', '»'], "");
+    let dropped_unclean: HashSet<String> = (0..nodes.len())
+        .filter(|&i| !needed[i] && nodes[i].unclean && nodes[i].top_idx <= max_top_idx)
+        .flat_map(|i| &nodes[i].names)
+        .filter_map(|n| splitter::split_lean_name_components(n).last().map(unquote))
+        .collect();
+    let mentions = |text: &str, any_position: bool| {
+        let words = cone_words(text);
+        words.iter().enumerate().any(|(i, w)| {
+            let after_dot = any_position || (i > 0 && words[i - 1] == ".");
+            splitter::split_lean_name_components(w)
+                .into_iter()
+                .skip(usize::from(!after_dot))
+                .any(|c| dropped_unclean.contains(&unquote(&c)))
+        })
+    };
+    if !dropped_unclean.is_empty()
+        && ((0..nodes.len()).any(|i| needed[i] && mentions(&nodes[i].text, false))
+            || spans[..=max_top_idx].iter().enumerate().any(|(i, span)| {
+                cone_has_alias_command(span.clean_text)
+                    || (!single_decl_by_top.contains_key(&i)
+                        && !mutual_map.contains_key(&i)
+                        && mentions(span.clean_text, true))
+            }))
+    {
+        return src.to_string();
+    }
+
     let mut out = String::with_capacity(src.len());
     let mut open_scopes: Vec<splitter::ScopeFrame> = Vec::new();
     let mut prev_end_line: Option<usize> = None;
@@ -3615,15 +3926,8 @@ pub(super) fn check_single_decl(
     let active_file = resolved_file.to_path_buf();
     let mut active_src = recover_decl_source(src, &active_file)?;
 
-    let shard_idx =
-        splitter::find_decl_shard_index(&split.shards, target_decl)?.with_context(|| {
-            format!(
-                "Declaration `{}` not found in {} (found {} theorem shards)",
-                target_decl,
-                file.display(),
-                split.shards.len()
-            )
-        })?;
+    let shard_idx = splitter::find_decl_shard_index(&split.shards, target_decl)?
+        .with_context(|| super::decl_not_found_message(target_decl, file, &split.shards))?;
     if split.shards[shard_idx].signature_text.is_empty()
         || split.shards[shard_idx].proof_text.is_empty()
     {

@@ -1673,7 +1673,9 @@ fn invoke_mcp_fast_check_isolated(
     if cli_bin.file_name().and_then(|s| s.to_str()) != Some("turbo-lean") || !cli_bin.exists() {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
+    let cwd = crate::module_builder::default_lean_path_anchor_cwd()
+        .ok()?
+        .or_else(|| std::env::current_dir().ok())?;
     let (req, resolved_proj, cache_dir) =
         normalize_isolated_mcp_paths(req, file, project_dir, cache_dir, &cwd);
     let mut cmd = Command::new(&cli_bin);
@@ -1692,6 +1694,7 @@ fn invoke_mcp_fast_check_isolated(
     }
     strip_config_derived_child_env(&mut cmd);
     crate::zygote::configure_mcp_child_policy(&mut cmd);
+    crate::module_builder::apply_scoped_caller_lean_path(&mut cmd).ok()?;
     let mut child = cmd.spawn().ok()?;
     let mut line = serde_json::to_vec(&req).ok()?;
     line.push(b'\n');
@@ -2025,6 +2028,9 @@ fn agent_step_subprocess(
     }
     strip_config_derived_child_env(&mut cmd);
     crate::zygote::configure_mcp_child_policy(&mut cmd);
+    if let Err(e) = crate::module_builder::apply_scoped_caller_lean_path(&mut cmd) {
+        return agent_step_error(decl, format!("{e:#}"));
+    }
     if std::env::var_os("TURBO_LEAN_FASTCHECK_BACKEND").is_none() {
         cmd.env(
             "TURBO_LEAN_FASTCHECK_BACKEND",
@@ -2440,7 +2446,7 @@ fn resolve_mcp_lean_exec_env(
     let toolchain = crate::lake_build::detect_toolchain(&canon_dir);
     let (env_vars, _) = crate::lake_build::resolve_lake_env(&store, &canon_dir)?;
     let lean_bin = crate::lake_build::resolve_lean_bin(&canon_dir)?;
-    let local_lean_path = crate::lake_build::resolve_remote_lean_path(&canon_dir, Some(&env_vars));
+    let local_lean_path = crate::lake_build::try_resolve_remote_lean_path(&canon_dir, Some(&env_vars))?;
     let lean_args =
         crate::module_builder::try_resolve_lean_args_for_path(&canon_dir, Some(resolved_file))?;
     Ok(McpLeanExecEnv {
@@ -4479,6 +4485,14 @@ pub fn handle_mcp_jsonrpc_request(
     let _timeout = crate::zygote::McpTimeoutGuard::new(guarded_timeout);
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let id_opt = req.get("id").cloned();
+    if method == "tools/call" {
+        if let Err(error) = crate::module_builder::ensure_caller_lean_path_utf8() {
+            return Some(serde_json::json!({
+                "jsonrpc": "2.0", "id": id_opt.unwrap_or(serde_json::Value::Null),
+                "error": {"code": -32602, "message": format!("{error:#}")}
+            }));
+        }
+    }
     #[cfg(not(test))]
     if method == "tools/call"
         && std::env::var_os("TURBO_LEAN_DAEMON").is_none()
@@ -4795,7 +4809,10 @@ pub fn handle_mcp_jsonrpc_request(
                     (res, err)
                 }
                 "turbo_pr_verify" => {
-                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let cwd = crate::module_builder::default_lean_path_anchor_cwd()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                     let proj = project_dir.unwrap_or(&cwd);
                     let proj = if proj.is_absolute() {
                         proj.to_path_buf()
@@ -4855,6 +4872,12 @@ pub fn handle_mcp_jsonrpc_request(
                             }
                         }
                         crate::zygote::configure_mcp_child_policy(&mut cmd);
+                        if let Err(e) = crate::module_builder::apply_scoped_caller_lean_path(&mut cmd) {
+                            return Some(serde_json::json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "error": {"code": -32602, "message": format!("{e:#}")}
+                            }));
+                        }
                         match cmd.output() {
                             Ok(o) => {
                                 let exit_ok = o.status.success();

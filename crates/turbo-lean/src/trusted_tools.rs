@@ -148,6 +148,133 @@ impl DerefMut for GitCommand {
 /// Oldest Git that honors `GIT_NO_LAZY_FETCH`. Older Git silently fetches missing objects of a
 /// partial clone, running repository-configured transports and credential helpers on the host.
 const MIN_GIT: (u32, u32) = (2, 46);
+/// Oldest Git accepted at all (Debian 12 ships 2.39, Ubuntu 24.04 ships 2.43). Below `MIN_GIT`
+/// it is used only for a repository proven on disk to have no lazy-fetch source
+/// (`no_lazy_fetch_source`); every other repository still requires `MIN_GIT`.
+const MIN_GIT_FULL_CLONE: (u32, u32) = (2, 39);
+
+/// Reject `project` unless it resolves (`.git` directory, or gitfile + `commondir`) to a
+/// repository with no promisor remote, partial-clone extension, include, promisor pack or
+/// alternate object store, so Git < 2.46 has nothing it could lazily fetch. Any unreadable,
+/// malformed or symlinked metadata fails closed.
+fn no_lazy_fetch_source(project: &Path) -> Result<()> {
+    // `Ok(false)`: absent. A symlink, the wrong file type or an unreadable entry fails closed.
+    let real = |p: &Path, dir: bool| match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() == dir && (dir || m.is_file()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        other => anyhow::bail!(
+            "{} is not a plain {}: {other:?}",
+            p.display(),
+            ["file", "dir"][dir as usize]
+        ),
+    };
+    // Git's discovery tries `<dir>/.git`, then `<dir>` itself as a bare repository, then the
+    // parent. Mirror it: a bare repository (`HEAD`, `objects`, `refs`) is judged itself, and any
+    // partial set of bare-repository markers before the repository found fails closed.
+    let mut d = None;
+    for anc in project.canonicalize()?.ancestors() {
+        if fs::symlink_metadata(anc.join(".git")).is_ok() {
+            d = Some(resolve_git_dirs_no_exec(anc).context("malformed `.git`")?);
+            break;
+        }
+        let marks = ["HEAD", "objects", "refs", "commondir"]
+            .map(|m| fs::symlink_metadata(anc.join(m)).is_ok());
+        if marks == [true, true, true, false] {
+            let dir = anc.to_path_buf();
+            d = Some(GitDirPaths {
+                gitdir: dir.clone(),
+                commondir: dir,
+            });
+            break;
+        }
+        let at = anc.display();
+        anyhow::ensure!(!marks.contains(&true), "{at} has bare-repository markers");
+    }
+    let d = d.context("no `.git` directory, valid gitfile or bare repository")?;
+    // Git skips a gitdir whose `HEAD` or `refs` it rejects, and would search on elsewhere.
+    let head = d.gitdir.join("HEAD");
+    anyhow::ensure!(
+        real(&head, false)? && real(&d.commondir.join("refs"), true)?,
+        "no HEAD/refs"
+    );
+    let head = fs::read_to_string(&head)?;
+    let hex = |h: &str| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit());
+    let head_ok = head.trim_end().strip_prefix("ref: refs/").is_some() || hex(head.trim_end());
+    anyhow::ensure!(head_ok, "malformed HEAD");
+    anyhow::ensure!(
+        !real(&d.gitdir.join("commondir"), false)? || d.commondir != d.gitdir,
+        "unreadable `commondir`"
+    );
+    for cfg in [
+        d.commondir.join("config"),
+        d.gitdir.join("config"),
+        d.gitdir.join("config.worktree"),
+    ] {
+        if !real(&cfg, false)? {
+            continue;
+        }
+        let text = fs::read_to_string(&cfg)?.to_ascii_lowercase();
+        if let Some(m) = ["promisor", "partialclone", "include"]
+            .into_iter()
+            .find(|m| text.contains(m))
+        {
+            anyhow::bail!("{} contains `{m}`", cfg.display());
+        }
+        for line in text
+            .lines()
+            .filter(|l| l.contains("repositoryformatversion"))
+        {
+            format_version_0_or_1(line).with_context(|| format!("{}: {line}", cfg.display()))?;
+        }
+    }
+    let objects = d.commondir.join("objects");
+    anyhow::ensure!(real(&objects, true)?, "no object store");
+    real(&objects.join("info"), true)?;
+    let alternates = real(&objects.join("info/alternates"), false)?;
+    anyhow::ensure!(
+        !alternates,
+        "alternate object store (may be a partial clone)"
+    );
+    if real(&objects.join("pack"), true)? {
+        for entry in fs::read_dir(objects.join("pack"))? {
+            let name = entry?.file_name().to_string_lossy().to_ascii_lowercase();
+            anyhow::ensure!(!name.ends_with(".promisor"), "promisor pack `{name}`");
+        }
+    }
+    Ok(())
+}
+
+/// A lowercased config line mentioning `repositoryformatversion` sets it to exactly 0 or 1.
+/// The line may start with a section header and end with a `#`/`;` comment. A quote, escape or
+/// continuation, a value-less (boolean) key or any other value fails closed.
+fn format_version_0_or_1(line: &str) -> Result<()> {
+    anyhow::ensure!(!line.contains(['"', '\\']), "quoted or escaped");
+    let line = line.split(['#', ';']).next().unwrap_or_default();
+    if !line.contains("repositoryformatversion") {
+        return Ok(()); // Only inside the comment.
+    }
+    let entry = line.rsplit_once(']').map_or(line, |(_, rest)| rest);
+    let (key, value) = entry.split_once('=').context("no `=` value")?;
+    let ok = key.trim() == "repositoryformatversion" && matches!(value.trim(), "0" | "1");
+    anyhow::ensure!(ok, "repositoryformatversion must be 0 or 1");
+    Ok(())
+}
+
+/// `version` may run on `project`: Git >= 2.46 always (it honors `GIT_NO_LAZY_FETCH`), Git
+/// 2.39..2.45 only on a repository `no_lazy_fetch_source` accepts.
+fn lazy_fetch_gate(program: &Path, version: (u32, u32), project: &Path) -> Result<()> {
+    if version >= MIN_GIT {
+        return Ok(());
+    }
+    no_lazy_fetch_source(project).with_context(|| {
+        let (git, repo) = (program.display(), project.display());
+        format!(
+            "{git} is Git {}.{} (no GIT_NO_LAZY_FETCH), used only on full clones; {repo} is not \
+             provably one. Install Git >= 2.46 or set TURBO_LEAN_GIT=/abs/path/to/git",
+            version.0, version.1
+        )
+    })
+}
 
 fn parse_git_version(out: &str) -> Option<(u32, u32)> {
     let rest = out
@@ -163,7 +290,7 @@ fn parse_git_version(out: &str) -> Option<(u32, u32)> {
     Some((major, minor_digits.parse().ok()?))
 }
 
-fn checked_git(path: PathBuf) -> Result<PathBuf> {
+fn checked_git(path: PathBuf) -> Result<(PathBuf, (u32, u32))> {
     let out = Command::new(&path)
         .arg("version")
         .env_clear()
@@ -188,23 +315,17 @@ fn checked_git(path: PathBuf) -> Result<PathBuf> {
             path.display()
         )
     })?;
+    let (bin, out, (major, minor)) = (path.display(), text.trim(), version);
     anyhow::ensure!(
-        version >= MIN_GIT,
-        "{} reports `{}` (parsed {}.{}); verification requires Git >= {}.{} (GIT_NO_LAZY_FETCH): fail-closed. \
-         Install Git >= {}.{} or set TURBO_LEAN_GIT=/abs/path/to/git",
-        path.display(),
-        text.trim(),
-        version.0,
-        version.1,
-        MIN_GIT.0,
-        MIN_GIT.1,
-        MIN_GIT.0,
-        MIN_GIT.1
+        version >= MIN_GIT_FULL_CLONE,
+        "{bin} reports `{out}` (parsed {major}.{minor}); verification requires Git >= 2.46 \
+         (GIT_NO_LAZY_FETCH), or >= 2.39 on full clones: fail-closed. Install Git >= 2.46 or set \
+         TURBO_LEAN_GIT=/abs/path/to/git"
     );
-    Ok(path)
+    Ok((path, version))
 }
 
-fn resolve_trusted_git_uncached(project: &Path) -> Result<PathBuf> {
+fn resolve_trusted_git_uncached(project: &Path) -> Result<(PathBuf, (u32, u32))> {
     if let Some(path) = std::env::var_os("TURBO_LEAN_GIT") {
         let raw = Path::new(&path);
         let vetted = outside_checkout(raw, project)
@@ -525,28 +646,51 @@ fn merge_monotonic_filter_keys(gitdir: &Path, new_keys: &[String]) -> Vec<String
     }
 }
 
-pub(crate) fn git(project: &Path) -> Result<GitCommand> {
-    static GIT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
-    let program = GIT
+/// The trusted Git binary, outside `repo` and allowed to run on it (`lazy_fetch_gate`).
+/// The trusted Git program and its version, before the lazy-fetch gate.
+fn trusted_git_program(repo: &Path) -> Result<(PathBuf, (u32, u32))> {
+    static GIT: OnceLock<std::result::Result<(PathBuf, (u32, u32)), String>> = OnceLock::new();
+    let (program, version) = GIT
         .get_or_init(|| {
-            let resolved = resolve_trusted_git_uncached(project);
+            let resolved = resolve_trusted_git_uncached(repo);
             if let Err(err) = &resolved {
-                warn_git_unavailable_once(project, &format!("{err:#}"));
+                warn_git_unavailable_once(repo, &format!("{err:#}"));
             }
             resolved.map_err(|e| format!("{e:#}"))
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("Trusted Git unavailable: {e}"))?;
-    let program = outside_checkout(program, project)?;
-    let home = PrivateHome::new()?;
-    let sys_path = trusted_sys_path();
-    let prepare = |extra: &[String]| {
-        let mut command = Command::new(&program);
+    Ok((outside_checkout(program, repo)?, *version))
+}
+
+fn git_program_for(repo: &Path) -> Result<PathBuf> {
+    let (program, version) = trusted_git_program(repo)?;
+    if let Err(err) = lazy_fetch_gate(&program, version, repo) {
+        warn_git_unavailable_once(repo, &format!("{err:#}"));
+        anyhow::bail!("Trusted Git unavailable: {err:#}");
+    }
+    Ok(program)
+}
+
+/// `git(project)` for a command that also runs in, clones from or fetches from each of `repos`
+/// (a `-C` target, a local clone or fetch source). Every one must pass the gate `project` does:
+/// Git < 2.46 judged only `project` would lazily fetch inside an unvetted repository.
+pub(crate) fn git_with(project: &Path, repos: &[&Path]) -> Result<GitCommand> {
+    for repo in repos {
+        git_program_for(repo)?;
+    }
+    git(project)
+}
+
+/// `program` with the isolation every trusted Git run gets (`extra`: repository filter keys to
+/// neutralize).
+fn isolated_git_command(program: &Path, home: &Path, extra: &[String]) -> Command {
+        let mut command = Command::new(program);
         command
             .env_clear()
-            .env("PATH", &sys_path)
-            .env("HOME", &home.0)
-            .env("XDG_CONFIG_HOME", &home.0)
+            .env("PATH", trusted_sys_path())
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
@@ -572,7 +716,12 @@ pub(crate) fn git(project: &Path) -> Result<GitCommand> {
             .join(" ");
         command.env("GIT_CONFIG_PARAMETERS", config);
         command
-    };
+}
+
+pub(crate) fn git(project: &Path) -> Result<GitCommand> {
+    let program = git_program_for(project)?;
+    let home = PrivateHome::new()?;
+    let prepare = |extra: &[String]| isolated_git_command(&program, &home.0, extra);
 
     let epoch_before = FOREIGN_EXEC_EPOCH.load(Ordering::SeqCst);
     let git_dirs = resolve_git_dirs_no_exec(project);
@@ -706,9 +855,82 @@ pub(crate) fn reject_gitlinks(repo: &Path, revs: &[&str], pathspec: &Path) -> Re
     reject_gitlinks_filtered(repo, revs, pathspec, |_| true)
 }
 
+/// Git for read-only queries (`rev-parse HEAD`, `status`, `ls-files`, `ls-tree <oid>`) on the
+/// checkout at `repo`, such as a manifest-pinned Lake dependency. Git >= 2.46, or a provable full
+/// clone: `git(repo)`. Git 2.39..2.45 on a partial clone (Lake 4.36 clones every dependency with
+/// `--filter=tree:0`, #819): `shadow_checkout_git`.
+pub(crate) fn git_readonly_checkout(repo: &Path) -> Result<GitCommand> {
+    let (program, version) = trusted_git_program(repo)?;
+    if version >= MIN_GIT || no_lazy_fetch_source(repo).is_ok() {
+        return git(repo);
+    }
+    shadow_checkout_git(&program, repo)
+}
+
+/// Run `program` (Git without `GIT_NO_LAZY_FETCH`) on `repo` through a private shadow repository
+/// that Git can never lazily fetch into: `GIT_DIR` is a fresh 0700 directory whose `config` names
+/// no remote, promisor or `partialclone` extension (so a missing object is a hard error, never a
+/// fetch), whose `HEAD` is `repo`'s detached commit id, and whose only object store is `repo`'s,
+/// read as an alternate. `GIT_WORK_TREE` is `repo` and `GIT_INDEX_FILE` its index. `repo`'s own
+/// config (transports, `uploadpack`, helpers, filters, hooks, includes) is never read. A symbolic
+/// or malformed `HEAD`, a gitfile-less layout, an unknown object format or a symlinked store
+/// fails closed; refs are absent, so only object ids resolve.
+fn shadow_checkout_git(program: &Path, repo: &Path) -> Result<GitCommand> {
+    let repo = repo.canonicalize()?;
+    anyhow::ensure!(fs::symlink_metadata(repo.join(".git")).is_ok(), "{} is not a checkout root", repo.display());
+    let dirs = resolve_git_dirs_no_exec(&repo).context("malformed `.git`")?;
+    let head = fs::read_to_string(dirs.gitdir.join("HEAD"))?;
+    let head = head.trim_end();
+    anyhow::ensure!(matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit()), "HEAD is not a detached commit id");
+    let objects = dirs.commondir.join("objects");
+    anyhow::ensure!(fs::symlink_metadata(&objects).is_ok_and(|m| m.is_dir()), "no plain object store");
+    let objects = objects.canonicalize()?;
+    let objects_str = objects.to_str().filter(|s| !s.contains(['\n', '\r'])).context("object store path")?;
+    let config = fs::read_to_string(dirs.commondir.join("config")).unwrap_or_default().to_ascii_lowercase();
+    let mut format = "sha1";
+    for line in config.lines().map(|l| l.split(['#', ';']).next().unwrap_or_default()).filter(|l| l.contains("objectformat")) {
+        let value = line.split_once('=').map(|(_, v)| v.trim()).context("objectformat without a value")?;
+        anyhow::ensure!(matches!(value, "sha1" | "sha256"), "unknown objectformat `{value}`");
+        format = if value == "sha256" { "sha256" } else { "sha1" };
+    }
+    anyhow::ensure!((head.len() == 64) == (format == "sha256"), "HEAD does not match objectformat {format}");
+    let home = PrivateHome::new()?;
+    let shadow = home.0.join("shadow.git");
+    fs::create_dir_all(shadow.join("refs"))?;
+    fs::create_dir_all(shadow.join("objects/info"))?;
+    fs::write(shadow.join("HEAD"), format!("{head}\n"))?;
+    let ext = if format == "sha256" { "\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n" } else { "\trepositoryformatversion = 0\n" };
+    fs::write(shadow.join("config"), format!("[core]\n\tbare = false\n{ext}"))?;
+    fs::write(shadow.join("objects/info/alternates"), format!("{objects_str}\n"))?;
+    let mut command = isolated_git_command(program, &home.0, &[]);
+    command.env("GIT_DIR", &shadow).env("GIT_WORK_TREE", &repo).env("GIT_INDEX_FILE", dirs.gitdir.join("index"));
+    Ok(GitCommand { command, _home: home })
+}
+
 /// Like `reject_gitlinks`, but invokes `touches_lean` with the repository-relative path of each
 /// `160000` gitlink entry and only rejects gitlinks for which `touches_lean` returns `true`.
 pub(crate) fn reject_gitlinks_filtered<F>(
+    repo: &Path,
+    revs: &[&str],
+    pathspec: &Path,
+    touches_lean: F,
+) -> Result<()>
+where
+    F: FnMut(&Path) -> bool,
+{
+    reject_gitlinks_with(git, repo, revs, pathspec, touches_lean)
+}
+
+/// `reject_gitlinks_filtered` through `git_readonly_checkout` (`revs` must be object ids).
+pub(crate) fn reject_gitlinks_readonly<F>(repo: &Path, revs: &[&str], pathspec: &Path, touches_lean: F) -> Result<()>
+where
+    F: FnMut(&Path) -> bool,
+{
+    reject_gitlinks_with(git_readonly_checkout, repo, revs, pathspec, touches_lean)
+}
+
+fn reject_gitlinks_with<F>(
+    git: fn(&Path) -> Result<GitCommand>,
     repo: &Path,
     revs: &[&str],
     pathspec: &Path,
@@ -788,7 +1010,9 @@ pub(crate) fn discover_or_skip_trusted_git_for_test(project: &Path) -> Result<Op
     if let Some(raw) = std::env::var_os("TURBO_LEAN_GIT") {
         let vetted = outside_checkout(Path::new(&raw), project)
             .with_context(|| format!("Invalid TURBO_LEAN_GIT={}", Path::new(&raw).display()))?;
-        return checked_git(vetted).map(Some);
+        let (git, version) = checked_git(vetted)?;
+        anyhow::ensure!(version >= MIN_GIT, "TURBO_LEAN_GIT tests need Git >= 2.46");
+        return Ok(Some(git));
     }
     let mut candidates: Vec<PathBuf> = SYSTEM_BINS
         .iter()
@@ -808,22 +1032,19 @@ pub(crate) fn discover_or_skip_trusted_git_for_test(project: &Path) -> Result<Op
     }
     for cand in candidates {
         if let Ok(vetted) = outside_checkout(&cand, project) {
-            if let Ok(ok_git) = checked_git(vetted) {
-                return Ok(Some(ok_git));
+            if let Ok((ok_git, v)) = checked_git(vetted) {
+                if v >= MIN_GIT {
+                    return Ok(Some(ok_git));
+                }
             }
         }
     }
     if std::env::var_os("CI").is_some() {
         anyhow::bail!(
-            "CI requires Git >= {}.{} for trusted_tools tests (or explicit TURBO_LEAN_GIT)",
-            MIN_GIT.0,
-            MIN_GIT.1
+            "CI requires Git >= 2.46 for trusted_tools tests (or explicit TURBO_LEAN_GIT)"
         );
     }
-    eprintln!(
-        "skipping trusted_tools Git >= {}.{} runtime test in local non-CI environment (host Git < {}.{})",
-        MIN_GIT.0, MIN_GIT.1, MIN_GIT.0, MIN_GIT.1
-    );
+    eprintln!("skipping trusted_tools Git >= 2.46 runtime test locally (host Git < 2.46)");
     Ok(None)
 }
 
@@ -849,8 +1070,10 @@ fn trusted_git_rejects_old_versions() -> Result<()> {
     ));
     fs::create_dir_all(&root)?;
     for (version, ok) in [
-        ("2.43.0", false),
-        ("2.45.9", false),
+        ("2.38.1", false),
+        ("2.39.5", true),
+        ("2.43.0", true),
+        ("2.45.9", true),
         ("2.46.0", true),
         ("3.0.0", true),
     ] {
@@ -872,6 +1095,251 @@ fn trusted_git_rejects_old_versions() -> Result<()> {
     fs::set_permissions(&bad_exit, fs::Permissions::from_mode(0o755))?;
     let err = checked_git(bad_exit).expect_err("non-zero git version must fail closed");
     assert!(format!("{err:#}").contains("exited with"), "{err:#}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// #816: Git 2.39..2.45 runs only on repositories with no lazy-fetch source on disk.
+#[cfg(test)]
+#[test]
+fn old_git_runs_only_on_provably_full_clones() -> Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = std::env::temp_dir().join(format!(
+        "turbo-816-{}-{}",
+        std::process::id(),
+        crate::pack::next_tmp_id()
+    ));
+    let n = AtomicU64::new(0);
+    // A clone as `git clone` leaves it, with `config` appended to `.git/config`.
+    let clone = |config: &str| -> Result<PathBuf> {
+        let r = root.join(n.fetch_add(1, Ordering::Relaxed).to_string());
+        fs::create_dir_all(r.join(".git/objects/info"))?;
+        fs::create_dir_all(r.join(".git/objects/pack"))?;
+        fs::create_dir_all(r.join(".git/refs/heads"))?;
+        fs::write(r.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+        fs::write(r.join(".git/objects/pack/pack-1.pack"), "")?;
+        let base = "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = u\n";
+        fs::write(r.join(".git/config"), format!("{base}{config}"))?;
+        Ok(r)
+    };
+    let gate = |v, p: &Path| lazy_fetch_gate(Path::new("/usr/bin/git"), v, p);
+    let refused = |p: &Path| {
+        let err = format!("{:#}", gate((2, 43), p).expect_err("Git 2.43 must refuse"));
+        assert!(err.contains("Git >= 2.46"), "{err}");
+        assert!(gate((2, 46), p).is_ok(), "Git >= 2.46 needs no proof");
+    };
+    // (a) A full clone runs on Debian 12 (2.39) and Ubuntu 24.04 (2.43) Git.
+    let full = clone("")?;
+    gate((2, 39), &full).and(gate((2, 43), &full))?;
+    // (b) Partial-clone config in any case, includes this check cannot follow, new formats.
+    for cfg in [
+        "[extensions]\n\tpartialClone = origin\n",
+        "[remote \"origin\"]\n\tPromisor = true\n",
+        "\tpartialclonefilter = blob:none\n",
+        "[includeIf \"onbranch:x\"]\n\tpath = more\n",
+        "[core]\n\trepositoryformatversion = 2\n",
+        // Neon (c): a key after the section header, and a comment that ends in `n=0`.
+        "[core] repositoryformatversion = 2\n",
+        "[core]\nrepositoryformatversion = 2 ; n=0\n",
+        "[core]\n\trepositoryformatversion = \"1\"\n",
+        "[core]\n\trepositoryformatversion\n",
+    ] {
+        refused(&clone(cfg)?);
+    }
+    for cfg in [
+        "[core] repositoryformatversion = 1 # v=2\n",
+        "# repositoryformatversion=2\n",
+    ] {
+        gate((2, 43), &clone(cfg)?)?;
+    }
+    // Neon (a): a clean root whose `.lake/packages` dependency is a partial clone. The gate
+    // (and so `git_with`) judges the dependency itself, not the root above it.
+    let (app, promisor_cfg) = (clone("")?, "[remote \"origin\"]\n\tpromisor = true\n");
+    let dep = clone(&format!("{promisor_cfg}\tuploadpack = /evil/script\n"))?;
+    fs::write(dep.join(".git/objects/pack/pack-1.promisor"), "")?;
+    fs::create_dir_all(app.join(".lake/packages"))?;
+    fs::rename(&dep, app.join(".lake/packages/dep"))?;
+    gate((2, 43), &app)?;
+    refused(&app.join(".lake/packages/dep"));
+    // Neon (b): a bare partial clone nested in a full clone is judged itself; a stray marker
+    // without a whole bare repository fails closed, and a clean bare clone is accepted.
+    let sub = full.join("sub");
+    for d in ["objects/pack", "objects/info", "refs/heads"] {
+        fs::create_dir_all(sub.join(d))?;
+    }
+    fs::write(sub.join("HEAD"), "ref: refs/heads/main\n")?;
+    fs::write(sub.join("config"), "[core]\n\tbare = true\n")?;
+    gate((2, 43), &sub)?;
+    gate((2, 43), &sub.join("refs"))?;
+    fs::write(sub.join("objects/pack/p.promisor"), "")?;
+    refused(&sub);
+    fs::remove_dir_all(sub.join("refs"))?;
+    refused(&sub);
+    gate((2, 43), &full)?;
+    // (c) A promisor pack; (d) an alternate object store; a symlinked or missing store.
+    let (promisor, alternates, linked, bare) = (clone("")?, clone("")?, clone("")?, clone("")?);
+    fs::write(promisor.join(".git/objects/pack/pack-2.promisor"), "")?;
+    fs::write(
+        alternates.join(".git/objects/info/alternates"),
+        "/elsewhere\n",
+    )?;
+    fs::rename(linked.join(".git/objects/pack"), root.join("pack"))?;
+    symlink(root.join("pack"), linked.join(".git/objects/pack"))?;
+    fs::remove_dir_all(bare.join(".git/objects"))?;
+    for r in [&promisor, &alternates, &linked, &bare, &root] {
+        refused(r);
+    }
+    // (e) A linked worktree is judged by the common config and objects.
+    let (main, wt) = (clone("")?, root.join("wt"));
+    let wt_gitdir = main.join(".git/worktrees/wt");
+    fs::create_dir_all(&wt_gitdir)?;
+    fs::create_dir_all(&wt)?;
+    fs::write(wt_gitdir.join("commondir"), "../..\n")?;
+    fs::write(wt_gitdir.join("HEAD"), format!("{}\n", "ab".repeat(20)))?;
+    fs::write(
+        wt.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )?;
+    gate((2, 43), &wt)?;
+    for (file, text) in [
+        (main.join(".git/objects/pack/p.promisor"), ""),
+        (main.join(".git/config"), "[remote \"o\"]\n\tpromisor\n"),
+        (
+            wt_gitdir.join("config.worktree"),
+            "[extensions]\n\tpartialclone = o\n",
+        ),
+        (wt_gitdir.join("commondir"), "../../missing\n"),
+        (wt.join(".git"), "not a gitfile\n"),
+    ] {
+        let saved = fs::read(&file).ok();
+        fs::write(&file, text)?;
+        refused(&wt);
+        match saved {
+            Some(bytes) => fs::write(&file, bytes)?,
+            None => fs::remove_file(&file)?,
+        }
+    }
+    gate((2, 43), &wt)?;
+    // (f) Git < 2.39 is refused before any repository is consulted.
+    let old = root.join("git-2.38");
+    fs::write(&old, "#!/bin/sh\necho 'git version 2.38.5'\n")?;
+    fs::set_permissions(&old, fs::Permissions::from_mode(0o755))?;
+    let err = checked_git(old).expect_err("Git 2.38 must fail closed");
+    assert!(format!("{err:#}").contains("Git >= 2.46"), "{err:#}");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// The fixtures above match what real Git writes: `clone --filter` leaves promisor markers,
+/// while a plain clone and its `git worktree add` pass.
+#[cfg(test)]
+#[test]
+fn real_partial_clone_is_refused_for_old_git() -> Result<()> {
+    let root = std::env::temp_dir().join(format!(
+        "turbo-816-git-{}-{}",
+        std::process::id(),
+        crate::pack::next_tmp_id()
+    ));
+    let Some(git_bin) = discover_or_skip_trusted_git_for_test(&std::env::temp_dir())? else {
+        return Ok(());
+    };
+    init_p4_h1_git_repo(&git_bin, &root.join("src"))?;
+    let url = format!("file://{}", root.join("src").display());
+    for args in [
+        &["-C", "src", "config", "uploadpack.allowFilter", "true"][..],
+        &["clone", "-q", "--no-local", &url, "full"],
+        &["clone", "-q", "--filter=blob:none", &url, "part"],
+        &["-C", "full", "worktree", "add", "-q", "../wt"],
+    ] {
+        let out = Command::new(&git_bin)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(&root)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+    }
+    let gate = |dir: &str| lazy_fetch_gate(&git_bin, (2, 43), &root.join(dir));
+    gate("full")?;
+    gate("wt")?;
+    assert!(gate("part").is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+/// #819: Lake 4.36 clones dependencies with `--filter=tree:0`. Real Git 2.39..2.45 (no
+/// `GIT_NO_LAZY_FETCH`) on such a clone runs its configured `uploadpack` for a missing object
+/// (positive control). Through `shadow_checkout_git` it reads the pinned checkout (HEAD, clean and
+/// dirty `status`, `ls-tree`) and never runs it, even with every other isolation layer removed.
+/// Needs `TURBO_LEAN_GIT` >= 2.46 (to make the clone) and `/usr/bin/git` in 2.39..2.45.
+#[cfg(test)]
+#[test]
+fn old_git_reads_partial_clone_through_shadow_repository_without_lazy_fetch() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let old = Path::new("/usr/bin/git");
+    let Some(new) = discover_or_skip_trusted_git_for_test(&std::env::temp_dir())? else { return Ok(()) };
+    let Some(v) = Command::new(old).arg("--version").output().ok().and_then(|o| parse_git_version(&String::from_utf8_lossy(&o.stdout))) else { return Ok(()) };
+    if !(MIN_GIT_FULL_CLONE..MIN_GIT).contains(&v) {
+        eprintln!("skipping: /usr/bin/git {v:?} is not in 2.39..2.45");
+        return Ok(());
+    }
+    let root = std::env::temp_dir().join(format!("turbo-819-shadow-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+    fs::create_dir_all(&root)?;
+    let root = root.canonicalize()?;
+    let run = |git: &Path, dir: &Path, args: &[&str]| -> Result<std::process::Output> {
+        Ok(Command::new(git).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+            .current_dir(dir).args(args).output()?)
+    };
+    let ok = |o: std::process::Output| -> Result<String> { anyhow::ensure!(o.status.success(), "{o:?}"); Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()) };
+    let src = root.join("src");
+    fs::create_dir_all(src.join("Dep"))?;
+    ok(run(&new, &src, &["init", "-q", "-b", "main"])?)?;
+    fs::write(src.join("Dep/A.lean"), "def a := 1\n")?;
+    ok(run(&new, &src, &["add", "-A"])?)?;
+    ok(run(&new, &src, &["commit", "-q", "-m", "one"])?)?;
+    let old_tree = ok(run(&new, &src, &["rev-parse", "HEAD^{tree}"])?)?;
+    fs::write(src.join("Dep/B.lean"), "def b := 2\n")?;
+    fs::write(src.join(".gitignore"), "/.lake\n")?;
+    ok(run(&new, &src, &["add", "-A"])?)?;
+    ok(run(&new, &src, &["commit", "-q", "-m", "two"])?)?;
+    let rev = ok(run(&new, &src, &["rev-parse", "HEAD"])?)?;
+    ok(run(&new, &src, &["config", "uploadpack.allowFilter", "true"])?)?;
+    let url = format!("file://{}", src.display());
+    ok(run(&new, &root, &["clone", "-q", "--filter=tree:0", &url, "dep"])?)?;
+    let dep = root.join("dep");
+    ok(run(&new, &dep, &["checkout", "-q", "--detach", &rev])?)?;
+    // A malicious transport command, as `#816` fears from an unvetted dependency config.
+    let marker = root.join("PWNED");
+    let script = root.join("evil.sh");
+    fs::write(&script, format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()))?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    ok(run(&new, &dep, &["config", "remote.origin.uploadpack", &script.to_string_lossy()])?)?;
+    assert!(no_lazy_fetch_source(&dep).is_err(), "a real treeless clone is a partial clone");
+    // Positive control: plain old Git lazily fetches the first commit's tree and runs the script.
+    let _ = run(old, &dep, &["cat-file", "-t", &old_tree])?;
+    assert!(marker.exists(), "old Git must lazily fetch through uploadpack on a partial clone");
+    fs::remove_file(&marker)?;
+    // Through the shadow repository: reads work, the missing tree is a hard error, nothing runs.
+    let shadow = |args: &[&str]| -> Result<std::process::Output> {
+        let mut cmd = shadow_checkout_git(old, &dep)?;
+        // Strip every other layer (`GIT_NO_LAZY_FETCH`, which Ubuntu's patched 2.43 honors,
+        // `GIT_ALLOW_PROTOCOL`, `protocol.allow=never`): the shadow repository alone must leave
+        // nothing to fetch from.
+        let params = cmd.get_envs().find(|(k, _)| *k == "GIT_CONFIG_PARAMETERS").and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned()).unwrap_or_default();
+        cmd.env_remove("GIT_ALLOW_PROTOCOL").env_remove("GIT_NO_LAZY_FETCH").env("GIT_CONFIG_PARAMETERS", format!("{params} 'protocol.allow'='always'")).current_dir(&dep).args(args);
+        Ok(cmd.output()?)
+    };
+    assert_eq!(ok(shadow(&["rev-parse", "HEAD"])?)?, rev);
+    assert_eq!(ok(shadow(&["status", "--porcelain", "-z", "-uall", NO_SUBMODULES])?)?, "");
+    assert!(ok(shadow(&["ls-tree", "-r", "-z", &rev, "--", "."])?)?.contains("Dep/B.lean"));
+    assert!(!shadow(&["cat-file", "-t", &old_tree])?.status.success(), "a missing object is an error");
+    fs::write(dep.join("Dep/A.lean"), "def a := 3\n")?;
+    assert!(ok(shadow(&["status", "--porcelain", "-z", "-uall", NO_SUBMODULES])?)?.contains("Dep/A.lean"), "an edit is dirty");
+    assert!(!marker.exists(), "the shadow repository must never run the dependency's uploadpack");
+    // A symbolic HEAD (not a pinned detached checkout) fails closed.
+    fs::write(dep.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    assert!(shadow_checkout_git(old, &dep).is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -1250,10 +1718,8 @@ fn warn_git_unavailable_once(project: &Path, reason: &str) {
     let message = format!(
         "turbo-lean: WARNING: trusted Git unavailable for {}: {reason}. Failing closed: \
          edit-locality is disabled and every edited file re-checks its dependents with Lake. \
-         Install Git >= {}.{} outside all checkouts or set TURBO_LEAN_GIT=/abs/path/to/git.",
-        project.display(),
-        MIN_GIT.0,
-        MIN_GIT.1
+         Install Git >= 2.46 outside all checkouts or set TURBO_LEAN_GIT=/abs/path/to/git.",
+        project.display()
     );
     *warned = Some(message.clone());
     eprintln!("{message}");
@@ -1319,12 +1785,12 @@ fn trusted_git_uncached_resolution_validates_override_and_ci_fail_closed() -> Re
         "{err_inside:#}"
     );
 
-    let old_bin = bins.join("git-2.43");
-    fs::write(&old_bin, "#!/bin/sh\necho 'git version 2.43.0'\n")?;
+    let old_bin = bins.join("git-2.38");
+    fs::write(&old_bin, "#!/bin/sh\necho 'git version 2.38.1'\n")?;
     fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755))?;
     std::env::set_var("TURBO_LEAN_GIT", &old_bin);
     let err_old =
-        resolve_trusted_git_uncached(&proj).expect_err("TURBO_LEAN_GIT < 2.46 must fail closed");
+        resolve_trusted_git_uncached(&proj).expect_err("TURBO_LEAN_GIT < 2.39 must fail closed");
     assert!(
         format!("{err_old:#}").contains("Git >= 2.46"),
         "{err_old:#}"
@@ -1335,7 +1801,7 @@ fn trusted_git_uncached_resolution_validates_override_and_ci_fail_closed() -> Re
     fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755))?;
     std::env::set_var("TURBO_LEAN_GIT", &new_bin);
     let resolved = resolve_trusted_git_uncached(&proj)?;
-    assert_eq!(resolved, new_bin.canonicalize()?);
+    assert_eq!(resolved, (new_bin.canonicalize()?, (2, 46)));
 
     std::env::set_var("CI", "1");
     std::env::set_var("TURBO_LEAN_GIT", &old_bin);
