@@ -3919,6 +3919,20 @@ fn cone_attribute_entries_are(clean_text: &str, kind: &str) -> bool {
     })
 }
 
+/// What a name lookup in the cone is for. Lean looks a name up at the root and in the opened
+/// namespaces as one candidate set and takes the candidate that fits (two that fit are an
+/// ambiguity error). An attribute's target and an alias's right-hand side stop at the root's
+/// hit; what a lemma or an instance is about is read over the whole set, with Lean's reading of
+/// each open and the command's own `open ... in`s; a dependency the cone must keep also takes
+/// every reading of the opens, and the owners of an unlisted name it tries before a hit, which
+/// keep the lookup going. Each finds all that the one before it finds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ConeLookup {
+    AttributeTarget,
+    Trigger,
+    Edge,
+}
+
 /// Identifiers (dotted, `«...»` kept whole) and symbol characters of `clean_text`, sans literals.
 /// Interpolations (`s!"{e}"`, nested too) are scanned as segments, each starting with `;`.
 fn cone_words(clean_text: &str) -> Vec<&str> {
@@ -4661,6 +4675,11 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 this_open.extend(found);
             }
         }
+        let own_opens: Vec<String> = this_open.iter().map(|ns| format!("{ns}.")).collect();
+        debug_assert!(
+            own_opens.iter().all(|ns| local_opens.contains(ns)),
+            "a command's own `open ... in` readings are not among its edges' readings"
+        );
         let idx = nodes.len();
         if is_target {
             *target_node_idx = Some(idx);
@@ -4687,7 +4706,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             runtime_attachment,
             prefixes,
             local_opens,
-            own_opens: this_open.iter().map(|ns| format!("{ns}.")).collect(),
+            own_opens,
             namespace: match kw {
                 "structure" | "class" | "inductive" | "coinductive" => Some(true),
                 "example" => None,
@@ -4811,6 +4830,10 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                         exact.retain(|ns| reaches(ns));
                         let all = under(false, &this_all);
                         let all = cone_open_readings(name, &scopes, &all, reaches);
+                        debug_assert!(
+                            exact.iter().all(|ns| all.contains(ns)),
+                            "Lean's reading of `open {name}` is not among its readings"
+                        );
                         for ns in &all {
                             target.push((scope_stack.len(), ns.clone(), exact.contains(ns)));
                         }
@@ -4868,13 +4891,12 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             .map(|(i, _)| i)
             .collect()
     };
-    // Lean looks a name up at the root and in the opened namespaces as one candidate set, and
-    // takes the candidate that fits (two that fit are an ambiguity error): `union` reads past a
-    // root hit. `edges` reads a dependency the cone must keep, so it also takes every reading of
-    // the opens, the command's own `open ... in`s included, and the owners of an unlisted name it
-    // tries before a hit, which keep the lookup going. Trigger matching takes Lean's readings of
-    // the opens, and the command's own `open ... in`s.
-    let resolve_with = |node: &DeclNode, dep: &str, edges: bool, union: bool| -> Vec<usize> {
+    // The candidates for `dep` in `node`, by `ConeLookup`: past the root, a `Trigger` or an
+    // `Edge` lookup reads on through the opens (`union`), and an `Edge` one takes every reading
+    // of them and the owners of what it tries (`edges`).
+    let lookup_once = |node: &DeclNode, dep: &str, lookup: ConeLookup| -> Vec<usize> {
+        let edges = lookup == ConeLookup::Edge;
+        let union = lookup != ConeLookup::AttributeTarget;
         let rooted = dep.strip_prefix("_root_.");
         let atomic = splitter::split_lean_name_components(dep).len() == 1;
         let mut opened = Vec::new();
@@ -4915,10 +4937,28 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         }
         opened
     };
-    // An attribute's target and an alias's right-hand side stop at the root's hit; what a lemma
-    // or an instance is about is read over every candidate.
-    let resolve = |node: &DeclNode, dep: &str| resolve_with(node, dep, false, false);
-    let resolve_trigger = |node: &DeclNode, dep: &str| resolve_with(node, dep, false, true);
+    // A narrower lookup's candidates are a wider one's too: a trigger misses no reading Lean may
+    // take, and an edge keeps every candidate a trigger can be about.
+    let resolve_with = |node: &DeclNode, dep: &str, lookup: ConeLookup| -> Vec<usize> {
+        let found = lookup_once(node, dep, lookup);
+        if cfg!(debug_assertions) {
+            let narrower = match lookup {
+                ConeLookup::Edge => Some(ConeLookup::Trigger),
+                ConeLookup::Trigger => Some(ConeLookup::AttributeTarget),
+                ConeLookup::AttributeTarget => None,
+            };
+            if let Some(narrower) = narrower {
+                let narrow = lookup_once(node, dep, narrower);
+                debug_assert!(
+                    narrow.iter().all(|i| found.contains(i)),
+                    "{lookup:?} lookup of {dep} misses {narrower:?} candidates"
+                );
+            }
+        }
+        found
+    };
+    let resolve = |node: &DeclNode, dep: &str| resolve_with(node, dep, ConeLookup::AttributeTarget);
+    let resolve_trigger = |node: &DeclNode, dep: &str| resolve_with(node, dep, ConeLookup::Trigger);
     let mut out_param_classes: Vec<_> = nodes.iter().map(|node| node.out_param_class).collect();
     let mut transparent_aliases: Vec<_> = nodes.iter().map(|node| node.transparent_alias).collect();
     for node in &nodes {
@@ -5024,7 +5064,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
         .map(|node| {
             node.deps
                 .iter()
-                .flat_map(|dep| resolve_with(node, dep, true, true))
+                .flat_map(|dep| resolve_with(node, dep, ConeLookup::Edge))
                 .collect()
         })
         .collect();
