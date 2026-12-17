@@ -12326,15 +12326,10 @@ fn build_module_dag_inner_unchecked(
         trusted_lean_path_dirs(cfg)
     };
     let mut nodes: BTreeMap<String, ModuleNode> = BTreeMap::new();
-    let mut root_modules = Vec::new();
-    let mut worklist: VecDeque<(DiscoveredModuleSpec, bool)> = VecDeque::new();
-    for (spec, need_c) in initial_specs {
-        if !root_modules.contains(&spec.module_name) {
-            root_modules.push(spec.module_name.clone());
-        }
-        worklist.push_back((spec, need_c));
-    }
+    let mut root_modules: Vec<_> = initial_specs.iter().map(|(s, _)| s.module_name.clone()).collect();
     root_modules.sort();
+    root_modules.dedup();
+    let mut worklist = VecDeque::from(initial_specs);
     let mut expanded_shared_libs: HashSet<(PathBuf, String)> = HashSet::new();
     let enqueue_shared_lib_mods = |pkg_root: &Path,
                                    lib_name: &str,
@@ -12965,14 +12960,7 @@ fn build_module_dag_inner_unchecked(
                 let mut promoted_direct: Vec<String> = Vec::new();
                 let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
                 for (ext_m, ext_p) in &node.external_olean_deps {
-                    let mut dep_spec_opt = None;
-                    for dp in &cfg.dep_pkgs {
-                        if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                            dep_spec_opt = Some(ds);
-                            break;
-                        }
-                    }
-                    if let Some(ds) = dep_spec_opt {
+                    if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                         let is_direct = node.import_specs.iter().any(|is| &is.module == ext_m);
                         if is_direct {
                             if !ds.is_exe_target
@@ -13028,14 +13016,7 @@ fn build_module_dag_inner_unchecked(
             let mut promoted_direct: Vec<String> = Vec::new();
             let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
             for (ext_m, ext_p) in &node.external_olean_deps {
-                let mut dep_spec_opt = None;
-                for dp in &cfg.dep_pkgs {
-                    if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                        dep_spec_opt = Some(ds);
-                        break;
-                    }
-                }
-                if let Some(ds) = dep_spec_opt {
+                if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                     if !ds.is_exe_target
                         && (node.is_exe_target || ds.target_name != node.target_name)
                     {
@@ -13074,31 +13055,16 @@ fn build_module_dag_inner_unchecked(
             let Some(node) = nodes.get(&pm) else {
                 continue;
             };
-            let mut has_precomp_ext = false;
-            for (ext_m, _) in &node.external_olean_deps {
-                for dp in &cfg.dep_pkgs {
-                    if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                        if ds.precompile_modules {
-                            has_precomp_ext = true;
-                        }
-                        break;
-                    }
-                }
-            }
+            let has_precomp_ext = node.external_olean_deps.iter().any(|(m, _)| {
+                dep_closure_memo.resolve_dep_pkg_matches(cfg, m).first().is_some_and(|s| s.precompile_modules)
+            });
             if !has_precomp_ext {
                 continue;
             }
             let mut promoted_direct: Vec<String> = Vec::new();
             let mut kept_external: Vec<(String, PathBuf)> = Vec::new();
             for (ext_m, ext_p) in &node.external_olean_deps {
-                let mut dep_spec_opt = None;
-                for dp in &cfg.dep_pkgs {
-                    if let Some(ds) = resolve_importable_module_in_package(dp, false, ext_m) {
-                        dep_spec_opt = Some(ds);
-                        break;
-                    }
-                }
-                if let Some(ds) = dep_spec_opt {
+                if let Some(ds) = dep_closure_memo.resolve_dep_pkg_matches(cfg, ext_m).first().cloned() {
                     if ds.precompile_modules {
                         if !ds.is_exe_target
                             && (node.is_exe_target || ds.target_name != node.target_name)
@@ -13378,9 +13344,11 @@ fn build_module_dag_inner_unchecked(
         }
     }
     let mut precompiled_by_lib: BTreeMap<String, HashSet<String>> = BTreeMap::new();
+    let mut visited_by_lib = HashMap::new();
     for other in nodes.values() {
         if !other.is_exe_target && other.precompile_modules {
-            let mut visited_trans: HashSet<String> = HashSet::new();
+            // Only the union of reachable imports for each target is observed.
+            let visited_trans = visited_by_lib.entry(&other.target_name).or_insert_with(HashSet::new);
             let mut stack: Vec<String> = other
                 .import_specs
                 .iter()
@@ -13407,12 +13375,11 @@ fn build_module_dag_inner_unchecked(
             }
         }
     }
+    let shared_modules: HashSet<_> = shared_libs.iter().flat_map(|s| &s.local_modules).collect();
     for node in nodes.values_mut() {
         let explicit_co = explicit_co_export_mods.contains(&node.module_name);
         let explicit_dy = explicit_dynlib_mods.contains(&node.module_name);
-        let in_shared_lib = shared_libs
-            .iter()
-            .any(|s| s.local_modules.iter().any(|m| m == &node.module_name));
+        let in_shared_lib = shared_modules.contains(&node.module_name);
         let imported_by_same_lib_precompiled = !node.is_exe_target
             && precompiled_by_lib
                 .get(&node.target_name)
@@ -13653,6 +13620,7 @@ fn build_module_dag_inner_unchecked(
             true,
         )?;
     }
+    let mut propagated = HashSet::new();
     for m in topological_order.iter().rev() {
         let propagate = nodes.get(m).is_some_and(|n| {
             n.needs_c && (n.precompile_modules || (!is_untrusted && exe_cone_roots.contains(m)))
@@ -13662,9 +13630,8 @@ fn build_module_dag_inner_unchecked(
                 .get(m)
                 .map(|n| n.direct_dag_deps.clone())
                 .unwrap_or_default();
-            let mut visited: HashSet<String> = HashSet::new();
             while let Some(d) = stack.pop() {
-                if !visited.insert(d.clone()) {
+                if !propagated.insert(d.clone()) {
                     continue;
                 }
                 if let Some(dn) = nodes.get_mut(&d) {
@@ -14140,6 +14107,77 @@ mod tests {
             lib_name: None,
             link_unsupported: None,
         }
+    }
+
+    fn prescan_fixture() -> Result<TempDirGuard> {
+        let dir = std::env::temp_dir().join(format!("tl-prescan-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir(&dir)?;
+        Ok(TempDirGuard(dir))
+    }
+
+    #[test]
+    fn prescan_claims_match_expansion() -> Result<()> {
+        let dir = prescan_fixture()?;
+        let mut pkg = mk_test_pkg(dir.0.clone());
+        let src = dir.0.join("src");
+        fs::create_dir_all(src.join("A.B"))?;
+        pkg.libs.push(mk_test_lib("demo", Some("src"), &[], vec![
+            GlobSpec::Submodules("«A.B»".into()), GlobSpec::One("Other".into()),
+        ]));
+        let compare = |pkg: &PackageConfig| {
+            for h in ["A", "A.B", "Other", "Init", ""] {
+                let expected = pkg.libs.iter().any(|lib| expand_lib_configured_modules(pkg, lib)
+                    .is_ok_and(|ms| ms.iter().any(|(m, _)| module_first_rel_segment(m) == h)));
+                assert_eq!(pkg_libs_claim_module_prefix(pkg, h), expected, "{h}");
+            }
+        };
+        compare(&pkg);
+        fs::write(src.join("Other.lean"), "")?;
+        compare(&pkg);
+        fs::write(src.join("A.B/C.lean"), "")?;
+        compare(&pkg);
+        pkg.libs[0].globs = vec![GlobSpec::AndSubmodules("Other".into())];
+        compare(&pkg);
+        fs::remove_file(src.join("Other.lean"))?;
+        reset_lake_inputs_tag_memo();
+        compare(&pkg);
+        pkg.libs[0] = mk_test_lib("demo", Some("src"), &["«A.B».C"], vec![]);
+        compare(&pkg);
+        let out = pkg_lean_lib_dir(&pkg);
+        assert!(!pkg_claims_module_prefix(&pkg, &out, "Init"));
+        fs::create_dir_all(out.join("Init"))?;
+        assert!(pkg_claims_module_prefix(&pkg, &out, "Init"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Stage 1: 15,020 files, no Lean compilation"]
+    fn prescan_15020() -> Result<()> {
+        let dir = prescan_fixture()?;
+        let root = &dir.0;
+        fs::create_dir(root.join("Bench"))?;
+        fs::write(root.join("lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+        fs::write(root.join("lakefile.toml"), "name = \"demo\"\n[[lean_lib]]\nname = \"Bench\"\nglobs = [\"Bench.+\"]\n")?;
+        for i in 0..15020 {
+            fs::write(root.join(format!("Bench/M{i}.lean")), "import Init\n")?;
+        }
+        let start = std::time::Instant::now();
+        let cfg = resolve_project_config(root)?;
+        let config = start.elapsed();
+        let dag = build_module_dag(&cfg, &["Bench".into()])?;
+        let total = start.elapsed();
+        assert_eq!(dag.nodes.len(), 15020);
+        assert_eq!(dag.root_modules.len(), 15020);
+        let preflight = std::time::Instant::now();
+        crate::lake_build::validate_module_outputs(&cfg, &dag)?;
+        let outputs = preflight.elapsed();
+        let probe = std::time::Instant::now();
+        for _ in 0..15020 {
+            assert!(pkg_libs_claim_module_prefix(&cfg.root_pkg, "Bench"));
+            assert!(!pkg_libs_claim_module_prefix(&cfg.root_pkg, "Init"));
+        }
+        eprintln!("config={config:?} config+dag={total:?} outputs={outputs:?} mixed_claims={:?}", probe.elapsed());
+        Ok(())
     }
 
     #[test]
