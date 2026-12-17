@@ -1,0 +1,843 @@
+{
+ "experiment": "EXP-C02 Stage-1 (Program C, turbo-lean)",
+ "shas": {
+  "turbo_lean": "1367a140ae1ec986ed43da2c8c15afcf29081825",
+  "turbo_lean_branch": "exp/multi-agent/epoch2-subminute-attach-and-mcp-scaling",
+  "riemann_hypothesis": "6825a87285a4e3f7504c68d78a5963a2c93ed67c"
+ },
+ "host": {
+  "nproc": 16,
+  "mem_total_bytes": 33652170752,
+  "swap_total_bytes": 2147479552,
+  "disk": "/dev/vda1 294G 39G 243G 14% <vm-path>",
+  "kernel": "6.8.0-117-generic",
+  "os": "Ubuntu 24.04.4 LTS",
+  "cgroup": "/user.slice/user-996.slice/user@996.service/orbjobs_ec1666a9e593fa77d0b3da3643e62c3b.slice/sandboxed-node-ec1666a9e593fa77d0b3da3643e62c3b-job-58f20b6f34b641aba32043e0e4e910df.scope",
+  "cgroup_memory_max": 26921734144,
+  "cgroup_memory_high": 24229560320,
+  "system_git": "git version 2.43.0",
+  "built_git": "git version 2.47.1",
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+  "cargo": "cargo 1.97.1 (c980f4866 2026-06-30)",
+  "elan": "elan 4.2.4 (227caca13 2026-08-25)",
+  "lean_toolchain": "leanprover/lean4:v4.37.0",
+  "python": "Python 3.12.3"
+ },
+ "phase0": {
+  "targets": {
+   "note": "13/32 target files differ 45da7ed..6825a872; re-ran find_targets.py at 6825a872 (795 candidates). 31 decls still qualify (2 with shifted lines, relocated). ThetaGroup.lean H0_ext no longer qualifies -> replaced with find_targets pick exists_isPullbackVia in the same file.",
+   "file": "bench/targets_6825.json"
+  },
+  "turbo_lean_build": {
+   "cmd": "CARGO_BUILD_JOBS=14 cargo build --release -p turbo-lean --bin turbo-lean",
+   "exit": 0,
+   "wall_s": 273.3
+  },
+  "cache_get": {
+   "cmd": "lake exe cache get",
+   "exit": 0,
+   "wall_s": 719.7
+  },
+  "lake_build": {
+   "cmd": "lake build",
+   "exit": 0,
+   "wall_s": 6.53,
+   "note": "all outputs from cache; nothing rebuilt"
+  }
+ },
+ "phase1": {
+  "unit": {
+   "cmd": "cargo test --release -p turbo-lean --bin turbo-lean -- cow_attach_scope_tests test_cow_cone_digest cgroup inbound closure binding materialize store_busy --test-threads=4",
+   "exit": 0,
+   "passed": 81,
+   "failed": 0,
+   "filtered_out": 1105,
+   "test_time_s": 62.06,
+   "wall_incl_compile_s": 218.5
+  },
+  "p5_cow_zygote_pool": {
+   "cmd": "cargo test --release -p turbo-lean --test p5_cow_zygote_pool -- --test-threads=1",
+   "exit": 0,
+   "passed": 15,
+   "failed": 0,
+   "test_time_s": 67.97,
+   "wall_incl_compile_s": 156.8,
+   "tests_ok": [
+    "cow_zygote_pool_n4_and_n8_worktrees_isolation_latency_and_rss",
+    "regression_f1_single_decl_rejects_sibling_sorry_and_disallowed_axiom",
+    "regression_f2_forged_skip_kernel_tc_olean_rejected",
+    "regression_f3_post_attach_helper_lean_edit_reclassifies_and_invalidates",
+    "regression_f4_per_request_policy_toml_and_lake_options",
+    "regression_f5_lake_srcdir_and_zero_scope_leak_delta",
+    "regression_f6_empty_base_modules_standalone_worktree",
+    "regression_f7_cache_dir_isolation_and_dead_daemon_respawn",
+    "regression_f9_worktree_confinement_and_multifile_evict",
+    "regression_v3_d1_empty_base_never_hijacks_prebuilt_and_identical_oleans_share_base",
+    "regression_v3_d2_toml_and_caller_allowed_axioms_honored_in_base_and_delta_audits",
+    "regression_v3_d3_single_decl_inside_mutual_block",
+    "regression_v3_d4_relative_lean_path_resolved_against_worktree",
+    "regression_v3_d5_evicted_worktree_fork_reaped_with_zero_zombies",
+    "shared_daemon_reused_across_distinct_identical_binary_paths_and_mtimes"
+   ]
+  }
+ },
+ "phase2": {
+  "cold_attach_progress": {
+   "status": "interim snapshot at ~20:01Z; superseded by phase2.cold_attach",
+   "started_utc": "2026-12-17T19:20:50Z",
+   "gate_line": "[turbo-lean] pool gate `e2116a25b891789fb59a88379995f36c6d1a11e49ac8e56ea0bbc1dd4bdd103a`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority); replaying 15930, auditing 819",
+   "deferred_line": "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+   "gate_line_at_s": 270,
+   "snapshot_store_size": "12G (W/home after ~5 min)",
+   "replay_rows_at_s": {
+    "120": 2336,
+    "607": 6080,
+    "1124": 8480,
+    "1502": 9568,
+    "1745": 9568,
+    "2019": 10048
+   },
+   "replay_slice_size": 32,
+   "cgroup_anon_bytes_at_30min": 23192924160,
+   "cgroup_memory_max": 25769803776,
+   "max_sum_pss_gib_at_30min": 22.03,
+   "max_sys_used_gib_at_30min": 24.35,
+   "oom_kill": 0,
+   "note": "replay concurrency ~3-4 zygote workers; one slice (Mathlib.MeasureTheory.Measure.TotalVariation.Defs ...) at 15.8 GB RSS for >22 min; page cache evicted (file 2.6 MB), disk reads ~680 MB/s"
+  },
+  "cold_attach": {
+   "cmd": "MCP pool.attach {worktree: $W/rh} via bench/mcp_call.py under /usr/bin/time -v, cgroup p2_cold (memory.max 24 GiB), TURBO_LEAN_HOME=W/home (fresh), TURBO_LEAN_STAGING_DIR=W/staging (fresh), TURBO_LEAN_TIMEOUT_MS=7200000 AUDIT/MODULE_TIMEOUT_SECS=7200",
+   "started_utc": "2026-12-17T19:20:52Z",
+   "outcome": "FAILED/CAPPED: the MCP call returned an error after 7459.4 s; daemon still replaying when stopped at 21:36:15Z (2h15m, past the 100 min cap)",
+   "attach_wall_s": 7459.393,
+   "attach_result_verbatim": {
+    "error": {
+     "code": -32603,
+     "message": "Shared daemon request failed: Resource temporarily unavailable (os error 11)"
+    }
+   },
+   "followup_pool_stats": {
+    "wall_s": 632.3,
+    "daemon_pid": 389180,
+    "note": "answered by a NEW daemon pid 389180 while the original daemon pid 243245 was still replaying (2 daemons on one store)"
+   },
+   "session_wall_s": 8092.06,
+   "phase_at_stop": "kernel replay of the bound snapshot (no audit chunk recorded yet)",
+   "replay_authority_rows_at_stop": 10112,
+   "replay_total": 15930,
+   "audit_authority_rows_at_stop": 0,
+   "audit_total_root_modules": 819,
+   "root_modules_audited": 0,
+   "rejections": 0,
+   "gate_line": "[turbo-lean] pool gate `e2116a25b891789fb59a88379995f36c6d1a11e49ac8e56ea0bbc1dd4bdd103a`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority); replaying 15930, auditing 819",
+   "gate_line_at_s": 270,
+   "replay_rows_vs_time_s": {
+    "120": 2336,
+    "607": 6080,
+    "1124": 8480,
+    "1502": 9568,
+    "2019": 10048,
+    "8148": 10112
+   },
+   "stall": "one 32-module replay slice (turbo_zygote --kernel-replay-closure Mathlib.MeasureTheory.Measure.TotalVariation.Defs ...) at 15.1-15.8 GB RSS ran from ~19:38Z to the stop (~2h) without finishing; another (TauCeti.NumberTheory.ClassFieldTheory.Brauer.Unramified ...) at 7.1 GB likewise",
+   "memory": {
+    "samples": 15980,
+    "max_sum_pss_gib": 22.19,
+    "max_sum_rss_gib": 26.4,
+    "max_sys_used_gib": 24.67,
+    "sys_used_start_gib": 1.87,
+    "cg_peak_gib": 22.47,
+    "max_cg_anon_gib": 21.79,
+    "max_top_proc_rss_gib": 15.09
+   },
+   "cgroup_peak_bytes": 24126091264,
+   "oom_kill": 0,
+   "vda_read_bytes_delta": 5786869510144,
+   "time_v_mcp_client_maxrss_kb": 95480,
+   "snapshot_store_du": "12G (W/home)",
+   "memory_pressure_psi_full_avg300": 15.11,
+   "samplers": "p2/mem_cold.jsonl (harness memsample, did not match comm tl-real -> pss 0, stopped at 19:51) and p2/mem_cold_fix.jsonl (patched matcher, 0.5 s, whole run)"
+  },
+  "restart_reattach": {
+   "cmd": "kill daemon (SIGTERM + cgroup.kill), fresh session: pool.attach {worktree: W/rh}, timeout 300 s (budget exhausted)",
+   "outcome": "NOT COMPLETED within 300 s cap; gate line not yet printed (only the deferral line); so the amount reused from store authority could not be read from the daemon",
+   "daemon_stderr_verbatim": "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+   "store_authority_available": {
+    "kernel_replayed_oleans_auth": 10112,
+    "kernel_audited_oleans_auth": 0
+   },
+   "cgroup_peak_bytes": 21984165888,
+   "max_cg_anon_gib": 0.36,
+   "note": "cgroup peak is page cache from re-reading/snapshotting the closure; anon stayed 0.36 GiB"
+  },
+  "second_worktree": {
+   "status": "NOT RUN",
+   "reason": "no attach completed; 2.7 h budget exhausted"
+  },
+  "restart_reattach_2": {
+   "started_utc": "2026-12-17T21:53:58Z",
+   "cmd": "fresh daemon (new store session), pool.attach {worktree: W/rh}, cap 600 s",
+   "gate_line_verbatim": "[turbo-lean] pool gate `e2116a25b891789fb59a88379995f36c6d1a11e49ac8e56ea0bbc1dd4bdd103a`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 9920 (store authority); replaying 6010, auditing 819",
+   "gate_line_at_s": 470,
+   "resumed_from_store_authority": 9920,
+   "authority_rows_present": 10112,
+   "outcome": "stopped at gate line (~22:02Z): remaining 6010 replays include the slices that stalled >2 h in the cold run; cannot complete in budget",
+   "cgroup_peak_bytes": 10003095552,
+   "wall_to_gate_line_s": 470,
+   "env": {
+    "TURBO_LEAN_REPLAY_JOBS": "unset",
+    "TURBO_LEAN_MAX_MEMORY_MB": "unset",
+    "TURBO_LEAN_TIMEOUT_MS": "7200000",
+    "TURBO_LEAN_AUDIT_TIMEOUT_SECS": "7200",
+    "TURBO_LEAN_MODULE_TIMEOUT_SECS": "7200"
+   }
+  },
+  "timeline_note": "Parent TTL extension arrived at 21:43Z (after the 20:50Z decision point); the cold attach had already been stopped at 21:36Z. New job scope required re-delegating cgroup controllers (first restart2 launch failed: cgrun.sh memory.max Permission denied).",
+  "replay_jobs2_resume": {
+   "status": "NOT RUN",
+   "reason": "parent plan update (written 21:00Z) received at 22:54Z; a resume with TURBO_LEAN_REPLAY_JOBS=2 TURBO_LEAN_MAX_MEMORY_MB=23000 needs >=470 s just to reach the gate line, which would breach the 23:05Z hard stop"
+  },
+  "key_finding": "The cgroup-derived budget caps replay worker COUNT (3-4 concurrent turbo_zygote --kernel-replay-closure), not per-worker memory: the heaviest 32-module slices reached 15.1-15.8 GB RSS (Mathlib.MeasureTheory.Measure.TotalVariation.Defs ...) and 7.1 GB (TauCeti.NumberTheory.ClassFieldTheory.Brauer.Unramified ...), cgroup anon ~23 GB of 24 GiB, page cache evicted, ~680-715 MB/s sustained reads (5.79 TB total); those slices did not finish in ~2 h."
+ },
+ "phase3": {
+  "status": "DONE (partial): stock_lake N=1,4,16,32 and turbo_mcp N=1,4,16 (timebox 600 s), turbo_mcp N=32 (timebox 240 s); 1 round each. turbo_pool NOT RUN (no pool.attach completed). N=8 and round 2 not run (budget).",
+  "reason": "brief: only if an attach succeeded; no pool.attach succeeded (cold attach errored after 7459 s with os error 11 while replay was 10112/15930). Prepared but unused: bench/ladder.py (turbo_mcp arm + per-round sorry probe on agent 1 + agent-step process sampler), bench/run_block.sh, bench/summarize2.py, 32 worktrees W/wt/wt_01..32 (cp -al .lake/build, symlinked .lake/packages).",
+  "interim_rows": [
+   {
+    "label": "stock_lake_N1",
+    "arm": "stock_lake",
+    "n": 1,
+    "round": 1,
+    "checks_done": 7,
+    "checks_total": 7,
+    "timed_out": false,
+    "wall_s": 144.755,
+    "checks_per_min": 2.9,
+    "p50_s": 18.72,
+    "p95_s": 28.583,
+    "p99_s": 30.842,
+    "max_s": 31.407,
+    "correct": 7,
+    "total": 7,
+    "by_category": {
+     "broken": "1/1",
+     "sorry": "1/1",
+     "valid": "5/5"
+    },
+    "errors": 0,
+    "wrong": [],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 1.123,
+    "block_start_sys_used_gib": 1.92,
+    "min_avail_gib": 28.298,
+    "max_sum_pss_gib": 2.991,
+    "max_procs": 2,
+    "block_cgroup_peak_gib": 1.511,
+    "oom_kill": 0
+   },
+   {
+    "label": "stock_lake_N4",
+    "arm": "stock_lake",
+    "n": 4,
+    "round": 1,
+    "checks_done": 25,
+    "checks_total": 25,
+    "timed_out": false,
+    "wall_s": 211.673,
+    "checks_per_min": 7.09,
+    "p50_s": 26.042,
+    "p95_s": 50.292,
+    "p99_s": 52.188,
+    "max_s": 52.731,
+    "correct": 25,
+    "total": 25,
+    "by_category": {
+     "broken": "4/4",
+     "sorry": "1/1",
+     "valid": "20/20"
+    },
+    "errors": 0,
+    "wrong": [],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 3.473,
+    "block_start_sys_used_gib": 1.677,
+    "min_avail_gib": 26.191,
+    "max_sum_pss_gib": 5.474,
+    "max_procs": 8,
+    "block_cgroup_peak_gib": 3.282,
+    "oom_kill": 0
+   },
+   {
+    "label": "turbo_mcp_N1",
+    "arm": "turbo_mcp",
+    "n": 1,
+    "round": 1,
+    "checks_done": 7,
+    "checks_total": 7,
+    "timed_out": false,
+    "wall_s": 330.591,
+    "checks_per_min": 1.27,
+    "p50_s": 43.149,
+    "p95_s": 65.619,
+    "p99_s": 69.893,
+    "max_s": 70.961,
+    "correct": 2,
+    "total": 7,
+    "by_category": {
+     "broken": "1/1",
+     "sorry": "1/1",
+     "valid": "0/5"
+    },
+    "errors": 0,
+    "wrong": [
+     {
+      "agent": 1,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "2_have_true",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "4_revert",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "5_have_rfl",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "6_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     }
+    ],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 1.517,
+    "block_start_sys_used_gib": 1.695,
+    "min_avail_gib": 28.129,
+    "max_sum_pss_gib": 0.937,
+    "max_procs": 8,
+    "block_cgroup_peak_gib": 1.366,
+    "oom_kill": 0
+   }
+  ],
+  "turbo_mcp_refusal_verbatim": "Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. Lake's trace cannot observe host state (environment, files), so their `.olean`s cannot be proven fresh, and turbo-lean never deletes dependency-checkout artifacts.\n\nRoot causes (10 of 16 shown):\n  - `Batteries.Linter.Frontend` (package `batteries`): reads host state (environment variables, files) at elaboration or import time\n  - `LeanSearchClient.LoogleSyntax` (package `LeanSearchClient`): reads host state (environment variables, files) at elaboration or import time\n  - `LeanSearchClient.Syntax` (package `LeanSearchClient`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.FindDeprecations` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.Header` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.ValidatePRTitle` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Says` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Plausible.Testable` (package `plausible`): reads host state (environment variables, files) at elaboration or import time\n  - `ProofWidgets.Component.Basic` (package `proofwidgets`): embeds files via `include_str`/`include_bin` that Lake does not trace\n  - `ProofWidgets.Component.FilterDetails` (package `proofwidgets`): embeds files via `include_str`/`include_bin` that Lake does not trace\n\n16 root cause(s) are in clean git-pinned dependencies. If you accept that they only read host state inside elaborators that do not change the `.olean`, merge these names into `trust` in the existing `[host_effects]` table of turbo-lean.toml, keeping its current entries (a second `[host_effects]` table is a TOML error), or add this table if there is none:\n\n[host_effects]\ntrust = [\n  \"Batteries.Linter.Frontend\",\n  \"LeanSearchClient.LoogleSyntax\",\n  \"LeanSearchClient.Syntax\",\n  \"Mathlib.Tactic.Linter.FindDeprecations\",\n  \"Mathlib.Tactic.Linter.Header\",\n  \"Mathlib.Tactic.Linter.ValidatePRTitle\",\n  \"Mathlib.Tactic.Says\",\n  \"Plausible.Testable\",\n  \"ProofWidgets.Component.Basic\",\n  \"ProofWidgets.Component.FilterDetails\",\n  \"ProofWidgets.Component.HtmlDisplay\",\n  \"ProofWidgets.Component.MakeEditLink\",\n  \"ProofWidgets.Component.OfRpcMethod\",\n  \"ProofWidgets.Component.PenroseDiagram\",\n  \"ProofWidgets.Component.RefreshComponent\",\n  \"ProofWidgets.Presentation.Expr\",\n]\n\nThis declares that exactly these modules build host-independent `.olean`s (your audited claim, bound into the kernel policy digest). It clears the 7738 importers too. See docs/AGENT_ONBOARDING.md#trust-model",
+  "turbo_mcp_note": "Every turbo_check_decl call (valid, broken and sorry alike) returned ok=false kind=error 'Refusing to trust stale external host-effect dependency module(s): 7754 ... 16 root causes in clean git-pinned deps' on the unmodified project (no turbo-lean.toml). Broken/sorry 'correct' counts are therefore refusals, not verdicts; valid = 0 correct. No [host_effects] trust was added (would weaken a gate). In-process: 0 agent-step/prove-step child processes observed by the 0.5 s process-table sampler in every turbo_mcp block.",
+  "notes": "stock_lake sorry probe expected PASS (stock lean exits 0 with a sorry warning); turbo arms expect FAIL. Memory: sysRAM delta = max(MemTotal-MemAvailable) in round minus block-start sample; sum PSS over lean/lake/tl-real processes in the block cgroup (daemon was spawned inside each turbo block cgroup and killed after the block). Each turbo_mcp block therefore started a fresh daemon.",
+  "rows": [
+   {
+    "label": "stock_lake_N1",
+    "arm": "stock_lake",
+    "n": 1,
+    "round": 1,
+    "checks_done": 7,
+    "checks_total": 7,
+    "timed_out": false,
+    "wall_s": 144.755,
+    "checks_per_min": 2.9,
+    "p50_s": 18.72,
+    "p95_s": 28.583,
+    "p99_s": 30.842,
+    "max_s": 31.407,
+    "correct": 7,
+    "total": 7,
+    "by_category": {
+     "broken": "1/1",
+     "sorry": "1/1",
+     "valid": "5/5"
+    },
+    "errors": 0,
+    "wrong": [],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 1.123,
+    "block_start_sys_used_gib": 1.92,
+    "min_avail_gib": 28.298,
+    "max_sum_pss_gib": 2.991,
+    "max_procs": 2,
+    "block_cgroup_peak_gib": 1.511,
+    "oom_kill": 0
+   },
+   {
+    "label": "stock_lake_N16",
+    "arm": "stock_lake",
+    "n": 16,
+    "round": 1,
+    "checks_done": 97,
+    "checks_total": 97,
+    "timed_out": false,
+    "wall_s": 405.893,
+    "checks_per_min": 14.34,
+    "p50_s": 54.703,
+    "p95_s": 82.189,
+    "p99_s": 90.169,
+    "max_s": 90.86,
+    "correct": 97,
+    "total": 97,
+    "by_category": {
+     "broken": "16/16",
+     "sorry": "1/1",
+     "valid": "80/80"
+    },
+    "errors": 0,
+    "wrong": [],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 9.37,
+    "block_start_sys_used_gib": 1.599,
+    "min_avail_gib": 20.372,
+    "max_sum_pss_gib": 8.669,
+    "max_procs": 32,
+    "block_cgroup_peak_gib": 9.447,
+    "oom_kill": 0
+   },
+   {
+    "label": "stock_lake_N32",
+    "arm": "stock_lake",
+    "n": 32,
+    "round": 1,
+    "checks_done": 193,
+    "checks_total": 193,
+    "timed_out": false,
+    "wall_s": 572.652,
+    "checks_per_min": 20.22,
+    "p50_s": 76.938,
+    "p95_s": 126.379,
+    "p99_s": 155.849,
+    "max_s": 169.886,
+    "correct": 193,
+    "total": 193,
+    "by_category": {
+     "broken": "32/32",
+     "sorry": "1/1",
+     "valid": "160/160"
+    },
+    "errors": 0,
+    "wrong": [],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 13.373,
+    "block_start_sys_used_gib": 5.176,
+    "min_avail_gib": 12.792,
+    "max_sum_pss_gib": 12.659,
+    "max_procs": 64,
+    "block_cgroup_peak_gib": 18.363,
+    "oom_kill": 0
+   },
+   {
+    "label": "stock_lake_N4",
+    "arm": "stock_lake",
+    "n": 4,
+    "round": 1,
+    "checks_done": 25,
+    "checks_total": 25,
+    "timed_out": false,
+    "wall_s": 211.673,
+    "checks_per_min": 7.09,
+    "p50_s": 26.042,
+    "p95_s": 50.292,
+    "p99_s": 52.188,
+    "max_s": 52.731,
+    "correct": 25,
+    "total": 25,
+    "by_category": {
+     "broken": "4/4",
+     "sorry": "1/1",
+     "valid": "20/20"
+    },
+    "errors": 0,
+    "wrong": [],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 3.473,
+    "block_start_sys_used_gib": 1.677,
+    "min_avail_gib": 26.191,
+    "max_sum_pss_gib": 5.474,
+    "max_procs": 8,
+    "block_cgroup_peak_gib": 3.282,
+    "oom_kill": 0
+   },
+   {
+    "label": "turbo_mcp_N1",
+    "arm": "turbo_mcp",
+    "n": 1,
+    "round": 1,
+    "checks_done": 7,
+    "checks_total": 7,
+    "timed_out": false,
+    "wall_s": 330.591,
+    "checks_per_min": 1.27,
+    "p50_s": 43.149,
+    "p95_s": 65.619,
+    "p99_s": 69.893,
+    "max_s": 70.961,
+    "correct": 2,
+    "total": 7,
+    "by_category": {
+     "broken": "1/1",
+     "sorry": "1/1",
+     "valid": "0/5"
+    },
+    "errors": 0,
+    "wrong": [
+     {
+      "agent": 1,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "2_have_true",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "4_revert",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "5_have_rfl",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 1,
+      "step": "6_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     }
+    ],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 1.517,
+    "block_start_sys_used_gib": 1.695,
+    "min_avail_gib": 28.129,
+    "max_sum_pss_gib": 0.937,
+    "max_procs": 8,
+    "block_cgroup_peak_gib": 1.366,
+    "oom_kill": 0
+   },
+   {
+    "label": "turbo_mcp_N16",
+    "arm": "turbo_mcp",
+    "n": 16,
+    "round": 1,
+    "checks_done": 97,
+    "checks_total": 97,
+    "timed_out": false,
+    "wall_s": 465.499,
+    "checks_per_min": 12.5,
+    "p50_s": 45.608,
+    "p95_s": 88.722,
+    "p99_s": 106.337,
+    "max_s": 113.259,
+    "correct": 17,
+    "total": 97,
+    "by_category": {
+     "broken": "16/16",
+     "sorry": "1/1",
+     "valid": "0/80"
+    },
+    "errors": 0,
+    "wrong": [
+     {
+      "agent": 4,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 7,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 7,
+      "step": "2_have_true",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 12,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 9,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 13,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     }
+    ],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 9.89,
+    "block_start_sys_used_gib": 1.61,
+    "min_avail_gib": 19.841,
+    "max_sum_pss_gib": 9.324,
+    "max_procs": 145,
+    "block_cgroup_peak_gib": 10.207,
+    "oom_kill": 0
+   },
+   {
+    "label": "turbo_mcp_N32",
+    "arm": "turbo_mcp",
+    "n": 32,
+    "round": 1,
+    "checks_done": 82,
+    "checks_total": 193,
+    "timed_out": true,
+    "wall_s": 240.054,
+    "checks_per_min": 20.5,
+    "p50_s": 68.297,
+    "p95_s": 192.171,
+    "p99_s": 220.399,
+    "max_s": 233.982,
+    "correct": 13,
+    "total": 112,
+    "by_category": {
+     "broken": "13/27",
+     "valid": "0/85"
+    },
+    "errors": 30,
+    "wrong": [
+     {
+      "agent": 13,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 17,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 21,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 2,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 6,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 5,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     }
+    ],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 9.096,
+    "block_start_sys_used_gib": 1.632,
+    "min_avail_gib": 20.612,
+    "max_sum_pss_gib": 8.97,
+    "max_procs": 193,
+    "block_cgroup_peak_gib": 10.922,
+    "oom_kill": 0
+   },
+   {
+    "label": "turbo_mcp_N4",
+    "arm": "turbo_mcp",
+    "n": 4,
+    "round": 1,
+    "checks_done": 25,
+    "checks_total": 25,
+    "timed_out": false,
+    "wall_s": 494.269,
+    "checks_per_min": 3.03,
+    "p50_s": 49.529,
+    "p95_s": 86.561,
+    "p99_s": 88.264,
+    "max_s": 88.321,
+    "correct": 5,
+    "total": 25,
+    "by_category": {
+     "broken": "4/4",
+     "sorry": "1/1",
+     "valid": "0/20"
+    },
+    "errors": 0,
+    "wrong": [
+     {
+      "agent": 3,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"code\": -32603, \"message\": \"Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\\\"error\\\":\\\"not_found\\\"}\"}"
+     },
+     {
+      "agent": 3,
+      "step": "2_have_true",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"map_biprod_lift_neg_biprodAddEquiv_symm\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5636 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5625 only because they import one of those. La"
+     },
+     {
+      "agent": 1,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+     },
+     {
+      "agent": 2,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"exists_agreeModEps_of_range_subset\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 8206 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 8190 only because they import one of those. La\", \"k"
+     },
+     {
+      "agent": 4,
+      "step": "1_unchanged",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"localGroupAlgebra_le_endPreserving\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 10331 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 10315 only because they import one of those. \", \"k"
+     },
+     {
+      "agent": 3,
+      "step": "4_revert",
+      "verdict": "FAIL",
+      "expected": "PASS",
+      "tail": "{\"decl\": \"map_biprod_lift_neg_biprodAddEquiv_symm\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5636 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5625 only because they import one of those. La"
+     }
+    ],
+    "attach_s_max": null,
+    "max_agent_step_procs": 0,
+    "peak_sys_used_delta_gib": 3.734,
+    "block_start_sys_used_gib": 1.783,
+    "min_avail_gib": 25.824,
+    "max_sum_pss_gib": 3.46,
+    "max_procs": 32,
+    "block_cgroup_peak_gib": 4.126,
+    "oom_kill": 0
+   }
+  ],
+  "table_md": "| arm | N | rnd | correct (valid/broken/sorry) | checks/min | p50 s | p95 s | p99 s | sysRAM \u0394 GiB | \u03a3PSS GiB | agent-step procs | wall s |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n| stock_lake | 1 | 1 | 7/7 (5/5/1/1/1/1) | 2.9 | 18.72 | 28.583 | 30.842 | 1.123 | 2.991 | 0 | 145 |\n| stock_lake | 16 | 1 | 97/97 (80/80/16/16/1/1) | 14.34 | 54.703 | 82.189 | 90.169 | 9.37 | 8.669 | 0 | 406 |\n| stock_lake | 32 | 1 | 193/193 (160/160/32/32/1/1) | 20.22 | 76.938 | 126.379 | 155.849 | 13.373 | 12.659 | 0 | 573 |\n| stock_lake | 4 | 1 | 25/25 (20/20/4/4/1/1) | 7.09 | 26.042 | 50.292 | 52.188 | 3.473 | 5.474 | 0 | 212 |\n| turbo_mcp | 1 | 1 | 2/7 (0/5/1/1/1/1) | 1.27 | 43.149 | 65.619 | 69.893 | 1.517 | 0.937 | 0 | 331 |\n| turbo_mcp | 16 | 1 | 17/97 (0/80/16/16/1/1) | 12.5 | 45.608 | 88.722 | 106.337 | 9.89 | 9.324 | 0 | 465 |\n| turbo_mcp | 32 | 1 | 13/112 (0/85/13/27/-) TIMEBOX | 20.5 | 68.297 | 192.171 | 220.399 | 9.096 | 8.97 | 0 | 240 |\n| turbo_mcp | 4 | 1 | 5/25 (0/20/4/4/1/1) | 3.03 | 49.529 | 86.561 | 88.264 | 3.734 | 3.46 | 0 | 494 |\n",
+  "turbo_mcp_failure_breakdown": {
+   "turbo_mcp_N1": {
+    "refused_host_effect_trust": 7
+   },
+   "turbo_mcp_N16": {
+    "http_404_not_found": 27,
+    "refused_host_effect_trust": 70
+   },
+   "turbo_mcp_N32": {
+    "http_404_not_found": 34,
+    "other:FAIL": 2,
+    "refused_host_effect_trust": 46,
+    "timeout_or_error": 30
+   },
+   "turbo_mcp_N4": {
+    "http_404_not_found": 1,
+    "refused_host_effect_trust": 24
+   }
+  },
+  "turbo_mcp_404_verbatim": "Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\"error\":\"not_found\"}"
+ },
+ "harness_deviations": [
+  "daemon stderr captured via W/tlbin/turbo-lean bash shim (exec tl-real; daemon stderr -> logs/daemon_stderr_<tag>.log); tl-real is byte-identical to target/release/turbo-lean (sha256 7a0ba704...). Side effect: `daemon stop` printed {\"processes\":0,\"status\":\"stopped\"} but left the shim-spawned scratch daemon running (likely exe-identity mismatch caused by the shim); daemons were killed by pid / cgroup.kill instead.",
+  "job scope processes moved to a /main leaf and +memory +pids enabled in subtree_control so cgrun.sh child cgroups get memory.max (as the EXP-005 harness assumed).",
+  "memsample.py MATCH extended with tl-real (comm of the shim binary).",
+  "targets: bench/targets_6825.json (see phase0.targets).",
+  "platform noise: ascii-capture snapshot process (~1 core) observed during the attach; tool-call latency on the host reached ~30 min under memory pressure."
+ ],
+ "wall_budget": {
+  "start_utc": "2026-12-17T18:54:37Z",
+  "end_utc": "2026-12-17T22:55Z"
+ },
+ "deliverables": {
+  "results_json": "$W/results.json",
+  "logs_tar_gz": "$W/logs.tar.gz",
+  "logs_tar_gz_bytes": 2675600
+ },
+ "defects": [
+  {
+   "id": "C02-S1-D1",
+   "title": "pool.attach MCP call fails with os error 11 (EAGAIN) after 7459 s while the daemon is still replaying",
+   "verbatim": "{\"error\":{\"code\":-32603,\"message\":\"Shared daemon request failed: Resource temporarily unavailable (os error 11)\"}}",
+   "context": "cold attach, unmodified riemann-hypothesis @6825a872, TURBO_LEAN_TIMEOUT_MS=7200000; original daemon pid 243245 kept replaying after the client got the error"
+  },
+  {
+   "id": "C02-S1-D2",
+   "title": "second daemon spawned on the same store while the first was alive",
+   "evidence": "follow-up pool.stats in the same MCP session (632 s) answered by daemon_pid 389180 while pid 243245 (same TURBO_LEAN_HOME) was still running replay slices",
+   "note": "processes spawned via the stderr shim; exe-identity checks may interact (see harness_deviations), but both daemons were the same shim path"
+  },
+  {
+   "id": "C02-S1-D3",
+   "title": "turbo_check_decl via the shared daemon returns HTTP 404 under concurrency",
+   "verbatim": "Shared daemon request failed: HTTP request POST http://127.0.0.1:<port>/mcp failed (HTTP/1.1 404 Not Found): {\"error\":\"not_found\"}",
+   "counts": {
+    "N4": 1,
+    "N16": 27,
+    "N32": 34
+   }
+  },
+  {
+   "id": "C02-S1-D4",
+   "title": "replay worker budget limits worker count, not per-worker memory",
+   "evidence": "single 32-module replay slices at 15.1-15.8 GB and 7.1 GB RSS; cgroup anon ~23 GB/24 GiB; page cache evicted; ~700 MB/s sustained reads (5.79 TB); slices did not finish in ~2 h"
+  }
+ ],
+ "cleanup": "all tl-real / turbo_zygote processes killed at end of run (0 remaining)"
+}
