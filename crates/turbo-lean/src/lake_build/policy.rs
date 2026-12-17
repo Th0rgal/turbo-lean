@@ -79,7 +79,12 @@ pub(crate) fn scrape_raw_csimp_decls(src: &str) -> Vec<(String, bool)> {
     let clean = crate::splitter::strip_string_literals(&comment_free);
     let clean: &str = clean.as_ref();
     // attr_list_has_csimp requires this exact word in the cleaned stream.
-    if !clean.contains("csimp") { return Vec::new(); }
+    static FILTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FILTER.get_or_init(|| std::env::var("TURBO_LEAN_CSIMP_PREFILTER").as_deref() == Ok("1"))
+        && !clean.contains("csimp")
+    {
+        return Vec::new();
+    }
     let mut out: BTreeSet<(String, bool)> = BTreeSet::new();
     let mut scopes: Vec<LeanScope> = Vec::new();
     let mut private_decls: HashSet<String> = HashSet::new();

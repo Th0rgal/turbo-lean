@@ -6855,6 +6855,7 @@ fn build_project_modules_native_inner(
         };
 
         let responsive = !is_untrusted && std::env::var("TURBO_LEAN_RESPONSIVE").as_deref() == Ok("1");
+        let mut deferred = VecDeque::new();
         loop {
             let mut received = None;
             timeline!("evaluate_start", ready_to_evaluate.len());
@@ -6864,7 +6865,7 @@ fn build_project_modules_native_inner(
                     // Yield to the oldest completion, including audit and CAS. Fill idle
                     // slots after one window without blocking on the remaining frontier.
                     if responsive && evaluated % 8 == 0 {
-                        received = event_rx.try_recv().ok();
+                        received = deferred.pop_front().or_else(|| event_rx.try_recv().ok());
                         if let Some(SchedulerEvent::CompileFinished { mod_name, epoch, .. }) = &received {
                             timeline!("dequeue", (mod_name, epoch));
                         }
@@ -7724,7 +7725,7 @@ fn build_project_modules_native_inner(
             if responsive && received.is_none() && !ready_to_evaluate.is_empty() {
                 continue;
             }
-            let ev = match received.map_or_else(|| event_rx.recv(), Ok) {
+            let ev = match received.or_else(|| deferred.pop_front()).map_or_else(|| event_rx.recv(), Ok) {
                 Ok(ev) => ev,
                 Err(_) => {
                     if fatal_err.is_none() {
@@ -7736,26 +7737,23 @@ fn build_project_modules_native_inner(
                 }
             };
 
-            match ev {
-                SchedulerEvent::CompileFinished {
+            // Share the exact epoch check, speculative unlock and rollback bookkeeping
+            // at both service points. Expand in place to borrow scheduler state only
+            // for the duration of a publication, never across an acceptance step.
+            macro_rules! service_compile {
+                ($event:expr, $prefetched:expr) => {{
+                    let SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
                     epoch,
                     res,
-                } => {
-                    if !prefetched { timeline!("dequeue", (&mod_name, epoch)); }
+                    } = $event else { unreachable!() };
+                    if !$prefetched { timeline!("dequeue", (&mod_name, epoch)); }
                     timeline!("service", (&mod_name, epoch));
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
                     compile_load.store(in_flight_compiles, Ordering::Relaxed);
-                    if fatal_err.is_some() {
-                        continue;
-                    }
-                    if module_epoch.get(&mod_name).copied().unwrap_or(0) != epoch {
-                        // Discard stale compile completed after `mod_name` was rolled back so it
-                        // never republishes artifacts, re-inserts into `spec_unlocked`, or
-                        // double-decrements `spec_in_degree`.
-                        continue;
-                    }
+                    // Stale results after ancestor rollback must never republish.
+                    if fatal_err.is_none() && module_epoch.get(&mod_name).copied().unwrap_or(0) == epoch {
                     match res {
                         Ok(staged) => {
                             let node = dag.nodes.get(&mod_name).expect("compiled module in dag");
@@ -7854,7 +7852,27 @@ fn build_project_modules_native_inner(
                             fatal_err = Some(e);
                         }
                     }
-                }
+                    }
+                }};
+            }
+            // No dispatch during this drain: at most the already outstanding
+            // compiles can pass the batch. All other events retain FIFO order
+            // and their in-flight counts until the outer loop consumes them.
+            macro_rules! drain_compiles {
+                () => {{
+                    while responsive && fatal_err.is_none() && in_flight_compiles != 0 {
+                        match event_rx.try_recv() {
+                            Ok(done @ SchedulerEvent::CompileFinished { .. }) => {
+                                service_compile!(done, false);
+                            }
+                            Ok(other) => deferred.push_back(other),
+                            Err(_) => break,
+                        }
+                    }
+                }};
+            }
+            match ev {
+                done @ SchedulerEvent::CompileFinished { .. } => service_compile!(done, prefetched),
                 SchedulerEvent::AuditBatchFinished { batch_mods, res } => {
                     in_flight_audits = in_flight_audits.saturating_sub(1);
                     if fatal_err.is_some() {
@@ -7882,6 +7900,8 @@ fn build_project_modules_native_inner(
                             continue;
                         }
                     };
+                    drain_compiles!();
+                    if fatal_err.is_some() { continue; }
                     timeline!("validate_start", batch_mods.len());
                     if let Err(e) = validate_materialized_artifacts(&cfg) {
                         fatal_err = Some(e);
@@ -7920,6 +7940,8 @@ fn build_project_modules_native_inner(
                     while let Some((mod_name, (mod_audit_res, snap_auth_opt))) =
                         finalize_queue.pop_front()
                     {
+                        drain_compiles!();
+                        if fatal_err.is_some() { break; }
                         timeline!("finalize", mod_name);
                         let Some(origin) = pending_audit_meta.remove(&mod_name) else {
                             continue;
@@ -8744,6 +8766,8 @@ fn build_project_modules_native_inner(
                     timeline!("finalize_end", pending_snap_records.len());
                     if kernel_audit && fatal_err.is_none() && !pending_snap_records.is_empty() {
                         for (_, snap, rep_mods, aud_mods) in pending_snap_records {
+                            drain_compiles!();
+                            if fatal_err.is_some() { break; }
                             timeline!("record_start", (rep_mods.len(), aud_mods.len()));
                             if let Err(e) = crate::zygote::record_snapshot_modules_in_store(
                                 store,
@@ -8761,6 +8785,9 @@ fn build_project_modules_native_inner(
                         replay_batch.invalidate_memo();
                         timeline!("record_end", ());
                     }
+                    // Catch arrivals during the final record or fast-local step
+                    // before returning to evaluation and audit dispatch.
+                    drain_compiles!();
                 }
                 SchedulerEvent::CasHashFinished {
                     mod_name,
