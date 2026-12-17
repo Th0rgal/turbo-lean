@@ -519,6 +519,129 @@ fn native_posture_sources(cfg: &ProjectConfig, warm: &ModuleDag) -> Result<Optio
     Ok(Some(source))
 }
 
+pub(crate) struct NativeCiPlan {
+    pub digest: blake3::Hash,
+    setups: BTreeMap<String, blake3::Hash>,
+}
+
+impl NativeCiPlan {
+    // Match by destination and content, never by the manifest's kind alone.
+    pub(crate) fn check_setups(&self, outputs: &[BlobEntry]) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for entry in outputs {
+            let path = &entry.rel_path;
+            if entry.kind == "setup_json" || path.ends_with(".setup.json") {
+                anyhow::ensure!(
+                    seen.insert(path)
+                        && self.setups.get(path).is_some_and(|expected| {
+                            expected.to_hex().as_str() == entry.blob_hash
+                        }),
+                    "Unexpected native CI setup at {path}"
+                );
+            }
+        }
+        anyhow::ensure!(
+            seen.len() == self.setups.len(),
+            "Incomplete native CI setups"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn native_ci_checks_the_complete_destination_setup_set() {
+    let entry = |path: &str, data: &[u8]| BlobEntry {
+        blob_hash: blake3::hash(data).to_hex().to_string(),
+        kind: "setup_json".into(),
+        size_bytes: data.len() as u64,
+        rel_path: path.into(),
+    };
+    let app = entry("ir/App.setup.json", b"local importArts");
+    let dep = entry("dep/ir/M.setup.json", b"local plugins");
+    let plan = NativeCiPlan {
+        digest: blake3::hash(b"plan"),
+        setups: BTreeMap::from([
+            (app.rel_path.clone(), blake3::hash(b"local importArts")),
+            (dep.rel_path.clone(), blake3::hash(b"local plugins")),
+        ]),
+    };
+    let check = |rows: &[BlobEntry]| plan.check_setups(rows).is_ok();
+    assert!(check(&[dep.clone(), app.clone()]));
+    assert!(!check(&[
+        app.clone(),
+        entry(&dep.rel_path, b"foreign plugins")
+    ]));
+    assert!(!check(&[
+        dep.clone(),
+        entry(&app.rel_path, b"foreign importArts")
+    ]));
+    assert!(!check(std::slice::from_ref(&app)));
+    assert!(!check(&[dep.clone(), app.clone(), app.clone()]));
+    let mut extra = entry("ir/Other.setup.json", b"unowned");
+    extra.kind = "trace".into();
+    assert!(!check(&[dep, app, extra]));
+}
+
+/// Full native actions install more than the receipt scope. Bind the same
+/// source graph used by posture replay, including the order of imports.
+pub(crate) fn native_ci_plan(
+    cfg: &ProjectConfig,
+    warm: &ModuleDag,
+) -> Result<Option<NativeCiPlan>> {
+    let Some(source) = native_posture_sources(cfg, warm)? else {
+        return Ok(None);
+    };
+    let mut h = blake3::Hasher::new();
+    let mut setups = BTreeMap::new();
+    for (name, node) in &source.nodes {
+        let rel = node
+            .src_path
+            .strip_prefix(&node.pkg_root)?
+            .to_str()
+            .context("Non-UTF8 native CI source")?;
+        for field in [
+            name.as_str(),
+            &node.pkg_base_name,
+            &node.pkg_name,
+            &node.pkg_config_digest,
+            &node.target_name,
+            rel,
+        ] {
+            update_hasher_lp(&mut h, field.as_bytes());
+        }
+        let hash = blake3::hash(&fs::read(&node.src_path)?);
+        anyhow::ensure!(
+            hash.to_hex().as_str() == node.src_blake3,
+            "Native CI source changed during planning: {name}"
+        );
+        h.update(hash.as_bytes());
+
+        // Setup is installed verbatim. Bind the actual destination generator's
+        // importArts, dynlibs and ordered plugins, including dependency setups.
+        let setup = module_setup_json_path(node);
+        // Out-of-tree builds already bypass full caching. An absolute
+        // destination cannot match any valid project-relative manifest.
+        let path = setup
+            .strip_prefix(&cfg.root_pkg.pkg_root)
+            .unwrap_or(&setup)
+            .to_str()
+            .context("Non-UTF8 native CI setup")?
+            .replace('\\', "/");
+        let bytes = serde_json::to_vec(&build_setup_json(cfg, &source, node, None, None)?)?;
+        let expected = blake3::hash(&bytes);
+        update_hasher_lp(&mut h, path.as_bytes());
+        h.update(expected.as_bytes());
+        anyhow::ensure!(
+            setups.insert(path, expected).is_none(),
+            "Duplicate native CI setup"
+        );
+    }
+    Ok(Some(NativeCiPlan {
+        digest: h.finalize(),
+        setups,
+    }))
+}
+
 // Keep the package identity used for cwd, manifest policy and native lookups.
 // Only staging and publication need a separate root. The caller has
 // already redirected the node's output paths into this overlay.
