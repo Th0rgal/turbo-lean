@@ -5212,14 +5212,19 @@ pub(super) fn strip_lake_target_attr_blocks(t: &str) -> (&str, bool, usize) {
 /// is exactly one `key := value` with a plain field name that is not a command keyword and a
 /// non-empty value with no further `:=` whose brackets all close on the line; several
 /// `;`-separated fields, or a value that continues on later lines, are not split and keep
-/// failing closed.
+/// failing closed. The name is scanned as a Lean identifier, so a `«...»` name may contain
+/// whitespace.
 pub(super) fn split_inline_where_field(t: &str) -> Option<(&str, &str)> {
     let kw = ["lean_lib", "lean_exe"].into_iter().find(|kw| {
         t.strip_prefix(kw)
             .is_some_and(|r| r.starts_with(char::is_whitespace))
     })?;
     let rest = t[kw.len()..].trim_start();
-    let name_end = rest.find(char::is_whitespace)?;
+    // The target's name may be a `«...»` identifier containing whitespace: scan it like Lean
+    // does ([`scan_lean_ident_core`]) instead of cutting at the first whitespace, which would
+    // split such a name. A name the scanner cannot read (an unterminated `«...»`, a quoted
+    // string) keeps failing closed.
+    let name_end = scan_lean_ident_core(rest)?;
     let after_name = rest[name_end..].trim_start();
     let field = after_name.strip_prefix("where")?;
     if !field.starts_with(char::is_whitespace) {

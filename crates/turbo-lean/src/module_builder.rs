@@ -2643,6 +2643,40 @@ relaxedAutoImplicit = true
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A `«...»` target name may contain whitespace: the splitter scans it like Lean does and
+    /// keeps it whole, so the header's `where` is still found, while an unterminated `«` keeps
+    /// failing closed, and the header reader's own name rules still decide what is supported.
+    #[test]
+    fn test_where_field_header_keeps_a_guillemet_name_with_whitespace_whole() {
+        assert_eq!(
+            split_inline_where_field("lean_exe «my test» where root := `TestMain"),
+            Some(("lean_exe «my test» where", "root := `TestMain"))
+        );
+        assert_eq!(
+            split_inline_where_field("lean_lib «two words» where srcDir := \"src\""),
+            Some(("lean_lib «two words» where", "srcDir := \"src\""))
+        );
+        assert!(split_inline_where_field("lean_exe «my test where root := `TestMain").is_none());
+        // End to end, the header reader's name rules still fail closed on a whitespace name;
+        // the splitter no longer mis-cuts it into a bogus header.
+        let dir = make_temp_test_dir("inline_where_guillemet_ws");
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            "import Lake\nopen System Lake DSL\npackage demo\n\
+             lean_exe «my test» where root := `TestMain\n",
+        )
+        .unwrap();
+        for root in [false, true] {
+            let err = parse_lakefile_lean(&dir, &lf, root).unwrap_err().to_string();
+            assert!(
+                err.contains("fail-closed") || err.contains("not plain"),
+                "root={root}: {err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Stacked single-name attribute blocks read like the comma form in both the plainness
     /// check and the declaration reader: every block's attribute names count, the header stays
     /// plain, and an inline `where` field after the stacked blocks is still read.
