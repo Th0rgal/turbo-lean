@@ -7464,11 +7464,12 @@ fn dep_pkg_plugins_or_precompile_in_cone(
 }
 
 /// Whether dependency `dp` has an in-cone target whose build can reach more than the cone shows:
-/// a non-empty `target_needs` (Lake builds the named targets before the target's own modules), an
-/// unread field (`extraDepTargets`, ...: what Lake builds for it is unknown), or a package config
-/// the reader could not take like Lake (`dp.unsupported`). The cone walk follows `import` headers
-/// only, so none of these edges is in any cone and no cone can be proven complete: the caller
-/// fails closed to a full scan of every dependency. Returns the offending target label.
+/// a non-empty `target_needs` (Lake builds the named targets before the target's own modules —
+/// `@pkg/...` entries reach other packages entirely), an unread field (`extraDepTargets`, ...:
+/// what Lake builds for it is unknown), a target config the reader could not take like Lake, or
+/// such a package config (`dp.unsupported`). The cone walk follows `import` headers only, so none
+/// of these edges is in any cone and no cone can be proven complete: the caller fails closed to a
+/// full scan of every dependency. Returns the offending target label.
 fn dep_pkg_unscanned_reach_in_cone(
     dp: &crate::module_builder::PackageConfig,
     cone: &DepConeFileMap,
@@ -7483,7 +7484,9 @@ fn dep_pkg_unscanned_reach_in_cone(
         return Some(format!("pkg:{}", dp.name));
     }
     for lib in &dp.libs {
-        let reaches_unscanned = !lib.target_needs.is_empty() || lib.unread_field.is_some();
+        let reaches_unscanned = !lib.target_needs.is_empty()
+            || lib.unread_field.is_some()
+            || lib.unsupported.is_some();
         // A lib without globs is treated as owning every module (fail closed).
         if reaches_unscanned
             && (lib.globs.is_empty()
@@ -7495,7 +7498,9 @@ fn dep_pkg_unscanned_reach_in_cone(
         }
     }
     for exe in &dp.exes {
-        let reaches_unscanned = !exe.target_needs.is_empty() || exe.unread_field.is_some();
+        let reaches_unscanned = !exe.target_needs.is_empty()
+            || exe.unread_field.is_some()
+            || exe.unsupported.is_some();
         if reaches_unscanned && cone_mods.iter().any(|m| *m == exe.root) {
             return Some(format!("exe:{}", exe.name));
         }
@@ -12118,6 +12123,31 @@ fn verify_untracked_lean_files_safely_base_excluded(
                     "excluded_lean_matches_lake_target(first_offending_file={})",
                     candidates[0].0
                 ));
+            }
+        }
+    }
+
+    // Condition 3b: the name matching above can only bound what a build reaches when every
+    // dependency target's reach is spelled out by name. A package-qualified `target_needs` entry
+    // (`@pkg/...`, `@<root_pkg>/+Module:olean` included) names another package's target or module
+    // without matching any candidate name here, and an unread field or an unsupported config can
+    // make Lake build more than any list shows: no exemption is safe then.
+    for pkg in cur_cfg.dep_pkgs.iter() {
+        if pkg.unsupported.is_some() {
+            return Err(format!("dep_unscanned_reach(pkg:{})", pkg.name));
+        }
+        for (t_name, needs, unread) in pkg
+            .libs
+            .iter()
+            .map(|l| (l.name.as_str(), &l.target_needs, &l.unread_field))
+            .chain(
+                pkg.exes
+                    .iter()
+                    .map(|e| (e.name.as_str(), &e.target_needs, &e.unread_field)),
+            )
+        {
+            if unread.is_some() || needs.iter().any(|n| n.starts_with('@')) {
+                return Err(format!("dep_unscanned_reach({},{t_name})", pkg.name));
             }
         }
     }
