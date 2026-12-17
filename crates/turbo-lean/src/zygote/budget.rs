@@ -330,6 +330,17 @@ pub(crate) fn has_inbound_mcp_policy() -> bool {
     INBOUND_POLICY.with(|policy| policy.borrow().is_some())
 }
 
+/// An inbound `/mcp` caller policy is installed and every value is blank: it grants nothing
+/// beyond the strict default, it only masks the ambient env for inbound-aware readers (C2-a).
+pub(crate) fn inbound_mcp_policy_is_blank() -> bool {
+    INBOUND_POLICY.with(|policy| {
+        policy
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.values().all(|v| v.trim().is_empty()))
+    })
+}
+
 pub(crate) fn inbound_setting(key: &str) -> Option<String> {
     INBOUND_POLICY
         .with(|p| p.borrow().as_ref().map(|p| p.get(key).cloned()))
