@@ -11489,6 +11489,263 @@ mod sealpolicy {
         Ok(())
     }
 
+    fn unit_lease(s: &mut TurboStore, kind: &str) -> Result<SingleflightLease> {
+        match s.acquire_singleflight("unitkey", "test", kind, "trusted")? {
+            SingleflightOutcome::Leader(lease) => Ok(lease),
+            _ => anyhow::bail!("unexpected unit hit"),
+        }
+    }
+
+    fn unit_input(csimp: bool) -> BlobEntry {
+        let mut e = entry();
+        if csimp {
+            e.kind = "csimp_posture".into();
+            e.rel_path = "thm:csimp_posture".into();
+        }
+        e
+    }
+
+    #[test]
+    fn unit_transitions() -> Result<()> {
+        for csimp in [false, true] {
+            let kind = if csimp { "csimp_obs" } else { "module_unit" };
+            let tag = if csimp { "cs" } else { "mu" };
+            let e = unit_input(csimp);
+            let items = [(
+                e.blob_hash.clone(),
+                DATA.to_vec(),
+                e.kind.clone(),
+                e.rel_path.clone(),
+                e.size_bytes,
+            )];
+            for case in [
+                "local", "trusted", "fresh", "pin", "action", "busy", "abort", "active", "zero",
+                "legacy", "reg",
+            ] {
+                let name = format!("{tag}{case}");
+                let mut s = store(&name)?;
+                let mut lease = unit_lease(&mut s, kind)?;
+                let _gc = acquire_cas_publication_guard(&s.root)?;
+                let dest = s.blob_path(&e.blob_hash);
+                let pin = if csimp || case == "zero" { 0 } else { 1 };
+                let borrow = !matches!(case, "fresh" | "zero" | "legacy" | "reg");
+                if borrow {
+                    fixture(&s, &e, kind, pin, DATA)?;
+                }
+                let guard = s.native_ingest_guard()?;
+                let legacy = case == "legacy";
+                let mut entries = if legacy {
+                    s.batch_store_immutable_blobs(&items, "trusted", pin)?
+                } else {
+                    s.stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?
+                };
+                assert_eq!(lease.unit_stage.is_some(), !legacy);
+                assert_eq!(
+                    lease
+                        .unit_stage
+                        .as_ref()
+                        .is_some_and(|p| p.borrowed.contains(&e.blob_hash)),
+                    borrow
+                );
+                let first = File::open(&dest)?;
+                let before = first.metadata()?.ino();
+                let mut held = None;
+                let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+                let reason = match case {
+                    "local" | "trusted" => {
+                        s.store_immutable_blob(
+                            DATA,
+                            &e.kind,
+                            if case == "local" {
+                                "local_unaudited"
+                            } else {
+                                "trusted"
+                            },
+                            0,
+                        )?;
+                        assert_ne!(before, dest.metadata()?.ino());
+                        "Unit staged inode changed"
+                    }
+                    "fresh" => {
+                        write_blob_atomic(&s.root, &dest, &e.blob_hash, DATA, true)?;
+                        assert_ne!(before, dest.metadata()?.ino());
+                        "Unit staged inode changed"
+                    }
+                    "legacy" => "Unit stage missing",
+                    "reg" => {
+                        s.conn.execute("UPDATE blobs SET pin_level=?1", [pin - 1])?;
+                        "Unit CAS registration changed"
+                    }
+                    "pin" => {
+                        s.conn.execute("UPDATE blobs SET pin_level=?1", [pin - 1])?;
+                        "Unit reference lost eligibility"
+                    }
+                    "action" => {
+                        s.conn
+                            .execute("UPDATE actions SET trust_domain='local_unaudited'", [])?;
+                        "Unit reference lost eligibility"
+                    }
+                    "busy" => {
+                        held = cas_swap_locks(&dest)?;
+                        "Unit CAS shard busy"
+                    }
+                    "abort" => {
+                        s.conn.execute_batch("CREATE TEMP TRIGGER fail_unit BEFORE INSERT ON action_outputs WHEN NEW.action_key='unitkey' BEGIN SELECT RAISE(ABORT,'unit rollback'); END;")?;
+                        "unit rollback"
+                    }
+                    "active" => {
+                        let root = s.root.clone();
+                        let marker = ran.clone();
+                        let mut paths = Vec::new();
+                        for payload in [DATA, b"other282", b"other"] {
+                            let hash = blake3::hash(payload).to_hex().to_string();
+                            let path = s.blob_path(&hash);
+                            if payload != DATA {
+                                write_blob_atomic(&root, &path, &hash, payload, false)?;
+                            }
+                            paths.push((payload, hash, path));
+                        }
+                        held = cas_swap_locks(&paths[2].2)?;
+                        BEFORE_UNIT_COMMIT.with(|h| {
+                            h.set(Some(Box::new(move || {
+                                for (payload, hash, path) in paths {
+                                    let old = File::open(&path).unwrap();
+                                    let result = write_blob_atomic(&root, &path, &hash, payload, true);
+                                    if payload == b"other" {
+                                        result.unwrap();
+                                        assert_ne!(
+                                            path.metadata().unwrap().ino(),
+                                            old.metadata().unwrap().ino()
+                                        );
+                                    } else {
+                                        assert_eq!(
+                                            result
+                                                .unwrap_err()
+                                                .downcast_ref::<std::io::Error>()
+                                                .unwrap()
+                                                .kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                        );
+                                        assert_eq!(
+                                            path.metadata().unwrap().ino(),
+                                            old.metadata().unwrap().ino()
+                                        );
+                                    }
+                                }
+                                marker.set(true);
+                            })))
+                        });
+                        ""
+                    }
+                    _ => "",
+                };
+                let observed = dest.metadata()?.ino();
+                let result = s.publish_action(&lease, &entries, 0, 0, 0, "trusted");
+                drop(held);
+                assert_eq!(ran.get(), case == "active");
+                if reason.is_empty() {
+                    result?;
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(format!("{err:#}").contains(reason), "{err:#}");
+                    assert!(s.conn.is_autocommit());
+                    for table in ["actions", "action_outputs"] {
+                        assert_eq!(
+                            s.conn.query_row(
+                                &format!("SELECT count(*) FROM {table} WHERE action_key='unitkey'"),
+                                [],
+                                |r| r.get::<_, i64>(0)
+                            )?,
+                            0
+                        );
+                    }
+                    assert!(!s.root.join("locks/unitkey.done").exists());
+                    assert_eq!(dest.metadata()?.ino(), observed);
+                    for key in ["foreign_keys", "synchronous"] {
+                        assert_eq!(
+                            s.conn
+                                .query_row(&format!("PRAGMA {key}"), [], |r| r.get::<_, i64>(0))?,
+                            1
+                        );
+                    }
+                    println!("unit refusal {name} flags=1,1 reason={reason}");
+                    // Writer controls run in this process and therefore retain
+                    // real exclusive-creation pins. Restaging must recheck bytes.
+                    if matches!(case, "local" | "trusted" | "fresh" | "legacy" | "reg") {
+                        assert!(is_exclusively_created_immutable_cas_inode(&dest.metadata()?, &e.blob_hash));
+                    }
+                    if case == "abort" {
+                        s.conn.execute_batch("DROP TRIGGER fail_unit")?;
+                    }
+                    entries = s.stage_blob_batch(&items, "trusted", pin, Some((&guard, &mut lease)))?;
+                    s.publish_action(&lease, &entries, 0, 0, 0, "trusted")?;
+                }
+                let end = dest.metadata()?.ino();
+                assert_eq!(
+                    observed == end,
+                    matches!(
+                        case,
+                        "active"
+                            | "zero"
+                            | "abort"
+                            | "busy"
+                            | "fresh"
+                            | "legacy"
+                            | "reg"
+                            | "local"
+                            | "trusted"
+                    )
+                );
+                assert_eq!(fs::read(&dest)?, DATA);
+                assert_eq!(
+                    s.conn
+                        .query_row("SELECT inode,pin_level FROM blobs", [], |r| Ok((
+                            r.get::<_, u64>(0)?,
+                            r.get::<_, i64>(1)?
+                        )))?,
+                    (end, pin)
+                );
+                assert!(s.root.join("locks/unitkey.done").is_file());
+                println!("unit final {name} before={before} observed={observed} end={end} pin={pin} active={}",ran.get());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unit_low_pin() -> Result<()> {
+        for metadata in [false, true] {
+            let mut s = store(if metadata { "trace" } else { "unit" })?;
+            let mut e = entry();
+            if metadata {
+                e.rel_path = "thm:trace_log".into();
+                e.kind = "trace_log".into();
+            }
+            let old = fixture(&s, &e, "module_unit", 0, DATA)?;
+            let _gc = acquire_cas_publication_guard(&s.root)?;
+            let guard = s.native_ingest_guard()?;
+            let items = [(
+                e.blob_hash.clone(),
+                DATA.to_vec(),
+                e.kind.clone(),
+                e.rel_path.clone(),
+                e.size_bytes,
+            )];
+            let mut lease = unit_lease(&mut s, "module_unit")?;
+            let entries = s.stage_blob_batch(&items, "trusted", 0, Some((&guard, &mut lease)))?;
+            assert_eq!(entries[0].blob_hash, e.blob_hash);
+            let m = s.blob_path(&e.blob_hash).metadata()?;
+            assert_ne!(old, m.ino());
+            assert_eq!(
+                s.conn
+                    .query_row("SELECT pin_level FROM blobs", [], |r| r.get::<_, i64>(0))?,
+                0
+            );
+            println!("{} old={old} final={} pin=0", e.rel_path, m.ino());
+        }
+        Ok(())
+    }
+
     #[test]
     fn orphan_after_rollback() -> Result<()> {
         let mut s = store("rollback")?;
