@@ -984,16 +984,11 @@ fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
     })
 }
 
-fn begin_bulk_write(conn: &Connection) -> Result<()> {
-    let result = sqlite_busy_retry(|| {
-        Ok(conn.execute_batch(
-            "PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF; BEGIN IMMEDIATE;",
-        )?)
-    });
-    if result.is_err() {
-        let _ = conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
-    }
-    result
+fn begin_bulk_write<'a>(
+    conn: &'a Connection,
+    _pragma_guard: &RestoreIntegrityPragmas<'a>,
+) -> Result<rusqlite::Transaction<'a>> {
+    write_tx(conn)
 }
 
 impl TurboStore {
@@ -1841,6 +1836,10 @@ impl TurboStore {
     /// directory. Fails closed (`Err`) if any barrier fails so callers never retire recovery spools
     /// or publish warm-import stamps ahead of SQLite durability.
     pub(crate) fn sync_sqlite_durable(&self) -> Result<()> {
+        let prior_sync: i64 = self
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap_or(1);
         self.conn.execute_batch("PRAGMA synchronous = FULL;")?;
         let ckpt_res: Result<(i64, i64, i64)> = self
             .conn
@@ -1848,7 +1847,9 @@ impl TurboStore {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .map_err(Into::into);
-        let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL;");
+        let _ = self
+            .conn
+            .execute_batch(&format!("PRAGMA synchronous = {};", prior_sync.max(1)));
         let (_busy, log_frames, ckpt_frames) = ckpt_res?;
 
         let db_path = self.root.join("state.db");
@@ -2849,12 +2850,9 @@ impl TurboStore {
         let mut lease_done_entry: Option<(String, BlobEntry)> = None;
 
         let commit_now = now_unix().max(staged.now);
-        let restore_pragmas = || {
-            let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL;");
-            let _ = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
-        };
-        begin_bulk_write(&self.conn)?;
         let res = (|| -> Result<()> {
+            let pragma_guard = lower_bulk_integrity_pragmas(&self.conn);
+            let tx = begin_bulk_write(&self.conn, &pragma_guard)?;
             let end_fencing_token: i64 = {
                 let mut upd_seq = self.conn.prepare_cached(
                     "UPDATE meta_counters SET val = val + ?1 WHERE name = 'fencing_seq' RETURNING val",
@@ -2952,13 +2950,10 @@ impl TurboStore {
                 )?;
                 upd_waits.execute(params![waiters])?;
             }
-            self.conn.execute_batch("COMMIT;")?;
+            tx.commit()?;
+            drop(pragma_guard);
             Ok(())
         })();
-        if res.is_err() {
-            let _ = self.conn.execute_batch("ROLLBACK;");
-        }
-        restore_pragmas();
         let _ = fs::remove_file(
             self.root
                 .join("locks")
@@ -3253,9 +3248,10 @@ impl TurboStore {
         let waiters = self.seal_singleflight_waiters(&lease.action_key);
 
         let now = now_unix();
-        begin_bulk_write(&self.conn)?;
         let mut act_updated = 0usize;
         let commit_res = (|| -> Result<()> {
+            let pragma_guard = lower_bulk_integrity_pragmas(&self.conn);
+            let tx = begin_bulk_write(&self.conn, &pragma_guard)?;
             let fencing_token: i64 = {
                 let mut upd_seq = self.conn.prepare_cached(
                     "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq' RETURNING val",
@@ -3319,15 +3315,10 @@ impl TurboStore {
                 )?;
                 upd_waits.execute(params![waiters])?;
             }
-            self.conn
-                .execute_batch("COMMIT; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
+            tx.commit()?;
+            drop(pragma_guard);
             Ok(())
         })();
-        if commit_res.is_err() {
-            let _ = self
-                .conn
-                .execute_batch("ROLLBACK; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
-        }
         let _ = fs::remove_file(
             self.root
                 .join("locks")
@@ -5646,8 +5637,9 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
         "untrusted"
     };
     let now = now_unix();
-    begin_bulk_write(conn)?;
-    let res = (|| -> Result<(usize, usize)> {
+    let pragma_guard = lower_bulk_integrity_pragmas(conn);
+    let tx = begin_bulk_write(conn, &pragma_guard)?;
+    let counts = (|| -> Result<(usize, usize)> {
         let mut ins_blob = conn.prepare_cached(
             "INSERT INTO blobs (blob_hash, kind, size_bytes, inode, created_at, last_accessed, pin_level, trust_domain)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)
@@ -5714,18 +5706,10 @@ pub(crate) fn batch_import_pack_metadata_with_domain(
             }
         }
         Ok((actions.len(), blobs.len()))
-    })();
-    match res {
-        Ok(counts) => {
-            conn.execute_batch("COMMIT; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
-            Ok(counts)
-        }
-        Err(e) => {
-            let _ = conn
-                .execute_batch("ROLLBACK; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;");
-            Err(e)
-        }
-    }
+    })()?;
+    tx.commit()?;
+    drop(pragma_guard);
+    Ok(counts)
 }
 
 /// Batch-query cached `file_split_cache` rows inside a single SQLite transaction.
@@ -5979,23 +5963,35 @@ fn open_unique_staging_file(dir: &Path, stem: &str, mode: u32) -> std::io::Resul
 
 struct RestoreIntegrityPragmas<'a> {
     conn: &'a Connection,
-    sync: i64,
+    prior_sync: i64,
+    prior_fk: i64,
 }
 
 impl Drop for RestoreIntegrityPragmas<'_> {
     fn drop(&mut self) {
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+        let fk = if self.prior_fk > 0 { "ON" } else { "OFF" };
         let _ = self.conn.execute_batch(&format!(
-            "PRAGMA synchronous = {}; PRAGMA foreign_keys = ON;",
-            self.sync.max(1)
+            "PRAGMA synchronous = {}; PRAGMA foreign_keys = {fk};",
+            self.prior_sync.max(1)
         ));
     }
 }
 
 fn lower_bulk_integrity_pragmas(conn: &Connection) -> RestoreIntegrityPragmas<'_> {
-    let sync: i64 = conn
+    let prior_sync: i64 = conn
         .query_row("PRAGMA synchronous", [], |r| r.get(0))
         .unwrap_or(1);
-    let guard = RestoreIntegrityPragmas { conn, sync };
+    let prior_fk: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .unwrap_or(1);
+    let guard = RestoreIntegrityPragmas {
+        conn,
+        prior_sync: prior_sync.max(1),
+        prior_fk: prior_fk.max(1),
+    };
     let _ = conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA synchronous = OFF;");
     guard
 }
@@ -6060,7 +6056,22 @@ fn cas_swap_locks(dst: &Path) -> std::io::Result<Option<(File, File)>> {
 
 fn rename_cas_output(src: &Path, dst: &Path) -> std::io::Result<()> {
     let _locks = cas_swap_locks(dst)?;
-    fs::rename(src, dst)
+    #[cfg(unix)]
+    let displaced = fs::symlink_metadata(dst)
+        .ok()
+        .filter(|m| m.is_file() && m.nlink() <= 1)
+        .map(|m| (m.dev(), m.ino()));
+    #[cfg(unix)]
+    let src_key = fs::symlink_metadata(src)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| (m.dev(), m.ino()));
+    fs::rename(src, dst)?;
+    #[cfg(unix)]
+    if let Some((old_dev, old_ino)) = displaced.filter(|&k| Some(k) != src_key) {
+        unseal_cas_inode(old_dev, old_ino);
+    }
+    Ok(())
 }
 
 enum NativePeer {
@@ -6094,8 +6105,7 @@ impl PendingSlot {
     fn reserve() -> Option<Self> {
         let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
         let cap = exclusively_created_cas_registry_max_entries();
-        // Keep one regular insertion slot available even with no live seals.
-        if reg.pending + reg.entries.len() >= cap || reg.pending >= cap - 1 {
+        if reg.pending + reg.pinned_fds >= cap || reg.pending >= cap - 1 {
             return None;
         }
         reg.pending += 1;
@@ -6112,6 +6122,11 @@ impl Drop for PendingSlot {
 
 struct NativeStaging {
     path: PathBuf,
+    created_key: ExclusivelyCreatedCasKey,
+    created_mtime: (i64, i64),
+    created_size: u64,
+    #[cfg(target_os = "linux")]
+    created_handle: Option<LinuxFileHandle>,
     pin: Option<File>,
     slot: Option<PendingSlot>,
 }
@@ -6127,12 +6142,25 @@ impl NativeStaging {
         let stage = store.root.join("staging");
         ensure_dir_tracking(&stage, &store.root)?;
         let (mut file, path) = open_unique_staging_file(&stage, hash, 0o600)?;
-        let mut staged = Self { path, pin: None, slot: None };
+        let mut staged = Self {
+            path, created_key: (0, 0), created_mtime: (0, 0), created_size: 0,
+            #[cfg(target_os = "linux")]
+            created_handle: None,
+            pin: None, slot: None,
+        };
         file.write_all(bytes)?;
         file.set_permissions(fs::Permissions::from_mode(0o444))?;
         durability_barrier(&file)?;
-        // An immediate publication uses only a transient descriptor. A
-        // retained pin consumes one slot until transferred or discarded.
+        let meta = file.metadata()?;
+        anyhow::ensure!(
+            meta.is_file() && (meta.permissions().mode() & 0o222) == 0,
+            "Sealed native staging inode remained writable or non-regular"
+        );
+        staged.created_key = (meta.dev(), meta.ino());
+        staged.created_mtime = (meta.mtime(), meta.mtime_nsec());
+        staged.created_size = meta.len();
+        #[cfg(target_os = "linux")]
+        { staged.created_handle = linux_file_handle(&file); }
         if !immediate {
             staged.slot = PendingSlot::reserve();
         }
@@ -6140,6 +6168,38 @@ impl NativeStaging {
             staged.pin = Some(open_pinned_readonly_cas_fd(&file, &staged.path)?);
         }
         Ok(staged)
+    }
+
+    fn open_verified(&self) -> Result<File> {
+        use std::os::unix::io::AsRawFd;
+        let (ro, meta) = open_regular_nofollow(&self.path).context("Missing native snapshot")?;
+        #[cfg(target_os = "linux")]
+        let handle_ok = self.created_handle.is_none_or(|h| linux_file_handle(&ro) == Some(h));
+        #[cfg(not(target_os = "linux"))]
+        let handle_ok = true;
+        anyhow::ensure!(
+            meta.is_file() && meta.mode() & 0o7777 == 0o444 && meta.nlink() == 1
+                && (meta.dev(), meta.ino()) == self.created_key
+                && (meta.mtime(), meta.mtime_nsec()) == self.created_mtime
+                && meta.len() == self.created_size && handle_ok
+                && unsafe { libc::fcntl(ro.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE == libc::O_RDONLY,
+            "Lost private staging ownership"
+        );
+        Ok(ro)
+    }
+
+    fn validate(&self, entry: &BlobEntry) -> Result<()> {
+        let mut f = self.open_verified()?;
+        verify_fd_digest(&mut f, Some(&entry.blob_hash), Some(entry.size_bytes))
+            .map_err(|_| anyhow::anyhow!("Native snapshot changed"))?;
+        Ok(())
+    }
+
+    fn take_verified_pin(&mut self) -> Result<Option<File>> {
+        if let Some(pin) = self.pin.take() { return Ok(Some(pin)); }
+        #[cfg(target_os = "linux")]
+        if self.created_handle.is_some() { return self.open_verified().map(Some); }
+        Ok(None)
     }
 
     fn bytes(&self, entry: &BlobEntry) -> Result<Vec<u8>> {
@@ -6214,7 +6274,7 @@ impl PreparedNativeBatch {
                 };
                 // Validate the entire batch before publishing its first file.
                 match &source {
-                    NativeSource::Staged(staged) => { staged.bytes(e)?; }
+                    NativeSource::Staged(staged) => { staged.validate(e)?; }
                     NativeSource::Backup(offset) => { Self::load_local(backup.as_ref(), *offset, e)?; }
                 }
                 work.push((entry, source, observed));
@@ -6226,10 +6286,13 @@ impl PreparedNativeBatch {
                 dirs.insert(parent.to_owned());
                 dirs.extend(ensure_dir_tracking(parent, &store.root)?);
                 let mut staged = match source {
-                    NativeSource::Staged(snapshot) if snapshot.pin.is_some() => snapshot,
-                    NativeSource::Staged(snapshot) => {
-                        NativeStaging::create(store, hash, &snapshot.bytes(&entry)?, true)?
-                    }
+                    NativeSource::Staged(mut snapshot) => match snapshot.take_verified_pin()? {
+                        Some(pin) => {
+                            snapshot.pin = Some(pin);
+                            snapshot
+                        }
+                        None => NativeStaging::create(store, hash, &snapshot.bytes(&entry)?, true)?,
+                    },
                     NativeSource::Backup(offset) => {
                         let bytes = Self::load_local(backup.as_ref(), offset, &entry)?;
                         NativeStaging::create(store, hash, &bytes, true)?
@@ -6269,7 +6332,7 @@ impl PreparedNativeBatch {
                     && m.nlink() == links, "Lost native publication ownership");
                 verify_fd_digest(&mut linked, Some(hash), Some(entry.size_bytes))?;
                 drop(staged.slot.take());
-                register_sealed_cas_inode(pin, &m, hash);
+                register_sealed_cas_inode_at(pin, &m, hash, Some(&dest));
                 let ino = m.ino() as i64;
                 registrations.push((hash.clone(), entry.kind, entry.size_bytes as i64, ino));
             }
@@ -6327,6 +6390,9 @@ where
         if let Some(sk) = sealed_key {
             published_staged_inode =
                 fs::symlink_metadata(dest).is_ok_and(|dm| (dm.dev(), dm.ino()) == sk);
+            if published_staged_inode {
+                update_sealed_cas_anchor(sk, Some(&staging), dest);
+            }
         }
         sync_published(dest, created)?;
         Ok(out)
@@ -6636,18 +6702,57 @@ fn unlinkat_in_dir(dir_fd: &File, name: &std::ffi::CStr) -> std::io::Result<()> 
 #[cfg(unix)]
 type ExclusivelyCreatedCasKey = (u64, u64);
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LinuxFileHandle {
+    mnt_id: libc::c_int,
+    handle_type: libc::c_int,
+    len: u8,
+    bytes: [u8; 128],
+}
+
+#[cfg(target_os = "linux")]
+fn linux_file_handle(file: &File) -> Option<LinuxFileHandle> {
+    use std::os::unix::io::AsRawFd;
+    #[repr(C)]
+    struct RawFileHandle { handle_bytes: libc::c_uint, handle_type: libc::c_int, f_handle: [u8; 128] }
+    let mut raw = RawFileHandle { handle_bytes: 128, handle_type: 0, f_handle: [0u8; 128] };
+    let mut mnt_id: libc::c_int = 0;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_name_to_handle_at, file.as_raw_fd(), b"\0".as_ptr().cast::<libc::c_char>(),
+            (&mut raw as *mut RawFileHandle).cast::<libc::c_void>(),
+            &mut mnt_id as *mut libc::c_int, libc::AT_EMPTY_PATH,
+        )
+    };
+    let n = raw.handle_bytes as usize;
+    if rc != 0 || n == 0 || n > raw.f_handle.len() { return None; }
+    raw.f_handle[n..].fill(0);
+    Some(LinuxFileHandle { mnt_id, handle_type: raw.handle_type, len: n as u8, bytes: raw.f_handle })
+}
+
+#[cfg(unix)]
+fn absolutize_anchor_path(p: &Path) -> PathBuf {
+    if p.is_absolute() { p.to_path_buf() }
+    else { std::env::current_dir().map(|c| c.join(p)).unwrap_or_else(|_| p.to_path_buf()) }
+}
+
 #[cfg(unix)]
 struct ExclusivelyCreatedCasEntry {
-    pinned_ro_fd: File,
+    pinned_ro_fd: Option<File>,
     mtime: (i64, i64),
     size: u64,
     expected_hash: String,
     order_seq: u64,
+    anchors: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    file_handle: Option<LinuxFileHandle>,
 }
 
 #[cfg(unix)]
 struct ExclusivelyCreatedCasRegistry {
     pending: usize,
+    pinned_fds: usize,
     entries: std::collections::HashMap<ExclusivelyCreatedCasKey, ExclusivelyCreatedCasEntry>,
     order: std::collections::VecDeque<(ExclusivelyCreatedCasKey, u64)>,
     next_seq: u64,
@@ -6675,6 +6780,7 @@ fn exclusively_created_cas_registry() -> &'static std::sync::Mutex<ExclusivelyCr
     REGISTRY.get_or_init(|| {
         std::sync::Mutex::new(ExclusivelyCreatedCasRegistry {
             pending: 0,
+            pinned_fds: 0,
             entries: std::collections::HashMap::new(),
             order: std::collections::VecDeque::new(),
             next_seq: 1,
@@ -6737,53 +6843,97 @@ fn seal_exclusively_created_cas_inode(
             "sealed CAS staging inode remained writable or non-regular",
         ));
     }
-    Ok(register_sealed_cas_inode(pinned_ro_fd, &meta, expected_hash))
+    Ok(register_sealed_cas_inode_at(pinned_ro_fd, &meta, expected_hash, Some(staging_path)))
 }
 
 // Accept only an existing read-only pin obtained from our exclusive creation.
-fn register_sealed_cas_inode(
-    pinned_ro_fd: File, meta: &fs::Metadata, expected_hash: &str,
+#[cfg(unix)]
+fn register_sealed_cas_inode_at(
+    pinned_ro_fd: File,
+    meta: &fs::Metadata,
+    expected_hash: &str,
+    anchor: Option<&Path>,
 ) -> ExclusivelyCreatedCasKey {
     let key = (meta.dev(), meta.ino());
-    let cap = exclusively_created_cas_registry_max_entries();
+    #[cfg(target_os = "linux")]
+    let file_handle = linux_file_handle(&pinned_ro_fd);
+    let anchor_abs = anchor.map(absolutize_anchor_path);
+    let fd_cap = exclusively_created_cas_registry_max_entries();
     let mut evicted_fds: Vec<File> = Vec::new();
     {
-        let mut reg = exclusively_created_cas_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = reg.entries.remove(&key) {
-            evicted_fds.push(prev.pinned_ro_fd);
-        }
-        while reg.entries.len() + reg.pending >= cap {
-            let Some((old_key, old_seq)) = reg.order.pop_front() else {
-                break;
-            };
-            if reg
-                .entries
-                .get(&old_key)
-                .is_some_and(|e| e.order_seq == old_seq)
+        let mut guard = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let reg = &mut *guard;
+        let mut anchors = Vec::new();
+        if let Some(mut prev) = reg.entries.remove(&key) {
+            if let Some(fd) = prev.pinned_ro_fd.take() {
+                reg.pinned_fds = reg.pinned_fds.saturating_sub(1);
+                evicted_fds.push(fd);
+            }
+            if (meta.mtime(), meta.mtime_nsec()) == prev.mtime
+                && meta.len() == prev.size
+                && prev.expected_hash == expected_hash
             {
-                if let Some(evicted) = reg.entries.remove(&old_key) {
-                    evicted_fds.push(evicted.pinned_ro_fd);
+                anchors = prev.anchors;
+            }
+        }
+        if let Some(a) = anchor_abs.filter(|a| !anchors.contains(a) && anchors.len() < 4) {
+            anchors.push(a);
+        }
+        while reg.pinned_fds + reg.pending >= fd_cap {
+            let Some((old_key, old_seq)) = reg.order.pop_front() else { break };
+            let mut drop_unpinned = false;
+            if let Some(e) = reg.entries.get_mut(&old_key) {
+                if e.order_seq == old_seq {
+                    if let Some(fd) = e.pinned_ro_fd.take() {
+                        reg.pinned_fds = reg.pinned_fds.saturating_sub(1);
+                        evicted_fds.push(fd);
+                        #[cfg(target_os = "linux")]
+                        { drop_unpinned = e.file_handle.is_none() || e.anchors.is_empty(); }
+                        #[cfg(not(target_os = "linux"))]
+                        { drop_unpinned = true; }
+                    }
                 }
             }
+            if drop_unpinned { reg.entries.remove(&old_key); }
         }
         let seq = reg.next_seq;
         reg.next_seq = reg.next_seq.wrapping_add(1);
-        reg.order.push_back((key, seq));
-        reg.entries.insert(
-            key,
-            ExclusivelyCreatedCasEntry {
-                pinned_ro_fd,
-                mtime: (meta.mtime(), meta.mtime_nsec()),
-                size: meta.len(),
-                expected_hash: expected_hash.to_string(),
-                order_seq: seq,
-            },
-        );
+        let pinned_ro_fd = if reg.pinned_fds + reg.pending < fd_cap {
+            reg.pinned_fds += 1;
+            reg.order.push_back((key, seq));
+            if reg.order.len() > reg.pinned_fds.saturating_mul(2).max(64) {
+                let entries_ref = &reg.entries;
+                reg.order.retain(|(k, s)| *k == key || entries_ref.get(k).is_some_and(|e| e.pinned_ro_fd.is_some() && e.order_seq == *s));
+            }
+            Some(pinned_ro_fd)
+        } else {
+            evicted_fds.push(pinned_ro_fd);
+            None
+        };
+        reg.entries.insert(key, ExclusivelyCreatedCasEntry {
+            pinned_ro_fd, mtime: (meta.mtime(), meta.mtime_nsec()), size: meta.len(),
+            expected_hash: expected_hash.to_string(), order_seq: seq, anchors,
+            #[cfg(target_os = "linux")]
+            file_handle,
+        });
     }
     drop(evicted_fds);
     key
+}
+
+#[cfg(unix)]
+fn update_sealed_cas_anchor(key: ExclusivelyCreatedCasKey, remove: Option<&Path>, dest: &Path) {
+    let rem_abs = remove.map(absolutize_anchor_path);
+    let dest_abs = absolutize_anchor_path(dest);
+    let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.entries.get_mut(&key) {
+        if let Some(ref r) = rem_abs {
+            entry.anchors.retain(|p| p != r);
+        }
+        if !entry.anchors.contains(&dest_abs) && entry.anchors.len() < 4 {
+            entry.anchors.push(dest_abs);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -6792,7 +6942,11 @@ pub(crate) fn unseal_cas_inode(dev: u64, ino: u64) {
         let mut reg = exclusively_created_cas_registry()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        reg.entries.remove(&(dev, ino))
+        let entry = reg.entries.remove(&(dev, ino));
+        if entry.as_ref().is_some_and(|e| e.pinned_ro_fd.is_some()) {
+            reg.pinned_fds = reg.pinned_fds.saturating_sub(1);
+        }
+        entry
     };
     drop(removed);
 }
@@ -6820,34 +6974,71 @@ pub(crate) fn is_exclusively_created_immutable_cas_inode(
     }
     let key = (meta.dev(), meta.ino());
     let mut stale_fd: Option<File> = None;
-    let matched = {
-        let mut reg = exclusively_created_cas_registry()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "linux")]
+    let mut unpinned_probe = None;
+    let fast = {
+        let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = reg.entries.get(&key) {
-            match entry.pinned_ro_fd.metadata() {
-                Ok(pin_meta)
-                    if pin_meta.is_file()
-                        && (pin_meta.permissions().mode() & 0o222) == 0
-                        && (pin_meta.dev(), pin_meta.ino()) == key
-                        && (pin_meta.mtime(), pin_meta.mtime_nsec()) == entry.mtime
-                        && pin_meta.len() == entry.size
-                        && (meta.mtime(), meta.mtime_nsec()) == entry.mtime
-                        && meta.len() == entry.size =>
+            if let Some(ref pin_fd) = entry.pinned_ro_fd {
+                match pin_fd.metadata() {
+                    Ok(pin_meta)
+                        if pin_meta.is_file()
+                            && (pin_meta.permissions().mode() & 0o222) == 0
+                            && (pin_meta.dev(), pin_meta.ino()) == key
+                            && (pin_meta.mtime(), pin_meta.mtime_nsec()) == entry.mtime
+                            && pin_meta.len() == entry.size
+                            && (meta.mtime(), meta.mtime_nsec()) == entry.mtime
+                            && meta.len() == entry.size =>
+                    {
+                        Some(entry.expected_hash == expected_hash)
+                    }
+                    _ => {
+                        stale_fd = reg.entries.remove(&key).and_then(|mut e| {
+                            reg.pinned_fds = reg.pinned_fds.saturating_sub(1);
+                            e.pinned_ro_fd.take()
+                        });
+                        Some(false)
+                    }
+                }
+            } else {
+                #[cfg(target_os = "linux")]
                 {
-                    entry.expected_hash == expected_hash
+                    unpinned_probe = Some((entry.order_seq, entry.mtime, entry.size, entry.expected_hash == expected_hash, entry.file_handle, entry.anchors.clone()));
+                    None
                 }
-                _ => {
-                    stale_fd = reg.entries.remove(&key).map(|e| e.pinned_ro_fd);
-                    false
-                }
+                #[cfg(not(target_os = "linux"))]
+                { let _ = reg.entries.remove(&key); Some(false) }
             }
         } else {
-            false
+            Some(false)
         }
     };
     drop(stale_fd);
-    matched
+    if let Some(matched) = fast {
+        return matched;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((seq, mtime, size, hash_ok, maybe_handle, anchors)) = unpinned_probe {
+        let anchor_alive = maybe_handle.is_some_and(|expected_handle| {
+            anchors.iter().rev().any(|anchor| {
+                open_regular_nofollow(anchor).is_ok_and(|(af, am)| {
+                    (am.dev(), am.ino()) == key
+                        && (am.permissions().mode() & 0o222) == 0
+                        && (am.mtime(), am.mtime_nsec()) == mtime
+                        && am.len() == size
+                        && linux_file_handle(&af) == Some(expected_handle)
+                })
+            })
+        });
+        if anchor_alive {
+            return (meta.mtime(), meta.mtime_nsec()) == mtime && meta.len() == size && hash_ok;
+        }
+        let mut reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if reg.entries.get(&key).is_some_and(|e| e.order_seq == seq && e.pinned_ro_fd.is_none()) {
+            reg.entries.remove(&key);
+        }
+    }
+    false
 }
 fn reserve_unique_staging_path(dir: &Path, stem: &str) -> std::io::Result<PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -6971,6 +7162,7 @@ pub(crate) fn publish_verified_durable_blob(
                 let ino = meta.ino() as i64;
                 drop(f);
                 rename_cas_output(&staged_link, dest)?;
+                update_sealed_cas_anchor((meta.dev(), meta.ino()), None, dest);
                 sync_published(dest, created)?;
                 Ok(ino)
             })();
@@ -7735,6 +7927,8 @@ fn install_blob_in_dir_checked(
                     .with_context(|| format!("CAS blob digest mismatch while installing into {}", dst.display()))?;
                 if !is_exclusively_created_immutable_cas_inode(&meta, &digest) { return Ok(false); }
                 publish(&file, &link, &digest)?;
+                #[cfg(unix)]
+                update_sealed_cas_anchor((meta.dev(), meta.ino()), None, dst);
                 Ok(true)
             };
             let linked = attempt();
@@ -7777,6 +7971,13 @@ fn install_blob_in_dir_checked(
                 sealed_key = Some(seal_exclusively_created_cas_inode(&dst_file, &hint, 0o444, &effective_hash)?);
             }
             publish(&dst_file, &tmp_name, &effective_hash)?;
+            #[cfg(unix)]
+            if let Some(sk) = sealed_key {
+                let hint = dst.with_file_name(&name).join(tmp_name.to_string_lossy().as_ref());
+                if open_regular_at_nofollow(parent, leaf_c).is_ok_and(|(_, dm)| (dm.dev(), dm.ino()) == sk) {
+                    update_sealed_cas_anchor(sk, Some(&hint), dst);
+                }
+            }
             Ok(mode)
         })();
         ignore_missing(unlinkat_in_dir(&stage, &tmp_name))?;
@@ -10659,7 +10860,11 @@ mod tests {
                         .entries
                         .get(&(ensured_meta.dev(), ensured_meta.ino()))
                         .expect("pinned registry entry must exist for published CAS blob");
-                    let pin_m = entry.pinned_ro_fd.metadata()?;
+                    let pin_fd = entry
+                        .pinned_ro_fd
+                        .as_ref()
+                        .expect("fresh entry must retain open read-only fd");
+                    let pin_m = pin_fd.metadata()?;
                     assert_eq!(
                         (pin_m.dev(), pin_m.ino()),
                         (ensured_meta.dev(), ensured_meta.ino())
@@ -10667,8 +10872,7 @@ mod tests {
                     #[cfg(target_os = "linux")]
                     {
                         use std::os::unix::io::AsRawFd;
-                        let fl =
-                            unsafe { libc::fcntl(entry.pinned_ro_fd.as_raw_fd(), libc::F_GETFL) };
+                        let fl = unsafe { libc::fcntl(pin_fd.as_raw_fd(), libc::F_GETFL) };
                         assert_eq!(fl & libc::O_ACCMODE, libc::O_RDONLY);
                     }
                 }
@@ -10839,47 +11043,32 @@ mod tests {
                 assert_eq!(fs::read(&rec_pkg_dst)?, orig_b);
                 assert_eq!(fs::read(&rec_reuse_dst)?, orig_b);
 
-                // Verify bounded FIFO eviction drops only oldest entries rather than wiping the map:
+                // Verify FD pin window stays bounded at `cap` while tracking all entries losslessly:
                 use std::os::unix::fs::OpenOptionsExt;
                 let cap = exclusively_created_cas_registry_max_entries();
                 let evict_dir = dir.join("evict_cap_probe");
                 fs::create_dir_all(&evict_dir)?;
                 let mut evict_keys = Vec::with_capacity(cap + 4);
-                let mut newest_meta: Option<fs::Metadata> = None;
+                let (mut oldest_meta, mut newest_meta) = (None, None);
                 for idx in 0..(cap + 4) {
                     let p = evict_dir.join(format!("ev_{idx}.bin"));
-                    let mut ef = OpenOptions::new()
-                        .create_new(true)
-                        .read(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(&p)?;
+                    let mut ef = OpenOptions::new().create_new(true).read(true).write(true).mode(0o600).open(&p)?;
                     ef.write_all(&orig_b)?;
-                    let k = seal_exclusively_created_cas_inode(&ef, &p, 0o444, &orig_hash)?;
-                    evict_keys.push(k);
-                    if idx == cap + 3 {
-                        newest_meta = Some(ef.metadata()?);
-                    }
+                    evict_keys.push(seal_exclusively_created_cas_inode(&ef, &p, 0o444, &orig_hash)?);
+                    if idx == 0 { oldest_meta = Some(ef.metadata()?); }
+                    if idx == cap + 3 { newest_meta = Some(ef.metadata()?); }
                 }
-                let reg_len = exclusively_created_cas_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entries
-                    .len();
-                assert_eq!(
-                    reg_len, cap,
-                    "registry must evict oldest entries at cap without clearing recent entries"
-                );
-                assert!(
-                    is_exclusively_created_immutable_cas_inode(
-                        newest_meta.as_ref().unwrap(),
-                        &orig_hash
-                    ),
-                    "newest sealed inode must remain registered after bounded eviction"
-                );
-                for (d, i) in evict_keys {
-                    unseal_cas_inode(d, i);
+                let (pinned_fds, all_present) = {
+                    let reg = exclusively_created_cas_registry().lock().unwrap_or_else(|e| e.into_inner());
+                    (reg.pinned_fds, evict_keys.iter().all(|k| reg.entries.contains_key(k)))
+                };
+                assert!(pinned_fds <= cap, "open pinned FDs must remain bounded by cap");
+                #[cfg(target_os = "linux")]
+                {
+                    assert!(all_present && is_exclusively_created_immutable_cas_inode(oldest_meta.as_ref().unwrap(), &orig_hash));
                 }
+                assert!(is_exclusively_created_immutable_cas_inode(newest_meta.as_ref().unwrap(), &orig_hash));
+                for (d, i) in evict_keys { unseal_cas_inode(d, i); }
             }
         }
 
@@ -12165,27 +12354,37 @@ mod sealpolicy {
     fn saturation_control() -> Result<()> {
         let s = store("saturated")?;
         let cap = exclusively_created_cas_registry_max_entries();
+        let mut cold = Vec::with_capacity(cap);
         for n in 0..cap {
             let bytes = format!("cold-{n}");
             let hash = blake3::hash(bytes.as_bytes()).to_hex().to_string();
-            ensure_blob_file(&s.root, &s.blob_path(&hash), &hash, bytes.as_bytes(), true)?;
+            let (ino, _) =
+                ensure_blob_file(&s.root, &s.blob_path(&hash), &hash, bytes.as_bytes(), true)?;
+            cold.push((hash, bytes, ino as u64));
         }
         let e = entry();
         let _gc = acquire_cas_publication_guard(&s.root)?;
         let mut batch = PreparedNativeBatch::default();
         batch.prepare(&s, &e, DATA)?;
-        let NativeSource::Staged(stage) = &batch.entries[0].1 else { panic!("expected spill") };
+        let NativeSource::Staged(stage) = &batch.entries[0].1 else { panic!("expected stage") };
         assert!(stage.pin.is_none());
-        let spill = stage.path.metadata()?.ino();
+        let staged_ino = stage.path.metadata()?.ino();
         let guard = s.native_ingest_guard()?;
         let mut rows = Vec::new();
         batch.publish(&s, &guard, &mut rows)?;
         let dest = s.blob_path(&e.blob_hash);
         assert_eq!(fs::read(&dest)?, DATA);
-        assert_ne!(dest.metadata()?.ino(), spill);
+        assert_eq!(dest.metadata()?.ino(), staged_ino);
+        assert!(is_exclusively_created_immutable_cas_inode(&dest.metadata()?, &e.blob_hash));
+        for (hash, bytes, ino) in &cold {
+            let p = s.blob_path(hash);
+            assert!(is_exclusively_created_immutable_cas_inode(&p.metadata()?, hash));
+            let (reused, _) = ensure_blob_file(&s.root, &p, hash, bytes.as_bytes(), false)?;
+            assert_eq!(reused as u64, *ino);
+        }
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].3, dest.metadata()?.ino() as i64);
-        println!("cap={cap}, saturation still requires a second inode");
+        assert_eq!(rows[0].3, staged_ino as i64);
+        println!("cap={cap}, saturation preserved single inode={staged_ino} lossless={}", cap + 1);
         Ok(())
     }
 
@@ -12536,6 +12735,197 @@ mod sealpolicy {
             recovered
         );
         println!("rollback ledger={old} disk={replaced} foreign_keys={fk} synchronous={sync} recovered={recovered}");
+        Ok(())
+    }
+
+    #[test]
+    fn batch_saturation_lossless_and_rollback() -> Result<()> {
+        let cap = exclusively_created_cas_registry_max_entries();
+        for n in [96usize, 160usize] {
+            let mut s = store(&format!("sat{n}"))?;
+            s.conn.execute_batch("PRAGMA synchronous = FULL;")?;
+            let specs: Vec<(BlobEntry, Vec<u8>)> = (0..n).map(|i| {
+                if i == 0 { return (entry(), DATA.to_vec()); }
+                let b = format!("sat-{n}-{i}").into_bytes();
+                let h = blake3::hash(&b).to_hex().to_string();
+                (BlobEntry { blob_hash: h, size_bytes: b.len() as u64, kind: "ir_sig".into(), rel_path: format!("out_{i}.ir.sig") }, b)
+            }).collect();
+            let entries: Vec<BlobEntry> = specs.iter().map(|(e, _)| e.clone()).collect();
+            let _gc = acquire_cas_publication_guard(&s.root)?;
+
+            let mut bad = PreparedNativeBatch::default();
+            for (e, b) in &specs { bad.prepare(&s, e, b)?; }
+            assert!(exclusively_created_cas_registry().lock().unwrap().pinned_fds <= cap);
+            if let NativeSource::Staged(st) = &bad.entries[n - 1].1 { fs::remove_file(&st.path)?; }
+            let guard = s.native_ingest_guard()?;
+            let mut bad_rows = Vec::new();
+            assert!(bad.publish(&s, &guard, &mut bad_rows).is_err());
+            assert!(bad_rows.is_empty() && s.root.join("staging").read_dir()?.next().is_none());
+            assert_eq!(exclusively_created_cas_registry().lock().unwrap().pending, 0);
+            drop(guard);
+
+            let mut b1 = PreparedNativeBatch::default();
+            for (e, b) in &specs { b1.prepare(&s, e, b)?; }
+            let staged_inos: Vec<u64> = b1.entries.iter().map(|(_, src)| match src {
+                NativeSource::Staged(st) => Ok(st.path.metadata()?.ino()),
+                _ => anyhow::bail!("expected cold stage"),
+            }).collect::<Result<_>>()?;
+            let guard = s.native_ingest_guard()?;
+            let mut rows = Vec::new();
+            b1.publish(&s, &guard, &mut rows)?;
+            assert_eq!(rows.len(), n);
+            let dev = s.root.metadata()?.dev();
+            for (i, (e, _)) in specs.iter().enumerate() {
+                let m = s.blob_path(&e.blob_hash).metadata()?;
+                assert_eq!(m.ino(), staged_inos[i]);
+                assert!(is_exclusively_created_immutable_cas_inode(&m, &e.blob_hash));
+            }
+            let project = s.root.join("fixture");
+            fs::create_dir_all(&project)?;
+            for (e, b) in &specs { fs::write(project.join(&e.rel_path), b)?; }
+            s.conn.execute_batch("CREATE TEMP TRIGGER fail_sat BEFORE INSERT ON attestations BEGIN SELECT RAISE(ABORT,'sat rollback'); END;")?;
+            let err = s.publish_ingested_worktree_action(
+                None, "full", "test", "module_full", &project, "fixture", &rows, &entries,
+                0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)),
+            ).unwrap_err();
+            assert!(format!("{err:#}").contains("sat rollback") && s.conn.is_autocommit());
+            drop(guard);
+            assert_eq!(
+                (s.conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))?,
+                 s.conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?),
+                (1, 2)
+            );
+            open_dir_fd(&s.root, false)?.try_lock_shared()?;
+            s.conn.execute_batch("DROP TRIGGER fail_sat;")?;
+
+            let mut b2 = PreparedNativeBatch::default();
+            for (e, b) in &specs { b2.prepare(&s, e, b)?; }
+            let guard = s.native_ingest_guard()?;
+            let mut rows2 = Vec::new();
+            b2.publish(&s, &guard, &mut rows2)?;
+            s.publish_ingested_worktree_action(
+                None, "full", "test", "module_full", &project, "fixture", &rows2, &entries,
+                0, "trusted", 1, None, Some(("turbo-lean-ci-gate", "test", &[], None)),
+            )?;
+            drop(guard);
+            for (i, (e, b)) in specs.iter().enumerate() {
+                let p = s.blob_path(&e.blob_hash);
+                let ino = p.metadata()?.ino();
+                assert_ne!(ino, staged_inos[i]);
+                assert!(!exclusively_created_cas_registry().lock().unwrap().entries.contains_key(&(dev, staged_inos[i])));
+                assert!(is_exclusively_created_immutable_cas_inode(&p.metadata()?, &e.blob_hash));
+                assert_eq!(ensure_blob_file(&s.root, &p, &e.blob_hash, b, false)?.0 as u64, ino);
+                s.ensure_blob_uncompressed(&e.blob_hash)?;
+                assert_eq!(p.metadata()?.ino(), ino);
+            }
+            println!("satfull sat{n} count={n} single_stage=true lossless=true sync=2");
+
+            let mut us = store(&format!("unit{n}"))?;
+            us.conn.execute_batch("PRAGMA synchronous = FULL;")?;
+            let items: Vec<(String, Vec<u8>, String, String, u64)> = (0..n).map(|i| {
+                let (b, rel) = if i == 0 { (DATA.to_vec(), "out.ir.sig".into()) }
+                    else { (format!("unit-{n}-{i}").into_bytes(), format!("unit_{i}.ir.sig")) };
+                let h = blake3::hash(&b).to_hex().to_string();
+                let sz = b.len() as u64;
+                (h, b, "ir_sig".into(), rel, sz)
+            }).collect();
+            let mut lease = unit_lease(&mut us, "module_unit")?;
+            let _ugc = acquire_cas_publication_guard(&us.root)?;
+            let uguard = us.native_ingest_guard()?;
+            let staged = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+            let unit_inos: Vec<u64> = items.iter().map(|(h, _, _, _, _)| {
+                let m = us.blob_path(h).metadata()?;
+                assert!(is_exclusively_created_immutable_cas_inode(&m, h));
+                Ok(m.ino())
+            }).collect::<Result<_>>()?;
+            us.conn.execute_batch("CREATE TEMP TRIGGER fail_usat BEFORE INSERT ON action_outputs BEGIN SELECT RAISE(ABORT,'unit sat rollback'); END;")?;
+            let uerr = us.publish_action(&lease, &staged, 0, 0, 0, "trusted").unwrap_err();
+            assert!(format!("{uerr:#}").contains("unit sat rollback") && us.conn.is_autocommit());
+            assert_eq!(
+                (us.conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))?,
+                 us.conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?),
+                (1, 2)
+            );
+            us.conn.execute_batch("DROP TRIGGER fail_usat;")?;
+            let staged2 = us.stage_blob_batch(&items, "trusted", 1, Some((&uguard, &mut lease)))?;
+            us.publish_action(&lease, &staged2, 0, 0, 0, "trusted")?;
+            let probe = us.root.join("pkg_probe/.lake/packages/dep/.lake/build/lib/lean/Dep");
+            fs::create_dir_all(&probe)?;
+            for (i, (h, _, _, _, sz)) in items.iter().enumerate() {
+                let p = us.blob_path(h);
+                assert_eq!(p.metadata()?.ino(), unit_inos[i]);
+                let dst = probe.join(format!("M_{i}.olean"));
+                assert_eq!(install_verified_blob_to_path(&p, &dst, h, *sz)?, "hardlink");
+                assert_eq!(dst.metadata()?.ino(), unit_inos[i]);
+            }
+            fs::remove_dir_all(us.root.join("pkg_probe"))?;
+            println!("satunit unit{n} count={n} preserved_inos=true hardlinked={n} sync=2");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_write_pragma_preservation() -> Result<()> {
+        let mut s = store("bulkpragma")?;
+        let e = entry();
+        let check_pragmas = |conn: &Connection, exp_sync: i64| -> Result<()> {
+            assert!(conn.is_autocommit());
+            let fk: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            let sync: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
+            assert_eq!((fk, sync), (1, exp_sync));
+            let fk_err = conn.execute("INSERT INTO attestations VALUES ('missing_act','c','v','[]',NULL,0)", []).unwrap_err();
+            assert!(format!("{fk_err:#}").contains("FOREIGN KEY constraint failed"));
+            Ok(())
+        };
+        let mk_act = |key: String| ActionRecord {
+            action_key: key, toolchain_githash: "test".into(), kind: "olean".into(),
+            status: "completed".into(), fencing_token: 1, output_manifest_hash: "m".into(),
+            duration_ms: 1, peak_pss_bytes: 0, heartbeats: 0, trust_domain: "trusted".into(),
+            outputs: vec![e.clone()],
+        };
+        for target_sync in [1i64, 2i64] {
+            for mode in ["ABORT", "ROLLBACK"] {
+                s.conn.execute_batch(&format!(
+                    "PRAGMA foreign_keys = OFF; PRAGMA synchronous = {target_sync};
+                     CREATE TEMP TRIGGER fail_bulk BEFORE INSERT ON action_outputs
+                     BEGIN SELECT RAISE({mode},'bulk {mode}'); END;"
+                ))?;
+                let thm = [(format!("thm_fail_{target_sync}_{mode}"), "d".into(), DATA.to_vec(), 1)];
+                assert!(s.batch_publish_theorem_shards("test", "trusted", &thm).is_err());
+                check_pragmas(&s.conn, target_sync)?;
+
+                let SingleflightOutcome::Leader(lease) = s.acquire_singleflight(
+                    &format!("act_fail_{target_sync}_{mode}"), "test", "olean", "trusted",
+                )? else { anyhow::bail!("unexpected hit") };
+                assert!(s.publish_action_with_blob(&lease, DATA, &e.kind, &e.rel_path, 1, "trusted").is_err());
+                check_pragmas(&s.conn, target_sync)?;
+
+                let ino = s.blob_path(&e.blob_hash).metadata()?.ino() as i64;
+                assert!(batch_import_pack_metadata_with_domain(
+                    &s.conn, &[(e.blob_hash.clone(), e.kind.clone(), e.size_bytes as i64, ino)],
+                    &[mk_act(format!("pack_fail_{target_sync}_{mode}"))], "trusted",
+                ).is_err());
+                check_pragmas(&s.conn, target_sync)?;
+                s.conn.execute_batch("DROP TRIGGER fail_bulk;")?;
+            }
+        }
+        s.conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL;")?;
+        let SingleflightOutcome::Leader(lease_ok) =
+            s.acquire_singleflight("act_bulk_ok", "test", "olean", "trusted")?
+        else { anyhow::bail!("unexpected hit") };
+        s.publish_action_with_blob(&lease_ok, DATA, &e.kind, &e.rel_path, 1, "trusted")?;
+        check_pragmas(&s.conn, 2)?;
+        s.batch_publish_theorem_shards("test", "trusted", &[("thm_bulk_ok".into(), "decl_ok".into(), DATA.to_vec(), 1)])?;
+        check_pragmas(&s.conn, 2)?;
+        let ino = s.blob_path(&e.blob_hash).metadata()?.ino() as i64;
+        assert_eq!(batch_import_pack_metadata_with_domain(
+            &s.conn, &[(e.blob_hash.clone(), e.kind.clone(), e.size_bytes as i64, ino)],
+            &[mk_act("pack_bulk_ok".into())], "trusted",
+        )?, (1, 1));
+        check_pragmas(&s.conn, 2)?;
+        s.sync_sqlite_durable()?;
+        check_pragmas(&s.conn, 2)?;
+        println!("bulkpragma paths=3 modes=ABORT,ROLLBACK sync_preserved=1,2 final_ino={ino}");
         Ok(())
     }
 }
