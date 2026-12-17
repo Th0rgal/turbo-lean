@@ -105,6 +105,51 @@ mod output_ownership {
         Ok(())
     }) }
 
+    /// #819 / R-04: a dependency whose recipe bodies (`def`, `target`) the static reader cannot
+    /// follow (verity's `evmyul`, Mathlib's `proofwidgets`) keeps its confined build root owned. An
+    /// unread statement in its `package` block, an unknown field, a column-0 `;` or an escaping
+    /// `buildDir` still refuse it, and so does an unknown TOML field (`dep-unknown` above).
+    #[test]
+    fn dependency_recipe_bodies_keep_confined_build_root_owned_819() -> Result<()> { fixture(|tmp, store| {
+        let lib = "srcDir = \"src\"\n[[lean_lib]]\nname = \"App\"\n";
+        let dep = "[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n";
+        let manifest = r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#;
+        let recipe = "import Lake\nopen Lake DSL\npackage dep where\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n\
+            def clone (pkg : Package) : IO Unit := do\n  if true then dbg_trace \"x\"; pure ()\n  pure ()\n\
+            target ffi.o pkg : FilePath := do\n  pure (Job.pure (pkg.buildDir / \"ffi.o\"))\nlean_lib Dep\n";
+        for (case, dep_cfg, ok) in [
+            ("recipe", recipe.to_string(), true),
+            ("pkg-block", recipe.replace("  moreLeanArgs", "  if true then ()\n  moreLeanArgs"), false),
+            ("future-field", recipe.replace("  moreLeanArgs", "  futureDir := \"x\"\n  moreLeanArgs"), false),
+            ("semi-top", format!("{recipe}def a : Nat := Id.run do let x := 1; pure x\n"), false),
+            ("escape", recipe.replace("  moreLeanArgs", "  buildDir := \"../..\"\n  moreLeanArgs"), false),
+        ] {
+            let root = project(tmp, &format!("dep-{case}"), &format!("{lib}{dep}"), &[("vendor/dep/lakefile.lean", &dep_cfg), ("vendor/dep/Dep.lean", "def d := 1"), ("lake-manifest.json", manifest)])?;
+            put(&root.join("src/App.lean"), "def x := 1")?;
+            let cfg = snapshot(&root);
+            if case == "recipe" {
+                let dep = cfg.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?.dep_pkgs.first().context("dep")?;
+                assert!(!dep.output_ownership_known && dep.output_dirs_known && dep.unsupported.is_some(), "{dep:?}");
+            }
+            let outcome = cfg.and_then(|cfg| {
+                validate_output_layout(&cfg, &["App".into()])?;
+                validate_module_outputs(&cfg, &build_module_dag(&cfg, &["App".into()])?)?;
+                stage_lake_build_outputs(store, &root, Some(&cfg), None, Some(&[]), true, None)
+            });
+            assert_eq!(outcome.is_ok(), ok, "{case}: {outcome:?}");
+        }
+        // Lake accepts manifest entries it has not cloned: inside a package container they own nothing.
+        let two = |dir: &str| format!(r#"{{"version":7,"packagesDir":".lake/packages","packages":[{{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}},{{"type":"path","name":"ghost","dir":"{dir}","inherited":false,"scope":""}}]}}"#);
+        for (case, dir, ok) in [("ghost-container", ".lake/packages/ghost", true), ("ghost-tree", "vendor/ghost", false)] {
+            let root = project(tmp, case, &format!("{lib}{dep}"), &[("vendor/dep/lakefile.toml", "name = \"dep\""), ("lake-manifest.json", &two(dir))])?;
+            put(&root.join("src/App.lean"), "def x := 1")?;
+            let outcome = snapshot(&root).and_then(|cfg| validate_output_layout(&cfg, &["App".into()]));
+            assert_eq!(outcome.is_ok(), ok, "{case}: {outcome:?}");
+            if !ok { assert!(refused(outcome), "{case}"); }
+        }
+        Ok(())
+    }) }
+
     /// `cf34e260` F1.1 (custom buildDir walk), F1.3 (Lakeless lexical binaries), F1.2 (clean
     /// checkout with `.`-facets restores planned module outputs), and normalized `./` spellings.
     #[test]

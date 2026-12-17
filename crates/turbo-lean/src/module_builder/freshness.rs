@@ -10163,6 +10163,7 @@ mod tests {
             config_digest: "cfg_digest_test".to_string(),
             pre_recipe_config_digest: "cfg_digest_test".to_string(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,

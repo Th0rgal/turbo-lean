@@ -242,6 +242,12 @@ pub struct PackageConfig {
     pub(crate) pre_recipe_config_digest: String,
     #[serde(skip)]
     pub(crate) output_ownership_known: bool,
+    /// The package's output directories (`buildDir`, `leanLibDir`, `nativeLibDir`, `binDir`,
+    /// `irDir`) were read like Lake reads them, even if a recipe body (`def`, `target`,
+    /// `extern_lib`, `script`, ...) was not: such a body cannot set a package field. Implied by
+    /// `output_ownership_known`; it lets a dependency's confined build root be owned (#819).
+    #[serde(skip)]
+    pub(crate) output_dirs_known: bool,
     /// Why turbo-lean cannot build this dependency's modules like Lake (a compile-affecting
     /// setting it does not mirror). A root package fails to parse instead; a dependency can
     /// still be used through Lake's own fresh build outputs.
@@ -3527,6 +3533,7 @@ pub(super) fn parse_lakefile_toml_inner(
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
         output_ownership_known: true,
+        output_dirs_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -4234,6 +4241,7 @@ pub(super) fn parse_lakefile_toml_inner(
         && pkg.exes.iter().all(|e| !e.name.is_empty())
         && pkg.extern_libs.iter().all(|x| !x.name.is_empty());
     pkg.output_ownership_known &= named_package && all_targets_named && hash_inputs_from_disk;
+    pkg.output_dirs_known = pkg.output_ownership_known;
     check_empty_roots(&pkg, &empty_roots)?;
     finalize_package_config(
         &mut pkg,
@@ -5890,6 +5898,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         default_targets: Vec::new(), libs: Vec::new(), exes: Vec::new(), extern_libs: Vec::new(), custom_targets: Vec::new(), inputs: Vec::new(),
         config_digest: String::new(), pre_recipe_config_digest: String::new(),
         output_ownership_known: pkg_unsupported.is_none() && !tokens_per_line.iter().any(|l| l.contains(&";")),
+        output_dirs_known: false,
         unsupported: pkg_unsupported, native_unsupported: None, link_unsupported: None,
     };
     let check_embedded_cmd = |raw_l: &str, l_idx: usize, dsl: bool, pkg: &mut PackageConfig| -> Result<()> {
@@ -5937,18 +5946,29 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
             }
         }
     };
+    // Each line's clearing of `output_ownership_known` is observed on its own: inside the body of a
+    // recipe command (which cannot set a package field) it keeps the output directories known.
+    // A `;` anywhere clears ownership up front; for the directories it counts per line (below).
+    let (mut ownership_known, mut dirs_known, mut recipe_ctx) = (pkg.output_ownership_known, pkg.unsupported.is_none(), false);
+    pkg.output_ownership_known = true;
+    let mut observe = |pkg: &mut PackageConfig, recipe: bool| {
+        if !std::mem::replace(&mut pkg.output_ownership_known, true) { ownership_known = false; dirs_known &= recipe; }
+    };
     let mut i = 0usize;
     while i < lines.len() {
         let line_no = i + 1;
         let raw_line = lines[i];
         let (mut trimmed, indent) = (raw_line.trim(), raw_line.len() - raw_line.trim_start().len());
         i += 1;
+        observe(&mut pkg, recipe_ctx);
         if !trimmed.is_empty() && indent == 0 {
             let has_semi = tokens_per_line.get(line_no - 1).is_some_and(|l| l.contains(&";"));
             if !has_semi { if let DeclBlock::Custom(ref mut body) = current_block { if body.advance_col0_continuation(trimmed) { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; continue; } } }
             if matches!(&current_block, DeclBlock::Require(r) if !r.is_complete()) || matches!(&current_block, DeclBlock::Custom(b) if !b.is_complete()) {
                 reject_pkg_decl(&mut pkg, is_root_pkg, format!("Incomplete Lake declaration in {} before line {line_no}", lean_path.display()))?;
             }
+            observe(&mut pkg, recipe_ctx && matches!(current_block, DeclBlock::Custom(_) | DeclBlock::Unknown));
+            recipe_ctx = !has_semi && is_lake_recipe_header(trimmed);
             let is_braced = matches!(current_block, DeclBlock::Package { braced: true } | DeclBlock::LeanLib { braced: true, .. } | DeclBlock::LeanExe { braced: true, .. });
             if is_braced && trimmed == "}" { check_embedded_cmd(raw_line, line_no - 1, scope.dsl_open(), &mut pkg)?; current_block = DeclBlock::None; block_keys.clear(); continue; }
             anyhow::ensure!(!is_braced, "Unclosed braced Lake declaration before `{trimmed}` in {} at line {line_no}: fail-closed static Lake config gate", lean_path.display());
@@ -6224,10 +6244,12 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
     if in_attr_prefix || scope.in_pending || pending_default_target || matches!(&current_block, DeclBlock::Require(r) if !r.is_complete()) || matches!(&current_block, DeclBlock::Custom(b) if !b.is_complete()) {
         reject_pkg_decl(&mut pkg, is_root_pkg, format!("Incomplete Lake declaration in {}", lean_path.display()))?;
     }
+    observe(&mut pkg, recipe_ctx);
     let valid_id = |s: &str| !s.is_empty() && s != "where";
     let all_targets_named = pkg.libs.iter().all(|l| valid_id(&l.name)) && pkg.exes.iter().all(|e| valid_id(&e.name))
         && pkg.inputs.iter().all(|i| valid_id(&i.name)) && pkg.extern_libs.iter().all(|x| valid_id(&x.name)) && pkg.custom_targets.iter().all(|t| valid_id(t));
-    pkg.output_ownership_known &= package_count == 1 && named_package && all_targets_named && hash_inputs_from_disk;
+    let config_complete = package_count == 1 && named_package && all_targets_named && hash_inputs_from_disk;
+    (pkg.output_ownership_known, pkg.output_dirs_known) = (ownership_known && config_complete, dirs_known && config_complete);
     check_empty_roots(&pkg, &empty_roots)?;
     if let Some(inp) = pkg.inputs.iter().find(|i| lean_option_bindings.value_decls.contains(&i.name)) {
         if is_root_pkg { let _ = c_abi::verify_static_lake_config(true, true, false, false); }
@@ -6532,6 +6554,14 @@ const LEAN_BIN_OPS: [&str; 68] = [
 const LEAN_1C_OPS: [char; 13] = ['+', '-', '*', '/', '%', '<', '>', '=', '$', '^', ':', '\\', '~'];
 pub(super) fn is_lean_1c_op(c: char) -> bool {
     LEAN_1C_OPS.contains(&c) || matches!(c, '∘' | '▸' | '∈' | '∉' | '⊆' | '⊇' | '⊂' | '⊃' | '∩' | '∪' | '≈' | '≋' | '≍' | '≼' | '∣' | '⊕' | '•' | '⊑' | '⇨' | '⊓' | '⊔')
+}
+/// A column-0 command whose body is code Lake runs, never a package field: `def`/`abbrev` helpers
+/// (with modifiers), custom `target`s, `extern_lib`s, `script`s and `post_update` hooks.
+pub(super) fn is_lake_recipe_header(line: &str) -> bool {
+    let mut h = line;
+    while let Some((r, _, _)) = strip_lake_target_attr_block(h) { h = r.trim_start(); }
+    let kw = h.split_whitespace().find(|w| !matches!(*w, "private" | "protected" | "noncomputable" | "partial" | "unsafe" | "nonrec"));
+    matches!(kw, Some("def" | "abbrev" | "target" | "extern_lib" | "script" | "lean_script" | "post_update"))
 }
 pub(super) fn is_lake_dsl_scoped_cmd(t: &str) -> bool {
     matches!(t, "package" | "post_update" | "require" | "module_facet" | "package_facet" | "library_facet" | "target" | "lean_lib" | "lean_exe" | "input_file" | "input_dir" | "extern_lib" | "script" | "lean_script")
@@ -7992,7 +8022,7 @@ pub(super) fn finalize_package_config(
     // closed at parse time; this is the dependency half of the same gate, routed through the slot
     // `build_module_dag` already checks before it publishes a Lake trace for any module.
     if let Some(why) = pkg.inputs.iter().find_map(|i| i.unsupported.clone()) {
-        pkg.output_ownership_known = false;
+        (pkg.output_ownership_known, pkg.output_dirs_known) = (false, false);
         pkg.unsupported.get_or_insert(why);
     }
     let pkg_root = pkg.pkg_root.clone();
@@ -14202,6 +14232,7 @@ mod tests {
             config_digest: String::new(),
             pre_recipe_config_digest: String::new(),
             output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
