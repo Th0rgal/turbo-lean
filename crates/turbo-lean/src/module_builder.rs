@@ -23062,4 +23062,24 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// REPORT_799 finding 2 / #819: ProofWidgets' `def Lake.Package.runNpmCommand` body ends a
+    /// `proc { … } (quiet := true)` call the static reader cannot follow. That is recipe code, so as a
+    /// dependency the package keeps its output directories known (its confined build root is owned,
+    /// B1.1) while its libraries still go through Lake (`unsupported`).
+    #[test]
+    fn proofwidgets_quiet_recipe_keeps_dependency_output_dirs_known() -> Result<()> {
+        for rev in ["2f0f3520", "b73b2425"] {
+            let dir = make_temp_test_dir("proofwidgets_quiet");
+            fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/proofwidgets-{rev}-lakefile.lean")), dir.join("lakefile.lean"))?;
+            fs::create_dir_all(dir.join("widget/src"))?;
+            for f in ["package.json", "rollup.config.js", "tsconfig.json", "src/index.ts"] { fs::write(dir.join("widget").join(f), "{}")?; }
+            let p = parse_lakefile_lean(&dir, &dir.join("lakefile.lean"), false)?;
+            assert!(p.output_dirs_known && !p.output_ownership_known, "{rev}: {p:?}");
+            assert!(p.unsupported.as_deref().is_some_and(|u| u.contains("(quiet := true)")), "{rev}: {:?}", p.unsupported);
+            assert!(p.build_dir == Path::new(".lake/build") && p.libs.iter().any(|l| l.name == "ProofWidgets"), "{rev}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
 }
