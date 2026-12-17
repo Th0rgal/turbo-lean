@@ -10757,7 +10757,7 @@ mod tests {
     }
 
     fn make_test_lean_lib(name: &str, globs: Vec<GlobSpec>, needs: Vec<&str>) -> LeanLibConfig {
-        LeanLibConfig {
+        LeanLibConfig { src_dir_refused: false,
             name: name.to_string(),
             src_dir: None,
             roots: Vec::new(),
