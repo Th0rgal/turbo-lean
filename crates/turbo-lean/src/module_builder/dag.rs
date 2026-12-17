@@ -5073,6 +5073,19 @@ pub(super) const FORBIDDEN_IDENTS: [&str; 41] = [
     "register_linter_set", "register_simp_attr", "register_label_attr", "register_grind_attr", "register_sym_simp_attr",
     "register_sym_simp", "register_sym_dsimp", "register_tactic_tag", "register_try?_tactic", "register_error_explanation", "register_parser_alias",
 ];
+/// Where [`lakefile_lexical_guard`]'s scan sits inside a `` `@pkg/target `` package-qualified
+/// reference: `At` right after a backtick that a `@` follows, `Pkg` across the package name,
+/// `Target` across the target or module name after the `/`. A `:` (the facet separator) and any
+/// other character outside a reference reset to `None`, so a `«»` after a `:` is never admitted
+/// as a reference name.
+#[derive(Clone, Copy, PartialEq)]
+enum RefState {
+    None,
+    At,
+    Pkg,
+    Target,
+}
+
 pub(super) fn lakefile_lexical_guard(
     src: &str,
     is_root_pkg: bool,
@@ -5104,12 +5117,14 @@ pub(super) fn lakefile_lexical_guard(
     let mut multiline_strings: Vec<(usize, usize)> = Vec::new();
     // 0-based lines a multi-line string starts, ends or runs through.
     let mut multiline_lines: BTreeSet<usize> = BTreeSet::new();
-    // Inside a `` `@pkg/target `` reference read as code (never in a string or comment): set by a
-    // backtick followed by `@`, kept across its name components and `/`, `+`, `.`, `:`, cleared by
-    // anything else.
-    let mut in_reference = false;
-    // 0-based lines of each `«»` admitted only because it follows the `@`, `/` or `+` of such a
-    // reference; the caller checks that a `needs` array it read holds every one.
+    // Where the scan sits inside a `` `@pkg/target `` reference read as code (never in a string
+    // or comment): `At` right after the opening backtick, `Pkg` across the package name, `Target`
+    // across the target or module name after `/`, kept across name components and `+` / `.`,
+    // reset to `None` by a `:` (a facet never spells a `«»` name) and by anything else.
+    let mut ref_state = RefState::None;
+    // 0-based lines of each `«»` admitted only because the reference machine sits on a name
+    // component (after `@`, `/`, `+` or `.`); the caller checks that a `needs` array it read
+    // holds every one.
     let mut reference_lines: BTreeSet<usize> = BTreeSet::new();
     let mut docs: Vec<(char, usize, usize, usize)> = Vec::new();
     while let Some((i, c)) = chars.next() {
@@ -5131,7 +5146,7 @@ pub(super) fn lakefile_lexical_guard(
                 chars.next();
             }
             prev = None;
-            in_reference = false;
+            ref_state = RefState::None;
             continue;
         }
         if c == '/' && next == Some('-') {
@@ -5159,7 +5174,7 @@ pub(super) fn lakefile_lexical_guard(
             }
             if let Some(k) = doc_k { docs.push((k, i, s_ln, out.len())); }
             prev = None;
-            in_reference = false;
+            ref_state = RefState::None;
             continue;
         }
         if c == '"' {
@@ -5225,7 +5240,7 @@ pub(super) fn lakefile_lexical_guard(
             prev = Some('"');
             prev_non_ws = Some('"');
             needs_state = 0;
-            in_reference = false;
+            ref_state = RefState::None;
             continue;
         }
         // Words are consumed whole below, so a `'` or `r"`/`r#` seen here is never inside one.
@@ -5250,10 +5265,24 @@ pub(super) fn lakefile_lexical_guard(
                 return Err("attribute other than a Lake target attribute".into());
             }
         }
+        // A package-qualified target reference (`` `@pkg/«tool-name» ``) spells a name that is
+        // not a plain identifier in `«»` right after its `@`, `/`, `+` or a module-name `.`
+        // (never after `:`: the machine is `None` there, so a facet `«»` is refused below).
+        let in_target_reference = c == '«'
+            && matches!(ref_state, RefState::Pkg | RefState::Target)
+            && matches!(prev, Some('@' | '/' | '+' | '.'));
+        if in_target_reference {
+            // The caller matches these lines against the lines of the `needs` values it
+            // read. That is sound because a `needs` line holds that value and nothing else:
+            // the `needs` reader parses every byte after `:=` on each of its lines as one
+            // array, and a lakefile with a `needs` token fails closed in every role when it is
+            // not plain (a `;` outside a dependency's recipe body makes it so).
+            reference_lines.insert(line);
+        }
         if c == '«' {
             let p_out = &out[line_start..];
             if prev == Some('`') && p_out.ends_with("```") { return Err("invalid backtick name literal".into()); }
-            if prev == Some('.') {
+            if prev == Some('.') && !in_target_reference {
                 let bt_ok = p_out.rfind('`').is_some_and(|lb| {
                     let b0 = p_out[..lb].rfind(|ch| ch != '`').map_or(0, |p| p + p_out[p..].chars().next().unwrap().len_utf8());
                     scan_lean_name_lit(&src[line_start + b0..]).is_some_and(|n| line_start + b0 + n > i)
@@ -5273,17 +5302,6 @@ pub(super) fn lakefile_lexical_guard(
             }
             let in_name_literal = matches!(prev, Some('`' | '.'))
                 || (needs_depth > 0 && matches!(prev_non_ws, Some('[' | ',')));
-            // A package-qualified target reference (`` `@pkg/«tool-name» ``) spells a name that is
-            // not a plain identifier in `«»` right after its `@`, `/` or `+`.
-            let in_target_reference = in_reference && matches!(prev, Some('@' | '/' | '+'));
-            if in_target_reference {
-                // The caller matches these lines against the lines of the `needs` values it
-                // read. That is sound because a `needs` line holds that value and nothing else:
-                // the `needs` reader parses every byte after `:=` on each of its lines as one
-                // array, and a lakefile with a `needs` token fails closed in every role when it is
-                // not plain (a `;` outside a dependency's recipe body makes it so).
-                reference_lines.insert(line);
-            }
             if !in_name_literal
                 && !in_target_reference
                 && (!matches!(
@@ -5395,10 +5413,15 @@ pub(super) fn lakefile_lexical_guard(
             line_start = out.len();
             line += 1;
         }
-        in_reference = if c == '`' {
-            next == Some('@')
+        ref_state = if c == '`' {
+            if next == Some('@') { RefState::At } else { RefState::None }
         } else {
-            in_reference && matches!(c, '@' | '/' | '+' | '.' | ':')
+            match (ref_state, c) {
+                (RefState::At, '@') => RefState::Pkg,
+                (RefState::Pkg, '/') => RefState::Target,
+                (RefState::Target, '+' | '.') => RefState::Target,
+                _ => RefState::None,
+            }
         };
         prev = Some(c);
     }
@@ -6589,10 +6612,10 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, role:
     ) {
         anyhow::bail!("Unclosed braced Lake declaration in {}: fail-closed static Lake config gate", lean_path.display());
     }
-    // The lexical guard admits a `«»` after the `@`, `/` or `+` of a `` `@pkg/target `` reference
-    // only for the `needs` parser, which validates the whole reference; nothing reads one
-    // anywhere else (a helper's value, another field), so it fails closed there. The match is by
-    // line. It is sound because a `needs` line holds that value and nothing else: the reader
+    // The lexical guard admits a `«»` after the `@`, `/`, `+` or `.` of a `` `@pkg/target ``
+    // reference only for the `needs` parser, which validates the whole reference; nothing reads
+    // one anywhere else (a helper's value, another field), so it fails closed there. The match is
+    // by line. It is sound because a `needs` line holds that value and nothing else: the reader
     // parses every byte after `:=` on each line it adds as one array of names and keys, failing
     // closed on anything else, and a non-plain lakefile with a `needs` token (a `;` outside a
     // dependency's recipe body makes it non-plain) has already failed closed above, in every role.
