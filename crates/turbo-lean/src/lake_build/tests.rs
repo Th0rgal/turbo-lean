@@ -148,6 +148,40 @@ mod output_ownership {
         Ok(())
     }) }
 
+    /// B02-03: with a target whose `srcDir` the gate refused, a file that may be its module is
+    /// `Unknown` (kept for the conservative refresh), never silently unowned; a stray file stays out.
+    #[test]
+    fn fallback_ownership_is_three_valued_for_refused_src_dir_b0203() -> Result<()> { fixture(|tmp, _store| {
+        let config = "srcDir = \"src\"\ndefaultTargets = [\"Main\"]\n[[lean_lib]]\nname = \"Main\"\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"..\"\n";
+        let root = project(tmp, "b0203", config, &[("src/Main.lean", "import Main.A\n"), ("src/Main/A.lean", "def a := 1\n"),
+            ("Challenge.lean", "import Main.A\n"), ("Challenge/Part.lean", "def p := 1\n"), ("test/Stray.lean", "def t := 1\n")])?;
+        let cfg = snapshot(&root)?;
+        assert!(cfg.root_pkg.libs.iter().any(|l| l.name == "Challenge" && l.src_dir_refused), "{:?}", cfg.root_pkg.libs);
+        use super::freshness::{root_module_ownership as own, RootOwnership as O};
+        assert!(matches!(own(&cfg, &root.join("src/Main/A.lean")), O::Owned(m) if m == "Main.A"));
+        assert!(matches!(own(&cfg, &root.join("Challenge.lean")), O::Unknown(m) if m == "Challenge"));
+        assert!(matches!(own(&cfg, &root.join("Challenge/Part.lean")), O::Unknown(m) if m == "Challenge.Part"));
+        assert!(matches!(own(&cfg, &root.join("test/Stray.lean")), O::ProvenUnowned));
+        Ok(())
+    }) }
+
+    /// B02-04: only a refused `srcDir` defers a library; a missing root beside a present one keeps
+    /// the strict closure failing instead of silently dropping the present root's reverse edges.
+    #[test]
+    fn dependent_closure_keeps_mixed_present_missing_roots_strict_b0204() -> Result<()> { fixture(|tmp, _store| {
+        let config = "[[lean_lib]]\nname = \"Base\"\n[[lean_lib]]\nname = \"Consumers\"\nroots = [\"Present\", \"Missing\"]\n";
+        let root = project(tmp, "b0204", config, &[("Base.lean", "def b := 1\n"), ("Present.lean", "import Base\n")])?;
+        match super::freshness::compute_project_dependent_closure_inner(&root, &["Base.lean".to_string()], false, true) {
+            Err(_) => {}
+            Ok(c) => {
+                let mut all = c.dag_modules.clone().unwrap_or_default();
+                all.extend(c.standalone_modules.iter().map(|s| s.module_name.clone()));
+                assert!(all.contains(&"Present".to_string()), "Present imports the edit: {all:?}");
+            }
+        }
+        Ok(())
+    }) }
+
     /// H-B8 / #792 (riemann-hypothesis `[[lean_lib]] Challenge` with `srcDir = ".."`): the strict
     /// dependent closure `impact` uses no longer fails on the unresolvable library; its root file is
     /// tracked as a standalone module, so an edit below it still reaches it and nothing else breaks.

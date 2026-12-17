@@ -31004,7 +31004,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
     }
 
     fn v4_lib(name: &str, glob: &str, precompile: Option<bool>) -> crate::module_builder::LeanLibConfig {
-        crate::module_builder::LeanLibConfig {
+        crate::module_builder::LeanLibConfig { src_dir_refused: false,
             name: name.to_string(),
             src_dir: None,
             roots: vec![name.to_string()],
@@ -31040,7 +31040,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             // 1. An unimported `lean_exe` (Mathlib's `Cache`) with plugin args and an unimported
             //    `lean_lib` with `precompileModules = true` must NOT collapse dep_a's cone.
             let mut cfg = base_cfg.clone();
-            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig {
+            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig { src_dir_refused: false,
                 name: "cache".to_string(),
                 exe_name: None,
                 src_dir: None,

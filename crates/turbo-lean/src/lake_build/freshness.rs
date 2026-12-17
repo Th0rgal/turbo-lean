@@ -2474,12 +2474,13 @@ pub(super) fn compute_project_dependent_closure_inner(
         cfg.root_pkg
             .libs
             .iter()
-            // A library whose configured roots cannot be found where turbo-lean reads its
-            // `srcDir` (riemann-hypothesis' `Challenge`, `srcDir = ".."`, recorded unsupported) is
-            // not seeded: one unresolvable seed failed the whole DAG and `impact` fell back to
-            // invalidating the project (#792). Its files are discovered as standalone modules and
-            // their imports tracked like any other project file.
-            .filter(|l| crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l).is_ok())
+            // A library whose own `srcDir` the gate refused (riemann-hypothesis' `Challenge`,
+            // `srcDir = ".."`) is not seeded: its roots cannot be located, one unresolvable seed
+            // failed the whole DAG and `impact` fell back to invalidating the project (#792). Its
+            // files are discovered as standalone modules and their imports tracked. Any other
+            // expansion error (a missing root beside present ones, an unreadable glob directory)
+            // still fails the strict closure (B02-04), so no valid sibling root is dropped.
+            .filter(|l| !l.src_dir_refused)
             .filter(|l| {
                 let excluded = assurance.lib_names.contains(&l.name)
                     || crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l);
@@ -4006,6 +4007,38 @@ pub(super) fn owned_root_module(cfg: &crate::module_builder::ProjectConfig, file
     Some((file, m))
 }
 
+/// Whether Lake could build `file` as a root-package module (B02-03): `Owned` when a library or
+/// executable provably owns it; `Unknown` when a target whose own `srcDir` the gate refused
+/// (riemann-hypothesis' `Challenge`, `srcDir = ".."`) may own it, i.e. a path suffix of the file
+/// falls inside that target's root or glob names (its source directory cannot be located, so the
+/// name is read from that suffix); `ProvenUnowned` otherwise (a stray `test/*.lean`).
+pub(super) enum RootOwnership {
+    Owned(String),
+    Unknown(String),
+    ProvenUnowned,
+}
+
+pub(super) fn root_module_ownership(cfg: &crate::module_builder::ProjectConfig, file: &Path) -> RootOwnership {
+    if let Some((_, m)) = owned_root_module(cfg, file.to_path_buf()) {
+        return RootOwnership::Owned(m);
+    }
+    let pkg = &cfg.root_pkg;
+    let Ok(rel) = file.strip_prefix(&pkg.pkg_root) else { return RootOwnership::ProvenUnowned };
+    let comps: Vec<String> = rel.with_extension("").components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let names = |n: &str| crate::module_builder::module_name_to_rel_slash(n).split('/').map(str::to_string).collect::<Vec<_>>();
+    // Roots and globs both claim a name prefix here: a superset of `isLocalModule`, so never too few.
+    let refused: Vec<Vec<String>> = pkg.libs.iter().filter(|l| l.src_dir_refused)
+        .flat_map(|l| l.roots.iter().cloned().chain(std::iter::once(l.name.clone())).chain(l.globs.iter().map(|g| {
+            let (crate::module_builder::GlobSpec::One(n) | crate::module_builder::GlobSpec::Submodules(n) | crate::module_builder::GlobSpec::AndSubmodules(n)) = g;
+            n.clone()
+        })).collect::<Vec<_>>())
+        .chain(pkg.exes.iter().filter(|e| e.src_dir_refused).map(|e| e.root.clone()))
+        .map(|n| names(&n)).filter(|n| !n.is_empty()).collect();
+    (0..comps.len())
+        .find(|&i| refused.iter().any(|n| comps[i..].starts_with(n)))
+        .map_or(RootOwnership::ProvenUnowned, |i| RootOwnership::Unknown(crate::module_builder::rel_slash_to_module_name(&comps[i..].join("/"))))
+}
+
 pub(crate) fn validate_check_layout(project: &Path) -> Result<()> {
     // Ownership is declared by a package config; a bare manifest declares no outputs.
     if crate::module_builder::package_config_path(project, None)?.is_none() {
@@ -4668,7 +4701,12 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                                     .canon_paths
                                     .contains(&f.canonicalize().unwrap_or_else(|_| f.clone()))
                         })
-                        .filter_map(|f| owned_root_module(&cfg, f))
+                        // Owned and possibly-owned (`Unknown`, B02-03) files are re-checked; only a
+                        // file no target can own is left out.
+                        .filter_map(|f| match root_module_ownership(&cfg, &f) {
+                            RootOwnership::Owned(m) | RootOwnership::Unknown(m) => Some((f, m)),
+                            RootOwnership::ProvenUnowned => None,
+                        })
                         .unzip();
                 }
 
@@ -6563,7 +6601,7 @@ mod tests {
             precompile_modules: false,
             platform_independent: None,
             default_targets: Vec::new(),
-            libs: vec![crate::module_builder::LeanLibConfig {
+            libs: vec![crate::module_builder::LeanLibConfig { src_dir_refused: false,
                 name: lib_glob_root.to_string(),
                 src_dir: None,
                 roots: Vec::new(),
