@@ -99,27 +99,48 @@ pub(crate) fn resolved_ancestors_trusted(canonical: &Path) -> bool {
         .all(|anc| fs::metadata(anc).is_ok_and(|m| trusted_dir_meta(&m)))
 }
 
-/// Create each missing component of `dir` one at a time as an `0o700` directory (unlike
-/// `DirBuilder::recursive(true).mode(0o700)`, which leaves missing parents at `0o777 & !umask`).
 #[cfg(unix)]
-fn create_private_dir_chain(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    let missing: Vec<&Path> = dir
-        .ancestors()
-        .take_while(|a| !a.as_os_str().is_empty() && fs::symlink_metadata(a).is_err())
-        .collect();
-    for d in missing.into_iter().rev() {
-        match fs::DirBuilder::new().mode(0o700).create(d) {
-            Ok(()) => {
-                let created = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-                    .open(d)?;
-                created.set_permissions(fs::Permissions::from_mode(0o700))?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+fn check_stopping_ancestor_is_dir(dir: &Path) -> std::io::Result<&Path> {
+    let mut stop = None;
+    for anc in dir.ancestors() {
+        if anc.as_os_str().is_empty() { break; }
+        match fs::symlink_metadata(anc) {
+            Ok(m) if m.file_type().is_symlink() => return Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+            Ok(m) if m.file_type().is_dir() => if stop.is_none() { stop = Some(anc); },
+            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("ancestor is not a directory: {}", anc.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && stop.is_none() => {}
             Err(e) => return Err(e),
         }
+    }
+    Ok(stop.unwrap_or_else(|| Path::new(".")))
+}
+
+#[cfg(unix)]
+fn create_private_dir_chain(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt, io::AsRawFd};
+    let norm: PathBuf = dir.components().collect();
+    if norm.as_os_str().is_empty() || norm == Path::new(".") { return Ok(()); }
+    let stop = check_stopping_ancestor_is_dir(&norm)?;
+    let rel = if stop == Path::new(".") { norm.as_path() } else {
+        norm.strip_prefix(stop).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dir prefix"))?
+    };
+    if rel.as_os_str().is_empty() { return Ok(()); }
+    let mut cur = crate::db::open_dir_fd(stop, true)?;
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-normal component in private dir chain"));
+        };
+        let c = std::ffi::CString::new(seg.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dir"))?;
+        let created = match unsafe { libc::mkdirat(cur.as_raw_fd(), c.as_ptr(), 0o700) } {
+            0 => true,
+            _ => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::AlreadyExists { false } else { return Err(err); }
+            }
+        };
+        let next = crate::db::child_directory(&cur, seg, false)?;
+        if created { next.set_permissions(fs::Permissions::from_mode(0o700))?; }
+        cur = next;
     }
     Ok(())
 }
@@ -182,10 +203,18 @@ pub fn acquire_publish_flock(
     exclusive: bool,
     preserve_lake: bool,
 ) -> std::io::Result<PublishFlockGuard> {
-    let directory = flock_file(fs::File::open(pkg_root)?, exclusive, false)?;
+    let mut d_opts = fs::OpenOptions::new();
+    d_opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut d_opts, libc::O_DIRECTORY | libc::O_CLOEXEC);
+    let directory = flock_file(d_opts.open(pkg_root)?, exclusive, false)?;
     let lock_path = pkg_root.join(".lake/build/.turbo_publish.lock");
     let legacy = if preserve_lake {
-        match fs::File::open(&lock_path) {
+        let mut l_opts = fs::OpenOptions::new();
+        l_opts.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut l_opts, libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        match l_opts.open(&lock_path) {
             Ok(file) => flock_file(file, exclusive, false)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
@@ -289,16 +318,167 @@ impl Drop for FlockGuard {
     }
 }
 
-fn is_private_staging_parent(parent: &Path) -> bool {
-    let base = staging_shm_dir();
-    parent == base
-        || parent.starts_with(&base)
-        || parent.file_name().and_then(|s| s.to_str()) == Some("staging")
-        || parent
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            == Some("staging")
+static REGISTERED_STORE_ROOTS: std::sync::OnceLock<std::sync::RwLock<std::collections::BTreeSet<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn register_store_root(root: &Path) {
+    let norm: PathBuf = root.components().collect();
+    if norm.as_os_str().is_empty() { return; }
+    let set = REGISTERED_STORE_ROOTS.get_or_init(|| std::sync::RwLock::new(std::collections::BTreeSet::new()));
+    if set.read().ok().is_some_and(|g| g.contains(&norm)) { return; }
+    if let Ok(mut g) = set.write() { g.insert(norm); }
+}
+
+#[derive(Clone)]
+enum StagingAnchor {
+    ShmBase(PathBuf),
+    StoreRoot(PathBuf),
+}
+
+fn staging_anchor(path: &Path) -> Option<StagingAnchor> {
+    let norm: PathBuf = path.components().collect();
+    if norm.as_os_str().is_empty() { return None; }
+    let mut best: Option<(usize, StagingAnchor)> = None;
+    let mut consider = |stage_root: PathBuf, kind: StagingAnchor| {
+        if !stage_root.as_os_str().is_empty() && norm.starts_with(&stage_root) {
+            let depth = stage_root.components().count();
+            let replace = match &best {
+                None => true,
+                Some((d, prev)) => depth > *d || (depth == *d && matches!((prev, &kind), (StagingAnchor::ShmBase(_), StagingAnchor::StoreRoot(_)))),
+            };
+            if replace { best = Some((depth, kind)); }
+        }
+    };
+    for shm in [staging_shm_dir(), crate::zygote::OneShotGuard::persistent_staging_dir()] {
+        let b: PathBuf = shm.components().collect();
+        consider(b.clone(), StagingAnchor::ShmBase(b));
+    }
+    for sr in [configured_cache_root_env(), persistent_cache_root(), Some(cache_root())].into_iter().flatten() {
+        let r: PathBuf = sr.components().collect();
+        if !r.as_os_str().is_empty() { consider(r.join("staging"), StagingAnchor::StoreRoot(r)); }
+    }
+    if let Some(lock) = REGISTERED_STORE_ROOTS.get() {
+        if let Ok(set) = lock.read() {
+            for r in set.iter() { consider(r.join("staging"), StagingAnchor::StoreRoot(r.clone())); }
+        }
+    }
+    best.map(|(_, k)| k)
+}
+
+fn is_private_staging_parent(parent: &Path) -> bool { staging_anchor(parent).is_some() }
+
+#[cfg(unix)]
+fn step_private_dir_fd(parent_fd: &fs::File, seg: &std::ffi::OsStr, create: bool, mask: u32) -> std::io::Result<fs::File> {
+    use std::os::unix::{ffi::OsStrExt, fs::{MetadataExt, PermissionsExt}, io::AsRawFd};
+    let b = seg.as_bytes();
+    if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid staging segment"));
+    }
+    let c = std::ffi::CString::new(b).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in staging segment"))?;
+    let mut created_now = false;
+    let dir_f = match crate::db::child_directory(parent_fd, seg, false) {
+        Ok(f) => f,
+        Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
+            if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c.as_ptr(), 0o700) } == 0 { created_now = true; }
+            else { let me = std::io::Error::last_os_error(); if me.kind() != std::io::ErrorKind::AlreadyExists { return Err(me); } }
+            crate::db::child_directory(parent_fd, seg, false)?
+        }
+        Err(e) => return Err(e),
+    };
+    if created_now { dir_f.set_permissions(fs::Permissions::from_mode(0o700))?; }
+    let meta = dir_f.metadata()?;
+    let (_, _, key) = crate::db::stat_in_dir_nofollow(parent_fd, &c)?;
+    if !meta.file_type().is_dir() || (meta.dev(), meta.ino()) != key {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "staging directory failed nofollow verification"));
+    }
+    if meta.uid() != unsafe { libc::geteuid() } || (meta.mode() & if created_now { 0o077 } else { mask }) != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "staging directory is not privately owned (0700) by current uid"));
+    }
+    Ok(dir_f)
+}
+
+#[cfg(unix)]
+fn walk_staging_dir_fd(dir: &Path, require_700: bool, create: bool) -> std::io::Result<fs::File> {
+    let norm: PathBuf = dir.components().collect();
+    let eff = if norm.as_os_str().is_empty() { Path::new(".") } else { norm.as_path() };
+    let step = |pfd: &fs::File, seg: &std::ffi::OsStr, mask: u32| {
+        if require_700 { step_private_dir_fd(pfd, seg, create, mask) } else { crate::db::child_directory(pfd, seg, false) }
+    };
+    match staging_anchor(eff) {
+        Some(StagingAnchor::ShmBase(base)) => {
+            let anchor_parent = base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let anchor_seg = base.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing staging anchor"))?;
+            if create && !anchor_parent.exists() {
+                if fs::symlink_metadata(anchor_parent).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP)); }
+                create_private_dir_chain(anchor_parent)?;
+            }
+            let anchor_mask = if create && eff != base { 0o022 } else { 0o077 };
+            let mut cur = step(&crate::db::open_dir_fd(anchor_parent, false)?, anchor_seg, anchor_mask)?;
+            for comp in eff.strip_prefix(&base).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside staging anchor"))?.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(seg) => cur = step(&cur, seg, 0o077)?,
+                    _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-normal staging component")),
+                }
+            }
+            return Ok(cur);
+        }
+        Some(StagingAnchor::StoreRoot(store_root)) => {
+            if create && !store_root.exists() {
+                if fs::symlink_metadata(&store_root).is_ok_and(|m| m.file_type().is_symlink()) { return Err(std::io::Error::from_raw_os_error(libc::ELOOP)); }
+                create_private_dir_chain(&store_root)?;
+            }
+            let mut cur = step(&crate::db::open_dir_fd(&store_root, false)?, std::ffi::OsStr::new("staging"), 0o077)?;
+            for comp in eff.strip_prefix(store_root.join("staging")).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside staging anchor"))?.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(seg) => cur = step(&cur, seg, 0o077)?,
+                    _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-normal staging component")),
+                }
+            }
+            return Ok(cur);
+        }
+        None => {}
+    }
+    if require_700 {
+        check_stopping_ancestor_is_dir(eff)?;
+        if create && fs::symlink_metadata(eff).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) { create_private_dir_chain(eff)?; }
+        let parent = eff.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let seg = eff.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing dir name"))?;
+        return step_private_dir_fd(&crate::db::open_dir_fd(parent, true)?, seg, false, 0o077);
+    }
+    match crate::db::open_dir_fd(eff, true) {
+        Ok(f) => Ok(f),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) && fs::symlink_metadata(eff).is_ok_and(|m| m.file_type().is_symlink()) => Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn open_staging_dir_nofollow(dir: &Path) -> std::io::Result<fs::File> { walk_staging_dir_fd(dir, false, false) }
+
+fn open_staging_parent_and_leaf(path: &Path) -> std::io::Result<(fs::File, std::ffi::CString)> {
+    let norm: PathBuf = path.components().collect();
+    let leaf = norm.file_name().and_then(|s| s.to_str()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid staging leaf"))?;
+    let parent = norm.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    Ok((open_staging_dir_nofollow(parent)?, crate::db::c_store_leaf(leaf)?))
+}
+
+fn open_staging_regular_nofollow(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    use std::os::unix::io::AsRawFd;
+    open_staging_parent_and_leaf(path).and_then(|(dfd, c)| crate::db::open_regular_at_nofollow(dfd.as_raw_fd(), &c))
+}
+
+pub(crate) fn read_staging_nofollow(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let (mut f, meta) = open_staging_regular_nofollow(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+    f.read_to_end(&mut buf).ok().map(|_| buf)
+}
+
+pub(crate) fn staging_exists_nofollow(path: &Path) -> bool { open_staging_regular_nofollow(path).is_ok() }
+
+pub(crate) fn unlink_staging_nofollow(path: &Path) -> std::io::Result<()> {
+    open_staging_parent_and_leaf(path).and_then(|(dfd, c)| crate::db::unlinkat_in_dir(&dfd, &c))
 }
 
 fn ensure_parent_dir_for_leaf_write(parent: &Path) -> std::io::Result<()> {
@@ -322,55 +502,10 @@ fn ensure_parent_dir_for_leaf_write(parent: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn ensure_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    if dir.as_os_str().is_empty() || dir == Path::new(".") {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        if fs::symlink_metadata(dir).is_err() {
-            create_private_dir_chain(dir)?;
-        }
-        let sym = fs::symlink_metadata(dir)?;
-        if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "staging directory is not a plain directory: {}",
-                    dir.display()
-                ),
-            ));
-        }
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-        let dir_f = opts.open(dir)?;
-        let meta = dir_f.metadata()?;
-        if !meta.file_type().is_dir() || !inode_matches_nofollow(&dir_f, dir) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "staging directory failed nofollow verification: {}",
-                    dir.display()
-                ),
-            ));
-        }
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "staging directory is not privately owned (0700) by current uid: {}",
-                    dir.display()
-                ),
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-    }
+    let norm: PathBuf = dir.components().collect();
+    if norm.as_os_str().is_empty() || norm == Path::new(".") { return Ok(()); }
+    #[cfg(unix)] { walk_staging_dir_fd(&norm, true, true).map(drop) }
+    #[cfg(not(unix))] { fs::create_dir_all(&norm) }
 }
 
 /// Acquire an advisory `flock` (`exclusive` => `LOCK_EX`, else `LOCK_SH`; `nonblocking` => `| LOCK_NB`).
@@ -385,9 +520,8 @@ pub fn acquire_flock(
     }
     let mut opts = fs::OpenOptions::new();
     opts.create(true).read(true).write(true).truncate(false);
-    // A planted symlink must not make the lock create or open a file elsewhere.
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_CLOEXEC);
     flock_file(opts.open(lock_path)?, exclusive, nonblocking)
 }
 
@@ -399,15 +533,14 @@ fn flock_file(
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let mut op = if exclusive {
-            libc::LOCK_EX
-        } else {
-            libc::LOCK_SH
-        };
-        if nonblocking {
-            op |= libc::LOCK_NB;
+        let fd = f.as_raw_fd();
+        let fl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fl < 0 || ((fl & libc::FD_CLOEXEC) == 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC) } < 0) {
+            return Err(std::io::Error::last_os_error());
         }
-        if unsafe { libc::flock(f.as_raw_fd(), op) } != 0 {
+        let mut op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+        if nonblocking { op |= libc::LOCK_NB; }
+        if unsafe { libc::flock(fd, op) } != 0 {
             let err = std::io::Error::last_os_error();
             if nonblocking && err.kind() == std::io::ErrorKind::WouldBlock {
                 return Ok(None);
@@ -441,8 +574,7 @@ where
     F: FnOnce(&mut T) -> R,
 {
     with_shm_flock(lock_path, false, || {
-        let mut state: T = fs::read(json_path)
-            .ok()
+        let mut state: T = read_staging_nofollow(json_path)
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let out = f(&mut state);
@@ -459,33 +591,34 @@ where
     .expect("blocking with_shm_flock always returns Some")
 }
 
-/// Strip `# ...` comments from a TOML line while respecting single- and double-quoted literals.
-pub fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let (mut in_double, mut in_single, mut i) = (false, false, 0);
-    while i < bytes.len() {
-        if in_double {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
+/// Strip `# ...` comments from a TOML line while tracking 5-state TOML 1.0 quotes (`"..."`, `"""..."""`, `'...'`, `'''...'''`).
+pub fn strip_toml_comment_state<'a>(line: &'a str, q: &mut u8) -> &'a str {
+    let (b, mut i) = (line.as_bytes(), 0);
+    while i < b.len() {
+        match *q {
+            0 if b[i..].starts_with(b"\"\"\"") => { *q = 2; i += 3; continue; }
+            0 if b[i..].starts_with(b"'''") => { *q = 4; i += 3; continue; }
+            0 if b[i] == b'"' => *q = 1,
+            0 if b[i] == b'\'' => *q = 3,
+            0 if b[i] == b'#' => return &line[..i],
+            1 | 2 if b[i] == b'\\' => { i += if i + 1 < b.len() { 2 } else { 1 }; continue; }
+            1 if b[i] == b'"' => *q = 0,
+            3 if b[i] == b'\'' => *q = 0,
+            2 | 4 if b[i] == (if *q == 2 { b'"' } else { b'\'' }) => {
+                let qc = b[i];
+                let k = b[i..].iter().take_while(|&&c| c == qc).count();
+                if k >= 3 { *q = 0; i += k.min(5); } else { i += k; }
                 continue;
             }
-            if bytes[i] == b'"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if bytes[i] == b'\'' {
-                in_single = false;
-            }
-        } else if bytes[i] == b'"' {
-            in_double = true;
-        } else if bytes[i] == b'\'' {
-            in_single = true;
-        } else if bytes[i] == b'#' {
-            return &line[..i];
+            _ => {}
         }
         i += 1;
     }
     line
+}
+
+pub fn strip_toml_comment(line: &str) -> &str {
+    strip_toml_comment_state(line, &mut 0)
 }
 
 /// Unquote a TOML/JSON scalar (`"..."` or `'...'`), falling back to trimmed text.
@@ -742,6 +875,31 @@ pub(crate) fn toml_value(text: &str, section: &str, key: &str) -> Option<String>
     found
 }
 
+/// Top-level tables of `turbo-lean.toml` that some reader consumes.
+const KNOWN_PROJECT_TOML_TABLES: &str = "accelerators audit-spec audit_spec axioms build cache \
+     csimp ffi host_effects hygiene implemented_by kernel project telemetry unsafe verify worktree \
+     zygote";
+
+/// A warning naming the top-level tables (or keys) of a `turbo-lean.toml` that no reader
+/// consumes, so they have no effect (#798 item 3, e.g. `[prebuilt]`). A file that does not
+/// parse gets none: its readers already report it.
+pub(crate) fn unknown_project_toml_warning(text: &str) -> Option<String> {
+    let known: Vec<&str> = KNOWN_PROJECT_TOML_TABLES.split_whitespace().collect();
+    let doc = text.parse::<toml::Table>().ok()?;
+    let unknown: Vec<String> = doc
+        .keys()
+        .filter(|k| !known.contains(&k.as_str()))
+        .map(|k| format!("`[{k}]`"))
+        .collect();
+    (!unknown.is_empty()).then(|| {
+        format!(
+            "turbo-lean.toml has unknown top-level table(s) {}; they are ignored (known: {})",
+            unknown.join(", "),
+            known.join(", ")
+        )
+    })
+}
+
 pub(crate) fn toml_string_array(text: &str, section: &str, key: &str) -> Option<Vec<String>> {
     toml_value(text, section, key).map(|v| parse_relaxed_toml_string_array(&v))
 }
@@ -837,79 +995,72 @@ fn distilled_hint_keys(decl_name: &str, stmt_src: &str) -> Vec<String> {
     keys
 }
 
-fn distilled_hints_shm_path() -> PathBuf {
-    staging_shm_dir().join("distilled_hints.json")
+fn read_store_root_leaf_nofollow(store_root: &Path, leaf: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let (mut f, meta) = crate::db::open_store_regular_nofollow(store_root, &store_root.join(leaf)).ok()?;
+    let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+    f.read_to_end(&mut buf).ok().map(|_| buf)
 }
 
-fn distilled_hints_disk_path() -> Option<PathBuf> {
-    configured_cache_root_env().map(|p| p.join("distilled_hints.json"))
+fn record_distilled_map<V: serde::de::DeserializeOwned + serde::Serialize + Clone>(
+    shm_path: PathBuf,
+    disk_leaf: &str,
+    keys: Vec<String>,
+    val: V,
+) {
+    let (shm_ok, shm_bytes) = match open_staging_regular_nofollow(&shm_path) {
+        Ok((mut f, meta)) => {
+            use std::io::Read;
+            let mut b = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+            (true, f.read_to_end(&mut b).ok().map(|_| b))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, None),
+        Err(_) => (false, None),
+    };
+    let mut map: std::collections::BTreeMap<String, V> = shm_bytes
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if map.len() > 4096 { map.clear(); }
+    for k in keys { map.insert(k, val.clone()); }
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        if shm_ok { let _ = atomic_write_shm(&shm_path, &bytes); }
+        if let Some(root) = configured_cache_root_env() {
+            let _ = crate::db::write_in_store_root_durable(&root, disk_leaf, 0o600, &bytes);
+        }
+    }
+}
+
+fn lookup_distilled_map<V: serde::de::DeserializeOwned + Clone>(
+    shm_path: PathBuf,
+    disk_leaf: &str,
+    keys: &[String],
+    valid: impl Fn(&V) -> bool,
+) -> Option<V> {
+    let disk = configured_cache_root_env().and_then(|r| read_store_root_leaf_nofollow(&r, disk_leaf));
+    for raw in [read_staging_nofollow(&shm_path), disk].into_iter().flatten() {
+        if let Ok(map) = serde_json::from_slice::<std::collections::BTreeMap<String, V>>(&raw) {
+            for k in keys {
+                if let Some(v) = map.get(k).filter(|v| valid(v)) { return Some(v.clone()); }
+            }
+        }
+    }
+    None
 }
 
 pub fn record_distilled_constants(decl_name: &str, stmt_src: &str, used_constants: &[String]) {
     let mut cleaned: Vec<String> = Vec::new();
     for raw in used_constants {
         let c = raw.trim();
-        if !c.is_empty() && !cleaned.iter().any(|existing| existing == c) {
-            cleaned.push(c.to_string());
-        }
+        if !c.is_empty() && !cleaned.iter().any(|existing| existing == c) { cleaned.push(c.to_string()); }
     }
-    if cleaned.is_empty() || decl_name.trim().is_empty() {
-        return;
-    }
-
-    let keys = distilled_hint_keys(decl_name, stmt_src);
-    let shm_path = distilled_hints_shm_path();
-    let mut map: std::collections::BTreeMap<String, Vec<String>> = fs::read(&shm_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-
-    if map.len() > 4096 {
-        map.clear();
-    }
-    for k in keys {
-        map.insert(k, cleaned.clone());
-    }
-
-    if let Ok(bytes) = serde_json::to_vec(&map) {
-        let _ = atomic_write_shm(&shm_path, &bytes);
-        if let Some(disk_path) = distilled_hints_disk_path() {
-            let _ = atomic_write_shm(&disk_path, &bytes);
-        }
-    }
+    if cleaned.is_empty() || decl_name.trim().is_empty() { return; }
+    record_distilled_map(staging_shm_dir().join("distilled_hints.json"), "distilled_hints.json", distilled_hint_keys(decl_name, stmt_src), cleaned);
 }
 
 pub fn lookup_distilled_constants(decl_name: &str, stmt_src: &str) -> Vec<String> {
-    if decl_name.trim().is_empty() {
-        return Vec::new();
-    }
+    if decl_name.trim().is_empty() { return Vec::new(); }
     let keys = distilled_hint_keys(decl_name, stmt_src);
-    for path in [
-        Some(distilled_hints_shm_path()),
-        distilled_hints_disk_path(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(map) = fs::read(&path).ok().and_then(|b| {
-            serde_json::from_slice::<std::collections::BTreeMap<String, Vec<String>>>(&b).ok()
-        }) {
-            for k in &keys {
-                if let Some(v) = map.get(k).filter(|v| !v.is_empty()) {
-                    return v.clone();
-                }
-            }
-        }
-    }
-    Vec::new()
-}
-
-fn distilled_nodes_shm_path() -> PathBuf {
-    crate::zygote::OneShotGuard::persistent_staging_dir().join("distilled_proof_nodes.json")
-}
-
-fn distilled_nodes_disk_path() -> Option<PathBuf> {
-    configured_cache_root_env().map(|p| p.join("distilled_proof_nodes.json"))
+    lookup_distilled_map(staging_shm_dir().join("distilled_hints.json"), "distilled_hints.json", &keys, |v: &Vec<String>| !v.is_empty()).unwrap_or_default()
 }
 
 pub fn record_distilled_proof_term_nodes(
@@ -918,162 +1069,69 @@ pub fn record_distilled_proof_term_nodes(
     stmt_src: &str,
     proof_term_nodes: u64,
 ) {
-    if proof_term_nodes == 0
-        || decl_name.trim().is_empty()
-        || !crate::mcp::resolve_telemetry_policy(Some(project_dir)).enabled
-    {
+    if proof_term_nodes == 0 || decl_name.trim().is_empty() || !crate::mcp::resolve_telemetry_policy(Some(project_dir)).enabled {
         return;
     }
-    let keys = distilled_hint_keys(decl_name, stmt_src);
-    let shm_path = distilled_nodes_shm_path();
-    let mut map: std::collections::BTreeMap<String, u64> = fs::read(&shm_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    if map.len() > 4096 {
-        map.clear();
-    }
-    for k in keys {
-        map.insert(k, proof_term_nodes);
-    }
-    if let Ok(bytes) = serde_json::to_vec(&map) {
-        let _ = atomic_write_shm(&shm_path, &bytes);
-        if let Some(disk_path) = distilled_nodes_disk_path() {
-            let _ = atomic_write_shm(&disk_path, &bytes);
-        }
-    }
+    let shm_path = crate::zygote::OneShotGuard::persistent_staging_dir().join("distilled_proof_nodes.json");
+    record_distilled_map(shm_path, "distilled_proof_nodes.json", distilled_hint_keys(decl_name, stmt_src), proof_term_nodes);
 }
 
 pub fn lookup_distilled_proof_term_nodes(decl_name: &str, stmt_src: &str) -> Option<u64> {
-    if decl_name.trim().is_empty() {
-        return None;
-    }
-    let keys = distilled_hint_keys(decl_name, stmt_src);
-    for path in [
-        Some(distilled_nodes_shm_path()),
-        distilled_nodes_disk_path(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(map) = fs::read(&path).ok().and_then(|b| {
-            serde_json::from_slice::<std::collections::BTreeMap<String, u64>>(&b).ok()
-        }) {
-            for k in &keys {
-                if let Some(&v) = map.get(k).filter(|&&v| v > 0) {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn stage_unique_tmp_path(target: &Path) -> std::io::Result<PathBuf> {
-    stage_unique_tmp_path_ext(target, "tmp")
+    if decl_name.trim().is_empty() { return None; }
+    let shm_path = crate::zygote::OneShotGuard::persistent_staging_dir().join("distilled_proof_nodes.json");
+    lookup_distilled_map(shm_path, "distilled_proof_nodes.json", &distilled_hint_keys(decl_name, stmt_src), |&v: &u64| v > 0)
 }
 
 fn stage_unique_tmp_path_ext(target: &Path, ext: &str) -> std::io::Result<PathBuf> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     ensure_parent_dir_for_leaf_write(parent)?;
-    let file_name = target
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_else(|| std::borrow::Cow::Borrowed("shm_entry"));
-    let seq = SHM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    Ok(parent.join(format!(
-        ".{}.{}.{}.{}.{}",
-        file_name,
-        std::process::id(),
-        seq,
-        nanos,
-        ext
-    )))
+    let file_name = target.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| std::borrow::Cow::Borrowed("shm_entry"));
+    let (seq, nanos) = (SHM_TMP_SEQ.fetch_add(1, Ordering::Relaxed), SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+    Ok(parent.join(format!(".{}.{}.{}.{}.{}", file_name, std::process::id(), seq, nanos, ext)))
 }
 
 /// Atomically write `bytes` to `target` by staging into a process+sequence-unique temporary file
 /// in `target.parent()` and invoking `fs::rename` over `target`.
 pub fn atomic_write_shm(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    // Pin the parent directory inode before staging (`O_NOFOLLOW` for private staging parents),
-    // so the entry is only ever published into that exact `(st_dev, st_ino)`.
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     #[cfg(unix)]
     let private = is_private_staging_parent(parent);
     #[cfg(unix)]
-    let (pinned_dir, pinned_key) = match ensure_parent_dir_for_leaf_write(parent)
-        .and_then(|()| open_dir_pinned(parent, private))
-    {
+    let (pinned_dir, pinned_key) = match ensure_parent_dir_for_leaf_write(parent).and_then(|()| open_dir_pinned(parent, private)) {
         Ok(pinned) => pinned,
-        Err(e) => {
-            debug_log_cache_err("atomic_write_shm(pin)", &e);
-            return Err(e);
-        }
+        Err(e) => { debug_log_cache_err("atomic_write_shm(pin)", &e); return Err(e); }
     };
     let (mut tmp_f, tmp_path) = match open_unique_exclusive_tmp(target, 0o600) {
         Ok(pair) => pair,
-        Err(e) => {
-            debug_log_cache_err("atomic_write_shm(open)", &e);
-            return Err(e);
-        }
+        Err(e) => { debug_log_cache_err("atomic_write_shm(open)", &e); return Err(e); }
     };
     let fail = |stage: &str, e: std::io::Error| -> std::io::Result<()> {
-        // Unlink through the pinned fd (the path may now name a swapped directory).
         #[cfg(unix)]
         let removed = unlinkat_in(&pinned_dir, &tmp_path).is_ok();
         #[cfg(not(unix))]
         let removed = false;
-        if !removed {
-            let _ = fs::remove_file(&tmp_path);
-        }
+        if !removed { let _ = fs::remove_file(&tmp_path); }
         debug_log_cache_err(stage, &e);
         Err(e)
     };
-    if let Err(e) = tmp_f.write_all(bytes) {
-        drop(tmp_f);
-        return fail("atomic_write_shm(write)", e);
-    }
+    if let Err(e) = tmp_f.write_all(bytes) { drop(tmp_f); return fail("atomic_write_shm(write)", e); }
     drop(tmp_f);
     #[cfg(test)]
-    if let Some(hook) = BEFORE_ATOMIC_RENAME_HOOK.with(|h| h.borrow().clone()) {
-        hook(target);
-    }
+    if let Some(hook) = BEFORE_ATOMIC_RENAME_HOOK.with(|h| h.borrow().clone()) { hook(target); }
     #[cfg(unix)]
     {
-        // Right before publishing: a private parent swapped for a symlink or loosened is refused,
-        // and ANY parent whose path now names a different inode (directory swap) is refused.
         let reverify = (|| {
-            if private {
-                private_parent_chain_io(parent)?;
-            }
+            if private { private_parent_chain_io(parent)?; }
             if open_dir_pinned(parent, private)?.1 != pinned_key {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("parent directory inode changed: {}", parent.display()),
-                ));
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("parent directory inode changed: {}", parent.display())));
             }
             Ok(())
         })();
-        if let Err(e) = reverify {
-            return fail("atomic_write_shm(reverify)", e);
-        }
-        // Rename relative to the pinned fd, so no path swap after the re-check can redirect it.
-        if let Err(e) = renameat_in(&pinned_dir, &tmp_path, target) {
-            return fail("atomic_write_shm(rename)", e);
-        }
+        if let Err(e) = reverify { return fail("atomic_write_shm(reverify)", e); }
+        if let Err(e) = renameat_in(&pinned_dir, &tmp_path, target) { return fail("atomic_write_shm(rename)", e); }
     }
     #[cfg(not(unix))]
-    let _ = parent;
-    #[cfg(not(unix))]
-    if let Err(e) = fs::rename(&tmp_path, target) {
-        return fail("atomic_write_shm(rename)", e);
-    }
+    { let _ = parent; if let Err(e) = fs::rename(&tmp_path, target) { return fail("atomic_write_shm(rename)", e); } }
     Ok(())
 }
 
@@ -1081,27 +1139,15 @@ pub fn atomic_write_shm(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `(st_dev, st_ino)`.
 #[cfg(unix)]
 fn open_dir_pinned(dir: &Path, nofollow: bool) -> std::io::Result<(fs::File, (u64, u64))> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(dir)?;
-    let key = file_inode_key(&f).ok_or_else(|| std::io::Error::other("fstat failed"))?;
-    Ok((f, key))
+    let f = if nofollow { walk_staging_dir_fd(dir, true, false)? } else { crate::db::open_dir_fd(dir, false)? };
+    file_inode_key(&f).ok_or_else(|| std::io::Error::other("fstat failed")).map(|k| (f, k))
 }
 
 #[cfg(unix)]
 fn leaf_cstr(p: &Path) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
-    p.file_name()
-        .and_then(|n| std::ffi::CString::new(n.as_bytes()).ok())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("no file name: {}", p.display()),
-            )
-        })
+    p.file_name().and_then(|n| std::ffi::CString::new(n.as_bytes()).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("no file name: {}", p.display())))
 }
 
 /// `renameat(dir, from.file_name(), dir, to.file_name())`.
@@ -1109,10 +1155,7 @@ fn leaf_cstr(p: &Path) -> std::io::Result<std::ffi::CString> {
 fn renameat_in(dir: &fs::File, from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let (from, to) = (leaf_cstr(from)?, leaf_cstr(to)?);
-    let fd = dir.as_raw_fd();
-    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    if unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) } != 0 { return Err(std::io::Error::last_os_error()); }
     Ok(())
 }
 
@@ -1121,106 +1164,17 @@ fn renameat_in(dir: &fs::File, from: &Path, to: &Path) -> std::io::Result<()> {
 fn unlinkat_in(dir: &fs::File, path: &Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let name = leaf_cstr(path)?;
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 { return Err(std::io::Error::last_os_error()); }
     Ok(())
 }
 
 fn is_safe_single_shm_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && !seg.contains('/')
-        && !seg.contains('\\')
-        && !seg.contains('\0')
-}
-
-#[cfg(unix)]
-fn private_dir_cache_key(meta: &fs::Metadata) -> (u64, u64, u32, u32) {
-    use std::os::unix::fs::MetadataExt;
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.uid(),
-        meta.mode() & 0o777,
-    )
-}
-
-/// A remembered private directory still has to be opened `O_NOFOLLOW|O_DIRECTORY`: `fstat` must
-/// match `(dev, ino, uid, mode & 0o777)` and that inode must still be the path's. `lstat` alone
-/// is not a hit.
-#[cfg(unix)]
-fn cached_private_dir_still_verified(dir: &Path) -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
-    let Some(cache) = VERIFIED_PRIVATE_DIR_CACHE.get() else {
-        return false;
-    };
-    let Ok(guard) = cache.lock() else {
-        return false;
-    };
-    let Some(expected) = guard.get(dir).copied() else {
-        return false;
-    };
-    drop(guard);
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-    let Ok(dir_f) = opts.open(dir) else {
-        return false;
-    };
-    let Ok(meta) = dir_f.metadata() else {
-        return false;
-    };
-    private_dir_cache_key(&meta) == expected && inode_matches_nofollow(&dir_f, dir)
+    !seg.is_empty() && seg != "." && seg != ".." && !seg.contains('/') && !seg.contains('\\') && !seg.contains('\0')
 }
 
 #[cfg(unix)]
 fn verify_or_create_private_dir_one(dir: &Path, create_if_missing: bool) -> Option<()> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    if !create_if_missing && cached_private_dir_still_verified(dir) {
-        return Some(());
-    }
-
-    match fs::symlink_metadata(dir) {
-        Ok(sym_meta) => {
-            if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_dir() {
-                return None;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
-            create_private_dir_chain(dir).ok()?;
-        }
-        Err(_) => return None,
-    }
-
-    let sym_meta = fs::symlink_metadata(dir).ok()?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_dir() {
-        return None;
-    }
-
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-    let dir_f = opts.open(dir).ok()?;
-    let meta = dir_f.metadata().ok()?;
-    let euid = unsafe { libc::geteuid() };
-    if !meta.file_type().is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-        return None;
-    }
-    if !inode_matches_nofollow(&dir_f, dir) {
-        return None;
-    }
-    let cache = VERIFIED_PRIVATE_DIR_CACHE
-        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut g) = cache.lock() {
-        if g.len() >= 64 {
-            g.clear();
-        }
-        g.insert(dir.to_path_buf(), private_dir_cache_key(&meta));
-    }
-    Some(())
+    walk_staging_dir_fd(dir, true, create_if_missing).ok().map(drop)
 }
 
 /// Ensure `staging_shm_dir()` (and optional single-segment `subdir`) exists as a non-symlink
@@ -1500,13 +1454,6 @@ pub(crate) fn force_non_local_fs_for_test() -> ForceNonLocalFsGuard {
 static LOCAL_FS_DEV_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
     std::sync::OnceLock::new();
 
-/// Private staging directories already verified this process (`0o700`, euid-owned, non-symlink,
-/// inode stable). A later `symlink_metadata` that no longer matches drops the entry, so a replaced
-/// directory is re-checked in full. Never caches a failed verification.
-static VERIFIED_PRIVATE_DIR_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, u64, u32, u32)>>,
-> = std::sync::OnceLock::new();
-
 /// Bytes of a verified private file, keyed by `(parent_dev, parent_ino, filename)`. A changed
 /// inode, size, mode, mtime, or ctime misses and re-reads. Writes into a namespace drop every
 /// entry whose filename lives under that namespace's directory inode.
@@ -1633,17 +1580,13 @@ pub(crate) fn path_is_on_local_fs(path: &Path) -> bool {
 /// `sub_path` itself, plus `staging_shm_dir()` when `sub_path` is inside it or the
 /// `<root>/staging` parent otherwise. Shared by the fail-closed reader and writer.
 #[cfg(unix)]
+fn verify_private_parent_chain_fd(sub_path: &Path) -> Option<fs::File> {
+    walk_staging_dir_fd(sub_path, true, false).ok()
+}
+
+#[cfg(unix)]
 fn verify_private_parent_chain(sub_path: &Path) -> Option<()> {
-    let base_shm = staging_shm_dir();
-    if sub_path.starts_with(&base_shm) {
-        verify_or_create_private_dir_one(&base_shm, false)?;
-    } else if let Some(parent_base) = sub_path
-        .parent()
-        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("staging"))
-    {
-        verify_or_create_private_dir_one(parent_base, false)?;
-    }
-    verify_or_create_private_dir_one(sub_path, false)
+    verify_private_parent_chain_fd(sub_path).map(drop)
 }
 
 #[cfg(unix)]
@@ -1670,87 +1613,43 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
     }
     #[cfg(unix)]
     {
-        use std::io::Read;
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::{io::Read, os::unix::{fs::MetadataExt, io::AsRawFd}};
 
-        verify_private_parent_chain(sub_path)?;
-        let parent_meta = fs::symlink_metadata(sub_path).ok()?;
+        let sub_fd = verify_private_parent_chain_fd(sub_path)?;
+        let parent_meta = sub_fd.metadata().ok()?;
         let file_name = file_path.file_name()?.to_str()?.to_string();
+        let leaf_c = crate::db::c_store_leaf(&file_name).ok()?;
         let cache_key = (parent_meta.dev(), parent_meta.ino(), file_name);
 
         let sym_meta = fs::symlink_metadata(file_path).ok()?;
-        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
-            return None;
-        }
         let euid = unsafe { libc::geteuid() };
-        if sym_meta.nlink() != 1 || sym_meta.uid() != euid || (sym_meta.mode() & 0o077) != 0 {
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() || sym_meta.nlink() != 1 || sym_meta.uid() != euid || (sym_meta.mode() & 0o077) != 0 {
             return None;
         }
-        let mtime = sym_meta.mtime();
-        let mtime_nsec = sym_meta.mtime_nsec();
-        let ctime = sym_meta.ctime();
-        let ctime_nsec = sym_meta.ctime_nsec();
+        let (mtime, mtime_nsec, ctime, ctime_nsec) = (sym_meta.mtime(), sym_meta.mtime_nsec(), sym_meta.ctime(), sym_meta.ctime_nsec());
         {
-            let cache = VERIFIED_SHM_FILE_CACHE
-                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            let cache = VERIFIED_SHM_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             if let Ok(g) = cache.lock() {
                 if let Some((dev, ino, size, mode, mt, mtn, ct, ctn, bytes)) = g.get(&cache_key) {
-                    if *dev == sym_meta.dev()
-                        && *ino == sym_meta.ino()
-                        && *size == sym_meta.len()
-                        && *mode == (sym_meta.mode() & 0o777)
-                        && *mt == mtime
-                        && *mtn == mtime_nsec
-                        && *ct == ctime
-                        && *ctn == ctime_nsec
-                    {
+                    if (*dev, *ino, *size, *mode, *mt, *mtn, *ct, *ctn) == (sym_meta.dev(), sym_meta.ino(), sym_meta.len(), sym_meta.mode() & 0o777, mtime, mtime_nsec, ctime, ctime_nsec) {
                         return Some(bytes.clone());
                     }
                 }
             }
         }
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(file_path).ok()?;
-        let meta = f.metadata().ok()?;
-        if !meta.file_type().is_file()
-            || meta.nlink() != 1
-            || meta.uid() != euid
-            || (meta.mode() & 0o077) != 0
-            || meta.dev() != sym_meta.dev()
-            || meta.ino() != sym_meta.ino()
-            || meta.mtime() != mtime
-            || meta.mtime_nsec() != mtime_nsec
-            || meta.ctime() != ctime
-            || meta.ctime_nsec() != ctime_nsec
+        let (mut f, meta) = crate::db::open_regular_at_nofollow(sub_fd.as_raw_fd(), &leaf_c).ok()?;
+        if !meta.file_type().is_file() || meta.nlink() != 1 || meta.uid() != euid || (meta.mode() & 0o077) != 0
+            || (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()) != (sym_meta.dev(), sym_meta.ino(), mtime, mtime_nsec, ctime, ctime_nsec)
+            || !inode_matches_nofollow(&f, file_path)
         {
-            return None;
-        }
-        if !inode_matches_nofollow(&f, file_path) {
             return None;
         }
         let mut buf = Vec::with_capacity(meta.len() as usize);
         f.read_to_end(&mut buf).ok()?;
-        let cache = VERIFIED_SHM_FILE_CACHE
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let cache = VERIFIED_SHM_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         if let Ok(mut g) = cache.lock() {
-            if g.len() >= 8192 {
-                g.clear();
-            }
-            g.insert(
-                cache_key,
-                (
-                    meta.dev(),
-                    meta.ino(),
-                    meta.len(),
-                    meta.mode() & 0o777,
-                    meta.mtime(),
-                    meta.mtime_nsec(),
-                    meta.ctime(),
-                    meta.ctime_nsec(),
-                    buf.clone(),
-                ),
-            );
+            if g.len() >= 8192 { g.clear(); }
+            g.insert(cache_key, (meta.dev(), meta.ino(), meta.len(), meta.mode() & 0o777, meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec(), buf.clone()));
         }
         Some(buf)
     }
@@ -1852,7 +1751,11 @@ fn ensure_lease_or_staging_parent_dir(parent: &Path) -> std::io::Result<()> {
 impl StagingLeaseGuard {
     pub(crate) fn acquire_for_target(target: &Path) -> std::io::Result<Self> {
         if let Some(parent) = target.parent() {
-            ensure_lease_or_staging_parent_dir(parent)?;
+            if is_private_staging_parent(parent) || parent.file_name().and_then(|s| s.to_str()) == Some("staging") {
+                ensure_private_dir_all(parent)?;
+            } else {
+                ensure_lease_or_staging_parent_dir(parent)?;
+            }
         }
         #[cfg(unix)]
         let mut dir_lease = lock_staging_parent_dir(target, false, false)?;
@@ -2087,7 +1990,7 @@ fn lock_staging_parent_dir(
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let dir_f = fs::File::open(parent)?;
+    let dir_f = open_staging_dir_nofollow(parent)?;
     flock_file(dir_f, exclusive, nonblocking)
 }
 
@@ -2120,6 +2023,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static BEFORE_ATOMIC_RENAME_HOOK: std::cell::RefCell<Option<AfterSidecarOpenHook>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_SPILL_SCAN_HOOK: std::cell::RefCell<Option<AfterSidecarOpenHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_spill_scan_hook(hook: Option<AfterSidecarOpenHook>) {
+    AFTER_SPILL_SCAN_HOOK.with(|h| *h.borrow_mut() = hook);
 }
 
 fn acquire_staging_lease(lock_path: &Path) -> std::io::Result<Option<FlockGuard>> {
@@ -2130,7 +2040,7 @@ fn acquire_staging_lease(lock_path: &Path) -> std::io::Result<Option<FlockGuard>
         let mut opts = fs::OpenOptions::new();
         opts.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let f = opts.open(lock_path)?;
         #[cfg(test)]
         if let Some(hook) = AFTER_SIDECAR_OPEN_HOOK.with(|h| h.borrow().clone()) {
@@ -2162,7 +2072,7 @@ fn try_lock_sidecar(lock_path: &Path, create: bool) -> Option<FlockGuard> {
         let mut opts = fs::OpenOptions::new();
         opts.read(true).write(true).create(create).truncate(false);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let f = opts.open(lock_path).ok()?;
         let guard = flock_file(f, true, true).ok()??;
         #[cfg(unix)]
@@ -2187,16 +2097,22 @@ pub fn try_remove_unleased_staged_file(target: &Path) -> bool {
         return false;
     }
     #[cfg(unix)]
-    let _dir_guard = match lock_staging_parent_dir(target, true, true) {
-        Ok(Some(g)) => Some(g),
+    let dir_guard = match lock_staging_parent_dir(target, true, true) {
+        Ok(Some(g)) => g,
         _ => return false,
     };
     let lock_path = staging_lease_lock_path(target);
     let Some(guard) = try_lock_sidecar(&lock_path, true) else {
         return false;
     };
+    #[cfg(unix)]
+    let removed = unlinkat_in(&dir_guard.0, target).is_ok();
+    #[cfg(not(unix))]
     let removed = fs::remove_file(target).is_ok();
     if fs::symlink_metadata(target).is_err() {
+        #[cfg(unix)]
+        let _ = unlinkat_in(&dir_guard.0, &lock_path);
+        #[cfg(not(unix))]
         let _ = fs::remove_file(&lock_path);
     }
     drop(guard);
@@ -2227,30 +2143,23 @@ pub fn try_remove_unleased_staged_dir(target: &Path) -> bool {
 
 pub fn reap_stale_lock_if_unheld(lock_path: &Path) -> bool {
     #[cfg(unix)]
-    let _dir_guard = match lock_staging_parent_dir(lock_path, true, true) {
-        Ok(Some(g)) => Some(g),
+    let dir_guard = match lock_staging_parent_dir(lock_path, true, true) {
+        Ok(Some(g)) => g,
         _ => return false,
     };
     let Some(guard) = try_lock_unheld_sidecar(lock_path) else {
         return false;
     };
     if let Some(fname) = lock_path.file_name().and_then(|n| n.to_str()) {
-        if let Some(orig) = fname
-            .strip_prefix('.')
-            .and_then(|s| s.strip_suffix(".lease.lock"))
-        {
-            if fs::symlink_metadata(
-                lock_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(orig),
-            )
-            .is_ok()
-            {
+        if let Some(orig) = fname.strip_prefix('.').and_then(|s| s.strip_suffix(".lease.lock")) {
+            if fs::symlink_metadata(lock_path.parent().unwrap_or_else(|| Path::new(".")).join(orig)).is_ok() {
                 return false;
             }
         }
     }
+    #[cfg(unix)]
+    let ok = unlinkat_in(&dir_guard.0, lock_path).is_ok();
+    #[cfg(not(unix))]
     let ok = fs::remove_file(lock_path).is_ok();
     drop(guard);
     ok
@@ -2319,8 +2228,8 @@ fn scan_evictable_shm_files(
 
 /// Enforce an upper bound on total regular file bytes inside `shm_dir`.
 pub fn enforce_shm_quota_lru(shm_dir: &Path, max_bytes: u64) -> std::io::Result<(usize, u64)> {
-    if !shm_dir.exists() {
-        return Ok((0, 0));
+    if let Err(e) = open_staging_dir_nofollow(shm_dir) {
+        return if e.raw_os_error() == Some(libc::ELOOP) { Err(e) } else { Ok((0, 0)) };
     }
     let effective_max = if max_bytes == 0 {
         default_max_shm_bytes()
@@ -2696,17 +2605,15 @@ struct PersistedPeakRss {
     peak_rss_kib: u64,
 }
 
-fn project_peak_rss_cache_path(project_dir: &Path) -> PathBuf {
+fn project_peak_rss_cache_leaf(project_dir: &Path) -> String {
     let canonical = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
-    let key = &blake3::hash(canonical.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string()[..28];
-    cache_root().join("peak_rss").join(format!("{key}.json"))
+    let key = &blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex().to_string()[..28];
+    format!("{key}.json")
 }
 
 /// Read the cached historical peak RSS in MiB for `project_dir`, if previously recorded.
 pub fn read_project_peak_rss_mb(project_dir: &Path) -> Option<u64> {
-    let raw = fs::read(project_peak_rss_cache_path(project_dir)).ok()?;
+    let (raw, _) = crate::db::read_in_store_subdir(&cache_root(), "peak_rss", &project_peak_rss_cache_leaf(project_dir)).ok()??;
     let rec: PersistedPeakRss = serde_json::from_slice(&raw).ok()?;
     let mb = rec.peak_rss_kib / 1024;
     (mb > 0).then_some(mb)
@@ -2715,19 +2622,15 @@ pub fn read_project_peak_rss_mb(project_dir: &Path) -> Option<u64> {
 /// Best-effort atomic persistence of the high-water peak RSS (KiB) for `project_dir` under
 /// `cache_root()`: a smaller (e.g. cache-hit) run never lowers a previously recorded peak.
 pub fn record_project_peak_rss_kib(project_dir: &Path, peak_rss_kib: u64) {
-    let path = project_peak_rss_cache_path(project_dir);
-    let existing = fs::read(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice::<PersistedPeakRss>(&raw).ok())
-        .map_or(0, |rec| rec.peak_rss_kib);
-    if peak_rss_kib <= existing {
-        return;
-    }
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let (root, leaf) = (cache_root(), project_peak_rss_cache_leaf(project_dir));
+    let existing = match crate::db::read_in_store_subdir(&root, "peak_rss", &leaf) {
+        Ok(Some((raw, _))) => serde_json::from_slice::<PersistedPeakRss>(&raw).map_or(0, |r| r.peak_rss_kib),
+        Ok(None) => 0,
+        Err(_) => return,
+    };
+    if peak_rss_kib <= existing { return; }
     if let Ok(bytes) = serde_json::to_vec(&PersistedPeakRss { peak_rss_kib }) {
-        let _ = atomic_write_shm(&path, &bytes);
+        let _ = crate::db::write_in_store_subdir_durable(&root, "peak_rss", &leaf, 0o644, &bytes);
     }
 }
 
@@ -3061,6 +2964,30 @@ fn probe_system_budget_mb() -> u64 {
     8192
 }
 
+fn split_spill_dir(disk_spill_dir: &Path) -> std::io::Result<(&Path, &str)> {
+    let sub = disk_spill_dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid disk_spill_dir"))?;
+    let root = disk_spill_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    Ok((root, sub))
+}
+
+fn open_spilled_shm_file_nofollow(shm_dir: &Path, path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    if staging_anchor(path).is_none() {
+        let rel = path.strip_prefix(shm_dir).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside shm_dir"))?;
+        let mut cur = open_staging_dir_nofollow(shm_dir)?;
+        if let Some(rel_p) = rel.parent() {
+            for comp in rel_p.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::Normal(seg) => cur = crate::db::child_directory(&cur, seg, false)?,
+                    _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-normal shm component")),
+                }
+            }
+        }
+    }
+    open_staging_regular_nofollow(path)
+}
+
 /// Out-of-Core Disk Spill: moves oldest `/dev/shm` cache entries into `disk_spill_dir` until
 /// `shm_dir` usage is at or below `max_shm_bytes * 8 / 10` (or `0` when `max_shm_bytes == 0`).
 pub fn spill_shm_to_disk_dir(
@@ -3068,14 +2995,29 @@ pub fn spill_shm_to_disk_dir(
     disk_spill_dir: &Path,
     max_shm_bytes: u64,
 ) -> std::io::Result<(usize, u64)> {
-    if !shm_dir.exists() {
-        return Ok((0, 0));
+    let (store_root, spill_sub) = split_spill_dir(disk_spill_dir)?;
+    register_store_root(store_root);
+    if let Err(e) = crate::db::open_store_subdir_fd(store_root, spill_sub, false) {
+        if e.kind() != std::io::ErrorKind::NotFound { return Err(e); }
+    }
+    if let Err(e) = open_staging_dir_nofollow(shm_dir) {
+        return if e.raw_os_error() == Some(libc::ELOOP) { Err(e) } else { Ok((0, 0)) };
     }
     let (mut total_size, mut files) = scan_evictable_shm_files(shm_dir, false);
+    #[cfg(test)]
+    if let Some(hook) = AFTER_SPILL_SCAN_HOOK.with(|h| h.borrow().clone()) { hook(shm_dir); }
     if total_size <= max_shm_bytes {
         return Ok((0, 0));
     }
-    fs::create_dir_all(disk_spill_dir)?;
+    let spill_fd = crate::db::open_store_subdir_fd(store_root, spill_sub, true)?;
+    for (fname, dt) in crate::db::list_dir_entries_fd(&spill_fd)? {
+        let is_lnk = dt == libc::DT_LNK || (dt == libc::DT_UNKNOWN && fname.to_str()
+            .and_then(|s| crate::db::c_store_leaf(s).ok())
+            .and_then(|c| crate::db::stat_in_dir_nofollow(&spill_fd, &c).ok())
+            .is_some_and(|(m, _, _)| (m & libc::S_IFMT) == libc::S_IFLNK));
+        if is_lnk { return Err(std::io::Error::from_raw_os_error(libc::ELOOP)); }
+    }
+    drop(spill_fd);
     let target_bytes = max_shm_bytes.saturating_mul(8) / 10;
     files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let (mut spilled_files, mut spilled_bytes) = (0usize, 0u64);
@@ -3086,21 +3028,21 @@ pub fn spill_shm_to_disk_dir(
         if is_staging_lease_held_on_self_or_ancestor(&path, shm_dir) {
             continue;
         }
-        let Some(file_name) = path.file_name() else {
-            continue;
-        };
-        let dest_path = disk_spill_dir.join(file_name);
-        let tmp_dest = stage_unique_tmp_path(&dest_path)?;
-        let move_res = fs::copy(&path, &tmp_dest)
-            .and_then(|_| fs::rename(&tmp_dest, &dest_path))
+        let Some(leaf) = path.file_name().and_then(|s| s.to_str()) else { continue; };
+        let move_res = open_spilled_shm_file_nofollow(shm_dir, &path)
+            .and_then(|(mut sf, sm)| {
+                use std::io::Read;
+                let mut buf = Vec::with_capacity(sm.len().min(64 * 1024 * 1024) as usize);
+                sf.read_to_end(&mut buf)?;
+                crate::db::write_in_store_subdir_durable(store_root, spill_sub, leaf, 0o644, &buf)
+                    .map_err(|e| e.downcast::<std::io::Error>().unwrap_or_else(std::io::Error::other))
+            })
             .and_then(|_| {
                 if try_remove_unleased_staged_file(&path) {
                     Ok(())
                 } else {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::WouldBlock,
-                        "staging file leased during spill",
-                    ))
+                    let _ = crate::db::unlink_in_store_subdir(store_root, spill_sub, leaf, false);
+                    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "staging file leased during spill"))
                 }
             });
         match move_res {
@@ -3109,13 +3051,8 @@ pub fn spill_shm_to_disk_dir(
                 spilled_files += 1;
                 spilled_bytes = spilled_bytes.saturating_add(sz);
             }
-            Err(e) => {
-                let _ = fs::remove_file(&tmp_dest);
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    let _ = fs::remove_file(&dest_path);
-                }
-                debug_log_cache_err("spill_shm_to_disk_dir(move)", &e);
-            }
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(e),
+            Err(e) => debug_log_cache_err("spill_shm_to_disk_dir(move)", &e),
         }
     }
     Ok((spilled_files, spilled_bytes))
@@ -3124,13 +3061,18 @@ pub fn spill_shm_to_disk_dir(
 /// Read a cache entry from `shm_path` in `/dev/shm` first, and if evicted under low RAM,
 /// seamlessly read it from `disk_spill_dir.join(shm_path.file_name()?)` on disk.
 pub fn read_shm_or_disk_spill(shm_path: &Path, disk_spill_dir: Option<&Path>) -> Option<Vec<u8>> {
-    if let Ok(bytes) = fs::read(shm_path) {
-        return Some(bytes);
+    match open_staging_regular_nofollow(shm_path) {
+        Ok((mut f, meta)) => {
+            use std::io::Read;
+            let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+            return f.read_to_end(&mut buf).ok().map(|_| buf);
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return None,
+        Err(_) => {}
     }
-    let spill_dir = disk_spill_dir?;
-    let file_name = shm_path.file_name()?;
-    let spill_path = spill_dir.join(file_name);
-    fs::read(spill_path).ok()
+    let (store_root, sub) = split_spill_dir(disk_spill_dir?).ok()?;
+    let leaf = shm_path.file_name()?.to_str()?;
+    crate::db::read_in_store_subdir(store_root, sub, leaf).ok().flatten().map(|(b, _)| b)
 }
 
 #[cfg(test)]
@@ -3288,6 +3230,7 @@ mod tests {
         fs::create_dir_all(&real_staging)?;
         let symlink_staging = root.join("store").join("staging");
         fs::create_dir_all(symlink_staging.parent().unwrap())?;
+        super::register_store_root(symlink_staging.parent().unwrap());
         std::os::unix::fs::symlink(&real_staging, &symlink_staging)?;
         assert!(super::acquire_flock(&symlink_staging.join("x.lock"), true, false).is_err());
         assert!(super::atomic_write_shm(&symlink_staging.join("x.json"), b"{}").is_err());
@@ -6458,4 +6401,76 @@ mod tests {
             Err(p) => std::panic::resume_unwind(p),
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_peerlock6_anchored_staging_and_distilled_nofollow_regressions() -> anyhow::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        with_identity_fallback_env("peerlock6", |root| {
+            let (outside, fifo, dkey) = (root.join("outside"), root.join("outside/d.fifo"), blake3::hash(b"Foo.bartheorem bar : True").to_hex());
+            fs::create_dir_all(outside.join("splits"))?;
+            fs::write(outside.join("forged_hints.json"), format!("{{\"{dkey}\":[\"Forged.c\"]}}"))?;
+            fs::write(outside.join("forged_nodes.json"), format!("{{\"{dkey}\":777}}"))?;
+            assert_eq!(unsafe { libc::mkfifo(std::ffi::CString::new(fifo.as_os_str().as_bytes())?.as_ptr(), 0o600) }, 0);
+            assert_peerlock6_contracts(root, &outside, &fifo)
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn assert_peerlock6_contracts(root: &Path, outside: &Path, fifo: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    struct EnvRestore([(&'static str, Option<std::ffi::OsString>); 2]);
+    impl Drop for EnvRestore { fn drop(&mut self) { for (k, v) in &self.0 { match v { Some(x) => std::env::set_var(k, x), None => std::env::remove_var(k) } } } }
+    let _er = EnvRestore([("TURBO_LEAN_HOME", std::env::var_os("TURBO_LEAN_HOME")), ("TURBO_LEAN_STAGING_DIR", std::env::var_os("TURBO_LEAN_STAGING_DIR"))]);
+    let (pub755, real_st, sym_st, ws_pkg, caller_st, proj) = (
+        root.join("p755"), root.join("real_st"), root.join("sym/staging"),
+        root.join("staging/my_pkg"), root.join("caller/staging"), root.join("tproj"),
+    );
+    for d in [&pub755, &real_st, sym_st.parent().unwrap(), &ws_pkg, &caller_st, &proj] { fs::create_dir_all(d)?; }
+    symlink(&real_st, &sym_st)?;
+    for d in [pub755.clone(), root.join("staging"), ws_pkg.clone(), caller_st.clone()] { fs::set_permissions(&d, fs::Permissions::from_mode(0o755))?; }
+    std::env::set_var("TURBO_LEAN_STAGING_DIR", &pub755);
+    let st = crate::db::TurboStore::open(Some(&sym_st))?;
+    assert_eq!(st.fast_staging_dir(), sym_st.join("staging"));
+    ensure_private_dir_all(&st.fast_staging_dir().join("file_splits_v11"))?;
+    drop(open_staging_dir_nofollow(&st.fast_staging_dir())?);
+    drop(StagedTempFile::write(st.fast_staging_dir().join("x.tmp"), b"x")?);
+    drop(acquire_publish_flock(&ws_pkg, true, false)?);
+    for rp in [root.join("staging/out/receipt.json"), root.join("staging/receipt.json")] { write_build_receipt_atomic(&rp, &BuildReceipt::default())?; }
+    std::env::set_var("TURBO_LEAN_STAGING_DIR", &caller_st);
+    ensure_private_dir_all(&caller_st.join("transport"))?;
+    assert!((fs::symlink_metadata(&caller_st)?.permissions().mode() & 0o777) == 0o755 && (fs::symlink_metadata(caller_st.join("transport"))?.permissions().mode() & 0o777) == 0o700);
+
+    fs::write(proj.join("turbo-lean.toml"), "[telemetry]\nmode = \"metrics\"\n")?;
+    let plain_st = crate::db::TurboStore::open(Some(&root.join("d2_st")))?;
+    std::env::set_var("TURBO_LEAN_HOME", &plain_st.root);
+    std::env::set_var("TURBO_LEAN_STAGING_DIR", plain_st.root.join("staging"));
+    for (fh, fn_) in [(outside.join("forged_hints.json"), outside.join("forged_nodes.json")), (fifo.to_path_buf(), fifo.to_path_buf())] {
+        for (p, tgt) in [(plain_st.root.join("staging/distilled_hints.json"), &fh), (plain_st.root.join("distilled_hints.json"), &fh),
+            (plain_st.root.join("staging/distilled_proof_nodes.json"), &fn_), (plain_st.root.join("distilled_proof_nodes.json"), &fn_)] {
+            let _ = fs::remove_file(&p);
+            symlink(tgt, &p)?;
+        }
+        assert!(lookup_distilled_constants("Foo.bar", "theorem bar : True").is_empty() && lookup_distilled_proof_term_nodes("Foo.bar", "theorem bar : True").is_none());
+        record_distilled_constants("Foo.bar", "theorem bar : True", &["Nat.add".into()]);
+        record_distilled_proof_term_nodes(&proj, "Foo.bar", "theorem bar : True", 55);
+        assert!(lookup_distilled_constants("Foo.bar", "theorem bar : True").is_empty() && lookup_distilled_proof_term_nodes("Foo.bar", "theorem bar : True").is_none());
+    }
+    std::env::set_var("TURBO_LEAN_HOME", &sym_st);
+    std::env::set_var("TURBO_LEAN_STAGING_DIR", &pub755);
+    record_distilled_constants("Foo.bar", "theorem bar : True", &["Nat.add".into()]);
+    record_distilled_proof_term_nodes(&proj, "Foo.bar", "theorem bar : True", 55);
+    assert_eq!(lookup_distilled_constants("Foo.bar", "theorem bar : True"), vec!["Nat.add".to_string()]);
+    assert_eq!(lookup_distilled_proof_term_nodes("Foo.bar", "theorem bar : True"), Some(55));
+
+    let (sp_sub, sp_mv, out_sp) = (st.fast_staging_dir().join("mid"), root.join("mid_mv"), outside.join("splits"));
+    ensure_private_dir_all(&sp_sub)?;
+    fs::write(sp_sub.join("item.json"), [b'Z'; 128])?;
+    set_after_spill_scan_hook(Some(std::rc::Rc::new(move |_| { fs::rename(&sp_sub, &sp_mv).unwrap(); symlink(&out_sp, &sp_sub).unwrap(); })));
+    let res = spill_shm_to_disk_dir(&st.fast_staging_dir(), &st.root.join("disk_spill"), 0);
+    set_after_spill_scan_hook(None);
+    assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::ELOOP));
+    assert!(!st.root.join("disk_spill/item.json").exists());
+    Ok(())
 }

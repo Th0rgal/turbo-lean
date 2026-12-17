@@ -194,6 +194,34 @@ FIXTURES = {
     "FxRealizeBridge": "module\nimport FxRealizeB\npublic import FxRealizeA\npublic theorem step_bridge : True := trivial\n",
     "FxRealizeConsumer": "module\npublic import FxRealizeBridge\npublic theorem step_ge_one (n : Nat) : 1 ≤ stepFn n := by\n  fun_cases stepFn n <;> simp_all [stepFn] <;> omega\n",
     "FxUnsafeDef": "unsafe def badUnsafe (n : Nat) : Nat := badUnsafe n\n",
+    # #812: imported universe-polymorphic wrappers (cedar-spec's `Set`/`Map`) admit `Value`.
+    "FxCedarData": "universe u v\ninductive CSet (α : Type u) where\n  | mk (l : List α)\n"
+    "inductive CMap (α : Type u) (β : Type v) where\n  | mk : List (α × β) → CMap α β\n"
+    "structure Bag (α : Type u) where\n  sets : CSet α\n  counts : List (α × Nat)\n",
+    "FxCedarValue": "import FxCedarData\ninductive Value where\n  | prim (n : Nat)\n"
+    "  | set (s : CSet Value)\n  | record (m : CMap String Value)\n  | bag (b : Bag Value)\n",
+    # An imported `unsafe` container is never a plain container.
+    "FxUnsafeBox": "unsafe inductive USet (α : Type) where\n  | mk (l : List α)\n",
+    "FxUnsafeNest": "import FxUnsafeBox\nunsafe inductive UVal where\n  | leaf : Nat → UVal\n"
+    "  | set : USet UVal → UVal\n",
+    # #834: Aesop `637fdbb` shapes (`Aesop/Tree/Data.lean`, `Aesop/Tree/AddRapp.lean`): mutual
+    # `unsafe inductive`s nested through safe structures under `IO.Ref`, `lcProof` inside an
+    # `unsafe def`, and a safe `@[implemented_by]` bridge over `Array` into that code.
+    "Fx834Aesop": "namespace Fx834\n"
+    "structure GoalData (Rapp MVarCluster : Type) where\n"
+    "  id : Nat\n  parent : MVarCluster\n  children : Array Rapp\n"
+    "structure RappData (Goal MVarCluster : Type) where\n"
+    "  id : Nat\n  parent : Goal\n  children : Array MVarCluster\n"
+    "mutual\n"
+    "  unsafe inductive GoalUnsafe where\n    | mk (d : IO.Ref (GoalData RappUnsafe MVarClusterUnsafe))\n"
+    "  unsafe inductive RappUnsafe where\n    | mk (d : IO.Ref (RappData GoalUnsafe MVarClusterUnsafe))\n"
+    "  unsafe inductive MVarClusterUnsafe where\n    | mk (goals : IO.Ref (Array GoalUnsafe))\n"
+    "end\n"
+    "unsafe def copyGoals (goals : Array GoalUnsafe) (i : Nat) : GoalUnsafe :=\n  goals[i]'lcProof\n"
+    "unsafe def addRappUnsafe (xs : Array Nat) : Nat :=\n"
+    "  match copyGoals #[] xs.size with\n  | .mk _ => xs.size\n"
+    "@[implemented_by addRappUnsafe]\ndef addRapp (xs : Array Nat) : Nat := xs.size\n"
+    "end Fx834\n",
     "FxMainA": "def main : IO Unit := pure ()\ntheorem mainA_ok : (1 : Nat) = 1 := rfl\n",
     "FxMainB": "def main : IO UInt32 := pure 0\ntheorem mainB_ok : (2 : Nat) = 2 := rfl\n",
     # Stage B two-sided `MetaGateSpec` / `CveSubspec` kernel gate surface: a
@@ -619,6 +647,56 @@ class KernelGateAudit(unittest.TestCase):
         self.assert_rejected("FxDupIllTyped", "duplicate realized theorem `chk_ok` in `FxDupIllTyped` failed kernel check")
         self.assert_rejected("FxDupDivergentDef", "already contains 'chk'")
         self.assert_replay_rejected("FxDupDivergentDef", "`FxDupDivergentDef` redeclares imported constant `chk`")
+
+    def audit_env(self, mods: list[str], **extra_env: str) -> dict:
+        res = subprocess.run([str(ZYGOTE), "--audit-modules", *mods], env=dict(self.env, **extra_env),
+                             capture_output=True, text=True, timeout=120)
+        self.assertNotIn("PANIC", res.stderr, res.stderr)
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def assert_violations(self, r: dict, present: list[str], absent: list[str] = ()) -> None:
+        for n in present:
+            self.assertTrue(any(n in v for v in r["violations"]), (n, r))
+        for n in absent:
+            self.assertFalse(any(n in v for v in r["violations"]), (n, r))
+
+    def test_nested_inductive_through_imported_wrappers_accepted(self) -> None:
+        # #812: `Cedar.Spec.Value` through imported polymorphic `Set`/`Map` and a wrapper over them.
+        r = self.audit("FxCedarData", "FxCedarValue")
+        self.assertTrue(r["ok"], r)
+        # A negative occurrence through an admitted wrapper never reaches the gate: the kernel
+        # refuses it (Lean's error recovery would leave a `sorryAx` stub, so it is not in `lean/`).
+        neg = self.tmp / "FxCedarNeg.lean"
+        neg.write_text("import FxCedarData\ninductive Neg812 : Type where\n  | set (s : CSet (Neg812 → Bool))\n")
+        res = subprocess.run(["lean", str(neg)], cwd=self.tmp, env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("non positive occurrence", res.stdout + res.stderr)
+
+    def test_nested_inductive_through_imported_unsafe_container_rejected(self) -> None:
+        r = self.audit_env(["FxUnsafeNest"], TURBO_LEAN_ALLOWED_UNSAFE="USet")
+        self.assertFalse(r["ok"], r)
+        self.assert_violations(r, ["unsafe inductive `UVal`", "nested inductive type `UVal`"])
+
+    def test_unsafe_meta_code_gated_by_unsafe_and_implemented_by_allow(self) -> None:
+        # #834: with no allowlist every unsafe constant and the bridge are rejected.
+        fx = "Fx834."
+        r = self.audit_env(["Fx834Aesop"])
+        self.assertFalse(r["ok"], r)
+        self.assert_violations(r, [
+            f"unsafe inductive `{fx}GoalUnsafe`", f'configure [unsafe] allow = ["{fx}GoalUnsafe"]',
+            f"nested inductive type `{fx}RappUnsafe`", f"unsafe declaration `{fx}copyGoals`",
+            f"extern/implemented_by bypass on `{fx}addRapp`"])
+        # `[unsafe] allow` admits the unsafe inductives, their nesting and `lcProof`, but
+        # the safe `@[implemented_by]` bridge over `Array` stays rejected.
+        r = self.audit_env(["Fx834Aesop"], TURBO_LEAN_ALLOWED_UNSAFE="Fx834.*")
+        self.assertFalse(r["ok"], r)
+        self.assertEqual(len(r["violations"]), 1, r)
+        self.assert_violations(r, [f"extern/implemented_by bypass on `{fx}addRapp`"],
+                               ["unsafe", "nested inductive", "lcProof"])
+        # With `[implemented_by] allow` too, the module passes, as Aesop does under the same config.
+        r = self.audit_env(["Fx834Aesop"], TURBO_LEAN_ALLOWED_UNSAFE="Fx834.*",
+                           TURBO_LEAN_ALLOWED_IMPLEMENTED_BY="Fx834.addRapp")
+        self.assertTrue(r["ok"], r)
 
     def test_colliding_root_main_modules_bisect_in_child_processes(self) -> None:
         r = self.audit("FxMainA", "FxMainB")

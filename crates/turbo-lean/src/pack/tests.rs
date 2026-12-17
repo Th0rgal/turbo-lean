@@ -8,6 +8,36 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 
+fn publish_test_trusted_module_unit(
+    store: &mut TurboStore,
+    action_key: &str,
+    items: &[(&[u8], &str, &str)],
+    duration_ms: i64,
+    heartbeats: i64,
+) -> Result<()> {
+    let staged: Vec<(String, Vec<u8>, String, String, u64)> = items
+        .iter()
+        .map(|(bytes, kind, rel_path)| {
+            (
+                blake3::hash(bytes).to_hex().to_string(),
+                bytes.to_vec(),
+                (*kind).to_string(),
+                (*rel_path).to_string(),
+                bytes.len() as u64,
+            )
+        })
+        .collect();
+    if let SingleflightOutcome::Leader(mut lease) =
+        store.acquire_singleflight(action_key, "v4.36.0", "module_unit", "trusted")?
+    {
+        let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+        let guard = store.native_ingest_guard()?;
+        let entries = store.stage_blob_batch(&staged, "trusted", 0, Some((&guard, &mut lease)))?;
+        store.publish_action(&lease, &entries, duration_ms, 0, heartbeats, "trusted")?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn verifier_helpers_fail_closed_when_toolchain_siblings_are_missing() -> Result<()> {
@@ -1494,54 +1524,29 @@ fn test_configured_pubkey_honored_over_allow_unattested_and_trusted_promotion_re
     let good_payload = b"legit-olean-bytes";
     let evil_payload = b"injected-untrusted-extra-olean";
     let good_bh = store_ut.store_immutable_blob(good_payload, "olean", "trusted", 0)?;
-    let evil_bh = store_ut.store_immutable_blob(evil_payload, "olean", "trusted", 0)?;
-    if let SingleflightOutcome::Leader(lease) =
-        store_ut.acquire_singleflight("mod-act-promo", "v4.36.0", "module_unit", "trusted")?
-    {
-        store_ut.publish_action(
-            &lease,
-            &[
-                BlobEntry {
-                    blob_hash: good_bh.clone(),
-                    kind: "olean".into(),
-                    size_bytes: good_payload.len() as u64,
-                    rel_path: "build/lib/lean/Good.olean".into(),
-                },
-                BlobEntry {
-                    blob_hash: evil_bh.clone(),
-                    kind: "olean".into(),
-                    size_bytes: evil_payload.len() as u64,
-                    rel_path: "build/lib/lean/EvilInjected.olean".into(),
-                },
-            ],
-            1,
-            0,
-            0,
-            "trusted",
-        )?;
-    }
+    let _evil_bh = store_ut.store_immutable_blob(evil_payload, "olean", "trusted", 0)?;
+    publish_test_trusted_module_unit(
+        &mut store_ut,
+        "mod-act-promo",
+        &[
+            (good_payload, "olean", "build/lib/lean/Good.olean"),
+            (evil_payload, "olean", "build/lib/lean/EvilInjected.olean"),
+        ],
+        1,
+        0,
+    )?;
     let unsigned_extra_pack = dir_untrusted_src.join("unsigned_extra.tlpack");
     export_pack_with_signing_key(&store_ut, &unsigned_extra_pack, true, None)?;
 
     let good_bh_tr = store_tr.store_immutable_blob(good_payload, "olean", "trusted", 0)?;
     assert_eq!(good_bh, good_bh_tr);
-    if let SingleflightOutcome::Leader(lease) =
-        store_tr.acquire_singleflight("mod-act-promo", "v4.36.0", "module_unit", "trusted")?
-    {
-        store_tr.publish_action(
-            &lease,
-            &[BlobEntry {
-                blob_hash: good_bh_tr.clone(),
-                kind: "olean".into(),
-                size_bytes: good_payload.len() as u64,
-                rel_path: "build/lib/lean/Good.olean".into(),
-            }],
-            1,
-            0,
-            0,
-            "trusted",
-        )?;
-    }
+    publish_test_trusted_module_unit(
+        &mut store_tr,
+        "mod-act-promo",
+        &[(good_payload, "olean", "build/lib/lean/Good.olean")],
+        1,
+        0,
+    )?;
     let sk_hex = "3333333333333333333333333333333333333333333333333333333333333333";
     let pk_hex = crate::receipt::ed25519_verifying_key_hex(&[0x33u8; 32]);
     let wrong_pk_hex = crate::receipt::ed25519_verifying_key_hex(&[0x44u8; 32]);
@@ -1727,42 +1732,22 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
     let mut store_b = TurboStore::open(Some(&root_b))?;
     let pay_a = b"deferred-pack-payload-alpha";
     let pay_b = b"deferred-pack-payload-bravo";
-    let bh_a = store_a.store_immutable_blob(pay_a, "olean", "trusted", 0)?;
-    let bh_b = store_b.store_immutable_blob(pay_b, "olean", "trusted", 0)?;
-    if let SingleflightOutcome::Leader(l) =
-        store_a.acquire_singleflight("def-act-alpha", "v4.36.0", "module_unit", "trusted")?
-    {
-        store_a.publish_action(
-            &l,
-            &[BlobEntry {
-                blob_hash: bh_a.clone(),
-                kind: "olean".into(),
-                size_bytes: pay_a.len() as u64,
-                rel_path: "build/lib/lean/Alpha.olean".into(),
-            }],
-            1,
-            0,
-            0,
-            "trusted",
-        )?;
-    }
-    if let SingleflightOutcome::Leader(l) =
-        store_b.acquire_singleflight("def-act-bravo", "v4.36.0", "module_unit", "trusted")?
-    {
-        store_b.publish_action(
-            &l,
-            &[BlobEntry {
-                blob_hash: bh_b.clone(),
-                kind: "olean".into(),
-                size_bytes: pay_b.len() as u64,
-                rel_path: "build/lib/lean/Bravo.olean".into(),
-            }],
-            1,
-            0,
-            0,
-            "trusted",
-        )?;
-    }
+    let _bh_a = store_a.store_immutable_blob(pay_a, "olean", "trusted", 0)?;
+    let _bh_b = store_b.store_immutable_blob(pay_b, "olean", "trusted", 0)?;
+    publish_test_trusted_module_unit(
+        &mut store_a,
+        "def-act-alpha",
+        &[(pay_a, "olean", "build/lib/lean/Alpha.olean")],
+        1,
+        0,
+    )?;
+    publish_test_trusted_module_unit(
+        &mut store_b,
+        "def-act-bravo",
+        &[(pay_b, "olean", "build/lib/lean/Bravo.olean")],
+        1,
+        0,
+    )?;
     let pack_a = root_a.join("alpha.tlpack");
     let pack_b = root_b.join("bravo.tlpack");
     export_pack_with_signing_key(&store_a, &pack_a, true, None)?;
@@ -2068,23 +2053,13 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
     let mut store_src = TurboStore::open(Some(&root_src))?;
     let good_payload = b"verified-pack-export-olean-payload-".repeat(24);
     let bh = store_src.store_immutable_blob(&good_payload, "olean", "trusted", 0)?;
-    if let SingleflightOutcome::Leader(l) =
-        store_src.acquire_singleflight("exp-int-act-1", "v4.36.0", "module_unit", "trusted")?
-    {
-        store_src.publish_action(
-            &l,
-            &[BlobEntry {
-                blob_hash: bh.clone(),
-                kind: "olean".into(),
-                size_bytes: good_payload.len() as u64,
-                rel_path: "build/lib/lean/ExpInt.olean".into(),
-            }],
-            1,
-            0,
-            0,
-            "trusted",
-        )?;
-    }
+    publish_test_trusted_module_unit(
+        &mut store_src,
+        "exp-int-act-1",
+        &[(&good_payload, "olean", "build/lib/lean/ExpInt.olean")],
+        1,
+        0,
+    )?;
 
     // 1. Seed a valid cached v3 header-only export and valid shared CAS entry, then corrupt
     //    the shared CAS entry with same-length bytes AND corrupt the store CAS entry:
@@ -2505,24 +2480,14 @@ fn test_speed3_v1_signed_pack_backward_compat_and_v2_replay_tamper_rejected() ->
 
     // Now build a v2-signed pack carrying `replayed_oleans` and verify any field mutation fails closed.
     let mut src_v2 = TurboStore::open(Some(&dir.join("src_v2")))?;
-    let bh2 = src_v2.store_immutable_blob(payload, "olean", "trusted", 0)?;
-    if let SingleflightOutcome::Leader(lease) =
-        src_v2.acquire_singleflight("speed3-v2-act", "v4.36.0", "module_unit", "trusted")?
-    {
-        src_v2.publish_action(
-            &lease,
-            &[BlobEntry {
-                blob_hash: bh2,
-                kind: "olean".into(),
-                size_bytes: payload.len() as u64,
-                rel_path: "build/lib/lean/V2Mod.olean".into(),
-            }],
-            10,
-            0,
-            0,
-            "trusted",
-        )?;
-    }
+    let _bh2 = src_v2.store_immutable_blob(payload, "olean", "trusted", 0)?;
+    publish_test_trusted_module_unit(
+        &mut src_v2,
+        "speed3-v2-act",
+        &[(payload, "olean", "build/lib/lean/V2Mod.olean")],
+        10,
+        0,
+    )?;
     src_v2.record_kernel_replayed_olean(
         &"11".repeat(32),
         &"22".repeat(32),
@@ -2842,26 +2807,13 @@ fn test_uver7_migration_purges_locks_sidecars_and_pending_deferred_spools() -> R
     let mut src_store = TurboStore::open(Some(&src_dir))?;
     let payload = b"pre-epoch-v7-blob";
     let bh = src_store.store_immutable_blob(payload, "olean", "trusted", 0)?;
-    if let SingleflightOutcome::Leader(lease) = src_store.acquire_singleflight(
+    publish_test_trusted_module_unit(
+        &mut src_store,
         "pre-epoch-v7-action",
-        "v4.36.0",
-        "module_unit",
-        "trusted",
-    )? {
-        src_store.publish_action(
-            &lease,
-            &[BlobEntry {
-                blob_hash: bh.clone(),
-                kind: "olean".into(),
-                size_bytes: payload.len() as u64,
-                rel_path: "build/lib/lean/PreEpoch.olean".into(),
-            }],
-            1,
-            0,
-            1,
-            "trusted",
-        )?;
-    }
+        &[(payload, "olean", "build/lib/lean/PreEpoch.olean")],
+        1,
+        1,
+    )?;
     let pack_path = dir.join("pre_epoch.tlpack");
     export_pack(&src_store, &pack_path, true)?;
     let (_, _, _, v3_bytes) =
@@ -2979,23 +2931,13 @@ fn test_epoch_mismatch_and_same_epoch_locks_sidecars_and_spools() -> Result<()> 
     let mut src = TurboStore::open(Some(&src_dir))?;
     let payload = b"epoch-sidecar-blob";
     let bh = src.store_immutable_blob(payload, "olean", "trusted", 0)?;
-    if let SingleflightOutcome::Leader(lease) =
-        src.acquire_singleflight("epoch-sidecar-act", "v4.36.0", "module_unit", "trusted")?
-    {
-        src.publish_action(
-            &lease,
-            &[BlobEntry {
-                blob_hash: bh.clone(),
-                kind: "olean".into(),
-                size_bytes: payload.len() as u64,
-                rel_path: "build/lib/lean/EpochSidecar.olean".into(),
-            }],
-            1,
-            0,
-            1,
-            "trusted",
-        )?;
-    }
+    publish_test_trusted_module_unit(
+        &mut src,
+        "epoch-sidecar-act",
+        &[(payload, "olean", "build/lib/lean/EpochSidecar.olean")],
+        1,
+        1,
+    )?;
     let pack_path = dir.join("epoch_sidecar.tlpack");
     export_pack(&src, &pack_path, true)?;
     let (_, _, _, v3_bytes) =
@@ -3396,6 +3338,84 @@ fn test_import_refuses_nonportable_blobs_from_other_arch() -> Result<()> {
         (1, 1)
     );
 
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// #796: after a fast-local build only `local_unaudited` actions exist; `export` must fail loudly
+/// (writing nothing) instead of an rc-0 empty pack, unless `--allow-empty`; audited work round-trips.
+#[test]
+fn test_export_refuses_silent_empty_pack_over_local_unaudited_store() -> Result<()> {
+    // The fixture root takes the env lock on first use: resolve it before locking.
+    let dir = session_fixture_root().join(format!(
+        "tl_export_unaudited_{}_{}",
+        std::process::id(),
+        next_tmp_id()
+    ));
+    let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = TurboStore::open(Some(&dir.join("src")))?;
+    let export = |store: &TurboStore, out: &Path, allow_empty: bool| {
+        run_export_command_with_delta(
+            store,
+            true,
+            out.to_path_buf(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            allow_empty,
+        )
+    };
+    // An empty store still exports an empty pack (nothing was skipped).
+    export(&store, &dir.join("blank.tlpack"), false)?;
+    let publish = |store: &mut TurboStore, key: &str, payload: &[u8], td: &str| -> Result<()> {
+        let hash = store.store_immutable_blob(payload, "olean", td, 0)?;
+        if let SingleflightOutcome::Leader(lease) =
+            store.acquire_singleflight(key, "v4.36.0", "module_full", td)?
+        {
+            let blob = BlobEntry {
+                blob_hash: hash,
+                kind: "olean".into(),
+                size_bytes: payload.len() as u64,
+                rel_path: format!("{key}.olean"),
+            };
+            store.publish_action(&lease, &[blob], 10, 0, 0, td)?;
+        }
+        Ok(())
+    };
+    publish(
+        &mut store,
+        "fast-local",
+        b"unaudited-olean",
+        "local_unaudited",
+    )?;
+    let out = dir.join("full.tlpack");
+    let err = format!("{:#}", export(&store, &out, false).unwrap_err());
+    assert!(
+        err.contains("local_unaudited")
+            && err.contains("build --audit")
+            && err.contains("--allow-empty"),
+        "{err}"
+    );
+    assert!(
+        !out.exists(),
+        "a refused export must not leave an empty pack behind"
+    );
+    // A `--cone` that selects nothing audited is refused after the fact.
+    assert!(ensure_export_not_silently_empty(&store, Some((0, 0))).is_err());
+    export(&store, &out, true)?;
+    assert_eq!(&fs::read(&out)?[..4], b"TLPK");
+    // Audited actions export (the unaudited one stays local) and import cleanly elsewhere.
+    publish(&mut store, "audited", b"audited-olean", "trusted")?;
+    export(&store, &out, false)?;
+    ensure_export_not_silently_empty(&store, Some((1, 1)))?;
+    let mut dst = TurboStore::open(Some(&dir.join("dst")))?;
+    assert_eq!(
+        import_pack_with_policy(&mut dst, &out, Some("trusted"), None, true)?,
+        (1, 1)
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
