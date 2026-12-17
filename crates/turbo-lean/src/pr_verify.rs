@@ -31020,6 +31020,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             native_unsupported: None,
             lib_name: None,
             link_unsupported: None,
+            refused_src_dir: None,
         }
     }
 

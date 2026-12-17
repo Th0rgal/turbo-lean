@@ -1886,7 +1886,20 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
     olean_path: &Path,
     allowed_axioms: &[String],
 ) -> Result<bool> {
-    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false)
+    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false, false)
+}
+
+/// [`verify_imported_package_module_source_hygiene`] for a gate that kernel-replays every
+/// imported module and policy-audits only those it returns `true` for: root-package and
+/// FFI-admitted modules (as `check` / `pr-verify`), plus every dependency module that is NOT in
+/// a clean git-pinned manifest package and every `.olean` with no owning package.
+pub(crate) fn imported_module_needs_policy_audit(
+    cfg: &ProjectConfig,
+    mod_name: &str,
+    olean_path: &Path,
+    allowed_axioms: &[String],
+) -> Result<bool> {
+    verify_package_module_source_hygiene(cfg, mod_name, olean_path, allowed_axioms, false, true)
 }
 
 fn verify_package_module_source_hygiene(
@@ -1895,6 +1908,7 @@ fn verify_package_module_source_hygiene(
     olean_path: &Path,
     allowed_axioms: &[String],
     allow_root_exe: bool,
+    audit_unpinned_deps: bool,
 ) -> Result<bool> {
     let mut specs = Vec::new();
     let root_importable = resolve_importable_module_in_package(&cfg.root_pkg, true, mod_name);
@@ -1981,7 +1995,7 @@ fn verify_package_module_source_hygiene(
                 olean_path.display()
             );
         }
-        return Ok(false);
+        return Ok(audit_unpinned_deps);
     };
     anyhow::ensure!(
         earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), mod_name).is_none(),
@@ -1996,8 +2010,11 @@ fn verify_package_module_source_hygiene(
             olean_path.display(), spec.pkg_name, canon_expected.display()
         );
     }
-    check_src_hygiene(&spec.src_path, !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec))?;
-    Ok(spec.is_root_pkg || crate::splitter::module_has_allowed_ffi(mod_name))
+    let pinned_dep = !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec);
+    check_src_hygiene(&spec.src_path, pinned_dep)?;
+    Ok(spec.is_root_pkg
+        || crate::splitter::module_has_allowed_ffi(mod_name)
+        || (audit_unpinned_deps && !pinned_dep))
 }
 
 fn resolve_standalone_root_pkg_source(cfg: &ProjectConfig, mod_name: &str) -> Option<PathBuf> {
@@ -2866,7 +2883,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
             anyhow::bail!("unidentified or shadowed prebuilt module {m}");
         }
         let needs_audit =
-            verify_package_module_source_hygiene(&cfg, &m, &path, allowed_axioms, allow_top_exe)?;
+            verify_package_module_source_hygiene(&cfg, &m, &path, allowed_axioms, allow_top_exe, false)?;
         cone.push((m, path, needs_audit));
     }
     // One row for the whole cone replaces thousands of per-module authority lookups (each
