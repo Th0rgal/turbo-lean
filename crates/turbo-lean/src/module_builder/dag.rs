@@ -4805,17 +4805,18 @@ pub(super) fn scan_lean_number(s: &str) -> Option<usize> {
     } else if bare_dot && s[i..].chars().next().is_some_and(|c| is_lean_id_first(c) || c == '«') { return None; }
     Some(i)
 }
+/// Words no lakefile may contain: metaprogramming, elaboration-time IO and `buildType`.
+pub(super) const FORBIDDEN_IDENTS: [&str; 41] = [
+    "run_io", "run_cmd", "run_elab", "run_meta", "run_tac", "buildType", "elab", "elab_rules", "elab_stx_quot", "macro", "macro_rules",
+    "notation", "syntax", "declare_syntax_cat", "infix", "infixl", "infixr", "prefix", "postfix", "initialize", "builtin_initialize",
+    "set_option", "local", "scoped", "attribute", "instance", "unsafe", "html%", "register_option", "register_builtin_option",
+    "register_linter_set", "register_simp_attr", "register_label_attr", "register_grind_attr", "register_sym_simp_attr",
+    "register_sym_simp", "register_sym_dsimp", "register_tactic_tag", "register_try?_tactic", "register_error_explanation", "register_parser_alias",
+];
 pub(super) fn lakefile_lexical_guard(
     src: &str,
     is_root_pkg: bool,
 ) -> std::result::Result<(String, String, BTreeSet<usize>), String> {
-    const FORBIDDEN_IDENTS: [&str; 41] = [
-        "run_io", "run_cmd", "run_elab", "run_meta", "run_tac", "buildType", "elab", "elab_rules", "elab_stx_quot", "macro", "macro_rules",
-        "notation", "syntax", "declare_syntax_cat", "infix", "infixl", "infixr", "prefix", "postfix", "initialize", "builtin_initialize",
-        "set_option", "local", "scoped", "attribute", "instance", "unsafe", "html%", "register_option", "register_builtin_option",
-        "register_linter_set", "register_simp_attr", "register_label_attr", "register_grind_attr", "register_sym_simp_attr",
-        "register_sym_simp", "register_sym_dsimp", "register_tactic_tag", "register_try?_tactic", "register_error_explanation", "register_parser_alias",
-    ];
     let forbidden_word = |word: &str| -> std::result::Result<(), String> {
         match word.split('.').find(|s| FORBIDDEN_IDENTS.contains(s)) {
             Some(bad) => Err(format!("`{bad}`")),
@@ -5657,28 +5658,137 @@ pub(crate) fn parse_lakefile_lean_without_disk_inputs(pkg_root: &Path, lean_path
     parse_lakefile_lean_inner(pkg_root, lean_path, is_root_pkg, false)
 }
 
-pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
-    let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
-    let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
-    let (guarded, flat, multiline_lines) = lakefile_lexical_guard(&raw, is_root_pkg)
-        .map_err(|e| anyhow::anyhow!("Unsupported Lean syntax in {}: {}: fail-closed static Lake config gate", lean_path.display(), e))?;
-    if guarded != splitter::strip_lean_comments(&raw) {
-        anyhow::bail!("Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate", lean_path.display());
-    }
-    let clean: String = raw.char_indices().map(|(b, c)| if flat.as_bytes()[b] == raw.as_bytes()[b] { c } else { ' ' }).collect();
-    let lean_option_bindings = collect_lakefile_abbrevs_with_policy(&clean, is_root_pkg);
-    let tokens_per_line = lean_tokens_by_line(&clean);
-    if lean_option_bindings.scoped {
-        let has_opt_tok = tokens_per_line.iter().any(|l| l.iter().any(|t| matches!(*t, "leanOptions" | "moreLeanArgs" | "weakLeanArgs")));
-        if has_opt_tok || (tokens_per_line.iter().any(|l| l.contains(&"needs")) && (is_root_pkg || !lakefile_is_plain_with_policy(&clean, is_root_pkg))) {
-            let at = match lakefile_first_non_plain_line(&clean, is_root_pkg) {
-                Some(n) => format!(" at line {n} (`{}`)", raw.lines().nth(n - 1).unwrap_or_default().trim()),
-                None => " (an `abbrev`/`def` with a dotted or reserved name)".to_string(),
+/// #810: blank (keeping line numbers) the root lakefile's commands that never shape what
+/// `lake build` compiles: a `script` (Lake runs it only under `lake run` / `lint` / `test`), a
+/// helper `def`/`abbrev` nothing outside such blocks names, and `meta if get_config? <k> = some
+/// "<v>" then require ...`, which Lake takes only with `-K <k>=<v>` (turbo-lean passes none, and
+/// reads packages from `lake-manifest.json` either way). A block is blanked only if it parses like
+/// a dependency's hook (`CustomBody`) or `require` (`RequirePhase`), no line past its header
+/// starts another command, and it holds no code Lake's elaboration of the lakefile could run
+/// (`by`, `%` elaborators, `#` commands, attributes, `«»`, `FORBIDDEN_IDENTS`); otherwise the gate
+/// refuses it as before. A `meta if` whose package a source of the package may import fails closed.
+pub(super) fn blank_inert_root_commands(raw: &str, pkg_root: &Path, lean_path: &Path) -> Result<String> {
+    // Raw strings, char literals holding a quote or `\`, and `«»` names the guard refuses are lexed
+    // differently by the line scanners: leave such files to the guard.
+    let odd_guil = raw.split('«').skip(1).any(|s| s.split_once('»').is_none_or(|(n, _)| n.contains("--") || !n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '\'' | '!' | '?'))));
+    let raw_str = raw.match_indices('r').any(|(i, _)| matches!(raw[i + 1..].chars().next(), Some('"' | '#')) && !raw[..i].chars().next_back().is_some_and(|c| is_lean_id_rest(c) || c == '.'));
+    if odd_guil || raw_str || raw.contains("'\"") || raw.contains("'\\") { return Ok(raw.to_string()); }
+    // `lines`: comments blanked; `code`: string bodies blanked too (interpolations stay).
+    let (stripped, code_text) = (splitter::strip_lean_comments(raw), splitter::strip_string_literals(raw));
+    let (lines, code): (Vec<&str>, Vec<&str>) = (stripped.split('\n').collect(), code_text.split('\n').collect());
+    if lines.len() != code.len() || lines.len() != raw.split('\n').count() { return Ok(raw.to_string()); }
+    let starts: Vec<usize> = (0..code.len()).filter(|&i| code[i].starts_with(|c: char| !c.is_whitespace() && !matches!(c, ')' | ']' | '}' | '⟩')) && !["++", "|>", "<|"].iter().any(|p| code[i].starts_with(p))).collect();
+    let end_of = |k: usize| starts.get(k + 1).copied().unwrap_or(lines.len());
+    let words = |i: usize| code[i].split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?' | '.' | '#' | '%'))).filter(|w| !w.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    // A dependency-hook parse of lines `hdr..e` whose header continues at byte `off` (`CustomBody`).
+    let hook_ok = |hdr: usize, off: usize, e: usize, is_script: bool| {
+        let Some(mut b) = CustomBody::from_sig_tail(&lines[hdr][off..], char_col(&lines[hdr][..off]), is_script, !is_script, true) else { return false };
+        (hdr + 1..e).all(|i| { let t = lines[i].trim(); t.is_empty() || if lines[i].starts_with(char::is_whitespace) { b.advance_indented(t, lead_ws_cols(lines[i])) } else { b.advance_col0_continuation(t) } }) && b.is_complete()
+    };
+    // (first line, end, header line, name, allowed header commands, `meta if` packages)
+    let mut cands: Vec<(usize, usize, usize, String, [&str; 2], Vec<String>)> = Vec::new();
+    let (mut k, mut prev_attr) = (0, false);
+    while k < starts.len() {
+        let (s, h) = (starts[k], lines[starts[k]].trim_end());
+        k += 1;
+        let after_attr = std::mem::replace(&mut prev_attr, h.starts_with("@["));
+        let name_at = |line: &str, off: usize| clean_lake_ident(take_lake_decl_name_token(&line[off..]).trim_end_matches('.'));
+        if !after_attr && matches!(h, "@[lint_driver]" | "@[test_driver]") && k < starts.len() && lines[starts[k]].starts_with("script ") {
+            let (hdr, e) = (starts[k], end_of(k));
+            let off = 7 + scan_lake_hdr_name(&lines[hdr][7..], true).map_or(usize::MAX - 7, str::len);
+            if off <= lines[hdr].len() && hook_ok(hdr, off, e, true) { cands.push((s, e, hdr, name_at(lines[hdr], 7), ["script", ""], Vec::new())); }
+            (k, prev_attr) = (k + 1, false);
+        } else if after_attr {
+        } else if let Some(r) = h.strip_prefix("script ") {
+            let off = 7 + scan_lake_hdr_name(r, true).map_or(usize::MAX - 7, str::len);
+            if off <= h.len() && hook_ok(s, off, end_of(k - 1), true) { cands.push((s, end_of(k - 1), s, name_at(h, 7), ["script", ""], Vec::new())); }
+        } else if let Some(t) = h.strip_prefix("meta if ") {
+            let t: Vec<&str> = t.split_whitespace().collect();
+            let rest = (t.len() >= 6 && t[0] == "get_config?" && is_lake_ident(t[1]) && t[2..4] == ["=", "some"] && t[4].len() > 1 && plain_string_literal(t[4]).is_ok() && t[5] == "then").then(|| &t[6..]);
+            let (e, body) = match rest {
+                Some([]) if (s + 1..end_of(k - 1)).all(|i| code[i].trim().is_empty()) && k < starts.len() => { k += 1; (end_of(k - 1), starts[k - 1]) }
+                Some([r, ..]) if *r == "require" => (end_of(k - 1), s),
+                _ => continue,
             };
-            anyhow::bail!("Unsupported `leanOptions` / `needs` in {}: lakefile.lean is not plain{at}: scopes, where, open, `;`, notation or metaprogramming are not resolved statically", lean_path.display());
+            // Each `require` (on the header after `then`, or at a line start) parses like the parser's own.
+            let (mut phase, mut pkgs, mut ok): (Option<RequirePhase>, Vec<String>, bool) = (None, Vec::new(), true);
+            for i in body..e {
+                let (t, ind) = (lines[i].trim(), lead_ws_cols(lines[i]));
+                let req = if i == s { t.find("then require ").map(|p| p + 5) } else { t.starts_with("require ").then_some(0) };
+                if let Some(p) = req {
+                    let r = t[p + 8..].trim_start();
+                    pkgs.push(clean_lake_ident(if r.starts_with('"') { r.split('"').nth(3).unwrap_or("") } else { take_lake_decl_name_token(r) }));
+                    let mut ph = RequirePhase::State(0);
+                    ok &= phase.as_ref().is_none_or(RequirePhase::is_complete) && ph.advance(r, ind + char_col(&t[..t.len() - r.len()]), 0);
+                    phase = Some(ph);
+                } else if !t.is_empty() {
+                    ok &= ind > 0 && phase.as_mut().is_some_and(|ph| ph.advance(t, ind, ind));
+                }
+            }
+            ok &= phase.is_some_and(|p| p.is_complete());
+            if ok && pkgs.iter().all(|p| !p.is_empty()) { cands.push((s, e, s, String::new(), ["meta", "require"], pkgs)); }
+        } else {
+            let mut d = h;
+            while let Some(r) = ["private ", "protected ", "partial ", "nonrec ", "noncomputable "].iter().find_map(|m| d.strip_prefix(m)) { d = r.trim_start(); }
+            let kw = ["def ", "abbrev "].into_iter().find(|kw| d.starts_with(kw));
+            if let Some(off) = kw.and_then(|kw| { let r = d[kw.len()..].trim_start(); scan_lean_ident_core(r).map(|n| h.len() - r.len() + n) }) {
+                if hook_ok(s, off, end_of(k - 1), false) { cands.push((s, end_of(k - 1), s, name_at(h, h.len() - d.len() + kw.map_or(0, str::len)), ["def", "abbrev"], Vec::new())); }
+            }
         }
     }
-    let (mut pkg_unsupported, mut in_hook_body) = (None, false);
+    let unsafe_word = |w: &str, ok: &[&str; 2]| (w.len() > 1 && w.starts_with('#')) || (w.len() > 1 && w.ends_with('%')) || matches!(w, "by" | "by_elab" | "decreasing_by") || (w == "else" && ok[0] == "meta")
+        // The kernel's bridge to compiled code, native implementations and elaboration-time reads.
+        || w.split('.').any(|p| matches!(p, "reduceBool" | "reduceNat" | "ofReduceBool" | "ofReduceNat" | "trustCompiler" | "implemented_by" | "extern" | "include_str" | "native_decide" | "evalExpr" | "evalConst"))
+        || w.split('.').any(|p| FORBIDDEN_IDENTS.contains(&p)) || (is_lean_command_token(w) && !matches!(w, "module" | "prelude") && !ok.contains(&w));
+    cands.retain(|(s, e, hdr, name, ok, pkgs)| (!name.is_empty() || !pkgs.is_empty()) && (*s..*e).all(|i| {
+        let hdr_line = i == *hdr || (!pkgs.is_empty() && lines[i].trim_start().starts_with("require "));
+        (!code[i].contains('«') || !pkgs.is_empty()) && (!code[i].contains("@[") || (i == *s && i != *hdr)) && words(i).iter().all(|w| !unsafe_word(w, if hdr_line { ok } else { &["", ""] }))
+    }));
+    // Drop blocks named outside the blanked ones until none is.
+    loop {
+        let blank = |i: usize| cands.iter().any(|c| (c.0..c.1).contains(&i));
+        let refs: HashSet<String> = (0..lines.len()).filter(|&i| !blank(i)).flat_map(|i| words(i)).flat_map(|w| w.split('.').map(str::to_string).collect::<Vec<_>>()).collect();
+        let n = cands.len();
+        cands.retain(|c| c.3.is_empty() || !refs.contains(c.3.rsplit('.').next().unwrap_or(&c.3)));
+        if cands.len() == n { break; }
+    }
+    let mut heads: Option<(HashSet<String>, bool)> = None;
+    for (s, _, _, _, _, pkgs) in cands.iter().filter(|c| !c.5.is_empty()) {
+        let manifest = parse_lake_manifest(pkg_root, false).map(|m| m.1);
+        let (heads, read_all) = heads.get_or_insert_with(|| { let (mut h, mut ok) = (HashSet::new(), true); ok &= walk_lean_names(pkg_root, &mut |f, _| ok &= lean_import_heads(f, &mut h)); (h, ok) });
+        for p in pkgs {
+            let dir = manifest.as_ref().ok().and_then(|m| m.iter().find(|m| clean_lake_ident(&m.name) == *p)).map_or_else(|| pkg_root.join(".lake/packages").join(p), |m| m.dir.clone());
+            let mut hit = !*read_all || manifest.is_err();
+            hit |= !walk_lean_names(&dir, &mut |_, names| hit |= names_meet_import_heads(names, heads));
+            if hit {
+                let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                anyhow::bail!("Conditionally required package `{p}` (`meta if` in {} at line {}) may be imported by a source of the package: fail-closed static Lake config gate", lean_path.display(), s + 1);
+            }
+        }
+    }
+    let mut out: Vec<&str> = raw.split('\n').collect();
+    for i in cands.iter().flat_map(|c| c.0..c.1) { out[i] = if out[i].ends_with('\r') { "\r" } else { "" }; }
+    Ok(out.join("\n"))
+}
+
+/// Every lexical-guard error of `src` (at most 16), each with its 1-based line: the guard runs
+/// again with each reported line blanked.
+pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: String) -> String {
+    let (mut lines, mut out, mut err) = (src.split('\n').collect::<Vec<_>>(), Vec::new(), first);
+    for _ in 0..16 {
+        let line = (1..=lines.len()).find(|&k| lakefile_lexical_guard(&lines[..k].join("\n"), is_root_pkg).err().as_ref() == Some(&err));
+        out.push(line.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
+        let Some(n) = line else { break };
+        lines[n - 1] = "";
+        match lakefile_lexical_guard(&lines.join("\n"), is_root_pkg) { Err(e) => err = e, Ok(_) => break }
+    }
+    out.join("; ")
+}
+
+/// The dynamic Lake constructs (`meta if`, `run_cmd`, `script`, process spawns, ...) of a
+/// comment-stripped lakefile, one message per hit; a dependency's hooks may hold some of them.
+pub(super) fn dynamic_lake_constructs(clean: &str, is_root_pkg: bool, lean_path: &Path) -> Vec<String> {
+    let (mut hits, mut in_hook_body) = (Vec::new(), false);
     for (idx, line) in clean.lines().enumerate() {
         let (ln, t) = (idx + 1, line.trim());
         if t.is_empty() { continue; }
@@ -5688,9 +5798,46 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
         for forbidden in ["meta if ", "meta if(", "run_cmd", "run_elab", "run_meta", "#eval", "elab ", "elab_rules", "macro ", "macro_rules", "script ", "lean_script ", "post_update", "IO.Process", "System.Process"] {
             if !is_root_pkg && (matches!(forbidden, "script " | "lean_script " | "post_update") || (in_hook_body && matches!(forbidden, "IO.Process" | "System.Process"))) { continue; }
             if t.starts_with(forbidden) || t.contains(&format!(" {forbidden}")) {
-                unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, format!("Unsupported dynamic Lake construct `{}` in {} at line {ln}", forbidden.trim(), lean_path.display()))?;
+                hits.push(format!("Unsupported dynamic Lake construct `{}` in {} at line {ln}", forbidden.trim(), lean_path.display()));
             }
         }
+    }
+    hits
+}
+
+pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_root_pkg: bool, hash_inputs_from_disk: bool) -> Result<PackageConfig> {
+    let raw = fs::read_to_string(lean_path).with_context(|| format!("Failed to read {}", lean_path.display()))?;
+    let raw_hash = blake3::hash(raw.as_bytes()).to_hex().to_string();
+    let raw = if is_root_pkg { blank_inert_root_commands(&raw, pkg_root, lean_path)? } else { raw };
+    let (guarded, flat, multiline_lines) = match lakefile_lexical_guard(&raw, is_root_pkg) {
+        Ok(g) => g,
+        Err(e) => {
+            let more = dynamic_lake_constructs(&splitter::strip_string_literals(&raw), is_root_pkg, lean_path);
+            anyhow::bail!("Unsupported Lean syntax in {}: {}{}: fail-closed static Lake config gate", lean_path.display(), lexical_guard_errors(&raw, is_root_pkg, e), more.iter().map(|m| format!(";\n  {m}")).collect::<String>());
+        }
+    };
+    if guarded != splitter::strip_lean_comments(&raw) {
+        anyhow::bail!("Unsupported Lean syntax in {}: comment/string scanners disagree: fail-closed static Lake config gate", lean_path.display());
+    }
+    let clean: String = raw.char_indices().map(|(b, c)| if flat.as_bytes()[b] == raw.as_bytes()[b] { c } else { ' ' }).collect();
+    let lean_option_bindings = collect_lakefile_abbrevs_with_policy(&clean, is_root_pkg);
+    let tokens_per_line = lean_tokens_by_line(&clean);
+    // The root reports every dynamic construct at once; a dependency records the first.
+    let hits = dynamic_lake_constructs(&clean, is_root_pkg, lean_path);
+    if lean_option_bindings.scoped {
+        let has_opt_tok = tokens_per_line.iter().any(|l| l.iter().any(|t| matches!(*t, "leanOptions" | "moreLeanArgs" | "weakLeanArgs")));
+        if has_opt_tok || (tokens_per_line.iter().any(|l| l.contains(&"needs")) && (is_root_pkg || !lakefile_is_plain_with_policy(&clean, is_root_pkg))) {
+            let at = match lakefile_first_non_plain_line(&clean, is_root_pkg) {
+                Some(n) => format!(" at line {n} (`{}`)", raw.lines().nth(n - 1).unwrap_or_default().trim()),
+                None => " (an `abbrev`/`def` with a dotted or reserved name)".to_string(),
+            };
+            let more: String = hits.iter().filter(|_| is_root_pkg).map(|m| format!(";\n  {m}")).collect();
+            anyhow::bail!("Unsupported `leanOptions` / `needs` in {}: lakefile.lean is not plain{at}: scopes, where, open, `;`, notation or metaprogramming are not resolved statically{more}", lean_path.display());
+        }
+    }
+    let mut pkg_unsupported = None;
+    if let Some(first) = hits.first() {
+        unsupported_lake_field(&mut pkg_unsupported, is_root_pkg, if is_root_pkg { hits.join(";\n  ") } else { first.clone() })?;
     }
     let default_pkg_name = pkg_root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "lean-pkg".to_string());
     let mut pkg = PackageConfig {
