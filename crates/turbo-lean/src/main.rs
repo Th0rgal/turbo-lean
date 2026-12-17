@@ -651,6 +651,7 @@ enum DaemonCommands {
 
 fn main() -> Result<()> {
     let process_t0 = std::time::Instant::now();
+    module_builder::start_build_timeline(process_t0);
     let cli = Cli::parse();
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
         for k in ["LEAN_PATH", "TURBO_LEAN_PROJECT_DIR", "TURBO_LEAN_CALLER_CWD"] {
@@ -1532,11 +1533,13 @@ fn run(cli: Cli) -> Result<()> {
     // policy machinery and do not opt in.
     if matches!(&cli.command, Commands::Check { .. } | Commands::Build { .. }) {
         if let Some(ref dir) = dir {
+            module_builder::timeline!("preflight_start", ());
             lake_build::preflight_zero_config_csimp_import_policy(
                 std::path::Path::new(dir),
                 lake_build::CsimpPreflightScope::AllDependencyPackages,
                 true,
             )?;
+            module_builder::timeline!("preflight_end", ());
         }
     }
     if matches!(

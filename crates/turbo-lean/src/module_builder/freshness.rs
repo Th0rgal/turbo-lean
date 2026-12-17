@@ -6915,17 +6915,22 @@ pub(crate) fn load_source_analysis_cached(
     };
 
     let read_started_ns = crate::zygote::wall_clock_ns();
+    timeline!("source_read", src_path.file_name().and_then(|f| f.to_str()));
     let (fd_pre, raw_bytes, fd_post) = read_regular_file_bound_stat(src_path)?;
+    timeline!("source_bytes", raw_bytes.len());
     let b3 = *blake3::hash(&raw_bytes).as_bytes();
     let sample_key = (raw_bytes.len() > 65536)
         .then(|| compute_single_file_sample_key_bytes(&raw_bytes));
     let src = String::from_utf8(raw_bytes)
         .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in `{}`: {e}", src_path.display()))?;
     let lake_text_hash = lake_hash_text(&src);
+    timeline!("header_start", src.len());
     let header = parse_header_info(&src);
+    timeline!("header_end", src.len());
     let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src));
     let csimp_decls = crate::lake_build::scrape_raw_csimp_decls(&src);
     let root_runtime_flags = splitter::scan_raw_root_runtime_replacement_flags(&src);
+    timeline!("host_scan", src.len());
     let elab_host_effects_allow_pure_macros =
         splitter::source_may_execute_elab_host_effects(&src, false);
     let elab_host_effects_reject_pure_macros =
@@ -6933,9 +6938,11 @@ pub(crate) fn load_source_analysis_cached(
     let reads_host_state = splitter::source_may_read_host_state(&src);
     let pinned_reads_host_state = splitter::pinned_dep_source_may_read_host_state(&src);
     let uses_include_str = source_uses_include_str(&src);
+    timeline!("host_end", src.len());
     let b3_hex = blake3::Hash::from(b3).to_hex().to_string();
     let (public_export_digest, private_body_digest) =
         compute_module_source_split_digests(&src, &header, &b3_hex);
+    timeline!("split_end", src.len());
 
     let entry = CachedSourceAnalysis {
         canon_path_bytes: canon_bytes_opt.clone().unwrap_or_default(),

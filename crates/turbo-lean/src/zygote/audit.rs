@@ -1627,6 +1627,15 @@ pub(super) fn partition_replay_targets(
 }
 
 pub(crate) fn kernel_replay_modules_exec_pinned(
+    store_root: &Path, cfg: &crate::module_builder::ProjectConfig, mod_names: &[String],
+    lean_path_env: &str, extra_ro_binds: &[PathBuf], is_untrusted: bool,
+    pinned_dir_raw_fd: Option<i32>, on_slice_replayed: Option<&mut dyn FnMut(&[String]) -> Result<()>>,
+) -> Result<()> {
+    replay_with_slot_limit(store_root, cfg, mod_names, lean_path_env, extra_ro_binds,
+        is_untrusted, pinned_dir_raw_fd, on_slice_replayed, usize::MAX, None)
+}
+
+pub(crate) fn replay_with_slot_limit(
     store_root: &Path,
     cfg: &crate::module_builder::ProjectConfig,
     mod_names: &[String],
@@ -1635,6 +1644,8 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
     mut on_slice_replayed: Option<&mut dyn FnMut(&[String]) -> Result<()>>,
+    slots: usize,
+    failed_children: Option<&std::sync::Mutex<Vec<std::process::ExitStatus>>>,
 ) -> Result<()> {
     for m in mod_names {
         anyhow::ensure!(
@@ -1690,6 +1701,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     .unwrap_or(4)
             })
             .min(batches.len())
+            .min(slots.max(1))
             .min(replay_budget.parallelism.max(1))
     };
     let per_worker_rlimit_mb = if is_untrusted {
@@ -1699,7 +1711,8 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             .per_worker_memory_mb
             .map(super::rlimit_mb_for_worker_share)
     };
-    let run_replay_slice = |slice: &[String]| -> Result<()> {
+    crate::module_builder::timeline!("partition", (mod_names.len(), batches.len(), parallelism));
+    let replay = |slice: &[String], statuses: &mut Vec<std::process::ExitStatus>| -> Result<()> {
         let (mut cmd, base_timeout) =
             kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
         if let Some(mb) = per_worker_rlimit_mb {
@@ -1735,6 +1748,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         if out.status.success() {
             return check_replay_diagnostics(&out, slice);
         }
+        statuses.push(out.status);
         if slice.len() == 1 {
             anyhow::bail!(
                 "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
@@ -1775,6 +1789,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     "Failed to execute independent kernel replay (`--kernel-replay-module`)",
                 )
             })?;
+            if !single_out.status.success() { statuses.push(single_out.status); }
             anyhow::ensure!(
                 single_out.status.success(),
                 "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
@@ -1793,6 +1808,18 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         // an OOM `SIGKILL` of a too-large batch) was recovered and must not mark this run.
         crate::shm_cache::forgive_child_exit_status(&out.status);
         Ok(())
+    };
+    let run_replay_slice = |slice: &[String]| {
+        crate::module_builder::timeline!("slice_start", slice);
+        // Capture every failed slice, including siblings suppressed by first_err.
+        // A closure recovered by single retries was already forgiven above.
+        let mut statuses = Vec::new();
+        let result = replay(slice, &mut statuses);
+        if result.is_err() {
+            if let Some(all) = failed_children { all.lock().unwrap().extend(statuses); }
+        }
+        crate::module_builder::timeline!("slice_end", slice);
+        result
     };
     if parallelism <= 1 {
         for batch in &batches {

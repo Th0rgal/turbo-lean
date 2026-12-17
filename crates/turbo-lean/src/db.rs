@@ -2548,7 +2548,9 @@ impl TurboStore {
                 } else {
                     validate_cas_digest_gate(&hash)?;
                     let dest = self.blob_path(&hash);
+                    crate::module_builder::timeline!("blob_write_start", bytes.len());
                     let st = self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)?;
+                    crate::module_builder::timeline!("blob_write_end", bytes.len());
                     plan.push((hash.clone(), bytes.as_slice(), kind.clone(), st));
                     planned_seen.insert(hash.clone());
                 }
@@ -2557,12 +2559,15 @@ impl TurboStore {
             entries.push(BlobEntry { blob_hash: hash, kind: kind.clone(), size_bytes: actual_size, rel_path: normalize_curdir_rel_path(rel_path) });
         }
 
+        crate::module_builder::timeline!("stage_tx_wait", entries.len());
         let tx = write_tx(&self.conn)?;
+        crate::module_builder::timeline!("stage_tx_begin", entries.len());
         let stripe_locks = {
             let r = self.lock_cas_stripes_for_hashes(entries.iter().map(|e| e.blob_hash.as_str()));
             if guarded { r.context("Unit CAS shard busy")? } else { r? }
         };
         let mut stage = UnitStage { pin: pin_level, ..Default::default() };
+        crate::module_builder::timeline!("stage_stripes", entries.len());
         let mut seen_blobs: std::collections::HashMap<String, (i64, i64, String)> =
             std::collections::HashMap::with_capacity(plan.len());
         let mut rb_entries = Vec::new();
@@ -2583,6 +2588,7 @@ impl TurboStore {
                     stage.inodes.insert(hash.clone(), meta.ino());
                 }
             }
+            crate::module_builder::timeline!("stage_installed", entries.len());
             for hash in &borrowed {
                 let count = tx.execute(
                     "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
@@ -2598,6 +2604,7 @@ impl TurboStore {
             Ok(())
         })();
         let commit_res = self.finish_cas_tx(tx, body, rb_entries, true);
+        crate::module_builder::timeline!("stage_tx_end", entries.len());
         drop(stripe_locks);
         commit_res?;
         if let Some((_, lease)) = ingest {
