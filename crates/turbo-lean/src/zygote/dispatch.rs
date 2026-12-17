@@ -4283,9 +4283,14 @@ fn scan_worktree_modules_and_sources(
                 continue;
             }
             let olean_entry = digest_olean_path_entry(path);
-            let olean_hash = fs::read(path)
-                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
-                .unwrap_or_else(|_| blake3::hash(&olean_entry.bytes).to_hex().to_string());
+            // D7: the stat-trusted process digest memo (`read_file_digest`) instead of a full
+            // re-read per attach, so a 2nd..Nth worktree sharing the same `.olean` inodes (or a
+            // warm re-attach) hashes nothing new.
+            let olean_hash = read_file_digest_opts(path, false)
+                .ok()
+                .flatten()
+                .map(|r| r.hash)
+                .unwrap_or_else(|| blake3::hash(&olean_entry.bytes).to_hex().to_string());
             let olean_stat = fast_file_stat_key(path);
             let olean_mtime_ns = olean_stat.as_ref().map(|s| s.mtime_ns).unwrap_or(0);
             if let Some(sk) = olean_stat {
@@ -4925,6 +4930,7 @@ fn audit_cow_pool_closure_oleans(
         None => build_synthetic_project_config(canon_wt, toolchain, lean_bin, src_roots),
     };
     let policy = CowAuditPolicy::resolve(&cfg, eff_policy);
+    let gate_t0 = std::time::Instant::now();
 
     let owned_snap;
     let snap: &ClosureSnapshot = match bound_closure {
@@ -4986,6 +4992,11 @@ fn audit_cow_pool_closure_oleans(
         _ => needs_audit.extend(mods.iter().map(|(m, _)| m.clone())),
     }
 
+    eprintln!(
+        "[turbo-lean] pool gate `{closure_label}`: source/package hygiene over {} module(s) {:.1}s",
+        mods.len(),
+        gate_t0.elapsed().as_secs_f64()
+    );
     let memo = COW_POOL_AUDITED_CLOSURES.get_or_init(Default::default);
     let memo_key = {
         let mut h = blake3::Hasher::new();
@@ -5529,6 +5540,7 @@ fn attach_worktree_internal(
     env_vars: &std::collections::HashMap<String, String>,
     exclude_modules: &[String],
 ) -> Result<std::sync::Arc<std::sync::Mutex<AttachedWorktree>>> {
+    let attach_t0 = std::time::Instant::now();
     let canon_wt = fs::canonicalize(worktree)
         .with_context(|| format!("Worktree path does not exist: {}", worktree.display()))?;
     anyhow::ensure!(
@@ -5552,6 +5564,7 @@ fn attach_worktree_internal(
         tc_lib.as_deref(),
         &src_roots,
     );
+    let scan_s = attach_t0.elapsed().as_secs_f64();
     let dirty_lean_paths = detect_worktree_dirty_lean_paths(&canon_wt);
     let mut dirty_module_names: std::collections::HashSet<String> = dirty_lean_paths
         .iter()
@@ -5685,6 +5698,7 @@ fn attach_worktree_internal(
         .export_view_label(&base_imports_csv, tc_lib.as_deref())
         .unwrap_or_else(|| full_base_label.clone());
 
+    let snapshot_s = attach_t0.elapsed().as_secs_f64();
     // Fail-closed kernel replay & source-hygiene audit on ALL non-toolchain `.olean`s admitted
     // into `base_closure_prefix` BEFORE spawning or warming any Zygote master. Keyed by
     // `full_base_label` so private proof edits in `.olean.private` are always kernel-replayed.
@@ -5701,6 +5715,11 @@ fn attach_worktree_internal(
         Some(&base_closure),
     )?;
 
+    eprintln!(
+        "[turbo-lean] pool.attach timing `{}`: scan {scan_s:.1}s, snapshot {snapshot_s:.1}s, gate {:.1}s",
+        canon_wt.display(),
+        attach_t0.elapsed().as_secs_f64()
+    );
     let (delta_modules_digest, attach_delta_label) =
         compute_delta_hashes(&canon_wt, &delta_modules, &dirty_lean_paths);
 
