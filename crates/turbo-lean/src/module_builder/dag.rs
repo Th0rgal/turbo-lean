@@ -3472,19 +3472,28 @@ pub(super) fn split_target_needs(
     let mut input_needs = Vec::with_capacity(needs.len());
     let mut target_needs = Vec::new();
     for n in needs {
-        if inputs.iter().any(|i| i.name == n) {
+        // Checked before the input and target lists: a guillemet-named target or input
+        // (`target «@pkg/evil»`) puts a literal `@` entry in those lists, and a
+        // package-qualified entry must never classify as one of the package's own.
+        let qualified = n.starts_with('@');
+        if !qualified && inputs.iter().any(|i| i.name == n) {
             input_needs.push(n);
-        } else if (role == LakefileRole::WorkspaceDependency && n.starts_with('@'))
-            || (!is_root_pkg && declared_targets.contains(&n))
+        } else if (role == LakefileRole::WorkspaceDependency && qualified)
+            || (!qualified && !is_root_pkg && declared_targets.contains(&n))
         {
-            let what = if n == target {
+            let what = if qualified {
+                "package-qualified target"
+            } else if n == target {
                 "self-reference"
             } else if custom_targets.contains(&n) {
                 "custom target"
-            } else if extern_libs.iter().any(|x| x.name == n) {
+            } else if extern_libs.iter().any(|x| {
+                !x.name.is_empty()
+                    && (x.name == n || n.strip_suffix(".static").is_some_and(|b| b == x.name))
+            }) {
+                // Both spellings `dep_declared_target_names` records: `<extern>` and
+                // `<extern>.static`.
                 "extern_lib"
-            } else if n.starts_with('@') {
-                "package-qualified target"
             } else {
                 "sibling target"
             };
