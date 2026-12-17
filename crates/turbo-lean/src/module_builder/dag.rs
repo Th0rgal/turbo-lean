@@ -9174,10 +9174,13 @@ fn resolve_project_config_impl(
         }
         if let Some(cfg_path) = package_config_path(&dep_dir, config_file)? {
             // The collected paths may be memoized or kept as spelled, so an entry that leads back
-            // to the project root is told apart only after both are canonicalized afresh.
+            // to the project root is told apart only after both are canonicalized afresh. Such an
+            // entry is never a skippable dependency: deferring it like an unreadable checkout
+            // would resolve the workspace while Lake still reads the aliased config file.
+            let aliases_root = fs::canonicalize(&dep_dir).is_ok_and(|d| d == canon_dir);
             let mut dep_cfg = match resolve_reached_package_config_file(&canon_dir, &dep_dir, config_file) {
                 Ok(c) => c,
-                Err(e) if !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, e)); continue; }
+                Err(e) if !aliases_root && !is_untrusted && manifest_hash_opt.is_some() && e.downcast_ref::<UnreadableLakeInput>().is_none() => { deferred.push((dep_dir, e)); continue; }
                 Err(e) => return Err(e),
             };
             if let Some(mn) = manifest_name {
