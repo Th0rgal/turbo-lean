@@ -23192,4 +23192,67 @@ lean_lib «Analysis» where
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    /// H-B11 (verity): Lake's `.olean` of a clean, manifest-pinned dependency module that only
+    /// defines host readers (Batteries `IO.Process`, verbatim) is reused; the same file with an
+    /// elaboration trigger, or a dirty checkout, is not. The binding detector is unchanged.
+    #[test]
+    fn clean_pinned_module_that_runs_nothing_at_elaboration_is_reusable_hb11() -> Result<()> {
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("hb11_pinned");
+        let dep = dir.join(".lake/packages/dep");
+        fs::create_dir_all(dep.join("Dep"))?;
+        let proc_src = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/batteries-b4b25a38-IO-Process.lean"))?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join(".gitignore"), "/.lake/\n")?;
+        fs::write(dep.join("Dep/Proc.lean"), &proc_src)?;
+        fs::write(dep.join("Dep/Init.lean"), format!("{proc_src}\ninitialize (pure () : IO Unit)\n"))?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::trusted_tools::git(&dep)?.arg("-C").arg(&dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert!(crate::trusted_tools::git(&dep)?.args(["init", "-q"]).arg(&dep).status()?.success());
+        git(&["add", "."])?;
+        git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", "init"])?;
+        let rev = git(&["rev-parse", "HEAD"])?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(dir.join("App.lean"), "import Dep.Proc\n")?;
+        fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "dep", "rev": "{rev}", "url": "https://example.invalid/dep", "inherited": false, "configFile": "lakefile.toml"}}]}}"#))?;
+        let cfg = resolve_project_config(&dir)?;
+        let root = canonicalize_dir_cached(&dep).context("dep root")?;
+        assert!(pkg_root_is_clean_git_pinned_dep(&cfg, &root), "fixture must be a clean pinned checkout");
+        let ineligible = |m: &str, rel: &str| -> Result<bool> {
+            let src = dep.join(rel);
+            let an = load_source_analysis_cached(&src)?;
+            Ok(source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, m, &src, &an))
+        };
+        let an = load_source_analysis_cached(&dep.join("Dep/Proc.lean"))?;
+        assert!(an.pinned_reads_host_state && !an.pinned_runs_at_elab, "bindings still flagged; nothing runs");
+        assert!(!ineligible("Dep.Proc", "Dep/Proc.lean")?, "Lake's .olean of a run-nothing pinned module is reused");
+        assert!(ineligible("Dep.Init", "Dep/Init.lean")?, "an elaboration trigger keeps it rebuilt");
+        // A dirty checkout is not pinned: the strict unpinned analysis applies.
+        fs::write(dep.join("Dep/Proc.lean"), format!("{proc_src}\n-- local edit\n"))?;
+        crate::module_builder::clear_clean_git_pin_memo();
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        assert!(ineligible("Dep.Proc", "Dep/Proc.lean")?, "a dirty checkout keeps the strict rule");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// H-B11: an analysis cached before `pinned_runs_at_elab` existed reads as "runs" (no relaxation).
+    #[test]
+    fn cached_analysis_without_runs_at_elab_field_is_conservative_hb11() -> Result<()> {
+        let dir = make_temp_test_dir("hb11_serde");
+        fs::write(dir.join("A.lean"), "def a := 1\n")?;
+        let an = load_source_analysis_cached(&dir.join("A.lean"))?;
+        let mut v = serde_json::to_value(&*an)?;
+        v.as_object_mut().context("object")?.remove("pinned_runs_at_elab");
+        let old: CachedSourceAnalysis = serde_json::from_value(v)?;
+        assert!(old.pinned_runs_at_elab);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

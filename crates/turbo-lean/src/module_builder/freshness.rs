@@ -5505,6 +5505,10 @@ pub(crate) const SHM_SRC_ANALYSIS_NAMESPACE: &str = "src_analysis_v1";
 /// function of the `.lean` file's bytes alone — policy allowlists (`allowed_axioms`,
 /// `TURBO_LEAN_ALLOWED_CSIMP`, `TURBO_LEAN_ALLOWED_IMPLEMENTED_BY`, `host_effects.trust`) are
 /// ALWAYS evaluated live against these raw facts (C8/M12).
+fn conservative_true() -> bool {
+    true
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CachedSourceAnalysis {
     pub(crate) canon_path_bytes: Vec<u8>,
@@ -5519,6 +5523,10 @@ pub(crate) struct CachedSourceAnalysis {
     pub(crate) elab_host_effects_reject_pure_macros: bool,
     pub(crate) reads_host_state: bool,
     pub(crate) pinned_reads_host_state: bool,
+    /// `splitter::pinned_dep_source_runs_at_elaboration`; an entry cached before this field existed
+    /// reads as `true` (no relaxation).
+    #[serde(default = "conservative_true")]
+    pub(crate) pinned_runs_at_elab: bool,
     pub(crate) uses_include_str: bool,
     #[serde(default)]
     pub(crate) public_export_digest: String,
@@ -6932,6 +6940,7 @@ pub(crate) fn load_source_analysis_cached(
         splitter::source_may_execute_elab_host_effects(&src, true);
     let reads_host_state = splitter::source_may_read_host_state(&src);
     let pinned_reads_host_state = splitter::pinned_dep_source_may_read_host_state(&src);
+    let pinned_runs_at_elab = splitter::pinned_dep_source_runs_at_elaboration(&src);
     let uses_include_str = source_uses_include_str(&src);
     let b3_hex = blake3::Hash::from(b3).to_hex().to_string();
     let (public_export_digest, private_body_digest) =
@@ -6950,6 +6959,7 @@ pub(crate) fn load_source_analysis_cached(
         elab_host_effects_reject_pure_macros,
         reads_host_state,
         pinned_reads_host_state,
+        pinned_runs_at_elab,
         uses_include_str,
         public_export_digest,
         private_body_digest,
