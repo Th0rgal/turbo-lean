@@ -78,3 +78,6 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 
 ### `EXP-A05` — Responsive frontier and joined snapshot readers
 - **INTERRUPTED**: [Receipt](programs/cold-build/EXP-A05.md), `207487f5` → `57dbbd59` → `52ea608d`. Fifteen focused tests passed. Local 13-module diagnostic found an 80.873 ms queue wait overlapping finalization and recording. Provider reaped the sole VM before durable release results. H-A9 and H-A10 remain open; keep both switches opt-in.
+
+### `EXP-A05b` — Interleave compile publication with acceptance
+- **PARTIAL**: [`691c0c38` receipt](programs/cold-build/EXP-A05.md), [80 observations](programs/cold-build/EXP-A05b.csv). Combined audit won 3/3 Batteries 16j pairs (−9.21% ratio of medians), but 4j median rose 4.41%. Cedar fast 16j won 3/3 vs control and 1/3 vs Lake IR; both Cedar audits rejected the same nested inductive. Keep switches opt-in. Follow up CAS commit stalls, successor scheduling gaps and coverage planning.
