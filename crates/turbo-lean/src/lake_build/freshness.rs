@@ -4221,8 +4221,9 @@ pub(crate) fn lake_input_seed_plan(
     let mut input_libs: Vec<String> = Vec::new();
     let mut input_exes: Vec<String> = Vec::new();
     let mut input_exe_dag_seeds: Vec<String> = Vec::new();
-    // (spec, the reader's reason, whether the executable is the ROOT package's).
-    let mut unsupported_input_exes_with_reasons: Vec<(String, String, bool)> = Vec::new();
+    // (spec, the reader's reason, whether the executable is the ROOT package's, whether the
+    // refusal is the `srcDir` containment tolerance - the advice differs per refusal class).
+    let mut unsupported_input_exes_with_reasons: Vec<(String, String, bool, bool)> = Vec::new();
     if !cfg.root_pkg.inputs.is_empty() {
         input_libs.extend(
             cfg.root_pkg
@@ -4246,6 +4247,7 @@ pub(crate) fn lake_input_seed_plan(
                 format!("{}/{}", root_base, e.name),
                 crate::module_builder::exe_refusal_reason(e).unwrap_or_default().to_string(),
                 true,
+                e.src_dir_refused,
             ));
         }
         for e in kept {
@@ -4280,6 +4282,7 @@ pub(crate) fn lake_input_seed_plan(
                     format!("{}/{}", dp_base, e.name),
                     crate::module_builder::exe_refusal_reason(e).unwrap_or_default().to_string(),
                     false,
+                    e.src_dir_refused,
                 ));
             }
             for e in kept {
@@ -4312,31 +4315,41 @@ pub(crate) fn lake_input_seed_plan(
         // refresh would never run - which is why the digest stays deferred rather than being
         // recorded with a warning. The root message names the real choices instead of calling
         // a valid config broken.
-        let detail = |root: bool| -> Vec<String> {
+        let detail = |root: bool, src_dir: Option<bool>| -> Vec<String> {
             unsupported_input_exes_with_reasons
                 .iter()
-                .filter(|(_, _, r)| *r == root)
-                .map(|(spec, why, _)| if why.is_empty() { spec.clone() } else { format!("{spec}: {why}") })
+                .filter(|(_, _, r, sd)| *r == root && src_dir.map_or(true, |want| *sd == want))
+                .map(|(spec, why, _, _)| if why.is_empty() { spec.clone() } else { format!("{spec}: {why}") })
                 .collect()
         };
-        let dep_detail = detail(false);
+        let dep_detail = detail(false, None);
         if !dep_detail.is_empty() {
             eprintln!(
                 "[turbo-lean] Lake file inputs changed: input-bearing dependency executables with unsupported configs cannot be refreshed, so the inputs digest stays deferred and every later check repeats this refresh until the named dependency config is fixed ({})",
                 dep_detail.join("; ")
             );
         }
-        let root_detail = detail(true);
-        if !root_detail.is_empty() {
+        // The move-the-sources advice is the remedy for the `srcDir` containment tolerance
+        // only; any other root refusal, present or future, is a config the reader could not
+        // take, so it gets the fix-the-config wording instead of advice that fits nothing.
+        let root_src_dir_detail = detail(true, Some(true));
+        if !root_src_dir_detail.is_empty() {
             eprintln!(
-                "[turbo-lean] Lake file inputs changed: input-bearing root executables whose configs the reader refuses cannot be refreshed, so the inputs digest stays deferred and this refresh repeats on every later check; move the executable's sources inside the package, or accept the repeat ({})",
-                root_detail.join("; ")
+                "[turbo-lean] Lake file inputs changed: input-bearing root executables whose `srcDir` leaves the package cannot be refreshed, so the inputs digest stays deferred and this refresh repeats on every later check; move the executable's sources inside the package, or accept the repeat ({})",
+                root_src_dir_detail.join("; ")
+            );
+        }
+        let root_other_detail = detail(true, Some(false));
+        if !root_other_detail.is_empty() {
+            eprintln!(
+                "[turbo-lean] Lake file inputs changed: input-bearing root executables with unsupported configs cannot be refreshed, so the inputs digest stays deferred and every later check repeats this refresh until the executable's config is one the reader can take ({})",
+                root_other_detail.join("; ")
             );
         }
     }
     let unsupported_input_exes: Vec<String> = unsupported_input_exes_with_reasons
         .into_iter()
-        .map(|(spec, _, _)| spec)
+        .map(|(spec, _, _, _)| spec)
         .collect();
     let has_pkg_inputs =
         !cfg.root_pkg.inputs.is_empty() || cfg.dep_pkgs.iter().any(|dp| !dp.inputs.is_empty());
