@@ -768,9 +768,13 @@ pub(crate) const ZYGOTE_SCANNER_VERSION: u32 = 6;
 /// `constNames`/`constants` arrays, and every reference of a module's declarations inside that
 /// module's own import closure, so a closure batch can no longer lend a module constants of
 /// another member it does not import (review C04-02/03/08).
+/// v6: the validator accepts the identical (or kernel-checked duplicate theorem) copies that Lean
+/// realizes in modules not importing each other (`X.congr_simp`, `X.eq_1`, EXP-C04 D04-03): a
+/// reference may resolve to such a copy in the module's own closure, and a copy may collide with a
+/// constant owned outside it; a different colliding declaration is a spine refusal.
 /// Local audit and replay MACs and portable replay attestations have no scanner
 /// version, so they also need a new replay version to exclude pre-guard evidence.
-pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 5;
+pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 6;
 
 /// Fail-closed provenance gate for every persisted verifier verdict: it must have been vetted
 /// by the current stderr scanner *and* produced under the current kernel replay.

@@ -1096,6 +1096,7 @@ while True:
             ("Top", "import Sp.Mid\ntheorem sp_top : baseVal = 1 := sp_base\n".into()),
             ("Extra", "def Sp.secret : Nat := 5\n".into()),
             ("Dup", "def Sp.secret : Nat := 5\n".into()),
+            ("DupDiff", "def Sp.secret : Nat := 6\n".into()),
             ("Leak", "import Sp.Base\ntheorem sp_leak : Sp.secret = 5 := rfl\n".into()),
             (
                 "Bad",
@@ -1127,7 +1128,7 @@ while True:
             &format!("{}:{tc}", fat_out.display()),
         );
         let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
-        for m in ["Base", "Extra", "Dup", "Mid", "Top", "Bad"] {
+        for m in ["Base", "Extra", "Dup", "DupDiff", "Mid", "Top", "Bad"] {
             super::super::tests::compile_fixture_olean(
                 &cfg,
                 &proj,
@@ -1173,8 +1174,9 @@ while True:
     /// The worker's spine server end to end: valid chains pass (one server, concurrent forks,
     /// also after failed children); (a) an import outside the spine and (c) a module already in
     /// the spine are refused; (b) a reference outside the module's own import closure (`Leak`
-    /// replayed against a spine that also holds `Extra`) and a redeclaration of a constant owned
-    /// by a spine module outside the closure (`Dup`) fail; the forged `Bad` fails in the kernel.
+    /// replayed against a spine that also holds `Extra`) fails, an identical copy of a constant
+    /// owned by a spine module outside the closure (`Dup`) passes and a different one (`DupDiff`)
+    /// is refused; the forged `Bad` fails in the kernel.
     #[test]
     fn spine_server_soundness_checks_end_to_end() {
         let _env_guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1226,9 +1228,12 @@ while True:
             ask(&server, &["Sp.Leak"]),
             "`sp_leak` in `Sp.Leak` refers to `Sp.secret`, which is outside the import closure of `Sp.Leak`",
         );
-        failed_with(
-            ask(&server, &["Sp.Dup"]),
-            "`Sp.Dup` declares `Sp.secret`, which a spine module outside the import closure of `Sp.Dup` also declares",
+        // D04-03: an identical copy of a spine constant owned outside the closure is admitted (Lean
+        // realizes such copies in modules not importing each other); a different one is refused.
+        assert!(matches!(ask(&server, &["Sp.Dup"]), SpineOutcome::Passed));
+        refused_with(
+            ask(&server, &["Sp.DupDiff"]),
+            "`Sp.DupDiff` declares `Sp.secret`, which a spine module outside the import closure of `Sp.DupDiff` also declares differently",
         );
         assert!(matches!(ask(&server, &["Sp.Mid"]), SpineOutcome::Passed), "a server survives failed children");
         drop(server);

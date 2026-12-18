@@ -2279,31 +2279,42 @@ independently of the other members of the slice:
 3. *Import closure* (`sliceImportClosure`, refusal): every transitive import of `m` is a slice
    member or a `base` module whose module data is present, and `m` does not import itself. This
    defines the closure `C(m)`: the slice members and the `base` module indices `m` reaches.
-4. *References* (`kernelRefsOf`): every name a declaration of `m` refers to is declared by `m`, by
-   a slice member in `C(m)`, or by a `base` module in `C(m)` (`base.getModuleIdxFor?`).
-5. *Collisions*: a constant of `m` already in `base` is owned by a `base` module in `C(m)`, and is
-   then identical or a duplicate theorem whose proof is kernel-checked (`replayFullModulesOnto`).
+4. *References* (`kernelRefsOf`): every name `r` a declaration of `m` refers to is declared by
+   `m`, by a slice member in `C(m)`, or by a `base` module in `C(m)`. Fast path: `r`'s first
+   `base` owner (`base.getModuleIdxFor?`) is in `C(m)`. Lean realizes auxiliary theorems
+   (`X.congr_simp`, `X.eq_1`, …) in every module that needs them, and `finalizeImport` records only
+   the first declarer, so the residual names are resolved by scanning the module data of the
+   `base` modules in `C(m)`: `r` is accepted if one of them declares a copy that is identical
+   (`eqConstantInfo`) to `base.find? r`, or a duplicate theorem (`dupTheoremMatch`) whose own
+   proof is kernel-checked.
+5. *Collisions*: a constant `ci` of `m` already in `base` is identical to it or a duplicate theorem
+   whose proof (`ci`'s own) is kernel-checked (`replayFullModulesOnto`), whichever `base` module
+   owns it: an identical copy only restates a kernel-checked constant, and check 4 already put all
+   of `ci`'s references in `C(m)`. A different declaration owned outside `C(m)` (so `m` is sound
+   on its own imports) is a spine refusal, and an error for the classic children.
 6. The kernel replays the union of the slice's constants onto `base`.
 
-Checks 4 and 5 consult only `C(m)`, never the other slice members or the rest of `base`; a
+Checks 4 and 5 resolve names only in `C(m)`, never in the other slice members or the rest of
+`base`, whose constants serve only as the identity a copy declared by `m` or `C(m)` must match; a
 violation of 1 or 3 is returned as `some reason` before anything is replayed (the spine reports it
 as a refusal, the classic children fail with it), every other violation throws. -/
 
 /-- Replay the complete module data `fullModules` onto `base` (via `replayValidatedModules` only, so
     every replay reports identical diagnostics). A constant already in `base` must be identical to
-    its module's (or a provable duplicate theorem); `admitImported modName name` runs first and may
-    refuse it. `insertImported` also hands such constants to the kernel replay (the single-module
-    semantics). Each constant is keyed by its own `ConstantInfo.name`. -/
+    it (or a provable duplicate theorem). `insertImported` also hands such constants to the kernel
+    replay (the single-module semantics), except the identical copies `foreign` of constants owned
+    outside the module's import closure (`base` already holds them; the kernel would refuse to
+    re-add a definition). Each constant is keyed by its own `ConstantInfo.name`. The duplicate
+    theorems `dupProofs` (declaring module, theorem) are kernel-checked too. -/
 def replayFullModulesOnto (base : Environment) (fullModules : Array (Name × ModuleData))
-    (insertImported : Bool := false) (admitImported : Name → Name → IO Unit := fun _ _ => pure ()) :
-    IO Unit := do
+    (insertImported : Bool := false) (dupProofs : Array (Name × TheoremVal) := #[])
+    (foreign : NameSet := {}) : IO Unit := do
   let mut constants : Std.HashMap Name ConstantInfo := {}
-  let mut dupProofChecks : Array (Name × TheoremVal) := #[]
+  let mut dupProofChecks := dupProofs
   for (modName, full) in fullModules do
     for ci in full.constants do
       let name := ci.name
       if let some existing := base.find? name then
-        admitImported modName name
         if eqConstantInfo ci existing then
           pure ()
         else if dupTheoremMatch ci existing then
@@ -2311,7 +2322,7 @@ def replayFullModulesOnto (base : Environment) (fullModules : Array (Name × Mod
             dupProofChecks := dupProofChecks.push (modName, info)
         else
           throw <| IO.userError s!"`{modName}` redeclares imported constant `{name}`"
-        if insertImported then
+        if insertImported && !foreign.contains name then
           constants := constants.insert name ci
       else if let some prev := constants[name]? then
         if eqConstantInfo ci prev then
@@ -2452,18 +2463,47 @@ def replayValidatedModules (base : Environment) (label : String)
   for (m, _, _) in mods, own in owned do
     for n in own do
       declarers := declarers.insert n ((declarers.getD n #[]).push m)
+  let mut dupProofs : Array (Name × TheoremVal) := #[]
+  let mut foreign : NameSet := {}
   for (m, _, full) in mods, own in owned do
     let (idxs, members) := closures.getD m ({}, {})
+    let inClosure (n : Name) := (base.getModuleIdxFor? n).any (idxs.contains ·.toNat)
+    -- Check 4, fast path; `pending` keeps each residual name with its first referrer.
+    let mut unresolved : NameSet := {}
+    let mut pending : Array (Name × Name) := #[]
     for ci in full.constants do
       for r in ← kernelRefsOf ci do
-        let inClosure := own.contains r || (declarers.getD r #[]).any members.contains ||
-          (base.getModuleIdxFor? r).any (idxs.contains ·.toNat)
-        if !inClosure then
-          throw <| IO.userError s!"[TurboLean.ReplayValidator] `{ci.name}` in `{m}` refers to `{r}`, which is outside the import closure of `{m}`"
-  replayFullModulesOnto base (mods.map fun (m, _, full) => (m, full)) insertImported fun m name => do
-    let idxs := (closures.getD m ({}, {})).1
-    if !(base.getModuleIdxFor? name).any (idxs.contains ·.toNat) then
-      throw <| IO.userError s!"[TurboLean.ReplayValidator] `{m}` declares `{name}`, which a {label} module outside the import closure of `{m}` also declares"
+        if !(unresolved.contains r || own.contains r || (declarers.getD r #[]).any members.contains ||
+            inClosure r) then
+          unresolved := unresolved.insert r
+          pending := pending.push (r, ci.name)
+    -- Check 4, residual: a copy declared by a `base` module in `C(m)` that is not the first owner.
+    for idx in idxs do
+      if unresolved.isEmpty then break
+      let some md := base.header.moduleData[idx]? | continue
+      for n in md.constNames, dci in md.constants do
+        if unresolved.contains n && dci.name == n then
+          if let some existing := base.find? n then
+            if eqConstantInfo dci existing then
+              unresolved := unresolved.erase n
+            else if let .thmInfo tv := dci then
+              if dupTheoremMatch dci existing then
+                dupProofs := dupProofs.push (base.header.moduleNames[idx]!, tv)
+                unresolved := unresolved.erase n
+    if let some (r, user) := pending.find? (unresolved.contains ·.1) then
+      throw <| IO.userError s!"[TurboLean.ReplayValidator] `{user}` in `{m}` refers to `{r}`, which is outside the import closure of `{m}`"
+    -- Check 5 outside `C(m)`: only a different declaration is refused before the replay.
+    for ci in full.constants do
+      if let some existing := base.find? ci.name then
+        if !inClosure ci.name then
+          if eqConstantInfo ci existing then
+            foreign := foreign.insert ci.name
+          else if !dupTheoremMatch ci existing then
+            let reason := s!"`{m}` declares `{ci.name}`, which a {label} module outside the import closure of `{m}` also declares differently"
+            if label == "spine" then
+              return some reason
+            throw <| IO.userError s!"[TurboLean.ReplayValidator] {reason}"
+  replayFullModulesOnto base (mods.map fun (m, _, full) => (m, full)) insertImported dupProofs foreign
   return none
 
 /-- `replayValidatedModules` for the classic children: a refusal is an error. -/

@@ -11535,6 +11535,185 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         drop(store);
     }
 
+    /// D04-03: Lean realizes auxiliary theorems (`X.congr_simp`) in every module that needs them,
+    /// so modules not importing each other declare identical copies. Compiled fixture `Rd`
+    /// (lean v4.36.0, checked with `readModuleData`): `Base` declares `Rd.foo`, `Rd.bar`; the
+    /// sibling `S` realizes `Rd.foo.congr_simp` and `Rd.bar.congr_simp` and declares `Rd.k := 1`
+    /// and `Rd.t : 2 + 2 = 4 := rfl`; `UsesS` imports `S`; `M` (imports `Base` only) realizes the
+    /// identical `Rd.foo.congr_simp` and declares the identical `Rd.k` and the duplicate theorem
+    /// `Rd.t := by decide`; `A` (imports `Base`) realizes `Rd.bar.congr_simp`, which `M2` (imports
+    /// `A`) refers to; `Diff` declares `Rd.k := 2`; `Leak` imports only `Base` but was compiled
+    /// against a `Base` that realized `Rd.bar.congr_simp`, and refers to it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replay_validator_accepts_realized_duplicates_outside_the_closure_on_every_path() {
+        let _env_guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard =
+            crate::module_builder::BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_lean_replay_realized_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(tmp.clone());
+        let proj = tmp.join("proj");
+        fs::create_dir_all(proj.join("Rd")).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"rd_pkg\"\ndefaultTargets = [\"Rd\"]\n[[lean_lib]]\nname = \"Rd\"\nroots = [\"Rd.Base\"]\n",
+        )
+        .unwrap();
+        let base = "def Rd.foo (n : Nat) [Decidable (n = 0)] : Nat := if n = 0 then 1 else n\n\
+                    def Rd.bar (n : Nat) [Decidable (n = 0)] : Nat := if n = 0 then 2 else n\n";
+        let congr = |thm: &str, f: &str| {
+            format!("theorem Rd.{thm} (a b : Nat) (h : a = b) : Rd.{f} a = Rd.{f} b := by simp [h]\n")
+        };
+        let sources = [
+            ("Base", base.to_string()),
+            (
+                "S",
+                format!(
+                    "import Rd.Base\n{}{}def Rd.k : Nat := 1\ntheorem Rd.t : 2 + 2 = 4 := rfl\n",
+                    congr("s_foo", "foo"),
+                    congr("s_bar", "bar")
+                ),
+            ),
+            ("UsesS", "import Rd.S\ntheorem Rd.u : Rd.k = 1 := rfl\n".into()),
+            (
+                "M",
+                format!(
+                    "import Rd.Base\n{}def Rd.k : Nat := 1\ntheorem Rd.t : 2 + 2 = 4 := by decide\n",
+                    congr("m_foo", "foo")
+                ),
+            ),
+            ("A", format!("import Rd.Base\n{}", congr("a_bar", "bar"))),
+            ("M2", format!("import Rd.A\n{}", congr("m2_bar", "bar"))),
+            ("Diff", "import Rd.Base\ndef Rd.k : Nat := 2\n".into()),
+            ("Leak", format!("import Rd.Base\n{}", congr("leak", "bar"))),
+        ];
+        for (m, src) in &sources {
+            fs::write(proj.join(format!("Rd/{m}.lean")), src).unwrap();
+        }
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
+            eprintln!("skipped: no usable Lean toolchain for the fixture project");
+            return;
+        };
+        let tc = cfg.toolchain_lib_lean.to_string_lossy().to_string();
+        let olean_dir = proj.join(".lake/build/lib/lean/Rd");
+        let fat = tmp.join("fat");
+        fs::create_dir_all(fat.join("Rd")).unwrap();
+        fs::write(fat.join("Rd/Base.lean"), format!("{base}{}", congr("fat_bar", "bar"))).unwrap();
+        let fat_out = tmp.join("fat_out");
+        compile_fixture_olean(&cfg, &fat, "Rd/Base.lean", &fat_out.join("Rd/Base.olean"), &tc);
+        compile_fixture_olean(
+            &cfg,
+            &proj,
+            "Rd/Leak.lean",
+            &olean_dir.join("Leak.olean"),
+            &format!("{}:{tc}", fat_out.display()),
+        );
+        compile_fixture_olean(&cfg, &proj, "Rd/Base.lean", &olean_dir.join("Base.olean"), &tc);
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        for m in ["S", "UsesS", "M", "A", "M2", "Diff"] {
+            compile_fixture_olean(
+                &cfg,
+                &proj,
+                &format!("Rd/{m}.lean"),
+                &olean_dir.join(format!("{m}.olean")),
+                &lean_path_env,
+            );
+        }
+        let store_root = tmp.join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let names = |ms: &[&str]| -> Vec<String> { ms.iter().map(|m| m.to_string()).collect() };
+        const LEAK: &str = "`Rd.leak` in `Rd.Leak` refers to `Rd.bar.congr_simp`, which is outside the import closure of `Rd.Leak`";
+        const DIFF: &str = "`Rd.Diff` declares `Rd.k`, which a frontier module outside the import closure of `Rd.Diff` also declares differently";
+
+        // 1) Classic children. `UsesS` puts `S` into the frontier but not into the closure of the
+        //    other member; with `UsesS` first, `S` precedes `A`, so `finalizeImport` records `S`
+        //    as the owner of `Rd.bar.congr_simp`.
+        let worker = |arm: &str, mods: &[&str]| {
+            let (mut cmd, _) = kernel_reader_command(&store_root, &cfg, &lean_path_env, &[], false).unwrap();
+            let out = cmd.arg(arm).args(mods).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        for mods in [
+            &["Rd.UsesS", "Rd.M"][..],
+            &["Rd.M", "Rd.UsesS"],
+            &["Rd.UsesS", "Rd.M2"],
+            &["Rd.M2", "Rd.UsesS"],
+            &["Rd.UsesS", "Rd.M", "Rd.M2"],
+        ] {
+            let (ok, err) = worker("--kernel-replay-closure", mods);
+            assert!(ok, "closure {mods:?} must replay: {err}");
+        }
+        for m in ["Rd.S", "Rd.M", "Rd.M2", "Rd.Diff"] {
+            let (ok, err) = worker("--kernel-replay-module", &[m]);
+            assert!(ok, "module {m} must replay: {err}");
+        }
+        for (mods, needle) in [
+            (&["Rd.UsesS", "Rd.Diff"][..], DIFF),
+            (&["Rd.Diff", "Rd.UsesS"], DIFF),
+            (&["Rd.UsesS", "Rd.Leak"], LEAK),
+            (&["Rd.UsesS", "Rd.M2", "Rd.Leak"], LEAK),
+            (&["Rd.Leak"], LEAK),
+        ] {
+            let (ok, err) = worker("--kernel-replay-closure", mods);
+            assert!(!ok && err.contains(needle), "closure {mods:?} must fail with {needle:?}: {err}");
+        }
+        let (ok, err) = worker("--kernel-replay-module", &["Rd.Leak"]);
+        assert!(!ok && err.contains(LEAK), "module Rd.Leak must fail: {err}");
+
+        // 2) Spine children, the spine importing `S` (and `A` after it) but the slice not.
+        let spine = |roots: &[&str]| {
+            let server = super::spine::SpineServer::start(
+                &store_root,
+                &cfg,
+                &lean_path_env,
+                &names(roots),
+                None,
+                None,
+                std::time::Duration::from_secs(300),
+            )
+            .expect("the spine starts");
+            super::spine::SpineForks::new(server, 2)
+        };
+        let ask = |s: &super::spine::SpineForks, slice: &[&str]| {
+            s.replay(&names(slice), std::time::Duration::from_secs(300))
+        };
+        let passed = |o: super::spine::SpineOutcome, what: &str| {
+            assert!(matches!(o, super::spine::SpineOutcome::Passed), "{what}: {o:?}");
+        };
+        let server = spine(&["Rd.S", "Rd.A"]);
+        passed(ask(&server, &["Rd.M"]), "identical copies and a duplicate theorem of `S`");
+        passed(ask(&server, &["Rd.M2"]), "a reference to `A`'s copy of `S`'s constant");
+        passed(ask(&server, &["Rd.M", "Rd.M2"]), "both in one slice");
+        match ask(&server, &["Rd.Diff"]) {
+            super::spine::SpineOutcome::Refused(r) => assert!(
+                r.contains("`Rd.Diff` declares `Rd.k`, which a spine module outside the import closure of `Rd.Diff` also declares differently"),
+                "{r}"
+            ),
+            o => panic!("a different redeclaration is a spine refusal, got {o:?}"),
+        }
+        for slice in [&["Rd.Leak"][..], &["Rd.M2", "Rd.Leak"]] {
+            match ask(&server, slice) {
+                super::spine::SpineOutcome::Failed(e) => assert!(
+                    e.contains("`Rd.leak` in `Rd.Leak` refers to `Rd.bar.congr_simp`, which is outside the import closure of `Rd.Leak`"),
+                    "{e}"
+                ),
+                o => panic!("{slice:?}: an out-of-closure reference fails the spine child, got {o:?}"),
+            }
+        }
+        passed(ask(&server, &["Rd.M"]), "the server survives failed children");
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_audit_compiled_modules_ancestor_aba_swap_fails_closed_without_poisoning_store() {
@@ -12543,8 +12722,9 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = std::mem::size_of::<crate::zygote::ZygoteImportUnavailable>();
 
         assert_eq!(crate::zygote::ZYGOTE_SCANNER_VERSION, 6);
-        assert_eq!(crate::zygote::ZYGOTE_REPLAY_VERSION, 5);
-        assert!(crate::zygote::verifier_provenance_ok(6, 5));
+        assert_eq!(crate::zygote::ZYGOTE_REPLAY_VERSION, 6);
+        assert!(crate::zygote::verifier_provenance_ok(6, 6));
+        assert!(!crate::zygote::verifier_provenance_ok(6, 5));
         assert!(!crate::zygote::verifier_provenance_ok(6, 4));
         assert!(!crate::zygote::PINNED_FFI_PACKAGES.is_empty());
         assert_eq!(crate::zygote::REQUEST_POLICY_KEYS.len(), 5);
