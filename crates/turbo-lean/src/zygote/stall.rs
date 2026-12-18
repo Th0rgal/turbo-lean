@@ -16,10 +16,14 @@ pub(crate) struct Sample {
     pub high_events: Option<u64>,
     /// The largest `memory.pressure` `full avg10` among those levels; `None`: no PSI.
     pub psi_full_avg10: Option<f64>,
+    /// Identity of the set of levels `high_events` was summed over: a change (a level's file
+    /// appearing or vanishing) makes the counter incomparable and restarts the window.
+    pub scope: Option<u64>,
     /// Cumulative slices completed.
     pub completions: u64,
-    /// Cumulative *user* CPU ticks (USER_HZ 100) of the replay children. Reclaim burns system
-    /// time, so a child stuck in reclaim makes no user progress. `None`: unreadable.
+    /// Cumulative *user* CPU ticks (`CLK_TCK` per second) of the replay children. Reclaim burns
+    /// system time, so a child stuck in reclaim makes no user progress. `None`: unreadable for at
+    /// least one running child (unknown progress, which is not zero progress).
     pub children_utime: Option<u64>,
     pub running: usize,
 }
@@ -34,7 +38,9 @@ pub(crate) enum Health {
     Pressure,
     /// Sustained pressure and no progress over the whole window.
     Stalled,
-    /// Neither `memory.events` nor PSI: stalls cannot be diagnosed (the replay timeout bounds).
+    /// Stalls cannot be diagnosed: neither `memory.events` nor PSI, or sustained pressure while
+    /// the children's user CPU is unknown (unknown progress is not zero progress). The replay
+    /// timeout bounds.
     Undiagnosable,
 }
 
@@ -44,17 +50,37 @@ pub(crate) enum Health {
 /// - **no progress**: no completion, and the children's user CPU advanced less than 10% of one
 ///   CPU per running child.
 ///
-/// With only one pressure source, the window doubles.
+/// No progress needs *evidence*: user CPU known for every running child in every sample of the
+/// window. With only one pressure source, the window doubles. The window restarts when the
+/// pressure sources, the counter scope, or the counter itself (a decrease) change.
 pub(crate) struct StallDetector {
     window_s: u64,
     psi_threshold: f64,
     min_user_share: f64,
+    clk_tck: u64,
     samples: VecDeque<Sample>,
+}
+
+/// `sysconf(_SC_CLK_TCK)`: the unit of `/proc/<pid>/stat` `utime` (100 when unknown).
+pub(crate) fn clk_tck() -> u64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf` reads a process constant.
+        let t = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if t > 0 {
+            return t as u64;
+        }
+    }
+    100
 }
 
 impl StallDetector {
     pub fn new(window_s: u64) -> Self {
-        Self { window_s, psi_threshold: 20.0, min_user_share: 0.10, samples: VecDeque::new() }
+        Self::with_clk_tck(window_s, clk_tck())
+    }
+
+    pub fn with_clk_tck(window_s: u64, clk_tck: u64) -> Self {
+        Self { window_s, psi_threshold: 20.0, min_user_share: 0.10, clk_tck: clk_tck.max(1), samples: VecDeque::new() }
     }
 
     /// Start a fresh window (after recovery acted).
@@ -67,6 +93,15 @@ impl StallDetector {
         let events = s.high_events.is_some();
         let psi = s.psi_full_avg10.is_some();
         let window = if events && psi { self.window_s } else { self.window_s * 2 };
+        // Incomparable with the window so far: restart it.
+        if let Some(prev) = self.samples.back() {
+            let sources_changed = prev.high_events.is_some() != events || prev.psi_full_avg10.is_some() != psi;
+            let scope_changed = prev.scope != s.scope;
+            let counter_back = matches!((prev.high_events, s.high_events), (Some(a), Some(b)) if b < a);
+            if sources_changed || scope_changed || counter_back {
+                self.samples.clear();
+            }
+        }
         self.samples.push_back(s);
         let last_t = self.samples.back().map_or(0, |x| x.t_s);
         while self.samples.len() > 1 && self.samples[1].t_s + window <= last_t {
@@ -85,23 +120,25 @@ impl StallDetector {
         if span < window {
             return Health::SlowHealthy;
         }
-        let user_progress = match (first.children_utime, last.children_utime) {
-            (Some(a), Some(b)) => {
-                let need = (self.min_user_share * span as f64 * 100.0 * last.running.max(1) as f64) as u64;
-                b.saturating_sub(a) >= need
-            }
-            _ => false,
-        };
         let samples: Vec<&Sample> = self.samples.iter().collect();
         let events_sustained = events
             && samples.len() > 1
             && samples.windows(2).all(|p| matches!((p[0].high_events, p[1].high_events), (Some(x), Some(y)) if y > x));
         let psi_sustained =
             psi && samples.iter().all(|x| x.psi_full_avg10.is_some_and(|p| p >= self.psi_threshold));
-        match (events_sustained || psi_sustained, user_progress) {
-            (true, false) => Health::Stalled,
-            (true, true) => Health::Pressure,
-            (false, _) => Health::SlowHealthy,
+        if !(events_sustained || psi_sustained) {
+            return Health::SlowHealthy;
+        }
+        // No-progress evidence: user CPU known in every sample of the window.
+        if samples.iter().any(|x| x.children_utime.is_none()) {
+            return Health::Undiagnosable;
+        }
+        let (a, b) = (first.children_utime.unwrap_or(0), last.children_utime.unwrap_or(0));
+        let need = (self.min_user_share * span as f64 * self.clk_tck as f64 * last.running.max(1) as f64) as u64;
+        if b.saturating_sub(a) >= need {
+            Health::Pressure
+        } else {
+            Health::Stalled
         }
     }
 }
@@ -114,6 +151,8 @@ pub(crate) struct Pressure {
     /// `memory.events` `oom_kill`, summed like `high_events` (OOM-kill evidence for
     /// [`super::recovery::OomEvidence`]).
     pub oom_kills: Option<u64>,
+    /// Identity (FNV-1a of the paths) of the levels whose `memory.events` were read.
+    pub scope: Option<u64>,
 }
 
 /// [`ancestor_pressure_at`] for this process's cgroup (v2) under `/sys/fs/cgroup`; no telemetry
@@ -136,6 +175,11 @@ pub(crate) fn ancestor_pressure_at(root: &Path, rel: &str) -> Pressure {
     let mut path = root.join(rel.trim_start_matches('/'));
     loop {
         if let Ok(events) = std::fs::read_to_string(path.join("memory.events")) {
+            let mut h = out.scope.unwrap_or(0xcbf2_9ce4_8422_2325);
+            for byte in path.as_os_str().as_encoded_bytes().iter().chain(b"\0") {
+                h = (h ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+            out.scope = Some(h);
             if let Some(h) = events_field(&events, "high") {
                 out.high_events = Some(out.high_events.unwrap_or(0).saturating_add(h));
             }
@@ -200,7 +244,93 @@ mod tests {
         let bare = root.join("bare");
         std::fs::create_dir_all(&bare).unwrap();
         assert_eq!(ancestor_pressure_at(&bare, "/"), Pressure::default());
+        // The scope identifies the levels read: dropping the parent's file changes it.
+        let before = ancestor_pressure_at(&root, "/slice/job").scope;
+        std::fs::remove_file(root.join("slice/memory.events")).unwrap();
+        let after = ancestor_pressure_at(&root, "/slice/job").scope;
+        assert!(before.is_some() && after.is_some() && before != after);
         let _ = std::fs::remove_dir_all(&root);
         assert!(process_user_ticks(std::process::id() as i32).is_some());
     }
+
+    fn sample(t: u64, events: Option<u64>, psi: Option<f64>, completions: u64, utime: Option<u64>) -> Sample {
+        Sample { t_s: t, high_events: events, psi_full_avg10: psi, scope: Some(7), completions, children_utime: utime, running: 1 }
+    }
+
+    /// Director probe (3): sustained pressure with the children's user CPU unknown is not a stall
+    /// at 120 s, nor ever. It is undiagnosable (the timeout bounds). Completions still show
+    /// progress, and as soon as CPU is known again a fresh window is needed.
+    #[test]
+    fn unknown_cpu_progress_is_not_zero_progress() {
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        let mut h = Health::Progressing;
+        for t in (0..=600).step_by(5) {
+            h = d.assess(sample(t, Some(t * 10), Some(60.0), 0, None));
+            assert_ne!(h, Health::Stalled, "t={t}");
+        }
+        assert_eq!(h, Health::Undiagnosable);
+        // One unknown sample inside an otherwise known window is enough to withhold a verdict.
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=120).step_by(5) {
+            h = d.assess(sample(t, Some(t * 10), Some(60.0), 0, if t == 60 { None } else { Some(0) }));
+        }
+        assert_eq!(h, Health::Undiagnosable);
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=240).step_by(5) {
+            h = d.assess(sample(t, Some(t * 10), Some(60.0), t / 100, None));
+        }
+        assert_eq!(h, Health::Progressing);
+        // Known, flat CPU under sustained pressure: a stall.
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=120).step_by(5) {
+            h = d.assess(sample(t, Some(t * 10), Some(60.0), 0, Some(0)));
+        }
+        assert_eq!(h, Health::Stalled);
+    }
+
+    /// A change of counter scope (a level's file appearing or vanishing), of pressure sources, or a
+    /// counter that goes backwards restarts the window: no verdict straddles it.
+    #[test]
+    fn window_restarts_when_the_counter_changes_scope() {
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=100).step_by(5) {
+            d.assess(sample(t, Some(t * 10), Some(60.0), 0, Some(0)));
+        }
+        // At 105 s the sum covers a different set of levels.
+        let mut s105 = sample(105, Some(5_000), Some(60.0), 0, Some(0));
+        s105.scope = Some(8);
+        assert_eq!(d.assess(s105), Health::SlowHealthy);
+        for t in (110..=220).step_by(5) {
+            let mut x = sample(t, Some(5_000 + t), Some(60.0), 0, Some(0));
+            x.scope = Some(8);
+            assert_ne!(d.assess(x), Health::Stalled, "t={t}: the window restarted at 105 s");
+        }
+        let mut x = sample(225, Some(5_225), Some(60.0), 0, Some(0));
+        x.scope = Some(8);
+        assert_eq!(d.assess(x), Health::Stalled, "a full window after the restart");
+        // A counter going backwards restarts too.
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=100).step_by(5) {
+            d.assess(sample(t, Some(1_000 + t), Some(60.0), 0, Some(0)));
+        }
+        assert_eq!(d.assess(sample(105, Some(10), Some(60.0), 0, Some(0))), Health::SlowHealthy);
+        // Losing PSI changes the sources: restart, with the doubled window.
+        assert_eq!(d.assess(sample(110, Some(20), None, 0, Some(0))), Health::SlowHealthy);
+    }
+
+    /// The no-progress threshold is in real `CLK_TCK` units: 50 user ticks per second is half a
+    /// CPU at 100 Hz (progress), but 5% at 1000 Hz (below the 10% floor).
+    #[test]
+    fn user_cpu_threshold_uses_clk_tck() {
+        for (hz, expected) in [(100u64, Health::Pressure), (1_000, Health::Stalled)] {
+            let mut d = StallDetector::with_clk_tck(120, hz);
+            let mut h = Health::Progressing;
+            for t in (0..=120).step_by(5) {
+                h = d.assess(sample(t, Some(t * 10), Some(60.0), 0, Some(t * 50)));
+            }
+            assert_eq!(h, expected, "CLK_TCK {hz}");
+        }
+        assert!(clk_tck() >= 1);
+    }
 }
+

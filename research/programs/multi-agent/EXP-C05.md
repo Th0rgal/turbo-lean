@@ -383,53 +383,59 @@ A Stage 2 VM would test both. It needs Director review first; no paid retry has 
 | Admission | Whether a child may start now (`admit`) | effective capacity over all ancestors (§7.2); predictions; realized per-child memory | kill anything |
 | Recovery | What to do with running children that stall or fail (`StallDetector`, `stall_victim`, `classify`, `Ladder`) | pressure telemetry, completions, user CPU; child exits | admit children beside a solo retry |
 
-### 7.2 Capacity: every ancestor
+### 7.2 Capacity: every ancestor (corrected after the Director's probes on `da820ad`)
 
 For each level from the job scope up to the root that has a limit:
 - **limit** = min(`memory.high`, `memory.max`);
-- **pinned** = `anon` + `file_mapped` + `shmem` from `memory.stat`. Each page is counted once, as the kernel counts it, and reclaimable page cache is excluded. Without `memory.stat`, all of `memory.current` counts (conservative);
-- **headroom** = limit − pinned.
+- **consumed** = `memory.current`: every page charged to the level, counted once, kernel charges included;
+- **headroom** = limit − consumed.
 
-The effective headroom is the smallest, and that level binds; siblings under a shared parent count this way. An operator budget competes as one more level.
+The proposal summed `memory.stat` `anon` + `file_mapped` + `shmem`, which double counts. The Director measured a live 32 MiB `MAP_SHARED` anonymous mapping: it raised `file_mapped` 0.25 → 32.25 MiB **and** `shmem` 0 → 32 MiB, and both reverted on close. So consumption is now conservatively `memory.current`. Reclaimable page cache counts as consumed: admission is stricter, never an overcommit.
 
-Stage 1 had the job scope and its parent slice both at max 53,934,419,968 B and high 48,540,975,104 B, with every level above at `max`.
+The effective headroom is the smallest, and that level binds; siblings under a shared parent count this way. An operator budget competes as one more level, charged with the job scope's `memory.current` when known. Stage 1 had the job scope and its parent slice both at max 53,934,419,968 B and high 48,540,975,104 B, with every level above at `max`.
 
-### 7.3 Admission: reserve starts without double counting
+### 7.3 Admission: reservations for starts, held apart from consumption
 
-A child predicted at *p* starts only if the unrealized remainders of the running children's predictions, Σ max(0, pᵢ − ownᵢ), plus *p* fit the binding headroom.
+A child predicted at *p* starts only if everything already charged, plus *p*, fits the binding headroom:
 
-- Realized memory is already in the levels' pinned memory, so it is never added a second time.
-- *ownᵢ* is the child's proportional anonymous memory (`Pss_Anon` from `smaps_rollup`), so CoW-shared pages of spine forks are not counted per fork.
-- A child that has just started reserves its whole prediction until it realizes it.
-- Nothing running: the child is admitted; it runs alone, bounded by the cgroup, as today.
+| Base | Charged besides *p* |
+| --- | --- |
+| **Job counters contain the children** (a cgroup level, or the operator budget charged with the job's `memory.current`) | starts' reservations Σ max(0, pᵢ − ownᵢ) + reserved budget. Realized memory and the resident spine are already in `memory.current`. |
+| **No job counters** (operator budget alone, `MemAvailable`) | Σ max(pᵢ, ownᵢ) + resident + reserved: every child at least its prediction **or** its observation |
+
+- A child without per-child telemetry keeps its whole prediction reserved.
+- Nothing running: the child is admitted alone, bounded by the cgroup and the stall stop.
+- The Director's second probe: `effective_capacity(None, Some(1000), None)` with a running child {prediction 800, observed 800} admitted 800 more, because realized bytes were subtracted though no base contained them. Now 200 fits and 201 does not.
+- Production `MemoryAdmission` already charges each slot max(estimate, observed) and never subtracts.
 
 ### 7.4 Missing telemetry
 
 | Missing | Fallback |
 | --- | --- |
-| cgroup tree or limits | operator budget, then `MemAvailable`, then *unknown*: count-only, with slices predicted at ≥ 4,096 MiB run alone |
-| `memory.stat` | pinned = `memory.current` |
-| per-child `Pss_Anon` | `RssAnon`. Without either: the whole prediction stays pending, and the stall anchor is chosen by prediction |
+| cgroup tree or limits | operator budget, then `MemAvailable`, then *unknown*: count-only, with slices predicted at ≥ 4,096 MiB run alone. Without job counters every child is charged in full (§7.3). |
+| per-child memory | the whole prediction stays reserved; the stall anchor is chosen by prediction |
+| per-child **user CPU** (any running child unreadable in any sample) | **no stall verdict** (undiagnosable): unknown progress is not zero progress. The replay timeout bounds. |
 | PSI **or** `memory.events` | stall window doubles (2 × 120 s) |
-| PSI **and** `memory.events` | stalls are undiagnosable; the replay timeout is the bound (logged at plan time) |
-| `memory.events` `oom_kill` | an unattributed `SIGKILL` counts as a resource failure (bounded by the ladder) |
+| PSI **and** `memory.events` | undiagnosable; the replay timeout bounds |
+| `memory.events` `oom_kill` | a `SIGKILL` without owned delivery is **unexplained**, never retried (§7.6) |
+| change of pressure-counter scope, of pressure sources, or a counter going backwards | the stall window restarts |
 
-### 7.5 Stall diagnosis: pressure plus no progress, not slowness
+### 7.5 Stall diagnosis: pressure plus *evidenced* no progress
 
-Over a full window (120 s), a **stall** requires both:
-1. **Sustained pressure.** Either `memory.events` `high` rose between every pair of consecutive samples, or PSI `full avg10` ≥ 20% in every sample.
-2. **No progress.** No slice completed, and the children's **user** CPU advanced less than 10% of one CPU per running child. Reclaim burns system time, so a child stuck in reclaim makes no user progress; Stage 1's monitor measured user+system together and cannot separate the two.
-
-The other health states:
+Over a full window (120 s), a **stall** requires all of:
+1. **Sustained pressure.** Either `memory.events` `high` (summed over the ancestors, with a fixed scope) rose between every pair of consecutive samples, or PSI `full avg10` ≥ 20% in every sample.
+2. **No completion.**
+3. **Evidence of no user progress.** The children's user CPU is known for every running child in every sample, and advanced less than 10% of one CPU per running child. Ticks are in real `sysconf(_SC_CLK_TCK)` units, not an assumed 100 Hz.
 
 | State | Condition | Action |
 | --- | --- | --- |
 | Progressing | completions in the window | none |
-| SlowHealthy | no completions and no sustained pressure | none |
+| SlowHealthy | no completions and no sustained pressure (or the window has not yet filled) | none |
 | Pressure | sustained pressure but user CPU advancing | none |
-| Undiagnosable | neither pressure source available | none (timeout is the bound) |
+| Undiagnosable | no pressure source, **or** sustained pressure with user CPU unknown | none (timeout bounds) |
+| Stalled | all three above | stop (production), or recovery (model) |
 
-A short burst of high events is not sustained pressure.
+The Director's third probe: missing `children_utime` with sustained pressure gave `Stalled` at 120 s. It now gives `Undiagnosable` at any window length.
 
 ### 7.6 Recovery: cancel, reap, release; bounded and resource-only
 
@@ -475,6 +481,20 @@ The current code (pre-dating C05) replays each module alone after **any** closur
 
 All pass with no warnings. The two concurrency tests passed 8 of 8 repeats, each with 5 internal rounds.
 
+**Regressions for the Director's three probes on `da820ad`:**
+
+| Test | What it shows |
+| --- | --- |
+| `capacity_uses_memory_current_over_all_ancestors` | Consumption is `memory.current`, never a `memory.stat` sum (the `MAP_SHARED` case). `includes_children` holds only with job counters. |
+| `admission_never_subtracts_realized_memory_the_base_does_not_contain` | The operator-only probe: 800 is refused, 200 fits, 201 does not. An observation above the prediction is charged. Resident and reserved memory are charged without counters. `MemAvailable` charges in full. |
+| `stall::tests::unknown_cpu_progress_is_not_zero_progress` | Sustained pressure with unknown CPU is never `Stalled`, including one unknown sample in a window. |
+| `stall::tests::window_restarts_when_the_counter_changes_scope` | Scope change, a counter going backwards, and a change of sources each restart the window. |
+| `stall::tests::user_cpu_threshold_uses_clk_tck` | 50 ticks/s is progress at 100 Hz and no progress at 1000 Hz. |
+| `model_telemetry_fallbacks` | Per-child CPU unreadable: no recovery, horizon reached. |
+| `memory_admission_tests::stall_stop_needs_cpu_evidence` (real driver) | Sustained pressure with unreadable child CPU: never stopped; the slow child completes and is recorded. |
+
+Results: unit suites 228/228, `p5_cow_zygote_pool` 15/15, the focused 42 tests passed 6 of 6 repeats. The tripwire digest was re-pinned (names unchanged: `assess` and `ancestor_pressure` bodies changed).
+
 | Test | What it shows |
 | --- | --- |
 | `capacity_takes_the_smallest_headroom_over_all_ancestors` | binding level over ancestors (busy sibling), page cache not pinned, missing `memory.stat`, operator level, fallbacks |
@@ -502,7 +522,7 @@ The tripwire's source scanner now skips `#[cfg(test)] mod x;` files, so the mode
 
 ### 7.9 Stage 2 VM (only after approval)
 
-**Machine.** One lean.ci `xlarge`, TTL ≤ 180 min (≤ $0.40; $0.66 of the epoch cap remains). Unmodified riemann-hypothesis `6825a872`; the SHA is frozen before launch.
+**Machine.** One lean.ci `xlarge`, at $0.1336/h. Three hours would be $0.4008, so a strict ≤ $0.40 needs a TTL of **≤ 179 min** ($0.3986), excluding any provider fees. $0.66 of the epoch cap remains. **No VM is approved.** Unmodified riemann-hypothesis `6825a872`; the SHA is frozen before launch.
 
 **Phases.**
 - **0:** capacity of every ancestor (high, max, current, `memory.stat`), telemetry availability (PSI, events, smaps).

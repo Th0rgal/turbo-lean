@@ -20,16 +20,9 @@ pub(crate) struct CgroupLevel {
     pub path: String,
     pub high_mb: Option<u64>,
     pub max_mb: Option<u64>,
+    /// `memory.current`: every page charged to the level, counted once by the kernel, kernel
+    /// memory included.
     pub current_mb: u64,
-    /// `memory.stat`; `None` when unreadable.
-    pub stat: Option<LevelStat>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LevelStat {
-    pub anon_mb: u64,
-    pub file_mapped_mb: u64,
-    pub shmem_mb: u64,
 }
 
 impl CgroupLevel {
@@ -41,12 +34,13 @@ impl CgroupLevel {
         }
     }
 
-    /// Memory reclaim cannot take without hurting the children: anonymous and shared memory plus
-    /// the file pages they have mapped (the `.olean` closure). Each page is counted once, as the
-    /// kernel counts it; reclaimable page cache is not pinned. Without `memory.stat`, all of
-    /// `memory.current` (conservative).
-    pub fn pinned_mb(&self) -> u64 {
-        self.stat.map_or(self.current_mb, |s| s.anon_mb + s.file_mapped_mb + s.shmem_mb)
+    /// Consumption: conservatively all of `memory.current`. A sum of `memory.stat` fields is
+    /// *not* disjoint. A Director probe showed a 32 MiB `MAP_SHARED` anonymous mapping raising
+    /// both `file_mapped` (0.25 → 32.25 MiB) and `shmem` (0 → 32 MiB), so `anon + file_mapped
+    /// + shmem` counts it twice. Kernel charges are in `memory.current` too. Reclaimable page
+    /// cache counts as well: stricter admission, never an overcommit.
+    pub fn consumed_mb(&self) -> u64 {
+        self.current_mb
     }
 }
 
@@ -66,17 +60,26 @@ pub(crate) struct Capacity {
     /// The level (or source) whose headroom is the smallest.
     pub binding: String,
     pub source: CapacitySource,
+    /// Whether the binding headroom was computed from counters that contain the replay
+    /// children (the job scope or an ancestor). Only then may admission take their realized
+    /// memory as already consumed.
+    pub includes_children: bool,
 }
 
-/// Effective capacity. At every ancestor that has a limit, headroom = limit − pinned memory; the
-/// effective headroom is the smallest, and that level binds. Siblings of the job under a shared
-/// parent are included this way. An operator budget competes as one more level (charged with the
-/// job scope's pinned memory).
+/// Effective capacity.
+///
+/// - At every ancestor that has a limit, headroom = limit − `memory.current`; the smallest
+///   headroom binds. Siblings under a shared parent count this way.
+/// - An operator budget competes as one more level, charged with the job scope's
+///   `memory.current` when that is known, and otherwise with nothing.
 ///
 /// Fallbacks:
 /// - with no limit anywhere, or the tree unreadable: the operator budget;
 /// - then `MemAvailable`;
 /// - otherwise [`CapacitySource::Unknown`].
+///
+/// Without the job's own counters ([`Capacity::includes_children`] false), admission charges
+/// every child in full.
 pub(crate) fn effective_capacity(
     levels: Option<&[CgroupLevel]>,
     operator_mb: Option<u64>,
@@ -88,23 +91,25 @@ pub(crate) fn effective_capacity(
             best = Some(c);
         }
     };
-    let job_pinned = levels.and_then(|l| l.first()).map_or(0, CgroupLevel::pinned_mb);
+    let job = levels.and_then(|l| l.first());
     for level in levels.unwrap_or(&[]) {
         if let Some(limit) = level.limit_mb() {
             consider(Capacity {
                 limit_mb: limit,
-                headroom_mb: limit.saturating_sub(level.pinned_mb()),
+                headroom_mb: limit.saturating_sub(level.consumed_mb()),
                 binding: level.path.clone(),
                 source: CapacitySource::Cgroup,
+                includes_children: true,
             });
         }
     }
     if let Some(op) = operator_mb {
         consider(Capacity {
             limit_mb: op,
-            headroom_mb: op.saturating_sub(job_pinned),
+            headroom_mb: op.saturating_sub(job.map_or(0, CgroupLevel::consumed_mb)),
             binding: "operator budget".into(),
             source: CapacitySource::Operator,
+            includes_children: job.is_some(),
         });
     }
     if let Some(b) = best {
@@ -116,8 +121,15 @@ pub(crate) fn effective_capacity(
             headroom_mb: avail,
             binding: "MemAvailable".into(),
             source: CapacitySource::MemAvailable,
+            includes_children: false,
         },
-        None => Capacity { limit_mb: 0, headroom_mb: 0, binding: "unknown".into(), source: CapacitySource::Unknown },
+        None => Capacity {
+            limit_mb: 0,
+            headroom_mb: 0,
+            binding: "unknown".into(),
+            source: CapacitySource::Unknown,
+            includes_children: false,
+        },
     }
 }
 
@@ -135,35 +147,52 @@ pub(crate) fn predict_mb(model_est_mb: u64, calibrated_peak_mb: Option<u64>) -> 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Running {
     pub predicted_mb: u64,
-    /// Its own anonymous memory (proportional, `Pss_Anon`, so CoW-shared pages of forks are not
-    /// counted twice); `None` without per-process telemetry.
-    pub own_anon_mb: Option<u64>,
+    /// Its own observed memory; `None` without per-process telemetry.
+    pub own_mb: Option<u64>,
+}
+
+/// Known memory outside the children: a resident process (the replay spine) and budget-shaping
+/// reservations.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Outside {
+    pub resident_mb: u64,
+    pub reserved_mb: u64,
 }
 
 /// With an unknown capacity, a slice predicted at least this large runs alone.
 pub(crate) const COUNT_ONLY_HEAVY_MB: u64 = 4_096;
 
-/// Admission. A child predicted at `predicted_mb` starts only if the not-yet-realized part of every
-/// running child's prediction, plus the newcomer's prediction, fits the binding headroom.
+/// Admission: a child predicted at `predicted_mb` starts only if it fits next to everything
+/// already charged. Reservations for starts are held separately from consumption.
 ///
-/// - The running children's realized memory is already in the levels' pinned memory, counted once
-///   by the kernel, so it is not added again.
-/// - Without per-child telemetry, a running child's whole prediction stays pending (conservative).
-/// - Nothing running: admitted; the child runs alone, bounded by the cgroup, and recovery handles
-///   it.
-/// - Unknown capacity: admitted unless heavy and something else runs.
-pub(crate) fn admit(cap: &Capacity, running: &[Running], predicted_mb: u64) -> bool {
+/// - **Counters contain the children** ([`Capacity::includes_children`]): their realized memory
+///   and the resident process are already in `memory.current`. Charged on top are the starts'
+///   reservations, Σ max(0, prediction − observed), plus the reserved budget and the newcomer.
+///   A child without per-child telemetry keeps its whole prediction reserved.
+/// - **Otherwise** (operator budget alone, `MemAvailable`): nothing realized is in the base. Every
+///   child is charged at least max(prediction, observed), plus the known resident and reserved
+///   memory, plus the newcomer.
+/// - **Nothing running:** admitted (alone, bounded by the cgroup and the stall stop).
+/// - **Unknown capacity:** admitted unless heavy and something else runs.
+pub(crate) fn admit(cap: &Capacity, running: &[Running], outside: Outside, predicted_mb: u64) -> bool {
     if running.is_empty() {
         return true;
     }
     if cap.source == CapacitySource::Unknown {
         return predicted_mb < COUNT_ONLY_HEAVY_MB && running.iter().all(|r| r.predicted_mb < COUNT_ONLY_HEAVY_MB);
     }
-    let pending: u64 = running
-        .iter()
-        .map(|r| r.predicted_mb.saturating_sub(r.own_anon_mb.unwrap_or(0)))
-        .fold(0, u64::saturating_add);
-    pending.saturating_add(predicted_mb) <= cap.headroom_mb
+    let charged: u64 = if cap.includes_children {
+        running
+            .iter()
+            .map(|r| r.predicted_mb.saturating_sub(r.own_mb.unwrap_or(0)))
+            .fold(outside.reserved_mb, u64::saturating_add)
+    } else {
+        running
+            .iter()
+            .map(|r| r.predicted_mb.max(r.own_mb.unwrap_or(0)))
+            .fold(outside.reserved_mb.saturating_add(outside.resident_mb), u64::saturating_add)
+    };
+    charged.saturating_add(predicted_mb) <= cap.headroom_mb
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -339,6 +368,8 @@ pub(crate) struct SimConfig {
     pub psi: bool,
     pub events: bool,
     pub per_child_rss: bool,
+    /// Per-child user CPU readable (no-progress evidence for the stall rule).
+    pub per_child_cpu: bool,
     pub window_s: u64,
 }
 
@@ -494,8 +525,9 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                 t_s: t,
                 high_events: cfg.events.then_some(high_events),
                 psi_full_avg10: cfg.psi.then_some(psi_full),
+                scope: Some(1),
                 completions,
-                children_utime: Some(utime_total),
+                children_utime: cfg.per_child_cpu.then_some(utime_total),
                 running: running.len(),
             });
             if health == Health::Stalled {
@@ -525,18 +557,13 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                 high_mb: Some(cfg.high_mb),
                 max_mb: Some(cfg.max_mb),
                 current_mb: running.iter().map(Child::anon_mb).sum::<u64>() + cfg.file_mapped_mb,
-                stat: Some(LevelStat {
-                    anon_mb: running.iter().map(Child::anon_mb).sum(),
-                    file_mapped_mb: cfg.file_mapped_mb,
-                    shmem_mb: 0,
-                }),
             };
             let cap = effective_capacity(Some(std::slice::from_ref(&level)), None, None);
             let views: Vec<Running> = running
                 .iter()
-                .map(|c| Running { predicted_mb: c.predicted_mb, own_anon_mb: cfg.per_child_rss.then(|| c.anon_mb()) })
+                .map(|c| Running { predicted_mb: c.predicted_mb, own_mb: cfg.per_child_rss.then(|| c.anon_mb()) })
                 .collect();
-            if !admit(&cap, &views, slices[slice].predicted_mb) {
+            if !admit(&cap, &views, Outside::default(), slices[slice].predicted_mb) {
                 break;
             }
             queue.pop_front();
@@ -614,6 +641,7 @@ mod tests {
             psi: true,
             events: true,
             per_child_rss: true,
+            per_child_cpu: true,
             window_s: 120,
         }
     }
@@ -653,78 +681,87 @@ mod tests {
         assert_eq!(starts, releases, "every started child is reaped and released");
     }
 
+    fn level(path: &str, high: Option<u64>, max: Option<u64>, current: u64) -> CgroupLevel {
+        CgroupLevel { path: path.into(), high_mb: high, max_mb: max, current_mb: current }
+    }
+
+    /// Capacity comes from `memory.current` at every ancestor; the smallest headroom binds. The
+    /// Director's probe: a 32 MiB `MAP_SHARED` anonymous mapping raised `file_mapped` 0.25 →
+    /// 32.25 MiB and `shmem` 0 → 32 MiB. Summing `memory.stat` fields would have charged 64.25 MiB
+    /// for about 32 MiB, while `memory.current` charged it once.
     #[test]
-    fn capacity_takes_the_smallest_headroom_over_all_ancestors() {
-        let job = CgroupLevel {
-            path: "job".into(),
-            high_mb: Some(HIGH),
-            max_mb: Some(MAX),
-            current_mb: 30_000,
-            stat: Some(LevelStat { anon_mb: 20_000, file_mapped_mb: 2_000, shmem_mb: 0 }),
-        };
-        let parent = CgroupLevel { path: "parent".into(), high_mb: None, max_mb: Some(MAX), current_mb: 31_000, stat: Some(LevelStat { anon_mb: 21_000, file_mapped_mb: 2_000, shmem_mb: 0 }) };
-        let root = CgroupLevel { path: "root".into(), ..CgroupLevel::default() };
+    fn capacity_uses_memory_current_over_all_ancestors() {
+        let job = level("job", Some(HIGH), Some(MAX), 30_000);
+        let parent = level("parent", None, Some(MAX), 31_000);
+        let root = level("root", None, None, 0);
         let cap = effective_capacity(Some(&[job.clone(), parent.clone(), root.clone()]), None, None);
-        assert_eq!((cap.binding.as_str(), cap.headroom_mb), ("job", HIGH - 22_000), "reclaimable page cache is not pinned");
+        assert_eq!((cap.binding.as_str(), cap.headroom_mb, cap.includes_children), ("job", HIGH - 30_000, true));
         // A busy sibling under a tighter parent binds instead.
-        let busy = CgroupLevel { high_mb: Some(40_000), stat: Some(LevelStat { anon_mb: 30_000, file_mapped_mb: 2_000, shmem_mb: 0 }), ..parent.clone() };
+        let busy = level("parent", Some(40_000), Some(MAX), 32_000);
         let cap = effective_capacity(Some(&[job.clone(), busy, root.clone()]), None, None);
         assert_eq!((cap.binding.as_str(), cap.headroom_mb), ("parent", 8_000));
-        // No memory.stat: all of memory.current counts.
-        let blind = CgroupLevel { stat: None, ..job.clone() };
-        assert_eq!(effective_capacity(Some(&[blind]), None, None).headroom_mb, HIGH - 30_000);
-        // An operator budget competes as one more level.
-        let cap = effective_capacity(Some(&[job.clone(), parent, root.clone()]), Some(25_000), None);
-        assert_eq!((cap.source, cap.headroom_mb), (CapacitySource::Operator, 3_000));
-        // Fallbacks: no limit anywhere, then MemAvailable, then unknown.
-        assert_eq!(effective_capacity(Some(&[root.clone()]), None, Some(60_000)).source, CapacitySource::MemAvailable);
+        // The probe in numbers (KiB precision): the mapping is charged once.
+        let probe = level("job", Some(1_000_000), None, 33);
+        assert_eq!(effective_capacity(Some(&[probe]), None, None).headroom_mb, 1_000_000 - 33);
+        // An operator budget competes as one more level, charged with the job's counter.
+        let cap = effective_capacity(Some(&[job.clone(), root.clone()]), Some(35_000), None);
+        assert_eq!((cap.source, cap.headroom_mb, cap.includes_children), (CapacitySource::Operator, 5_000, true));
+        // Fallbacks: no job counters, then MemAvailable, then unknown. None include the children.
+        let op = effective_capacity(None, Some(1_000), None);
+        assert_eq!((op.source, op.headroom_mb, op.includes_children), (CapacitySource::Operator, 1_000, false));
+        let avail = effective_capacity(Some(&[root.clone()]), None, Some(60_000));
+        assert_eq!((avail.source, avail.includes_children), (CapacitySource::MemAvailable, false));
         assert_eq!(effective_capacity(None, None, None).source, CapacitySource::Unknown);
     }
 
-    /// Admission counts realized memory once (in the cgroup) and only the unrealized remainder of
-    /// each running prediction: the Stage 1 pair is admitted on its estimates; once A has realized
-    /// 34,081 MiB nothing else starts.
+    /// Admission holds reservations for starts apart from consumption. Realized memory is taken as
+    /// consumed only when the binding counters contain the children; otherwise every child is
+    /// charged max(prediction, observed) plus the known resident and reserved memory.
     #[test]
-    fn admission_reserves_starts_without_double_counting() {
-        let cap0 = effective_capacity(
-            Some(&[CgroupLevel { path: "job".into(), high_mb: Some(HIGH), max_mb: Some(MAX), current_mb: 1_000, stat: Some(LevelStat { anon_mb: 0, file_mapped_mb: 1_000, shmem_mb: 0 }) }]),
-            None,
-            None,
-        );
-        let a = Running { predicted_mb: 4_799, own_anon_mb: Some(0) };
-        assert!(admit(&cap0, &[], 4_799));
-        assert!(admit(&cap0, &[a], 4_145), "estimates fit");
-        // A realized 34,081 and B 11,876: both are in the cgroup's anon; pending is zero.
-        let cap1 = effective_capacity(
-            Some(&[CgroupLevel { path: "job".into(), high_mb: Some(HIGH), max_mb: Some(MAX), current_mb: 46_957, stat: Some(LevelStat { anon_mb: 45_957, file_mapped_mb: 1_000, shmem_mb: 0 }) }]),
-            None,
-            None,
-        );
-        let grown = [Running { predicted_mb: 4_799, own_anon_mb: Some(34_081) }, Running { predicted_mb: 4_145, own_anon_mb: Some(11_876) }];
+    fn admission_never_subtracts_realized_memory_the_base_does_not_contain() {
+        // The Director's probe: operator budget only (no job counters), a running child predicted
+        // and observed at 800 MiB. Admitting 800 more would be 1,600 MiB in a 1,000 MiB budget.
+        let op = effective_capacity(None, Some(1_000), None);
+        let r800 = [Running { predicted_mb: 800, own_mb: Some(800) }];
+        assert!(!admit(&op, &r800, Outside::default(), 800));
+        assert!(admit(&op, &r800, Outside::default(), 200));
+        assert!(!admit(&op, &r800, Outside::default(), 201));
+        // A child observed above its prediction is charged its observation.
+        assert!(!admit(&op, &[Running { predicted_mb: 100, own_mb: Some(900) }], Outside::default(), 101));
+        // Known resident and reserved memory count without counters.
+        assert!(!admit(&op, &[Running { predicted_mb: 100, own_mb: None }], Outside { resident_mb: 500, reserved_mb: 300 }, 101));
+        assert!(admit(&op, &[Running { predicted_mb: 100, own_mb: None }], Outside { resident_mb: 500, reserved_mb: 300 }, 100));
+        let avail = effective_capacity(None, None, Some(1_000));
+        assert!(!admit(&avail, &r800, Outside::default(), 800), "MemAvailable alone: full charge");
+
+        // With the job's counters, realized memory is in `memory.current` once. The Stage 1 pair
+        // is admitted on estimates; once grown, nothing else starts.
+        let cap0 = effective_capacity(Some(&[level("job", Some(HIGH), Some(MAX), 1_000)]), None, None);
+        let a = Running { predicted_mb: 4_799, own_mb: Some(0) };
+        assert!(admit(&cap0, &[], Outside::default(), 4_799));
+        assert!(admit(&cap0, &[a], Outside::default(), 4_145), "estimates fit");
+        let cap1 = effective_capacity(Some(&[level("job", Some(HIGH), Some(MAX), 46_957)]), None, None);
+        let grown = [Running { predicted_mb: 4_799, own_mb: Some(34_081) }, Running { predicted_mb: 4_145, own_mb: Some(11_876) }];
         assert_eq!(cap1.headroom_mb, 0);
-        assert!(!admit(&cap1, &grown, 600), "no room beside the grown pair");
-        // Double counting would charge 34,081 + 11,876 again; a just-started child reserves only
-        // its unrealized estimate.
-        let cap2 = effective_capacity(
-            Some(&[CgroupLevel { path: "job".into(), high_mb: Some(HIGH), max_mb: Some(MAX), current_mb: 21_000, stat: Some(LevelStat { anon_mb: 20_000, file_mapped_mb: 1_000, shmem_mb: 0 }) }]),
-            None,
-            None,
-        );
-        let fresh = [Running { predicted_mb: 20_000, own_anon_mb: Some(20_000) }, Running { predicted_mb: 4_000, own_anon_mb: Some(0) }];
-        assert!(admit(&cap2, &fresh, 21_000), "25,293 headroom ≥ 4,000 pending + 21,000");
-        assert!(!admit(&cap2, &fresh, 21_294));
-        // Without per-child telemetry the whole predictions stay pending.
-        let blind = [Running { predicted_mb: 20_000, own_anon_mb: None }, Running { predicted_mb: 4_000, own_anon_mb: None }];
-        assert!(!admit(&cap2, &blind, 2_000));
+        assert!(!admit(&cap1, &grown, Outside::default(), 600), "no room beside the grown pair");
+        // A just-started child reserves its unrealized prediction; the reserved budget adds on top.
+        let cap2 = effective_capacity(Some(&[level("job", Some(HIGH), Some(MAX), 21_000)]), None, None);
+        let fresh = [Running { predicted_mb: 20_000, own_mb: Some(20_000) }, Running { predicted_mb: 4_000, own_mb: Some(0) }];
+        assert!(admit(&cap2, &fresh, Outside::default(), 21_293), "25,293 headroom = 4,000 reserved for a start + 21,293");
+        assert!(!admit(&cap2, &fresh, Outside::default(), 21_294));
+        assert!(!admit(&cap2, &fresh, Outside { resident_mb: 0, reserved_mb: 1 }, 21_293));
+        // Without per-child telemetry the whole predictions stay reserved.
+        let blind = [Running { predicted_mb: 20_000, own_mb: None }, Running { predicted_mb: 4_000, own_mb: None }];
+        assert!(!admit(&cap2, &blind, Outside::default(), 2_000));
         // Unknown capacity: heavy slices run alone.
         let unknown = effective_capacity(None, None, None);
-        assert!(admit(&unknown, &[Running { predicted_mb: 1_000, own_anon_mb: None }], 1_000));
-        assert!(!admit(&unknown, &[Running { predicted_mb: 1_000, own_anon_mb: None }], 5_000));
+        assert!(admit(&unknown, &[Running { predicted_mb: 1_000, own_mb: None }], Outside::default(), 1_000));
+        assert!(!admit(&unknown, &[Running { predicted_mb: 1_000, own_mb: None }], Outside::default(), 5_000));
         assert_eq!(predict_mb(4_799, Some(34_081)), 34_081);
     }
 
     fn sample(t: u64, events: Option<u64>, psi: Option<f64>, completions: u64, utime: u64) -> Sample {
-        Sample { t_s: t, high_events: events, psi_full_avg10: psi, completions, children_utime: Some(utime), running: 2 }
+        Sample { t_s: t, high_events: events, psi_full_avg10: psi, scope: Some(1), completions, children_utime: Some(utime), running: 2 }
     }
 
     /// A stall needs sustained pressure and no progress over the whole window; slow healthy work,
@@ -984,6 +1021,14 @@ mod tests {
     ///   replay timeout is the bound).
     #[test]
     fn model_telemetry_fallbacks() {
+        // Per-child CPU unreadable: sustained pressure, but no no-progress evidence, so no
+        // stall verdict and no recovery; the stall lasts until the horizon (the timeout bounds).
+        let mut cfg = stage1_cfg(true);
+        cfg.per_child_cpu = false;
+        cfg.horizon_s = 3_000;
+        let r = simulate(&stage1_tail(), &cfg);
+        assert_eq!(r.outcome, Err("horizon".into()));
+        assert!(kinds(&r, |e| matches!(e, Event::Kill { .. })).is_empty(), "unknown CPU is not zero progress");
         let mut cfg = stage1_cfg(true);
         cfg.psi = false;
         let r = simulate(&stage1_tail(), &cfg);

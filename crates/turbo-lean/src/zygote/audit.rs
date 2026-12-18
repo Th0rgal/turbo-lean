@@ -2104,7 +2104,6 @@ fn drive_replay_pass<'a>(
                 let mut detector = monitor.stall_window_s.map(super::stall::StallDetector::new);
                 let mut utime_seen: std::collections::HashMap<i32, u64> = std::collections::HashMap::new();
                 let mut utime_total = 0u64;
-                let mut utime_known = false;
                 let mut stopped = false;
                 let mut tick = 0u32;
                 while !workers_done.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2124,11 +2123,16 @@ fn drive_replay_pass<'a>(
                     tick = tick.wrapping_add(1);
                     if let Some(d) = detector.as_mut().filter(|_| !stopped && tick % monitor.sample_every.max(1) == 0) {
                         // Cumulative user ticks over every child seen (a new child counts from 0).
+                        // Known only when every running child could be read this sample:
+                        // unknown progress is not zero progress.
+                        let mut all_read = true;
                         for &(_, pid) in &live {
-                            if let Some(u) = (monitor.sample_utime)(pid) {
-                                let prev = utime_seen.insert(pid, u).unwrap_or(0);
-                                utime_total = utime_total.saturating_add(u.saturating_sub(prev));
-                                utime_known = true;
+                            match (monitor.sample_utime)(pid) {
+                                Some(u) => {
+                                    let prev = utime_seen.insert(pid, u).unwrap_or(0);
+                                    utime_total = utime_total.saturating_add(u.saturating_sub(prev));
+                                }
+                                None => all_read = false,
                             }
                         }
                         let p = (monitor.pressure)();
@@ -2136,8 +2140,9 @@ fn drive_replay_pass<'a>(
                             t_s: (monitor.now_s)(),
                             high_events: p.high_events,
                             psi_full_avg10: p.psi_full_avg10,
+                            scope: p.scope,
                             completions: completions.load(std::sync::atomic::Ordering::SeqCst),
-                            children_utime: utime_known.then_some(utime_total),
+                            children_utime: all_read.then_some(utime_total),
                             running: live.len(),
                         });
                         if health == super::stall::Health::Stalled && !live.is_empty() {
@@ -5391,6 +5396,7 @@ mod memory_admission_tests {
                 high_events: Some(t.events.fetch_add(rise, std::sync::atomic::Ordering::SeqCst) + rise),
                 psi_full_avg10: Some(psi),
                 oom_kills: Some(0),
+                scope: Some(1),
             },
             None => super::super::stall::Pressure::default(),
         };
@@ -5607,6 +5613,37 @@ mod memory_admission_tests {
             assert_eq!(recorded, vec![0]);
             assert!(t.clock.load(std::sync::atomic::Ordering::SeqCst) > 1_000, "well past the window in virtual time");
         }
+    }
+
+    /// The Director's probe (3) on the real driver: sustained effective pressure while the
+    /// children's user CPU cannot be read is not a stall. Unknown progress is not zero progress,
+    /// so the run is never stopped (it is undiagnosable, bounded by the replay timeout) and the
+    /// slow child completes and is recorded.
+    #[test]
+    fn stall_stop_needs_cpu_evidence() {
+        let adm = MemoryAdmission::new(17_359);
+        let t = FakeTelemetry::new(Some((7, 60.0)));
+        let run = |_idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            let slot = slot.unwrap();
+            slot.set_pid(Some(1));
+            // No `utime` entry: the sampler cannot read this child's CPU.
+            for _ in 0..400 {
+                anyhow::ensure!(!slot.cancel_token().requested(), "cancelled without CPU evidence");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            slot.set_pid(None);
+            fake_end(&slot, 0, false)
+        };
+        let mut recorded = Vec::new();
+        with_monitor(&t, Some(120), |m| {
+            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(recorded, vec![0]);
+        assert!(t.clock.load(std::sync::atomic::Ordering::SeqCst) > 600, "several windows of sustained pressure passed");
     }
 
     /// Correctness failure during cancellation (real driver, real threads, preemption on): no
