@@ -1497,7 +1497,7 @@
     "oom_group_kill": "0",
     "sock_throttled": "0"
    },
-   "throttling_cgroup": "parent orbjobs slice memory.high = 22.56 GiB (memory.events high = 9603392 cumulative); job scope high also 22.56 GiB",
+   "throttling_cgroup": "parent job slice memory.high = 22.56 GiB (memory.events high = 9603392 cumulative); job scope high also 22.56 GiB",
    "psi_mem_some_avg60_max": 21.39,
    "vda_read_gib": 517.7,
    "oom_kills": 0,

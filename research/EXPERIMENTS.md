@@ -138,7 +138,7 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 - **Corpus / Host**: unmodified `riemann-hypothesis` `6825a872` (15,930 modules), boat `xlarge` 16 vCPU / 32 GiB, Ubuntu Git 2.43.
 - **Measured Result**:
   - **Authority bundles (H-C3a) work.** 5,938/5,938 rows granted in a fresh store, reused identically to the origin store. All tamper, untrusted-key and missing-trust-root cases refused. A flipped `.olean` byte gave 1 `digest_mismatch` and 563 dependents `env_mismatch`.
-  - **D3 v1 livelocked.** Three heavy children were admitted under a 22.6 GiB `memory.high`: PSI 20–32%, 865 GiB read, stalled at ~6k rows.
+  - **D3 v1 livelocked (`R-16`).** Three heavy children were admitted under a 22.6 GiB `memory.high`: PSI 20–32%, 865 GiB read, stalled at ~6k rows.
   - **D3 v2 is stable but slow.** With children admitted within 50% of the budget, PSI stayed ≤ 4.9% but replay ran at only ~82 rows/min, because estimates are ~2× low.
   - **No `pool.attach` completed**, so the `turbo_pool` ladder and the `< 60 s` / `< 5 s` attach targets were not measurable.
   - **Hygiene phase** now takes 6–42 s.
