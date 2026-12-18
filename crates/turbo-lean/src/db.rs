@@ -5802,6 +5802,238 @@ pub fn batch_put_file_stats(
     Ok(())
 }
 
+// ---- Persistent stat-keyed file digest index (EXP-C04 H-C4b) ----------------------------------
+//
+// One row per stable observation of a file: the opened object's canonical path, `(dev, ino)`
+// and full `fstat` tuple, and the BLAKE3 of the bytes read under it (plus the parsed `.olean`
+// import header). Rows are written and trusted only under `zygote::read_file_digest_opts`' rules
+// (see `zygote::DigestIndexSession`); this region only stores and authenticates them. Every row
+// is MAC'd with the store's replay HMAC key, bound to the row format version and the build epoch,
+// so an edited, foreign or stale row is a miss, never a hit.
+
+/// Row format of `file_digest_index`; bump on any change of the stored columns' meaning.
+pub(crate) const FILE_DIGEST_INDEX_VERSION: i64 = 1;
+/// Most rows kept (oldest `seen_at` evicted first); about one row per indexed file.
+const FILE_DIGEST_INDEX_CAP: i64 = 1 << 20;
+/// More search prefixes than this load the whole table in one query instead of per-prefix ranges.
+const FILE_DIGEST_INDEX_MAX_PREFIXES: usize = 256;
+
+const FILE_DIGEST_INDEX_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS file_digest_index (
+        path BLOB NOT NULL,
+        dev INTEGER NOT NULL,
+        ino INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        mtime_ns INTEGER NOT NULL,
+        ctime_ns INTEGER NOT NULL,
+        blake3 BLOB NOT NULL,
+        imports TEXT,
+        version INTEGER NOT NULL,
+        build_epoch TEXT NOT NULL,
+        row_mac BLOB NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (path, dev, ino)
+    );
+";
+
+/// One persisted stable observation: `blake3` is the digest of the bytes of the regular file
+/// opened at canonical `path` while its `fstat` was exactly `(dev, ino, size, mtime_ns, ctime_ns)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileDigestIndexRow {
+    pub(crate) path: Vec<u8>,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: i64,
+    pub(crate) ctime_ns: i64,
+    pub(crate) blake3: [u8; 32],
+    /// JSON of the parsed `.olean` import header, when one was parsed from the same bytes.
+    pub(crate) imports: Option<String>,
+}
+
+fn compute_file_digest_index_mac(key: &[u8; 32], row: &FileDigestIndexRow) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(b"turbo-lean-file-digest-index-mac-v1\n");
+    h.update(&FILE_DIGEST_INDEX_VERSION.to_le_bytes());
+    for part in [crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(), row.path.as_slice()] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    for n in [row.dev, row.ino, row.size, row.mtime_ns as u64, row.ctime_ns as u64] {
+        h.update(&n.to_le_bytes());
+    }
+    h.update(&row.blake3);
+    match &row.imports {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(imps) => {
+            h.update(&[1u8]);
+            h.update(&(imps.len() as u64).to_le_bytes());
+            h.update(imps.as_bytes());
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Whether `store_root` may hold digest index rows trusted for a closure under `disallowed_roots`
+/// (the same placement rule as replay authority: never inside the project or a package).
+pub(crate) fn file_digest_index_root_allowed(store_root: &Path, disallowed_roots: &[PathBuf]) -> bool {
+    let (db_path, key_path) = (store_root.join("state.db"), store_root.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME));
+    ![store_root, db_path.as_path(), key_path.as_path()]
+        .iter()
+        .any(|p| path_is_inside_any_disallowed_root(p, disallowed_roots))
+}
+
+impl TurboStore {
+    /// Opens `state.db` of `root` for the digest index only: no deferred-pack replay, and the
+    /// table is created lazily. The connection uses the store's FUSE/NFS-aware pragmas.
+    pub(crate) fn open_for_file_digest_index(root: &Path) -> Result<Self> {
+        let conn = sqlite_busy_retry(|| Self::open_db(root))?;
+        sqlite_busy_retry(|| Ok(conn.execute_batch(FILE_DIGEST_INDEX_DDL)?))?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            conn,
+            inflight_staged_shards: std::cell::RefCell::new(None),
+            cas_rollback_journal: std::cell::RefCell::new(Vec::new()),
+            authority_snapshot: std::cell::RefCell::new(AuthoritySnapshot::default()),
+        })
+    }
+
+    /// The MAC key of digest index rows: this store's replay HMAC key (created if absent), or
+    /// `None` when the store is misplaced or its key unverifiable.
+    pub(crate) fn file_digest_index_key(&self, disallowed_roots: &[PathBuf]) -> Option<[u8; 32]> {
+        if !file_digest_index_root_allowed(&self.root, disallowed_roots) {
+            return None;
+        }
+        #[cfg(unix)]
+        if !crate::shm_cache::resolved_ancestors_trusted(&self.root.canonicalize().ok()?) {
+            return None;
+        }
+        get_or_create_verified_replay_hmac_key(&self.root, disallowed_roots)
+    }
+
+    /// Every current-format row whose canonical path lies under one of `prefixes` (canonical
+    /// directories), in ONE query, keeping only rows whose MAC verifies under `key`.
+    pub(crate) fn load_file_digest_index_rows(
+        &self,
+        key: &[u8; 32],
+        prefixes: &[Vec<u8>],
+    ) -> Result<Vec<FileDigestIndexRow>> {
+        if prefixes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ranged = prefixes.len() <= FILE_DIGEST_INDEX_MAX_PREFIXES;
+        let mut binds: Vec<rusqlite::types::Value> = vec![
+            FILE_DIGEST_INDEX_VERSION.into(),
+            crate::TURBO_LEAN_BUILD_EPOCH.to_string().into(),
+        ];
+        let mut sql = String::from(
+            "SELECT path, dev, ino, size, mtime_ns, ctime_ns, blake3, imports, row_mac FROM file_digest_index
+             WHERE version = ?1 AND build_epoch = ?2",
+        );
+        if ranged {
+            let mut ranges = Vec::with_capacity(prefixes.len());
+            for p in prefixes {
+                // Every path strictly below `p`: `[p + "/", p + "0")` ('0' follows '/').
+                let base = p.strip_suffix(b"/").unwrap_or(p);
+                let (mut lo, mut hi) = (base.to_vec(), base.to_vec());
+                lo.push(b'/');
+                hi.push(b'/' + 1);
+                ranges.push(format!("(path >= ?{} AND path < ?{})", binds.len() + 1, binds.len() + 2));
+                binds.push(lo.into());
+                binds.push(hi.into());
+            }
+            sql.push_str(" AND (");
+            sql.push_str(&ranges.join(" OR "));
+            sql.push(')');
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        // A row whose columns do not decode is skipped like a MAC mismatch, never fatal.
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            Ok((|| {
+                Some((
+                    FileDigestIndexRow {
+                        path: r.get(0).ok()?,
+                        dev: r.get::<_, i64>(1).ok()? as u64,
+                        ino: r.get::<_, i64>(2).ok()? as u64,
+                        size: r.get::<_, i64>(3).ok()? as u64,
+                        mtime_ns: r.get(4).ok()?,
+                        ctime_ns: r.get(5).ok()?,
+                        blake3: r.get::<_, Vec<u8>>(6).ok()?.try_into().ok()?,
+                        imports: r.get(7).ok()?,
+                    },
+                    r.get::<_, Vec<u8>>(8).ok()?,
+                ))
+            })())
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let Some((row, mac)) = r? else { continue };
+            let expected = compute_file_digest_index_mac(key, &row);
+            if mac.len() == 32 && mac.iter().zip(expected.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0 {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes `rows` in ONE transaction, replacing any other row for the same path (a replaced
+    /// inode) and evicting the oldest rows beyond `FILE_DIGEST_INDEX_CAP`.
+    pub(crate) fn install_file_digest_index_rows(
+        &self,
+        key: &[u8; 32],
+        rows: &[FileDigestIndexRow],
+    ) -> Result<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix();
+        let tx = write_tx(&self.conn)?;
+        let mut written = 0usize;
+        {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM file_digest_index WHERE path = ?1 AND (dev != ?2 OR ino != ?3)",
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO file_digest_index (path, dev, ino, size, mtime_ns, ctime_ns, blake3, imports, version, build_epoch, row_mac, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(path, dev, ino) DO UPDATE SET
+                    size = excluded.size, mtime_ns = excluded.mtime_ns, ctime_ns = excluded.ctime_ns,
+                    blake3 = excluded.blake3, imports = excluded.imports, version = excluded.version,
+                    build_epoch = excluded.build_epoch, row_mac = excluded.row_mac, seen_at = excluded.seen_at",
+            )?;
+            for row in rows {
+                let (dev, ino) = (row.dev as i64, row.ino as i64);
+                del.execute(params![row.path, dev, ino])?;
+                written += ins.execute(params![
+                    row.path,
+                    dev,
+                    ino,
+                    row.size as i64,
+                    row.mtime_ns,
+                    row.ctime_ns,
+                    row.blake3.as_slice(),
+                    row.imports,
+                    FILE_DIGEST_INDEX_VERSION,
+                    crate::TURBO_LEAN_BUILD_EPOCH,
+                    compute_file_digest_index_mac(key, row).as_slice(),
+                    now
+                ])?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM file_digest_index WHERE rowid IN (
+                SELECT rowid FROM file_digest_index ORDER BY seen_at ASC, rowid ASC
+                LIMIT max(0, (SELECT count(*) FROM file_digest_index) - ?1)
+             )",
+            params![FILE_DIGEST_INDEX_CAP],
+        )?;
+        tx.commit()?;
+        Ok(written)
+    }
+}
+
 /// Ordered crash-durability barrier. Production fsyncs; tests install a recorder.
 pub(crate) fn durability_barrier(f: &File) -> std::io::Result<()> {
     if let Some(hook) = DURABILITY_HOOK.with(|h| h.borrow().clone()) {

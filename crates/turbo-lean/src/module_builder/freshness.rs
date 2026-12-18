@@ -7104,15 +7104,7 @@ pub(crate) fn load_source_hygiene_cached(src_path: &Path) -> Result<splitter::Hy
 /// when present, `0` when absent).
 #[allow(clippy::type_complexity)]
 pub(crate) fn compute_replayed_olean_ilean_digest(olean_path: &Path) -> Result<String> {
-    let ilean_path = olean_path.with_extension("ilean");
-    let srv_path = olean_path.with_extension("olean.server");
-    let priv_path = olean_path.with_extension("olean.private");
-    let specs = [
-        ("olean", olean_path.to_path_buf(), true),
-        ("ilean", ilean_path, false),
-        ("srv", srv_path, false),
-        ("priv", priv_path, false),
-    ];
+    let specs = replayed_olean_ilean_specs(olean_path);
     let (hashes, _) = resolve_artifact_bundle_hashes(
         olean_path,
         &specs,
@@ -7123,6 +7115,24 @@ pub(crate) fn compute_replayed_olean_ilean_digest(olean_path: &Path) -> Result<S
         true,
         artifact_hash_shm_allowed(),
     )?;
+    Ok(compose_replayed_olean_ilean_digest(&specs, &hashes))
+}
+
+/// `(tag, path, required)` of the files `compute_replayed_olean_ilean_digest` binds, in order.
+pub(crate) fn replayed_olean_ilean_specs(olean_path: &Path) -> [(&'static str, PathBuf, bool); 4] {
+    [
+        ("olean", olean_path.to_path_buf(), true),
+        ("ilean", olean_path.with_extension("ilean"), false),
+        ("srv", olean_path.with_extension("olean.server"), false),
+        ("priv", olean_path.with_extension("olean.private"), false),
+    ]
+}
+
+/// The replay digest over per-file BLAKE3 hashes (`None`: absent optional file).
+pub(crate) fn compose_replayed_olean_ilean_digest(
+    specs: &[(&'static str, PathBuf, bool)],
+    hashes: &[Option<[u8; 32]>],
+) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean-replayed-olean-ilean-v1\n");
     for ((tag, _, _), hash_opt) in specs.iter().zip(hashes.iter()) {
@@ -7134,7 +7144,7 @@ pub(crate) fn compute_replayed_olean_ilean_digest(olean_path: &Path) -> Result<S
             update_lp(&mut h, tag.as_bytes(), b"");
         }
     }
-    Ok(h.finalize().to_hex().to_string())
+    h.finalize().to_hex().to_string()
 }
 
 /// Whether the replay walks' per-file artifact hashes may use the shm cache on this thread.

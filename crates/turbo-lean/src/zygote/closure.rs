@@ -260,7 +260,9 @@ pub(super) struct FileRead {
 /// again. Nothing ever follows the pathname a second time, so a symlink or directory switched
 /// mid-read cannot pair one object's stat tuple with another object's bytes. The memo is keyed
 /// by the canonical path plus the opened object's `(dev, ino)` and filled only when both
-/// `fstat` tuples are identical and the trust rule (`STAT_TRUST_WINDOW_NS`) holds.
+/// `fstat` tuples are identical and the trust rule (`STAT_TRUST_WINDOW_NS`) holds. Inside a
+/// `DigestIndexSession`, a memo miss consults the persistent index under the same key, tuple and
+/// trust rule, and every new memo entry is also persisted.
 ///
 /// `Ok(None)`: no such file. `Err`: not a regular file, or unreadable.
 pub(super) fn read_file_digest(path: &Path) -> Result<Option<FileRead>, ()> {
@@ -275,7 +277,15 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
         Err(e) if not_found(&e) => return Ok(None),
         Err(_) => return Err(()),
     };
-    let mut file = match fs::File::open(&canon) {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    // `canon` has no symlink left; one swapped in after `canonicalize` fails the open (`ELOOP`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = match opts.open(&canon) {
         Ok(f) => f,
         Err(e) if not_found(&e) => return Ok(None),
         Err(_) => return Err(()),
@@ -291,18 +301,32 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
     let trusted = dev_records_subsecond_timestamps(&pre);
     let memo = FILE_DIGEST_MEMO.get_or_init(Default::default);
     if trusted {
-        if let Some(hit) = memo.lock().ok().and_then(|g| g.get(&key).cloned()) {
-            if hit.sig == pre && (!parse_deps || hit.deps.is_some()) {
-                return Ok(Some(FileRead {
-                    canon,
-                    sig: pre,
-                    hash: hit.hash.to_hex().to_string(),
-                    deps: hit.deps,
-                    parsed_imports: hit.parsed_imports,
-                    stable: true,
-                    readonly: pre_meta.permissions().readonly(),
-                }));
-            }
+        let hit = memo
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).cloned())
+            .filter(|hit| hit.sig == pre && (!parse_deps || hit.deps.is_some()))
+            .or_else(|| {
+                // Persistent index (H-C4b): same key and full `fstat` tuple, trust rule re-checked.
+                let hit = persisted_digest_lookup(&key, &pre, parse_deps)?;
+                if let Ok(mut g) = memo.lock() {
+                    if g.len() >= 65536 {
+                        g.clear();
+                    }
+                    g.insert(key.clone(), hit.clone());
+                }
+                Some(hit)
+            });
+        if let Some(hit) = hit {
+            return Ok(Some(FileRead {
+                canon,
+                sig: pre,
+                hash: hit.hash.to_hex().to_string(),
+                deps: hit.deps,
+                parsed_imports: hit.parsed_imports,
+                stable: true,
+                readonly: pre_meta.permissions().readonly(),
+            }));
         }
     }
     let read_started_ns = wall_clock_ns();
@@ -325,19 +349,18 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
         && read_started_ns > 0
         && pre.ctime_ns() < read_started_ns - STAT_TRUST_WINDOW_NS
     {
+        let entry = CachedFileDigest {
+            sig: pre,
+            hash,
+            deps: deps.clone(),
+            parsed_imports: parsed_imports.clone(),
+        };
+        persisted_digest_record(&key, &entry);
         if let Ok(mut g) = memo.lock() {
             if g.len() >= 65536 {
                 g.clear();
             }
-            g.insert(
-                key,
-                CachedFileDigest {
-                    sig: pre,
-                    hash,
-                    deps: deps.clone(),
-                    parsed_imports: parsed_imports.clone(),
-                },
-            );
+            g.insert(key, entry);
         }
     }
     Ok(Some(FileRead {
@@ -927,6 +950,9 @@ impl ClosureSnapshot {
         let taken_at_ns = wall_clock_ns();
         let canon_tc = toolchain_lib.and_then(|p| fs::canonicalize(p).ok());
         let tc_ref = canon_tc.as_deref().or(toolchain_lib);
+        let _digest_index = DigestIndexSession::begin(
+            &search_dirs.iter().cloned().chain(tc_ref.map(Path::to_path_buf)).collect::<Vec<_>>(),
+        );
         let use_epoch = epoch.is_some() && !has_active_digest_test_hook();
         let root_is_module = imports_csv.split(',').any(|m| m.trim() == "__MODULE__");
         let mut entries = std::collections::BTreeMap::new();

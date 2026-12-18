@@ -17,7 +17,7 @@
 
 use crate::db::{AuthorityRow, TurboStore};
 use crate::module_builder::{
-    compute_replayed_olean_ilean_digest, project_disallowed_replay_store_roots,
+    project_disallowed_replay_store_roots,
     resolve_project_config, try_build_lean_search_path, ProjectConfig, ReplayLookupBatchCache,
 };
 use crate::pack::{decode_hex_fixed, encode_hex_bytes};
@@ -391,6 +391,8 @@ pub(crate) fn import_bundle(
         store.root.display()
     );
     let (lean_path, _) = try_build_lean_search_path(cfg, false)?;
+    // H-C4b: digest checks go through the process memo and the persistent stat-keyed index.
+    let _digest_index = crate::zygote::DigestIndexSession::begin(&std::env::split_paths(&lean_path).collect::<Vec<_>>());
     let mut report = ImportReport { entries: bundle.entries.len(), ..Default::default() };
     // Pass 1 (live, only a filter): entries that cannot match are classified without binding a
     // snapshot of their closure. Nothing observed here is published.
@@ -404,7 +406,7 @@ pub(crate) fn import_bundle(
         };
         let dig = live_digests
             .entry(olean.clone())
-            .or_insert_with(|| compute_replayed_olean_ilean_digest(&olean).ok());
+            .or_insert_with(|| crate::zygote::compute_replayed_olean_ilean_digest_indexed(&olean).ok());
         if dig.as_deref() != Some(e.artifact_digest.as_str()) {
             report.digest_mismatch += 1;
             continue;
@@ -447,7 +449,7 @@ pub(crate) fn import_bundle(
             })?;
             // Root/dependency policy binding follows the module's live identity.
             let binds_policy = live.is_root_module_olean(orig);
-            let dig = compute_replayed_olean_ilean_digest(&snap_olean)?;
+            let dig = crate::zygote::compute_replayed_olean_ilean_digest_indexed(&snap_olean)?;
             let env = snap_batch.compute_env_digest_with_binds_policy(cfg, &snap_olean, binds_policy)?;
             observed.insert(m, (dig, env));
         }
@@ -578,6 +580,7 @@ pub(crate) fn run_authority_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module_builder::compute_replayed_olean_ilean_digest;
     use std::fs;
     use std::process::Command;
 
