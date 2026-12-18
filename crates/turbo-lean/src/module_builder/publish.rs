@@ -5203,10 +5203,43 @@ fn compute_module_priorities(
 
 pub(super) type StagedCasBlobItems = Vec<(String, Vec<u8>, String, String, u64)>;
 
+type CasIdentity = Vec<(&'static str, PathBuf, crate::zygote::OleanFileStatSig)>;
+
+#[derive(Debug)]
+struct CasChanged(&'static str);
+impl std::fmt::Display for CasChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for CasChanged {}
+
+fn cas_identity(node: &ModuleNode) -> Result<CasIdentity> {
+    collect_module_artifact_paths(node).into_iter().map(|(kind, path)| {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => return Err(CasChanged("nonregular CAS output").into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(CasChanged("missing CAS output").into()),
+            Err(e) => return Err(e).with_context(|| format!("stat CAS output {}", path.display())),
+        };
+        let sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+        Ok((kind, path, sig))
+    }).collect()
+}
+
+// Only the writer allocates artifact buffers. An oversized module runs alone.
+fn cas_read_budget() -> u64 {
+    #[cfg(test)]
+    if std::env::var_os("TL_TEST_TINY_CAS").is_some() { return 1; }
+    48 << 20
+}
+
 pub(super) fn read_consistent_module_cas_blobs_locked(
     canon_project_dir: &Path,
     node: &ModuleNode,
 ) -> Result<StagedCasBlobItems> {
+    read_cas_snapshot(canon_project_dir, node, None)
+}
+
+fn read_cas_snapshot(canon_project_dir: &Path, node: &ModuleNode, expected: Option<&CasIdentity>) -> Result<StagedCasBlobItems> {
     let base_dir = if node.pkg_root.starts_with(canon_project_dir) {
         canon_project_dir
     } else {
@@ -5223,8 +5256,21 @@ pub(super) fn read_consistent_module_cas_blobs_locked(
     let paths: Vec<_> = artifact_files.iter().map(|(_, p)| p.clone()).collect();
     _flock_guard.read_consistent(&paths, || {
         let mut items = Vec::with_capacity(artifact_files.len());
-        for (kind, abs_path) in artifact_files {
-            let bytes = fs::read(&abs_path)?;
+        if let Some(id) = expected {
+            anyhow::ensure!(artifact_files.len() == id.len() && &cas_identity(node)? == id, CasChanged("CAS output replaced before read"));
+        }
+        for (i, (kind, abs_path)) in artifact_files.into_iter().enumerate() {
+            let bytes = if let Some(id) = expected {
+                use std::io::Read;
+                use crate::zygote::OleanFileStatSig as Sig;
+                let (mut file, meta) = crate::db::open_regular_nofollow(&abs_path)?;
+                let sig = id[i].2;
+                anyhow::ensure!(id[i].0 == kind && id[i].1 == abs_path && Sig::from_meta(&meta) == sig, CasChanged("CAS output replaced at open"));
+                let mut bytes = Vec::new();
+                (&mut file).take(sig.size).read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len() as u64 == sig.size && Sig::from_meta(&file.metadata()?) == sig, CasChanged("CAS output changed during read"));
+                bytes
+            } else { fs::read(&abs_path)? };
             let sz = bytes.len() as u64;
             let rel_path = abs_path
                 .strip_prefix(base_dir)
@@ -5233,6 +5279,7 @@ pub(super) fn read_consistent_module_cas_blobs_locked(
                 .replace('\\', "/");
             items.push((String::new(), bytes, kind.to_string(), rel_path, sz));
         }
+        if let Some(id) = expected { anyhow::ensure!(&cas_identity(node)? == id, CasChanged("CAS output replaced during read")); }
         Ok(items)
     })
 }
@@ -5246,18 +5293,24 @@ pub(super) fn commit_staged_module_cas_entry(
     dur_ms: i64,
     blob_items: StagedCasBlobItems,
 ) -> Result<Vec<BlobEntry>> {
+    timeline!("cas_start", mod_action_key);
     match store.acquire_singleflight(mod_action_key, toolchain, "module_unit", trust_domain)? {
         SingleflightOutcome::Leader(mut lease) => {
+            timeline!("cas_lease", mod_action_key);
             let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+            timeline!("cas_guard", mod_action_key);
             let ingest = (trust_domain == "trusted")
                 .then(|| store.native_ingest_guard())
                 .transpose()?;
+            timeline!("cas_ingest", mod_action_key);
             let entries = store.stage_blob_batch(&blob_items, trust_domain, pin_level, ingest.as_ref().map(|g| (g, &mut lease)))?;
+            timeline!("cas_staged", mod_action_key);
             if let Err(e) = store.publish_action(&lease, &entries, dur_ms, 0, 0, trust_domain) {
                 store.remove_singleflight_done(&lease.action_key);
                 drop(lease);
                 return Err(e);
             }
+            timeline!("cas_committed", mod_action_key);
             Ok(entries)
         }
         SingleflightOutcome::CacheHit { outputs, .. } => Ok(outputs),
@@ -6396,7 +6449,7 @@ fn build_project_modules_native_inner(
             mod_name: String,
             mod_key: String,
             dur_ms: i64,
-            res: Result<StagedCasBlobItems>,
+            res: Result<Option<StagedCasBlobItems>>,
         },
         ExternalReplayFinished {
             res: Result<BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>>,
@@ -6405,6 +6458,7 @@ fn build_project_modules_native_inner(
     }
 
     struct CasHashJob {
+        snapshot: Option<(CasIdentity, String)>,
         mod_name: String,
         mod_key: String,
         dur_ms: i64,
@@ -6574,6 +6628,10 @@ fn build_project_modules_native_inner(
             tainted: cache_excluded_mods.len(),
         },
     );
+    let compile_load = &std::sync::atomic::AtomicUsize::new(0);
+    let async_cas = !is_untrusted && std::env::var("TURBO_LEAN_ASYNC_CAS").as_deref() == Ok("1");
+    // Fail before launching any workers waiting for scheduler shutdown.
+    let mut writer = async_cas.then(|| TurboStore::open(Some(&store.root))).transpose()?;
     let scheduler_res: Result<()> = std::thread::scope(|s| {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<SchedulerEvent>();
 
@@ -6699,6 +6757,7 @@ fn build_project_modules_native_inner(
                                     lp_ref,
                                     is_untrusted,
                                     &mut epoch_closure,
+                                    Some(compile_load),
                                 )
                             });
                             let _ = tx.send(SchedulerEvent::AuditBatchFinished { batch_mods, res });
@@ -6792,27 +6851,75 @@ fn build_project_modules_native_inner(
         let (cas_tx, cas_rx) = std::sync::mpsc::channel::<CasHashJob>();
         {
             let tx = event_tx.clone();
+            let (nodes, project, toolchain) = (&dag.nodes, &canon_dir, &cfg.toolchain);
             s.spawn(move || {
-                while let Ok(mut job) = cas_rx.recv() {
-                    record_scheduler_test_event(
-                        "cas_hash_start",
-                        std::slice::from_ref(&job.mod_name),
-                    );
-                    for item in &mut job.raw_items {
-                        if item.0.is_empty() {
-                            item.0 = blake3::hash(&item.1).to_hex().to_string();
-                        }
+                let weight = |job: &CasHashJob| job.snapshot.iter().flat_map(|(id, _)| id.iter().map(|x| x.2.size))
+                    .chain(job.raw_items.iter().map(|x| x.4)).fold(0u64, u64::saturating_add);
+                let mut pending = None;
+                while let Some(first) = pending.take().or_else(|| cas_rx.recv().ok()) {
+                    let mut size = weight(&first);
+                    let mut jobs = vec![first];
+                    while async_cas && jobs.len() < 32 {
+                        let Ok(next) = cas_rx.try_recv() else { break };
+                        let total = size.saturating_add(weight(&next));
+                        if total > cas_read_budget() { pending = Some(next); break; }
+                        jobs.push(next);
+                        size = total;
                     }
-                    record_scheduler_test_event(
-                        "cas_hash_end",
-                        std::slice::from_ref(&job.mod_name),
-                    );
-                    let _ = tx.send(SchedulerEvent::CasHashFinished {
-                        mod_name: job.mod_name,
-                        mod_key: job.mod_key,
-                        dur_ms: job.dur_ms,
-                        res: Ok(job.raw_items),
-                    });
+                    let mut skipped = vec![false; jobs.len()];
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                        let mut group = Vec::new();
+                        for (job, skip) in jobs.iter_mut().zip(&mut skipped) {
+                            timeline!("cas_pickup", job.mod_key);
+                            record_scheduler_test_event("cas_hash_start", std::slice::from_ref(&job.mod_name));
+                            if let Some((id, accepted)) = &job.snapshot {
+                                let node = &nodes[&job.mod_name];
+                                let mut items = match read_cas_snapshot(project, node, Some(id)) {
+                                    Ok(items) => items,
+                                    Err(e) if e.is::<CasChanged>() => {
+                                        timeline!("cas_skip", (&job.mod_key, format!("{e:#}")));
+                                        *skip = true;
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                timeline!("cas_read", job.mod_key);
+                                let tiers = compute_module_artifact_tier_digests_from_staged_blobs(&node.olean_path, &mut items);
+                                if !tiers.is_some_and(|td| td.full == *accepted) {
+                                    timeline!("cas_skip", (&job.mod_key, "writer digest mismatch"));
+                                    *skip = true;
+                                    continue;
+                                }
+                                items.append(&mut job.raw_items);
+                                job.raw_items = items;
+                            }
+                            for item in &mut job.raw_items {
+                                if item.0.is_empty() { item.0 = blake3::hash(&item.1).to_hex().to_string(); }
+                            }
+                            record_scheduler_test_event("cas_hash_end", std::slice::from_ref(&job.mod_name));
+                            if async_cas { group.push((job.mod_key.clone(), job.dur_ms, std::mem::take(&mut job.raw_items))); }
+                        }
+                        if let Some(writer) = writer.as_mut() {
+                            #[cfg(test)]
+                            match std::env::var("TL_TEST_CAS_FAILURE").as_deref() {
+                                Ok("panic") => panic!("injected writer panic"),
+                                Ok(_) => anyhow::bail!("injected CAS publication failure"),
+                                Err(_) => (),
+                            }
+                            timeline!("cas_group", (group.len(), size));
+                            writer.publish_module_group(group, toolchain, trust_domain, pin_level)?;
+                        }
+                        Ok(())
+                    })).unwrap_or_else(|_| Err(anyhow::anyhow!("CAS worker panicked")));
+                    for (job, skip) in jobs.into_iter().zip(skipped) {
+                        let res = match &result {
+                            Err(e) => Err(anyhow::anyhow!("CAS publication: {e:#}")),
+                            Ok(()) => Ok((!skip).then_some(job.raw_items)),
+                        };
+                        let _ = tx.send(SchedulerEvent::CasHashFinished {
+                            mod_name: job.mod_name, mod_key: job.mod_key, dur_ms: job.dur_ms, res,
+                        });
+                    }
                 }
             });
         }
@@ -7425,10 +7532,12 @@ fn build_project_modules_native_inner(
                     {
                         let mut guard =
                             compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        timeline!("dispatch", (&mod_name, prio, active_workers));
                         guard.push_back((mod_name, mod_key, epoch, active_workers, is_critical_path));
                     }
                     compile_work_cv.notify_one();
                     in_flight_compiles += 1;
+                    compile_load.store(in_flight_compiles, Ordering::Relaxed);
                 }
             }
 
@@ -7701,6 +7810,7 @@ fn build_project_modules_native_inner(
                     res,
                 } => {
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
+                    compile_load.store(in_flight_compiles, Ordering::Relaxed);
                     if fatal_err.is_some() {
                         continue;
                     }
@@ -8490,9 +8600,24 @@ fn build_project_modules_native_inner(
                                             }
                                         }
                                     }
-                                    match read_consistent_module_cas_blobs_locked(&canon_dir, node)
+                                    timeline!("cas_prepare", cas_key);
+                                    let mut snapshot = None;
+                                    let staged = if async_cas {
+                                        cas_identity(node).map(|id| {
+                                            snapshot = Some(id);
+                                            Vec::new()
+                                        })
+                                    } else { read_consistent_module_cas_blobs_locked(&canon_dir, node) };
+                                    match staged
                                     {
                                         Ok(mut raw_items) => {
+                                            if async_cas {
+                                                match compute_module_artifact_tier_digests_with_policy(&node.olean_path, preserve_lake) {
+                                                    Ok(td) if td.full == accepted_dig => precomputed_tiers = Some(td),
+                                                    Ok(_) => { fatal_err = Some(anyhow::anyhow!("CAS acceptance digest mismatch for {mod_name}")); break; }
+                                                    Err(e) => { fatal_err = Some(e.context(format!("CAS acceptance for {mod_name}"))); break; }
+                                                }
+                                            } else {
                                             // Compute tier digests directly from the already-read
                                             // staged bytes (eliminating redundant disk re-reads and
                                             // pre-populating BLAKE3 hashes for `CasHashJob`).
@@ -8517,6 +8642,7 @@ fn build_project_modules_native_inner(
                                                     ));
                                                     break;
                                                 }
+                                            }
                                             }
                                             if !cas_trace_log.is_empty() {
                                                 match serde_json::to_vec(&cas_trace_log) {
@@ -8565,8 +8691,11 @@ fn build_project_modules_native_inner(
                                                     }
                                                 }
                                             }
+                                            let snapshot = snapshot.map(|id| (id, accepted_dig.clone()));
+                                            timeline!("cas_enqueue", cas_key);
                                             if cas_tx
                                                 .send(CasHashJob {
+                                                    snapshot,
                                                     mod_name: mod_name.clone(),
                                                     mod_key: cas_key,
                                                     dur_ms: cas_dur_ms,
@@ -8719,8 +8848,9 @@ fn build_project_modules_native_inner(
                         continue;
                     }
                     match res {
-                        Ok(hashed_items) => {
-                            if let Err(e) = commit_staged_module_cas_entry(
+                        Ok(None) => continue, // Changed snapshot: no action and no remote push.
+                        Ok(Some(hashed_items)) => {
+                            let committed = if async_cas { Ok(Vec::new()) } else { commit_staged_module_cas_entry(
                                 store,
                                 &mod_key,
                                 &cfg.toolchain,
@@ -8728,7 +8858,9 @@ fn build_project_modules_native_inner(
                                 pin_level,
                                 dur_ms,
                                 hashed_items,
-                            ) {
+                            ) };
+                            timeline!("cas_done", mod_key);
+                            if let Err(e) = committed {
                                 fatal_err = Some(e);
                             } else if kernel_audit && !is_untrusted && trust_domain == "trusted" {
                                 if let Some(ref rem_url) = remote_cache_url {
@@ -8793,6 +8925,7 @@ fn build_project_modules_native_inner(
         audit_work_cv.notify_all();
         drop(result_tx);
         drop(cas_tx);
+        timeline!("cas_drain", in_flight_cas);
 
         flush_all_verified_dep_manifests(&mut verified_manifest_cache);
 

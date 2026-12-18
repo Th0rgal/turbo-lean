@@ -1614,7 +1614,12 @@ impl BuildCoverage {
     /// make the whole build local-only. Only trusted audits publish `.turbo_verified_sources.json`.
     fn plan(cfg: &crate::module_builder::ProjectConfig, targets: &[String], audit: bool, trusted_audit: bool) -> Result<Self> {
         use crate::module_builder::{build_module_dag_with_trust, module_name_to_rel_slash, resolve_importable_module_in_package, spec_olean_path};
-        let (mut plan, dag, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?, std::collections::BTreeMap::new());
+        crate::module_builder::timeline!("coverage_start", targets.len());
+        let mut plan = Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() };
+        crate::module_builder::timeline!("coverage_prefixes", targets.len());
+        let dag = build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?;
+        crate::module_builder::timeline!("coverage_dag", dag.nodes.len());
+        let mut by_name = std::collections::BTreeMap::new();
         plan.unsupported = !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
         for n in dag.nodes.values() {
             plan.node_sources.push(n.src_path.clone());
