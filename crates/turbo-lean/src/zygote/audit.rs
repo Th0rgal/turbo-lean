@@ -1306,7 +1306,8 @@ pub(crate) fn replay_and_audit_on_bound_snapshot(
             }
             None => vec![0; chunks.len()],
         };
-        let audit_admission = MemoryAdmission::new(audit_mem_budget_mb.unwrap_or(0));
+        let audit_admission =
+            MemoryAdmission::new(audit_mem_budget_mb.map_or(0, replay_anon_budget_mb));
         let mut audit_order: Vec<usize> = (0..chunks.len()).collect();
         audit_order.sort_by_key(|&i| std::cmp::Reverse(chunk_est_mb[i]));
         // One budget-derived cap for this fan-out, sized at the same worker count the
@@ -1486,6 +1487,19 @@ pub(super) fn replay_memory_budget_mb() -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&mb| mb > 0)
         .or_else(crate::shm_cache::cgroup_capped_budget_mb)
+}
+
+/// Share of the memory budget the admitted children's estimated private (anonymous) RSS may
+/// use: the rest stays page cache for the shared, mmapped `.olean` closure they all read
+/// (EXP-C03: admitting ~100% of `memory.high` to children left no page cache and livelocked in
+/// reclaim). `TURBO_LEAN_REPLAY_ANON_BUDGET_PCT`, default 50.
+pub(super) fn replay_anon_budget_mb(budget_mb: u64) -> u64 {
+    let pct = std::env::var("TURBO_LEAN_REPLAY_ANON_BUDGET_PCT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&p| (1..=100).contains(&p))
+        .unwrap_or(50);
+    (budget_mb.saturating_mul(pct) / 100).max(1)
 }
 
 /// Modules per slice once a slice's estimate exceeds a quarter of the budget: such a child loads
@@ -1885,9 +1899,19 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             .map(super::rlimit_mb_for_worker_share)
             .or(mem_budget_mb)
     };
-    let admission = MemoryAdmission::new(mem_budget_mb.unwrap_or(0));
+    let admission = MemoryAdmission::new(mem_budget_mb.map_or(0, replay_anon_budget_mb));
     let mut order: Vec<usize> = (0..batches.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(slice_est_mb[i]));
+    if let Some(b) = mem_budget_mb {
+        let top: Vec<String> = order.iter().take(3).map(|&i| slice_est_mb[i].to_string()).collect();
+        eprintln!(
+            "[turbo-lean] kernel replay plan: {} slice(s) of {} module(s), budget {b} MiB (children admitted within {} MiB), heaviest estimates [{}] MiB",
+            batches.len(),
+            mod_names.len(),
+            replay_anon_budget_mb(b),
+            top.join(", ")
+        );
+    }
     let run_replay_slice = |slice: &[String]| -> Result<()> {
         let (mut cmd, base_timeout) =
             kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
