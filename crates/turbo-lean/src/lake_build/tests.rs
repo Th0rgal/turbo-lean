@@ -1089,7 +1089,7 @@ mod check_ownership {
             ],
         )?;
         let targets = [tree.project.join("P/B.lean")];
-        ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, None)?;
+        ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, ImportPrefetch::Off)?;
         for suffix in ["olean.hash", "ilean.hash", "trace"] {
             let sidecar = tree
                 .project
@@ -1097,7 +1097,7 @@ mod check_ownership {
             let original = fs::read(&sidecar)?;
             fs::write(&sidecar, "0")?;
             assert!(
-                ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, None)
+                ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, ImportPrefetch::Off)
                     .is_err(),
                 "accepted {suffix}"
             );
@@ -1196,7 +1196,7 @@ mod check_ownership {
         );
 
         let targets = [tree.project.join("P/B.lean")];
-        let gate = || ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, None);
+        let gate = || ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true, ImportPrefetch::Off);
         assert_eq!(gate()?, 0, "matching synthetic traces are fresh");
 
         let original = fs::read(trace("A"))?;
@@ -6992,3 +6992,50 @@ fn clean_worktree_cache_hit_restores_identical_detached_outputs_with_lake_trace_
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(())
 }
+
+    /// With every thread spawn refused (here `RLIMIT_NPROC`, set in a child process so no other
+    /// test shares the limit), `par_map_indexed` still returns every item in order, all computed on
+    /// the calling thread, and no panic is raised (none is caught, none reaches the default hook's
+    /// stderr). Under `TURBO_LEAN_DEBUG=1` the refusal is logged once per process, over two calls.
+    /// Skipped where the limit does not bind (a privileged user).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn par_map_indexed_runs_every_item_when_no_thread_spawns() -> Result<()> {
+        const CHILD: &str = "TURBO_LEAN_TEST_PAR_MAP_SPAWN_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+            anyhow::ensure!(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut limit) } == 0, "getrlimit");
+            let one = libc::rlimit { rlim_cur: 1, rlim_max: limit.rlim_max };
+            anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &one) } == 0, "setrlimit");
+            let refused = std::thread::Builder::new().spawn(|| ()).is_err();
+            let map = || par_map_indexed(100, 2, 8, |i| (i * i, std::thread::current().id()));
+            let mapped = std::panic::catch_unwind(|| (map(), map()));
+            anyhow::ensure!(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &limit) } == 0, "setrlimit back");
+            if !refused {
+                println!("SPAWN-NOT-REFUSED");
+                return Ok(());
+            }
+            let (mapped, again) = mapped.map_err(|_| anyhow::anyhow!("par_map_indexed panicked"))?;
+            let here = std::thread::current().id();
+            assert_eq!((mapped.len(), &mapped), (100, &again));
+            assert!(mapped.iter().enumerate().all(|(i, (sq, id))| *sq == i * i && *id == here), "{mapped:?}");
+            println!("SPAWN-REFUSED-AND-MAPPED");
+            return Ok(());
+        }
+        let out = Command::new(std::env::current_exe()?)
+            .args(["--exact", "lake_build::tests::par_map_indexed_runs_every_item_when_no_thread_spawns", "--nocapture"])
+            .env(CHILD, "1")
+            .env("TURBO_LEAN_DEBUG", "1")
+            .output()?;
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{stdout}\n{stderr}");
+        if stdout.contains("SPAWN-NOT-REFUSED") {
+            eprintln!("skipping: RLIMIT_NPROC does not bind for this user");
+        } else {
+            assert!(stdout.contains("SPAWN-REFUSED-AND-MAPPED"), "{stdout}");
+            assert!(!stderr.contains("panicked"), "a panic reached the hook: {stderr}");
+            let logged = stderr.matches("par_map_indexed: a thread spawn was refused").count();
+            assert_eq!(logged, 1, "the refusal is logged once per process: {stderr}");
+        }
+        Ok(())
+    }

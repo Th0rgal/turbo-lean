@@ -846,6 +846,13 @@ pub(crate) fn compute_shard_key_with_args(
     key_hasher.finalize().to_hex().to_string()
 }
 
+/// Whether [`par_map_indexed`] has logged a refused thread spawn in this process.
+static SPAWN_REFUSAL_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `f(0..len)` in order, on up to `max_workers` threads (on the calling thread when `len` is under
+/// `min_parallel`). A thread the OS will not create (a pids or `RLIMIT_NPROC` limit) is no error:
+/// the calling thread runs the items no spawned thread takes, so no panic, and so no `panic =
+/// "abort"` build, depends on it. A panic in `f` reaches the caller.
 pub(crate) fn par_map_indexed<T: Send, F: Fn(usize) -> T + Sync>(
     len: usize,
     min_parallel: usize,
@@ -857,27 +864,41 @@ pub(crate) fn par_map_indexed<T: Send, F: Fn(usize) -> T + Sync>(
     }
     let workers = max_workers.min(len).max(1);
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let f_ref = &f;
+    let take_items = || {
+        let mut local = Vec::new();
+        loop {
+            let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= len {
+                break;
+            }
+            local.push((i, f(i)));
+        }
+        local
+    };
     let chunks: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
+        let mut spawn_failed = false;
         for _ in 0..workers {
-            let next_ref = &next_idx;
-            handles.push(s.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= len {
-                        break;
+            match std::thread::Builder::new().spawn_scoped(s, take_items) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    // Once per process, so a pids limit shows under `TURBO_LEAN_DEBUG=1`.
+                    if !SPAWN_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let what = "par_map_indexed: a thread spawn was refused; the calling thread runs the rest";
+                        crate::shm_cache::debug_log_cache_err(what, &e);
                     }
-                    local.push((i, f_ref(i)));
+                    spawn_failed = true;
+                    break;
                 }
-                local
-            }));
+            }
         }
-        handles
+        let inline = if spawn_failed { take_items() } else { Vec::new() };
+        let mut chunks: Vec<_> = handles
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-            .collect()
+            .collect();
+        chunks.push(inline);
+        chunks
     });
     let mut indexed: Vec<(usize, T)> = chunks.into_iter().flatten().collect();
     indexed.sort_unstable_by_key(|(i, _)| *i);

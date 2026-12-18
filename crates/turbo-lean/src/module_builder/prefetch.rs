@@ -3,11 +3,15 @@
 //! The walks (`ensure_project_imports_fresh` with its dependency Lake-trace walk, then
 //! `ensure_imported_oleans_replayed`) visit the closure one module at a time, reading source
 //! analyses and per-file artifact hashes through stat-keyed memos of the current memo window. This
-//! fills those memos first, on worker threads, once the refresh's Lake input check has passed. It
-//! reads each file the way the walks read it, within the trust domain of the call, and drops every
-//! result and error: an entry is used only while a fresh stat still matches, so a rewritten file
-//! is read again, and an unreadable one is left to the walk, which fails as it does today. Each
-//! entry is what the walk would compute from the same bytes, so no freshness decision changes.
+//! fills those memos first, on worker threads, once the refresh's Lake input check has passed, for
+//! the refreshes that ask for it (the check entries, see `lake_build::ImportPrefetch`) whose
+//! targets import anything. It reads each file the way the walks read it, within the trust domain
+//! of the call, and drops every result and error: an entry is used only while a fresh stat still
+//! matches, so a rewritten file is read again, and an unreadable one is left to the walk, which
+//! fails as it does today. Each entry is what the walk would compute from the same bytes, so no
+//! freshness decision changes. Where the root package sits on a filesystem without subsecond
+//! timestamps, from which the walks serve neither source analyses nor per-file entries, it reads
+//! nothing.
 //!
 //! The `.olean` is read lock-free, as the walks read it for its imports. Its companions are read
 //! only through the walks' own miss path (`resolve_artifact_bundle_hashes`, with its stamp check)
@@ -24,27 +28,50 @@
 //! ever to disagree with the walks' own, the cost would be a flock taken for nothing, or a
 //! companion left cold that the walk then reads under its own locks.
 //!
+//! An `.olean` written inside the stat trust window gets no entry, and neither does a companion
+//! written with it, so a worker reads no companion of one: reading would store nothing, and the
+//! walk reads them as it does without the prefetch. The `.olean` itself is still read, for its
+//! imports.
+//!
 //! A worker that needs the flock takes it itself and hands it to the miss path, so the process-wide
 //! publication mutex the walk takes there is never taken here. The flock alone keeps this
 //! process's publishers out: each takes the package's exclusive flock on its own open of the
 //! package directory before it writes, and `flock(2)` keeps separate opens apart even within one
-//! process. A worker that waits on one package's flock holds nothing another worker or request
-//! waits on. An `.olean` outside a `.lake/build` tree has no package flock, so its companions are
+//! process. An `.olean` outside a `.lake/build` tree has no package flock, so its companions are
 //! left to the walk.
 //!
+//! A best-effort warmer must not hold up a publisher, so a worker never waits on the flock: it
+//! tries it without blocking, and while a publisher holds the package's exclusive flock it leaves
+//! the companions to the walk. And this process's workers hold a package's flock together only
+//! within one short window: `flock(2)` grants a shared lock while a publisher waits for the
+//! exclusive one, so shared holds that keep overlapping could keep a publisher out for a whole
+//! prefetch. Workers join a package's holders only while [`FLOCK_WINDOW`] has not passed since the
+//! first of them; after that, a worker waits until the last holder has read its module's companions
+//! and let go, so this process's prefetch workers hold no shared lock on that package for a moment
+//! at least once every window and one module's read, as the walk's own reads, one at a time under
+//! the publication mutex, leave a moment at every module. Within a window the companion reads still
+//! run in parallel. The windows count prefetch workers only: a walk's own miss path (another daemon
+//! request's, say) takes the same shared flock without joining one, so a walk's hold can still fill
+//! the moment between two windows. And none of it is a fairness guarantee: the kernel can grant a
+//! new shared lock before the publisher it woke retries. A worker waiting for a window to drain
+//! waits only on workers reading one module's companions each, and holds nothing anyone waits on.
+//! Once it has joined a window it looks the companions up again, so it takes no flock for
+//! companions a worker it waited for (another request's, say) has just read.
+//!
 //! A panic in one module is caught on its worker, and leaves no lock poisoned: the memo locks are
-//! held only around map reads and writes, never while bytes are parsed, the visited record shrugs
-//! off poisoning, and the flock is released when its guard drops on the way out. The walk meets the
-//! same file through its own error path. Without the catch, `par_map_indexed` would re-raise the
-//! panic in a check that might never have read that file, and a failed thread spawn, which panics
-//! outside it, is caught once per call.
+//! held only around map reads and writes, never while bytes are parsed, the visited record and the
+//! window list shrug off poisoning, and the flock and the window are released when their guards
+//! drop on the way out. The walk meets the same file through its own error path. Without the catch,
+//! `par_map_indexed` would re-raise the panic in a check that might never have read that file. A
+//! thread the OS will not create is no panic: `par_map_indexed` runs those items on the calling
+//! thread, so nothing here depends on unwinding but the catch of a panic.
 
 use super::*;
 use crate::zygote::OleanFileStatSig;
 
 mod memo;
 use std::sync::atomic::AtomicUsize;
-use std::sync::PoisonError;
+use std::sync::{Condvar, PoisonError};
 
 /// What one prefetch did. `workers == 0` means it visited nothing.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -75,22 +102,93 @@ static PREFETCHED: Mutex<Vec<Visited>> = Mutex::new(Vec::new());
 /// Prefetch worker threads leased in this process (see [`lease_prefetch_workers`]).
 static PREFETCH_WORKERS_LEASED: AtomicUsize = AtomicUsize::new(0);
 
+/// How long after a package's first holder other prefetch workers may still join it (see
+/// [`FlockHolder`]). A publisher that waits for the package's exclusive flock behind prefetch
+/// workers alone waits about this long and one module's companion read, where overlapping holds
+/// could keep it waiting for the whole prefetch; a walk's hold in the same process is not counted
+/// (see the module doc).
+const FLOCK_WINDOW: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// One package's current holders: prefetch workers of this process that hold its publication flock
+/// or are about to try it.
+struct FlockWindow {
+    package: PackageId,
+    holders: usize,
+    opened: std::time::Instant,
+}
+
+/// The packages with holders (see [`FlockHolder`]).
+static FLOCK_WINDOWS: Mutex<Vec<FlockWindow>> = Mutex::new(Vec::new());
+
+/// Signalled whenever a package's last holder lets go.
+static FLOCK_WINDOW_DRAINED: Condvar = Condvar::new();
+
+/// When nonzero, the window in milliseconds instead of [`FLOCK_WINDOW`].
+#[cfg(test)]
+pub(crate) static FLOCK_WINDOW_TEST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn flock_window() -> std::time::Duration {
+    #[cfg(test)]
+    {
+        let ms = FLOCK_WINDOW_TEST_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms > 0 {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    FLOCK_WINDOW
+}
+
 #[cfg(test)]
 pub(crate) static PREFETCH_PANIC_AT: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+/// Every flock try a worker made: the package root and the module.
+#[cfg(test)]
+pub(crate) static PREFETCH_FLOCK_TRIES: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// Called with the package root while a worker holds that package's flock, before the companions
+/// are read.
+#[cfg(test)]
+pub(crate) type UnderFlockHook = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+pub(crate) static PREFETCH_UNDER_FLOCK: Mutex<Option<UnderFlockHook>> = Mutex::new(None);
+
+/// The project roots of every refresh that started a prefetch.
+#[cfg(test)]
+pub(crate) static PREFETCH_REFRESHES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The package root each time a worker found that package's window closed and waited for its
+/// holders to let go.
+#[cfg(test)]
+pub(crate) static PREFETCH_WINDOW_WAITS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn host_cpus() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 /// `jobs` (`--jobs`), else `TURBO_LEAN_JOBS` (which `check --jobs` also exports), else what the
-/// memory governor recommends; at most [`MAX_IMPORT_PREFETCH_WORKERS`] and the host's CPUs. `1`
-/// turns the prefetch off.
+/// memory governor recommends; at most what the governor allows at 512 MiB per worker,
+/// [`MAX_IMPORT_PREFETCH_WORKERS`] and the host's CPUs. `1` turns the prefetch off.
+///
+/// `TURBO_LEAN_IMPORT_PREFETCH` is the prefetch's own switch, over `--jobs` and `TURBO_LEAN_JOBS`,
+/// which go on sizing the replay and audit pools as before. `0` or an off word (`off`, `false`,
+/// `no`, `none`, `disable`, `disabled`) turns it off: no worker is sized or started, though a
+/// refresh still puts the persisted pinned-dependency memo back; `1` or an on word (`on`, `true`,
+/// `yes`) leaves it on, as unset does; a larger number caps it at that many workers.
+/// Anything else changes nothing.
 pub(crate) fn import_prefetch_workers(jobs: Option<usize>) -> usize {
+    let own = std::env::var("TURBO_LEAN_IMPORT_PREFETCH").unwrap_or_default();
+    let cap = match crate::shm_cache::parse_relaxed_bool(&own) {
+        Some(false) => return 1,
+        Some(true) => None,
+        None => own.trim().parse::<usize>().ok(),
+    };
     let env = std::env::var("TURBO_LEAN_JOBS").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let wanted = jobs.filter(|&n| n > 0).or(env.filter(|&n| n > 0)).unwrap_or_else(|| {
-        crate::shm_cache::MemoryBudgetGovernor::detect().recommended_parallel_workers(IMPORT_PREFETCH_WORKER_MB)
-    });
-    wanted.min(MAX_IMPORT_PREFETCH_WORKERS).min(host_cpus()).max(1)
+    // A worker reads a whole artifact at a time, so `--jobs` and `TURBO_LEAN_JOBS` never take it
+    // past what the memory governor allows.
+    let governor =
+        crate::shm_cache::MemoryBudgetGovernor::detect().recommended_parallel_workers(IMPORT_PREFETCH_WORKER_MB);
+    let wanted = jobs.filter(|&n| n > 0).or(env.filter(|&n| n > 0)).map_or(governor, |n| n.min(governor));
+    wanted.min(cap.unwrap_or(usize::MAX)).min(MAX_IMPORT_PREFETCH_WORKERS).min(host_cpus()).max(1)
 }
 
 /// Prefetch workers held by one call, returned on drop.
@@ -116,9 +214,14 @@ pub(super) fn lease_from(leased: &AtomicUsize, cap: usize, want: usize) -> Prefe
 }
 
 /// Up to `want` prefetch workers from one budget per process, the host's CPUs. A daemon serves up
-/// to 64 requests at once, each with its own memo window; drawing from one budget keeps their
-/// prefetches together at the host's CPUs, and a request that finds fewer than two free runs its
-/// walk without one, as before #791.
+/// to 64 requests at once; drawing from one budget keeps their prefetches together at the host's
+/// CPUs, and a request that finds fewer than two free runs its walk without one, as before #791.
+///
+/// Those requests share one memo window: it is a single process-wide counter, and the reset each
+/// request starts with (`reset_lake_inputs_tag_memo`) clears the memos for every request. So a
+/// request that starts while another one's prefetch or walk runs drops the entries that one has
+/// stored so far, and its walk reads those files again. That costs reads, not correctness: every
+/// entry is used only while its stat still matches.
 pub(crate) fn lease_prefetch_workers(want: usize) -> PrefetchWorkerLease<'static> {
     lease_from(&PREFETCH_WORKERS_LEASED, host_cpus(), want)
 }
@@ -126,14 +229,16 @@ pub(crate) fn lease_prefetch_workers(want: usize) -> PrefetchWorkerLease<'static
 /// The prefetch of an import refresh with `jobs` workers (see [`import_prefetch_workers`]), leased
 /// from the process budget. Its time is the `import_prefetch` phase, and
 /// `TURBO_LEAN_PROFILE_PHASES=1` prints its report. A thread the OS will not create (a pids or
-/// `RLIMIT_NPROC` limit) panics on this thread, outside the per-module catch; the call then stops
-/// and reports nothing, and the refresh, which spawned no thread here before #791, goes on. The
-/// pinned-dependency memo (`memo`) is put back first and what this call read is recorded after.
+/// `RLIMIT_NPROC` limit) costs only parallelism. A panic outside the per-module catch stops the
+/// call, which then reports nothing, and the refresh goes on. The pinned-dependency memo (`memo`)
+/// is put back first and what this call read is recorded after.
 pub(crate) fn prefetch_import_closure_for_refresh(
     project_dir: &Path,
     targets: &[PathBuf],
     jobs: Option<usize>,
 ) -> ImportPrefetchReport {
+    #[cfg(test)]
+    PREFETCH_REFRESHES.lock().unwrap_or_else(PoisonError::into_inner).push(project_dir.to_path_buf());
     prefetch_with_memo(project_dir, targets, jobs, false)
 }
 
@@ -197,6 +302,14 @@ pub(crate) fn prefetch_import_closure(
     let Ok(cfg) = resolve_project_config_with_trust(project_dir, untrusted) else {
         return ImportPrefetchReport::default();
     };
+    // The lookups serve neither a source analysis nor a per-file entry from a filesystem without
+    // subsecond timestamps, where a rewrite within the same second keeps its stat, so there the
+    // prefetch would only warm the page cache, at a second read and hash of every artifact.
+    let subsecond = fs::metadata(&cfg.root_pkg.pkg_root)
+        .is_ok_and(|m| crate::zygote::dev_records_subsecond_timestamps(&OleanFileStatSig::from_meta(&m)));
+    if !subsecond {
+        return ImportPrefetchReport::default();
+    }
     let dirs = olean_search_dirs(&build_lean_search_path(&cfg, untrusted).0, &cfg.toolchain_lib_lean);
     let scope = crate::shm_cache::ThreadShmScope::capture();
     let now = crate::zygote::wall_clock_ns();
@@ -315,8 +428,10 @@ fn record_visited(window: u64, root: &Path, read: Vec<(String, ReadModule)>) {
 struct Fetched {
     /// Its imports, for the next level.
     imports: Vec<String>,
-    /// The `.olean` read for it (every companion read too, or found with an entry) and that file's
-    /// stat. `None` when no `.olean` was found or one could not be read, so a later call tries again.
+    /// The `.olean` read for it (every companion read too, found with an entry, or left to the walk
+    /// because the `.olean` is inside the stat trust window) and that file's stat. `None` when no
+    /// `.olean` was found or one could not be read, or the companions were not read (a publisher
+    /// held the flock, say), so a later call tries again.
     olean: Option<(PathBuf, OleanFileStatSig)>,
     /// It resolves as a toolchain module, which the walks skip too.
     toolchain: bool,
@@ -350,6 +465,8 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         return fetched;
     }
     let allow_shm = artifact_hash_shm_allowed();
+    // Taken before the read, as `hash_single_artifact_file_cached` takes its store's trust time.
+    let read_at = crate::zygote::wall_clock_ns();
     let Ok(entry) = hash_single_artifact_file_cached(&olean, true, allow_shm) else {
         return fetched;
     };
@@ -357,6 +474,13 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         return fetched;
     };
     fetched.imports.extend(imports.into_iter().map(|i| i.module));
+    // Inside the stat trust window nothing read for this `.olean` is stored, so the companions
+    // are left to the walk (see the module doc). The module counts as read, as it did when its
+    // companions were read for nothing.
+    if !olean_stat_sig_trusted_at(&entry.stat, read_at) {
+        fetched.olean = Some((olean, entry.stat));
+        return fetched;
+    }
     // The companions only through the walks' miss path, under the package's shared flock taken
     // here and not the process-wide mutex (see the module doc).
     let Some(pkg_root) = infer_pkg_root_from_artifact_path(&olean) else {
@@ -367,11 +491,29 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         fetched.olean = Some((olean, entry.stat));
         return fetched;
     }
-    let Ok(flock) = acquire_publish_flock_mode(&pkg_root, false, true) else {
+    // Dropped after the flock (declared before it), so a window drains only once its holders'
+    // flocks are released.
+    let Some(_holder) = FlockHolder::take(&pkg_root) else {
+        return fetched;
+    };
+    // A worker this one waited for may have just read them (another request's prefetch of the
+    // same closure, say): then this one takes no flock either.
+    if companions_cached(&specs, allow_shm) {
+        fetched.olean = Some((olean, entry.stat));
+        return fetched;
+    }
+    #[cfg(test)]
+    PREFETCH_FLOCK_TRIES.lock().unwrap_or_else(PoisonError::into_inner).push((pkg_root.clone(), module.to_string()));
+    // Never waiting: while a publisher holds the flock, the companions are left to the walk.
+    let Ok(Some(flock)) = crate::shm_cache::try_acquire_publish_flock(&pkg_root, false, true) else {
         return fetched;
     };
     #[cfg(test)]
     {
+        let hook = PREFETCH_UNDER_FLOCK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(hook) = hook {
+            hook(&pkg_root);
+        }
         let at = PREFETCH_PANIC_AT.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if at.is_some_and(|(root, m)| root == cfg.root_pkg.pkg_root && m == module) {
             panic!("injected prefetch panic at `{module}` under its package's flock");
@@ -381,6 +523,75 @@ fn prefetch_module(cfg: &ProjectConfig, dirs: &[PathBuf], module: &str) -> Fetch
         fetched.olean = Some((olean, entry.stat));
     }
     fetched
+}
+
+/// A worker's place among one package's holders: while any holder of a package remains, a worker
+/// joins them only within [`FLOCK_WINDOW`] of the first. Given back on drop, a panic's unwind
+/// included.
+struct FlockHolder(PackageId);
+
+/// The package directory the flock is taken on, as `(st_dev, st_ino)`, so that two spellings of
+/// one directory (a `.lake/packages` link, say) share one window.
+type PackageId = (u64, u64);
+
+impl FlockHolder {
+    /// Joins `pkg_root`'s holders while their window is open, opens a window when it has none, and
+    /// otherwise waits until its last holder lets go. A holder lets go after one module's
+    /// companions, and never waits while holding. `None` when the directory cannot be stat'ed, and
+    /// then its flock could not be taken either.
+    fn take(pkg_root: &Path) -> Option<Self> {
+        let id = package_id(pkg_root)?;
+        let mut windows = FLOCK_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        let mut waited = false;
+        loop {
+            match windows.iter_mut().find(|w| w.package == id) {
+                None => {
+                    windows.push(FlockWindow { package: id, holders: 1, opened: std::time::Instant::now() });
+                    break;
+                }
+                Some(w) if w.opened.elapsed() < flock_window() => {
+                    w.holders += 1;
+                    break;
+                }
+                Some(_) => {
+                    #[cfg(test)]
+                    if !std::mem::replace(&mut waited, true) {
+                        PREFETCH_WINDOW_WAITS.lock().unwrap_or_else(PoisonError::into_inner).push(pkg_root.to_path_buf());
+                    }
+                    windows = FLOCK_WINDOW_DRAINED.wait(windows).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+        Some(FlockHolder(id))
+    }
+}
+
+impl Drop for FlockHolder {
+    fn drop(&mut self) {
+        let mut windows = FLOCK_WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(at) = windows.iter().position(|w| w.package == self.0) else {
+            return;
+        };
+        windows[at].holders -= 1;
+        if windows[at].holders == 0 {
+            windows.swap_remove(at);
+            drop(windows);
+            FLOCK_WINDOW_DRAINED.notify_all();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn package_id(pkg_root: &Path) -> Option<PackageId> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(pkg_root).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// No `flock` here, so one window for every package.
+#[cfg(not(unix))]
+fn package_id(_pkg_root: &Path) -> Option<PackageId> {
+    Some((0, 0))
 }
 
 /// Whether every file of `specs` has a per-file hash entry for its current stat, looked up as the
