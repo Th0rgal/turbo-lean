@@ -201,6 +201,7 @@ pub fn probe_landlock_abi() -> Option<u32> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn parse_landlock_mode_from(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim) {
         None | Some("") => None,
@@ -795,7 +796,8 @@ wait
         for dir in ["/usr", "/bin", "/lib", "/lib64", "/nix/store", "/etc/ld.so.cache"] {
             cmd.args(["--ro-bind-try", dir, dir]);
         }
-        cmd.args(["--tmpfs", "/scratch", "--chdir", "/tmp"]);
+        // Identical writable tmpfs mounts. Only /scratch is in the Landlock policy.
+        cmd.args(["--tmpfs", "/scratch", "--tmpfs", "/unlisted", "--chdir", "/tmp"]);
         append_landlock_launcher(
             &mut cmd,
             &[Path::new("/nix/store")],
@@ -808,6 +810,11 @@ wait
                test "$1" = "two words"
                echo ok > /tmp/ok
                echo ok > /scratch/ok
+               test -d /unlisted
+               if (echo unexpected > /unlisted/probe) 2>/dev/null; then
+                   echo "unlisted tmpfs was writable" >&2
+                   exit 1
+               fi
                echo ready"#,
             "sh", "two words",
         ]);
