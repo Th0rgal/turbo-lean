@@ -4126,6 +4126,190 @@ fn project_dir_and_file(canon_dir: &Path, target: &Path) -> Result<(PathBuf, Pat
     Ok((dir, file))
 }
 
+/// The Lake-file-input re-check seed plan: which libraries and executables seed the module DAG
+/// and the Lake refresh after `lakefile`/manifest inputs change.
+///
+/// One computation serves the production path (`recheck_dependents_if_nonlocal_for_check`) and
+/// the `diag_lake_input_dag_seeds` diagnostic, so the diagnostic cannot drift from what
+/// production seeds: it once lacked the assurance filter and every dependency input seed.
+pub(crate) struct LakeInputSeedPlan {
+    /// The trusted assurance surface `discover_trusted_assurance_surface` found for the project.
+    pub(crate) assurance: crate::module_builder::TrustedAssuranceSurface,
+    /// Whether the edited file lies inside the assurance surface (always false with no file):
+    /// only then do assurance libraries and executables stay in the seed lists.
+    pub(crate) target_in_assurance: bool,
+    /// Input-bearing libraries (root package and dependencies) to refresh.
+    pub(crate) input_libs: Vec<String>,
+    /// `@pkg/exe:exe` specs of input-bearing executables.
+    pub(crate) input_exes: Vec<String>,
+    /// Kept root libraries plus `input_libs`: the Lake targets of the DAG-unavailable fallback.
+    pub(crate) lib_seeds: Vec<String>,
+    /// Module-DAG seeds: kept root libraries (a partly excluded one by its in-scope modules,
+    /// H-B8), input-bearing dependency libraries and executable `:default` specs.
+    pub(crate) dag_seeds: Vec<String>,
+    /// `input_exes`, sorted and deduplicated, for the DAG-unavailable Lake fallback.
+    pub(crate) lake_exe_seeds: Vec<String>,
+    /// Whether the seed lists are live: some package declares Lake file inputs and the project
+    /// has a Lake config. When false, the three seed lists are empty.
+    pub(crate) seeds_live: bool,
+}
+
+/// Computes [`LakeInputSeedPlan`] for `dir`. `target_canon` is the canonicalized edited file,
+/// when there is one: an edit inside the assurance surface keeps assurance targets seeded.
+pub(crate) fn lake_input_seed_plan(
+    dir: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    target_canon: Option<&Path>,
+) -> LakeInputSeedPlan {
+    let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
+    let allowed = splitter::allowed_axioms();
+    let assurance =
+        crate::module_builder::discover_trusted_assurance_surface(dir, &cfg.root_pkg, &allowed);
+    let target_in_assurance = target_canon.is_some_and(|tc| {
+        assurance
+            .canon_paths
+            .iter()
+            .any(|ap| ap.as_path() == tc || ap.starts_with(tc))
+    });
+    // A lib whose declared roots are all missing (generated, gitignored) and has no
+    // other globs cannot be built by Lake and has no existing root modules to check,
+    // so it is not a re-check seed. Mixed-root libraries are kept to fail closed.
+    let missing_root_libs: Vec<String> = cfg
+        .root_pkg
+        .libs
+        .iter()
+        .filter(|l| crate::module_builder::lib_all_roots_missing(&cfg.root_pkg, l))
+        .map(|l| l.name.clone())
+        .collect();
+    let mut skipped_libs = missing_root_libs.clone();
+    // A lib whose sources all lie under `[project] exclude` is out of scope, so it is not
+    // a re-check seed. Seeding it would put its (possibly deliberately unsound) modules in
+    // the module DAG, whose hygiene refusal falls back to re-checking every library.
+    let excluded_libs: Vec<String> = cfg
+        .root_pkg
+        .libs
+        .iter()
+        .filter(|l| crate::module_builder::lib_sources_all_excluded(&cfg.root_pkg, l))
+        .map(|l| l.name.clone())
+        .collect();
+    if !excluded_libs.is_empty() {
+        eprintln!(
+            "[turbo-lean] Lake file inputs changed: skipping libraries excluded by `[project] exclude` ({})",
+            excluded_libs.join(", ")
+        );
+    }
+    let keep_root_lib = |lib: &crate::module_builder::LeanLibConfig| -> bool {
+        (target_in_assurance || !assurance.lib_names.contains(&lib.name))
+            && !missing_root_libs.contains(&lib.name)
+            && !excluded_libs.contains(&lib.name)
+    };
+    let keep_root_exe = |exe: &crate::module_builder::LeanExeConfig| -> bool {
+        target_in_assurance || !assurance.exe_names.contains(&exe.name)
+    };
+    let mut input_libs: Vec<String> = Vec::new();
+    let mut input_exes: Vec<String> = Vec::new();
+    let mut input_exe_dag_seeds: Vec<String> = Vec::new();
+    if !cfg.root_pkg.inputs.is_empty() {
+        input_libs.extend(
+            cfg.root_pkg
+                .libs
+                .iter()
+                .filter(|l| !l.needs.is_empty() && keep_root_lib(l))
+                .map(|l| l.name.clone()),
+        );
+        for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(&cfg.root_pkg, |e| !e.needs.is_empty() && keep_root_exe(e)) {
+            input_exes.push(exe);
+            input_exe_dag_seeds.push(default);
+        }
+    }
+    for dp in &cfg.dep_pkgs {
+        if !dp.inputs.is_empty() {
+            let dp_base = crate::module_builder::pkg_target_base_name(dp);
+            for l in dp.libs.iter().filter(|l| !l.needs.is_empty()) {
+                let name = format!("{}/{}", dp_base, l.name);
+                if crate::module_builder::lib_all_roots_missing(dp, l) {
+                    skipped_libs.push(name);
+                } else {
+                    input_libs.push(name);
+                }
+            }
+            // One spec source, so an `unsupported` executable (a duplicate root in a
+            // dependency) never lands in the refresh or seed lists.
+            for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty()) {
+                input_exes.push(exe);
+                input_exe_dag_seeds.push(default);
+            }
+        }
+    }
+    input_libs.sort();
+    input_libs.dedup();
+    input_exes.sort();
+    input_exes.dedup();
+    input_exe_dag_seeds.sort();
+    input_exe_dag_seeds.dedup();
+    if !skipped_libs.is_empty() {
+        eprintln!(
+            "[turbo-lean] Lake file inputs changed: skipping libraries whose root source files are all missing ({})",
+            skipped_libs.join(", ")
+        );
+    }
+    let has_pkg_inputs =
+        !cfg.root_pkg.inputs.is_empty() || cfg.dep_pkgs.iter().any(|dp| !dp.inputs.is_empty());
+    let seeds_live = has_pkg_inputs && has_lake_config(dir);
+    let (lib_seeds, dag_seeds, lake_exe_seeds) = if seeds_live {
+        let mut lib_seeds: Vec<String> = cfg
+            .root_pkg
+            .libs
+            .iter()
+            .filter(|l| keep_root_lib(l))
+            .map(|l| l.name.clone())
+            .collect();
+        lib_seeds.extend(input_libs.iter().cloned());
+        lib_seeds.sort();
+        lib_seeds.dedup();
+
+        // A partly excluded library contributes only its in-scope modules (H-B8).
+        let partly_excluded: std::collections::BTreeMap<&str, Vec<String>> = cfg
+            .root_pkg
+            .libs
+            .iter()
+            .filter(|l| keep_root_lib(l))
+            .filter_map(|l| crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, l, &root_base).map(|s| (l.name.as_str(), s)))
+            .collect();
+        let mut dag_seeds: Vec<String> = cfg
+            .root_pkg
+            .libs
+            .iter()
+            .filter(|l| keep_root_lib(l))
+            .flat_map(|l| partly_excluded.get(l.name.as_str()).cloned().unwrap_or_else(|| vec![format!("@{}/{}", root_base, l.name)]))
+            .collect();
+        dag_seeds.extend(input_libs.iter().filter(|l| !partly_excluded.contains_key(l.as_str())).cloned());
+        dag_seeds.extend(
+            crate::module_builder::pkg_exe_lake_build_specs(&cfg.root_pkg, |e| keep_root_exe(e)).map(|(_, default)| default),
+        );
+        dag_seeds.extend(input_exe_dag_seeds);
+        dag_seeds.sort();
+        dag_seeds.dedup();
+
+        let mut lake_exe_seeds: Vec<String> = input_exes.clone();
+        lake_exe_seeds.sort();
+        lake_exe_seeds.dedup();
+        (lib_seeds, dag_seeds, lake_exe_seeds)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    LakeInputSeedPlan {
+        assurance,
+        target_in_assurance,
+        input_libs,
+        input_exes,
+        lib_seeds,
+        dag_seeds,
+        lake_exe_seeds,
+        seeds_live,
+    }
+}
+
 /// `scope_to_target_cone` (single-file `check`, #813): when Lake file inputs changed, refresh only
 /// the input-bearing modules `target` imports; the rest are named, deferred, and left unrecorded.
 pub(crate) fn recheck_dependents_if_nonlocal_for_check(
@@ -4340,141 +4524,18 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
     } else if lake_inputs_changed_since_manifest(&dir) {
         validate_check_layout(&dir)?;
         if let Ok(cfg) = crate::module_builder::resolve_project_config(&dir) {
-            let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
-            let allowed = splitter::allowed_axioms();
-            let assurance = crate::module_builder::discover_trusted_assurance_surface(
-                &dir,
-                &cfg.root_pkg,
-                &allowed,
-            );
             let target_canon = file.canonicalize().unwrap_or_else(|_| file.clone());
-            let target_in_assurance = assurance
-                .canon_paths
-                .iter()
-                .any(|ap| ap == &target_canon || ap.starts_with(&target_canon));
-            // A lib whose declared roots are all missing (generated, gitignored) and has no
-            // other globs cannot be built by Lake and has no existing root modules to check,
-            // so it is not a re-check seed. Mixed-root libraries are kept to fail closed.
-            let missing_root_libs: Vec<String> = cfg
-                .root_pkg
-                .libs
-                .iter()
-                .filter(|l| crate::module_builder::lib_all_roots_missing(&cfg.root_pkg, l))
-                .map(|l| l.name.clone())
-                .collect();
-            let mut skipped_libs = missing_root_libs.clone();
-            // A lib whose sources all lie under `[project] exclude` is out of scope, so it is not
-            // a re-check seed. Seeding it would put its (possibly deliberately unsound) modules in
-            // the module DAG, whose hygiene refusal falls back to re-checking every library.
-            let excluded_libs: Vec<String> = cfg
-                .root_pkg
-                .libs
-                .iter()
-                .filter(|l| crate::module_builder::lib_sources_all_excluded(&cfg.root_pkg, l))
-                .map(|l| l.name.clone())
-                .collect();
-            if !excluded_libs.is_empty() {
-                eprintln!(
-                    "[turbo-lean] Lake file inputs changed: skipping libraries excluded by `[project] exclude` ({})",
-                    excluded_libs.join(", ")
-                );
-            }
-            let keep_root_lib = |lib: &crate::module_builder::LeanLibConfig| -> bool {
-                (target_in_assurance || !assurance.lib_names.contains(&lib.name))
-                    && !missing_root_libs.contains(&lib.name)
-                    && !excluded_libs.contains(&lib.name)
-            };
-            let keep_root_exe = |exe: &crate::module_builder::LeanExeConfig| -> bool {
-                target_in_assurance || !assurance.exe_names.contains(&exe.name)
-            };
-            let mut input_libs: Vec<String> = Vec::new();
-            let mut input_exes: Vec<String> = Vec::new();
-            let mut input_exe_dag_seeds: Vec<String> = Vec::new();
-            if !cfg.root_pkg.inputs.is_empty() {
-                input_libs.extend(
-                    cfg.root_pkg
-                        .libs
-                        .iter()
-                        .filter(|l| !l.needs.is_empty() && keep_root_lib(l))
-                        .map(|l| l.name.clone()),
-                );
-                for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(&cfg.root_pkg, |e| !e.needs.is_empty() && keep_root_exe(e)) {
-                    input_exes.push(exe);
-                    input_exe_dag_seeds.push(default);
-                }
-            }
-            for dp in &cfg.dep_pkgs {
-                if !dp.inputs.is_empty() {
-                    let dp_base = crate::module_builder::pkg_target_base_name(dp);
-                    for l in dp.libs.iter().filter(|l| !l.needs.is_empty()) {
-                        let name = format!("{}/{}", dp_base, l.name);
-                        if crate::module_builder::lib_all_roots_missing(dp, l) {
-                            skipped_libs.push(name);
-                        } else {
-                            input_libs.push(name);
-                        }
-                    }
-                    // One spec source, so an `unsupported` executable (a duplicate root in a
-                    // dependency) never lands in the refresh or seed lists.
-                    for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty()) {
-                        input_exes.push(exe);
-                        input_exe_dag_seeds.push(default);
-                    }
-                }
-            }
-            input_libs.sort();
-            input_libs.dedup();
-            input_exes.sort();
-            input_exes.dedup();
-            input_exe_dag_seeds.sort();
-            input_exe_dag_seeds.dedup();
-            if !skipped_libs.is_empty() {
-                eprintln!(
-                    "[turbo-lean] Lake file inputs changed: skipping libraries whose root source files are all missing ({})",
-                    skipped_libs.join(", ")
-                );
-            }
-            let has_pkg_inputs = !cfg.root_pkg.inputs.is_empty()
-                || cfg.dep_pkgs.iter().any(|dp| !dp.inputs.is_empty());
-            if has_pkg_inputs && has_lake_config(&dir) {
-                let mut lib_seeds: Vec<String> = cfg
-                    .root_pkg
-                    .libs
-                    .iter()
-                    .filter(|l| keep_root_lib(l))
-                    .map(|l| l.name.clone())
-                    .collect();
-                lib_seeds.extend(input_libs.iter().cloned());
-                lib_seeds.sort();
-                lib_seeds.dedup();
-
-                // A partly excluded library contributes only its in-scope modules (H-B8).
-                let partly_excluded: std::collections::BTreeMap<&str, Vec<String>> = cfg
-                    .root_pkg
-                    .libs
-                    .iter()
-                    .filter(|l| keep_root_lib(l))
-                    .filter_map(|l| crate::module_builder::lib_kept_module_seeds(&cfg.root_pkg, l, &root_base).map(|s| (l.name.as_str(), s)))
-                    .collect();
-                let mut dag_seeds: Vec<String> = cfg
-                    .root_pkg
-                    .libs
-                    .iter()
-                    .filter(|l| keep_root_lib(l))
-                    .flat_map(|l| partly_excluded.get(l.name.as_str()).cloned().unwrap_or_else(|| vec![format!("@{}/{}", root_base, l.name)]))
-                    .collect();
-                dag_seeds.extend(input_libs.iter().filter(|l| !partly_excluded.contains_key(l.as_str())).cloned());
-                dag_seeds.extend(
-                    crate::module_builder::pkg_exe_lake_build_specs(&cfg.root_pkg, |e| keep_root_exe(e)).map(|(_, default)| default),
-                );
-                dag_seeds.extend(input_exe_dag_seeds);
-                dag_seeds.sort();
-                dag_seeds.dedup();
-
-                let mut lake_exe_seeds: Vec<String> = input_exes.clone();
-                lake_exe_seeds.sort();
-                lake_exe_seeds.dedup();
-
+            let LakeInputSeedPlan {
+                assurance,
+                target_in_assurance,
+                input_libs,
+                mut input_exes,
+                lib_seeds,
+                dag_seeds,
+                lake_exe_seeds,
+                seeds_live,
+            } = lake_input_seed_plan(&dir, &cfg, Some(target_canon.as_path()));
+            if seeds_live {
                 let mut ordered_targets = input_libs.clone();
                 let mut cone_deferred = false;
                 let mut bypass_lake_cache = false;
