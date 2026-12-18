@@ -476,6 +476,16 @@ Regressions:
 
 Results: unit suites 231/231, `p5_cow_zygote_pool` 15/15, focused 45 tests 6 of 6 repeats. Tripwire digest re-pinned (the `assess` body; names unchanged).
 
+**Idle samples (Director probe `c05-1420-probe.rs`).** The probe: t = 0..120 s, step 10, fixed scope, `high` = t, PSI 30, user CPU `Some(0)`, no completions, no running child until one appears at t = 120. On the probed candidate this was `Stalled` on the first live sample, because idle samples accumulated. On this branch, since `6132bc7`, a sample with no running child (or no live set) clears the history and is never stored, and a stall needs a full window of live samples.
+
+The driver now also reports no CPU at all when nothing runs (previously `Some(0)` from an empty set, with `all_read` true).
+
+Regressions:
+- `stall::tests::idle_samples_never_count_toward_a_live_window`: the exact probe sequence. Not stalled at 120 s nor before 240 s; stalled at 240 s; inconsistent idle samples count too.
+- `memory_admission_tests::stall_stop_ignores_periods_without_live_children` (real driver): 300 s of a reservation without a live child under pressure, then a live child for under a window. Never stopped.
+
+Full `zygote::` tree 306/308 (only the Git ≥ 2.46 environment tests fail), `p5_cow_zygote_pool` 15/15.
+
 Over a full window (120 s), a **stall** requires all of:
 1. **Sustained pressure.** Either `memory.events` `high` (summed over the ancestors, with a fixed scope) rose between every pair of consecutive samples, or PSI `full avg10` ≥ 20% in every sample.
 2. **No completion.**

@@ -414,5 +414,39 @@ mod tests {
             assert_ne!(d.assess(with_set(t, 1, 0)), Health::Stalled, "t={t}");
         }
     }
+
+    /// Director probe `c05-1420-probe.rs`. Samples at t = 0..120 s step 10, with a fixed scope,
+    /// `high` = t, PSI 30, user CPU `Some(0)`, no completions, and **no running child** until
+    /// t = 120, where one child appears. Idle samples must not accumulate, so the first live sample
+    /// is never `Stalled`. A full window of live samples is needed (t = 120 .. 240).
+    #[test]
+    fn idle_samples_never_count_toward_a_live_window() {
+        let at = |t: u64, running: usize| Sample {
+            t_s: t,
+            high_events: Some(t),
+            psi_full_avg10: Some(30.0),
+            scope: Some(7),
+            completions: 0,
+            live_set: (running > 0).then_some(1),
+            children_utime: Some(0),
+            running,
+        };
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..120).step_by(10) {
+            assert_eq!(d.assess(at(t, 0)), Health::SlowHealthy, "t={t}: idle");
+        }
+        assert_ne!(d.assess(at(120, 1)), Health::Stalled, "the first live sample");
+        for t in (130..240).step_by(10) {
+            assert_ne!(d.assess(at(t, 1)), Health::Stalled, "t={t}: the live window is not full yet");
+        }
+        assert_eq!(d.assess(at(240, 1)), Health::Stalled, "a full live window");
+        // An inconsistent sample (a live set but no running child) is idle too.
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=240).step_by(10) {
+            let mut x = at(t, 1);
+            x.running = 0;
+            assert_eq!(d.assess(x), Health::SlowHealthy);
+        }
+    }
 }
 

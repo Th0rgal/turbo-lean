@@ -2151,7 +2151,9 @@ fn drive_replay_pass<'a>(
                             scope: p.scope,
                             completions: completions.load(std::sync::atomic::Ordering::SeqCst),
                             live_set: (!ids.is_empty()).then_some(set_id),
-                            children_utime: all_read.then_some(ticks),
+                            // Nothing running: no CPU evidence at all (the detector clears its
+                            // history and never accumulates such samples).
+                            children_utime: (all_read && !ids.is_empty()).then_some(ticks),
                             running: live.len(),
                         });
                         if health == super::stall::Health::Stalled && !live.is_empty() {
@@ -5813,6 +5815,47 @@ mod memory_admission_tests {
             wait_until(150, &slot)?;
             t.utime.lock().unwrap().insert(2, 40);
             wait_until(225, &slot)?;
+            slot.set_pid(None);
+            fake_end(&slot, 0, false)
+        };
+        let mut recorded = Vec::new();
+        with_monitor(&t, Some(120), |m| {
+            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(recorded, vec![0]);
+    }
+
+    /// The real driver with a long stretch of no live child: the slot is admitted but its child
+    /// has not spawned (a reservation), under sustained pressure, for well past the window. Then
+    /// the child runs briefly (shorter than a window) and completes. The idle stretch counts for
+    /// nothing, so the run is never stopped.
+    #[test]
+    fn stall_stop_ignores_periods_without_live_children() {
+        let adm = MemoryAdmission::new(17_359);
+        let t = FakeTelemetry::new(Some((7, 60.0)));
+        let now = || t.clock.load(std::sync::atomic::Ordering::SeqCst);
+        let run = |_idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            let slot = slot.unwrap();
+            for _ in 0..20_000 {
+                anyhow::ensure!(!slot.cancel_token().requested(), "stopped at {} s", now());
+                if now() >= 300 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            slot.set_pid(Some(1));
+            t.utime.lock().unwrap().insert(1, 0);
+            for _ in 0..20_000 {
+                anyhow::ensure!(!slot.cancel_token().requested(), "stopped a live child at {} s", now());
+                if now() >= 380 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
             slot.set_pid(None);
             fake_end(&slot, 0, false)
         };
