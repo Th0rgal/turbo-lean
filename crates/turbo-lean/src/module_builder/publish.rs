@@ -5917,8 +5917,14 @@ fn build_project_modules_native_inner(
     kernel_audit: bool,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
-    let resolved_trust_domain = resolve_build_trust_domain(trust_domain, kernel_audit)?;
-    let trust_domain = resolved_trust_domain.as_str();
+    // The CLI edge owns the trusted -> local_unaudited downgrade (resolve_build_trust_domain
+    // returning the effective domain); this lowest layer takes only an already-resolved domain,
+    // so a direct caller's `trusted` request is refused rather than silently written to the
+    // local-unaudited CAS scope (NativeBuildReport does not carry the domain it used).
+    anyhow::ensure!(
+        resolve_build_trust_domain(trust_domain, kernel_audit)? == trust_domain,
+        "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{trust_domain}`)"
+    );
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     // Clear dependency setup-info memo at the start of each native build so long-lived
     // daemon/MCP processes never reuse stale setup metadata across dep updates or cone installs.
