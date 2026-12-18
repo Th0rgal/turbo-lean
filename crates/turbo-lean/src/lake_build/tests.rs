@@ -233,9 +233,12 @@ mod output_ownership {
             anyhow::bail!("the strict closure must keep failing while a configured root is missing");
         };
         let chain = format!("{err:#}");
+        // The missing-root refusal fires before the consumers gate, so the chain names the
+        // module and the not-found phrase; the library name belongs to the ownership-gate
+        // path, which this shape never reaches.
         assert!(
-            chain.contains("`Missing`") && chain.contains("Consumers"),
-            "the failure names the missing root and its library, not just any chain word: {chain}"
+            chain.contains("Root module `Missing` not found"),
+            "the failure names the missing root with the not-found phrase: {chain}"
         );
         Ok(())
     }) }
