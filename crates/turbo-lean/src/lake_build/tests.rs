@@ -1771,12 +1771,21 @@ mod check_ownership {
         Ok(())
     }
 
+    /// Where this environment REQUIRES the lake-driven tests to run instead of skipping
+    /// (CI, or an explicit ask), mirroring the prefetch tests' gate in `module_builder`'s
+    /// own tests module (which is private to it, hence this local copy of the two keys).
+    fn lake_tests_required() -> bool {
+        let is = |key: &str, value: &str| std::env::var_os(key).is_some_and(|v| v.to_str() == Some(value));
+        is("TURBO_LEAN_REQUIRE_LAKE_TESTS", "1") || is("GITHUB_ACTIONS", "true")
+    }
+
     /// The root-side deferral end to end: a non-default root executable with a refused
     /// `srcDir` and `needs` cannot be refreshed, so the recheck must not record the inputs
     /// digest over it. This deferral is permanent by design - the config is one Lake accepts,
     /// and editing it never moves the inputs digest (input names and bytes), so recording once
     /// would skip a refresh no later edit re-runs. The plan-level read is
-    /// `root_refused_input_exes_enter_the_deferral_complement`; this covers the recheck arm.
+    /// `root_refused_input_exes_enter_the_deferral_complement`; this covers the recheck arm,
+    /// and `root_supported_input_exes_record_the_inputs_digest` is its positive control.
     #[test]
     fn root_unsupported_input_exes_keep_the_inputs_digest_deferred() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
@@ -1802,6 +1811,7 @@ mod check_ownership {
             && Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
         let res = (|| -> Result<()> {
             if !built {
+                anyhow::ensure!(!lake_tests_required(), "`lake build App` must run where lake tests are required");
                 return Ok(());
             }
             let store = TurboStore::open(Some(&proj.join(".store")))?;
@@ -1811,6 +1821,54 @@ mod check_ownership {
             assert!(
                 lake_inputs_changed_since_manifest(&proj),
                 "an unrefreshable input-bearing ROOT executable must keep the inputs digest deferred"
+            );
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
+    /// The root-side control: the same fixture with a CONTAINED `srcDir := "tools"` has
+    /// nothing the reader refuses, so the recheck refreshes `@app/escTool:exe` and records
+    /// the inputs digest. This is what shows the deferral above comes from the
+    /// `unsupported_input_exes` arm rather than a hydrate failure or any other deferral
+    /// cause, which keep the digest deferred too.
+    #[test]
+    fn root_supported_input_exes_record_the_inputs_digest() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = std::env::temp_dir().join(format!(
+            "turbo_lake_inputs_rootrecord_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join("tools"))?;
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app\n@[default_target] lean_lib App\ninput_file hand where\n  path := \"data.txt\"\nlean_exe escTool where\n  root := `EscTool\n  srcDir := \"tools\"\n  needs := #[hand]\n",
+        )?;
+        fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
+        fs::write(proj.join("tools/EscTool.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(proj.join("data.txt"), "x\n")?;
+        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
+            && Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
+        let res = (|| -> Result<()> {
+            if !built {
+                anyhow::ensure!(!lake_tests_required(), "`lake build App` must run where lake tests are required");
+                return Ok(());
+            }
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            assert!(lake_inputs_changed_since_manifest(&proj), "no inputs digest is recorded yet");
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("App.lean"), false, true, false, false)?;
+            assert_eq!(crate::phase_timing::check_activity(), "hydrating traces");
+            assert!(
+                !lake_inputs_changed_since_manifest(&proj),
+                "with a contained srcDir nothing is refused, so the recheck records the inputs digest"
             );
             Ok(())
         })();
