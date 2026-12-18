@@ -5662,27 +5662,32 @@ fn attach_worktree_internal(
         })
         .context("CoW base `.olean` closure failed to bind one immutable snapshot")?
     };
-    let base_label = base_closure
+    let fallback_base_label = || {
+        let mut h = blake3::Hasher::new();
+        h.update(b"cow-base-fallback:v2:");
+        h.update(eff_policy.toolchain_policy.as_bytes());
+        h.update(b"|");
+        h.update(base_imports_csv.as_bytes());
+        h.update(b"|");
+        for (m, dig) in &base_module_hashes {
+            h.update(m.as_bytes());
+            h.update(b"=");
+            h.update(dig.as_bytes());
+            h.update(b";");
+        }
+        h.finalize().to_hex().to_string()
+    };
+    let full_base_label = base_closure
         .label()
         .map(String::from)
-        .unwrap_or_else(|| {
-            let mut h = blake3::Hasher::new();
-            h.update(b"cow-base-fallback:v2:");
-            h.update(eff_policy.toolchain_policy.as_bytes());
-            h.update(b"|");
-            h.update(base_imports_csv.as_bytes());
-            h.update(b"|");
-            for (m, dig) in &base_module_hashes {
-                h.update(m.as_bytes());
-                h.update(b"=");
-                h.update(dig.as_bytes());
-                h.update(b";");
-            }
-            h.finalize().to_hex().to_string()
-        });
+        .unwrap_or_else(&fallback_base_label);
+    let base_label = base_closure
+        .export_view_label(&base_imports_csv, tc_lib.as_deref())
+        .unwrap_or_else(|| full_base_label.clone());
 
     // Fail-closed kernel replay & source-hygiene audit on ALL non-toolchain `.olean`s admitted
-    // into `base_closure_prefix` BEFORE spawning or warming any Zygote master.
+    // into `base_closure_prefix` BEFORE spawning or warming any Zygote master. Keyed by
+    // `full_base_label` so private proof edits in `.olean.private` are always kernel-replayed.
     audit_cow_pool_closure_oleans(
         store,
         &canon_wt,
@@ -5690,7 +5695,7 @@ fn attach_worktree_internal(
         &lean_bin,
         &effective_lean_path,
         &base_root_list,
-        &base_label,
+        &full_base_label,
         &eff_policy,
         &src_roots,
         Some(&base_closure),
@@ -5782,6 +5787,7 @@ fn attach_worktree_internal(
         toolchain,
         toolchain_policy: eff_policy.toolchain_policy,
         base_label,
+        full_base_label,
         attach_delta_label: attach_delta_label.clone(),
         delta_label: attach_delta_label,
         checked_delta_labels,
@@ -6359,6 +6365,7 @@ fn cow_pool_check_impl(
         lean_path,
         src_roots,
         base_label,
+        full_base_label,
         delta_modules_digest,
         base_imports_csv,
         base_module_hashes,
@@ -6370,6 +6377,7 @@ fn cow_pool_check_impl(
             att.lean_path.clone(),
             att.src_roots.clone(),
             att.base_label.clone(),
+            att.full_base_label.clone(),
             att.delta_modules_digest.clone(),
             att.base_imports_csv.clone(),
             att.base_module_hashes.clone(),
@@ -6403,6 +6411,7 @@ fn cow_pool_check_impl(
         .filter(|b| owned_process_alive(b.master.pid));
     let base_search_for_overlay = base_entry_opt
         .as_ref()
+        .filter(|b| b._closure_lease.label() == Some(full_base_label.as_str()))
         .map(|b| b._closure_lease.worker_lean_path())
         .unwrap_or_else(|| lean_path.clone());
 
@@ -6415,7 +6424,7 @@ fn cow_pool_check_impl(
             &delta_imports,
             &base_module_hashes,
             &base_search_for_overlay,
-            &base_label,
+            &full_base_label,
             &eff_policy,
             &lean_args,
             &lean_args_digest,
@@ -6536,12 +6545,31 @@ fn cow_pool_check_impl(
         (None, file_source.clone(), Vec::new())
     };
 
+    let base_is_export_module = base_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__");
+    let target_is_export_only_module = raw_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__")
+        && raw_imports_csv
+            .split(',')
+            .filter_map(parse_zygote_import_entry)
+            .all(|(m, is_pub, _, imp_all)| {
+                !imp_all && (is_pub || !base_module_hashes.contains_key(&m))
+            });
+    let cow_visibility_compatible = !base_is_export_module || target_is_export_only_module;
+    let cache_base_label = if cow_visibility_compatible && !uses_prelude {
+        &base_label
+    } else {
+        &full_base_label
+    };
+
     let decl_key = decl_clean.unwrap_or("*").to_string();
     let shard_blake3 = blake3::hash(eval_source.as_bytes()).to_hex().to_string();
     let verdict_key = CowPoolVerdictKey {
         worktree: canon_wt.clone(),
         toolchain: toolchain.clone(),
-        base_label: base_label.clone(),
+        base_label: cache_base_label.clone(),
         delta_label: effective_delta_label.clone(),
         policy_digest: eff_policy.policy_digest.clone(),
         lean_args_digest: lean_args_digest.clone(),
@@ -6581,19 +6609,6 @@ fn cow_pool_check_impl(
         canon_wt.display().to_string(),
     );
 
-    let base_is_export_module = base_imports_csv
-        .split(',')
-        .any(|s| s.trim() == "__MODULE__");
-    let target_is_export_only_module = raw_imports_csv
-        .split(',')
-        .any(|s| s.trim() == "__MODULE__")
-        && raw_imports_csv
-            .split(',')
-            .filter_map(parse_zygote_import_entry)
-            .all(|(m, is_pub, _, imp_all)| {
-                !imp_all && (is_pub || !base_module_hashes.contains_key(&m))
-            });
-    let cow_visibility_compatible = !base_is_export_module || target_is_export_only_module;
     let can_use_cow_fork = cfg!(target_os = "linux")
         && delta_imports.is_empty()
         && !uses_prelude
@@ -6839,7 +6854,7 @@ fn cow_pool_check_impl(
                     (
                         canon_wt.clone(),
                         toolchain.clone(),
-                        base_label.clone(),
+                        cache_base_label.clone(),
                         id_delta_ctx,
                         lean_args_digest.clone(),
                         eff_policy.policy_digest.clone(),
@@ -7142,6 +7157,7 @@ pub fn cow_pool_evict(label: &str) -> serde_json::Value {
             if let Ok(att) = arc.lock() {
                 let matches = evict_all
                     || att.base_label == target
+                    || att.full_base_label == target
                     || att.attach_delta_label == target
                     || att.delta_label == target
                     || att.checked_delta_labels.contains(target)
@@ -7149,6 +7165,8 @@ pub fn cow_pool_evict(label: &str) -> serde_json::Value {
                     || canon_target.as_ref() == Some(path);
                 if matches {
                     evicted_worktrees_paths.insert(path.clone());
+                    evicted_base_labels.insert(att.base_label.clone());
+                    evicted_base_labels.insert(att.full_base_label.clone());
                     bases_to_reap.insert((att.toolchain_policy.clone(), att.base_label.clone()));
                     to_remove.push(key);
                     evicted_delta_labels.insert(att.attach_delta_label.clone());
