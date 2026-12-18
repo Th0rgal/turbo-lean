@@ -232,9 +232,10 @@ mod output_ownership {
         ) else {
             anyhow::bail!("the strict closure must keep failing while a configured root is missing");
         };
+        let chain = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains("Missing"),
-            "the failure names the missing root: {err:#}"
+            chain.contains("`Missing`") && chain.contains("Consumers"),
+            "the failure names the missing root and its library, not just any chain word: {chain}"
         );
         Ok(())
     }) }
@@ -299,7 +300,7 @@ mod output_ownership {
         if !plan.seeds_live {
             eprintln!("DIAG no package inputs or no Lake config: production would seed nothing here");
         }
-        eprintln!("DIAG plan input_libs={:?} input_exes={:?} lake_exe_seeds={:?}", plan.input_libs, plan.input_exes, plan.lake_exe_seeds);
+        eprintln!("DIAG plan input_libs={:?} input_exes={:?} unsupported_input_exes={:?}", plan.input_libs, plan.input_exes, plan.unsupported_input_exes);
         let seeds: Vec<String> = plan.dag_seeds;
         let all = crate::lake_build::cache::collect_project_lean_files(Path::new(&dir), false, None);
         let owned: Vec<String> = all.iter().cloned().filter_map(|f| super::freshness::owned_root_module(&cfg, f)).map(|(_, m)| m).collect();
@@ -320,6 +321,46 @@ mod output_ownership {
         }
         Ok(())
     }
+
+    /// The shared seed plan, pinned config-only (the diagnostic above is `#[ignore]`+env-gated
+    /// and the production path needs a whole check run): dependency inputs seed their
+    /// input-bearing lib and exe, root seeds stay, and an unsupported input-bearing dependency
+    /// exe lands in `unsupported_input_exes` (deferring the inputs digest) instead of being
+    /// silently dropped.
+    #[test]
+    fn lake_input_seed_plan_counts_dependency_inputs_and_unsupported_exes() -> Result<()> { fixture(|tmp, _| {
+        let manifest = r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#;
+        let dep_cfg = "import Lake\nopen Lake DSL\npackage dep\n\ninput_file hand where\n  path := \"data.txt\"\n\nlean_lib DepLib where\n  needs := #[hand]\n\nlean_exe dtool where\n  root := `DMain\n  needs := #[hand]\n\nlean_exe dupa where\n  root := `DupRoot\n  needs := #[hand]\n\nlean_exe dupb where\n  root := `DupRoot\n  needs := #[hand]\n";
+        let root = project(tmp, "seedplan", "[[lean_lib]]\nname = \"App\"\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n", &[
+            ("App.lean", "def a := 1\n"),
+            ("vendor/dep/lakefile.lean", dep_cfg),
+            ("vendor/dep/data.txt", "x\n"),
+            ("vendor/dep/DepLib.lean", "def d := 1\n"),
+            ("vendor/dep/DMain.lean", "def main : IO Unit := pure ()\n"),
+            ("vendor/dep/DupRoot.lean", "def main : IO Unit := pure ()\n"),
+            ("lake-manifest.json", manifest),
+        ])?;
+        let cfg = crate::module_builder::resolve_project_config(&root)?;
+        let plan = super::freshness::lake_input_seed_plan(&root, &cfg, None);
+        assert!(plan.seeds_live, "a Lake config with dependency inputs must go live");
+        assert_eq!(plan.input_libs, vec!["dep/DepLib".to_string()], "{:?}", plan.input_libs);
+        assert_eq!(plan.input_exes, vec!["@dep/dtool:exe".to_string()], "{:?}", plan.input_exes);
+        assert_eq!(
+            plan.unsupported_input_exes,
+            vec!["dep/dupa".to_string(), "dep/dupb".to_string()],
+            "the dropped duplicate-root exes must be named, not silent: {:?}",
+            plan.unsupported_input_exes
+        );
+        assert!(
+            plan.lib_seeds.contains(&"App".to_string()) && plan.lib_seeds.contains(&"dep/DepLib".to_string()),
+            "{:?}", plan.lib_seeds
+        );
+        assert!(
+            plan.dag_seeds.contains(&"@app/App".to_string()) && plan.dag_seeds.contains(&"@dep/dtool:default".to_string()),
+            "{:?}", plan.dag_seeds
+        );
+        Ok(())
+    }) }
 
     /// #819 / R-04: a dependency whose recipe bodies (`def`, `target`) the static reader cannot
     /// follow (verity's `evmyul`, Mathlib's `proofwidgets`) keeps its confined build root owned. An
@@ -6337,16 +6378,15 @@ lean_lib «PrintAxioms» where
     }
 
     /// The slice-2a app workspace: a root app `require`ing an in-tree dep whose surface includes
-    /// a symlinked source (`Dep/Sym.lean` -> `ext_a/Sym.lean`), a dot-directory module and an
-    /// `esrc` executable root. Returns `(base, root, dep)`.
+    /// a dot-directory module and an `esrc` executable root; `ext_a/Sym.lean` and
+    /// `ext_b/Sym.lean` exist for the key test's own symlink phases (the fixture itself plants
+    /// no symlink). Returns `(base, root, dep)`.
     #[cfg(unix)]
     fn slice2a_app_fixture(dir: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
-        use std::os::unix::fs::symlink;
         for sub in ["app/.lake/packages/Dep/Dep", "app/.lake/packages/Dep/lsrc/.hidden", "app/.lake/packages/Dep/esrc", "app/Unbuilt", "ext_a", "ext_b"] { fs::create_dir_all(dir.join(sub))?; }
         let base = dir.canonicalize()?;
         let (root, dep) = (base.join("app"), base.join("app/.lake/packages/Dep"));
         for s in ["ext_a/Sym.lean", "ext_b/Sym.lean"] { fs::write(base.join(s), "def symVal : Nat := 5\n")?; }
-        symlink(base.join("ext_a/Sym.lean"), dep.join("Dep/Sym.lean"))?;
         for (p, s) in [
             (root.join("lean-toolchain"), format!("{SLICE2A_TC}\n")),
             (root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\nleanLibDir = \"objs\"\nirDir = \"gen\"\n[[require]]\nname = \"dep\"\npath = \".lake/packages/Dep\"\n[[lean_lib]]\nname = \"App\"\n[[lean_lib]]\nname = \"ExtraLib\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n".into()),
@@ -6398,6 +6438,7 @@ lean_lib «PrintAxioms» where
         let dir = std::env::temp_dir().join(format!("s2a-keys-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         let res = (|| -> Result<()> {
             let (base, root, dep) = slice2a_app_fixture(&dir)?;
+            symlink(base.join("ext_a/Sym.lean"), dep.join("Dep/Sym.lean"))?;
             let store = TurboStore::open(Some(&base.join("store")))?;
             let keys_all = |s: &TurboStore| -> Result<Vec<(String, String)>> {
                 [[].as_slice(), &["App".to_string()], &["tool".to_string()]].into_iter()
@@ -6434,11 +6475,11 @@ lean_lib «PrintAxioms» where
         use std::os::unix::fs::{symlink, MetadataExt};
         let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("s2a-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
-        let (base, root, dep) = slice2a_app_fixture(&dir)?;
-        // The interface-key test owns the symlinked `Dep/Sym.lean` phases; the build phases below
-        // start from its end state, with the symlink gone.
-        fs::remove_file(dep.join("Dep/Sym.lean"))?;
         let res = (|| -> Result<()> {
+            // Built inside the closure so a fixture failure still reaches the cleanup below.
+            // The key-sensitivity test owns the `Dep/Sym.lean` symlink phases; this fixture
+            // plants none.
+            let (base, root, dep) = slice2a_app_fixture(&dir)?;
             let mut store = TurboStore::open(Some(&base.join("store")))?;
             let keys_all = |s: &TurboStore| -> Result<Vec<(String, String)>> {
                 [[].as_slice(), &["App".to_string()], &["tool".to_string()]].into_iter()
@@ -6597,10 +6638,10 @@ lean_lib «PrintAxioms» where
 
             Ok(())
         })();
-        for e in WalkDir::new(&base).into_iter().flatten().filter(|e| e.file_type().is_dir()) {
+        for e in WalkDir::new(&dir).into_iter().flatten().filter(|e| e.file_type().is_dir()) {
             let _ = fs::set_permissions(e.path(), std::os::unix::fs::PermissionsExt::from_mode(0o755));
         }
-        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&dir);
         res
     }
 

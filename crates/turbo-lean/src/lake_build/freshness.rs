@@ -4142,13 +4142,18 @@ pub(crate) struct LakeInputSeedPlan {
     pub(crate) input_libs: Vec<String>,
     /// `@pkg/exe:exe` specs of input-bearing executables.
     pub(crate) input_exes: Vec<String>,
-    /// Kept root libraries plus `input_libs`: the Lake targets of the DAG-unavailable fallback.
+    /// Kept root libraries plus `input_libs`: the Lake targets of the DAG-unavailable fallback
+    /// (chained there with `input_exes`, which needs no separate copy).
     pub(crate) lib_seeds: Vec<String>,
     /// Module-DAG seeds: kept root libraries (a partly excluded one by its in-scope modules,
     /// H-B8), input-bearing dependency libraries and executable `:default` specs.
     pub(crate) dag_seeds: Vec<String>,
-    /// `input_exes`, sorted and deduplicated, for the DAG-unavailable Lake fallback.
-    pub(crate) lake_exe_seeds: Vec<String>,
+    /// Input-bearing DEPENDENCY executables whose config the reader could not take like Lake
+    /// (`exe.unsupported`, a duplicate root for instance): `pkg_exe_lake_build_specs` yields no
+    /// spec for them, so nothing refreshes them, and the caller must not record the new inputs
+    /// digest over them (the never-record-over-deferred rule). A root-package case already
+    /// fails at config resolution; only the dependency case is live.
+    pub(crate) unsupported_input_exes: Vec<String>,
     /// Whether the seed lists are live: some package declares Lake file inputs and the project
     /// has a Lake config. When false, the three seed lists are empty.
     pub(crate) seeds_live: bool,
@@ -4209,6 +4214,7 @@ pub(crate) fn lake_input_seed_plan(
     let mut input_libs: Vec<String> = Vec::new();
     let mut input_exes: Vec<String> = Vec::new();
     let mut input_exe_dag_seeds: Vec<String> = Vec::new();
+    let mut unsupported_input_exes: Vec<String> = Vec::new();
     if !cfg.root_pkg.inputs.is_empty() {
         input_libs.extend(
             cfg.root_pkg
@@ -4234,7 +4240,11 @@ pub(crate) fn lake_input_seed_plan(
                 }
             }
             // One spec source, so an `unsupported` executable (a duplicate root in a
-            // dependency) never lands in the refresh or seed lists.
+            // dependency) never lands in the refresh or seed lists; name it instead of
+            // dropping it silently, so the caller can defer the inputs digest.
+            for e in dp.exes.iter().filter(|e| !e.needs.is_empty() && e.unsupported.is_some()) {
+                unsupported_input_exes.push(format!("{}/{}", dp_base, e.name));
+            }
             for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty()) {
                 input_exes.push(exe);
                 input_exe_dag_seeds.push(default);
@@ -4253,10 +4263,18 @@ pub(crate) fn lake_input_seed_plan(
             skipped_libs.join(", ")
         );
     }
+    unsupported_input_exes.sort();
+    unsupported_input_exes.dedup();
+    if !unsupported_input_exes.is_empty() {
+        eprintln!(
+            "[turbo-lean] Lake file inputs changed: input-bearing executables with unsupported configs cannot be refreshed; deferring the inputs digest ({})",
+            unsupported_input_exes.join(", ")
+        );
+    }
     let has_pkg_inputs =
         !cfg.root_pkg.inputs.is_empty() || cfg.dep_pkgs.iter().any(|dp| !dp.inputs.is_empty());
     let seeds_live = has_pkg_inputs && has_lake_config(dir);
-    let (lib_seeds, dag_seeds, lake_exe_seeds) = if seeds_live {
+    let (lib_seeds, dag_seeds) = if seeds_live {
         let mut lib_seeds: Vec<String> = cfg
             .root_pkg
             .libs
@@ -4290,13 +4308,9 @@ pub(crate) fn lake_input_seed_plan(
         dag_seeds.extend(input_exe_dag_seeds);
         dag_seeds.sort();
         dag_seeds.dedup();
-
-        let mut lake_exe_seeds: Vec<String> = input_exes.clone();
-        lake_exe_seeds.sort();
-        lake_exe_seeds.dedup();
-        (lib_seeds, dag_seeds, lake_exe_seeds)
+        (lib_seeds, dag_seeds)
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new())
     };
     LakeInputSeedPlan {
         assurance,
@@ -4305,7 +4319,7 @@ pub(crate) fn lake_input_seed_plan(
         input_exes,
         lib_seeds,
         dag_seeds,
-        lake_exe_seeds,
+        unsupported_input_exes,
         seeds_live,
     }
 }
@@ -4532,7 +4546,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 mut input_exes,
                 lib_seeds,
                 dag_seeds,
-                lake_exe_seeds,
+                unsupported_input_exes,
                 seeds_live,
             } = lake_input_seed_plan(&dir, &cfg, Some(target_canon.as_path()));
             if seeds_live {
@@ -4739,7 +4753,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                         }
                     }
                 } else {
-                    for t in lib_seeds.into_iter().chain(lake_exe_seeds) {
+                    for t in lib_seeds.into_iter().chain(input_exes.iter().cloned()) {
                         if !ordered_targets.contains(&t) {
                             ordered_targets.push(t);
                         }
@@ -4809,6 +4823,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 // Deferred targets are still stale: never record the new inputs digest over them.
                 if allow_sorry
                     || cone_deferred
+                    || !unsupported_input_exes.is_empty()
                     || worktree_auto_link_disabled(&dir)
                     || crate::module_builder::hydrate_project_traces_with_store(&dir, Some(store))
                         .is_err()
