@@ -44,6 +44,8 @@ This document tracks the compact, current performance frontier across all three 
 
 ## 2. Best Unmerged Experimental Results
 
+- **[EXP-A09](programs/cold-build/EXP-A09.md) · PARTIAL**: async fast median wall/CPU improved 15.08/15.82% on B4 and 17.05/16.68% on C4; audited C4 improved 21.21/20.36%, B4 only 1.12/0.33%. All 16-job CPU medians regressed (0.47–16.00%). Audited staging transactions fell 668→47 on C16 and 377→19 on B16. Acquisition waits alone do not explain the gaps. Keep `TURBO_LEAN_ASYNC_CAS` opt-in.
+
 - **Off-Thread Background CAS Writer (`EXP-A07` `G`, `TURBO_LEAN_ASYNC_CAS=1`, `6e97a8e3`/`c1442a3a`)**: Won **`6/6` (`100%`) wide `16j` fast cold-build pairs** (`Batteries 16j` **`82.55 → 77.20 s`**, `-6.49%`; `Cedar 16j` **`137.42 → 128.16 s`**, `-6.74%`), kept opt-in while **`EXP-A08`** eliminates the `51–106 s` per-blob/per-directory serial `fsync()` bottleneck via crash-safe multi-module group-commit durability (`H-A16`) and nonblocking path-referenced admission (`H-A17`).
 - **Joined Phase-1+2 Audit Readers at `16j` (`EXP-A05b`, `691c0c38`)**: Cuts `Batteries` `16j` `build --audit` wall time by **`-9.21%` (`19.924 -> 18.089 s`, winning `3/3` paired rounds `-2.644 / -2.252 / -1.099 s`)** and post-compile audit tail from **`3.873 s -> 2.049 s`** (`812 ms` measured simultaneous replay+policy execution); kept unmerged while **`EXP-A06`** isolates width-gated (`>= 8j`) joined audit with sequential recovery fallback from `TURBO_LEAN_RESPONSIVE`.
 - **Static / Tail-Adaptive `TURBO_LEAN_POLICY_CHUNK` (`EXP-A03` / `EXP-A04`)**: Cuts `Batteries` `4j` `build --audit` wall time by **`-13.70%` (`35.50 -> 30.64 s`)** and adaptive `4j` pairs by `-3.85 / -1.76 / -4.42 s`, kept opt-in while `16j` scheduling parity is addressed in **`EXP-A06`**.

@@ -1,0 +1,494 @@
+{
+  "commit": "5b39eb4b2486e3ee281eb905aea83c734bf35ba0",
+  "binary_sha256": "3852a18fe8be7d028cdb0c9672882a3a8912c076bf03c4403203d2e5f10eba35",
+  "receipt_sha256": "c866fcb8071fb621a62251b92a18789f05cdcbe99c2fd2c5c3b28790dd722e83",
+  "pins": [
+    "5b39eb4b2486e3ee281eb905aea83c734bf35ba0",
+    "66e469188fe07963e5cf666c7d4433f45b8131c5",
+    "b182068fb59ab06789b565e177156b7abceeafce",
+    "b4b25a3886a16daacaf6615c2eea7170a6e8f458"
+  ],
+  "pairs": {
+    "B4 G-F": {
+      "wall": {
+        "delta_s": [
+          -2.345545,
+          -11.77651,
+          5.750128
+        ],
+        "median_pct": -15.08
+      },
+      "cpu": {
+        "delta_s": [
+          -10.699729,
+          -43.079285,
+          22.20876
+        ],
+        "median_pct": -15.82
+      }
+    },
+    "B4 GA-A": {
+      "wall": {
+        "delta_s": [
+          -15.002999,
+          21.349225,
+          1.847535
+        ],
+        "median_pct": -1.12
+      },
+      "cpu": {
+        "delta_s": [
+          -55.090343,
+          104.362029,
+          11.464951
+        ],
+        "median_pct": -0.33
+      }
+    },
+    "B4 F-L": {
+      "wall": {
+        "delta_s": [
+          4.140563,
+          14.556905,
+          -7.272797
+        ],
+        "median_pct": 26.51
+      },
+      "cpu": {
+        "delta_s": [
+          14.249241,
+          52.087472,
+          -28.595605
+        ],
+        "median_pct": 26.15
+      }
+    },
+    "B4 A-F": {
+      "wall": {
+        "delta_s": [
+          31.631759,
+          24.370018,
+          18.133437
+        ],
+        "median_pct": 43.79
+      },
+      "cpu": {
+        "delta_s": [
+          119.712222,
+          76.195837,
+          64.291045
+        ],
+        "median_pct": 41.73
+      }
+    },
+    "B16 G-F": {
+      "wall": {
+        "delta_s": [
+          -0.051855,
+          2.806643,
+          -2.732236
+        ],
+        "median_pct": 15.55
+      },
+      "cpu": {
+        "delta_s": [
+          4.227347,
+          31.736688,
+          1.305975
+        ],
+        "median_pct": 16.0
+      }
+    },
+    "B16 GA-A": {
+      "wall": {
+        "delta_s": [
+          -5.054532,
+          -0.082301,
+          -0.511382
+        ],
+        "median_pct": -1.92
+      },
+      "cpu": {
+        "delta_s": [
+          -30.936242,
+          9.843546,
+          5.864067
+        ],
+        "median_pct": 2.33
+      }
+    },
+    "B16 F-L": {
+      "wall": {
+        "delta_s": [
+          -0.161238,
+          -2.217472,
+          -5.419064
+        ],
+        "median_pct": -10.94
+      },
+      "cpu": {
+        "delta_s": [
+          -5.16467,
+          -35.892255,
+          -107.334365
+        ],
+        "median_pct": -15.32
+      }
+    },
+    "B16 A-F": {
+      "wall": {
+        "delta_s": [
+          8.880184,
+          14.551641,
+          2.022542
+        ],
+        "median_pct": 47.32
+      },
+      "cpu": {
+        "delta_s": [
+          46.155831,
+          105.447473,
+          5.459959
+        ],
+        "median_pct": 27.07
+      }
+    },
+    "C4 G-F": {
+      "wall": {
+        "delta_s": [
+          -29.005409,
+          -102.209878,
+          -37.33997
+        ],
+        "median_pct": -17.05
+      },
+      "cpu": {
+        "delta_s": [
+          -111.452432,
+          -398.712102,
+          -142.361823
+        ],
+        "median_pct": -16.68
+      }
+    },
+    "C4 GA-A": {
+      "wall": {
+        "delta_s": [
+          -2.402504,
+          -72.844314,
+          -77.872703
+        ],
+        "median_pct": -21.21
+      },
+      "cpu": {
+        "delta_s": [
+          10.506902,
+          -267.497523,
+          -304.806149
+        ],
+        "median_pct": -20.36
+      }
+    },
+    "C4 F-L": {
+      "wall": {
+        "delta_s": [
+          -22.026741,
+          83.977423,
+          -20.631479
+        ],
+        "median_pct": -8.61
+      },
+      "cpu": {
+        "delta_s": [
+          -52.082863,
+          370.264581,
+          -31.535571
+        ],
+        "median_pct": -3.56
+      }
+    },
+    "C4 A-F": {
+      "wall": {
+        "delta_s": [
+          46.858952,
+          8.341712,
+          138.095321
+        ],
+        "median_pct": 56.86
+      },
+      "cpu": {
+        "delta_s": [
+          165.29854,
+          11.401895,
+          526.524113
+        ],
+        "median_pct": 53.9
+      }
+    },
+    "C16 G-F": {
+      "wall": {
+        "delta_s": [
+          -45.610058,
+          36.938067,
+          -27.463388
+        ],
+        "median_pct": -1.99
+      },
+      "cpu": {
+        "delta_s": [
+          -309.148928,
+          314.125705,
+          -194.870261
+        ],
+        "median_pct": 0.47
+      }
+    },
+    "C16 GA-A": {
+      "wall": {
+        "delta_s": [
+          -9.189442,
+          -19.821819,
+          25.60014
+        ],
+        "median_pct": 16.89
+      },
+      "cpu": {
+        "delta_s": [
+          -32.735057,
+          -142.164977,
+          213.623104
+        ],
+        "median_pct": 14.83
+      }
+    },
+    "C16 F-L": {
+      "wall": {
+        "delta_s": [
+          60.59796,
+          9.904608,
+          31.183224
+        ],
+        "median_pct": 26.34
+      },
+      "cpu": {
+        "delta_s": [
+          431.14561,
+          49.052501,
+          228.931926
+        ],
+        "median_pct": 24.6
+      }
+    },
+    "C16 A-F": {
+      "wall": {
+        "delta_s": [
+          -41.738886,
+          51.439603,
+          -37.912324
+        ],
+        "median_pct": -8.87
+      },
+      "cpu": {
+        "delta_s": [
+          -237.340419,
+          462.232709,
+          -216.247435
+        ],
+        "median_pct": -1.43
+      }
+    }
+  },
+  "traces": {
+    "C16At": {
+      "markers": 16621,
+      "sync_lanes": 0,
+      "stage_transactions": 668,
+      "drain_us": 180,
+      "sqlite_tx_wait_us": {
+        "scheduler": [
+          2022,
+          35414,
+          265
+        ]
+      },
+      "ingest_guard_wait_us": {
+        "scheduler": [
+          668,
+          3724,
+          3705
+        ]
+      },
+      "failed_tx_acquisitions": 0
+    },
+    "C16GAt": {
+      "markers": 10791,
+      "sync_lanes": 4,
+      "stage_transactions": 47,
+      "drain_us": 13514,
+      "sqlite_tx_wait_us": {
+        "writer": [
+          47,
+          3018,
+          112
+        ]
+      },
+      "ingest_guard_wait_us": {
+        "writer": [
+          47,
+          1,
+          1
+        ]
+      },
+      "failed_tx_acquisitions": 0,
+      "groups": {
+        "1": 4,
+        "8": 5,
+        "5": 5,
+        "7": 2,
+        "3": 1,
+        "11": 4,
+        "14": 5,
+        "2": 3,
+        "13": 1,
+        "4": 4,
+        "9": 3,
+        "16": 1,
+        "6": 3,
+        "10": 1,
+        "0": 5
+      },
+      "coalesce_us": 251813
+    },
+    "B16At": {
+      "markers": 9764,
+      "sync_lanes": 0,
+      "stage_transactions": 377,
+      "drain_us": 672525,
+      "sqlite_tx_wait_us": {
+        "scheduler": [
+          1132,
+          23940,
+          1709
+        ]
+      },
+      "ingest_guard_wait_us": {
+        "scheduler": [
+          377,
+          601,
+          582
+        ]
+      },
+      "failed_tx_acquisitions": 0
+    },
+    "B16GAt": {
+      "markers": 6289,
+      "sync_lanes": 4,
+      "stage_transactions": 19,
+      "drain_us": 163614,
+      "sqlite_tx_wait_us": {
+        "writer": [
+          19,
+          1927,
+          973
+        ]
+      },
+      "ingest_guard_wait_us": {
+        "writer": [
+          19,
+          1,
+          1
+        ]
+      },
+      "failed_tx_acquisitions": 0,
+      "groups": {
+        "1": 1,
+        "11": 1,
+        "8": 3,
+        "14": 7,
+        "10": 1,
+        "9": 1,
+        "13": 2,
+        "3": 1,
+        "2": 1,
+        "4": 1
+      },
+      "coalesce_us": 41482
+    },
+    "C16Ft": {
+      "markers": 11835,
+      "sync_lanes": 0,
+      "stage_transactions": 306,
+      "drain_us": 158,
+      "sqlite_tx_wait_us": {
+        "scheduler": [
+          612,
+          23786,
+          185
+        ]
+      },
+      "ingest_guard_wait_us": {},
+      "failed_tx_acquisitions": 0
+    },
+    "C16Gt": {
+      "markers": 12810,
+      "sync_lanes": 4,
+      "stage_transactions": 266,
+      "drain_us": 124,
+      "sqlite_tx_wait_us": {
+        "writer": [
+          266,
+          13995,
+          718
+        ]
+      },
+      "ingest_guard_wait_us": {},
+      "failed_tx_acquisitions": 0,
+      "groups": {
+        "1": 235,
+        "2": 23,
+        "4": 1,
+        "3": 7
+      },
+      "coalesce_us": 3264832
+    },
+    "B16Ft": {
+      "markers": 7353,
+      "sync_lanes": 0,
+      "stage_transactions": 188,
+      "drain_us": 9203,
+      "sqlite_tx_wait_us": {
+        "scheduler": [
+          376,
+          11473,
+          307
+        ]
+      },
+      "ingest_guard_wait_us": {},
+      "failed_tx_acquisitions": 0
+    },
+    "B16Gt": {
+      "markers": 7206,
+      "sync_lanes": 4,
+      "stage_transactions": 110,
+      "drain_us": 4962,
+      "sqlite_tx_wait_us": {
+        "writer": [
+          110,
+          6519,
+          1337
+        ]
+      },
+      "ingest_guard_wait_us": {},
+      "failed_tx_acquisitions": 0,
+      "groups": {
+        "4": 7,
+        "1": 68,
+        "2": 21,
+        "5": 2,
+        "3": 11,
+        "7": 1
+      },
+      "coalesce_us": 1377993
+    }
+  }
+}
