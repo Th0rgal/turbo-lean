@@ -2957,6 +2957,69 @@ use super::*;
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// H-C3c-02, real leader: a record of another binary whose credentials the leader does not
+    /// hold (a forged token, or the right token naming another generation), naming the leader's
+    /// or an unrelated process's pid, never gets any process signalled: the start path neither
+    /// spawns nor purges, and the leader and the bystander live on. With the record's own
+    /// credentials the leader stops itself, and only then is it replaced and its namespace purged.
+    #[test]
+    fn test_mismatched_record_replaces_only_an_authenticated_leader() {
+        let exe = built_turbo_lean();
+        let stamp = binary_digest_stamp(&binary_blake3_digest(&exe).unwrap());
+        let home = daemon_lock_test_home("authrepl");
+        let ns = home.join("staging/zygote_daemon_cas_authrepl0000");
+        private_dir(&ns);
+        let (state, socket, marker) = (ns.join("zygote_daemon.json"), ns.join("daemon.sock"), ns.join("old-cas-marker"));
+        let (port, log) = (free_port(), home.join("leader.err"));
+        let mut leader = spawn_fixture_exe(|| managed_serve(&exe, &home, &ns, "tok-live", "gen-live", port, &log)).unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        remember_daemon_socket(&url, &state);
+        let identity = DaemonIdentity {
+            pid: leader.id(),
+            generation: "gen-live".into(),
+            store: canonical_record_path(&home).ok(),
+            exe_stamp: stamp,
+            build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        };
+        wait_for_mcp_transport_child(&url, "tok-live", &socket, Some(&identity), Some(&mut leader)).unwrap();
+        fs::write(&marker, b"old binary cache").unwrap();
+        let mut bystander = Command::new("sleep").arg("120").spawn().unwrap();
+        let mut stale = read_record(&state);
+        stale.exe_mtime_nsec += 1; // another binary's record
+        let (fake, spawns) = marker_exe(&home);
+        let paths = (fake, stamp.0, stamp.1, ns.clone(), state.clone());
+        let wait = std::time::Duration::from_secs(5);
+        // Only this record: the store-wide one still names the leader's genuine identity.
+        let env: std::collections::HashMap<String, String> = [("TURBO_LEAN_REQUIRE_UNIX_DAEMON".to_string(), "1".to_string())].into();
+        for (case, token, generation, pid) in [
+            ("forged token", "forged", "gen-live", leader.id()),
+            ("forged token, bystander pid", "forged", "gen-live", bystander.id()),
+            ("other generation", "tok-live", "gen-other", bystander.id()),
+        ] {
+            let forged = LocalZygoteDaemonInfo { auth_token: token.into(), generation: generation.into(), pid, ..stale.clone() };
+            fs::write(&state, serde_json::to_vec(&forged).unwrap()).unwrap();
+            // Unauthenticated: fail closed, or (once the leader restored its record) adopt it.
+            let hit = ensure_daemon_for_record(&home, &paths, &env, wait);
+            assert!(hit.is_none() || hit == Some((url.clone(), "tok-live".into())), "{case}: {hit:?}");
+            assert_eq!(spawn_count(&spawns), 0, "{case}");
+            assert!(leader.try_wait().unwrap().is_none(), "{case}: the leader was stopped");
+            assert!(bystander.try_wait().unwrap().is_none(), "{case}: the bystander was signalled");
+            assert!(marker.exists(), "{case}: the live namespace was purged");
+            wait_for_mcp_transport_child(&url, "tok-live", &socket, Some(&identity), Some(&mut leader)).unwrap();
+        }
+        // The record's own credentials: the leader stops itself, then a replacement starts in
+        // the purged namespace (the marker executable exits, so nothing is adopted).
+        fs::write(&state, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert_eq!(ensure_daemon_for_record(&home, &paths, &env, wait), None);
+        assert!(exit_within(&mut leader, 30).success(), "the authenticated leader stops itself");
+        assert_eq!(spawn_count(&spawns), 1);
+        assert!(!marker.exists() && !state.exists());
+        assert!(bystander.try_wait().unwrap().is_none());
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        let _ = fs::remove_dir_all(&home);
+    }
+
     /// H-C3c-02: without a leader, retirement still requires the exact generation the client
     /// observed: a successor's publication (before or during the attempt, under leadership) is
     /// never retired; an unchanged unled record is reclaimed with its socket, and the start path

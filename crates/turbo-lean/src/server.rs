@@ -861,10 +861,14 @@ pub fn serve_cas_http_with_auth(
     listener.set_nonblocking(true)?;
     let mut listener = Some(listener);
     let mut unix_listener = unix_listener;
+    // Set by an authenticated `/shutdown` naming this generation: admit nothing more and shut
+    // down as on idle expiry once in-flight requests finish.
+    let retire = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         // Admission and expiry have one owner and one lock. No accepted connection can
         // be waiting for this lock when we decide to close the listening socket.
         let mut state = activity.lock().unwrap();
+        let retiring = retire.load(std::sync::atomic::Ordering::Acquire);
         let accepted = unix_listener.as_ref().map(|l| l.accept().map(|(s, _)| LocalOrTcpStream::Unix(s)))
             .filter(|r| !matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock))
             .unwrap_or_else(|| {
@@ -877,7 +881,7 @@ pub fn serve_cas_http_with_auth(
         let mut stream = match accepted {
             Ok(stream) => stream,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if state.expired(std::time::Instant::now(), idle_timeout) {
+                if state.expired(std::time::Instant::now(), idle_timeout) || (retiring && state.active == 0) {
                     // Closing refuses any connections queued after accept returned WouldBlock.
                     // Withdraw every discovery file before committing to shutdown.
                     drop(listener.take());
@@ -923,7 +927,7 @@ pub fn serve_cas_http_with_auth(
                 let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(30)));
             }
         }
-        if !state.admit() {
+        if retiring || !state.admit() {
             drop(state);
             let _ = write_http_response(
                 &mut stream,
@@ -938,6 +942,7 @@ pub fn serve_cas_http_with_auth(
         let store_root_clone = store_root_buf.clone();
         let expected_token_clone = expected_token.clone();
         let health_identity_clone = health_identity.clone();
+        let retire_clone = retire.clone();
 
         std::thread::spawn(move || {
             // New request, new Lake-input memo window: a daemon must never answer from the input
@@ -1133,6 +1138,25 @@ pub fn serve_cas_http_with_auth(
                                     "daemon": health_identity_clone.as_ref().filter(|_| token_verified),
                                 }),
                             );
+                        }
+                    }
+                }
+                // Authenticated replacement (another binary or epoch takes this record over): only
+                // a holder of this daemon's token, on its private socket, naming its own
+                // generation, retires it; the reply proves who stopped (H-C3c-02/03).
+                ("POST", "/shutdown") if local_transport && token_verified => {
+                    let named = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("generation")?.as_str().map(str::to_owned));
+                    match health_identity_clone.as_ref().filter(|id| {
+                        named.is_some() && id.get("generation").and_then(|g| g.as_str()) == named.as_deref()
+                    }) {
+                        Some(identity) => {
+                            retire_clone.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = write_json_response(&mut stream, 200, &serde_json::json!({"ok": true, "daemon": identity}));
+                        }
+                        None => {
+                            let _ = write_json_response(&mut stream, 409, &serde_json::json!({"ok": false, "error": "not_this_generation"}));
                         }
                     }
                 }

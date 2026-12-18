@@ -1585,6 +1585,33 @@ impl DaemonLeaderLock {
     pub(crate) fn held(&self) -> bool {
         self.probe() == LeaderProbe::Held
     }
+
+    /// Serialize the startups and dead-record retirements of this record (blocking). It sits
+    /// beside the leader lock, named by the same canonical record identity, so it is private and
+    /// usable wherever the record lives (a non-private staging dir, the store's `staging/`
+    /// fallback) and survives namespace purges. Failure is an error, never an unlocked start.
+    pub(super) fn spawn_lock(&self) -> std::io::Result<crate::shm_cache::FlockGuard> {
+        let stem = self.leaf.strip_suffix(".leader.lock").ok_or(std::io::ErrorKind::InvalidInput)?;
+        let file = crate::db::open_store_lock_file(&self.store_root, &format!("{stem}.spawn.lock"), true)?;
+        while !Self::flock(&file, libc::LOCK_EX)? {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(crate::shm_cache::FlockGuard(file))
+    }
+
+    /// Wait up to `wait` for the leader to release the record; `false` while ownership is held
+    /// or cannot be established.
+    fn await_free(&self, wait: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.probe() {
+                LeaderProbe::Free => return true,
+                LeaderProbe::Unknown => return false,
+                LeaderProbe::Held if std::time::Instant::now() >= deadline => return false,
+                LeaderProbe::Held => std::thread::sleep(std::time::Duration::from_millis(25)),
+            }
+        }
+    }
 }
 
 /// The serving daemon's half of [`DaemonLeaderLock`], keyed on its record (or, without one, on
@@ -1668,6 +1695,7 @@ pub(crate) struct DaemonPublication {
     anchor: Option<PathBuf>,
     own: Option<PathBuf>,
     shared: Option<PathBuf>,
+    info: LocalZygoteDaemonInfo,
     bytes: Vec<u8>,
     checked: std::time::Instant,
 }
@@ -1708,6 +1736,7 @@ impl DaemonPublication {
         Ok(Self {
             identity: DaemonIdentity { pid, generation, store: home.clone(), exe_stamp, build_epoch: info.build_epoch.clone() },
             bytes: serde_json::to_vec(&info)?,
+            info,
             home,
             anchor: anchor.map(Path::to_path_buf),
             own,
@@ -1735,7 +1764,10 @@ impl DaemonPublication {
     }
 
     /// Restore this leader's own record (never the store-wide one other generations share)
-    /// once it stops naming this generation; checked at most once a second.
+    /// once it stops routing to this generation (gone, damaged, or naming another address, pid,
+    /// token or generation); checked at most once a second. A record that still routes here but
+    /// claims another binary or epoch is not masked: clients replace this leader through its
+    /// authenticated `/shutdown`.
     pub(crate) fn refresh(&mut self) {
         let (Some(home), Some(own)) = (self.home.as_deref(), self.own.as_deref()) else { return };
         if self.checked.elapsed() < std::time::Duration::from_secs(1) {
@@ -1743,7 +1775,13 @@ impl DaemonPublication {
         }
         self.checked = std::time::Instant::now();
         let anchor = self.anchor.as_deref();
-        if read_daemon_state_file_nofollow(anchor, own).ok().flatten().is_none_or(|c| c.as_bytes() != self.bytes) {
+        let routes_here = |c: String| {
+            serde_json::from_str::<LocalZygoteDaemonInfo>(&c).is_ok_and(|info| {
+                (&info.addr, info.pid, &info.auth_token, &info.generation)
+                    == (&self.info.addr, self.info.pid, &self.info.auth_token, &self.info.generation)
+            })
+        };
+        if !read_daemon_state_file_nofollow(anchor, own).ok().flatten().is_some_and(routes_here) {
             let _ = with_record_lock(home, || write_daemon_state_file_private(anchor, own, &self.bytes));
         }
     }
@@ -1819,15 +1857,49 @@ pub(super) fn retire_daemon_record(home: &Path, state_file: &Path, observed: Opt
 }
 
 /// Retire the generation behind `token` after positive evidence of its death: under the
-/// namespace spawn lock, and only while the record still names that token.
+/// record's spawn lock (none, none retired), and only while the record still names that token.
 pub(super) fn retire_dead_daemon_record(home: &Path, state_file: &Path, token: &str) -> bool {
-    let Some(dir) = state_file.parent() else { return false };
-    crate::shm_cache::with_shm_flock(&dir.join("zygote_daemon.lock"), false, || {
-        let Ok(Some(raw)) = read_daemon_state_file_nofollow(Some(home), state_file) else { return false };
-        serde_json::from_str::<LocalZygoteDaemonInfo>(&raw).is_ok_and(|info| info.auth_token == token)
-            && retire_daemon_record(home, state_file, Some(&raw), false).unwrap_or(false)
-    })
-    .unwrap_or(false)
+    let Ok(leader) = DaemonLeaderLock::for_record(home, state_file) else { return false };
+    let Ok(_spawn_lock) = leader.spawn_lock() else { return false };
+    let Ok(Some(raw)) = read_daemon_state_file_nofollow(Some(home), state_file) else { return false };
+    serde_json::from_str::<LocalZygoteDaemonInfo>(&raw).is_ok_and(|info| info.auth_token == token)
+        && retire_daemon_record(home, state_file, Some(&raw), false).unwrap_or(false)
+}
+
+/// Ask the live leader that `info` names (a record of another binary or epoch) to stop serving:
+/// over the record's private socket only, with the record's token and naming its generation, so
+/// only a daemon that owns those credentials stops, and it stops itself, withdrawing its records
+/// and releasing leadership. `true` only once that daemon confirms its pid, generation and
+/// store. Nothing is ever signalled on the record's word (H-C3c-02).
+fn request_leader_retirement(home: &Path, state_file: &Path, info: &LocalZygoteDaemonInfo) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let Some(socket) = state_file.parent().map(|d| d.join("daemon.sock")) else { return false };
+    if info.auth_token.is_empty()
+        || info.generation.is_empty()
+        || !fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
+    {
+        return false;
+    }
+    let url = format!("http://{}", info.addr);
+    remember_daemon_socket(&url, state_file);
+    let body = serde_json::json!({ "generation": info.generation }).to_string();
+    let Ok(reply) = http_request_with_timeout_and_token(
+        "POST",
+        &format!("{url}/shutdown"),
+        "application/json",
+        body.as_bytes(),
+        Some(2_000),
+        Some(&info.auth_token),
+        || {},
+    ) else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&reply)
+        .ok()
+        .and_then(|v| serde_json::from_value::<DaemonIdentity>(v.get("daemon")?.clone()).ok())
+        .is_some_and(|id| {
+            id.pid == info.pid && id.generation == info.generation && id.store == canonical_record_path(home).ok()
+        })
 }
 
 pub(crate) fn ensure_local_zygote_daemon_with_token(
@@ -1841,7 +1913,9 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
 }
 
 /// Discover, adopt or (only when no daemon leads the record) start the shared daemon of
-/// `paths` in store `home`. Discovery is read-only; a live or unknown leader is never replaced.
+/// `paths` in store `home`. Discovery is read-only; an unknown leader is never replaced, and a
+/// live one only when its record names another binary or epoch and it proves, with that
+/// record's credentials, that it owns the record by stopping itself.
 pub(super) fn ensure_daemon_for_record(
     home: &Path,
     paths: &DaemonPaths,
@@ -1863,25 +1937,39 @@ pub(super) fn ensure_daemon_for_record(
 
     // Startups of one record are serialized, and none happens without that lock: concurrent
     // unlocked startups would leave every losing client without the winner's record.
-    let lock_path = daemon_cache_dir.join("zygote_daemon.lock");
-    let Ok(Some(_spawn_lock)) = crate::shm_cache::acquire_flock(&lock_path, true, false) else { return None };
+    let Ok(_spawn_lock) = leader.spawn_lock() else { return None };
     {
         check_store_daemon_json_ok(home).ok()?;
         if let Some(hit) = read_record() {
             return Some(hit);
         }
+        let other_binary = |observed: Option<&str>| {
+            observed
+                .and_then(|c| serde_json::from_str::<LocalZygoteDaemonInfo>(c).ok())
+                .filter(|info| !record_matches_binary(info, exe_mtime_sec, exe_mtime_nsec))
+        };
+        let mut replaced = false;
         match leader.probe() {
-            // A live leader without a usable record is starting, publishing or restoring it:
-            // adopt it, never replace it, even a silent one.
-            LeaderProbe::Held => return await_leader_record(&leader, adopt_wait, read_record),
+            // A live leader of another binary or epoch is replaced only once it proves, with
+            // its record's credentials, that it owns the record, and then stops itself; one that
+            // cannot is left alone (fail closed). Any other live leader without a usable
+            // record is starting, publishing or restoring it: adopt it, never replace it.
+            LeaderProbe::Held => {
+                let observed = read_daemon_state_file_nofollow(Some(home), state_file).ok().flatten();
+                let Some(info) = other_binary(observed.as_deref()) else {
+                    return await_leader_record(&leader, adopt_wait, read_record);
+                };
+                if !request_leader_retirement(home, state_file, &info) || !leader.await_free(adopt_wait) {
+                    return None;
+                }
+                replaced = true;
+            }
             LeaderProbe::Unknown => return None,
             LeaderProbe::Free => {}
         }
         // Nobody leads: retire what a dead (or other-binary) generation left, under leadership.
         let observed = read_daemon_state_file_nofollow(Some(home), state_file).ok()?;
-        let other_binary = observed.as_deref()
-            .and_then(|c| serde_json::from_str::<LocalZygoteDaemonInfo>(c).ok())
-            .is_some_and(|info| !record_matches_binary(&info, exe_mtime_sec, exe_mtime_nsec));
+        let other_binary = replaced || other_binary(observed.as_deref()).is_some();
         if !retire_daemon_record(home, state_file, observed.as_deref(), other_binary).ok()? {
             return await_leader_record(&leader, adopt_wait, read_record);
         }
