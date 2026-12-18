@@ -2051,7 +2051,6 @@ fn drive_replay_pass<'a>(
         }
     };
     let deferred: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let workers_done = std::sync::atomic::AtomicBool::new(false);
     let completions = std::sync::atomic::AtomicU64::new(0);
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
     std::thread::scope(|s| {
@@ -2088,23 +2087,18 @@ fn drive_replay_pass<'a>(
             });
         }
         drop(done_tx);
-        // Stops the monitor when the workers are done, and also when the recorder panics.
-        struct SetOnDrop<'b>(&'b std::sync::atomic::AtomicBool);
-        impl Drop for SetOnDrop<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let _monitor_stop = SetOnDrop(&workers_done);
+        // The sole sender lives until the recorder drains or unwinds. Its drop interrupts
+        // the monitor's wait so short passes do not pay the remainder of a sampling interval.
+        let (_monitor_stop, stop_rx) = std::sync::mpsc::channel::<()>();
         // Observation (admission charges, calibration) always runs, in the parallel and the solo
         // pass alike; preemption and the stall stop are gated separately below.
         {
-            let (workers_done, set_err, completions) = (&workers_done, &set_err, &completions);
+            let (set_err, completions) = (&set_err, &completions);
             s.spawn(move || {
                 let mut detector = monitor.stall_window_s.map(super::stall::StallDetector::new);
                 let mut stopped = false;
                 let mut tick = 0u32;
-                while !workers_done.load(std::sync::atomic::Ordering::SeqCst) {
+                while matches!(stop_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                     let live = admission.live_children();
                     for &(id, pid) in &live {
                         if let Some(mb) = (monitor.sample_anon)(pid) {
@@ -2159,7 +2153,9 @@ fn drive_replay_pass<'a>(
                             admission.cancel_all();
                         }
                     }
-                    std::thread::sleep(monitor.tick);
+                    if !matches!(stop_rx.recv_timeout(monitor.tick), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                        break;
+                    }
                 }
             });
         }
@@ -5414,6 +5410,37 @@ mod memory_admission_tests {
             sample_every: 1,
             stall_window_s,
         })
+    }
+
+    #[test]
+    fn replay_pass_completion_wakes_sleeping_monitor() {
+        use std::time::{Duration, Instant};
+        let adm = MemoryAdmission::new(1_000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = std::sync::Mutex::new(rx);
+        // Release the worker only once the monitor has entered its first sampling cycle.
+        let pressure = || {
+            let _ = tx.send(Instant::now());
+            super::super::stall::Pressure::default()
+        };
+        let monitor = ReplayMonitor {
+            sample_anon: &|_| None,
+            sample_utime: &|_| None,
+            pressure: &pressure,
+            now_s: &|| 0,
+            tick: Duration::from_secs(3),
+            sample_every: 1,
+            stall_window_s: Some(120),
+        };
+        let sampled = std::sync::OnceLock::new();
+        let run = |_: usize, _: Option<AdmissionSlot<'_>>, _: &dyn Fn() -> bool| -> Result<()> {
+            let at = rx.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+            sampled.set(at).unwrap();
+            Ok(())
+        };
+        drive_replay_slices(&[0], 1, &adm, &|_| 10, &|| {}, &run, &monitor, &mut |_| Ok(())).unwrap();
+        let elapsed = sampled.get().unwrap().elapsed();
+        assert!(elapsed < Duration::from_secs(2), "waited for the monitor tick: {elapsed:?}");
     }
 
     /// Simulated replay of the EXP-C05 Stage 1 tail through the real driver: slice 0 grows to
