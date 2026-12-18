@@ -2133,7 +2133,7 @@ lean_exe paretoTests where
         assert!(build_module_dag(&cfg_b3a, &["«Tree.In»".into()]).is_ok() && build_module_dag(&cfg_b3a, &["«Tree.In»:olean".into()]).is_err());
         assert!(freshness::package_gitlink_touches_lean(Path::new("Tree.Ring"), &pkg_b4) && !freshness::package_gitlink_touches_lean(Path::new("«Tree"), &pkg_b4));
         let st_mods = crate::pr_verify::statement_source_modules_with_trust(&dir, &pkg_b4, None, false)?;
-        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, true, &HashSet::new(), true);
+        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, crate::pr_verify::Trust::Untrusted, &HashSet::new(), crate::pr_verify::StockTargets::WithDefaults);
         assert!(st_alone.is_empty() && lake_tgts.contains(&"«Foo.-Bar»".to_string()) && lake_tgts.contains(&"+«Foo.-Bar»:olean".to_string()), "{lake_tgts:?}");
         fs::remove_file(&lf)?;
         fs::write(dir.join("123.lean"), "def n := 1\n")?;
