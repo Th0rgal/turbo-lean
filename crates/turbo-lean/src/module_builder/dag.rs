@@ -3213,11 +3213,25 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
 /// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
 /// artifacts under the expanding package. A dependency checked out below the package directory
 /// (`.lake/packages/<dep>`) needs no `..` and passes this check.
+/// `lake_rel_path`'s containment refusal (a `\`, a `..`, an absolute or prefixed path): the one
+/// error class `target_src_dir` may record as `src_dir_refused` instead of propagating. A typed
+/// error keeps that discrimination off the message text.
+#[derive(Debug)]
+pub(super) struct LakePathRefusal {
+    field: String,
+    raw: String,
+}
+impl std::fmt::Display for LakePathRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Unsupported path `{}` for `{}`: must be relative and free of `..`: fail-closed static Lake config gate", self.raw, self.field)
+    }
+}
+impl std::error::Error for LakePathRefusal {}
 pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
     let p = PathBuf::from(raw);
     if raw.contains('\\') || p.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
-        anyhow::bail!("Unsupported path `{}` for `{}`: must be relative and free of `..`: fail-closed static Lake config gate", raw, field);
+        return Err(anyhow::Error::new(LakePathRefusal { field: field.to_string(), raw: raw.to_string() }));
     }
     // Empty and dot buildDir both mean the package root. Git needs a nonempty pathspec.
     if field == "buildDir" && (raw.is_empty() || p == Path::new(".")) {
@@ -3231,10 +3245,13 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
 /// A root `lean_lib`/`lean_exe` `srcDir` the gate refuses (riemann-hypothesis' `Challenge` and
 /// `cache` use `".."`) is recorded on that target instead: `finalize_package_config` still fails
 /// closed when it is a default target, and so does building any module it resolves. Dependencies
-/// (and non-root resolves of a root directory) keep failing closed at once.
+/// (and non-root resolves of a root directory) keep failing closed at once. Only the containment
+/// refusal (`LakePathRefusal`) is recordable: Lake loads such a lakefile and only the confined
+/// build refuses the directory. A parse or type error (`srcDir = 42`, a non-literal expression)
+/// is a lakefile Lake refuses to load at all, so it keeps failing the parse.
 pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<Option<PathBuf>> {
     match r {
-        Err(e) if is_root_pkg => {
+        Err(e) if is_root_pkg && e.is::<LakePathRefusal>() => {
             slot.get_or_insert(format!("{} in {}", format!("{e:#}").trim_end_matches(": fail-closed static Lake config gate"), loc()));
             Ok(None)
         }
@@ -3245,16 +3262,23 @@ pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_r
 /// `link_unsupported`, like every other tolerated Lake field, instead of erroring a parse Lake
 /// itself accepts. An empty stem (Lake builds from it verbatim) and a stem `lake_rel_path`
 /// refuses are recorded with `lib_name` left `None`, so the link side fails closed while the
-/// library's modules still resolve. The single-stem gate below keeps its pre-existing hard error.
-pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &str, loc: &dyn Fn() -> String) -> Result<()> {
-    if raw.is_empty() || lake_rel_path("libName", raw).is_err() {
+/// library's modules still resolve. The pre-existing single-stem gate (upstream #869's) keeps
+/// its hard error for the ROOT package through `unsupported_lake_field`, which records it on a
+/// dependency instead: one dependency's `libName` must not fail the whole workspace resolve.
+/// Both checks are side-effect-free. Probing `lake_rel_path` would run the static-gate call on
+/// its refusal arm, so a value this setter tolerates would register as a gate refusal.
+pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &str, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<()> {
+    let rel_refused = raw.contains('\\')
+        || Path::new(raw).components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
+    if raw.is_empty() || rel_refused {
         lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
         lib.lib_name = None;
         return Ok(());
     }
-    if raw == "." || raw.contains(['/', '\\', '\0']) {
-        let _ = c_abi::verify_static_lake_config(true, true, false, false);
-        anyhow::bail!("Unsupported `libName` `{raw}`: must be a single relative file-name stem: fail-closed static Lake config gate");
+    if raw == "." || raw.contains(['/', '\0']) {
+        unsupported_lake_field(&mut lib.unsupported, is_root_pkg, format!("Unsupported `libName` `{raw}`: must be a single relative file-name stem"))?;
+        lib.lib_name = None;
+        return Ok(());
     }
     lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
     lib.lib_name = Some(raw.to_string());
@@ -4052,7 +4076,7 @@ pub(super) fn parse_lakefile_toml_inner(
                         lake_precompile(key, &val_accum, &location)?;
                     }
                     "libName" => {
-                        set_checked_lib_name(lib, &parse_toml_string(&val_accum)?, val_accum.trim(), &location)?;
+                        set_checked_lib_name(lib, &parse_toml_string(&val_accum)?, val_accum.trim(), is_root_pkg, &location)?;
                     }
                     "leanOptions" => {
                         let tbl = parse_toml_lean_options_value(&val_accum, &[])?;
@@ -6400,7 +6424,7 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                             "platformIndependent" => lib.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
                             "precompileLibrary" => { lake_precompile(key, &val_accum, &location)?; }
                             "libName" => match plain_string_literal(val_accum.trim()) {
-                                Ok(raw) => set_checked_lib_name(lib, &raw, val_accum.trim(), &location)?,
+                                Ok(raw) => set_checked_lib_name(lib, &raw, val_accum.trim(), is_root_pkg, &location)?,
                                 // A non-literal expression was Passive + `link_unsupported`
                                 // before the setter existed; record it the same way.
                                 Err(_) => {
@@ -16224,8 +16248,9 @@ mod tests {
 
     /// `libName` shapes Lake accepts must not error the parse: a non-literal expression, an
     /// empty stem and a stem `lake_rel_path` refuses are each recorded as `link_unsupported`
-    /// with `lib_name` left unset, on dependencies and the root alike, while the pre-existing
-    /// single-stem gate keeps its hard error and a plain stem keeps working.
+    /// with `lib_name` left unset, on dependencies and the root alike. The pre-existing
+    /// single-stem gate keeps its hard error for the root, records on a dependency, and a
+    /// plain stem keeps working.
     #[test]
     fn custom_lib_name_records_instead_of_erroring() -> Result<()> {
         let dir = prescan_fixture()?;
@@ -16265,13 +16290,46 @@ mod tests {
             "{:?}",
             foo.link_unsupported
         );
-        // The single-stem gate predates this tolerance and stays a hard error.
+        // The single-stem gate predates this tolerance (upstream #869) and stays a hard error
+        // for the ROOT; a dependency records it through `unsupported_lake_field` instead, so
+        // one package's `libName` cannot fail the whole workspace resolve.
         fs::write(
             &lf,
-            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Sep where\n  libName := \"a/b\"\n",
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Sep where\n  libName := \"a/b\"\n\
+             lean_lib Dot where\n  libName := \".\"\n",
         )?;
-        let err = parse_lakefile_lean(&dir.0, &lf, false).unwrap_err().to_string();
+        let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
         assert!(err.contains("must be a single relative file-name stem"), "{err}");
+        let dep = parse_lakefile_lean(&dir.0, &lf, false)?;
+        for name in ["Sep", "Dot"] {
+            let lib = dep.libs.iter().find(|l| l.name == name).unwrap();
+            assert!(lib.lib_name.is_none(), "{name}");
+            let why = lib.unsupported.as_deref().unwrap_or_default();
+            assert!(why.contains("must be a single relative file-name stem"), "{name}: {why}");
+        }
+        Ok(())
+    }
+
+    /// `srcDir` values Lake refuses to LOAD (a TOML type error, a non-literal expression) fail
+    /// the parse; only the containment refusal records as `src_dir_refused`, since Lake loads
+    /// those lakefiles and only the confined build refuses the directory.
+    #[test]
+    fn src_dir_type_errors_fail_the_parse_and_containment_still_records() -> Result<()> {
+        let dir = prescan_fixture()?;
+        fs::write(dir.0.join("Foo.lean"), "def x : Nat := 1\n")?;
+        let toml = dir.0.join("lakefile.toml");
+        fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = 42\n")?;
+        assert!(parse_lakefile_toml(&dir.0, &toml, true).is_err(), "`srcDir = 42` must fail the root parse");
+        // Containment control: Lake loads this lakefile; the confined build is what refuses it.
+        fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = \"../x\"\n")?;
+        let pkg = parse_lakefile_toml(&dir.0, &toml, true)?;
+        let foo = pkg.libs.iter().find(|l| l.name == "Foo").unwrap();
+        assert!(foo.src_dir_refused && foo.src_dir.is_none());
+        let why = foo.unsupported.as_deref().unwrap_or_default();
+        assert!(why.contains("must be relative and free of `..`"), "{why}");
+        let lf = dir.0.join("lakefile.lean");
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage demo\nlean_lib Foo where\n  srcDir := myDir\n")?;
+        assert!(parse_lakefile_lean(&dir.0, &lf, true).is_err(), "a non-literal `srcDir` must fail the root parse");
         Ok(())
     }
 
