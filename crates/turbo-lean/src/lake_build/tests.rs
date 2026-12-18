@@ -1771,6 +1771,54 @@ mod check_ownership {
         Ok(())
     }
 
+    /// The root-side deferral end to end: a non-default root executable with a refused
+    /// `srcDir` and `needs` cannot be refreshed, so the recheck must not record the inputs
+    /// digest over it. This deferral is permanent by design - the config is one Lake accepts,
+    /// and editing it never moves the inputs digest (input names and bytes), so recording once
+    /// would skip a refresh no later edit re-runs. The plan-level read is
+    /// `root_refused_input_exes_enter_the_deferral_complement`; this covers the recheck arm.
+    #[test]
+    fn root_unsupported_input_exes_keep_the_inputs_digest_deferred() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = std::env::temp_dir().join(format!(
+            "turbo_lake_inputs_rootdefer_e2e_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(&proj)?;
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app\n@[default_target] lean_lib App\ninput_file hand where\n  path := \"data.txt\"\nlean_exe escTool where\n  srcDir := \"..\"\n  needs := #[hand]\n",
+        )?;
+        fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
+        fs::write(proj.join("EscTool.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(proj.join("data.txt"), "x\n")?;
+        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
+            && Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
+        let res = (|| -> Result<()> {
+            if !built {
+                return Ok(());
+            }
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            assert!(lake_inputs_changed_since_manifest(&proj), "no inputs digest is recorded yet");
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("App.lean"), false, true, false, false)?;
+            assert_eq!(crate::phase_timing::check_activity(), "hydrating traces");
+            assert!(
+                lake_inputs_changed_since_manifest(&proj),
+                "an unrefreshable input-bearing ROOT executable must keep the inputs digest deferred"
+            );
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
     /// #797: `--disallow-statement-changes` refuses a statement change against `HEAD` before any
     /// Lean or Lake run, and lets a proof-only edit through.
     #[test]
