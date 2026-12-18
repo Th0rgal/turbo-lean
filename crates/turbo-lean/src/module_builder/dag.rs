@@ -14673,6 +14673,58 @@ mod tests {
         Ok(TempDirGuard(dir))
     }
 
+    /// Every `RequirePhase::advance` arm, one row per transition, with the completeness set
+    /// `1 | 2 | 4 | 7 | 11 | 13 | 15` pinned. The machine keeps its numeric states; this table
+    /// is the per-transition record of what each token class does to each state.
+    #[test]
+    fn require_phase_transitions_are_pinned() {
+        let step = |st: u8, chunk: &str| -> Option<u8> {
+            let mut ph = RequirePhase::State(st);
+            ph.advance(chunk, 0, 0).then(|| match ph {
+                RequirePhase::State(s) => s,
+                RequirePhase::InWith(_) => u8::MAX,
+            })
+        };
+        // (start state, chunk, end state); `None` = the machine refuses the token.
+        for (st, chunk, want) in [
+            // `/` scope separator.
+            (1u8, "/", Some(3u8)), (11, "/", Some(14)), (13, "/", Some(14)), (15, "/", Some(14)),
+            (0, "/", None), (2, "/", None), (4, "/", None), (7, "/", None),
+            // `@` revision marker.
+            (1, "@", Some(5)), (2, "@", Some(5)), (4, "@", Some(5)), (11, "@", Some(12)),
+            (0, "@", None), (7, "@", None), (15, "@", None),
+            // String, guillemet and `v!"..."` literals.
+            (0, "\"pkg\"", Some(1)), (0, "«pkg»", Some(2)), (3, "\"scope\"", Some(4)), (3, "«scope»", Some(4)),
+            (5, "\"src\"", Some(7)), (6, "\"src\"", Some(7)), (9, "\"rev\"", Some(11)), (12, "\"sub\"", Some(13)),
+            (8, "\"path\"", Some(15)), (10, "\"dst\"", Some(15)), (14, "\"scope\"", Some(15)),
+            (9, "v!\"1.0\"", None), (12, "v!\"1.0\"", None), (14, "v!\"1.0\"", None),
+            (1, "\"x\"", None), (0, "(x)", None),
+            // Bare words.
+            (0, "pkg", Some(2)), (3, "scope", Some(4)), (5, "git", Some(6)), (5, "src", Some(7)),
+            (6, "src", Some(7)), (8, "git", Some(9)), (8, "copy", Some(10)), (8, "relpath", Some(15)),
+            (9, "rev", Some(11)), (10, "dst", Some(15)), (12, "sub", Some(13)), (14, "scope", Some(15)),
+            (1, "from", Some(8)), (2, "from", Some(8)), (4, "from", Some(8)), (7, "from", Some(8)),
+            (6, "where", None), (0, "where", None), (15, "where", None),
+            // Whole `require` tails walk to a complete state.
+            (0, "\"pkg\" from \"path\"", Some(15)),
+            (0, "«pkg» from git \"url\" @ \"rev\" / \"sub\"", Some(15)),
+            (3, "scope from copy \"dst\"", Some(15)),
+        ] {
+            assert_eq!(step(st, chunk), want, "state {st} on `{chunk}`");
+        }
+        // `with` hands the rest of the line to an expression scan from any complete state.
+        let mut ph = RequirePhase::State(1);
+        assert!(ph.advance("with", 0, 0) && matches!(ph, RequirePhase::InWith(_)) && !ph.is_complete());
+        // The completeness set, every state pinned.
+        for s in 0u8..=15 {
+            assert_eq!(
+                RequirePhase::State(s).is_complete(),
+                matches!(s, 1 | 2 | 4 | 7 | 11 | 13 | 15),
+                "{s}"
+            );
+        }
+    }
+
     /// An end-of-input error is attributed to its own opener, not to an earlier valid comment
     /// that a prefix cut would leave open, and it ends the derivation instead of blanking the
     /// opener and cascading bogus follow-ups.
