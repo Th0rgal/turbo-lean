@@ -22078,84 +22078,87 @@ end Fixture
         Ok(None)
     }
 
-    /// A process-private sibling of the stable template. Its `.private-*` suffix sits outside
-    /// the locked sweep's `{name}.build-*` prefix, so no lock holder deletes it MID-USE: its
-    /// owner holds a shared flock on [`PRIVATE_OWNER_LOCK`] inside it for the process's
-    /// lifetime, and the sweep removes only what an exclusive try-take proves unowned. It is
-    /// reclaimed once its owner is gone (that sweep arm) or with the target directory
-    /// (`cargo clean`).
-    fn private_prefetch_template_dir(stable: &Path) -> PathBuf {
-        stable.with_extension(format!(
-            "private-{}-{}",
+    /// A fresh `.private-*` sibling NAME beside the stable template: pid + a per-process
+    /// counter + a random nonce. Pids and counters both COLLIDE across pid namespaces sharing
+    /// one target directory (every bwrap `--unshare-pid` sandbox can get the same small pid
+    /// and the same counter sequence), so the nonce is what keeps one process off another's
+    /// live dir, and the claim is `create_dir` - never `create_dir_all`, never a pre-remove -
+    /// so even a full collision surfaces as `EEXIST` instead of deleting a dir nobody proved
+    /// unowned.
+    fn private_sibling_name(stable_name: &str) -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        format!(
+            "{stable_name}.private-{}-{}-{nonce:016x}",
             std::process::id(),
             crate::pack::next_tmp_id()
-        ))
-    }
-
-    /// The ownership lock inside every `.private-*` dir: held SHARED by the creating process
-    /// for its lifetime from before anything is built there.
-    const PRIVATE_OWNER_LOCK: &str = ".owner-lock";
-
-    /// Whether the `.private-*` sibling at `p` (file name `name`) is UNOWNED: a non-blocking
-    /// EXCLUSIVE take of its owner lock succeeding proves no owner holds it - across pid
-    /// namespaces and shared target directories (containers on one volume, a bwrap
-    /// `--unshare-pid` runner, an NFS target dir) by flock's own semantics, where a pid
-    /// liveness probe reads a foreign-namespace owner as dead. A held lock, an unsupported
-    /// flock (`Ok(None)`: no locked sweep runs on such a filesystem anyway) and any open
-    /// error all KEEP the entry. Meaningful only under the template lock, like the
-    /// `.build-*` sweep beside it.
-    fn private_dir_is_unowned(p: &Path, name: &str, private_prefix: &str) -> bool {
-        if !name.starts_with(private_prefix) {
-            return false;
-        }
-        matches!(
-            crate::shm_cache::acquire_flock(&p.join(PRIVATE_OWNER_LOCK), true, true),
-            Ok(Some(_))
         )
     }
 
-    /// Builds into the process-private `.private-*` directory at `private`, first OWNING it:
-    /// a shared flock on [`PRIVATE_OWNER_LOCK`] inside it, held until process exit (the guard
-    /// is forgotten; one private build per process, through the template `OnceLock`), is what
-    /// the locked sweep's exclusive try-take tests. The lock is taken before anything is
-    /// built and the lock file is re-checked on disk after the take, so a sweep that raced
-    /// the creation (unlinking the inode the take landed on) is retried instead of leaving a
-    /// live build sweepable.
-    fn build_private_prefetch_template_at(private: PathBuf) -> PrefetchTemplate {
-        let mut owned = false;
-        for _ in 0..3 {
-            let _ = fs::remove_dir_all(&private);
-            if let Err(e) = fs::create_dir_all(&private) {
-                return PrefetchTemplate::Failed(format!("private template dir {}: {e}", private.display()));
-            }
-            let lock_path = private.join(PRIVATE_OWNER_LOCK);
-            match crate::shm_cache::acquire_flock(&lock_path, false, false) {
-                Ok(Some(guard)) => {
-                    if fs::metadata(&lock_path).is_ok() {
-                        std::mem::forget(guard);
-                        owned = true;
-                        break;
-                    }
-                }
-                // No flock on this filesystem: the locked sweep's try-take answers the same,
-                // so it keeps everything here and ownership is moot.
-                Ok(None) => {
-                    owned = true;
+    /// A fresh process-private sibling path of the stable template. Its `.private-*` suffix
+    /// sits outside the locked sweep's `{name}.build-*` prefix, so no lock holder deletes it
+    /// MID-USE: its owner holds a shared flock on [`PRIVATE_OWNER_LOCK`] inside it for the
+    /// process's lifetime, and the sweep removes only what an exclusive try-take proves
+    /// unowned. It is reclaimed once its owner is gone (that sweep arm) or with the target
+    /// directory (`cargo clean`).
+    fn private_prefetch_template_dir(stable: &Path) -> PathBuf {
+        let name = stable.file_name().and_then(|n| n.to_str()).unwrap_or("import_prefetch_template");
+        stable
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(private_sibling_name(name))
+    }
+
+    /// The ownership lock inside every `.private-*` dir: held SHARED by the creating process
+    /// for its lifetime from before anything is built there; the locked sweep's exclusive
+    /// try-take is what tests it.
+    const PRIVATE_OWNER_LOCK: &str = ".owner-lock";
+
+    /// Builds into a fresh process-private `.private-*` directory under `base`, first OWNING
+    /// it: the name is claimed with `create_dir` (a collision is a fresh-name retry, never a
+    /// removal), and a shared flock on [`PRIVATE_OWNER_LOCK`] inside it is held until process
+    /// exit (the guard is forgotten; one private build per process, through the template
+    /// `OnceLock`, so one fd). There is no creation race with the locked sweep to guard
+    /// against here: an in-parent private build runs only from the template lock's `Ok(None)`
+    /// arm, a domain where flock never works so no locked sweep runs at all, and the publish
+    /// park claims its dir under the very lock the sweep needs. (Two independent reviews
+    /// converged on that trace; a heterogeneous-flock mount pair would break the stable
+    /// template lock itself, which this whole file presumes uniform.)
+    fn build_private_prefetch_template_in(base: &Path, stable_name: &str) -> PrefetchTemplate {
+        let mut private = None;
+        for _ in 0..16 {
+            let candidate = base.join(private_sibling_name(stable_name));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    private = Some(candidate);
                     break;
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return PrefetchTemplate::Failed(format!(
-                        "private template owner lock {}: {e}",
-                        lock_path.display()
+                        "private template dir {}: {e}",
+                        candidate.display()
                     ));
                 }
             }
         }
-        if !owned {
+        let Some(private) = private else {
             return PrefetchTemplate::Failed(format!(
-                "private template dir {}: lost three creation races to the locked sweep",
-                private.display()
+                "private template dir under {}: sixteen fresh names already existed",
+                base.display()
             ));
+        };
+        match crate::shm_cache::acquire_flock(&private.join(PRIVATE_OWNER_LOCK), false, false) {
+            Ok(Some(guard)) => std::mem::forget(guard),
+            // No flock on this filesystem: the sweeper's try-take answers the same, so it
+            // keeps everything here and ownership is moot.
+            Ok(None) => {}
+            Err(e) => {
+                return PrefetchTemplate::Failed(format!(
+                    "private template owner lock {}: {e}",
+                    private.join(PRIVATE_OWNER_LOCK).display()
+                ));
+            }
         }
         match build_prefetch_template_into(&private) {
             Ok(None) => PrefetchTemplate::Built(private),
@@ -22170,11 +22173,18 @@ end Fixture
         }
     }
 
-    /// [`build_private_prefetch_template_at`] in the stable template's own parent: the
-    /// flock-no-op arm and the publish park land here, where the unowned-dir sweep arm or
-    /// `cargo clean` reclaims them.
+    /// [`build_private_prefetch_template_in`] in the stable template's own parent: the
+    /// flock-no-op arm lands here, where the unowned-dir sweep arm or `cargo clean` reclaims
+    /// it.
     fn build_private_prefetch_template(stable: &Path) -> PrefetchTemplate {
-        build_private_prefetch_template_at(private_prefetch_template_dir(stable))
+        let name = stable.file_name().and_then(|n| n.to_str()).unwrap_or("import_prefetch_template");
+        match stable.parent() {
+            Some(parent) => build_private_prefetch_template_in(parent, name),
+            None => PrefetchTemplate::Failed(format!(
+                "private template dir beside {}: no parent directory",
+                stable.display()
+            )),
+        }
     }
 
     fn build_import_prefetch_template() -> PrefetchTemplate {
@@ -22201,20 +22211,15 @@ end Fixture
             Ok(Some(g)) => g,
             Ok(None) => return build_private_prefetch_template(&stable),
             Err(e) => {
-                // The base built in the system temp dir for this arm too; keep that location.
                 // The lock open failed INSIDE the stable parent (an unwritable target dir,
-                // say), so a `.private-*` sibling there would fail the same way; the private
-                // build in the temp dir keeps the run going, the cause stays visible, and the
-                // OS temp reaper owns the cleanup (`cargo clean` cannot see it there). The
-                // flock-no-op arm above keeps the in-parent sibling: that parent is writable,
-                // its flock just does nothing.
+                // say), so a `.private-*` sibling there would fail the same way: the private
+                // build goes to the system temp dir, which keeps the run going with the cause
+                // visible, and the OS temp reaper owns the cleanup (`cargo clean` cannot see
+                // it there). The flock-no-op arm above keeps the in-parent sibling: that
+                // parent is writable, its flock just does nothing.
                 eprintln!("prefetch template lock {}: {e:#}; building process-private in the system temp dir", lock_path.display());
                 let name = stable.file_name().and_then(|n| n.to_str()).unwrap_or("import_prefetch_template");
-                return build_private_prefetch_template_at(std::env::temp_dir().join(format!(
-                    "{name}.private-{}-{}",
-                    std::process::id(),
-                    crate::pack::next_tmp_id()
-                )));
+                return build_private_prefetch_template_in(&std::env::temp_dir(), name);
             }
         };
         let _held = lock_guard;
@@ -22227,12 +22232,23 @@ end Fixture
                 let private_prefix = format!("{name}.private-");
                 for p in rd.flatten().map(|e| e.path()) {
                     let Some(n) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                    // `.build-*` siblings are unowned outright under the lock; a `.private-*`
-                    // sibling is unowned once its owner's lifetime flock is gone (otherwise a
-                    // one-process-per-test runner piles up one built Lake project per test
-                    // process wherever private builds happen).
-                    if n.starts_with(&build_prefix) || private_dir_is_unowned(&p, n, &private_prefix) {
+                    if n.starts_with(&build_prefix) {
+                        // `.build-*` siblings are unowned outright under the lock.
                         let _ = fs::remove_dir_all(&p);
+                    } else if n.starts_with(&private_prefix) {
+                        // A `.private-*` sibling is owned by its creator's lifetime shared
+                        // flock (otherwise a one-process-per-test runner piles up one built
+                        // Lake project per process): removal only under a non-blocking
+                        // EXCLUSIVE take HELD ACROSS the delete, so the unowned proof cannot
+                        // go stale between the test and the removal, and a creator blocked
+                        // on this very take would land its lock on an unlinked inode rather
+                        // than adopt a half-removed dir. Namespace- and host-independent by
+                        // flock's own semantics, where a pid probe reads a foreign-namespace
+                        // owner as dead. An unsupported flock (`Ok(None)`) and every error
+                        // KEEP the entry.
+                        if let Ok(Some(_own)) = crate::shm_cache::acquire_flock(&p.join(PRIVATE_OWNER_LOCK), true, true) {
+                            let _ = fs::remove_dir_all(&p);
+                        }
                     }
                 }
             }
@@ -22256,17 +22272,26 @@ end Fixture
                     // The stale dir would not clear (a foreign-owned entry, say), so the
                     // rename keeps failing. Never hand out a `.build-<pid>` path: it outlives
                     // this lock, and the next process's locked sweep would delete it mid-use.
-                    // Park the finished build under a `.private-*` sibling outside the sweep's
-                    // `.build-*` prefix (one rename inside one directory, so no cross-device
-                    // move can bite); the dead-pid arm reclaims it later.
-                    let private = private_prefetch_template_dir(&stable);
-                    let _ = fs::remove_dir_all(&private);
-                    match fs::rename(&dir, &private) {
-                        Ok(()) => {
-                            // Own the parked dir like any private build, so the unowned-dir
-                            // sweep arm cannot reclaim it while this process copies from it.
-                            // No creation race here: parking happens under the very template
-                            // lock the sweep needs.
+                    // Park the finished build under a FRESH `.private-*` sibling outside the
+                    // sweep's `.build-*` prefix (one rename inside one directory, so no
+                    // cross-device move can bite; a fresh nonce name, never a cleared one, so
+                    // no live dir is removed), and own it like any private build: its owner
+                    // lock keeps it alive until this process exits, and the unowned-dir sweep
+                    // arm reclaims it after. No race with a sweeper: parking happens under
+                    // the very template lock the sweep needs.
+                    let mut parked = Err(std::io::Error::new(std::io::ErrorKind::Other, "unreachable: no rename attempted"));
+                    for _ in 0..2 {
+                        let candidate = private_prefetch_template_dir(&stable);
+                        match fs::rename(&dir, &candidate) {
+                            Ok(()) => {
+                                parked = Ok(candidate);
+                                break;
+                            }
+                            Err(e) => parked = Err(e),
+                        }
+                    }
+                    match parked {
+                        Ok(private) => {
                             match crate::shm_cache::acquire_flock(&private.join(PRIVATE_OWNER_LOCK), false, true) {
                                 Ok(Some(guard)) => {
                                     std::mem::forget(guard);
@@ -22282,8 +22307,8 @@ end Fixture
                         Err(e) => {
                             let _ = fs::remove_dir_all(&dir);
                             PrefetchTemplate::Failed(format!(
-                                "template park {}: {e}",
-                                private.display()
+                                "template park beside {}: {e}",
+                                stable.display()
                             ))
                         }
                     }
