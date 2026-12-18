@@ -10736,7 +10736,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
         fs::rename(&worker, &real).unwrap();
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}.alloc' ]; then echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2; exit 134; fi\nexec '{real}' \"$@\"\n",
             log = log.display(),
             marker = kill_closure_marker.display(),
             real = real.display()
@@ -11143,13 +11143,17 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "a two-module slice is one closure child"
         );
 
-        // 2b) An unsound member fails the slice child; every member is then replayed alone, in
-        //     order, and the first that fails is named in the error, with the kernel's own reason.
+        // 2b) An unsound member fails the slice child with the kernel's own reason. A rejection
+        //     is never retried (`recovery::classify`): no member is replayed alone, since a
+        //     closure-level rejection must not be bypassed by replaying members apart. The error
+        //     lists the slice's modules.
         let err = replay(&["Rc.Base", "Rc.Bad"])
             .expect_err("an ill-typed member must fail the replay closed");
         let err = format!("{err:#}");
         for needle in [
-            "independent kernel re-check of `Rc.Bad`",
+            "[`Rc.Base`, `Rc.Bad`]",
+            "Correctness",
+            "not retried",
             "while replaying declaration 'bad'",
             "(kernel) declaration type mismatch",
         ] {
@@ -11157,20 +11161,32 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
         assert_eq!(
             take_argv(),
-            [
-                "--kernel-replay-closure Rc.Base Rc.Bad",
-                "--kernel-replay-module Rc.Base",
-                "--kernel-replay-module Rc.Bad",
-            ],
-            "a failed slice falls back to one child per member"
+            ["--kernel-replay-closure Rc.Base Rc.Bad"],
+            "a rejected slice is not retried member by member"
         );
 
-        // 2c) A slice child that dies (an OOM kill) while every member replays soundly alone is a
-        //     recovered failure: the replay passes and the kill is withdrawn from the ledger.
+        // 2c-i) A slice child killed by SIGKILL with no attributable OOM evidence (no
+        //       `oom_kill` rise; no owned cancellation) is unexplained: the replay fails, not
+        //       retried, and the kill stays in the failed-child ledger.
         crate::shm_cache::reset_recorded_child_exit_status();
         fs::write(&kill_marker, "").unwrap();
-        replay(&["Rc.Base", "Rc.Good"])
-            .expect("members that replay alone recover a killed slice child");
+        let err = format!("{:#}", replay(&["Rc.Base", "Rc.Good"]).expect_err("an unexplained kill is not recovered"));
+        assert!(err.contains("Unexplained") && err.contains("not retried"), "{err}");
+        assert_eq!(take_argv(), ["--kernel-replay-closure Rc.Base Rc.Good"], "no retry");
+        assert_eq!(
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
+            Some(libc::SIGKILL),
+            "the unexplained SIGKILL stays in the failed-child ledger"
+        );
+        fs::remove_file(&kill_marker).unwrap();
+
+        // 2c-ii) A slice child failing an allocation (its own evidence, no rejection marker) while
+        //        every member replays soundly alone is a recovered resource failure: the replay
+        //        passes and the failed status is withdrawn from the ledger.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let alloc_marker = kill_marker.with_extension("alloc");
+        fs::write(&alloc_marker, "").unwrap();
+        replay(&["Rc.Base", "Rc.Good"]).expect("members that replay alone recover an allocation failure");
         assert_eq!(
             take_argv(),
             [
@@ -11178,18 +11194,18 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 "--kernel-replay-module Rc.Base",
                 "--kernel-replay-module Rc.Good",
             ],
-            "a killed slice child falls back to one child per member"
+            "an allocation failure falls back to one child per member"
         );
         assert_ne!(
-            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
-            Some(libc::SIGKILL),
-            "the recovered slice child's SIGKILL must not stay in the failed-child ledger"
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.code()),
+            Some(134),
+            "the recovered allocation failure must not stay in the failed-child ledger"
         );
+        fs::remove_file(&alloc_marker).unwrap();
 
         // 3) `kernel_replay_modules_with_zygote` records authority per replayed slice, sequential
         //    or parallel: when one slice fails, the slices that replayed keep their rows (so an
         //    interrupted first replay resumes from them) and the failed module gets none.
-        fs::remove_file(&kill_marker).unwrap();
         let keys = ["TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE", "TURBO_LEAN_REPLAY_JOBS"];
         let _restore_env: Vec<_> = keys.iter().map(|k| EnvVarGuard::capture(k)).collect();
         std::env::set_var(keys[0], "1");

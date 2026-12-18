@@ -5,6 +5,7 @@ mod digest_index;
 mod daemon;
 mod dispatch;
 mod sandbox;
+mod recovery;
 mod spine;
 mod stall;
 mod worker;

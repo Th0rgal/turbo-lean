@@ -2576,6 +2576,8 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 base_timeout.max(std::time::Duration::from_secs(600))
             }
         };
+        // OOM-kill evidence: the ancestors' `oom_kill` counters at spawn and at reap.
+        let oom_at_spawn = super::stall::ancestor_pressure().oom_kills;
         let out = run_child(&mut cmd, timeout, slot).map_err(|e| {
             if e.is::<ReplayPreempted>() {
                 return e;
@@ -2588,6 +2590,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 "Failed to execute independent kernel replay",
             )
         })?;
+        let oom_at_reap = super::stall::ancestor_pressure().oom_kills;
         if out.status.success() {
             return check_replay_diagnostics(&out, slice);
         }
@@ -2604,6 +2607,37 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 )
             );
         }
+        // Replaying each member alone is a retry: only a resource failure on positive evidence
+        // may take it (`recovery::classify`). A rejection (also one mixed with an allocation
+        // marker), a timeout or an unexplained kill fails the slice as the closure child
+        // reported it. A closure-level rejection (for example a collision between members)
+        // must never be bypassed by replaying the members apart.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let class = super::recovery::classify(
+            super::recovery::ChildEnd::of(&out.status),
+            slot.is_some_and(|s| s.cancel_token().delivered()),
+            super::recovery::OomEvidence::from_counters(oom_at_spawn, oom_at_reap),
+            true,
+            &stderr,
+        );
+        if class != Some(super::recovery::FailureClass::Resource) {
+            anyhow::bail!(
+                "[TurboLean.KernelReplay] independent kernel replay of {} module(s) [{}] failed ({}, exit={}); not retried:\n{}{}",
+                slice.len(),
+                slice.iter().take(8).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")
+                    + if slice.len() > 8 { ", …" } else { "" },
+                class.map_or("failure".to_string(), |c| format!("{c:?}")),
+                out.status,
+                stderr.trim(),
+                ReplayWorkerBudget::memory_kill_note(&out.status, &stderr, per_worker_rlimit_mb)
+            );
+        }
+        eprintln!(
+            "[turbo-lean] kernel replay closure of {} module(s) from `{}` failed for resources (exit={}); replaying each module alone",
+            slice.len(),
+            slice[0],
+            out.status
+        );
         for m in slice {
             let (mut single_cmd, single_timeout) = kernel_reader_command(
                 store_root,
@@ -5328,6 +5362,9 @@ mod memory_admission_tests {
         events: std::sync::atomic::AtomicU64,
         /// `(events rise per sample, PSI full avg10)`; `None`: no pressure telemetry.
         pressure: Option<(u64, f64)>,
+        /// Children's user ticks per *virtual* second (derived from the virtual clock, so
+        /// progress does not depend on thread scheduling); `None`: read `utime`.
+        utime_per_virtual_s: Option<u64>,
     }
 
     impl FakeTelemetry {
@@ -5338,17 +5375,22 @@ mod memory_admission_tests {
                 clock: Default::default(),
                 events: Default::default(),
                 pressure,
+                utime_per_virtual_s: None,
             }
         }
     }
 
     fn with_monitor<R>(t: &FakeTelemetry, stall_window_s: Option<u64>, f: impl FnOnce(&ReplayMonitor<'_>) -> R) -> R {
         let sample_anon = |pid: i32| t.rss.lock().unwrap().get(&pid).copied();
-        let sample_utime = |pid: i32| t.utime.lock().unwrap().get(&pid).copied();
+        let sample_utime = |pid: i32| match t.utime_per_virtual_s {
+            Some(rate) => Some(t.clock.load(std::sync::atomic::Ordering::SeqCst) * rate),
+            None => t.utime.lock().unwrap().get(&pid).copied(),
+        };
         let pressure = || match t.pressure {
             Some((rise, psi)) => super::super::stall::Pressure {
                 high_events: Some(t.events.fetch_add(rise, std::sync::atomic::Ordering::SeqCst) + rise),
                 psi_full_avg10: Some(psi),
+                oom_kills: Some(0),
             },
             None => super::super::stall::Pressure::default(),
         };
@@ -5538,14 +5580,16 @@ mod memory_admission_tests {
     /// - no pressure telemetry at all (undiagnosable).
     #[test]
     fn stall_stop_leaves_slow_healthy_work_alone() {
-        for (pressure, user_ticks_per_ms) in [(Some((0, 0.0)), 0u64), (Some((7, 60.0)), 500), (None, 0)] {
+        // (pressure, user ticks per virtual second): 50/s is half a CPU, above the 10% floor.
+        for (pressure, user_rate) in [(Some((0, 0.0)), None), (Some((7, 60.0)), Some(50u64)), (None, None)] {
             let adm = MemoryAdmission::new(17_359);
-            let t = FakeTelemetry::new(pressure);
+            let mut t = FakeTelemetry::new(pressure);
+            t.utime_per_virtual_s = user_rate;
+            let t = t;
             let run = |_idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
                 let slot = slot.unwrap();
                 slot.set_pid(Some(1));
-                for k in 0..600u64 {
-                    t.utime.lock().unwrap().insert(1, k * user_ticks_per_ms);
+                for _ in 0..600u64 {
                     anyhow::ensure!(!slot.cancel_token().requested(), "cancelled healthy work");
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }

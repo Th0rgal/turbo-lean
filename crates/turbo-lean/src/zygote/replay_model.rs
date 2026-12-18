@@ -198,52 +198,10 @@ pub(crate) fn stall_victim(children: &[ChildView]) -> Option<u64> {
 // Recovery: failure classes and the bounded retry ladder
 // ----------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ChildEnd {
-    Exited(i32),
-    Signaled(i32),
-    TimedOut,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum FailureClass {
-    /// Memory: retried down the ladder.
-    Resource,
-    /// The kernel or validator rejected a module: never retried.
-    Correctness,
-    /// The replay timeout: not retried.
-    Timeout,
-    /// A kill or crash nobody can attribute to memory: not retried.
-    Unexplained,
-}
-
-const RESOURCE_MARKERS: &[&str] = &["std::bad_alloc", "out of memory", "Cannot allocate memory", "memory exhausted"];
-
-/// Classify one child's end; `None` is success.
-///
-/// - Cancelled by recovery: resource.
-/// - Normal exit 0 with clean diagnostics: success. Exit 0 with failing diagnostics: correctness.
-/// - Non-zero exit: resource only with an allocation-failure marker, else correctness.
-/// - `SIGKILL`: resource when `memory.events` shows an OOM kill, or when that telemetry is missing
-///   (bounded by the ladder). A `SIGKILL` the telemetry says was not an OOM kill is unexplained.
-/// - Other signals: unexplained. Timeout: timeout.
-pub(crate) fn classify(end: ChildEnd, cancelled_by_recovery: bool, oom_kill_seen: Option<bool>, diagnostics_ok: bool, stderr: &str) -> Option<FailureClass> {
-    if cancelled_by_recovery {
-        return Some(FailureClass::Resource);
-    }
-    match end {
-        ChildEnd::Exited(0) if diagnostics_ok => None,
-        ChildEnd::Exited(0) => Some(FailureClass::Correctness),
-        ChildEnd::Exited(_) if RESOURCE_MARKERS.iter().any(|m| stderr.contains(m)) => Some(FailureClass::Resource),
-        ChildEnd::Exited(_) => Some(FailureClass::Correctness),
-        ChildEnd::Signaled(9) => match oom_kill_seen {
-            Some(true) | None => Some(FailureClass::Resource),
-            Some(false) => Some(FailureClass::Unexplained),
-        },
-        ChildEnd::Signaled(_) => Some(FailureClass::Unexplained),
-        ChildEnd::TimedOut => Some(FailureClass::Timeout),
-    }
-}
+/// The production classifier (`zygote/recovery.rs`): a cancellation request never overrides a
+/// child's actual end; `SIGKILL` is explained only by a delivered owned cancellation or
+/// attributable OOM evidence; a rejection mixed with an allocation marker is never retried.
+pub(crate) use super::recovery::{classify, ChildEnd, FailureClass, OomEvidence};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Rung {
@@ -490,7 +448,14 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                 continue;
             };
             let c = running.remove(i);
-            let class = classify(end, c.cancelled, if cfg.events { Some(c.oom) } else { None }, true, "");
+            // The simulated recovery kill is always delivered by the owner; the kernel model's OOM
+            // kill is attributable only when `memory.events` is available.
+            let oom = match (c.oom, cfg.events) {
+                (true, true) => OomEvidence::Attributable,
+                (false, true) => OomEvidence::NotSeen,
+                (_, false) => OomEvidence::Unknown,
+            };
+            let class = classify(end, c.cancelled, oom, true, "");
             events.push((t, Event::Reap { child: c.id, class }));
             events.push((t, Event::Release { child: c.id }));
             let ladder = &mut ladders[c.slice];
@@ -822,20 +787,42 @@ mod tests {
         assert_eq!(stall_victim(&[]), None);
     }
 
+    /// The model uses the production classifier. The HOLD case: an `exit 1` with "kernel
+    /// exception", after a requested (even delivered) cancellation, is `Correctness`, never
+    /// `Resource`. The full race table is in `recovery::tests::race_table`.
     #[test]
-    fn only_resource_failures_are_retryable() {
+    fn model_classifies_with_the_production_rules() {
         use ChildEnd::*;
         use FailureClass::*;
-        assert_eq!(classify(Exited(0), false, Some(false), true, ""), None);
-        assert_eq!(classify(Exited(0), false, Some(false), false, ""), Some(Correctness));
-        assert_eq!(classify(Exited(1), false, Some(false), true, "kernel exception: (kernel) declaration type mismatch"), Some(Correctness));
-        assert_eq!(classify(Exited(1), false, Some(false), true, "INTERNAL PANIC: std::bad_alloc"), Some(Resource));
-        assert_eq!(classify(Signaled(9), false, Some(true), true, ""), Some(Resource), "an OOM kill");
-        assert_eq!(classify(Signaled(9), false, None, true, ""), Some(Resource), "no memory.events: bounded by the ladder");
-        assert_eq!(classify(Signaled(9), false, Some(false), true, ""), Some(Unexplained));
-        assert_eq!(classify(Signaled(11), false, Some(false), true, ""), Some(Unexplained));
-        assert_eq!(classify(TimedOut, false, Some(false), true, ""), Some(Timeout));
-        assert_eq!(classify(Exited(1), true, Some(false), true, "kernel exception"), Some(Resource), "cancelled by recovery");
+        use OomEvidence::*;
+        assert_eq!(classify(Exited(1), true, NotSeen, true, "kernel exception"), Some(Correctness));
+        assert_eq!(classify(Exited(1), false, NotSeen, true, "(kernel) mismatch\nstd::bad_alloc"), Some(Correctness), "mixed: never retried");
+        assert_eq!(classify(Signaled(9), false, Unknown, true, ""), Some(Unexplained), "missing events explain nothing");
+        assert_eq!(classify(Signaled(9), true, Unknown, true, ""), Some(Resource), "confirmed owned cancellation");
+        assert_eq!(classify(Signaled(9), false, Attributable, true, ""), Some(Resource), "attributable OOM kill");
+        assert_eq!(classify(TimedOut, true, Attributable, true, ""), Some(Timeout));
+    }
+
+    /// In the simulator, a kernel OOM kill without `memory.events` is unexplained: the run stops,
+    /// with no retry; with the counter it is attributable and retried alone.
+    #[test]
+    fn model_retries_an_oom_kill_only_with_attributable_evidence() {
+        let slices = vec![
+            SliceSpec { modules: mods("A", 2), predicted_mb: 1_000, base_mb: 1_000, module_mb: vec![30_000, 30_000], work_s_per_module: 50, reject: None },
+            SliceSpec { modules: mods("B", 1), predicted_mb: 1_000, base_mb: 1_000, module_mb: vec![100], work_s_per_module: 50, reject: None },
+        ];
+        // Above `memory.max` before `memory.high` throttles: high == max, no throttle slack.
+        let mut cfg = stage1_cfg(true);
+        cfg.high_mb = 40_000;
+        cfg.max_mb = 40_000;
+        cfg.throttle_rate = 1.0;
+        let with = simulate(&slices, &cfg);
+        assert_ne!(with.runs[0], 1, "attributable: replayed down the ladder ({:?})", with.outcome);
+        cfg.events = false;
+        let without = simulate(&slices, &cfg);
+        assert!(without.outcome.clone().unwrap_err().starts_with("Unexplained"), "{:?}", without.outcome);
+        assert_eq!(without.runs[0], 1, "never retried without evidence");
+        assert!(without.events.iter().all(|(_, e)| *e != Event::Record { slice: 0 }));
     }
 
     #[test]

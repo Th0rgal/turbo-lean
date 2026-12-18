@@ -970,6 +970,11 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
     ("zygote/budget.rs", include_str!("budget.rs"), &["fn is_strict_standard_axioms_env"]),
     ("trusted_tools.rs", include_str!("../trusted_tools.rs"), &["fn trusted_sys_path"]),
     (
+        "zygote/recovery.rs",
+        include_str!("recovery.rs"),
+        &["const REJECTION_MARKERS", "const ALLOCATION_MARKERS", "fn classify", "impl ChildEnd", "impl OomEvidence"],
+    ),
+    (
         "authority_pack.rs",
         include_str!("../authority_pack.rs"),
         &["fn import_bundle", "fn verify_bundle", "fn check_header", "fn canonical_digest", "fn lp", "fn is_hex64"],
@@ -5712,6 +5717,7 @@ mod worker_embed_tests {
                 "splitter.rs",
                 "zygote/budget.rs",
                 "trusted_tools.rs",
+                "zygote/recovery.rs",
                 "authority_pack.rs",
                 "zygote/digest_index.rs",
                 "zygote/closure.rs",
@@ -5765,35 +5771,36 @@ mod worker_embed_tests {
     /// defines more than once (methods such as `new`, `from`); it is pinned by name only.
     const REVIEWED_DIRECT_CALLEES: &[&str] = &[
         "zygote/spine.rs::abort", "?::acquire", "zygote/audit.rs::acquire_with",
-        "zygote/budget.rs::append_memory_kill_note", "zygote/budget.rs::apply_worker_rlimit",
-        "module_builder/freshness.rs::artifact_hash_shm_allowed", "?::as_ref", "?::as_str",
-        "zygote/stall.rs::assess", "zygote/budget.rs::audit_timeout_ms",
+        "zygote/stall.rs::ancestor_pressure", "zygote/budget.rs::append_memory_kill_note",
+        "zygote/budget.rs::apply_worker_rlimit", "module_builder/freshness.rs::artifact_hash_shm_allowed",
+        "?::as_ref", "?::as_str", "zygote/stall.rs::assess", "zygote/budget.rs::audit_timeout_ms",
         "splitter.rs::audited_pinned_modules_policy", "db.rs::authority_row_mac", "?::begin",
         "zygote/audit.rs::bind_audit_closure", "zygote/closure.rs::bind_failure_detail", "?::binding",
-        "db.rs::bytes", "zygote/audit.rs::cancel_all", "module_builder/host_effects.rs::cancelled",
-        "module_builder/freshness.rs::canonicalize_dir_cached",
+        "db.rs::bytes", "zygote/audit.rs::cancel_all", "zygote/audit.rs::cancel_token",
+        "module_builder/host_effects.rs::cancelled", "module_builder/freshness.rs::canonicalize_dir_cached",
         "module_builder/host_effects.rs::canonicalize_path_with_missing_tail",
         "authority_pack.rs::check_bundle_bounds", "zygote/budget.rs::child_rlimit_mb",
         "zygote/spine.rs::child_status", "zygote/closure.rs::clear", "module_builder/freshness.rs::clone",
-        "zygote/closure.rs::closure_cache_base", "zygote/spine.rs::collect", "?::command",
-        "lake_build/build.rs::commit", "zygote/worker.rs::compiler_failure", "db.rs::compute_import_cone_mac",
-        "db.rs::compute_kernel_authority_mac", "zygote/spine.rs::confirm", "zygote/closure.rs::ctime_ns",
-        "splitter.rs::current_policy_identity", "pack/manifest.rs::decode_hex_fixed", "?::default",
-        "module_builder/host_effects.rs::deliver", "module_builder/host_effects.rs::delivered", "?::drop",
-        "phase_timing.rs::elapsed", "db.rs::emit_replay_skip_note",
-        "zygote/worker.rs::ensure_zygote_binary_at", "zygote/budget.rs::error_names_definite_memory_cap",
-        "zygote/budget.rs::error_names_memory_cap", "splitter.rs::extra_allowed_axiom_patterns",
-        "db.rs::extract_file_stat_tuple", "zygote/spine.rs::finish_one",
-        "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
-        "kernel.rs::from_str", "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
-        "zygote/budget.rs::inbound_setting", "trusted_tools.rs::invalidate_git_filter_memo", "?::is_empty",
+        "zygote/closure.rs::closure_cache_base", "zygote/worker.rs::code", "zygote/spine.rs::collect",
+        "?::command", "lake_build/build.rs::commit", "zygote/worker.rs::compiler_failure",
+        "db.rs::compute_import_cone_mac", "db.rs::compute_kernel_authority_mac", "zygote/spine.rs::confirm",
+        "zygote/closure.rs::ctime_ns", "splitter.rs::current_policy_identity",
+        "pack/manifest.rs::decode_hex_fixed", "?::default", "module_builder/host_effects.rs::deliver",
+        "module_builder/host_effects.rs::delivered", "?::drop", "phase_timing.rs::elapsed",
+        "db.rs::emit_replay_skip_note", "zygote/worker.rs::ensure_zygote_binary_at",
+        "zygote/budget.rs::error_names_definite_memory_cap", "zygote/budget.rs::error_names_memory_cap",
+        "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple",
+        "zygote/spine.rs::finish_one", "shm_cache.rs::forgive_child_exit_status", "?::from",
+        "zygote/recovery.rs::from_counters", "zygote/closure.rs::from_meta", "kernel.rs::from_str", "?::get",
+        "db.rs::get_or_create_verified_replay_hmac_key_checked", "zygote/budget.rs::inbound_setting",
+        "trusted_tools.rs::invalidate_git_filter_memo", "?::is_empty",
         "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
         "db.rs::is_store_outside_disallowed_roots", "zygote/closure.rs::is_toolchain_dir_match",
         "db.rs::is_well_formed", "zygote/audit.rs::live_children", "?::load", "zygote/spine.rs::lock",
         "db.rs::mac_eq", "zygote/closure.rs::materialize", "zygote/budget.rs::memory_kill_note",
         "zygote/dispatch.rs::module_name_to_lean_paths", "module_builder/dag.rs::module_name_to_rel_slash",
         "?::new", "?::next", "zygote/dispatch.rs::normalized_policy_csv", "db.rs::note_authority_row",
-        "db.rs::now_unix", "zygote/audit.rs::observe", "zygote/audit.rs::observed_mb",
+        "db.rs::now_unix", "zygote/audit.rs::observe", "zygote/audit.rs::observed_mb", "?::of",
         "module_builder/dag.rs::olean_root_ptr_offset", "mcp.rs::parse",
         "zygote/audit.rs::plan_memory_weighted_replay_slices", "zygote/audit.rs::preemption_victim",
         "zygote/audit.rs::preempts", "module_builder/host_effects.rs::probe_bwrap_sandbox",
@@ -5824,7 +5831,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "f5edf726f384178c8dd7438ddcc4f808207a257933b6b7fa319952bed70d5f94";
+        "d8db45b3d063e0cd1eff982a93b4b679034ddf6b96263d483a01abb605ecb367";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.

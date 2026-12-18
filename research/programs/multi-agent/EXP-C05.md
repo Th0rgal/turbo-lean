@@ -331,6 +331,17 @@ Regression: the unit suites pass 197/197 (verifier, mutation, closure, scope, sp
 | `preemption_keeps_the_largest_child_and_requests_one_younger_cancellation_at_a_time` | Requests only; never the anchor; one at a time; never a lone child; off by default (environment). |
 | `ancestor_pressure_sums_events_and_takes_the_largest_psi` | The ancestor walk on a fake cgroup tree; a tree without files gives no telemetry. |
 
+**Classifier repair after the HOLD on `da820ad` (production).** `run_replay_slice` used to replay each member alone after **any** closure failure: a rejection, an unexplained `SIGKILL`, anything. That re-ran correctness failures, and it could bypass a closure-level rejection (for example a collision between members) by replaying the members apart. Now the closure child's end is classified with `recovery::classify`. OOM evidence comes from the ancestors' `oom_kill` counters read at spawn and at reap. Only `Resource` takes the per-module path. Any other class fails the slice with the closure child's own error: the slice's modules (first 8) and the kernel's reason, marked "not retried".
+
+The end-to-end test `test_kernel_replay_closure_argv_and_per_module_retry_ladder_end_to_end` was updated to the new semantics:
+- a rejection is not retried (only the closure child runs);
+- an unattributed `SIGKILL` is unexplained: it fails, is not retried, and stays in the failed-child ledger;
+- an allocation failure is a resource failure: replayed per module and recovered.
+
+The verifier boundary hashes the classifier, its markers, `impl ChildEnd` and `impl OomEvidence` (106 entries). The tripwire pins 140 names (118 + 22). The stall test's slow-healthy control now derives the fake children's user CPU from the virtual clock: it had flaked under load, because real-time CPU met a virtual monitor clock. Unit suites 224/224; `p5_cow_zygote_pool` 15/15; the focused tests (38) passed 6 of 6 repeats.
+
+**Open (policy-audit path, not changed).** `audit_compiled_module_batch…` bisects a failing audit batch into halves and then single modules on any failure; per `error_names_definite_memory_cap`, "a SIGSEGV or SIGKILL with no allocation signature takes the plain bisection path". That path also retries unexplained and correctness failures. It awaits a decision.
+
 **Second review (on `85b0d53`), also repaired.**
 
 | Finding | Repair |
@@ -432,14 +443,22 @@ A short burst of high events is not sustained pressure.
 
 On a stop (correctness, timeout, unexplained, or infeasible), every running child is cancelled, reaped and released before the run returns its error, and nothing is recorded afterwards.
 
-**Failure classes (`classify`).**
+**Failure classes (`classify`).** Corrected after the Director HOLD on `da820ad`: the earlier table let a recovery request turn `exit 1` + "kernel exception" into `Resource`. One production classifier (`zygote/recovery.rs`) now serves both the model and the replay executor. It does not even take "requested": a request never overrides a child's actual end.
 
-| Class | Cases | Retried |
+| End | Class | Retried |
 | --- | --- | --- |
-| Resource | cancelled by recovery; `SIGKILL` with an OOM kill in `memory.events` (or that telemetry missing); non-zero exit with an allocation-failure marker (`std::bad_alloc`, `out of memory`, …) | yes, down the ladder |
-| Correctness | any other non-zero exit; exit 0 with failing diagnostics | **never** |
-| Timeout | the replay timeout | never |
-| Unexplained | `SIGKILL` that telemetry says was not an OOM kill; other signals | never |
+| timeout | Timeout, whatever was requested or observed | never |
+| exit 0, clean diagnostics | success, even after a requested or delivered cancellation | — |
+| exit 0, failing diagnostics | Correctness | never |
+| non-zero exit with a rejection marker (`(kernel)`, `[TurboLean.ReplayValidator]`, `[TurboLean.KernelGate]`, `uncaught exception`, …) | Correctness, **also when mixed with an allocation marker** | never |
+| non-zero exit with only an allocation marker (`std::bad_alloc`, `out of memory`, …) | Resource (the child's own evidence) | bounded |
+| other non-zero exit | Correctness | never |
+| `SIGKILL` delivered by the owning wait loop (confirmed owned cancellation) | Resource | bounded |
+| `SIGKILL` with **attributable** OOM evidence (`memory.events` `oom_kill` rose between spawn and reap at a level containing the child) | Resource | bounded |
+| any other `SIGKILL`: failed delivery, no `oom_kill` rise, **or missing `memory.events`** | Unexplained | never |
+| other signals | Unexplained | never |
+
+`recovery::tests::race_table` holds 19 rows covering requested or not, delivered or not, each end, OOM evidence, diagnostics and stderr. Residual limit: with several children running, an `oom_kill` rise is attributed to whichever child died of `SIGKILL` in that window; a coincidental foreign `SIGKILL` in the same window would be counted as memory.
 
 **Ladder (`Ladder`), resource failures only.**
 1. Parallel.
