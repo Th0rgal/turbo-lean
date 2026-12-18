@@ -9931,16 +9931,29 @@ pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig)
 /// `@<base>/+Module` DAG seeds for the configured modules of `lib` outside `[project] exclude`, when
 /// some but not all of them are excluded (H-B8, verity's `Assurance`: root `UnionAxiomsControls`
 /// imports deliberately unsound negative-control fixtures, so seeding the whole library failed the
-/// DAG's hygiene gate and fell back to every project file). `None` when no module is excluded,
-/// every module is excluded, or the modules cannot be listed (the caller then seeds the whole
-/// library and fails closed).
+/// DAG's hygiene gate and fell back to every project file). `None` when no module is excluded
+/// or the modules cannot be listed (the caller then seeds the whole library and fails closed);
+/// a fully excluded library reads `Some(vec![])`, the exclude's intent (build nothing in
+/// scope), said on stderr rather than silently.
 pub(crate) fn lib_kept_module_seeds(pkg: &PackageConfig, lib: &LeanLibConfig, base: &str) -> Option<Vec<String>> {
     let prefix = exclude_prefix_for_pkg(&pkg.pkg_root, !crate::splitter::active_exclude_patterns().is_empty())?;
     let excluded = |p: &Path| p.strip_prefix(&pkg.pkg_root).is_ok_and(|rel| pkg_file_rel_path_strictly_excluded(pkg, &prefix, rel, &crate::splitter::rel_path_excluded));
     let (dropped, kept): (Vec<_>, Vec<_>) = expand_lib_configured_modules(pkg, lib).ok()?.into_iter().partition(|(_, p)| excluded(p));
-    // All modules excluded is not a seed list: `Some(vec![])` would seed nothing and silently
-    // drop the library, where `None` makes the caller seed the whole library and fail closed.
-    (!dropped.is_empty() && !kept.is_empty()).then(|| kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
+    if dropped.is_empty() {
+        return None;
+    }
+    if kept.is_empty() {
+        // Every configured module is excluded: an empty seed list is the exclude's intent,
+        // said like a fully excluded library. `None` would have the caller seed the whole
+        // library, re-adding exactly what the exclude removed wherever this per-module read
+        // and `lib_sources_all_excluded` (root file and glob submodule directory) disagree:
+        // a glob library whose every expanded file is excluded while its directory is not.
+        eprintln!(
+            "[turbo-lean] every configured module of library `{}` is excluded; seeding none of it",
+            lib.name
+        );
+    }
+    Some(kept.into_iter().map(|(m, _)| format!("@{base}/+{m}")).collect())
 }
 
 /// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
@@ -16281,6 +16294,32 @@ mod tests {
         fs::write(dep.join("Zed/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
         let si3 = SourceImports::of_packages([src2.as_path()]);
         assert!(!si3.heads.is_empty() && !si3.may_import_package(&dep, None), "a stem hit is not an import");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A glob library whose every expanded module is excluded while its submodule directory is
+    /// not: the per-module read and `lib_sources_all_excluded` disagree, and the seed list must
+    /// be empty (the exclude's intent), never `None`, which would seed the whole library and
+    /// re-add exactly what the exclude removed.
+    #[test]
+    fn all_excluded_glob_lib_seeds_empty_not_the_whole_library() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl-glob-excl-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join("src/Audit"))?;
+        fs::write(dir.join("src/Audit.lean"), "def a := 1\n")?;
+        fs::write(dir.join("src/Audit/Sub.lean"), "def s := 1\n")?;
+        let mut pkg = mk_test_pkg(dir.clone());
+        pkg.libs.push(mk_test_lib("Globbed", Some("src"), &[], vec![GlobSpec::AndSubmodules("Audit".into())]));
+        let prev = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        std::env::set_var(crate::splitter::EXCLUDE_ENV, "src/Audit.lean,src/Audit/Sub.lean");
+        let seeds = lib_kept_module_seeds(&pkg, &pkg.libs[0], "app");
+        let whole = lib_sources_all_excluded(&pkg, &pkg.libs[0]);
+        match prev {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        assert_eq!(seeds, Some(Vec::new()), "every expanded module is excluded");
+        assert!(!whole, "the whole-library predicate disagrees here (the directory is not excluded)");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
