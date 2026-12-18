@@ -50,14 +50,15 @@ impl OomEvidence {
     /// `Unknown`.
     pub(crate) fn for_attempt(private_counter: Option<(u64, u64)>) -> Self {
         match private_counter {
-            Some((at_spawn, at_reap)) => Self::from_counters(Some(at_spawn), Some(at_reap)),
+            Some((at_spawn, at_reap)) => Self::from_private_counters(Some(at_spawn), Some(at_reap)),
             None => OomEvidence::Unknown,
         }
     }
 
-    /// From an attempt-private `oom_kill` counter read at spawn and at reap. Never pass counters of
-    /// shared levels.
-    pub(crate) fn from_counters(at_spawn: Option<u64>, at_reap: Option<u64>) -> Self {
+    /// From an attempt-private `oom_kill` counter read at spawn and at reap. Private: only
+    /// [`Self::for_attempt`] reaches it, so summed or shared-level counters (pressure, such as
+    /// `stall::Pressure::oom_kill_pressure`) can never be turned into `Attributable`.
+    fn from_private_counters(at_spawn: Option<u64>, at_reap: Option<u64>) -> Self {
         match (at_spawn, at_reap) {
             (Some(a), Some(b)) if b > a => OomEvidence::Attributable,
             (Some(_), Some(_)) => OomEvidence::NotSeen,
@@ -187,9 +188,9 @@ mod tests {
         std::fs::create_dir_all(&scope).unwrap();
         std::fs::write(scope.join("memory.events"), "oom_kill 0\n").unwrap();
         std::fs::write(root.join("memory.events"), "oom_kill 0\n").unwrap();
-        let start = super::super::stall::ancestor_pressure_at(&root, "/scope").oom_kills;
+        let start = super::super::stall::ancestor_pressure_at(&root, "/scope").oom_kill_pressure;
         std::fs::write(root.join("memory.events"), "oom_kill 1\n").unwrap();
-        let end = super::super::stall::ancestor_pressure_at(&root, "/scope").oom_kills;
+        let end = super::super::stall::ancestor_pressure_at(&root, "/scope").oom_kill_pressure;
         assert_eq!((start, end), (Some(0), Some(1)), "shared-level pressure rose");
         let evidence = OomEvidence::for_attempt(None);
         assert_eq!(evidence, Unknown);
@@ -202,11 +203,11 @@ mod tests {
 
     #[test]
     fn oom_evidence_needs_both_counters_and_a_rise() {
-        assert_eq!(OomEvidence::from_counters(Some(3), Some(4)), Attributable);
-        assert_eq!(OomEvidence::from_counters(Some(3), Some(3)), NotSeen);
-        assert_eq!(OomEvidence::from_counters(None, Some(4)), Unknown);
-        assert_eq!(OomEvidence::from_counters(Some(3), None), Unknown);
-        assert_eq!(OomEvidence::from_counters(None, None), Unknown);
+        assert_eq!(OomEvidence::from_private_counters(Some(3), Some(4)), Attributable);
+        assert_eq!(OomEvidence::from_private_counters(Some(3), Some(3)), NotSeen);
+        assert_eq!(OomEvidence::from_private_counters(None, Some(4)), Unknown);
+        assert_eq!(OomEvidence::from_private_counters(Some(3), None), Unknown);
+        assert_eq!(OomEvidence::from_private_counters(None, None), Unknown);
     }
 
     #[cfg(unix)]

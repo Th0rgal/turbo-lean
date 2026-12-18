@@ -5793,9 +5793,9 @@ mod worker_embed_tests {
         "zygote/budget.rs::error_names_memory_cap", "splitter.rs::extra_allowed_axiom_patterns",
         "db.rs::extract_file_stat_tuple", "?::field", "zygote/spine.rs::finish_one",
         "zygote/recovery.rs::for_attempt", "shm_cache.rs::forgive_child_exit_status", "?::from",
-        "zygote/recovery.rs::from_counters", "zygote/closure.rs::from_meta", "kernel.rs::from_str", "?::get",
-        "db.rs::get_or_create_verified_replay_hmac_key_checked", "zygote/budget.rs::inbound_setting",
-        "trusted_tools.rs::invalidate_git_filter_memo", "?::is_empty",
+        "zygote/closure.rs::from_meta", "zygote/recovery.rs::from_private_counters", "kernel.rs::from_str",
+        "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
+        "zygote/budget.rs::inbound_setting", "trusted_tools.rs::invalidate_git_filter_memo", "?::is_empty",
         "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
         "db.rs::is_store_outside_disallowed_roots", "zygote/closure.rs::is_toolchain_dir_match",
         "db.rs::is_well_formed", "zygote/audit.rs::live_children", "?::load", "zygote/spine.rs::lock",
@@ -5833,7 +5833,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "f07eabcf6ba7091842ad43432fac281cb8913d9e333507f4cdd41c26eea83a0f";
+        "36e5672301986df92ec60abd2d811c005491089f46e1530596c304fed8d68704";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.

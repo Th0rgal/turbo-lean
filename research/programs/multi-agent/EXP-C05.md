@@ -566,6 +566,14 @@ Tests:
 
 Results: unit suites 234/234, `p5_cow_zygote_pool` 15/15, focused 48 tests 6 of 6 repeats. The tripwire was re-pinned (140 = 118 + 22): `ancestor_pressure` left the replay path, and `OomEvidence::for_attempt` is inside the hashed `impl OomEvidence`.
 
+**Hardening after the Director's review of `6132bc7`** (both counterexamples were open on that SHA and fixed in `8b9c349`):
+- `OomEvidence::from_counters` is now private, as `from_private_counters`, reachable only through `for_attempt`. Shared-level sums can no longer be turned into `Attributable` anywhere in the crate. The summed ancestor field is renamed `Pressure::oom_kill_pressure` and documented as pressure, never attribution.
+- **The actual wait path is tested on real processes** (`wait_path_keeps_rejections_and_unexplained_kills_in_the_ledger_and_never_retries`):
+  - A child prints `kernel exception: declaration type mismatch`, then the owning wait loop delivers our `SIGKILL`. `attempt_outcome` keeps the failure (it is not a cancellation), the `SIGKILL` stays in the failed-child ledger (not forgiven), and the class is `Correctness`, never retried.
+  - A foreign `SIGKILL` with no attempt-private OOM evidence is `Unexplained`, with the ledger kept.
+
+  Full `zygote::` tree 315/317 (Git ≥ 2.46 environment tests only); `p5_cow_zygote_pool` 15/15.
+
 `recovery::tests::race_table` holds 24 rows covering requested or not, delivered or not, each end, OOM evidence, diagnostics and stderr. Residual limit: with several children running, an `oom_kill` rise is attributed to whichever child died of `SIGKILL` in that window; a coincidental foreign `SIGKILL` in the same window would be counted as memory.
 
 **Ladder (`Ladder`), resource failures only.**

@@ -166,9 +166,10 @@ impl StallDetector {
 pub(crate) struct Pressure {
     pub high_events: Option<u64>,
     pub psi_full_avg10: Option<f64>,
-    /// `memory.events` `oom_kill`, summed like `high_events` (OOM-kill evidence for
-    /// [`super::recovery::OomEvidence`]).
-    pub oom_kills: Option<u64>,
+    /// `memory.events` `oom_kill`, summed like `high_events` over levels shared with other
+    /// processes. This is **pressure only**, never victim attribution: a sibling's OOM raises it.
+    /// [`super::recovery::OomEvidence`] does not accept it.
+    pub oom_kill_pressure: Option<u64>,
     /// Identity (FNV-1a of the paths) of the levels whose `memory.events` were read.
     pub scope: Option<u64>,
 }
@@ -202,7 +203,7 @@ pub(crate) fn ancestor_pressure_at(root: &Path, rel: &str) -> Pressure {
                 out.high_events = Some(out.high_events.unwrap_or(0).saturating_add(h));
             }
             if let Some(k) = events_field(&events, "oom_kill") {
-                out.oom_kills = Some(out.oom_kills.unwrap_or(0).saturating_add(k));
+                out.oom_kill_pressure = Some(out.oom_kill_pressure.unwrap_or(0).saturating_add(k));
             }
         }
         if let Some(p) = std::fs::read_to_string(path.join("memory.pressure")).ok().and_then(|t| psi_full_avg10(&t)) {
@@ -295,7 +296,7 @@ mod tests {
         std::fs::write(root.join("slice/memory.pressure"), "some avg10=1.00 avg60=0 avg300=0 total=1\nfull avg10=0.50 avg60=0 avg300=0 total=1\n").unwrap();
         let p = ancestor_pressure_at(&root, "/slice/job");
         assert_eq!(p.high_events, Some(1_063_116));
-        assert_eq!(p.oom_kills, Some(0), "oom_kill of the job level (the parent has no field)");
+        assert_eq!(p.oom_kill_pressure, Some(0), "oom_kill of the job level (the parent has no field)");
         assert_eq!(p.psi_full_avg10, Some(56.08));
         // No files anywhere: no telemetry.
         let bare = root.join("bare");

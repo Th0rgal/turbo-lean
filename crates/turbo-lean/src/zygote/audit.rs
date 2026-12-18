@@ -5669,7 +5669,7 @@ mod memory_admission_tests {
             Some((rise, psi)) => super::super::stall::Pressure {
                 high_events: Some(t.events.fetch_add(rise, std::sync::atomic::Ordering::SeqCst) + rise),
                 psi_full_avg10: Some(psi),
-                oom_kills: Some(0),
+                oom_kill_pressure: Some(0),
                 scope: Some(1),
             },
             None => super::super::stall::Pressure::default(),
@@ -6232,6 +6232,84 @@ mod memory_admission_tests {
         ] {
             assert_eq!(replay_slice_incompatibility(&out(code, stdout, stderr), &slice), None, "{why}");
         }
+    }
+
+    /// The actual wait path (Director, on `6132bc7`).
+    /// - A real child prints an explicit rejection, then our owning wait loop delivers its
+    ///   cancellation (`SIGKILL`). `attempt_outcome` keeps the failure (not a cancellation),
+    ///   the `SIGKILL` stays in the failed-child ledger (not forgiven), and the class is
+    ///   `Correctness`: never retried.
+    /// - A foreign `SIGKILL` (not ours) with no attempt-private OOM evidence (production has none)
+    ///   is `Unexplained`, with the ledger kept: never retried.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wait_path_keeps_rejections_and_unexplained_kills_in_the_ledger_and_never_retries() {
+        use super::super::recovery::{classify, ChildEnd, FailureClass, OomEvidence};
+        use std::os::unix::process::ExitStatusExt;
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let run = |script: &str, cancel: &crate::module_builder::ChildCancel, kill_after: Option<std::time::Duration>| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script, "--kernel-replay-closure", "M"]);
+            let pid = std::sync::Mutex::new(None::<i32>);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    match kill_after {
+                        // Ours: through the owning wait loop.
+                        None => cancel.request(),
+                        // Foreign: someone else's SIGKILL to the child.
+                        Some(_) => {
+                            if let Some(p) = *pid.lock().unwrap() {
+                                // SAFETY: a test signal to our own child process.
+                                unsafe {
+                                    libc::kill(p, libc::SIGKILL);
+                                }
+                            }
+                        }
+                    }
+                });
+                crate::module_builder::run_command_with_timeout_pinned_fd_observed(
+                    &mut cmd,
+                    std::time::Duration::from_secs(20),
+                    false,
+                    None,
+                    &|p| *pid.lock().unwrap() = i32::try_from(p).ok(),
+                    Some(cancel),
+                )
+            })
+        };
+        // 1. Rejection printed, then our delivered kill.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let tok = crate::module_builder::ChildCancel::default();
+        let out = run("echo 'kernel exception: declaration type mismatch' >&2; sleep 30", &tok, None);
+        assert!(tok.delivered());
+        let out = attempt_outcome(out, Some(&tok)).expect("a rejection is not a cancellation");
+        assert_eq!(out.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
+            Some(libc::SIGKILL),
+            "the failed child stays in the ledger"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            classify(ChildEnd::of(&out.status), tok.delivered(), OomEvidence::for_attempt(None), true, &stderr),
+            Some(FailureClass::Correctness),
+            "explicit rejection wins over the delivered SIGKILL: never retried"
+        );
+        // 2. A foreign SIGKILL, no attempt-private OOM evidence.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let tok = crate::module_builder::ChildCancel::default();
+        let out = run("sleep 30", &tok, Some(std::time::Duration::ZERO));
+        assert!(!tok.delivered());
+        let out = attempt_outcome(out, Some(&tok)).expect("not ours: not a cancellation");
+        assert_eq!(out.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()), Some(libc::SIGKILL));
+        assert_eq!(
+            classify(ChildEnd::of(&out.status), false, OomEvidence::for_attempt(None), true, ""),
+            Some(FailureClass::Unexplained),
+            "an unattributable kill is never a resource failure"
+        );
+        crate::shm_cache::reset_recorded_child_exit_status();
     }
 
     /// A delivered cancellation does not hide a rejection the child had already reported: with a
