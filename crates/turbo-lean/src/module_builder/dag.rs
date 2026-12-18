@@ -9849,6 +9849,21 @@ pub(crate) fn exe_lake_build_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> S
     format!("@{}/{}:exe", pkg_target_base_name(pkg), exe.name)
 }
 
+/// The `(:exe, :default)` Lake build keys of every executable of `pkg` that `filter` admits,
+/// in declaration order, skipping executables whose configuration the reader could not fully
+/// read (`unsupported`, e.g. a duplicate root in a dependency): their keys would have Lake
+/// evaluate what the reader refused. The one spec source for every seed and refresh list, so
+/// no caller hand-rolls the spelling or forgets the filter.
+pub(crate) fn pkg_exe_lake_build_specs<'a>(
+    pkg: &'a PackageConfig,
+    filter: impl Fn(&LeanExeConfig) -> bool + 'a,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    pkg.exes
+        .iter()
+        .filter(move |e| e.unsupported.is_none() && filter(e))
+        .map(move |e| (exe_lake_build_spec(pkg, e), format!("@{}/{}:default", pkg_target_base_name(pkg), e.name)))
+}
+
 /// Every `lean_exe` target (formatted as `@<pkg>/<exe>:exe`) whose root module is `mod_name`.
 ///
 /// Passing `<Mod>` directly to `lake build` only refreshes `<Mod>.olean` and never relinks
@@ -11262,7 +11277,7 @@ fn pkg_declares_target(p: &PackageConfig, name: &str) -> bool {
 pub(crate) fn resolve_requested_exe_link_targets(
     cfg: &ProjectConfig,
     targets: &[String],
-) -> (Vec<ResolvedExeLinkTarget>, Vec<String>) {
+) -> Result<(Vec<ResolvedExeLinkTarget>, Vec<String>)> {
     let normalized = normalize_build_targets(cfg, targets);
     let root_pkg = &cfg.root_pkg;
     let ws_pkgs = || std::iter::once(root_pkg).chain(cfg.dep_pkgs.iter());
@@ -11302,7 +11317,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         };
         push_default_pkg_exes(root_pkg, &mut push_non_excluded);
-        return (exe_targets, Vec::new());
+        return Ok((exe_targets, Vec::new()));
     }
     let mut module_prep_targets = Vec::with_capacity(normalized.len());
     for raw_target in &normalized {
@@ -11364,8 +11379,13 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
                     if !lib_shadows {
                         if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
+                            // An explicit request for an executable the reader refused is an
+                            // error carrying the reader's reason, never a silent skip.
+                            if let Some(why) = &exe.unsupported {
+                                anyhow::bail!("cannot build `{raw_trimmed}`: {why}");
+                            }
                             push_exe(pkg, exe);
-                            if facet_opt == Some("exe") && exe.unsupported.is_none() {
+                            if facet_opt == Some("exe") {
                                 matched_exe_with_exe_facet = true;
                             }
                         }
@@ -11386,8 +11406,13 @@ pub(crate) fn resolve_requested_exe_link_targets(
             let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
             if !lib_shadows {
                 if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
+                    // An explicit request for an executable the reader refused is an error
+                    // carrying the reader's reason, never a silent skip.
+                    if let Some(why) = &exe.unsupported {
+                        anyhow::bail!("cannot build `{raw_trimmed}`: {why}");
+                    }
                     push_exe(pkg, exe);
-                    if facet_opt == Some("exe") && exe.unsupported.is_none() {
+                    if facet_opt == Some("exe") {
                         matched_exe_with_exe_facet = true;
                     }
                 }
@@ -11404,7 +11429,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
             module_prep_targets.push(raw_target.clone());
         }
     }
-    (exe_targets, module_prep_targets)
+    Ok((exe_targets, module_prep_targets))
 }
 
 /// First module, in import order from `spec`, of a clean git-pinned dependency in `spec`'s
@@ -15166,7 +15191,8 @@ mod tests {
     fn duplicate_exe_roots_fail_only_the_executables_in_a_dependency() -> Result<()> {
         let dir = prescan_fixture()?;
         let lf = dir.0.join("lakefile.lean");
-        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\nlean_exe first where\n  root := `Main\nlean_exe second where\n  root := `Main\n";
+        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\ninput_file data where\n  path := \"d.txt\"\nlean_exe first where\n  root := `Main\n  needs := #[data]\nlean_exe second where\n  root := `Main\n  needs := #[data]\nlean_exe tool where\n  root := `Tool\n  needs := #[data]\n";
+        fs::write(dir.0.join("d.txt"), "x\n")?;
         fs::write(&lf, dup)?;
         let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
         assert!(err.contains("Duplicate Lake executable root"), "{err}");
@@ -15187,17 +15213,27 @@ mod tests {
         fs::write(root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dup\"\npath = \".lake/packages/dup\"\n[[lean_lib]]\nname = \"App\"\n")?;
         fs::write(root.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dup", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dup", "configFile": "lakefile.lean"}]}"#)?;
         fs::write(dep_dir.join("lakefile.lean"), dup)?;
+        fs::write(dep_dir.join("d.txt"), "x\n")?;
         fs::write(dep_dir.join("Lib.lean"), "def l := 1\n")?;
         fs::write(dep_dir.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(dep_dir.join("Tool.lean"), "def main : IO Unit := pure ()\n")?;
         fs::write(root.join("App.lean"), "import Lib\n")?;
         let cfg = crate::module_builder::resolve_project_config(&root)?;
         assert_eq!(cfg.dep_pkgs.len(), 1, "the ambiguous dependency still resolves");
-        assert!(cfg.dep_pkgs[0].libs.iter().any(|l| l.name == "Lib" && l.unsupported.is_none()), "the sibling library is untouched");
+        let dep_pkg = &cfg.dep_pkgs[0];
+        assert!(dep_pkg.libs.iter().any(|l| l.name == "Lib" && l.unsupported.is_none()), "the sibling library is untouched");
+        assert!(!dep_pkg.inputs.is_empty(), "the input target resolves, so the refresh paths are live");
         assert!(crate::module_builder::exe_targets_for_module(&cfg, "Main").is_empty(), "no build key for an ambiguous executable");
-        assert!(crate::module_builder::input_bearing_exes_for_module(&cfg, "Main").is_empty());
-        let (exes, prep) = resolve_requested_exe_link_targets(&cfg, &["@dup/first:exe".to_string()]);
-        assert!(exes.is_empty(), "an ambiguous executable is never a link target");
-        assert_eq!(prep, vec!["@dup/first:exe".to_string()], "and its request is not rewritten to :default");
+        assert_eq!(crate::module_builder::exe_targets_for_module(&cfg, "Tool"), vec!["@dup/tool:exe".to_string()], "a clean sibling executable keeps its key");
+        assert!(crate::module_builder::input_bearing_exes_for_module(&cfg, "Main").is_empty(), "needs-bearing ambiguous executables stay out of the input set");
+        assert_eq!(crate::module_builder::input_bearing_exes_for_module(&cfg, "Tool"), vec!["@dup/tool:exe".to_string()]);
+        // The one spec source every seed and refresh list reads filters the ambiguous pair.
+        let specs: Vec<_> = crate::module_builder::pkg_exe_lake_build_specs(dep_pkg, |e| !e.needs.is_empty()).collect();
+        assert_eq!(specs, vec![("@dup/tool:exe".to_string(), "@dup/tool:default".to_string())]);
+        let err = resolve_requested_exe_link_targets(&cfg, &["@dup/first:exe".to_string()]).unwrap_err().to_string();
+        assert!(err.contains("Duplicate Lake executable root"), "an explicit request carries the reader's reason: {err}");
+        let (exes, _) = resolve_requested_exe_link_targets(&cfg, &["@dup/tool:exe".to_string()])?;
+        assert_eq!(exes.len(), 1, "a clean explicit request still links");
         Ok(())
     }
 

@@ -4805,7 +4805,9 @@ pub(crate) fn verify_project_native_and_c_sidecars_up_to_date(
         }
     }
     if !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root) {
-        let (exe_targets, _) = resolve_requested_exe_link_targets(cfg, targets);
+        // An explicit request the resolver refuses (an `unsupported` executable) is not fresh;
+        // the build path surfaces the reason.
+        let Ok((exe_targets, _)) = resolve_requested_exe_link_targets(cfg, targets) else { return false };
         for exe_t in &exe_targets {
             if !is_regular_nonempty_file(&exe_t.binary_path) {
                 return false;
