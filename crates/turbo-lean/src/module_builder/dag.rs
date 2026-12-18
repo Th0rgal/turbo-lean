@@ -9158,9 +9158,9 @@ impl SourceImports {
     /// puts on `LEAN_PATH`) is a hit: verso's `Verso/Parser/Lean.lean` is `Verso.Parser.Lean`,
     /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`). A source whose
     /// header does not parse leaves only import head pieces; those get two targeted reads the
-    /// exact head compare misses (a prebuilt first component under the default build tree, and
-    /// a guillemet claim's identifier pieces), never the whole-tree fallback, which would
-    /// reintroduce the #819 false positive the claims rule out.
+    /// exact head compare misses (the default build tree's top level, each entry's stem compared
+    /// piece by piece, and a guillemet claim's identifier pieces), never the whole-tree fallback,
+    /// which would reintroduce the #819 false positive the claims rule out.
     pub(super) fn may_import_package(&self, dir: &Path, config_file: Option<&str>) -> bool {
         if !self.read_all { return true; }
         let claims = package_config_path(dir, config_file).ok().flatten()
@@ -9180,16 +9180,25 @@ impl SourceImports {
             // two reads. A whole-tree fallback is not one of them: matching heads against
             // every path component would reintroduce #819's false positive (any `Lean`-headed
             // import meeting verso's `Verso/Parser/Lean.lean`), which the claims exist to
-            // rule out. First targeted read: a prebuilt module under the default build tree
-            // whose first component is a head (present, or not provably absent, B02-02).
-            || self.heads.iter().any(|h| {
-                let p = dir.join(".lake/build/lib/lean").join(h);
-                let probe = |p: &Path| match fs::symlink_metadata(p) {
-                    Ok(_) => true,
+            // rule out. First targeted read: the TOP LEVEL of the default build tree, one
+            // `read_dir` with no recursion, each entry's file stem compared piece by piece
+            // against the heads, so a stale prebuilt under a directory stem the heads meet
+            // only piece-wise (`Dep-Extra/X.olean` against heads {Dep, Extra}, the claim gone
+            // with a renamed library) still counts, while a deep `Verso/Parser/Lean.olean`
+            // never meets a bare `Lean` head. An unreadable directory or entry is not
+            // provably absent and counts (B02-02).
+            || (!self.heads.is_empty()
+                && match fs::read_dir(dir.join(".lake/build/lib/lean")) {
                     Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-                };
-                probe(&p.with_extension("olean")) || probe(&p)
-            })
+                    Ok(entries) => entries.into_iter().any(|ent| match ent {
+                        Err(_) => true,
+                        Ok(ent) => {
+                            let name = ent.file_name();
+                            let stem = Path::new(&name).file_stem().unwrap_or_else(|| name.as_os_str());
+                            names_meet_import_heads(&[stem.to_string_lossy().into_owned()], &self.heads)
+                        }
+                    }),
+                })
             // Second: a guillemet claim («Dep-Extra») whose identifier pieces meet a head,
             // which no exact head compare can.
             || claims.iter().any(|c| c.head().is_some_and(|ch| names_meet_import_heads(&[ch.to_string()], &self.heads)))
@@ -16652,9 +16661,14 @@ mod tests {
     fn source_imports_dangling_symlink_is_not_incomplete() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("tl-srcimp-dangle-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
+        // The link targets live OUTSIDE the walked root: creating one later must not move the
+        // walked directory's own signature, so only the dangling entry's `None`-signature watch
+        // can explain the re-read below.
+        let out = std::env::temp_dir().join(format!("tl-srcimp-dangle-out-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(&out)?;
         fs::write(dir.join("A.lean"), "import Foo\n")?;
-        std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("gone.lean"))?;
-        std::os::unix::fs::symlink(dir.join("missing-dir"), dir.join("gonedir"))?;
+        std::os::unix::fs::symlink(out.join("missing-target"), dir.join("gone.lean"))?;
+        std::os::unix::fs::symlink(out.join("missing-dir"), dir.join("gonedir"))?;
         let si = SourceImports::of_packages([dir.as_path()]);
         assert!(si.read_all, "a dangling symlink is an absence, not an unreadable source");
         assert!(!si.may_import_package(&dir.join("nonexistent-dep"), None), "complete imports stay usable");
@@ -16667,10 +16681,11 @@ mod tests {
         SourceImports::of_packages([dir.as_path()]);
         SourceImports::of_packages([dir.as_path()]);
         assert_eq!(SOURCE_IMPORT_WALKS.with(|c| c.get()) - w, 2, "a dangling entry blocks memoization");
-        fs::write(dir.join("missing-target"), "import NewDep\n")?;
+        fs::write(out.join("missing-target"), "import NewDep\n")?;
         let si2 = SourceImports::of_packages([dir.as_path()]);
         assert!(si2.rels.contains("NewDep"), "a target that appears after the aged read is seen");
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&out);
         Ok(())
     }
 
@@ -16699,13 +16714,24 @@ mod tests {
         fs::write(src.join("B.lean"), "import all «Dep-Extra».X\n")?;
         let si2 = SourceImports::of_packages([src.as_path()]);
         assert!(si2.may_import_package(&dep, None), "a claim the heads name piece by piece counts");
-        // #819 regression: a head meeting only a source file's stem deep in the tree is no
-        // import of the package; the whole-tree fallback that read it as one is out.
+        // A stale prebuilt under a directory stem the heads meet only piece-wise, with no
+        // matching claim left (a renamed library), still counts: the build tree's top level
+        // is read once and each entry's stem is compared piece by piece.
+        fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage dep\nlean_lib Other\n")?;
+        fs::create_dir_all(dep.join(".lake/build/lib/lean/Dep-Extra"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Dep-Extra/X.olean"), b"")?;
+        assert!(si2.may_import_package(&dep, None), "a directory-stem prebuilt the heads meet piece-wise counts");
+        fs::remove_dir_all(dep.join(".lake"))?;
+        // #819 regression: a head meeting only a stem deep in the tree -- a source file's, or
+        // a prebuilt's below the build tree's top level -- is no import of the package; the
+        // whole-tree fallback that read it as one is out, and the top-level read never recurses.
         let src2 = dir.join("src2");
         fs::create_dir_all(&src2)?;
         fs::write(src2.join("C.lean"), "import all Lean.Elab\n")?;
         fs::create_dir_all(dep.join("Zed/Parser"))?;
         fs::write(dep.join("Zed/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        fs::create_dir_all(dep.join(".lake/build/lib/lean/Zed/Parser"))?;
+        fs::write(dep.join(".lake/build/lib/lean/Zed/Parser/Lean.olean"), b"")?;
         let si3 = SourceImports::of_packages([src2.as_path()]);
         assert!(!si3.heads.is_empty() && !si3.may_import_package(&dep, None), "a stem hit is not an import");
         let _ = fs::remove_dir_all(&dir);
@@ -16718,20 +16744,31 @@ mod tests {
     /// re-add exactly what the exclude removed.
     #[test]
     fn all_excluded_glob_lib_seeds_empty_not_the_whole_library() -> Result<()> {
+        // Serialized and Drop-restored like the sibling exclude-env tests: the lock keeps a
+        // concurrent env reader out, and the guard restores on panic too, so a failing assert
+        // between set and restore cannot leak the exclude env into a sibling.
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreExcludeEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreExcludeEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+                    None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+                }
+            }
+        }
+        let _restore = RestoreExcludeEnv(std::env::var_os(crate::splitter::EXCLUDE_ENV));
         let dir = std::env::temp_dir().join(format!("tl-glob-excl-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("src/Audit"))?;
         fs::write(dir.join("src/Audit.lean"), "def a := 1\n")?;
         fs::write(dir.join("src/Audit/Sub.lean"), "def s := 1\n")?;
         let mut pkg = mk_test_pkg(dir.clone());
         pkg.libs.push(mk_test_lib("Globbed", Some("src"), &[], vec![GlobSpec::AndSubmodules("Audit".into())]));
-        let prev = std::env::var_os(crate::splitter::EXCLUDE_ENV);
         std::env::set_var(crate::splitter::EXCLUDE_ENV, "src/Audit.lean,src/Audit/Sub.lean");
         let seeds = lib_kept_module_seeds(&pkg, &pkg.libs[0], "app");
         let whole = lib_sources_all_excluded(&pkg, &pkg.libs[0]);
-        match prev {
-            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
-            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
-        }
         assert_eq!(seeds, Some(Vec::new()), "every expanded module is excluded");
         assert!(!whole, "the whole-library predicate disagrees here (the directory is not excluded)");
         let _ = fs::remove_dir_all(&dir);
