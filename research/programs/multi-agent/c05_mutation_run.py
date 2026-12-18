@@ -117,6 +117,9 @@ for name, rel, old, new, filters in M:
                     "secs": round(time.time() - t0)})
     print(name, res, detail if res != "KILLED" else detail["failed"], flush=True)
 
+# Rebuild from the restored tree: otherwise the test binary left on disk is the last mutant's.
+rebuilt = run(["cargo", "test", "-p", "turbo-lean", "--bin", "turbo-lean", "--no-run"], cwd=REPO, timeout=900).returncode == 0
+print("test binary rebuilt from the clean tree:", rebuilt, flush=True)
 st = run(["git", "status", "--porcelain"], cwd=REPO).stdout
 json.dump({"results": results, "tree_clean_after": st.strip() == ""}, open(os.environ.get("TL_MUTATION_OUT", "/tmp/c05_mutation_results.json"), "w"), indent=1)
 print("tree clean after:", st.strip() == "", flush=True)
