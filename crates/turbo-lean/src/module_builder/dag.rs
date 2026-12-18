@@ -3305,7 +3305,8 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
 /// closed when it is a default target, and so does building any module it resolves. Dependencies
 /// (and non-root resolves of a root directory) keep failing closed at once. Only the containment
 /// refusal (`LakePathRefusal`) is recordable: Lake loads such a lakefile and only the confined
-/// build refuses the directory. A `srcDir` naming a column-0 `def`/`abbrev` of a plain lakefile
+/// build refuses the directory. A `srcDir` naming a column-0 `def`/`abbrev` of a plain
+/// lakefile, or `/`-joining literals and such names (`"src" / "cli"`, `srcRoot / "cli"`),
 /// resolves through the bindings (`parse_lean_path_literal_with_bindings`) the way Lake
 /// evaluates it, so it never reaches this tolerance. What still fails the parse is what the
 /// static reader cannot take: a TOML type error (`srcDir = 42`), an unbound name (a lakefile
@@ -6029,22 +6030,29 @@ pub(super) fn lean_extension_filter(expr: &str) -> Option<(Option<String>, Optio
 
 pub(super) fn parse_lean_path_literal_with_bindings(field: &str, expr: &str, bindings: Option<(&LakefileBindings, usize)>) -> Result<PathBuf> {
     let s = expr.trim();
-    if s.starts_with('"') { return lake_rel_path(field, &plain_string_literal(s)?); }
+    let parts = match lean_scan(s, "/") {
+        Ok((parts, 0)) => parts,
+        _ => Vec::new(),
+    };
+    // One bare string literal takes the direct road. A literal-LED join (`"src" / "cli"`)
+    // must reach the segment loop below instead: `plain_string_literal` refuses the trailing
+    // join, and returning its `?` here would fail the whole parse for a form Lake evaluates.
+    if s.starts_with('"') && parts.len() <= 1 {
+        return lake_rel_path(field, &plain_string_literal(s)?);
+    }
     if let Some((b, line)) = bindings {
-        if let Ok((parts, 0)) = lean_scan(s, "/") {
-            if !parts.is_empty() && (parts.len() > 1 || is_lake_ident(s)) {
-                let mut rel = String::new();
-                for (idx, p) in parts.iter().enumerate() {
-                    let seg_t = p.trim();
-                    let seg = if seg_t.starts_with('"') { plain_string_literal(seg_t)? }
-                        else if let Some((body, _, _)) = (is_lake_ident(seg_t) && !b.rejected.contains(seg_t)).then(|| b.defs.get(seg_t)).flatten().filter(|(_, _, last)| *last < line) {
-                            let bt = body.trim(); anyhow::ensure!(bt.starts_with('"'), "Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean"); plain_string_literal(bt)?
-                        } else { anyhow::bail!("Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean") };
-                    if idx > 0 && !rel.ends_with('/') && !seg.is_empty() { rel.push('/'); }
-                    rel.push_str(&seg);
-                }
-                return lake_rel_path(field, &rel);
+        if !parts.is_empty() && (parts.len() > 1 || is_lake_ident(s)) {
+            let mut rel = String::new();
+            for (idx, p) in parts.iter().enumerate() {
+                let seg_t = p.trim();
+                let seg = if seg_t.starts_with('"') { plain_string_literal(seg_t)? }
+                    else if let Some((body, _, _)) = (is_lake_ident(seg_t) && !b.rejected.contains(seg_t)).then(|| b.defs.get(seg_t)).flatten().filter(|(_, _, last)| *last < line) {
+                        let bt = body.trim(); anyhow::ensure!(bt.starts_with('"'), "Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean"); plain_string_literal(bt)?
+                    } else { anyhow::bail!("Unsupported non-literal path segment `{seg_t}` in `{expr}` in lakefile.lean") };
+                if idx > 0 && !rel.ends_with('/') && !seg.is_empty() { rel.push('/'); }
+                rel.push_str(&seg);
             }
+            return lake_rel_path(field, &rel);
         }
     }
     anyhow::bail!("Unsupported non-literal path expression `{expr}` in lakefile.lean")
