@@ -11400,7 +11400,18 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     }
                 }
             } else {
+                // No `defaultTargets` means every target is selected (`finalize_package_config`
+                // reads an empty list the same way), so this request covers every executable:
+                // one the reader refused errors exactly like a named default target above,
+                // never a silent drop that would report success without the binary.
                 for exe in &pkg.exes {
+                    if let Some(why) = &exe.unsupported {
+                        anyhow::bail!(
+                            "cannot build `{}` (selected by `{}`, which declares no default targets): {why}",
+                            exe.name,
+                            pkg_target_base_name(pkg)
+                        );
+                    }
                     push(pkg, exe);
                 }
             }
