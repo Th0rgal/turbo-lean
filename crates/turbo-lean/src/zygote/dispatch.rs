@@ -5050,6 +5050,18 @@ pub(crate) fn plan_pool_gate_authority(
 ///   full, bound closure; otherwise the gate fails closed (#F1). Without one (delta overlays,
 ///   fallback imports) the gate binds its own snapshot of `root_modules`.
 #[allow(clippy::too_many_arguments)]
+/// The audit rows a CoW pool gate may record for the modules it `audited` (C05 selection
+/// extraction, hashed): all of them only when the request policy equals this process's ambient
+/// policy (`CowAuditPolicy::matches_ambient`), since the store keys audit rows by the ambient
+/// kernel policy digest; otherwise none. Replay rows never depend on the policy.
+fn pool_gate_recorded_audits<'a>(policy: &CowAuditPolicy, audited: &'a [String]) -> &'a [String] {
+    if policy.matches_ambient {
+        audited
+    } else {
+        &[]
+    }
+}
+
 fn audit_cow_pool_closure_oleans(
     store: &TurboStore,
     canon_wt: &Path,
@@ -5205,7 +5217,6 @@ fn audit_cow_pool_closure_oleans(
     if !pending.is_empty() || !pending_audit.is_empty() {
         let mut record =
             snapshot_authority_recorder(store, &cfg, snap, effective_lean_path, None)?;
-        let record_audits = policy.matches_ambient;
         replay_and_audit_on_bound_snapshot(
             &store.root,
             &cfg,
@@ -5214,9 +5225,7 @@ fn audit_cow_pool_closure_oleans(
             &pending_audit,
             audit_batch_size().max(32),
             Some(&|cmd: &mut Command, chunk: &[String]| policy.apply(cmd, chunk)),
-            // Replay is policy-independent; audit rows only when the store's ambient policy
-            // digest describes the policy this gate applied.
-            &mut |replayed, audited| record(replayed, if record_audits { audited } else { &[] }),
+            &mut |replayed, audited| record(replayed, pool_gate_recorded_audits(&policy, audited)),
         )
         .context("CoW pool `.olean` closure failed independent kernel replay & policy axiom audit")?;
     }
@@ -7520,6 +7529,43 @@ mod cow_attach_scope_tests {
             Path::new("/nonexistent/bin/lean"),
             &[],
         )
+    }
+
+    /// C05: the ambient conditional of the pool gate's audit rows, on resolved policies. The
+    /// ambient policy passes the audited modules through; a request policy that differs from the
+    /// ambient one (an extra allowed axiom, a strict-standard mismatch) records no audit row.
+    #[test]
+    fn pool_gate_records_audit_rows_only_under_the_ambient_policy() {
+        let _env_guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<String> = REQUEST_POLICY_KEYS
+            .iter()
+            .flat_map(|k| [k.to_string(), format!("{k}_FROM_CONFIG")])
+            .chain([STRICT_STANDARD_AXIOMS_ENV.to_string()])
+            .collect();
+        let saved: Vec<_> = keys.iter().map(|k| (k.clone(), std::env::var_os(k))).collect();
+        for k in &keys {
+            std::env::remove_var(k);
+        }
+        let cfg = synth_cfg();
+        let audited = ["M.A".to_string(), "M.B".to_string()];
+        let ambient = CowAuditPolicy::resolve(&cfg, &eff_policy(&[], "tc-a", &[]));
+        assert!(ambient.matches_ambient);
+        assert_eq!(pool_gate_recorded_audits(&ambient, &audited), &audited[..]);
+        let lax = CowAuditPolicy::resolve(&cfg, &eff_policy(&[("TURBO_LEAN_ALLOWED_AXIOMS", "sorryAx")], "tc-a", &["sorryAx"]));
+        assert!(!lax.matches_ambient);
+        assert!(pool_gate_recorded_audits(&lax, &audited).is_empty(), "a non-ambient policy records no audit row");
+        // A strict-standard request while this process is not strict.
+        let mut strict = eff_policy(&[], "tc-a", &[]);
+        strict.effective_env.insert(STRICT_STANDARD_AXIOMS_ENV.to_string(), "1".to_string());
+        let strict_mismatch = CowAuditPolicy::resolve(&cfg, &strict);
+        assert!(strict_mismatch.strict_standard && !strict_mismatch.matches_ambient);
+        assert!(pool_gate_recorded_audits(&strict_mismatch, &audited).is_empty());
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
     }
 
     #[test]

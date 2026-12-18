@@ -6236,6 +6236,106 @@ mod memory_admission_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejection_before_owned_sigkill_is_terminal() {
+        use std::os::unix::process::ExitStatusExt;
+        // The child's SIGKILL lands in the process-global failed-child ledger: serialize with
+        // the tests that read it.
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let marker = std::env::temp_dir().join(format!("replay-rejection-{}-{}", std::process::id(), next_tmp_id()));
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", r#"echo 'kernel exception: declaration type mismatch' >&2; : > "$1"; exec sleep 15"#, "child"]).arg(&marker);
+        let token = crate::module_builder::ChildCancel::default();
+        let out = crate::module_builder::run_command_with_timeout_pinned_fd_observed(
+            &mut cmd, std::time::Duration::from_secs(8), false, None,
+            &|_| {
+                for _ in 0..500 {
+                    if marker.exists() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                token.request();
+            }, Some(&token),
+        ).unwrap();
+        std::fs::remove_file(marker).unwrap();
+        assert!(token.delivered());
+        assert_eq!(out.status.signal(), Some(libc::SIGKILL));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("kernel exception"));
+        if let Err(e) = attempt_outcome(Ok(out), Some(&token)) {
+            assert!(!e.is::<ReplayPreempted>(), "kernel rejection was forgiven as preemption");
+        }
+    }
+
+    /// Controls for `rejection_before_owned_sigkill_is_terminal` (Director review of `5c45d6c`),
+    /// on real children through the owning wait loop: a child reports a kernel rejection on
+    /// stderr, then our owned cancellation kills it.
+    /// - classifier: the end is `Correctness` (the rejection stands before the owned kill);
+    /// - ledger: the attempt is the child's own failure, not a cancellation, and its `SIGKILL`
+    ///   stays recorded (never forgiven);
+    /// - terminal: the replay ladder stops on it after that one run, with no retry;
+    /// - non-vacuous: the same child without the rejection, under the same owned kill, is a
+    ///   cancellation (`ReplayPreempted`) whose status is forgiven.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejection_before_owned_sigkill_controls() {
+        use std::os::unix::process::ExitStatusExt;
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let run = |line: &str| {
+            let marker = std::env::temp_dir().join(format!("replay-rejection-ctl-{}-{}", std::process::id(), next_tmp_id()));
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", r#"echo "$2" >&2; : > "$1"; exec sleep 15"#, "child"]).arg(&marker).arg(line);
+            let token = crate::module_builder::ChildCancel::default();
+            let out = crate::module_builder::run_command_with_timeout_pinned_fd_observed(
+                &mut cmd,
+                std::time::Duration::from_secs(8),
+                false,
+                None,
+                &|_| {
+                    for _ in 0..500 {
+                        if marker.exists() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    token.request();
+                },
+                Some(&token),
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&marker);
+            assert!(token.delivered());
+            assert_eq!(out.status.signal(), Some(libc::SIGKILL));
+            (out, token)
+        };
+        use super::super::recovery::{classify, ChildEnd, FailureClass, Ladder, OomEvidence, Step};
+
+        // The rejection, then our owned kill.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let (out, token) = run("kernel exception: declaration type mismatch");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let class = classify(ChildEnd::of(&out.status), token.delivered(), OomEvidence::for_attempt(None), true, &stderr);
+        assert_eq!(class, Some(FailureClass::Correctness), "classifier: the rejection stands");
+        let kept = attempt_outcome(Ok(out), Some(&token)).expect("the child's own failure, not a cancellation");
+        assert_eq!(kept.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
+            Some(libc::SIGKILL),
+            "ledger: the rejected child's SIGKILL is never forgiven"
+        );
+        let mut ladder = Ladder::new(vec!["A".into(), "B".into()]);
+        ladder.started();
+        ladder.on_failure(class.unwrap(), "rejection");
+        assert!(matches!(ladder.next(), Step::Fail(_)), "terminal: no retry");
+        assert_eq!(ladder.runs, 1);
+
+        // Control: no rejection, the same owned kill: a cancellation, forgiven.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let (out, token) = run("still replaying");
+        let err = attempt_outcome(Ok(out), Some(&token)).expect_err("an owned kill of a clean child is a cancellation");
+        assert!(err.is::<ReplayPreempted>());
+        assert_eq!(crate::shm_cache::take_recorded_child_exit_status(), None, "the cancelled child's status is forgiven");
+    }
+
     /// The owning wait loop, on real processes:
     /// - a requested cancellation is delivered to the unreaped child, the child dies of `SIGKILL`,
     ///   and the attempt is cancelled. The child is reaped before the runner returns, and the slot

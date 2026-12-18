@@ -907,6 +907,7 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn gate_cow_pool_worktree_sources",
             // C05 selection extraction: pool-gate rows, audit rows only under the ambient policy.
             "fn audit_cow_pool_closure_oleans",
+            "fn pool_gate_recorded_audits",
         ],
     ),
     (
@@ -1020,13 +1021,27 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
     (
         "module_builder/dep_cone.rs",
         include_str!("../module_builder/dep_cone.rs"),
-        &["fn record_dep_cone_authority"],
+        &[
+            "fn record_dep_cone_authority",
+            // Which cones are verified and which cone owns a module (Director review of
+            // `5c45d6c`: ownership is a selection decision).
+            "impl DepConeSet",
+            "fn dep_cone_set",
+            "fn dep_cone_set_for",
+        ],
     ),
     ("pack/archive.rs", include_str!("../pack/archive.rs"), &["fn import_pack_replay_authority"]),
     (
         "pack/manifest.rs",
         include_str!("../pack/manifest.rs"),
-        &["fn pack_manifest_has_verified_ed25519", "fn verify_pack_manifest_ed25519"],
+        &[
+            "fn pack_manifest_has_verified_ed25519",
+            "fn verify_pack_manifest_ed25519",
+            // What the signature covers (verification semantics).
+            "fn compute_pack_attestation_digest_with_version",
+            "fn decode_hex_fixed",
+            "fn hash_lp",
+        ],
     ),
     ("trusted_tools.rs", include_str!("../trusted_tools.rs"), &["fn trusted_sys_path"]),
     (
@@ -5853,17 +5868,17 @@ mod worker_embed_tests {
         "authority_pack.rs::check_bundle_bounds", "zygote/budget.rs::child_rlimit_mb",
         "zygote/spine.rs::child_status", "module_builder/host_effects.rs::chunk_child_statuses",
         "module_builder/freshness.rs::clone", "zygote/closure.rs::closure_cache_base",
-        "module_builder/freshness.rs::closure_memo_is_fresh", "zygote/worker.rs::code",
-        "zygote/spine.rs::collect", "?::command", "lake_build/build.rs::commit",
-        "zygote/worker.rs::compiler_failure",
+        "module_builder/freshness.rs::closure_memo_is_fresh", "module_builder/dag.rs::cmp",
+        "zygote/worker.rs::code", "zygote/spine.rs::collect", "?::command",
+        "lake_build/build.rs::commit", "zygote/worker.rs::compiler_failure",
         "module_builder/freshness.rs::compute_env_digest_and_root",
         "db.rs::compute_import_cone_mac", "db.rs::compute_kernel_authority_mac",
         "module_builder/freshness.rs::compute_module_artifact_tier_digests_with_policy",
-        "pack/manifest.rs::compute_pack_attestation_digest_with_version",
-        "zygote/spine.rs::confirm", "zygote/closure.rs::ctime_ns",
-        "splitter.rs::current_policy_identity", "pack/manifest.rs::decode_hex_fixed", "?::default",
+        "module_builder/dep_cone.rs::cone_store_root_for", "zygote/spine.rs::confirm",
+        "zygote/closure.rs::ctime_ns", "splitter.rs::current_policy_identity", "?::default",
         "module_builder/host_effects.rs::deliver", "module_builder/host_effects.rs::delivered",
-        "module_builder/dep_cone.rs::dep_cone_set", "module_builder/freshness.rs::disallowed_roots",
+        "module_builder/dep_cone.rs::dep_cone_keys",
+        "module_builder/freshness.rs::disallowed_roots",
         "module_builder/dag.rs::discover_host_installed_lean_githashes", "?::drop",
         "phase_timing.rs::elapsed", "db.rs::emit_replay_skip_note",
         "module_builder/freshness.rs::ensure_node_closure",
@@ -5884,9 +5899,9 @@ mod worker_embed_tests {
         "module_builder/freshness.rs::is_tc_olean_cached",
         "zygote/closure.rs::is_toolchain_dir_match", "db.rs::is_well_formed",
         "module_builder/dep_cone.rs::lib_dirs", "zygote/audit.rs::live_children", "?::load",
-        "db.rs::load_verified_replay_hmac_key", "zygote/spine.rs::lock", "db.rs::mac_eq",
-        "zygote/closure.rs::materialize", "zygote/budget.rs::memory_kill_note",
-        "module_builder/freshness.rs::merge_reach_bits",
+        "module_builder/dep_cone.rs::load_dep_cone_set", "db.rs::load_verified_replay_hmac_key",
+        "zygote/spine.rs::lock", "db.rs::mac_eq", "zygote/closure.rs::materialize",
+        "zygote/budget.rs::memory_kill_note", "module_builder/freshness.rs::merge_reach_bits",
         "zygote/dispatch.rs::module_name_to_lean_paths",
         "module_builder/dag.rs::module_name_to_rel_slash", "?::new",
         "module_builder/freshness.rs::new_with_extra_root_lib", "?::next",
@@ -5894,7 +5909,8 @@ mod worker_embed_tests {
         "db.rs::note_authority_row", "db.rs::now_unix", "zygote/audit.rs::observe",
         "zygote/audit.rs::observed_mb", "?::of", "module_builder/dag.rs::olean_root_ptr_offset",
         "module_builder/host_effects.rs::olean_search_dirs", "zygote/recovery.rs::on_failure",
-        "zygote/recovery.rs::on_success", "?::open", "module_builder/dep_cone.rs::owner",
+        "zygote/recovery.rs::on_success", "?::open",
+        "module_builder/dep_cone.rs::open_dep_cone_dir_fd", "module_builder/dep_cone.rs::owner",
         "mcp.rs::parse", "kernel.rs::parse_compiled_csimp_observation_json",
         "module_builder/freshness.rs::path_olean_stat_sig",
         "zygote/audit.rs::plan_memory_weighted_replay_slices", "zygote/audit.rs::preemption_victim",
@@ -5934,6 +5950,7 @@ mod worker_embed_tests {
         "module_builder/host_effects.rs::try_build_lean_search_path",
         "c_abi.rs::turbo_spec_verify_hygiene_item_admitted",
         "module_builder/freshness.rs::update_lp", "db.rs::upsert",
+        "module_builder/dep_cone.rs::usable_cone_roots",
         "zygote/audit.rs::validate_untrusted_audit_caller_paths",
         "module_builder/freshness.rs::verified_dep_digest", "lake_build/build.rs::verify",
         "module_builder/freshness.rs::verify_audited_in_store_authority",
@@ -5946,7 +5963,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "8f0c5a9fc90890230894dbf8fbd1add69d4e795fbb65271d202692074f62d9c2";
+        "d30c4d8ba498531837d063a572c4641f3a8ccef66b4530929a3548666f2b256d";
 
     /// Blank only the test module declaration or body. Keep every byte offset
     /// and line number so subsequent writers are checked against the original spans.

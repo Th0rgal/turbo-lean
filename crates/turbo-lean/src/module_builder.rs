@@ -777,6 +777,52 @@ mod tests {
         let udag = build_module_dag_with_trust(&ucfg, &[], true)?;
         assert!(udag.nodes.keys().all(|m| m.starts_with("App")), "{:?}", udag.nodes.keys());
 
+        // C05 selection extraction: each gate of `record_dep_cone_authority` closed alone, on the
+        // same published cones, into a fresh consumer store. None grants replay authority.
+        let stage_cones = |env: &dyn Fn(&str) -> Option<String>, only: Option<&str>| -> BTreeMap<String, Vec<DepConeInstallModule>> {
+            let mut by_key: BTreeMap<String, Vec<DepConeInstallModule>> = BTreeMap::new();
+            for p in pubs.iter().filter(|p| only.is_none_or(|m| p.module == m)) {
+                let mut files = BTreeMap::new();
+                for (suffix, f, _) in &p.files {
+                    files.insert(suffix.clone(), (f.clone(), stage.join(&f.blake3)));
+                }
+                by_key.entry(p.key.clone()).or_default().push(DepConeInstallModule {
+                    module: p.module.clone(),
+                    files,
+                    csimp_posture: None,
+                    env_digest: env(&p.env_digest),
+                });
+            }
+            by_key
+        };
+        let producer_env = |d: &str| Some(d.to_string());
+        let gate = |name: &str, cfg: &ProjectConfig, source: DepConeSource, cones: BTreeMap<String, Vec<DepConeInstallModule>>| {
+            let root = dir.join(format!("gate-{name}"));
+            let mut store = TurboStore::open(Some(&root)).unwrap();
+            set_dep_cone_store_root(Some(&root));
+            install_dep_cones(&mut store, cfg, source, cones, &["trusted"]).unwrap()
+        };
+        // A local source (chosen by the working tree) never vouches for authority.
+        let tcfg = resolve_project_config(&proj)?;
+        let rep = gate("local", &tcfg, DepConeSource::Local, stage_cones(&producer_env, None));
+        assert_eq!((rep.replay_authority_rows, rep.modules_without_authority), (0, 2), "local source: {rep:?}");
+        // The producer's environment digest must equal this closure's.
+        let rep = gate("env", &ucfg, DepConeSource::Pinned, stage_cones(&|_| Some("00".repeat(32)), None));
+        assert_eq!((rep.replay_authority_rows, rep.modules_without_authority), (0, 2), "producer env mismatch: {rep:?}");
+        let rep = gate("noenv", &ucfg, DepConeSource::Pinned, stage_cones(&|_| None, None));
+        assert_eq!((rep.replay_authority_rows, rep.modules_without_authority), (0, 2), "no producer env: {rep:?}");
+        // A module with allowed FFI never gets a replay row from a cone.
+        {
+            let _ffi = ScopedEnvVar::set("TURBO_LEAN_ALLOWED_FFI", "DepUsed.Base=usedVal=c_used_val");
+            let rep = gate("ffi", &ucfg, DepConeSource::Pinned, stage_cones(&producer_env, None));
+            assert_eq!(rep.replay_authority_rows, 1, "only DepLint.Top: {rep:?}");
+        }
+        // A closure that does not resolve entirely to cone files (DepLint's cone without the
+        // DepUsed cone it imports) grants nothing.
+        let rep = gate("closure", &ucfg, DepConeSource::Pinned, stage_cones(&producer_env, Some("DepLint.Top")));
+        assert_eq!(rep.replay_authority_rows, 0, "closure outside the cones: {rep:?}");
+        set_dep_cone_store_root(Some(&consumer_root));
+
         let used_key = pubs
             .iter()
             .find(|p| p.module == "DepUsed.Base")
