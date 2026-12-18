@@ -8932,12 +8932,16 @@ impl NamespaceClaim {
 
 /// The module names a `lakefile.lean` can make importable, read from its literal `lean_lib` /
 /// `lean_exe` declarations (`roots` default to the target name; `globs`; an executable's `root`),
-/// even when the static gate refuses the file for its recipe code. `None` (fail closed) unless the
-/// file provably registers no other library: no command that can declare or alter one (`macro`,
-/// `syntax`, `elab`, `notation`, `attribute`, `run_cmd`, `initialize`, `meta`, `#eval`, ...), no
-/// other use of `lean_lib`/`lean_exe`/`LeanLibConfig`/`LeanExeConfig`, no `package` `buildDir`/`leanLibDir`,
-/// no import beyond `Lake`/`Lean`/`Std`/`Init`, and every header and `roots`/`globs`/`root` field
-/// literal and on one line.
+/// even when the static gate refuses the file for its recipe code. `None` (fail closed) unless
+/// every construct in the file is one this reader knows cannot declare or alter a library: no
+/// command that can register one (`macro`, `syntax`, `elab`, `notation`, `attribute`, `run_cmd`,
+/// `initialize`, `meta`, `#eval`, ...), no other use of `lean_lib`/`lean_exe`, no
+/// `LeanLibConfig`/`LeanExeConfig` qualified or not, no attribute outside Lake's target tags and
+/// `noinline`, no column-0 line outside the commands pass 1 lists (Lake reads `where` fields by
+/// indentation, so an unknown column-0 line may be configuration, not code), no `package`
+/// `buildDir`/`leanLibDir`, no import beyond `Lake`/`Lean`/`Std`/`Init` (read as tokens, the
+/// whole module list on the line), and every header and `roots`/`globs`/`root` field literal
+/// and on one line.
 pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<NamespaceClaim>> {
     const FORBIDDEN: [&str; 24] = [
         "macro", "macro_rules", "syntax", "declare_syntax_cat", "elab", "elab_rules", "notation", "infix", "infixl",
@@ -8964,13 +8968,47 @@ pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<Namespa
     let mut headers = Vec::new();
     for (n, line) in lines.iter().enumerate() {
         let ws = words(line);
-        // `x.prefix` is a projection, not the `prefix` command.
-        if ws.iter().any(|(at, w)| FORBIDDEN.contains(&w.as_str()) && !line[..*at].ends_with('.')) { return None; }
-        if let Some(m) = line.strip_prefix("import ") {
-            if !m.split_whitespace().all(|m| ["Lake", "Lean", "Std", "Init"].iter().any(|r| m == *r || m.starts_with(&format!("{r}.")))) { return None; }
+        // `x.prefix` is a projection, not the `prefix` command; the two config types stay
+        // forbidden even qualified (`Lake.LeanLibConfig` builds the same value).
+        if ws.iter().any(|(at, w)| FORBIDDEN.contains(&w.as_str())
+            && (!line[..*at].ends_with('.') || matches!(w.as_str(), "LeanLibConfig" | "LeanExeConfig"))) { return None; }
+        // Every `@[...]` must hold only names this reader knows cannot register machinery
+        // (`@[command_elab x] def c ...` runs at elaboration and can declare a library):
+        // Lake's target tags, or `noinline` (a compiler hint; verso's lakefile carries it).
+        let mut attrs = *line;
+        while let Some(k) = attrs.find("@[") {
+            let after = &attrs[k + 2..];
+            let end = after.find(']')?; // unclosed on this line: fail closed
+            if after[..end].split(',').any(|a| { let a = a.trim(); !(LAKE_TARGET_ATTRS.contains(&a) || a == "noinline") }) { return None; }
+            attrs = &after[end + 1..];
+        }
+        // A column-0 line is a command, and only commands this reader knows cannot register a
+        // library elsewhere are admitted: Lake reads `where` fields by indentation, so an
+        // unknown column-0 line (`roots := #[`X]` continuing a block, say) may be configuration.
+        if !line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+            const COMMANDS: [&str; 20] = [
+                "import", "open", "package", "require", "lean_lib", "lean_exe", "input_dir",
+                "input_file", "def", "private", "structure", "abbrev", "namespace", "end",
+                "section", "variable", "script", "package_facet", "module_facet", "library_facet",
+            ];
+            let mut head = *line;
+            while let Some(r) = head.strip_prefix("@[").and_then(|a| a.find(']').map(|e| a[e + 1..].trim_start())) { head = r; }
+            let first: String = head.chars().take_while(|c| is_id(*c)).collect();
+            if !head.is_empty() && !COMMANDS.contains(&first.as_str()) { return None; }
+        }
+        // `import` is read as a token: Lean takes any whitespace after the keyword, so an
+        // `"import "` prefix test lets `import<TAB>M` or a lone `import` (module on the next
+        // line) through. Only a column-0 import whose whole module list is on the line is
+        // checkable at all; `x.import` is a projection.
+        if let Some((at, _)) = ws.iter().find(|(at, w)| w == "import" && !line[..*at].ends_with('.')) {
+            let m = &line[*at + "import".len()..];
+            if *at != 0 || m.trim().is_empty()
+                || !m.split_whitespace().all(|m| ["Lake", "Lean", "Std", "Init"].iter().any(|r| m == *r || m.starts_with(&format!("{r}.")))) { return None; }
         }
         // The `package` block must keep the default build tree, which the prebuilt check reads.
-        if let Some(rest) = line.strip_prefix("package ") {
+        // Triggered on the token: `package«x» where` (no space) is a valid header too.
+        if ws.first().is_some_and(|(at, w)| *at == 0 && w == "package") {
+            let Some(rest) = line.strip_prefix("package ") else { return None };
             if rest.contains(['{', ':']) || !(rest.trim_end().ends_with("where") || words(rest).len() == 1) { return None; }
             if lakefile_block_fields(&lines[n + 1..])?.iter().any(|(k, _)| matches!(k.as_str(), "buildDir" | "leanLibDir")) { return None; }
         }
@@ -9017,9 +9055,25 @@ pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<Namespa
 /// up to the next column-0 line): `(key, Some(value))` for a field whose value ends on its line,
 /// `(key, None)` for one continued on later lines. `None` (fail closed, B02-01) unless every
 /// top-level line is positively a `key := ...` field with an identifier key and brackets balance:
-/// a split `roots\n  := ...`, a bare continuation or a stray statement is never "absent".
+/// a split `roots\n  := ...`, a bare continuation or a stray statement is never "absent", and a
+/// `;` at bracket depth 0 (Lake separates fields with `sepByIndentSemicolon`) is a second field
+/// on the line, not part of the first one's value.
 pub(super) fn lakefile_block_fields(body: &[&str]) -> Option<Vec<(String, Option<String>)>> {
-    let delta = |l: &str| l.chars().map(|c| match c { '(' | '[' | '{' | '⟨' => 1i64, ')' | ']' | '}' | '⟩' => -1, _ => 0 }).sum::<i64>();
+    // Bracket depth after `l`, starting from `start`; `None` for a depth-0 `;` (B02-07:
+    // `srcDir := "s"; roots := #[`X]` holds a second field this one-field-per-line read
+    // would otherwise fold into the first field's value).
+    let scan = |l: &str, start: i64| -> Option<i64> {
+        let mut depth = start;
+        for c in l.chars() {
+            match c {
+                '(' | '[' | '{' | '⟨' => depth += 1,
+                ')' | ']' | '}' | '⟩' => depth -= 1,
+                ';' if depth <= 0 => return None,
+                _ => {}
+            }
+        }
+        Some(depth)
+    };
     let (mut fields, mut depth): (Vec<(String, Option<String>)>, i64) = (Vec::new(), 0);
     for line in body.iter().take_while(|l| l.starts_with(char::is_whitespace) || l.trim().is_empty()) {
         let t = line.trim();
@@ -9028,10 +9082,10 @@ pub(super) fn lakefile_block_fields(body: &[&str]) -> Option<Vec<(String, Option
             let (key, val) = t.split_once(":=")?;
             let key = key.trim();
             if key.is_empty() || !key.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '\'' | '.' | '!' | '?')) { return None; }
-            depth = delta(val);
+            depth = scan(val, 0)?;
             fields.push((key.to_string(), (depth == 0).then(|| val.to_string())));
         } else {
-            depth += delta(t);
+            depth = scan(t, depth)?;
         }
         if depth < 0 { return None; }
     }
@@ -16040,9 +16094,24 @@ mod tests {
         assert_eq!(ok, vec![NamespaceClaim::Prefix(vec!["Hidden".into()])]);
         for split in ["lean_lib Visible where\n  roots\n    := #[`Hidden]\n", "lean_lib Visible where\n  globs\n    := #[`Hidden]\n",
             "lean_exe vis where\n  root\n    := `Hidden\n", "lean_lib Visible where\n  roots := #[`A,\n    `Hidden]\n",
-            "lean_lib Visible where\n  precompileModules\n", "lean_lib Visible where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"\n", "package other where\n  buildDir\n    := \"o\"\n"] {
+            "lean_lib Visible where\n  precompileModules\n", "lean_lib Visible where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"\n", "package other where\n  buildDir\n    := \"o\"\n",
+            // B02-07: a second field behind a depth-0 `;` (Lake's `sepByIndentSemicolon`), a
+            // column-0 continuation line, a bare or glued `package` header, a tokenized or
+            // truncated import, and an attribute or qualified config type outside the known
+            // set each fail closed.
+            "lean_lib Visible where\n  srcDir := \"s\"; roots := #[`Hidden]\n",
+            "package other where\n  srcDir := \"s\"; buildDir := \"o\"\n",
+            "lean_lib Visible where\nroots := #[`Hidden]\n",
+            "package\n", "package«other» where\n  buildDir := \"o\"\n",
+            "import\tMathlib\nlean_lib Visible\n", "import\nMathlib\nlean_lib Visible\n",
+            "@[command_elab x] def e := 1\nlean_lib Visible\n",
+            "def cfg : Lake.LeanLibConfig := {}\nlean_lib Visible\n"] {
             assert!(read(split)?.is_none(), "{split}");
         }
+        // The admitted column-0 shapes stay readable: a compiler-hint attribute (verso), a
+        // tokenized import of an allowlisted root.
+        assert!(read("@[noinline] def y := 1\nlean_lib Visible\n")?.is_some());
+        assert!(read("import Lake.DSL\nlean_lib Visible\n")?.is_some());
         // A multi-line value of a field that names no module is still read.
         assert!(read("lean_lib Visible where\n  moreLeanArgs := #[\"-a\",\n    \"-b\"]\n  roots := #[`V]\n")?.is_some());
         let _ = fs::remove_dir_all(&dir);
