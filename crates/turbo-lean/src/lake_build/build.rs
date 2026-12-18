@@ -2290,14 +2290,19 @@ fn run_build(
                 "shards_seeded": seeded_shards, "elapsed_ms": dur_ms,
             }));
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                let mut obj = serde_json::json!({
                     "status": if cache_hit { "cache_hit" } else { "built" }, "audited": audited, "audit_mode": audit_mode,
                     "build_engine": "native_module_dag", "target_cone_scoped": true, "targets": targets,
                     "modules_total": build_report.modules_total, "modules_up_to_date_reused": build_report.modules_up_to_date_reused,
                     "modules_compiled": build_report.modules_compiled, "modules_cached": build_report.modules_cached,
                     "shards_seeded": seeded_shards, "config_digest": build_report.config_digest,
                     "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest, "elapsed_ms": dur_ms
-                }))?);
+                });
+                if build_report.rbe_remote_hits > 0 || build_report.rbe_local_fallbacks > 0 {
+                    obj["rbe_remote_hits"] = serde_json::json!(build_report.rbe_remote_hits);
+                    obj["rbe_local_fallbacks"] = serde_json::json!(build_report.rbe_local_fallbacks);
+                }
+                println!("{}", serde_json::to_string_pretty(&obj)?);
             } else {
                 println!("[turbo-lean] BUILT TARGET CONE {} ({} modules: {} reused, {} cached, {} compiled in {} ms)",
                     project_name, build_report.modules_total, build_report.modules_up_to_date_reused,
@@ -2553,7 +2558,7 @@ fn run_build(
                 "shards_seeded": seeded_shards, "elapsed_ms": dur_ms,
             }));
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                let mut obj = serde_json::json!({
                     "status": "built", "audited": audited, "audit_mode": audit_mode, "build_engine": "native_module_dag",
                     "action_key": action_key, "interface_hash": interface_hash, "module_full_published": !manifest_hash.is_empty(),
                     "manifest_hash": manifest_hash, "artifacts_stored": outputs.len(), "materialized_files": linked,
@@ -2561,8 +2566,14 @@ fn run_build(
                     "modules_up_to_date_reused": build_report.modules_up_to_date_reused,
                     "modules_compiled": build_report.modules_compiled, "modules_cached": build_report.modules_cached,
                     "config_digest": build_report.config_digest,
-                    "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest, "elapsed_ms": dur_ms
-                }))?);
+                    "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest,
+                    "elapsed_ms": dur_ms
+                });
+                if build_report.rbe_remote_hits > 0 || build_report.rbe_local_fallbacks > 0 {
+                    obj["rbe_remote_hits"] = serde_json::json!(build_report.rbe_remote_hits);
+                    obj["rbe_local_fallbacks"] = serde_json::json!(build_report.rbe_local_fallbacks);
+                }
+                println!("{}", serde_json::to_string_pretty(&obj)?);
             } else if manifest_hash.is_empty() {
                 println!("[turbo-lean] BUILT {} (full action not cached)", project_name);
             } else {

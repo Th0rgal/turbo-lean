@@ -30,6 +30,7 @@ mod onboarding;
 mod pack;
 pub mod phase_timing;
 mod pr_verify;
+pub mod rbe;
 pub mod receipt;
 pub mod remote_prebuild;
 pub mod server;
@@ -43,6 +44,7 @@ pub mod zygote;
 pub use fast_check::*;
 pub use lake_build::*;
 pub use pr_verify::*;
+pub use rbe::*;
 
 /// Deterministic BLAKE3 digest of all Rust sources, Lean specs/workers, and compiled C-ABI inputs
 /// baked at build time by `crates/turbo-lean/build.rs`.
@@ -147,6 +149,11 @@ enum Commands {
         /// severity, file, line, column, message
         #[arg(long)]
         diagnostics_out: Option<PathBuf>,
+        /// Stateless remote elaboration pool endpoint (`http://...`, `https://...`, or
+        /// `vsock://<cid>:<port>`; falls back to `TURBO_LEAN_RBE_URL`, with instant local fallback
+        /// on `503`/timeout/error)
+        #[arg(long, env = "TURBO_LEAN_RBE_URL")]
+        remote: Option<String>,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -215,6 +222,10 @@ enum Commands {
         /// Compute the exact union of affected modules across all `.lean` and Lake input files changed since `<git-rev>`
         #[arg(long)]
         changed_from: Option<String>,
+        /// Refine dependent impact using the declaration-level constant-cone index (`DeclConeIndex`,
+        /// respecting `Prop` proof irrelevance vs `def` body propagation)
+        #[arg(long, default_value_t = false)]
+        decl_cone: bool,
     },
     /// Run local multi-core CPU fast counterexample search with Lean-kernel witness certification
     FastCheck {
@@ -1582,6 +1593,7 @@ fn run(cli: Cli) -> Result<()> {
         project_dir,
         rev,
         changed_from,
+        decl_cone,
     } = cli.command
     {
         if rev.is_some() && changed_from.is_some() {
@@ -1602,10 +1614,19 @@ fn run(cli: Cli) -> Result<()> {
             (None, None) => {
                 anyhow::bail!("Either `<file>` or `--changed-from <git-rev>` must be provided")
             }
-            (None, Some(base_rev)) => {
-                lake_build::run_impact_changed_from_command(cli.json, base_rev, project_dir)
-            }
-            (Some(path), None) => lake_build::run_impact_command(cli.json, path, project_dir, rev),
+            (None, Some(base_rev)) => lake_build::run_impact_changed_from_command_with_options(
+                cli.json,
+                base_rev,
+                project_dir,
+                decl_cone,
+            ),
+            (Some(path), None) => lake_build::run_impact_command_with_options(
+                cli.json,
+                path,
+                project_dir,
+                rev,
+                decl_cone,
+            ),
         };
     }
     if let Commands::Mcp { ref project_dir } = cli.command {
@@ -2160,18 +2181,24 @@ fn run(cli: Cli) -> Result<()> {
             seed_shards,
             audit,
             diagnostics_out,
+            remote,
             ..
-        } => lake_build::run_build_command_with_diagnostics_and_audit(
-            &mut store,
-            cli.json,
-            targets,
-            project_dir,
-            trust_domain,
-            pin_level,
-            seed_shards,
-            diagnostics_out.as_deref(),
-            audit,
-        ),
+        } => {
+            if let Some(rem_url) = remote.as_ref().filter(|s| !s.trim().is_empty()) {
+                std::env::set_var(rbe::RBE_URL_ENV, rem_url.trim());
+            }
+            lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store,
+                cli.json,
+                targets,
+                project_dir,
+                trust_domain,
+                pin_level,
+                seed_shards,
+                diagnostics_out.as_deref(),
+                audit,
+            )
+        }
 
         Commands::HydrateTraces { project_dir } => {
             lake_build::run_hydrate_traces_command(cli.json, project_dir)

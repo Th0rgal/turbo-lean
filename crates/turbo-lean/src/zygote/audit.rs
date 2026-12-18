@@ -358,6 +358,9 @@ pub(super) fn bind_audit_closure(
         }
         let binding = snap.binding();
         if snap.materialized.is_some() && binding == ClosureBinding::Bound {
+            for (src_path, _) in snap.entries.values().flatten() {
+                crate::db::collapse_olean_file_hugepages(src_path);
+            }
             return Ok(snap);
         }
         let detail = snap.bind_failure_detail(binding);
