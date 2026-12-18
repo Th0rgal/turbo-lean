@@ -4901,6 +4901,67 @@ fn evict_idle_singleflight_locks<K>(
     }
 }
 
+/// What the CoW pool gate still has to verify for the modules of one bound closure.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolGatePlan {
+    /// Reused from this process's per-cone verdict memo.
+    pub(crate) memo_hits: usize,
+    /// Reused from a store row that settles the module (audit row, or replay row when no
+    /// policy audit is needed).
+    pub(crate) store_hits: usize,
+    /// Policy-audited modules whose store replay row is reused: audited, not replayed again.
+    pub(crate) replay_rows_for_audit: usize,
+    /// Modules to kernel-replay.
+    pub(crate) pending: Vec<String>,
+    /// Modules to policy-audit (`--skip-child-replay`): each is in `pending` or holds a replay row.
+    pub(crate) pending_audit: Vec<String>,
+}
+
+/// Plans the CoW pool gate over `mods` (in closure order) from the memo (`memo_hit(module,
+/// needs_audit)`) and the store's replay/audit authority, looked up along `lean_path`.
+///
+/// A module needing a policy audit is settled only by an audit row (and only when
+/// `audit_rows_usable`: the store's ambient policy is the gate's). Without one, its replay row
+/// still stands for the replay half: the audit then runs with `--skip-child-replay` on bytes the
+/// row attests, exactly as after this gate's own replay phase. Replay rows of a run interrupted
+/// before its audit phase (audit rows are recorded only once every module replayed) are thereby
+/// reused instead of replayed again; they were the 729 rows a same-binary resume did not reuse
+/// in EXP-C03.
+pub(crate) fn plan_pool_gate_authority(
+    store: &TurboStore,
+    cfg: &crate::module_builder::ProjectConfig,
+    lean_path: &str,
+    mods: &[(String, PathBuf)],
+    needs_audit: &std::collections::BTreeSet<String>,
+    audit_rows_usable: bool,
+    mut memo_hit: impl FnMut(&str, bool) -> bool,
+) -> PoolGatePlan {
+    let mut lookup = crate::module_builder::ReplayLookupBatchCache::new(store, cfg, lean_path);
+    lookup.set_batch_read_only(true);
+    let mut plan = PoolGatePlan::default();
+    for (m, path) in mods {
+        let audit = needs_audit.contains(m);
+        if memo_hit(m, audit) {
+            plan.memo_hits += 1;
+        } else if audit && audit_rows_usable && lookup.is_audited_in_store(store, cfg, lean_path, m, path) {
+            plan.store_hits += 1;
+        } else if lookup.is_replayed_in_store(store, cfg, lean_path, m, path) {
+            if audit {
+                plan.replay_rows_for_audit += 1;
+                plan.pending_audit.push(m.clone());
+            } else {
+                plan.store_hits += 1;
+            }
+        } else {
+            plan.pending.push(m.clone());
+            if audit {
+                plan.pending_audit.push(m.clone());
+            }
+        }
+    }
+    plan
+}
+
 /// Fail-closed kernel-replay + source-hygiene gate for every non-toolchain `.olean` of a bound
 /// closure snapshot before any worker imports it.
 ///
@@ -5041,45 +5102,34 @@ fn audit_cow_pool_closure_oleans(
     ensure_live_closure_matches_snapshot(snap, "cow_pool_authority_lookup")?;
     let cones = snapshot_cone_digests(snap);
     let cone_memo = COW_AUDITED_CONES.get_or_init(Default::default);
-    let mut lookup =
-        crate::module_builder::ReplayLookupBatchCache::new(store, &cfg, effective_lean_path);
-    lookup.set_batch_read_only(true);
-    let (mut pending, mut pending_audit) = (Vec::new(), Vec::new());
-    let (mut memo_hits, mut store_hits) = (0usize, 0usize);
-    for (m, path) in &mods {
-        let audit = needs_audit.contains(m);
-        let memo_hit = cones.get(m).is_some_and(|d| {
-            let g = cone_memo.lock().unwrap_or_else(|e| e.into_inner());
-            g.contains(&(d.clone(), policy.digest.clone(), true))
-                || (!audit && g.contains(&(d.clone(), policy.digest.clone(), false)))
-        });
-        let store_hit = !memo_hit
-            && if audit {
-                policy.matches_ambient
-                    && lookup.is_audited_in_store(store, &cfg, effective_lean_path, m, path)
-            } else {
-                lookup.is_replayed_in_store(store, &cfg, effective_lean_path, m, path)
-            };
-        memo_hits += usize::from(memo_hit);
-        store_hits += usize::from(store_hit);
-        if !memo_hit && !store_hit {
-            pending.push(m.clone());
-            if audit {
-                pending_audit.push(m.clone());
-            }
-        }
-    }
+    let plan = plan_pool_gate_authority(
+        store,
+        &cfg,
+        effective_lean_path,
+        &mods,
+        &needs_audit,
+        policy.matches_ambient,
+        |m, audit| {
+            cones.get(m).is_some_and(|d| {
+                let g = cone_memo.lock().unwrap_or_else(|e| e.into_inner());
+                g.contains(&(d.clone(), policy.digest.clone(), true))
+                    || (!audit && g.contains(&(d.clone(), policy.digest.clone(), false)))
+            })
+        },
+    );
+    let PoolGatePlan { memo_hits, store_hits, replay_rows_for_audit, pending, pending_audit } = plan;
     eprintln!(
-        "[turbo-lean] pool gate `{}`: {} module(s), {} policy-audited; reused {} (memo) + {} (store authority); replaying {}, auditing {}",
+        "[turbo-lean] pool gate `{}`: {} module(s), {} policy-audited; reused {} (memo) + {} (store authority) + {} replay row(s) of policy-audited modules; replaying {}, auditing {}",
         closure_label,
         mods.len(),
         needs_audit.len(),
         memo_hits,
         store_hits,
+        replay_rows_for_audit,
         pending.len(),
         pending_audit.len()
     );
-    if !pending.is_empty() {
+    if !pending.is_empty() || !pending_audit.is_empty() {
         let mut record =
             snapshot_authority_recorder(store, &cfg, snap, effective_lean_path, None)?;
         let record_audits = policy.matches_ambient;

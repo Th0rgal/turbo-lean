@@ -1306,4 +1306,63 @@ mod tests {
         assert!(export_bundle(&src, &fx.cfg, "all", SK_A)?.entries.is_empty());
         Ok(())
     }
+
+    /// The EXP-C03 "729 gap": a same-binary resume of an interrupted CoW pool gate. The gate
+    /// records replay rows slice by slice (heaviest, i.e. top-most, modules first) and audit rows
+    /// only after every module replayed. Interrupted in between, policy-audited modules hold a
+    /// replay row and no audit row. Their replay rows verify (an environment digest folds
+    /// dependency bytes, never dependency rows), so the resumed gate only audits them; changed
+    /// bytes still reuse nothing.
+    #[test]
+    fn pool_gate_resume_reuses_replay_rows_of_interrupted_run() -> Result<()> {
+        use crate::zygote::{
+            materialize_bound_audit_closure, plan_pool_gate_authority, record_snapshot_modules_in_store,
+            PoolGatePlan,
+        };
+        let Some((fx, other_leaf)) = chain_fixture("resume") else { return Ok(()) };
+        let (cfg, proj) = (&fx.cfg, &fx.proj);
+        let (lp, _) = try_build_lean_search_path(cfg, false)?;
+        let names: Vec<String> = ["Leaf", "Mid", "Top"].iter().map(|m| format!("Ch.{m}")).collect();
+        let mods: Vec<(String, PathBuf)> =
+            names.iter().map(|n| (n.clone(), olean_in(proj, "Ch", &n[3..]))).collect();
+        // `Ch.Leaf` stands for a pinned dependency (replay only); `Mid` and `Top` need audits.
+        let needs_audit: std::collections::BTreeSet<String> = names[1..].iter().cloned().collect();
+        let store = TurboStore::open(Some(&fx.dir.join("store_resume")))?;
+        let plan = |usable: bool| plan_pool_gate_authority(&store, cfg, &lp, &mods, &needs_audit, usable, |_, _| false);
+        let s = |v: &[&str]| v.iter().map(|m| format!("Ch.{m}")).collect::<Vec<_>>();
+        let cold = PoolGatePlan { pending: names.clone(), pending_audit: s(&["Mid", "Top"]), ..Default::default() };
+        assert_eq!(plan(true), cold);
+        // Interrupted run: slices `[Top]` then `[Mid]` replayed and recorded through the
+        // snapshot recorder, then the process died (no `Leaf` row, no audit rows).
+        let snap = materialize_bound_audit_closure(cfg, &names, &lp)?;
+        for slice in [s(&["Top"]), s(&["Mid"])] {
+            record_snapshot_modules_in_store(&store, cfg, &snap, &slice, &[], &lp, None)?;
+        }
+        drop(snap);
+        assert_eq!(row_counts(&store), (2, 0));
+        // Before the fix the gate asked audited modules for audit rows only: both rows unused.
+        for m in ["Mid", "Top"] {
+            assert_eq!(hits_as(&store, cfg, &olean_in(proj, "Ch", m), &format!("Ch.{m}")), (true, false), "{m}");
+        }
+        let resumed = PoolGatePlan {
+            replay_rows_for_audit: 2,
+            pending: s(&["Leaf"]),
+            pending_audit: s(&["Mid", "Top"]),
+            ..Default::default()
+        };
+        assert_eq!(plan(true), resumed);
+        // Without usable audit rows (request policy differs from the store's), the same.
+        assert_eq!(plan(false), resumed);
+        // The resumed run completes: `Leaf` replayed, `Mid` and `Top` audited.
+        let snap = materialize_bound_audit_closure(cfg, &names, &lp)?;
+        record_snapshot_modules_in_store(&store, cfg, &snap, &s(&["Leaf"]), &s(&["Mid", "Top"]), &lp, None)?;
+        drop(snap);
+        assert_eq!(plan(true), PoolGatePlan { store_hits: 3, ..Default::default() });
+        assert_eq!(plan(false), PoolGatePlan { store_hits: 1, replay_rows_for_audit: 2, pending_audit: s(&["Mid", "Top"]), ..Default::default() });
+        // Other `Ch.Leaf` bytes: no row verifies for it or for its dependents.
+        let leaf = olean_in(proj, "Ch", "Leaf");
+        fs::write(&leaf, &other_leaf)?;
+        assert_eq!(plan(true), cold);
+        Ok(())
+    }
 }
