@@ -7553,11 +7553,12 @@ mod cow_attach_scope_tests {
             default_facets: Vec::new(),
             is_default_target: false,
             needs: Vec::new(),
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
             lib_name: None,
             link_unsupported: None,
+            unread_field: None,
             refused_src_dir: None,
         };
         let exe = |root: &str| crate::module_builder::LeanExeConfig {
@@ -7573,10 +7574,11 @@ mod cow_attach_scope_tests {
             platform_independent: None,
             is_default_target: false,
             needs: Vec::new(),
-            custom_target_needs: Vec::new(),
+            target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
+            unread_field: None,
         };
         cfg.root_pkg.libs = vec![lib("Shared", &["Shared.Main"])];
         cfg.root_pkg.exes = vec![exe("Shared.Main"), exe("scripts.Cache")];
