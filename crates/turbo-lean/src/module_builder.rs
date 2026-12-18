@@ -3884,6 +3884,23 @@ lean_lib Later where
             want.push((module, target.to_string(), reused));
         }
         assert_eq!(got, want);
+        // WHY the rows refuse, and the positive control the fixture's other declarations are
+        // for: the refusal layer itself admits `Ey` (its executable needs nothing) and `Ez`
+        // (it needs a sibling library, followed and read clean), and refuses both of `X`'s
+        // specs for the package-qualified target `Ex` needs. A broken fixture (a wrong header
+        // offset, a malformed trace) cannot forge these reads: they never touch the `.olean`s.
+        for (module, target, is_exe, read) in [
+            ("X", "Lx", false, Err(PinnedTrustRefusal::PackageQualified)),
+            ("X", "Ex", true, Err(PinnedTrustRefusal::PackageQualified)),
+            ("Y", "Ey", true, Ok(())),
+            ("Z", "Ez", true, Ok(())),
+        ] {
+            assert_eq!(
+                pinned_trust_targets_refusal(&cfg, &pkg.pkg_root, target, is_exe, module),
+                read,
+                "{module}/{target}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
