@@ -23292,11 +23292,15 @@ lean_lib «Analysis» where
         assert!(crate::splitter::audited_pinned_module("Batteries.Linter.Frontend", blake3::hash(header.as_bytes()).as_bytes()).is_none(), "digest is per module");
         assert!(crate::splitter::pinned_dep_source_may_read_host_state(&header), "unaudited, the source still reads host state");
         // Importers keep the taint: invoking syntax or a helper call anywhere.
-        for src in ["#lint", "#list_linters in\ndef a := 1", "def f : IO Bool := isInLibraryRoot \"x\" `A", "run_cmd do let _ ← Mathlib.Linter.Style.Header.isInLibraryRoot \"Mathlib.lean\" `A"] {
+        for src in ["#lint", "#list_linters in\ndef a := 1", "open Mathlib.Linter in\ndef f : IO Bool := isInLibraryRoot \"x\" `A",
+            "namespace Mathlib\nrun_cmd do let _ ← Linter.isInLibraryRoot \"Mathlib.lean\" `A\nend Mathlib",
+            "export Mathlib.Linter (isInLibraryRoot)", "def w := Batteries.Linter.lintCore"] {
             assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
             assert!(crate::splitter::source_may_read_host_state(src), "{src}");
         }
         assert!(!crate::splitter::pinned_dep_source_may_read_host_state("def lint := 1\ntheorem t : True := trivial\n"), "a word is not the `#lint` command");
+        // A same-named helper of another namespace (a project's own Mathlib-shaped linter) is not one.
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state("open Lean Elab Command Linter\nnamespace DepLint\ndef headerLinter : Linter where run := fun _ => pure ()\nend DepLint\n"));
         if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
         let dir = make_temp_test_dir("hb11a_audit");
         let dep = dir.join(".lake/packages/mathlib");

@@ -775,8 +775,10 @@ pub(crate) struct AuditedPinnedModule {
     pub(crate) source_blake3: &'static str,
     /// Syntax whose use runs the module's host reads at the user's elaboration.
     pub(crate) invoked_by: &'static [&'static str],
-    /// Public host-reading definitions another source could call itself.
-    pub(crate) host_helpers: &'static [&'static str],
+    /// Public host-reading definitions another source could call itself, with their namespace: a
+    /// source can only resolve one if it names it and every segment of that namespace (qualified,
+    /// opened, renamed, or in an enclosing `namespace`); a re-exporter or wrapper names it too.
+    pub(crate) host_helpers: &'static [(&'static str, &'static str)],
     /// Package, revision and the reviewed behavior.
     pub(crate) review: &'static str,
 }
@@ -786,7 +788,7 @@ pub(crate) const AUDITED_PINNED_MODULES: &[AuditedPinnedModule] = &[
         module: "Mathlib.Tactic.Linter.Header",
         source_blake3: "45b42cafffa9ad581ba5d41a1570d9d8842c83308cd595a7722ed60030f3afab",
         invoked_by: &[],
-        host_helpers: &["isInLibraryRoot", "inLibraryRootMutex", "headerLinter"],
+        host_helpers: &[("isInLibraryRoot", "Mathlib.Linter"), ("inLibraryRootMutex", "Mathlib.Linter"), ("headerLinter", "Mathlib.Linter.Style.Header")],
         review: "mathlib b19a33db: elaborating the module runs no host read (its `initialize`s run when \
             an importer loads it). The registered stateful linter (`registerStatefulLinter (τ := Unit)`) reads \
             only `pathExists`/`readFile` of the library root to decide whether to lint, and acts only through \
@@ -796,7 +798,7 @@ pub(crate) const AUDITED_PINNED_MODULES: &[AuditedPinnedModule] = &[
         module: "Batteries.Linter.Frontend",
         source_blake3: "d1f843e2b497b51707278e9ce583995f9dde28f39673f7bc1ca686dd74f49645",
         invoked_by: &["#lint", "#list_linters"],
-        host_helpers: &["lintCore", "mapOnWorkers", "groupedByFilename", "formatLinterResults"],
+        host_helpers: &[("lintCore", "Batteries.Linter"), ("mapOnWorkers", "Batteries.Linter"), ("groupedByFilename", "Batteries.Linter"), ("formatLinterResults", "Batteries.Linter")],
         review: "batteries 18769424: elaborating the module runs no host read (only `initialize \
             registerTraceClass`). `LEAN_NUM_THREADS` and search-path file lookups happen only inside the \
             `#lint`/`#list_linters` commands and the listed helpers.",
@@ -813,7 +815,7 @@ pub(crate) fn audited_pinned_module(module: &str, source_blake3: &[u8; 32]) -> O
 pub(crate) fn audited_pinned_modules_policy() -> String {
     let mut h = blake3::Hasher::new();
     for a in AUDITED_PINNED_MODULES {
-        for part in [a.module, a.source_blake3, a.review].into_iter().chain(a.invoked_by.iter().copied()).chain(a.host_helpers.iter().copied()) {
+        for part in [a.module, a.source_blake3, a.review].into_iter().chain(a.invoked_by.iter().copied()).chain(a.host_helpers.iter().flat_map(|(n, ns)| [*n, *ns])) {
             h.update(&(part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
         }
@@ -821,12 +823,15 @@ pub(crate) fn audited_pinned_modules_policy() -> String {
     h.finalize().to_hex().to_string()
 }
 
-/// Whether comment- and string-free `unquoted` source uses an audited module's invoking syntax or
-/// names one of its host-reading helpers (anywhere: fail closed).
+/// Whether comment- and string-free `unquoted` source uses an audited module's invoking syntax, or
+/// can resolve one of its host-reading helpers (names it and every segment of its namespace,
+/// anywhere in the file: fail closed).
 fn invokes_audited_host_effects(unquoted: &str) -> bool {
     AUDITED_PINNED_MODULES.iter().any(|a| {
         a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
-            || a.host_helpers.iter().any(|h| contains_lean_ident_segment(unquoted, h))
+            || a.host_helpers.iter().any(|(name, ns)| {
+                contains_lean_ident_segment(unquoted, name) && ns.split('.').all(|seg| contains_lean_ident_segment(unquoted, seg))
+            })
     })
 }
 
