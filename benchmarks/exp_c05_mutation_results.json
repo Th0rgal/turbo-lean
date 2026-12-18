@@ -1,0 +1,343 @@
+{
+ "results": [
+  {
+   "mutation": "dep_cone.pinned_source",
+   "file": "module_builder/dep_cone.rs",
+   "tests": [
+    "test_dep_cone_retains"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "module_builder::tests::test_dep_cone_retains_authority_with_unimported_manifest_sibling_and_drops_missing_imported"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 1.65s"
+   },
+   "secs": 26
+  },
+  {
+   "mutation": "dep_cone.owner",
+   "file": "module_builder/dep_cone.rs",
+   "tests": [
+    "test_dep_cone_retains"
+   ],
+   "result": "SURVIVED",
+   "detail": {
+    "failed": [],
+    "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 2.71s"
+   },
+   "secs": 26
+  },
+  {
+   "mutation": "dep_cone.ffi",
+   "file": "module_builder/dep_cone.rs",
+   "tests": [
+    "test_dep_cone_retains"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "module_builder::tests::test_dep_cone_retains_authority_with_unimported_manifest_sibling_and_drops_missing_imported"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 2.71s"
+   },
+   "secs": 28
+  },
+  {
+   "mutation": "dep_cone.closure",
+   "file": "module_builder/dep_cone.rs",
+   "tests": [
+    "test_dep_cone_retains"
+   ],
+   "result": "SURVIVED",
+   "detail": {
+    "failed": [],
+    "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 2.88s"
+   },
+   "secs": 27
+  },
+  {
+   "mutation": "dep_cone.producer_env",
+   "file": "module_builder/dep_cone.rs",
+   "tests": [
+    "test_dep_cone_retains"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "module_builder::tests::test_dep_cone_retains_authority_with_unimported_manifest_sibling_and_drops_missing_imported"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 2.37s"
+   },
+   "secs": 26
+  },
+  {
+   "mutation": "pack.domain",
+   "file": "pack/archive.rs",
+   "tests": [
+    "import_pack_replay_authority"
+   ],
+   "result": "SURVIVED",
+   "detail": {
+    "failed": [],
+    "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 1.44s"
+   },
+   "secs": 27
+  },
+  {
+   "mutation": "pack.signature",
+   "file": "pack/archive.rs",
+   "tests": [
+    "import_pack_replay_authority"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "pack::tests::import_pack_replay_authority_gates_domain_signature_and_toolchain"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 1.04s"
+   },
+   "secs": 30
+  },
+  {
+   "mutation": "plan.kernel_audit",
+   "file": "zygote/audit.rs",
+   "tests": [
+    "snapshot_record_plan"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::tests::snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 37
+  },
+  {
+   "mutation": "plan.untrusted",
+   "file": "zygote/audit.rs",
+   "tests": [
+    "snapshot_record_plan"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::tests::snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 26
+  },
+  {
+   "mutation": "plan.negative_control",
+   "file": "zygote/audit.rs",
+   "tests": [
+    "snapshot_record_plan"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::tests::snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 23
+  },
+  {
+   "mutation": "plan.record_flags",
+   "file": "zygote/audit.rs",
+   "tests": [
+    "snapshot_record_plan"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::tests::snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 23
+  },
+  {
+   "mutation": "plan.record_gate",
+   "file": "zygote/audit.rs",
+   "tests": [
+    "snapshot_record_plan"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::tests::snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.09s"
+   },
+   "secs": 28
+  },
+  {
+   "mutation": "dispatch.ambient_conditional",
+   "file": "zygote/dispatch.rs",
+   "tests": [
+    "pool_gate_records"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::dispatch::cow_attach_scope_tests::pool_gate_records_audit_rows_only_under_the_ambient_policy"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 28
+  },
+  {
+   "mutation": "dispatch.matches_ambient",
+   "file": "zygote/dispatch.rs",
+   "tests": [
+    "pool_gate_records"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::dispatch::cow_attach_scope_tests::pool_gate_records_audit_rows_only_under_the_ambient_policy"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 26
+  },
+  {
+   "mutation": "sched.terminal_arm",
+   "file": "module_builder/host_effects.rs",
+   "tests": [
+    "director_terminal_chunk_must_stop",
+    "recover_failed_chunk"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "module_builder::tests::director_terminal_chunk_must_stop",
+     "module_builder::tests::recover_failed_chunk_withdraws_recovered_child_crashes_from_ledger"
+    ],
+    "summary": "test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1367 filtered out; finished in 0.27s"
+   },
+   "secs": 27
+  },
+  {
+   "mutation": "sched.recover_terminal",
+   "file": "module_builder/host_effects.rs",
+   "tests": [
+    "director_terminal_chunk_must_stop",
+    "recover_failed_chunk"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "module_builder::tests::director_terminal_chunk_must_stop",
+     "module_builder::tests::recover_failed_chunk_withdraws_recovered_child_crashes_from_ledger"
+    ],
+    "summary": "test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1367 filtered out; finished in 0.41s"
+   },
+   "secs": 25
+  },
+  {
+   "mutation": "audit.resource_needs_blank_stdout",
+   "file": "zygote/audit.rs",
+   "tests": [
+    "director_invalid_reply_with_allocation"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::audit::memory_admission_tests::director_invalid_reply_with_allocation"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 30
+  },
+  {
+   "mutation": "classify.rejection_first",
+   "file": "zygote/recovery.rs",
+   "tests": [
+    "rejection_before_owned",
+    "recovery::"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::audit::memory_admission_tests::rejection_before_owned_sigkill_is_terminal",
+     "zygote::audit::memory_admission_tests::rejection_before_owned_sigkill_controls",
+     "zygote::recovery::tests::race_table"
+    ],
+    "summary": "test result: FAILED. 6 passed; 3 failed; 0 ignored; 0 measured; 1360 filtered out; finished in 0.02s"
+   },
+   "secs": 30
+  },
+  {
+   "mutation": "attempt_outcome.resource_only",
+   "file": "zygote/audit.rs",
+   "tests": [
+    "rejection_before_owned",
+    "wait_path_keeps"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::audit::memory_admission_tests::rejection_before_owned_sigkill_controls",
+     "zygote::audit::memory_admission_tests::rejection_before_owned_sigkill_is_terminal",
+     "zygote::audit::memory_admission_tests::wait_path_keeps_rejections_and_unexplained_kills_in_the_ledger_and_never_retries"
+    ],
+    "summary": "test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 1366 filtered out; finished in 0.42s"
+   },
+   "secs": 34
+  },
+  {
+   "mutation": "ladder.exact_coverage",
+   "file": "zygote/recovery.rs",
+   "tests": [
+    "director_commit_requires_all_modules"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::recovery::tests::director_commit_requires_all_modules"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 27
+  },
+  {
+   "mutation": "ladder.split_keeps_siblings",
+   "file": "zygote/recovery.rs",
+   "tests": [
+    "director_capacity_split",
+    "director_split_resource_bounds"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::recovery::tests::director_split_resource_bounds",
+     "zygote::recovery::tests::director_capacity_split_preserves_pending_siblings"
+    ],
+    "summary": "test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 1367 filtered out; finished in 0.00s"
+   },
+   "secs": 28
+  },
+  {
+   "mutation": "oom.attribution_needs_rise",
+   "file": "zygote/recovery.rs",
+   "tests": [
+    "oom_evidence"
+   ],
+   "result": "KILLED",
+   "detail": {
+    "failed": [
+     "zygote::recovery::tests::oom_evidence_needs_an_attempt_private_counter_and_a_rise"
+    ],
+    "summary": "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1368 filtered out; finished in 0.00s"
+   },
+   "secs": 24
+  }
+ ],
+ "tree_clean_after": true,
+ "head": "bfb9bcc",
+ "note": "Each mutation applied alone to the real source, test binary rebuilt, the named tests run, file restored with git checkout."
+}

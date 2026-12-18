@@ -204,6 +204,46 @@ Against the real guard, the Director's probes, re-run with a temporary scanner-o
 
 **Reconciled with Director `753b48c`** (`exp/multi-agent/director-writer-guard-f8df332e`, based on `f8df332`). That commit was not cherry-picked: its base still had the name-based test this branch had replaced, so it would conflict and duplicate. Instead, its stronger element is merged into the position guard: **function references** count as uses, so a path or receiver use without a call (`let write = Store::install_authority_rows;`, a method value passed on) must also lie in a hashed span. Its controls were added to `authority_row_writer_guard_mutations`: a block-comment gap before `(`, and `impl A` / `impl B` namesake methods under a qualified header. Against the real guard, scanner-only probes fail for `new_writer`, a namesake with a space, a function reference and a comment gap; a comment-only control passes.
 
+**Selection decisions, as the Director scoped them on `5c45d6c` (head `bfb9bcc`):**
+
+| Director detail | Hashed item | Behavioral test |
+| --- | --- | --- |
+| `publish.rs:8405-8444`: trust, hygiene, `record_rep`/`record_aud`, snapshot grouping | `impl SnapshotRecordPlan` (`accept`, `record`) | `snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules` |
+| Ambient conditional in the dispatch callback (`:5220`) | `fn pool_gate_recorded_audits` (+ `impl CowAuditPolicy`, `fn audit_cow_pool_closure_oleans`) | `pool_gate_records_audit_rows_only_under_the_ambient_policy` (ambient, extra axiom, strict mismatch) |
+| Both pack guards, signature and verification semantics | `fn import_pack_replay_authority` (one copy), `fn pack_manifest_has_verified_ed25519`, `fn verify_pack_manifest_ed25519`, `fn compute_pack_attestation_digest_with_version`, `fn hash_lp`, `fn decode_hex_fixed` | `import_pack_replay_authority_gates_domain_signature_and_toolchain` |
+| dep_cone ownership, FFI, closure, producer env | `fn record_dep_cone_authority`, `impl DepConeSet` (`owner`, `lib_dirs`), `fn dep_cone_set`, `fn dep_cone_set_for`, `fn module_has_allowed_ffi` | gate cases added to `test_dep_cone_retains_authority_…` on real published cones: local source, env mismatch, no env, allowed FFI, closure outside the cones |
+
+**Mutation run of the actual decisions** (`research/programs/multi-agent/c05_mutation_run.py`; results in `benchmarks/exp_c05_mutation_results.json`, sha256 `010fdcbf…00f6`). Each mutation was applied alone to the real source, the test binary rebuilt, the named tests run, and the file restored; the tree was clean afterwards. **19 of 22 killed.**
+
+| Decision | Mutation | Result |
+| --- | --- | --- |
+| dep_cone pinned source | drop `source != Pinned` | killed |
+| dep_cone FFI | `module_has_allowed_ffi` → false | killed |
+| dep_cone producer env | drop the env equality | killed |
+| dep_cone owner | owner check → false | **survived** |
+| dep_cone closure in cones | drop `!closure_in_cones` | **survived** |
+| pack domain | `td != "trusted"` → false | **survived** |
+| pack signature | drop the signature gate | killed |
+| record plan: kernel audit, untrusted, negative control, record flags, `record`'s gate | each disabled | killed (5/5) |
+| pool gate ambient conditional; `matches_ambient` computation | always record; always ambient | killed (2/2) |
+| scheduler terminal arm; terminal recovery branch | removed; disabled | killed (2/2) |
+| audit resource needs blank stdout | → true | killed |
+| classify: rejection first | rejection markers no longer first | killed |
+| `attempt_outcome`: forgive only a `Resource` end | `&&` → `\|\|` | killed |
+| ladder: exact coverage; split keeps siblings | commit on empty queue; no `SoloParts` on split | killed (2/2) |
+| OOM: attribution needs a rise | `>` → `>=` | killed |
+
+The three survivors are defense in depth that no test can isolate today:
+- **Closure in cones** cannot fail on its own. The lookup that computes the closure resolves only along the cone directories plus the toolchain (`olean_search_dirs`), so every non-toolchain member is in a cone: an equivalent mutant.
+- **Owner** matters alone only for a module held by two cones (ambiguous ownership). A dropped cone already fails resolution. That case cannot be built through `install_dep_cones` without fabricating cone indexes; it is untested, not covered.
+- **Pack domain**: the hashed sink `import_attested_replayed_oleans` refuses non-trusted domains itself.
+
+**Real-child rejection** (Director `c05-5c45-real.patch`, folded with the env lock, since its `SIGKILL` lands in the global ledger). It passes on this head (fixed in `8b9c349`). `rejection_before_owned_sigkill_controls` adds:
+- the classifier gives `Correctness`;
+- the attempt is the child's own failure, and its `SIGKILL` is kept in the ledger;
+- the ladder `Fail`s after one run;
+- non-vacuity: the same owned kill without the rejection is a forgiven `ReplayPreempted`.
+
 **Scanner and boundary after the Director's review of `77bd468` and `55f4d76`.**
 - **Raw identifiers** (`Store::r#install_authority_rows`) and a `fn` definition at the start of a file were misread (Director patch `c05-55f-raw.patch`, folded in `ed03f01`).
 - **Production code after a test module was never scanned.** `production_sources` cut each file at its first `#[cfg(test)] mod`, which dropped nearly all of `check.rs` (it declares `mod tests;` near the top) and everything after `freshness.rs`'s first inline test module. Following the Director draft, `mask_test_modules` now blanks only the test-module items, keeping offsets and lines. Files declared by `mod name;` stay excluded as test-only.
