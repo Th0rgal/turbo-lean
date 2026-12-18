@@ -431,7 +431,6 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
     let mut events: Vec<(u64, Event)> = Vec::new();
     let mut detector = StallDetector::new(cfg.window_s);
     let (mut high_events, mut completions, mut next_id, mut max_concurrent) = (0u64, 0u64, 0u64, 0usize);
-    let mut utime_total = 0u64;
     let stop_all = |running: &mut Vec<Child>, events: &mut Vec<(u64, Event)>, t: u64, why: String| {
         events.push((t, Event::Stop(why.clone())));
         for c in running.drain(..) {
@@ -459,7 +458,6 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
         for c in running.iter_mut().filter(|c| c.end.is_none()) {
             c.progress_s += rate;
             c.utime += (rate * 100.0) as u64;
-            utime_total += (rate * 100.0) as u64;
             let spec = &slices[c.slice];
             if let Some((m, after)) = &spec.reject {
                 if c.unit.contains(m) && c.progress_s >= *after as f64 {
@@ -527,7 +525,9 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                 psi_full_avg10: cfg.psi.then_some(psi_full),
                 scope: Some(1),
                 completions,
-                children_utime: cfg.per_child_cpu.then_some(utime_total),
+                // The running set's identity and its absolute ticks, as the production monitor.
+                live_set: Some(running.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c.id).wrapping_mul(0x0100_0000_01b3))),
+                children_utime: cfg.per_child_cpu.then(|| running.iter().map(|c| c.utime).sum()),
                 running: running.len(),
             });
             if health == Health::Stalled {
@@ -761,7 +761,7 @@ mod tests {
     }
 
     fn sample(t: u64, events: Option<u64>, psi: Option<f64>, completions: u64, utime: u64) -> Sample {
-        Sample { t_s: t, high_events: events, psi_full_avg10: psi, scope: Some(1), completions, children_utime: Some(utime), running: 2 }
+        Sample { t_s: t, high_events: events, psi_full_avg10: psi, scope: Some(1), completions, live_set: Some(1), children_utime: Some(utime), running: 2 }
     }
 
     /// A stall needs sustained pressure and no progress over the whole window; slow healthy work,

@@ -5831,7 +5831,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "f2e4440d903e83434d9e6910a18666058dc275420d20a5af79db1fc0f3b8054f";
+        "fd4f3e9097789f35ac5d405bfa59a22f605634b765c34701f908e6c8ecaa5400";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.

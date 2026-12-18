@@ -2102,8 +2102,6 @@ fn drive_replay_pass<'a>(
             let (workers_done, set_err, completions) = (&workers_done, &set_err, &completions);
             s.spawn(move || {
                 let mut detector = monitor.stall_window_s.map(super::stall::StallDetector::new);
-                let mut utime_seen: std::collections::HashMap<i32, u64> = std::collections::HashMap::new();
-                let mut utime_total = 0u64;
                 let mut stopped = false;
                 let mut tick = 0u32;
                 while !workers_done.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2122,16 +2120,21 @@ fn drive_replay_pass<'a>(
                     }
                     tick = tick.wrapping_add(1);
                     if let Some(d) = detector.as_mut().filter(|_| !stopped && tick % monitor.sample_every.max(1) == 0) {
-                        // Cumulative user ticks over every child seen (a new child counts from 0).
-                        // Known only when every running child could be read this sample:
-                        // unknown progress is not zero progress.
+                        // User ticks of exactly the running set, `(slot, pid)` pairs, read now for
+                        // every member: no tick carried over from an earlier sample or another pid.
+                        // A gap (any member unreadable) is unknown progress, not zero progress;
+                        // the detector restarts its window on a gap or a change of set.
+                        let mut ids = live.clone();
+                        ids.sort_unstable();
+                        let mut set_id = 0xcbf2_9ce4_8422_2325u64;
+                        let mut ticks = 0u64;
                         let mut all_read = true;
-                        for &(_, pid) in &live {
+                        for &(slot, pid) in &ids {
+                            for b in slot.to_le_bytes().iter().chain(pid.to_le_bytes().iter()) {
+                                set_id = (set_id ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
+                            }
                             match (monitor.sample_utime)(pid) {
-                                Some(u) => {
-                                    let prev = utime_seen.insert(pid, u).unwrap_or(0);
-                                    utime_total = utime_total.saturating_add(u.saturating_sub(prev));
-                                }
+                                Some(u) => ticks = ticks.saturating_add(u),
                                 None => all_read = false,
                             }
                         }
@@ -2142,7 +2145,8 @@ fn drive_replay_pass<'a>(
                             psi_full_avg10: p.psi_full_avg10,
                             scope: p.scope,
                             completions: completions.load(std::sync::atomic::Ordering::SeqCst),
-                            children_utime: all_read.then_some(utime_total),
+                            live_set: (!ids.is_empty()).then_some(set_id),
+                            children_utime: all_read.then_some(ticks),
                             running: live.len(),
                         });
                         if health == super::stall::Health::Stalled && !live.is_empty() {
@@ -5644,6 +5648,52 @@ mod memory_admission_tests {
         .unwrap();
         assert_eq!(recorded, vec![0]);
         assert!(t.clock.load(std::sync::atomic::Ordering::SeqCst) > 600, "several windows of sustained pressure passed");
+    }
+
+    /// Telemetry lost after good samples, on the real driver, paced by the virtual clock.
+    /// - Phase 1: CPU readable and flat until 75 s, under sustained pressure.
+    /// - Phase 2: the pid changes and nothing is readable until 150 s (a gap).
+    /// - Phase 3: the new pid is readable and flat until 225 s; then the child completes.
+    ///
+    /// No complete stretch reaches the 120 s window, so the run is never stopped. The `f8df332`
+    /// latch reused stale cumulative ticks across the gap and would have stopped it.
+    #[test]
+    fn stall_stop_survives_telemetry_loss_after_good_samples() {
+        let adm = MemoryAdmission::new(17_359);
+        let t = FakeTelemetry::new(Some((7, 60.0)));
+        let now = || t.clock.load(std::sync::atomic::Ordering::SeqCst);
+        let wait_until = |s: u64, slot: &AdmissionSlot<'_>| -> Result<()> {
+            for _ in 0..20_000 {
+                anyhow::ensure!(!slot.cancel_token().requested(), "stopped healthy work at {} s", now());
+                if now() >= s {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            anyhow::bail!("virtual clock did not reach {s}")
+        };
+        let run = |_idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            let slot = slot.unwrap();
+            slot.set_pid(Some(1));
+            t.utime.lock().unwrap().insert(1, 500);
+            wait_until(75, &slot)?;
+            t.utime.lock().unwrap().remove(&1);
+            slot.set_pid(Some(2));
+            wait_until(150, &slot)?;
+            t.utime.lock().unwrap().insert(2, 40);
+            wait_until(225, &slot)?;
+            slot.set_pid(None);
+            fake_end(&slot, 0, false)
+        };
+        let mut recorded = Vec::new();
+        with_monitor(&t, Some(120), |m| {
+            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(recorded, vec![0]);
     }
 
     /// Correctness failure during cancellation (real driver, real threads, preemption on): no

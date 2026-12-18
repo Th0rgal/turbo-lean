@@ -21,9 +21,14 @@ pub(crate) struct Sample {
     pub scope: Option<u64>,
     /// Cumulative slices completed.
     pub completions: u64,
-    /// Cumulative *user* CPU ticks (`CLK_TCK` per second) of the replay children. Reclaim burns
-    /// system time, so a child stuck in reclaim makes no user progress. `None`: unreadable for at
-    /// least one running child (unknown progress, which is not zero progress).
+    /// Identity of the set of running children measured, `(slot, pid)` pairs. Ticks are compared
+    /// only within one set: a child starting or ending, or a changed pid, restarts the window.
+    /// `None`: no running child.
+    pub live_set: Option<u64>,
+    /// User CPU ticks (`CLK_TCK` per second) of exactly that set, read this sample for **every**
+    /// member. Reclaim burns system time, so a child stuck in reclaim makes no user progress.
+    /// `None`: at least one member unreadable (a gap: unknown progress, which is not zero
+    /// progress).
     pub children_utime: Option<u64>,
     pub running: usize,
 }
@@ -93,12 +98,25 @@ impl StallDetector {
         let events = s.high_events.is_some();
         let psi = s.psi_full_avg10.is_some();
         let window = if events && psi { self.window_s } else { self.window_s * 2 };
+        // Nothing running: nothing can stall; the next window starts from scratch.
+        if s.running == 0 || s.live_set.is_none() {
+            self.samples.clear();
+            return Health::SlowHealthy;
+        }
+        // A telemetry gap (some running child unreadable): no evidence across it. Drop the window
+        // and start again from the next complete sample.
+        if s.children_utime.is_none() {
+            self.samples.clear();
+            return Health::Undiagnosable;
+        }
         // Incomparable with the window so far: restart it.
         if let Some(prev) = self.samples.back() {
             let sources_changed = prev.high_events.is_some() != events || prev.psi_full_avg10.is_some() != psi;
             let scope_changed = prev.scope != s.scope;
             let counter_back = matches!((prev.high_events, s.high_events), (Some(a), Some(b)) if b < a);
-            if sources_changed || scope_changed || counter_back {
+            let set_changed = prev.live_set != s.live_set;
+            let ticks_back = matches!((prev.children_utime, s.children_utime), (Some(a), Some(b)) if b < a);
+            if sources_changed || scope_changed || counter_back || set_changed || ticks_back {
                 self.samples.clear();
             }
         }
@@ -254,7 +272,7 @@ mod tests {
     }
 
     fn sample(t: u64, events: Option<u64>, psi: Option<f64>, completions: u64, utime: Option<u64>) -> Sample {
-        Sample { t_s: t, high_events: events, psi_full_avg10: psi, scope: Some(7), completions, children_utime: utime, running: 1 }
+        Sample { t_s: t, high_events: events, psi_full_avg10: psi, scope: Some(7), completions, live_set: Some(1), children_utime: utime, running: 1 }
     }
 
     /// Director probe (3): sustained pressure with the children's user CPU unknown is not a stall
@@ -269,17 +287,21 @@ mod tests {
             assert_ne!(h, Health::Stalled, "t={t}");
         }
         assert_eq!(h, Health::Undiagnosable);
-        // One unknown sample inside an otherwise known window is enough to withhold a verdict.
+        // One unknown sample is a gap: the window restarts after it, so a verdict needs a full
+        // window of complete samples after the gap (t = 65 .. 185), never one straddling it.
         let mut d = StallDetector::with_clk_tck(120, 100);
-        for t in (0..=120).step_by(5) {
+        for t in (0..=180).step_by(5) {
             h = d.assess(sample(t, Some(t * 10), Some(60.0), 0, if t == 60 { None } else { Some(0) }));
+            assert_ne!(h, Health::Stalled, "t={t}");
         }
-        assert_eq!(h, Health::Undiagnosable);
+        assert_eq!(d.assess(sample(185, Some(1_850), Some(60.0), 0, Some(0))), Health::Stalled);
+        // All samples unknown: never a verdict, completions or not.
         let mut d = StallDetector::with_clk_tck(120, 100);
         for t in (0..=240).step_by(5) {
             h = d.assess(sample(t, Some(t * 10), Some(60.0), t / 100, None));
+            assert_ne!(h, Health::Stalled);
         }
-        assert_eq!(h, Health::Progressing);
+        assert_eq!(h, Health::Undiagnosable);
         // Known, flat CPU under sustained pressure: a stall.
         let mut d = StallDetector::with_clk_tck(120, 100);
         for t in (0..=120).step_by(5) {
@@ -331,6 +353,66 @@ mod tests {
             assert_eq!(h, expected, "CLK_TCK {hz}");
         }
         assert!(clk_tck() >= 1);
+    }
+
+    /// The Director's case: telemetry lost after good samples. A partial live set (one child
+    /// unreadable) is a gap. No tick from before the gap is reused, and a stall needs a full
+    /// window of complete samples after it.
+    #[test]
+    fn telemetry_loss_after_good_samples_restarts_the_window() {
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        // 0..100 s: complete, flat CPU, sustained pressure (not yet a full window).
+        for t in (0..=100).step_by(5) {
+            assert_ne!(d.assess(sample(t, Some(t * 10), Some(60.0), 0, Some(500))), Health::Stalled);
+        }
+        // 105, 110 s: one of the children unreadable.
+        for t in [105, 110] {
+            assert_eq!(d.assess(sample(t, Some(t * 10), Some(60.0), 0, None)), Health::Undiagnosable);
+        }
+        // Complete again from 115 s: the old samples (500 ticks at 0 s) are gone.
+        for t in (115..=230).step_by(5) {
+            assert_ne!(d.assess(sample(t, Some(t * 10), Some(60.0), 0, Some(500))), Health::Stalled, "t={t}");
+        }
+        assert_eq!(d.assess(sample(235, Some(2_350), Some(60.0), 0, Some(500))), Health::Stalled);
+    }
+
+    /// A different running set (a child started or ended, a changed or reused pid) or ticks going
+    /// backwards restart the window: ticks of different processes are never compared. A sample
+    /// with no running child resets too.
+    #[test]
+    fn live_set_changes_and_empty_sets_restart_the_window() {
+        let with_set = |t: u64, set: u64, ticks: u64| {
+            let mut x = sample(t, Some(t * 10), Some(60.0), 0, Some(ticks));
+            x.live_set = Some(set);
+            x
+        };
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=100).step_by(5) {
+            d.assess(with_set(t, 1, 9_000));
+        }
+        // At 105 s the pid changed: the new child's 10 ticks must not be read as a drop from 9,000.
+        for t in (105..=220).step_by(5) {
+            assert_ne!(d.assess(with_set(t, 2, 10)), Health::Stalled, "t={t}");
+        }
+        assert_eq!(d.assess(with_set(225, 2, 10)), Health::Stalled, "a full window within one set");
+        // Same set, ticks going backwards (a reused pid read as the same identity): restart.
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=100).step_by(5) {
+            d.assess(with_set(t, 1, 9_000));
+        }
+        assert_eq!(d.assess(with_set(105, 1, 5)), Health::SlowHealthy);
+        // No running child: reset.
+        let mut d = StallDetector::with_clk_tck(120, 100);
+        for t in (0..=100).step_by(5) {
+            d.assess(with_set(t, 1, 0));
+        }
+        let mut idle = with_set(105, 1, 0);
+        idle.running = 0;
+        idle.live_set = None;
+        assert_eq!(d.assess(idle), Health::SlowHealthy);
+        for t in (110..=225).step_by(5) {
+            assert_ne!(d.assess(with_set(t, 1, 0)), Health::Stalled, "t={t}");
+        }
     }
 }
 

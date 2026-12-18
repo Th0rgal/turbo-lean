@@ -422,6 +422,23 @@ A child predicted at *p* starts only if everything already charged, plus *p*, fi
 
 ### 7.5 Stall diagnosis: pressure plus *evidenced* no progress
 
+**Telemetry review of `f8df332` (Director).** In `f8df332`, `utime_known` latched true after the first good read (`audit.rs:2115–2131`). Later missing reads, of part of the live set or of a changed pid, silently reused stale cumulative ticks and could stop healthy work. In `stall.rs:88`, missing CPU counted as no progress, with 100 Hz hardcoded. `be3d5b1` already required every running child to be read each sample, turned missing CPU into `Undiagnosable`, and used `CLK_TCK`. The repair now goes further:
+- The monitor reports the **identity of the live set**, `(slot, pid)` pairs, with the **absolute** user ticks of exactly that set, read in this sample. The cumulative per-pid map is removed.
+- The detector **restarts its window** on:
+  - a gap (any member unreadable);
+  - a sample with no running child;
+  - a different live set (a child started or ended, a changed or reused pid);
+  - ticks going backwards;
+  - a change of pressure-counter scope, of sources, or a backward counter.
+- So ticks of different processes, or from before a gap, are never compared.
+
+Regressions:
+- `stall::tests::telemetry_loss_after_good_samples_restarts_the_window`: the Director's case, a partial live set after good samples, then a full window needed after the gap.
+- `stall::tests::live_set_changes_and_empty_sets_restart_the_window`: pid change, ticks back, empty set.
+- `memory_admission_tests::stall_stop_survives_telemetry_loss_after_good_samples`: the real driver, paced by the virtual clock. Readable → gap with a pid change → readable again, each stretch under the window; the run is never stopped, and the `f8df332` latch would have stopped it.
+
+Results: unit suites 231/231, `p5_cow_zygote_pool` 15/15, focused 45 tests 6 of 6 repeats. Tripwire digest re-pinned (the `assess` body; names unchanged).
+
 Over a full window (120 s), a **stall** requires all of:
 1. **Sustained pressure.** Either `memory.events` `high` (summed over the ancestors, with a fixed scope) rose between every pair of consecutive samples, or PSI `full avg10` ≥ 20% in every sample.
 2. **No completion.**
