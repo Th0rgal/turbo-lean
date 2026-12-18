@@ -2119,11 +2119,11 @@ lean_exe paretoTests where
         fs::write(dir.join("lean-toolchain"), tc)?;
         fs::write(dir.join("Tree.Ring.lean"), "def main : IO Unit := pure ()\n")?;
         let cfg_b3a = resolve_project_config(&dir)?;
-        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[]).0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
+        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[])?.0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
         assert!(build_module_dag(&cfg_b3a, &["«Tree.In»".into()]).is_ok() && build_module_dag(&cfg_b3a, &["«Tree.In»:olean".into()]).is_err());
         assert!(freshness::package_gitlink_touches_lean(Path::new("Tree.Ring"), &pkg_b4) && !freshness::package_gitlink_touches_lean(Path::new("«Tree"), &pkg_b4));
         let st_mods = crate::pr_verify::statement_source_modules_with_trust(&dir, &pkg_b4, None, false)?;
-        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, true, &HashSet::new(), true);
+        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, crate::pr_verify::Trust::Untrusted, &HashSet::new(), crate::pr_verify::StockTargets::WithDefaults);
         assert!(st_alone.is_empty() && lake_tgts.contains(&"«Foo.-Bar»".to_string()) && lake_tgts.contains(&"+«Foo.-Bar»:olean".to_string()), "{lake_tgts:?}");
         fs::remove_file(&lf)?;
         fs::write(dir.join("123.lean"), "def n := 1\n")?;
@@ -2156,8 +2156,8 @@ lean_exe paretoTests where
         fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "#eval IO.FS.readFile \"/etc/hostname\"\ndef v := 1\n")?;
         fs::write(ws.join("lake-manifest.json"), "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"«dep.alias»\",\"inherited\":false,\"dir\":\".lake/packages/dep.alias\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep-b\",\"inherited\":true,\"dir\":\".lake/packages/dep-b\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"vdep\",\"inherited\":false,\"dir\":\"vendor/dep\",\"configFile\":\"lakefile.toml\"}]}")?;
         let cfg = resolve_project_config(&ws)?;
-        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()]).0.is_empty());
-        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()]).0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
+        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()])?.0.is_empty());
+        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()])?.0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
         assert!(build_module_dag(&cfg, &["«dep.alias»".into()])?.nodes.is_empty());
         for bad_sel in ["@dep.alias", "dep.alias", "@dep.alias/«DepA.Mod»"] {
             assert!(build_module_dag(&cfg, &[bad_sel.into()]).is_err(), "{bad_sel}");
@@ -2230,7 +2230,7 @@ lean_exe paretoTests where
             clear_project_config_memo();
             let dt_cfg = resolve_project_config(&dt_dir)?;
             assert_eq!(dt_cfg.root_pkg.default_targets, vec![exp_dt.to_string()], "{hdr}");
-            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[]).0.is_empty(), "{hdr}");
+            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[])?.0.is_empty(), "{hdr}");
             assert!(build_module_dag(&dt_cfg, &[])?.nodes.is_empty(), "{hdr}");
         }
         fs::remove_dir_all(dt_dir)?;
@@ -5473,13 +5473,49 @@ lean_lib Smoke where
         fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"custom_a\"\n")?;
         let p_lean_ln = parse_lakefile_lean(&dir, &lf, true)?;
         assert!(p_lean_ln.output_ownership_known && p_lean_ln.libs[0].lib_name.as_deref() == Some("custom_a") && p_lean_ln.libs[0].link_unsupported.is_some());
-        for bad_ln in ["/lean/../../../../../victim", "../victim", "a\\..\\victim", "sub/lib", "."] {
+        // Containment-refused stems record (`lib_name = None` + `link_unsupported`); the
+        // single-stem gate stays a root hard error and records on a dependency.
+        for (bad_ln, stem_gate) in [
+            ("/lean/../../../../../victim", false),
+            ("../victim", false),
+            ("a\\..\\victim", false),
+            ("sub/lib", true),
+            (".", true),
+        ] {
             let esc = bad_ln.replace('\\', "\\\\");
-            fs::write(&tf, format!("name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"{esc}\"\n"))?; assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && parse_lakefile_toml(&dir, &tf, false).is_err(), "{bad_ln}");
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"{esc}\"\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{bad_ln}");
+            fs::write(&tf, format!("name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"{esc}\"\n"))?;
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"{esc}\"\n"))?;
+            for is_root in [true, false] {
+                for parsed in [parse_lakefile_toml(&dir, &tf, is_root), parse_lakefile_lean(&dir, &lf, is_root)] {
+                    if stem_gate && is_root {
+                        let err = parsed.unwrap_err().to_string();
+                        assert!(err.contains("must be a single relative file-name stem"), "{bad_ln}: {err}");
+                        continue;
+                    }
+                    let mut pkg = parsed?;
+                    let lib_a = pkg.libs.remove(0);
+                    assert!(lib_a.lib_name.is_none(), "{bad_ln}");
+                    let why = if stem_gate { &lib_a.unsupported } else { &lib_a.link_unsupported };
+                    let text = if stem_gate { "single relative file-name stem" } else { "Custom `libName`" };
+                    assert!(why.as_deref().unwrap_or_default().contains(text), "{bad_ln}: {why:?}");
+                }
+            }
         }
-        for expr_ln in ["helper", "\"a\" ++ \"b\""] {
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := {expr_ln}\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{expr_ln}");
+        // The expression class is Passive (`lib_name` unset, `link_unsupported` records) in
+        // every reading that tolerates the lakefile. The bound-name form rides a top-level
+        // helper `def`, which the root's stricter gate refuses outright once the lakefile
+        // references it, so only the dependency reading carries the record there.
+        fs::write(&lf, "import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := helper\n")?;
+        let helper_err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(helper_err.contains("Unsupported top-level declaration `def helper"), "{helper_err}");
+        let mut pkg = parse_lakefile_lean(&dir, &lf, false)?;
+        let lib_a = pkg.libs.remove(0);
+        assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "helper");
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"a\" ++ \"b\"\n")?;
+        for is_root in [true, false] {
+            let mut pkg = parse_lakefile_lean(&dir, &lf, is_root)?;
+            let lib_a = pkg.libs.remove(0);
+            assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "expr");
         }
         fs::write(&tf, "name = \"d\"\n[[lean_lib]]\nname = \"A\"\n")?; fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A\n")?;
         assert!(!dag::parse_lakefile_toml_without_disk_inputs(&dir, &tf, true)?.output_ownership_known && !dag::parse_lakefile_lean_without_disk_inputs(&dir, &lf, true)?.output_ownership_known);
@@ -6015,7 +6051,7 @@ lean_lib Smoke where
             "{error}"
         );
         assert!(
-            !resolve_requested_exe_link_targets(&cfg, &["lean-sys-core".into()])
+            !resolve_requested_exe_link_targets(&cfg, &["lean-sys-core".into()])?
                 .0
                 .is_empty()
         );
@@ -19711,10 +19747,7 @@ globs = ["Down.+"]
             pw_pkg.custom_targets,
             vec!["widgetJsAll".to_string(), "widgetJsAllDev".to_string()]
         );
-        assert_eq!(
-            pw_pkg.libs[0].custom_target_needs,
-            vec!["widgetJsAll".to_string()]
-        );
+        assert_eq!(pw_pkg.libs[0].target_needs, vec!["widgetJsAll".to_string()]);
         assert!(!workspace_lake_inputs_digest(&cfg)?.is_empty());
 
         let write_fake_leantar_artifacts = |olean_path: &Path, dep_h: u64| -> Result<()> {
