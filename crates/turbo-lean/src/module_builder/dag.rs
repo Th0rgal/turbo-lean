@@ -13385,13 +13385,13 @@ fn build_module_dag_inner_unchecked(
                     worklist.push_back((dep_spec.clone(), importer_needs_dep_c));
                     continue;
                 }
-                // 3. In trusted mode only, check if `imp` exists as a prebuilt `.olean` in `.lake/packages/*/.lake/build/lib/lean` or `LEAN_PATH`
-                // BEFORE checking the toolchain library, matching Lean's actual `LEAN_PATH` search order.
+                // 3. Reject `imp` when a workspace package's build dir holds it as a prebuilt
+                // `.olean` the package does not own; this probe runs in every trust mode. Then,
+                // in trusted source-full mode only, probe `LEAN_PATH` for a prebuilt `.olean`
+                // BEFORE the toolchain library, matching Lean's actual `LEAN_PATH` search order.
+                // Both probes memoize per import: toolchain imports repeat across the module set.
                 let rel_slash = module_name_to_rel_slash(imp);
-                let unowned_pkg_olean = std::iter::once(&cfg.root_pkg)
-                    .chain(cfg.dep_pkgs.iter())
-                    .any(|p| pkg_lean_lib_dir(p).join(format!("{rel_slash}.olean")).is_file());
-                anyhow::ensure!(!unowned_pkg_olean, "unidentified or shadowed prebuilt module {imp}");
+                anyhow::ensure!(!dep_closure_memo.unowned_pkg_olean(cfg, imp), "unidentified or shadowed prebuilt module {imp}");
                 if !is_untrusted && !source_only {
                     let pkg_head = rel_slash.split('/').next().unwrap_or_default();
                     let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty()).then_some(cfg.toolchain_lib_lean.as_path());
@@ -13399,7 +13399,7 @@ fn build_module_dag_inner_unchecked(
                         .iter()
                         .find(|d| !crate::zygote::is_toolchain_dir_match(d, tc_opt) && dir_claims_module_prefix(d, pkg_head))
                         .map(|dir| {
-                            anyhow::ensure!(earlier_pkg_lib_shadows(cfg, None, imp).is_none(), "unidentified or shadowed prebuilt module {imp}");
+                            anyhow::ensure!(dep_closure_memo.shadow_clear(cfg, imp), "unidentified or shadowed prebuilt module {imp}");
                             let cand = dir.join(format!("{rel_slash}.olean"));
                             anyhow::ensure!(
                                 cand.is_file() && !is_verified_toolchain_olean_file(&cfg.toolchain_lib_lean, Some(&cfg.lean_githash), &cand),
@@ -13432,7 +13432,7 @@ fn build_module_dag_inner_unchecked(
                     Some(&cfg.lean_githash),
                     imp,
                 ) {
-                    anyhow::ensure!(earlier_pkg_lib_shadows(cfg, None, imp).is_none(), "unidentified or shadowed prebuilt module {imp}");
+                    anyhow::ensure!(dep_closure_memo.shadow_clear(cfg, imp), "unidentified or shadowed prebuilt module {imp}");
                     continue;
                 }
                 anyhow::bail!(
