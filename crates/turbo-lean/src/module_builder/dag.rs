@@ -11863,14 +11863,18 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
         return Ok(cfg.clone());
     }
     let mut resolved = cfg.clone();
-    // A dependency nothing turbo-lean builds can import needs none of its recipes (H-B10).
+    // H-B10: when the gate refuses to let Lake load this workspace at all (a dependency config it
+    // refused was left out), a dependency the root cannot import contributes none of its recipes
+    // instead of failing the whole resolution. A workspace Lake may load materializes every
+    // recipe exactly as before (links, input digests and `pr-verify` consume them).
+    let lake_refused = !is_untrusted && ensure_lake_may_load_workspace(cfg).is_err();
     let mut needed: Option<Option<HashSet<PathBuf>>> = None;
     for pkg in std::iter::once(&mut resolved.root_pkg).chain(&mut resolved.dep_pkgs) {
         let names = required_lake_recipe_names(&root_pkg_root, pkg, is_untrusted);
         if names.is_empty() {
             continue;
         }
-        if !is_untrusted && pkg.pkg_root != root_pkg_root
+        if lake_refused && pkg.pkg_root != root_pkg_root
             && needed.get_or_insert_with(|| packages_imported_from_root(cfg)).as_ref().is_some_and(|n| !n.contains(&pkg.pkg_root))
         {
             continue;
