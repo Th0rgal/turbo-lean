@@ -31465,6 +31465,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                     native_unsupported: None,
                     link_unsupported: None,
                     unread_field: None,
+                    refused_src_dir: None,
                 });
             cfg.dep_pkgs[a].libs.push(v4_lib("Cache", "Cache", Some(true)));
             let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
