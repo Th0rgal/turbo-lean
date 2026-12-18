@@ -10172,7 +10172,7 @@ mod tests {
         libs: Vec<LeanLibConfig>,
         inputs: Vec<InputTargetConfig>,
     ) -> PackageConfig {
-        PackageConfig {
+        PackageConfig { recipes_deferred: None,
             name: "verity".to_string(),
             base_name: "verity".to_string(),
             pkg_root: root,

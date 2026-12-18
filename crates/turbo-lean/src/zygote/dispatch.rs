@@ -4586,7 +4586,7 @@ fn build_synthetic_project_config(
         .and_then(|s| s.to_str())
         .unwrap_or("worktree")
         .to_string();
-    let root_pkg = crate::module_builder::PackageConfig {
+    let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
         name: name.clone(),
         base_name: name,
         pkg_root: canon_wt.to_path_buf(),

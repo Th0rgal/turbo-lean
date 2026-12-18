@@ -1282,6 +1282,36 @@ pub(crate) fn canonicalize_path_with_missing_tail(p: &Path) -> Result<PathBuf> {
     Ok(canon)
 }
 
+/// [`canonicalize_path_with_missing_tail`] with resolved prefixes shared across calls (H-B11):
+/// `realpath(p) = realpath(parent)/name` when `p` exists and is not a symlink, and a missing `p`
+/// keeps its name below its resolved parent, so siblings resolve with one `lstat` each instead of
+/// a `readlink` per component. A symlink still goes through `canonicalize` (a dangling one fails
+/// closed). `memo` must not outlive the filesystem state it was built from (one preflight).
+pub(crate) fn canonicalize_path_with_missing_tail_memo(
+    p: &Path, memo: &mut std::collections::HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(hit) = memo.get(p) {
+        return Ok(hit.clone());
+    }
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+        return canonicalize_path_with_missing_tail(p);
+    }
+    let split = || p.parent().zip(p.file_name());
+    let resolved = match fs::symlink_metadata(p) {
+        Err(_) => match split() {
+            Some((parent, name)) => canonicalize_path_with_missing_tail_memo(parent, memo)?.join(name),
+            None => return canonicalize_path_with_missing_tail(p),
+        },
+        Ok(meta) if !meta.file_type().is_symlink() => match split() {
+            Some((parent, name)) => canonicalize_path_with_missing_tail_memo(parent, memo)?.join(name),
+            None => p.canonicalize()?,
+        },
+        Ok(_) => p.canonicalize().with_context(|| format!("Failed to canonicalize symlink `{}`", p.display()))?,
+    };
+    memo.insert(p.to_owned(), resolved.clone());
+    Ok(resolved)
+}
+
 /// Roots an untrusted build may use as package roots: the checkout, plus directories the
 /// operator lists in `TURBO_LEAN_TRUSTED_PACKAGES_DIR` (e.g. a shared `.lake/packages` cache).
 pub(super) fn untrusted_package_roots(canon_dir: &Path) -> Vec<PathBuf> {

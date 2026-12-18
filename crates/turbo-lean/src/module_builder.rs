@@ -15913,7 +15913,7 @@ root = "Main"
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = PackageConfig {
+        let root_pkg = PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -16120,7 +16120,7 @@ root = "Main"
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = PackageConfig {
+        let root_pkg = PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -23117,6 +23117,98 @@ lean_lib «Analysis» where
         fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
         let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
         assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// H-B10 (teorth/analysis): only dependencies whose modules are imported, transitively from the
+    /// root, need their Lake recipes; verso's own dependencies (`MD4Lean`, `leansqlite`, ...) are not.
+    #[test]
+    fn unimported_dependencies_need_no_lake_recipes_hb10() -> Result<()> {
+        let dir = make_temp_test_dir("hb10_needed");
+        let pkgs = ["dep", "other", "native", "lonely"];
+        for (name, lib, src) in [("dep", "Dep", "import Other.X\n"), ("other", "Other", "def o := 1\n"), ("native", "Native", "def n := 1\n"), ("lonely", "Lonely", "import Native\n")] {
+            let d = dir.join(".lake/packages").join(name);
+            fs::create_dir_all(d.join(lib))?;
+            fs::write(d.join("lakefile.toml"), format!("name = \"{name}\"\n[[lean_lib]]\nname = \"{lib}\"\n"))?;
+            fs::write(d.join(format!("{lib}.lean")), src)?;
+            fs::write(d.join(format!("{lib}/X.lean")), "def x := 1\n")?;
+        }
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        let entries: Vec<String> = pkgs.iter().map(|n| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.toml"}}"#)).collect();
+        fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}]}}"#, entries.join(", ")))?;
+        fs::write(dir.join("App.lean"), "import Dep\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let needed = dag::packages_imported_from_root(&cfg).context("complete walk")?;
+        let named = |n: &str| cfg.dep_pkgs.iter().find(|p| p.name == n).map(|p| needed.contains(&p.pkg_root)).unwrap();
+        // root -> Dep -> Other.X (transitive); Native is imported only by the unimported `lonely`.
+        assert!(needed.contains(&cfg.root_pkg.pkg_root) && named("dep") && named("other"), "{needed:?}");
+        assert!(!named("native") && !named("lonely"), "{needed:?}");
+        // Once a needed package imports it, it is needed.
+        fs::write(dir.join("App.lean"), "import Dep\nimport Native\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let needed = dag::packages_imported_from_root(&cfg).context("complete walk")?;
+        assert!(cfg.dep_pkgs.iter().any(|p| p.name == "native" && needed.contains(&p.pkg_root)));
+        // An incomplete walk means "all needed".
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join(".lake/packages/dep/Dep");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))?;
+            let denied = fs::read_dir(&locked).is_err();
+            let r = dag::packages_imported_from_root(&cfg);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755))?;
+            if denied { assert!(r.is_none(), "an unreadable needed package means every dependency may be needed"); }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// H-B10, teorth/analysis' shape: a refused, unimported `verso` is deferred, and the native
+    /// recipe of a dependency only verso uses (`leansqlite`'s dynamic `extern_lib`) is not
+    /// materialized, so turbo-lean never asks Lake (which would elaborate verso's lakefile).
+    #[test]
+    fn analysis_shape_resolves_without_running_lake_hb10() -> Result<()> {
+        let dir = make_temp_test_dir("hb10_analysis");
+        let verso = dir.join(".lake/packages/verso");
+        fs::create_dir_all(verso.join("src/Verso"))?;
+        fs::write(verso.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage verso\ndef «x» := 1\nlean_lib Verso where\n  srcDir := \"src\"\n")?;
+        fs::write(verso.join("src/Verso.lean"), "import Sqlite\n")?;
+        let sql = dir.join(".lake/packages/leansqlite");
+        fs::create_dir_all(&sql)?;
+        fs::write(sql.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage leansqlite\nlean_lib Sqlite\nextern_lib libsqlite pkg := do\n  pure (Job.pure (pkg.buildDir / \"libsqlite.a\"))\n")?;
+        fs::write(sql.join("Sqlite.lean"), "def s := 1\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        let entry = |n: &str| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.lean"}}"#);
+        fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}, {}]}}"#, entry("verso"), entry("leansqlite")))?;
+        fs::write(dir.join("App.lean"), "import Lean\ndef a := 1\n")?;
+        let cfg = resolve_project_config(&dir).map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        assert!(cfg.dep_pkgs.iter().any(|p| p.name == "leansqlite") && !cfg.dep_pkgs.iter().any(|p| p.name == "verso"), "{:?}", cfg.dep_pkgs.iter().map(|p| &p.name).collect::<Vec<_>>());
+        // One plan for every consumer (review B03 H-B10): the deferred recipe is recorded, the input
+        // digest and artifact validation accept it, and the root's DAG (which never reaches it) builds.
+        let sql_pkg = cfg.dep_pkgs.iter().find(|p| p.name == "leansqlite").context("leansqlite")?;
+        assert!(sql_pkg.recipes_deferred.is_some() && cfg.root_pkg.recipes_deferred.is_none());
+        assert!(dag::workspace_lake_inputs_digest(&cfg)?.contains("deferred:leansqlite"));
+        // Next blocker (Epoch 4, kept fail-closed): verso's refused config leaves its output
+        // directories unknown, so the output-ownership preflight cannot place it and refuses (the
+        // #819 `semi-top` rule). Config resolution, input digests and the DAG no longer stop here.
+        let layout = format!("{:#}", crate::lake_build::validate_check_layout(&dir).expect_err("a left-out refused package has unknown output ownership"));
+        assert!(layout.contains("cannot resolve Lake output ownership for all active packages"), "{layout}");
+        let dag = build_module_dag_with_trust(&cfg, &[], false)?;
+        assert!(dag.nodes.contains_key("App") && dag.nodes.values().all(|n| n.pkg_root != sql_pkg.pkg_root));
+        // An explicitly requested target in the deferred package is refused, not built without it.
+        for target in ["@leansqlite/Sqlite", "Sqlite"] {
+            let err = format!("{:#}", build_module_dag_with_trust(&cfg, &[target.to_string()], false).expect_err(target));
+            assert!(err.contains("were not materialized") || err.contains("not found") || err.contains("Unknown"), "{target}: {err}");
+            assert!(!err.is_empty());
+        }
+        let err = format!("{:#}", build_module_dag_with_trust(&cfg, &["@leansqlite/Sqlite".to_string()], false).unwrap_err());
+        assert!(err.contains("were not materialized"), "{err}");
+        // Importing the native package makes its recipe needed: Lake would then load verso, refused.
+        fs::write(dir.join("App.lean"), "import Sqlite\n")?;
+        let err = format!("{:#}", resolve_project_config(&dir).expect_err("a needed recipe must not run Lake over a refused lakefile"));
+        assert!(err.contains("Lake would load dependency `verso`"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

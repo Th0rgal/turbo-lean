@@ -6583,7 +6583,7 @@ mod tests {
         name: &str,
         lib_glob_root: &str,
     ) -> crate::module_builder::PackageConfig {
-        crate::module_builder::PackageConfig {
+        crate::module_builder::PackageConfig { recipes_deferred: None,
             name: name.to_string(),
             base_name: String::new(),
             pkg_root: pkg_root.to_path_buf(),

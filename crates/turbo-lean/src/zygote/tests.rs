@@ -6886,7 +6886,7 @@ for raw in sys.stdin:
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = crate::module_builder::PackageConfig {
+        let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -7049,7 +7049,7 @@ for raw in sys.stdin:
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = crate::module_builder::PackageConfig {
+        let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -7170,7 +7170,7 @@ for raw in sys.stdin:
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = crate::module_builder::PackageConfig {
+        let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
