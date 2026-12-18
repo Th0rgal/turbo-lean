@@ -3512,7 +3512,12 @@ pub(super) fn finish_eval_http_request(response: Result<Vec<u8>>) -> Result<Opti
         Ok(bytes) => serde_json::from_slice::<DaemonEvalEnvelope>(&bytes)
             .map(Some)
             .map_err(|err| anyhow::anyhow!("unparseable zygote /eval reply: {err}")),
-        Err(err) if is_expired_daemon_transport_error(&err) => Ok(None),
+        Err(err)
+            if is_expired_daemon_transport_error(&err)
+                || is_daemon_store_unavailable_error(&err) =>
+        {
+            Ok(None)
+        }
         Err(err) => Err(extract_http_error_detail(err)),
     }
 }
@@ -3598,11 +3603,11 @@ pub fn try_local_zygote_eval_with_args(
             .and_then(|(_, exe_mtime_sec, exe_mtime_nsec, _, state_file)| {
                 check_store_daemon_json_ok(&store.root).ok()?;
                 #[cfg(test)]
-                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false) {
+                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec) {
                     return Some(injected);
                 }
-                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, false)
-                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false))
+                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec)
+                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec))
             })
             .or_else(|| ensure_local_zygote_daemon_with_token(store, env_vars))
     };
@@ -3706,11 +3711,14 @@ pub fn try_local_zygote_eval_with_args(
                     )));
                 }
             }
+            if is_daemon_store_unavailable_error(&e) {
+                return Ok(None);
+            }
             if !is_expired_daemon_transport_error(&e) {
                 return Err(extract_http_error_detail(e));
             }
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                terminate_and_remove_daemon_state_file(Some(&store.root), &state_file);
+                retire_dead_daemon_record(&store.root, &state_file, &auth_token);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)
@@ -4026,39 +4034,70 @@ fn cow_pool_effective_lean_path(
 
 /// Resolve Lean source roots for `canon_wt` honoring Lake `srcDir` (package and library-level)
 /// when a lakefile is present, falling back to `[canon_wt, canon_wt/lean, canon_wt/src]`.
+///
+/// The worktree is the workspace root package, so it resolves as one: a root `lean_lib` whose
+/// `srcDir` the static gate refuses (e.g. `".."`, relative to the package `srcDir`) is resolved
+/// here against the package `srcDir` and must canonicalize inside the worktree, else attach fails
+/// closed. Every declared root must canonicalize inside the worktree (no symlink escape).
 fn resolve_worktree_src_roots(canon_wt: &Path) -> Result<Vec<PathBuf>> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut push_root = |p: PathBuf| {
-        if let Ok(canon) = fs::canonicalize(&p) {
-            if canon.is_dir() && !roots.contains(&canon) {
-                roots.push(canon);
-            }
-        }
-    };
-    if let Some(pkg) = crate::module_builder::optional_package_config(canon_wt)? {
+    let has_lakefile = canon_wt.join("lakefile.toml").try_exists()?
+        || canon_wt.join("lakefile.lean").try_exists()?;
+    if has_lakefile {
+        let pkg = crate::module_builder::resolve_package_config(canon_wt, true)
+            .with_context(|| format!("Failed to resolve Lean options in {}", canon_wt.display()))?;
         let pkg_src = if pkg.src_dir.is_absolute() {
             pkg.src_dir.clone()
         } else {
             pkg.pkg_root.join(&pkg.src_dir)
         };
+        let mut push_contained = |p: PathBuf, what: &str| -> Result<()> {
+            let Ok(canon) = fs::canonicalize(&p) else {
+                return Ok(());
+            };
+            anyhow::ensure!(
+                canon.starts_with(canon_wt),
+                "{what} `{}` resolves to `{}` outside the worktree `{}`: fail-closed",
+                p.display(),
+                canon.display(),
+                canon_wt.display()
+            );
+            if canon.is_dir() && !roots.contains(&canon) {
+                roots.push(canon);
+            }
+            Ok(())
+        };
         for lib in &pkg.libs {
-            if let Some(ref lib_src) = lib.src_dir {
-                let full = if lib_src.is_absolute() {
-                    lib_src.clone()
-                } else {
-                    pkg_src.join(lib_src)
-                };
-                push_root(full);
+            let lib_src = match (&lib.src_dir, &lib.refused_src_dir) {
+                (Some(sd), _) => Some(sd.clone()),
+                (None, Some(raw)) => {
+                    anyhow::ensure!(
+                        raw.is_relative(),
+                        "`lean_lib` `{}` has an absolute `srcDir` `{}`: fail-closed",
+                        lib.name,
+                        raw.display()
+                    );
+                    Some(raw.clone())
+                }
+                (None, None) => None,
+            };
+            if let Some(sd) = lib_src {
+                // Resolved like the OS (and Lake) would: `canonicalize` follows `..` physically.
+                push_contained(pkg_src.join(sd), &format!("`lean_lib` `{}` srcDir", lib.name))?;
             }
         }
-        push_root(pkg_src);
+        push_contained(pkg_src, "package srcDir")?;
     } else {
         for cand in [
             canon_wt.join("lean"),
             canon_wt.join("src"),
             canon_wt.to_path_buf(),
         ] {
-            push_root(cand);
+            if let Ok(canon) = fs::canonicalize(&cand) {
+                if canon.is_dir() && canon.starts_with(canon_wt) && !roots.contains(&canon) {
+                    roots.push(canon);
+                }
+            }
         }
     }
     if roots.is_empty() {
@@ -4090,15 +4129,31 @@ fn lean_path_to_module_name(lean_path: &Path, src_roots: &[PathBuf]) -> Option<S
     None
 }
 
-fn module_name_to_lean_path(mod_name: &str, src_roots: &[PathBuf]) -> Option<PathBuf> {
+/// Every source file under `src_roots` that names `mod_name`, canonicalized and contained in the
+/// root it was found under (a symlink escaping its root is skipped). Several matches mean an
+/// ambiguous mapping: callers that gate on sources must check all of them.
+fn module_name_to_lean_paths(mod_name: &str, src_roots: &[PathBuf]) -> Vec<PathBuf> {
     let rel = PathBuf::from(format!(
         "{}.lean",
         crate::module_builder::module_name_to_rel_slash(mod_name)
     ));
-    src_roots
-        .iter()
-        .map(|r| r.join(&rel))
-        .find(|p| p.is_file())
+    let mut out: Vec<PathBuf> = Vec::new();
+    for root in src_roots {
+        let cand = root.join(&rel);
+        if !cand.is_file() {
+            continue;
+        }
+        if let Ok(canon) = fs::canonicalize(&cand) {
+            if canon.starts_with(root) && !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    }
+    out
+}
+
+fn module_name_to_lean_path(mod_name: &str, src_roots: &[PathBuf]) -> Option<PathBuf> {
+    module_name_to_lean_paths(mod_name, src_roots).into_iter().next()
 }
 
 /// Detect dirty/modified `.lean` files under `canon_wt` via git (supporting subdirectory
@@ -4175,26 +4230,26 @@ fn detect_worktree_dirty_lean_paths(canon_wt: &Path) -> std::collections::BTreeS
     dirty
 }
 
-struct ScannedOleanModule {
-    olean_path: PathBuf,
-    olean_hash: String,
-    olean_mtime_ns: i128,
-    deps: Vec<String>,
-    import_specs: Vec<crate::module_builder::ParsedImport>,
-    is_module: bool,
-    lean_source_path: Option<PathBuf>,
+pub(super) struct ScannedOleanModule {
+    pub(super) olean_path: PathBuf,
+    pub(super) olean_hash: String,
+    pub(super) olean_mtime_ns: i128,
+    pub(super) deps: Vec<String>,
+    pub(super) import_specs: Vec<crate::module_builder::ParsedImport>,
+    pub(super) is_module: bool,
+    pub(super) lean_source_path: Option<PathBuf>,
 }
 
-fn scan_worktree_modules_and_sources(
+pub(super) fn scan_worktree_modules_and_sources(
     canon_wt: &Path,
     effective_lean_path: &str,
     tc_lib: Option<&Path>,
     src_roots: &[PathBuf],
-) -> (
+) -> Result<(
     std::collections::BTreeMap<String, ScannedOleanModule>,
     std::collections::BTreeMap<String, (PathBuf, FastFileStatKey)>,
     Vec<FastFileStatKey>,
-) {
+)> {
     let mut modules = std::collections::BTreeMap::new();
     let mut watched_stats = Vec::new();
     let mut seen_watched = std::collections::HashSet::new();
@@ -4227,16 +4282,35 @@ fn scan_worktree_modules_and_sources(
             if modules.contains_key(&mod_name) {
                 continue;
             }
-            let olean_entry = digest_olean_path_entry(path);
-            let olean_hash = fs::read(path)
-                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
-                .unwrap_or_else(|_| blake3::hash(&olean_entry.bytes).to_hex().to_string());
-            let olean_stat = fast_file_stat_key(path);
-            let olean_mtime_ns = olean_stat.as_ref().map(|s| s.mtime_ns).unwrap_or(0);
-            if let Some(sk) = olean_stat {
-                if seen_watched.insert(sk.path.clone()) {
-                    watched_stats.push(sk);
+            // D7: ONE stable observation per artifact (#D7-01): the hash, the imports and the
+            // watched stat all come from the same `digest_olean_path_entry` read (which goes
+            // through the stat-trusted process digest memo). An unstable or unparseable artifact
+            // (e.g. a concurrent rebuild) is retried, then fails the attach closed (#D7-02).
+            let mut observed = None;
+            for _ in 0..3 {
+                let e = digest_olean_path_entry(path);
+                if let (Some(h), Some(sig), true) = (e.hashes[0].clone(), e.stats[0], e.deps.is_some()) {
+                    observed = Some((e, h, sig));
+                    break;
                 }
+            }
+            let Some((olean_entry, olean_hash, sig)) = observed else {
+                anyhow::bail!(
+                    "`.olean` `{}` of `{mod_name}` could not be read as one stable, parseable observation (concurrent rebuild?): pool.attach fails closed; retry once the build settles",
+                    path.display()
+                );
+            };
+            let olean_mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
+            let sk = FastFileStatKey {
+                path: path.to_path_buf(),
+                dev: sig.dev,
+                ino: sig.ino,
+                size: sig.size,
+                mtime_ns: olean_mtime_ns,
+                ctime_ns: sig.ctime_ns(),
+            };
+            if seen_watched.insert(sk.path.clone()) {
+                watched_stats.push(sk);
             }
             let lean_source_path = module_name_to_lean_path(&mod_name, src_roots);
             let (import_specs, is_module) = olean_entry
@@ -4248,7 +4322,7 @@ fn scan_worktree_modules_and_sources(
                     olean_path: path.to_path_buf(),
                     olean_hash,
                     olean_mtime_ns,
-                    deps: olean_entry.deps.unwrap_or_default(),
+                    deps: olean_entry.deps.unwrap_or_default(), // `Some` checked above
                     import_specs,
                     is_module,
                     lean_source_path,
@@ -4309,7 +4383,96 @@ fn scan_worktree_modules_and_sources(
         }
     }
 
-    (modules, lean_sources, watched_stats)
+    Ok((modules, lean_sources, watched_stats))
+}
+
+/// Executable-only scope of a workspace: `lean_exe` roots that no `lean_lib` of the same package
+/// selects (Lake builds them only as executables: Mathlib `runLinter`, a root `scripts.Cache`),
+/// plus every module a `lean_lib` selects by root or glob (always importable).
+#[derive(Default)]
+struct ExeScope {
+    exe_roots: std::collections::BTreeSet<String>,
+    lib_globs: Vec<crate::module_builder::GlobSpec>,
+}
+
+impl ExeScope {
+    fn of(cfg: &crate::module_builder::ProjectConfig) -> Self {
+        use crate::module_builder::GlobSpec;
+        let pkgs = || std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter());
+        let lib_globs: Vec<GlobSpec> = pkgs()
+            .flat_map(|pkg| pkg.libs.iter())
+            .flat_map(|l| {
+                l.roots
+                    .iter()
+                    .map(|r| GlobSpec::One(r.clone()))
+                    .chain(l.globs.iter().cloned())
+            })
+            .collect();
+        let mut scope = ExeScope {
+            exe_roots: Default::default(),
+            lib_globs,
+        };
+        scope.exe_roots = pkgs()
+            .flat_map(|pkg| pkg.exes.iter().map(|e| e.root.clone()))
+            .filter(|r| !scope.is_lib_module(r))
+            .collect();
+        scope
+    }
+
+    fn is_lib_module(&self, m: &str) -> bool {
+        use crate::module_builder::GlobSpec;
+        let under =
+            |p: &str| m.len() > p.len() && m.starts_with(p) && m.as_bytes()[p.len()] == b'.';
+        self.lib_globs.iter().any(|g| match g {
+            GlobSpec::One(n) => n == m,
+            GlobSpec::Submodules(p) => under(p),
+            GlobSpec::AndSubmodules(p) => p == m || under(p),
+        })
+    }
+}
+
+/// Scanned modules reachable only from executable roots: the complement of the import closure of
+/// all modules that nothing imports or that a `lean_lib` selects (executable roots excluded). A
+/// module imported by any retained module (an executable root included) is retained, so no
+/// retained module loses a dependency. Callers defer these modules (classify them as delta), they
+/// never drop them: a later import of one is compiled and gated before use.
+fn exe_only_modules(
+    all_modules: &std::collections::BTreeMap<String, ScannedOleanModule>,
+    scope: &ExeScope,
+) -> Vec<String> {
+    if scope.exe_roots.is_empty() {
+        return Vec::new();
+    }
+    let imported: std::collections::HashSet<&str> = all_modules
+        .values()
+        .flat_map(|info| info.deps.iter().map(String::as_str))
+        .collect();
+    let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut work: Vec<&str> = all_modules
+        .keys()
+        .map(String::as_str)
+        .filter(|m| {
+            !scope.exe_roots.contains(*m) && (!imported.contains(m) || scope.is_lib_module(m))
+        })
+        .collect();
+    while let Some(m) = work.pop() {
+        if !keep.insert(m.to_string()) {
+            continue;
+        }
+        if let Some(info) = all_modules.get(m) {
+            work.extend(
+                info.deps
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|d| all_modules.contains_key(*d) && !keep.contains(*d)),
+            );
+        }
+    }
+    all_modules
+        .keys()
+        .filter(|m| !keep.contains(*m))
+        .cloned()
+        .collect()
 }
 
 fn minimal_root_imports_csv(
@@ -4442,7 +4605,7 @@ fn build_synthetic_project_config(
         .and_then(|s| s.to_str())
         .unwrap_or("worktree")
         .to_string();
-    let root_pkg = crate::module_builder::PackageConfig {
+    let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
         name: name.clone(),
         base_name: name,
         pkg_root: canon_wt.to_path_buf(),
@@ -4487,91 +4650,276 @@ fn build_synthetic_project_config(
     }
 }
 
-/// Execute `turbo-zygote --audit-modules` (with full independent kernel replay, bound
-/// `ClosureSnapshot` TOCTOU protection, and explicit per-request + `<worktree>/turbo-lean.toml`
-/// `TURBO_LEAN_ALLOWED_*` policy env vars) directly from `dispatch.rs` so the stripped daemon
-/// ambient environment never drops worktree/caller policy allowlists during base or delta audits.
-fn run_cow_pool_zygote_audit(
-    store: &TurboStore,
-    cfg: &crate::module_builder::ProjectConfig,
-    mod_names: &[String],
-    lean_path_env: &str,
-    eff_policy: &CowEffectivePolicy,
-) -> Result<String> {
-    let snap = materialize_bound_audit_closure(cfg, mod_names, lean_path_env)?;
-    let (snap_lp, _snap_dir) = ensure_bound_audit_closure(&snap, "cow_pool_audit_before")?;
-    let snap_digest = snap
-        .label()
-        .map(String::from)
-        .ok_or_else(|| anyhow::anyhow!("CoW pool audit closure missing content digest"))?;
-    let memo = COW_POOL_AUDITED_CLOSURES.get_or_init(Default::default);
-    let snap_memo_key = (snap_digest.clone(), eff_policy.policy_digest.clone());
-    if memo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&snap_memo_key)
-    {
-        return Ok(snap_digest);
+/// Process-wide memo of `.olean` import cones already gated: `(cone digest, audit policy digest,
+/// policy-audited)`. A module's cone digest binds its own artifact digest and, recursively, the
+/// cone digests of every module it imports, so a hit means byte-identical bytes for the module
+/// and its whole import cone already passed kernel replay (and, when the flag is set, the policy
+/// audit) under the same fully resolved audit policy ([`CowAuditPolicy`]).
+static COW_AUDITED_CONES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String, bool)>>,
+> = std::sync::OnceLock::new();
+
+/// Source-hygiene verdicts by `(canonical source path, BLAKE3 of its bytes, allowed axioms)`:
+/// a source verdict is a function of exactly these, independent of any `.olean` (#F3).
+static COW_SOURCE_VERDICTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(PathBuf, String, String)>>,
+> = std::sync::OnceLock::new();
+
+/// Per-module cone digests over `snap`'s own (bound) entries. A module with any artifact lacking
+/// a content hash, or importing such a module, gets no digest and is therefore never skipped.
+pub(super) fn snapshot_cone_digests(snap: &ClosureSnapshot) -> std::collections::HashMap<String, String> {
+    let mut out: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::with_capacity(snap.entries.len());
+    for start in snap.entries.keys() {
+        // Iterative post-order DFS: Mathlib-scale import chains are hundreds deep.
+        let mut stack: Vec<(String, bool)> = vec![(start.clone(), false)];
+        let mut on_path: std::collections::HashSet<String> = std::collections::HashSet::new();
+        while let Some((m, expanded)) = stack.pop() {
+            if out.contains_key(&m) {
+                continue;
+            }
+            let entry = match snap.entries.get(&m) {
+                Some(Some((_, entry))) => entry,
+                // Toolchain builtin (bound by the toolchain policy in the memo key).
+                Some(None) => {
+                    out.insert(m.clone(), Some(format!("tc:{m}")));
+                    continue;
+                }
+                None => {
+                    out.insert(m, None);
+                    continue;
+                }
+            };
+            let deps = entry.deps.clone().unwrap_or_default();
+            if !expanded {
+                if !on_path.insert(m.clone()) {
+                    out.insert(m, None);
+                    continue;
+                }
+                stack.push((m.clone(), true));
+                for d in deps.iter().filter(|d| !out.contains_key(*d)) {
+                    stack.push((d.clone(), false));
+                }
+                continue;
+            }
+            on_path.remove(&m);
+            let own = entry.deps.as_ref().and(snapshot_module_artifact_set_digest(snap, &m));
+            let digest = own.and_then(|own| {
+                let mut dep_digests: Vec<(&String, &String)> = Vec::with_capacity(deps.len());
+                for d in &deps {
+                    dep_digests.push((d, out.get(d)?.as_ref()?));
+                }
+                dep_digests.sort();
+                let mut h = blake3::Hasher::new();
+                h.update(b"cow-audited-cone-v1\n");
+                h.update(m.as_bytes());
+                h.update(b"\n");
+                h.update(own.as_bytes());
+                for (d, dd) in dep_digests {
+                    h.update(b"\n");
+                    h.update(d.as_bytes());
+                    h.update(b"=");
+                    h.update(dd.as_bytes());
+                }
+                Some(h.finalize().to_hex().to_string())
+            });
+            out.insert(m, digest);
+        }
+    }
+    out.into_iter()
+        .filter_map(|(m, d)| Some((m, d.filter(|d| !d.starts_with("tc:"))?)))
+        .collect()
+}
+
+fn normalized_policy_csv(v: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .unwrap_or_default()
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The complete `--audit-modules` policy of one CoW gate run, resolved ONCE (#F2): the request's
+/// policy map and strictness, plus the project-derived pinned FFI allowances (which read live
+/// manifest and source state). The same object builds every audit command (bisected retries
+/// included) and every memo key, so a key can never describe a different policy than the one
+/// the audit applied.
+struct CowAuditPolicy {
+    policy_map: std::collections::BTreeMap<String, String>,
+    strict_standard: bool,
+    allow_sorry: bool,
+    pinned_ffi: Vec<String>,
+    digest: String,
+    /// The request policy equals this process's ambient policy env, so audit authority the store
+    /// records (keyed by the ambient kernel policy digest) describes what was actually audited.
+    matches_ambient: bool,
+}
+
+impl CowAuditPolicy {
+    fn resolve(cfg: &crate::module_builder::ProjectConfig, eff_policy: &CowEffectivePolicy) -> Self {
+        let strict_standard = is_strict_standard_axioms_env(&eff_policy.effective_env);
+        let allow_sorry = eff_policy.allowed_axioms.iter().any(|a| a == "sorryAx");
+        let pin_modules: Vec<String> =
+            PINNED_FFI_PACKAGES.iter().map(|p| p.module.to_string()).collect();
+        let pinned_ffi = hardcoded_pinned_ffi_allow_args(cfg, &pin_modules);
+        let mut h = blake3::Hasher::new();
+        h.update(b"cow-audit-policy-v2\n");
+        h.update(eff_policy.policy_digest.as_bytes());
+        h.update(b"\n");
+        h.update(eff_policy.toolchain_policy.as_bytes());
+        h.update(if strict_standard { b"\nstrict" } else { b"\nlax.." });
+        // Built-in audited clean-pinned modules (H-B11a' Mechanism B) admit Lake `.olean`s like the
+        // trust list does, so verdicts reached under the table are keyed by it (like pinned FFI below).
+        h.update(b"\naudits:");
+        h.update(crate::splitter::audited_pinned_modules_policy().as_bytes());
+        for (k, v) in &eff_policy.policy_map {
+            h.update(format!("\n{k}={}", normalized_policy_csv(Some(v)).join(",")).as_bytes());
+        }
+        for a in &pinned_ffi {
+            h.update(b"\n");
+            h.update(a.as_bytes());
+        }
+        let ambient_strict = std::env::var(STRICT_STANDARD_AXIOMS_ENV).is_ok_and(|v| v.trim() == "1");
+        let matches_ambient = ambient_strict == strict_standard
+            && REQUEST_POLICY_KEYS.iter().all(|k| {
+                std::env::var(format!("{k}_FROM_CONFIG"))
+                    .ok()
+                    .is_none_or(|v| v.trim().is_empty())
+                    && normalized_policy_csv(eff_policy.policy_map.get(*k).map(String::as_str))
+                        == normalized_policy_csv(std::env::var(k).ok().as_deref())
+            });
+        Self {
+            policy_map: eff_policy.policy_map.clone(),
+            strict_standard,
+            allow_sorry,
+            pinned_ffi,
+            digest: h.finalize().to_hex().to_string(),
+            matches_ambient,
+        }
     }
 
-    let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
-    let lp = snapshot_parent_search_path(&snap).unwrap_or(snap_lp);
-    let strict_standard = is_strict_standard_axioms_env(&eff_policy.effective_env);
-    let allow_sorry_axiom = eff_policy.allowed_axioms.iter().any(|a| a == "sorryAx");
-    let batch_sz = audit_batch_size().max(1);
-
-    for chunk in mod_names.chunks(batch_sz) {
-        let (mut cmd, timeout) = kernel_reader_command(&store.root, cfg, &lp, &[], false)?;
+    fn apply(&self, cmd: &mut Command, chunk: &[String]) {
         for key in REQUEST_POLICY_KEYS {
             cmd.env_remove(key);
             cmd.env_remove(format!("{key}_FROM_CONFIG"));
         }
-        if strict_standard {
+        if self.strict_standard {
             cmd.env(STRICT_STANDARD_AXIOMS_ENV, "1");
         } else {
             cmd.env_remove(STRICT_STANDARD_AXIOMS_ENV);
-            for (k, v) in &eff_policy.policy_map {
+            for (k, v) in &self.policy_map {
                 if !v.is_empty() {
                     cmd.env(k, v);
                 }
             }
         }
-        cmd.arg("--audit-modules");
-        if allow_sorry_axiom && !strict_standard {
+        if self.allow_sorry && !self.strict_standard {
             cmd.arg("--allow-sorry");
         }
-        for a in hardcoded_pinned_ffi_allow_args(cfg, chunk) {
-            cmd.arg(a);
+        for a in &self.pinned_ffi {
+            let module = a.trim_start_matches("--ffi-allow=").split('=').next().unwrap_or("");
+            if chunk.iter().any(|m| m == module) {
+                cmd.arg(a);
+            }
         }
-        if !strict_standard {
-            if let Some(ffi_raw) = eff_policy.policy_map.get("TURBO_LEAN_ALLOWED_FFI") {
+        if !self.strict_standard {
+            if let Some(ffi_raw) = self.policy_map.get("TURBO_LEAN_ALLOWED_FFI") {
                 for a in parse_project_ffi_allow(ffi_raw, chunk) {
                     cmd.arg(a);
                 }
             }
         }
-        for m in chunk {
-            cmd.arg(m);
-        }
-        let out = crate::module_builder::run_command_with_timeout_pinned_fd(
-            &mut cmd, timeout, false, pinned_fd,
-        )
-        .context("Failed to execute CoW pool in-kernel `.olean` auditor (`--audit-modules`)")?;
-        ensure_live_closure_matches_snapshot(&snap, "cow_pool_audit_after")?;
-        parse_audit_modules_reply(&out, chunk)?;
     }
-
-    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    if g.len() >= 1024 {
-        g.clear();
-    }
-    g.insert(snap_memo_key);
-    Ok(snap_digest)
 }
 
-/// Fail-closed kernel-replay + source-hygiene audit for every non-toolchain `.olean` reachable
-/// from `root_modules` along `effective_lean_path`. Memoized by `(closure_label, policy_digest)`
-/// once audited so worktrees `2..N` sharing identical content-addressed bytes pay zero repeat cost.
+/// Worktree source hygiene for every snapshot module with a source under `src_roots`, checked on
+/// every attach (never skipped by an `.olean` verdict, #F3) and memoized only by source identity.
+/// An ambiguous module (several sources) must pass on all of them (#F6).
+fn gate_cow_pool_worktree_sources(
+    mods: &[(String, PathBuf)],
+    src_roots: &[PathBuf],
+    eff_policy: &CowEffectivePolicy,
+) -> Result<()> {
+    let axioms_key = {
+        let mut a = eff_policy.allowed_axioms.clone();
+        a.sort();
+        a.join(",")
+    };
+    let memo = COW_SOURCE_VERDICTS.get_or_init(Default::default);
+    for (m, _) in mods {
+        for src_path in module_name_to_lean_paths(m, src_roots) {
+            let src_text = fs::read_to_string(&src_path).with_context(|| {
+                format!("Failed to read source `{}` of `{m}`: fail-closed", src_path.display())
+            })?;
+            let key = (
+                src_path.clone(),
+                blake3::hash(src_text.as_bytes()).to_hex().to_string(),
+                axioms_key.clone(),
+            );
+            if memo.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+                continue;
+            }
+            crate::splitter::reject_checking_weakening_for_module(m, &src_text).with_context(|| {
+                format!("Imported module `{m}` ({}) failed checking-weakening gate", src_path.display())
+            })?;
+            let split = crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]);
+            anyhow::ensure!(
+                !split.hygiene.has_trust_compiler,
+                "Soundness hygiene violation (trustCompiler) in imported module `{m}` ({})",
+                src_path.display()
+            );
+            anyhow::ensure!(
+                !split.hygiene.native_violation_under(&eff_policy.allowed_axioms),
+                "[TurboLean.KernelGate] native_decide/bv_decide in imported module `{m}` ({}) is not admitted by policy",
+                src_path.display()
+            );
+            let allow_sorry = eff_policy.allowed_axioms.iter().any(|a| a == "sorryAx");
+            anyhow::ensure!(
+                allow_sorry || !split.hygiene.has_sorry,
+                "[TurboLean.KernelGate] sorry in imported module `{m}` ({}) is not admitted by policy",
+                src_path.display()
+            );
+            let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() >= 1 << 18 {
+                g.clear();
+            }
+            g.insert(key);
+        }
+    }
+    Ok(())
+}
+
+/// Bound a singleflight lock map by evicting only idle keys (#F8): a key still held by a running
+/// or waiting caller keeps its lock, so a later request for it still waits instead of running
+/// concurrently.
+fn evict_idle_singleflight_locks<K>(
+    g: &mut std::collections::HashMap<K, std::sync::Arc<std::sync::Mutex<()>>>,
+    cap: usize,
+) {
+    if g.len() >= cap {
+        g.retain(|_, l| std::sync::Arc::strong_count(l) > 1);
+    }
+}
+
+/// Fail-closed kernel-replay + source-hygiene gate for every non-toolchain `.olean` of a bound
+/// closure snapshot before any worker imports it.
+///
+/// - The module set is the snapshot's own non-toolchain entries (#F4, #F5): never a namespace
+///   guess or a live-path re-resolution.
+/// - Source hygiene runs on every call (#F3); the `.olean` verdict may be memoized.
+/// - Every module is kernel-replayed; the `--audit-modules` policy gate runs on root-package and
+///   FFI-admitted modules (as `check` / `pr-verify`) and on every dependency module outside a
+///   clean git-pinned manifest package (D5).
+/// - Already-established verdicts are reused: per import cone in process ([`COW_AUDITED_CONES`])
+///   and, across restarts, from `TurboStore` HMAC-bound replay/audit authority (D2), which this
+///   gate records as slices pass.
+/// - `bound_closure`: the bound snapshot the caller's worker imports (the CoW base). It must be a
+///   full, bound closure; otherwise the gate fails closed (#F1). Without one (delta overlays,
+///   fallback imports) the gate binds its own snapshot of `root_modules`.
 #[allow(clippy::too_many_arguments)]
 fn audit_cow_pool_closure_oleans(
     store: &TurboStore,
@@ -4583,149 +4931,189 @@ fn audit_cow_pool_closure_oleans(
     closure_label: &str,
     eff_policy: &CowEffectivePolicy,
     src_roots: &[PathBuf],
+    bound_closure: Option<&ClosureSnapshot>,
 ) -> Result<()> {
-    let non_tc_roots: Vec<String> = root_modules
+    let roots: Vec<String> = root_modules
         .iter()
-        .filter(|m| !m.is_empty() && !is_toolchain_module_name(m))
+        .filter(|m| !m.trim().is_empty() && m.as_str() != "__MODULE__")
         .cloned()
         .collect();
-    if non_tc_roots.is_empty() {
+    if roots.is_empty() && bound_closure.is_none() {
         return Ok(());
     }
+    let _policy_guard = ScopedCowInboundPolicyGuard::enter(eff_policy.policy_map.clone());
+    let resolved_cfg = crate::module_builder::resolve_project_config(canon_wt).ok();
+    let cfg = match &resolved_cfg {
+        Some(c) => c.clone(),
+        None => build_synthetic_project_config(canon_wt, toolchain, lean_bin, src_roots),
+    };
+    let policy = CowAuditPolicy::resolve(&cfg, eff_policy);
+    let gate_t0 = std::time::Instant::now();
+
+    let owned_snap;
+    let snap: &ClosureSnapshot = match bound_closure {
+        Some(s) => {
+            anyhow::ensure!(
+                s.materialized.is_some()
+                    && s.binding() == ClosureBinding::Bound
+                    && s.entries.values().flatten().all(|(_, e)| !e.export_only),
+                "CoW base `.olean` closure is not one bound full snapshot: fail-closed"
+            );
+            s
+        }
+        None => {
+            owned_snap = materialize_bound_audit_closure(&cfg, &roots, effective_lean_path)
+                .context("CoW pool `.olean` closure failed to bind an immutable audit snapshot")?;
+            &owned_snap
+        }
+    };
+    let _ = ensure_bound_audit_closure(snap, "cow_pool_audit_before")?;
+    let mods: Vec<(String, PathBuf)> = snap
+        .entries
+        .iter()
+        .filter_map(|(m, e)| e.as_ref().map(|(p, _)| (m.clone(), p.clone())))
+        .collect();
+    if mods.is_empty() {
+        return Ok(());
+    }
+
+    gate_cow_pool_worktree_sources(&mods, src_roots, eff_policy)?;
+    let mut needs_audit: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let package_gate = resolved_cfg.as_ref().map(|c| -> Result<bool> {
+        let (pkg_lp, _) = crate::module_builder::try_build_lean_search_path(c, false)?;
+        let tc_lib = toolchain_lib_dir(lean_bin);
+        let pkg_dirs: std::collections::HashSet<PathBuf> = split_lean_path(&pkg_lp)
+            .into_iter()
+            .map(|p| fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        Ok(!split_lean_path(effective_lean_path).iter().any(|d| {
+            !is_toolchain_dir_match(d, tc_lib.as_deref())
+                && !pkg_dirs.contains(&fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+        }))
+    });
+    match (&resolved_cfg, package_gate.transpose()?) {
+        (Some(c), Some(true)) => {
+            for (m, path) in &mods {
+                let audit = crate::module_builder::imported_module_needs_policy_audit(
+                    c,
+                    m,
+                    path,
+                    &eff_policy.allowed_axioms,
+                )
+                .with_context(|| format!("Imported package module `{m}` failed source-hygiene gate"))?;
+                if audit {
+                    needs_audit.insert(m.clone());
+                }
+            }
+        }
+        // No resolvable project, or `.olean`s from outside its packages: audit everything.
+        _ => needs_audit.extend(mods.iter().map(|(m, _)| m.clone())),
+    }
+
+    eprintln!(
+        "[turbo-lean] pool gate `{closure_label}`: source/package hygiene over {} module(s) {:.1}s",
+        mods.len(),
+        gate_t0.elapsed().as_secs_f64()
+    );
     let memo = COW_POOL_AUDITED_CLOSURES.get_or_init(Default::default);
-    let memo_key = (closure_label.to_string(), eff_policy.policy_digest.clone());
-    if memo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&memo_key)
-    {
+    let memo_key = {
+        let mut h = blake3::Hasher::new();
+        h.update(policy.digest.as_bytes());
+        for m in &needs_audit {
+            h.update(b"\n");
+            h.update(m.as_bytes());
+        }
+        (closure_label.to_string(), h.finalize().to_hex().to_string())
+    };
+    if memo.lock().unwrap_or_else(|e| e.into_inner()).contains(&memo_key) {
         return Ok(());
     }
     let audit_inflight = COW_AUDIT_INFLIGHT.get_or_init(Default::default);
     let audit_lock = {
         let mut g = audit_inflight.lock().unwrap_or_else(|e| e.into_inner());
-        if g.len() >= 256 {
-            g.clear();
-        }
+        evict_idle_singleflight_locks(&mut g, 256);
         g.entry(memo_key.clone())
             .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
             .clone()
     };
     let _audit_guard = audit_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if memo
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&memo_key)
+    if memo.lock().unwrap_or_else(|e| e.into_inner()).contains(&memo_key) {
+        return Ok(());
+    }
+
+    // Store authority attests the live files: they must still be the snapshot's bytes.
+    ensure_live_closure_matches_snapshot(snap, "cow_pool_authority_lookup")?;
+    let cones = snapshot_cone_digests(snap);
+    let cone_memo = COW_AUDITED_CONES.get_or_init(Default::default);
+    let mut lookup =
+        crate::module_builder::ReplayLookupBatchCache::new(store, &cfg, effective_lean_path);
+    lookup.set_batch_read_only(true);
+    let (mut pending, mut pending_audit) = (Vec::new(), Vec::new());
+    let (mut memo_hits, mut store_hits) = (0usize, 0usize);
+    for (m, path) in &mods {
+        let audit = needs_audit.contains(m);
+        let memo_hit = cones.get(m).is_some_and(|d| {
+            let g = cone_memo.lock().unwrap_or_else(|e| e.into_inner());
+            g.contains(&(d.clone(), policy.digest.clone(), true))
+                || (!audit && g.contains(&(d.clone(), policy.digest.clone(), false)))
+        });
+        let store_hit = !memo_hit
+            && if audit {
+                policy.matches_ambient
+                    && lookup.is_audited_in_store(store, &cfg, effective_lean_path, m, path)
+            } else {
+                lookup.is_replayed_in_store(store, &cfg, effective_lean_path, m, path)
+            };
+        memo_hits += usize::from(memo_hit);
+        store_hits += usize::from(store_hit);
+        if !memo_hit && !store_hit {
+            pending.push(m.clone());
+            if audit {
+                pending_audit.push(m.clone());
+            }
+        }
+    }
+    eprintln!(
+        "[turbo-lean] pool gate `{}`: {} module(s), {} policy-audited; reused {} (memo) + {} (store authority); replaying {}, auditing {}",
+        closure_label,
+        mods.len(),
+        needs_audit.len(),
+        memo_hits,
+        store_hits,
+        pending.len(),
+        pending_audit.len()
+    );
+    if !pending.is_empty() {
+        let mut record =
+            snapshot_authority_recorder(store, &cfg, snap, effective_lean_path, None)?;
+        let record_audits = policy.matches_ambient;
+        replay_and_audit_on_bound_snapshot(
+            &store.root,
+            &cfg,
+            snap,
+            &pending,
+            &pending_audit,
+            audit_batch_size().max(32),
+            Some(&|cmd: &mut Command, chunk: &[String]| policy.apply(cmd, chunk)),
+            // Replay is policy-independent; audit rows only when the store's ambient policy
+            // digest describes the policy this gate applied.
+            &mut |replayed, audited| record(replayed, if record_audits { audited } else { &[] }),
+        )
+        .context("CoW pool `.olean` closure failed independent kernel replay & policy axiom audit")?;
+    }
+    ensure_live_closure_matches_snapshot(snap, "cow_pool_audit_after")?;
+
     {
-        return Ok(());
-    }
-
-    let tc_lib = toolchain_lib_dir(lean_bin);
-    let search_dirs = split_lean_path(effective_lean_path);
-    let mut worklist = non_tc_roots.clone();
-    let mut seen = std::collections::HashSet::new();
-    let mut non_tc_closure = Vec::new();
-    let mut resolved_oleans: Vec<(String, PathBuf)> = Vec::new();
-    while let Some(m) = worklist.pop() {
-        if !seen.insert(m.clone()) {
-            continue;
+        let mut g = cone_memo.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 1 << 20 {
+            g.clear();
         }
-        if let Some(olean_path) = resolve_closure_module(&search_dirs, &m, tc_lib.as_deref()) {
-            let on_tc = tc_lib.as_ref().is_some_and(|t| {
-                let ct = fs::canonicalize(t).unwrap_or_else(|_| t.clone());
-                let co = fs::canonicalize(&olean_path).unwrap_or_else(|_| olean_path.clone());
-                co.starts_with(&ct)
-            });
-            if on_tc {
-                continue;
+        for (m, _) in &mods {
+            if let Some(d) = cones.get(m) {
+                g.insert((d.clone(), policy.digest.clone(), needs_audit.contains(m)));
             }
-            let entry = digest_olean_path_entry(&olean_path);
-            if let Some(deps) = entry.deps {
-                worklist.extend(deps);
-            }
-            // Source-hygiene check on matching worktree `.lean` source when present.
-            if let Some(src_path) = module_name_to_lean_path(&m, src_roots) {
-                if let Ok(src_text) = fs::read_to_string(&src_path) {
-                    crate::splitter::reject_checking_weakening_for_module(&m, &src_text).with_context(|| {
-                        format!("Imported module `{m}` ({}) failed checking-weakening gate", src_path.display())
-                    })?;
-                    let split = crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]);
-                    anyhow::ensure!(
-                        !split.hygiene.has_trust_compiler,
-                        "Soundness hygiene violation (trustCompiler) in imported module `{m}` ({})",
-                        src_path.display()
-                    );
-                    anyhow::ensure!(
-                        !split.hygiene.native_violation_under(&eff_policy.allowed_axioms),
-                        "[TurboLean.KernelGate] native_decide/bv_decide in imported module `{m}` ({}) is not admitted by policy",
-                        src_path.display()
-                    );
-                    let allow_sorry = eff_policy.allowed_axioms.iter().any(|a| a == "sorryAx");
-                    anyhow::ensure!(
-                        allow_sorry || !split.hygiene.has_sorry,
-                        "[TurboLean.KernelGate] sorry in imported module `{m}` ({}) is not admitted by policy",
-                        src_path.display()
-                    );
-                }
-            }
-            resolved_oleans.push((m.clone(), olean_path));
-            non_tc_closure.push(m);
         }
     }
-    if non_tc_closure.is_empty() {
-        return Ok(());
-    }
-    non_tc_closure.sort();
-    non_tc_closure.dedup();
-
-    let _policy_guard = ScopedCowInboundPolicyGuard::enter(eff_policy.policy_map.clone());
-
-    match crate::module_builder::resolve_project_config(canon_wt) {
-        Ok(cfg) => {
-            let (pkg_lp, _) = crate::module_builder::try_build_lean_search_path(&cfg, false)?;
-            let pkg_dirs: std::collections::HashSet<PathBuf> = split_lean_path(&pkg_lp)
-                .into_iter()
-                .map(|p| fs::canonicalize(&p).unwrap_or(p))
-                .collect();
-            let has_extra_dirs = search_dirs.iter().any(|d| {
-                !is_toolchain_dir_match(d, tc_lib.as_deref())
-                    && !pkg_dirs.contains(&fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
-            });
-            if !has_extra_dirs {
-                for (m, olean_path) in &resolved_oleans {
-                    crate::module_builder::verify_imported_package_module_source_hygiene(
-                        &cfg,
-                        m,
-                        olean_path,
-                        &eff_policy.allowed_axioms,
-                    )
-                    .with_context(|| {
-                        format!("Imported package module `{m}` failed source-hygiene gate")
-                    })?;
-                }
-            }
-            run_cow_pool_zygote_audit(
-                store,
-                &cfg,
-                &non_tc_closure,
-                effective_lean_path,
-                eff_policy,
-            )
-            .context("CoW pool `.olean` closure failed kernel replay & policy axiom audit")?;
-        }
-        Err(_) => {
-            let synth_cfg = build_synthetic_project_config(canon_wt, toolchain, lean_bin, src_roots);
-            run_cow_pool_zygote_audit(
-                store,
-                &synth_cfg,
-                &non_tc_closure,
-                effective_lean_path,
-                eff_policy,
-            )
-            .context("CoW pool `.olean` closure failed independent kernel replay & policy axiom audit")?;
-        }
-    }
-
     let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() >= 1024 {
         g.clear();
@@ -5036,6 +5424,11 @@ fn ensure_cow_base_master(
         warm_imports,
         rep.errors
     );
+    // The audited snapshot must still be the bytes the master just imported (#F1).
+    anyhow::ensure!(
+        base_closure.materialized.is_none() || base_closure.binding() == ClosureBinding::Bound,
+        "CoW base snapshot `{base_label}` lost its binding across the master's warm import: fail-closed"
+    );
     master
         .warm_imports
         .insert(warm_imports.to_string(), base_label.to_string());
@@ -5165,6 +5558,7 @@ fn attach_worktree_internal(
     env_vars: &std::collections::HashMap<String, String>,
     exclude_modules: &[String],
 ) -> Result<std::sync::Arc<std::sync::Mutex<AttachedWorktree>>> {
+    let attach_t0 = std::time::Instant::now();
     let canon_wt = fs::canonicalize(worktree)
         .with_context(|| format!("Worktree path does not exist: {}", worktree.display()))?;
     anyhow::ensure!(
@@ -5187,7 +5581,8 @@ fn attach_worktree_internal(
         &effective_lean_path,
         tc_lib.as_deref(),
         &src_roots,
-    );
+    )?;
+    let scan_s = attach_t0.elapsed().as_secs_f64();
     let dirty_lean_paths = detect_worktree_dirty_lean_paths(&canon_wt);
     let mut dirty_module_names: std::collections::HashSet<String> = dirty_lean_paths
         .iter()
@@ -5208,6 +5603,20 @@ fn attach_worktree_internal(
     }
     for ex in exclude_modules {
         dirty_module_names.insert(ex.clone());
+    }
+    // Executable-only `.olean`s (`lean_exe` roots no `lean_lib` selects, and what only they
+    // import) stay out of the base closure and its audit: they are deferred as delta modules, so
+    // a later import of one is compiled and gated like any other delta.
+    if let Ok(project_cfg) = crate::module_builder::resolve_project_config(&canon_wt) {
+        let deferred = exe_only_modules(&all_modules, &ExeScope::of(&project_cfg));
+        if !deferred.is_empty() {
+            eprintln!(
+                "[turbo-lean] pool.attach: deferred {} executable-only module(s) out of the CoW base: {}",
+                deferred.len(),
+                deferred.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            );
+        }
+        dirty_module_names.extend(deferred);
     }
 
     // Compute full transitive `delta_set` so no module in `base_module_set` ever imports a dirty,
@@ -5260,35 +5669,57 @@ fn attach_worktree_internal(
 
     let base_imports_csv =
         minimal_root_imports_csv(&base_module_set, &all_modules, &effective_lean_path);
-    let mut base_closure =
-        ClosureSnapshot::take(&base_imports_csv, &effective_lean_path, tc_lib.as_deref());
-    base_closure.materialize(tc_lib.as_deref());
-    warn_unmaterialized(&base_closure);
-    let base_label = base_closure
-        .label()
-        .map(String::from)
-        .unwrap_or_else(|| {
-            let mut h = blake3::Hasher::new();
-            h.update(b"cow-base-fallback:v2:");
-            h.update(eff_policy.toolchain_policy.as_bytes());
-            h.update(b"|");
-            h.update(base_imports_csv.as_bytes());
-            h.update(b"|");
-            for (m, dig) in &base_module_hashes {
-                h.update(m.as_bytes());
-                h.update(b"=");
-                h.update(dig.as_bytes());
-                h.update(b";");
-            }
-            h.finalize().to_hex().to_string()
-        });
-
-    // Fail-closed kernel replay & source-hygiene audit on ALL non-toolchain `.olean`s admitted
-    // into `base_closure_prefix` BEFORE spawning or warming any Zygote master.
     let base_root_list: Vec<String> = base_imports_csv
         .split(',')
         .filter_map(|s| parse_zygote_import_entry(s).map(|e| e.0))
+        .filter(|m| m != "__MODULE__" && !m.is_empty())
         .collect();
+    // ONE immutable snapshot serves both the master's import and the kernel replay/audit gate
+    // (#F1): it is taken over the plain root names, so every entry is full (`.olean` plus its
+    // `.olean.server`/`.olean.private` companions) even when the master imports the export-only
+    // view (`__MODULE__`), which reads a subset of exactly these bytes. A non-empty base that
+    // does not bind fails the attach closed: the master never falls back to the live path.
+    let snapshot_csv = base_root_list.join(",");
+    let base_closure = if base_module_set.is_empty() {
+        let mut c = ClosureSnapshot::take(&base_imports_csv, &effective_lean_path, tc_lib.as_deref());
+        c.materialize(tc_lib.as_deref());
+        warn_unmaterialized(&c);
+        c
+    } else {
+        bind_audit_closure(|| {
+            let mut c = ClosureSnapshot::take(&snapshot_csv, &effective_lean_path, tc_lib.as_deref());
+            c.materialize(tc_lib.as_deref());
+            c
+        })
+        .context("CoW base `.olean` closure failed to bind one immutable snapshot")?
+    };
+    let fallback_base_label = || {
+        let mut h = blake3::Hasher::new();
+        h.update(b"cow-base-fallback:v2:");
+        h.update(eff_policy.toolchain_policy.as_bytes());
+        h.update(b"|");
+        h.update(base_imports_csv.as_bytes());
+        h.update(b"|");
+        for (m, dig) in &base_module_hashes {
+            h.update(m.as_bytes());
+            h.update(b"=");
+            h.update(dig.as_bytes());
+            h.update(b";");
+        }
+        h.finalize().to_hex().to_string()
+    };
+    let full_base_label = base_closure
+        .label()
+        .map(String::from)
+        .unwrap_or_else(&fallback_base_label);
+    let base_label = base_closure
+        .export_view_label(&base_imports_csv, tc_lib.as_deref())
+        .unwrap_or_else(|| full_base_label.clone());
+
+    let snapshot_s = attach_t0.elapsed().as_secs_f64();
+    // Fail-closed kernel replay & source-hygiene audit on ALL non-toolchain `.olean`s admitted
+    // into `base_closure_prefix` BEFORE spawning or warming any Zygote master. Keyed by
+    // `full_base_label` so private proof edits in `.olean.private` are always kernel-replayed.
     audit_cow_pool_closure_oleans(
         store,
         &canon_wt,
@@ -5296,11 +5727,17 @@ fn attach_worktree_internal(
         &lean_bin,
         &effective_lean_path,
         &base_root_list,
-        &base_label,
+        &full_base_label,
         &eff_policy,
         &src_roots,
+        Some(&base_closure),
     )?;
 
+    eprintln!(
+        "[turbo-lean] pool.attach timing `{}`: scan {scan_s:.1}s, snapshot {snapshot_s:.1}s, gate {:.1}s",
+        canon_wt.display(),
+        attach_t0.elapsed().as_secs_f64()
+    );
     let (delta_modules_digest, attach_delta_label) =
         compute_delta_hashes(&canon_wt, &delta_modules, &dirty_lean_paths);
 
@@ -5387,6 +5824,7 @@ fn attach_worktree_internal(
         toolchain,
         toolchain_policy: eff_policy.toolchain_policy,
         base_label,
+        full_base_label,
         attach_delta_label: attach_delta_label.clone(),
         delta_label: attach_delta_label,
         checked_delta_labels,
@@ -5636,6 +6074,7 @@ fn compile_and_audit_delta_overlay(
                 &format!("delta-overlay:{overlay_key}"),
                 eff_policy,
                 src_roots,
+                None,
             );
             if let Err(e) = audit_res {
                 let _ = fs::remove_dir_all(&tmp_dir);
@@ -5963,6 +6402,7 @@ fn cow_pool_check_impl(
         lean_path,
         src_roots,
         base_label,
+        full_base_label,
         delta_modules_digest,
         base_imports_csv,
         base_module_hashes,
@@ -5974,6 +6414,7 @@ fn cow_pool_check_impl(
             att.lean_path.clone(),
             att.src_roots.clone(),
             att.base_label.clone(),
+            att.full_base_label.clone(),
             att.delta_modules_digest.clone(),
             att.base_imports_csv.clone(),
             att.base_module_hashes.clone(),
@@ -6007,6 +6448,7 @@ fn cow_pool_check_impl(
         .filter(|b| owned_process_alive(b.master.pid));
     let base_search_for_overlay = base_entry_opt
         .as_ref()
+        .filter(|b| b._closure_lease.label() == Some(full_base_label.as_str()))
         .map(|b| b._closure_lease.worker_lean_path())
         .unwrap_or_else(|| lean_path.clone());
 
@@ -6019,7 +6461,7 @@ fn cow_pool_check_impl(
             &delta_imports,
             &base_module_hashes,
             &base_search_for_overlay,
-            &base_label,
+            &full_base_label,
             &eff_policy,
             &lean_args,
             &lean_args_digest,
@@ -6140,12 +6582,31 @@ fn cow_pool_check_impl(
         (None, file_source.clone(), Vec::new())
     };
 
+    let base_is_export_module = base_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__");
+    let target_is_export_only_module = raw_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__")
+        && raw_imports_csv
+            .split(',')
+            .filter_map(parse_zygote_import_entry)
+            .all(|(m, is_pub, _, imp_all)| {
+                !imp_all && (is_pub || !base_module_hashes.contains_key(&m))
+            });
+    let cow_visibility_compatible = !base_is_export_module || target_is_export_only_module;
+    let cache_base_label = if cow_visibility_compatible && !uses_prelude {
+        &base_label
+    } else {
+        &full_base_label
+    };
+
     let decl_key = decl_clean.unwrap_or("*").to_string();
     let shard_blake3 = blake3::hash(eval_source.as_bytes()).to_hex().to_string();
     let verdict_key = CowPoolVerdictKey {
         worktree: canon_wt.clone(),
         toolchain: toolchain.clone(),
-        base_label: base_label.clone(),
+        base_label: cache_base_label.clone(),
         delta_label: effective_delta_label.clone(),
         policy_digest: eff_policy.policy_digest.clone(),
         lean_args_digest: lean_args_digest.clone(),
@@ -6185,19 +6646,6 @@ fn cow_pool_check_impl(
         canon_wt.display().to_string(),
     );
 
-    let base_is_export_module = base_imports_csv
-        .split(',')
-        .any(|s| s.trim() == "__MODULE__");
-    let target_is_export_only_module = raw_imports_csv
-        .split(',')
-        .any(|s| s.trim() == "__MODULE__")
-        && raw_imports_csv
-            .split(',')
-            .filter_map(parse_zygote_import_entry)
-            .all(|(m, is_pub, _, imp_all)| {
-                !imp_all && (is_pub || !base_module_hashes.contains_key(&m))
-            });
-    let cow_visibility_compatible = !base_is_export_module || target_is_export_only_module;
     let can_use_cow_fork = cfg!(target_os = "linux")
         && delta_imports.is_empty()
         && !uses_prelude
@@ -6333,6 +6781,7 @@ fn cow_pool_check_impl(
                         &fb_label,
                         &eff_policy,
                         &src_roots,
+                        None,
                     )?;
                 }
                 lean_path.clone()
@@ -6442,7 +6891,7 @@ fn cow_pool_check_impl(
                     (
                         canon_wt.clone(),
                         toolchain.clone(),
-                        base_label.clone(),
+                        cache_base_label.clone(),
                         id_delta_ctx,
                         lean_args_digest.clone(),
                         eff_policy.policy_digest.clone(),
@@ -6745,6 +7194,7 @@ pub fn cow_pool_evict(label: &str) -> serde_json::Value {
             if let Ok(att) = arc.lock() {
                 let matches = evict_all
                     || att.base_label == target
+                    || att.full_base_label == target
                     || att.attach_delta_label == target
                     || att.delta_label == target
                     || att.checked_delta_labels.contains(target)
@@ -6752,6 +7202,8 @@ pub fn cow_pool_evict(label: &str) -> serde_json::Value {
                     || canon_target.as_ref() == Some(path);
                 if matches {
                     evicted_worktrees_paths.insert(path.clone());
+                    evicted_base_labels.insert(att.base_label.clone());
+                    evicted_base_labels.insert(att.full_base_label.clone());
                     bases_to_reap.insert((att.toolchain_policy.clone(), att.base_label.clone()));
                     to_remove.push(key);
                     evicted_delta_labels.insert(att.attach_delta_label.clone());
@@ -6884,6 +7336,265 @@ pub fn cow_pool_evict(label: &str) -> serde_json::Value {
 }
 
 /// H2.3 (review F8): the production fan-out width and slice sizing, pinned without Lean.
+#[cfg(test)]
+mod cow_attach_scope_tests {
+    use super::*;
+
+    fn scanned(deps: &[&str]) -> ScannedOleanModule {
+        ScannedOleanModule {
+            olean_path: PathBuf::new(),
+            olean_hash: String::new(),
+            olean_mtime_ns: 0,
+            deps: deps.iter().map(|d| d.to_string()).collect(),
+            import_specs: Vec::new(),
+            is_module: false,
+            lean_source_path: None,
+        }
+    }
+
+    fn graph(edges: &[(&str, &[&str])]) -> std::collections::BTreeMap<String, ScannedOleanModule> {
+        edges
+            .iter()
+            .map(|(m, deps)| (m.to_string(), scanned(deps)))
+            .collect()
+    }
+
+    fn set(xs: &[&str]) -> std::collections::BTreeSet<String> {
+        xs.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn scope(exe_roots: &[&str], lib_roots: &[&str]) -> ExeScope {
+        ExeScope {
+            exe_roots: set(exe_roots),
+            lib_globs: lib_roots
+                .iter()
+                .map(|r| crate::module_builder::GlobSpec::One(r.to_string()))
+                .collect(),
+        }
+    }
+
+    fn eff_policy(
+        map: &[(&str, &str)],
+        toolchain_policy: &str,
+        axioms: &[&str],
+    ) -> CowEffectivePolicy {
+        CowEffectivePolicy {
+            policy_map: map.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            effective_env: Default::default(),
+            allowed_axioms: axioms.iter().map(|a| a.to_string()).collect(),
+            policy_digest: format!("{map:?}"),
+            toolchain_policy: toolchain_policy.to_string(),
+        }
+    }
+
+    fn synth_cfg() -> crate::module_builder::ProjectConfig {
+        build_synthetic_project_config(
+            Path::new("/nonexistent-wt"),
+            "leanprover/lean4:v4.0.0",
+            Path::new("/nonexistent/bin/lean"),
+            &[],
+        )
+    }
+
+    #[test]
+    fn audit_policy_digest_binds_toolchain_policy_map_and_pinned_ffi() {
+        let cfg = synth_cfg();
+        let base = CowAuditPolicy::resolve(&cfg, &eff_policy(&[], "tc-a", &[]));
+        let other_tc = CowAuditPolicy::resolve(&cfg, &eff_policy(&[], "tc-b", &[]));
+        let other_map = CowAuditPolicy::resolve(
+            &cfg,
+            &eff_policy(&[("TURBO_LEAN_ALLOWED_AXIOMS", "sorryAx")], "tc-a", &["sorryAx"]),
+        );
+        assert_ne!(base.digest, other_tc.digest, "toolchain policy must bind the key");
+        assert_ne!(base.digest, other_map.digest, "request policy must bind the key");
+        let mut with_ffi = CowAuditPolicy::resolve(&cfg, &eff_policy(&[], "tc-a", &[]));
+        with_ffi.pinned_ffi = vec!["--ffi-allow=Ffi.Mod=Ffi.Mod.f=f_sym".into()];
+        // Only the resolved object drives commands: the FFI arg reaches exactly its module's chunk.
+        let args = |p: &CowAuditPolicy, chunk: &[&str]| {
+            let mut cmd = Command::new("true");
+            let chunk: Vec<String> = chunk.iter().map(|c| c.to_string()).collect();
+            p.apply(&mut cmd, &chunk);
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert!(args(&with_ffi, &["Ffi.Mod"]).iter().any(|a| a.starts_with("--ffi-allow=Ffi.Mod=")));
+        assert!(args(&with_ffi, &["Other"]).iter().all(|a| !a.starts_with("--ffi-allow")));
+        assert!(args(&other_map, &["X"]).iter().any(|a| a == "--allow-sorry"));
+        assert!(args(&base, &["X"]).iter().all(|a| a != "--allow-sorry"));
+    }
+
+    #[test]
+    fn singleflight_eviction_keeps_held_locks() {
+        let mut g: std::collections::HashMap<u32, std::sync::Arc<std::sync::Mutex<()>>> =
+            (0..4).map(|k| (k, std::sync::Arc::new(std::sync::Mutex::new(())))).collect();
+        let held = g[&2].clone();
+        evict_idle_singleflight_locks(&mut g, 8);
+        assert_eq!(g.len(), 4, "below the cap nothing is evicted");
+        evict_idle_singleflight_locks(&mut g, 4);
+        assert_eq!(g.keys().copied().collect::<Vec<_>>(), vec![2]);
+        assert!(std::sync::Arc::ptr_eq(&g[&2], &held));
+    }
+
+    fn tmp_wt(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tl_cow_{tag}_{}", crate::pack::next_tmp_id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::canonicalize(&d).unwrap()
+    }
+
+    #[test]
+    fn source_gate_checks_every_attach_and_every_ambiguous_source() {
+        let wt = tmp_wt("srcgate");
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(wt.join("src/Foo.lean"), "theorem foo : True := trivial\n").unwrap();
+        let roots = vec![wt.join("src"), wt.clone()];
+        let mods = vec![("Foo".to_string(), PathBuf::from("/unused.olean"))];
+        let pol = eff_policy(&[], "tc", &[]);
+        gate_cow_pool_worktree_sources(&mods, &roots, &pol).unwrap();
+        // Same module name, second (ambiguous) source with `sorry`: must fail although the
+        // first source's verdict is memoized.
+        fs::write(wt.join("Foo.lean"), "theorem foo : True := sorry\n").unwrap();
+        assert!(gate_cow_pool_worktree_sources(&mods, &roots, &pol).is_err());
+        fs::remove_file(wt.join("Foo.lean")).unwrap();
+        // Editing the memoized source is re-checked (verdicts key on the bytes).
+        fs::write(wt.join("src/Foo.lean"), "theorem foo : True := sorry\n").unwrap();
+        assert!(gate_cow_pool_worktree_sources(&mods, &roots, &pol).is_err());
+        let _ = fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn refused_lib_src_dir_resolves_inside_the_worktree_or_fails_closed() {
+        let wt = tmp_wt("srcdir");
+        fs::create_dir_all(wt.join("src/Lib")).unwrap();
+        fs::write(wt.join("src/Lib/A.lean"), "def a := 1\n").unwrap();
+        fs::write(wt.join("Challenge.lean"), "def c := 1\n").unwrap();
+        let lakefile = |lib_src: &str| {
+            format!(
+                "name = \"rh\"\nsrcDir = \"src\"\ndefaultTargets = [\"Lib\"]\n\n[[lean_lib]]\nname = \"Lib\"\n\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"{lib_src}\"\n"
+            )
+        };
+        fs::write(wt.join("lakefile.toml"), lakefile("..")).unwrap();
+        let roots = resolve_worktree_src_roots(&wt).expect("`..` inside the package resolves");
+        assert_eq!(roots, vec![wt.join("src"), wt.clone()]);
+        assert_eq!(module_name_to_lean_path("Challenge", &roots), Some(wt.join("Challenge.lean")));
+        assert_eq!(module_name_to_lean_path("Lib.A", &roots), Some(wt.join("src/Lib/A.lean")));
+        // Escaping the worktree fails closed instead of guessing a root.
+        fs::write(wt.join("lakefile.toml"), lakefile("../..")).unwrap();
+        assert!(resolve_worktree_src_roots(&wt).is_err());
+        #[cfg(unix)]
+        {
+            let outside = tmp_wt("srcdir_outside");
+            std::os::unix::fs::symlink(&outside, wt.join("src/ext")).unwrap();
+            fs::write(wt.join("lakefile.toml"), lakefile("ext")).unwrap();
+            assert!(resolve_worktree_src_roots(&wt).is_err(), "symlinked srcDir escape");
+            let _ = fs::remove_dir_all(&outside);
+        }
+        let _ = fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn exe_only_cone_is_deferred_but_shared_library_deps_stay() {
+        // `runLinter` (exe root) imports `Lint.Driver` (exe-only) and `Lib.Core` (library).
+        let g = graph(&[
+            ("Lib", &["Lib.Core"]),
+            ("Lib.Core", &["Init"]),
+            ("runLinter", &["Lint.Driver", "Lib.Core"]),
+            ("Lint.Driver", &["Lib.Core"]),
+            ("scripts.Cache", &["Lib"]),
+        ]);
+        // `scripts.Cache` imports the library root `Lib`, which must survive as a library module.
+        let mut removed = exe_only_modules(&g, &scope(&["runLinter", "scripts.Cache"], &["Lib"]));
+        removed.sort();
+        assert_eq!(removed, vec!["Lint.Driver", "runLinter", "scripts.Cache"]);
+        // No retained module depends on a deferred one.
+        for (m, info) in &g {
+            if !removed.contains(m) {
+                assert!(info.deps.iter().all(|d| !removed.contains(d)), "{m}");
+            }
+        }
+    }
+
+    #[test]
+    fn exe_root_imported_by_a_library_module_is_importable_and_kept() {
+        let g = graph(&[
+            ("Lib", &["Tool.Main"]),
+            ("Tool.Main", &["Tool.Util"]),
+            ("Tool.Util", &[]),
+        ]);
+        let removed = exe_only_modules(&g, &scope(&["Tool.Main"], &[]));
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    #[test]
+    fn no_exe_roots_is_a_no_op() {
+        let g = graph(&[("A", &["B"]), ("B", &[]), ("Leaf", &[])]);
+        assert!(exe_only_modules(&g, &scope(&[], &[])).is_empty());
+        // An exe root absent from the scan changes nothing either.
+        assert!(exe_only_modules(&g, &scope(&["Missing"], &[])).is_empty());
+    }
+
+    #[test]
+    fn exe_roots_named_as_library_roots_are_importable() {
+        let mut cfg = build_synthetic_project_config(
+            Path::new("/nonexistent-wt"),
+            "leanprover/lean4:v4.0.0",
+            Path::new("/nonexistent/bin/lean"),
+            &[],
+        );
+        let lib = |name: &str, roots: &[&str]| crate::module_builder::LeanLibConfig {
+            src_dir_refused: false,
+            name: name.to_string(),
+            src_dir: None,
+            roots: roots.iter().map(|r| r.to_string()).collect(),
+            globs: Vec::new(),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: None,
+            platform_independent: None,
+            default_facets: Vec::new(),
+            is_default_target: false,
+            needs: Vec::new(),
+            custom_target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            lib_name: None,
+            link_unsupported: None,
+            refused_src_dir: None,
+        };
+        let exe = |root: &str| crate::module_builder::LeanExeConfig {
+            src_dir_refused: false,
+            name: root.to_string(),
+            exe_name: None,
+            src_dir: None,
+            root: root.to_string(),
+            support_interpreter: false,
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            platform_independent: None,
+            is_default_target: false,
+            needs: Vec::new(),
+            custom_target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        cfg.root_pkg.libs = vec![lib("Shared", &["Shared.Main"])];
+        cfg.root_pkg.exes = vec![exe("Shared.Main"), exe("scripts.Cache")];
+        let mut dep = cfg.root_pkg.clone();
+        dep.libs = vec![lib("Mathlib", &["Mathlib"])];
+        dep.exes = vec![exe("runLinter")];
+        cfg.dep_pkgs = vec![dep];
+        cfg.dep_pkgs[0].libs[0].globs =
+            vec![crate::module_builder::GlobSpec::Submodules("Tactic".into())];
+        let sc = ExeScope::of(&cfg);
+        assert_eq!(sc.exe_roots, set(&["runLinter", "scripts.Cache"]));
+        assert!(sc.is_lib_module("Shared.Main") && sc.is_lib_module("Mathlib"));
+        assert!(!sc.is_lib_module("Mathlib.Data") && !sc.is_lib_module("runLinter"));
+        assert!(sc.is_lib_module("Tactic.Ring") && !sc.is_lib_module("Tactic"));
+        assert!(!sc.is_lib_module("TacticX.Ring"));
+    }
+}
+
 #[cfg(test)]
 mod fanout_plan_tests {
     use super::*;

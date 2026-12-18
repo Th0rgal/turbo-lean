@@ -1600,6 +1600,237 @@ pub fn run_verify_receipt_command(
     Ok(())
 }
 
+// --------------------------------------------------------------------------- Stage-4 Signed Receipt CAS (`/v1/cas/receipts/{key}`)
+
+pub const STAGE4_RECEIPT_CAS_SCHEMA: u32 = 1;
+
+/// Canonical JSON input hashed with BLAKE3 to produce `{key}` for `GET|PUT /v1/cas/receipts/{key}`.
+/// Field declaration order matches `WIRE_CONTRACT.md` Section 2D:
+/// `{"schema":1,"tool":...,"tool_version":...,"target_blake3":...,"policy_blake3":...}`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stage4ReceiptKeyInput {
+    pub schema: u32,
+    pub tool: String,
+    pub tool_version: String,
+    pub target_blake3: String,
+    pub policy_blake3: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Stage4SignedCasReceipt {
+    pub schema: u32,
+    pub receipt_key: String,
+    pub status: String,
+    pub created_at: i64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_receipt_blake3: Option<String>,
+    pub signer_pubkey_hex: String,
+    pub signature_hex: String,
+}
+
+fn is_lower_hex_n(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn compute_stage4_receipt_cas_key(input: &Stage4ReceiptKeyInput) -> Result<String> {
+    anyhow::ensure!(
+        input.schema == STAGE4_RECEIPT_CAS_SCHEMA,
+        "Unsupported Stage-4 receipt key schema {}",
+        input.schema
+    );
+    anyhow::ensure!(!input.tool.trim().is_empty(), "Stage-4 receipt `tool` must be non-empty");
+    anyhow::ensure!(
+        !input.tool_version.trim().is_empty(),
+        "Stage-4 receipt `tool_version` must be non-empty"
+    );
+    let target = input.target_blake3.trim().to_ascii_lowercase();
+    let policy = input.policy_blake3.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        is_lower_hex_n(&target, 64) && is_lower_hex_n(&policy, 64),
+        "Stage-4 receipt `target_blake3` and `policy_blake3` must be 64-char hex BLAKE3 digests"
+    );
+    let canonical = Stage4ReceiptKeyInput {
+        schema: STAGE4_RECEIPT_CAS_SCHEMA,
+        tool: input.tool.trim().to_string(),
+        tool_version: input.tool_version.trim().to_string(),
+        target_blake3: target,
+        policy_blake3: policy,
+    };
+    let json_bytes = serde_json::to_vec(&canonical)?;
+    Ok(blake3::hash(&json_bytes).to_hex().to_string())
+}
+
+fn stage4_receipt_signing_digest(
+    schema: u32,
+    receipt_key: &str,
+    status: &str,
+    created_at: i64,
+    summary: &str,
+    verification_receipt_blake3: Option<&str>,
+) -> [u8; 32] {
+    fn hash_lp(h: &mut blake3::Hasher, s: &str) {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-stage4-cas-receipt-sig-v1\n");
+    h.update(&schema.to_le_bytes());
+    hash_lp(&mut h, receipt_key);
+    hash_lp(&mut h, status);
+    h.update(&created_at.to_le_bytes());
+    hash_lp(&mut h, summary);
+    match verification_receipt_blake3 {
+        None => {
+            h.update(&[0u8]);
+        }
+        Some(vr) => {
+            h.update(&[1u8]);
+            hash_lp(&mut h, vr);
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+pub fn resolve_stage4_trusted_pubkey(explicit: Option<&str>) -> Result<String> {
+    let raw = explicit
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("LEAN_NATIVE_TRUSTED_PUBKEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Stage-4 receipt CAS verification requires `TURBO_LEAN_PACK_TRUSTED_PUBKEY` (fail-closed)"
+            )
+        })?;
+    let pk = raw.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        is_lower_hex_n(&pk, 64),
+        "Invalid Stage-4 trusted Ed25519 public key (expected 64 hex chars)"
+    );
+    Ok(pk)
+}
+
+pub fn sign_stage4_cas_receipt(
+    receipt_key: &str,
+    status: &str,
+    created_at: i64,
+    summary: &str,
+    verification_receipt_blake3: Option<&str>,
+    signing_key_hex: &str,
+) -> Result<Stage4SignedCasReceipt> {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key_norm = receipt_key.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        is_lower_hex_n(&key_norm, 64),
+        "Stage-4 `receipt_key` must be a 64-char hex BLAKE3 digest"
+    );
+    anyhow::ensure!(
+        status == "pass",
+        "Stage-4 signed receipt `status` must be `\"pass\"` (got `{status}`)"
+    );
+    let vr_norm = match verification_receipt_blake3 {
+        Some(v) => {
+            let n = v.trim().to_ascii_lowercase();
+            anyhow::ensure!(
+                is_lower_hex_n(&n, 64),
+                "Stage-4 `verification_receipt_blake3` must be 64-char hex"
+            );
+            Some(n)
+        }
+        None => None,
+    };
+    let seed = crate::pack::decode_hex_fixed::<32>(signing_key_hex.trim())?;
+    let sk = SigningKey::from_bytes(&seed);
+    let digest = stage4_receipt_signing_digest(
+        STAGE4_RECEIPT_CAS_SCHEMA,
+        &key_norm,
+        status,
+        created_at,
+        summary,
+        vr_norm.as_deref(),
+    );
+    let sig = sk.sign(&digest);
+    Ok(Stage4SignedCasReceipt {
+        schema: STAGE4_RECEIPT_CAS_SCHEMA,
+        receipt_key: key_norm,
+        status: status.to_string(),
+        created_at,
+        summary: summary.to_string(),
+        verification_receipt_blake3: vr_norm,
+        signer_pubkey_hex: crate::pack::encode_hex_bytes(sk.verifying_key().as_bytes()),
+        signature_hex: crate::pack::encode_hex_bytes(&sig.to_bytes()),
+    })
+}
+
+/// Fail-closed verification of a Stage-4 signed CAS receipt against `expected_key` and
+/// `TURBO_LEAN_PACK_TRUSTED_PUBKEY` (or explicit `trusted_pubkey_opt`).
+pub fn verify_stage4_cas_receipt(
+    receipt: &Stage4SignedCasReceipt,
+    expected_key: &str,
+    trusted_pubkey_opt: Option<&str>,
+) -> Result<()> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let trusted_pk_hex = resolve_stage4_trusted_pubkey(trusted_pubkey_opt)?;
+    let exp_key = expected_key.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        is_lower_hex_n(&exp_key, 64),
+        "Expected Stage-4 receipt key `{expected_key}` is not 64-char hex"
+    );
+    anyhow::ensure!(
+        receipt.schema == STAGE4_RECEIPT_CAS_SCHEMA,
+        "Unsupported Stage-4 receipt schema {} (expected {})",
+        receipt.schema,
+        STAGE4_RECEIPT_CAS_SCHEMA
+    );
+    anyhow::ensure!(
+        receipt.receipt_key == exp_key,
+        "Stage-4 receipt key mismatch: expected `{exp_key}`, payload bound `{}`",
+        receipt.receipt_key
+    );
+    anyhow::ensure!(
+        receipt.status == "pass",
+        "Stage-4 receipt status is `{}` (expected `pass`)",
+        receipt.status
+    );
+    if let Some(ref vr) = receipt.verification_receipt_blake3 {
+        anyhow::ensure!(
+            is_lower_hex_n(vr, 64),
+            "Malformed `verification_receipt_blake3` in Stage-4 receipt"
+        );
+    }
+    let pk_bytes = crate::pack::decode_hex_fixed::<32>(&trusted_pk_hex)?;
+    let signer_bytes = crate::pack::decode_hex_fixed::<32>(receipt.signer_pubkey_hex.trim())?;
+    anyhow::ensure!(
+        signer_bytes == pk_bytes,
+        "Stage-4 receipt signer pubkey `{}` does not match trusted pubkey `{trusted_pk_hex}`",
+        receipt.signer_pubkey_hex
+    );
+    let vk = VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|_| anyhow::anyhow!("Invalid trusted Ed25519 public key"))?;
+    let sig_bytes = crate::pack::decode_hex_fixed::<64>(receipt.signature_hex.trim())?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let digest = stage4_receipt_signing_digest(
+        receipt.schema,
+        &receipt.receipt_key,
+        &receipt.status,
+        receipt.created_at,
+        &receipt.summary,
+        receipt.verification_receipt_blake3.as_deref(),
+    );
+    vk.verify_strict(&digest, &sig)
+        .map_err(|_| anyhow::anyhow!("Stage-4 receipt Ed25519 signature verification failed"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2632,5 +2863,59 @@ open Lean TurboLean.ZygoteWorker
         let mut cleared_slop = rec_slop.clone();
         cleared_slop.slop_flags = Some(Vec::new());
         assert!(verify_receipt_data(&cleared_slop, Some("proj_ih"), None).is_err());
+    }
+
+    #[test]
+    fn stage4_receipt_cas_sign_verify_roundtrip_and_tamper_rejection() {
+        use ed25519_dalek::SigningKey;
+        let sk_a_bytes = [0x31u8; 32];
+        let sk_b_bytes = [0x52u8; 32];
+        let sk_a_hex = sk_a_bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let pk_a_hex = SigningKey::from_bytes(&sk_a_bytes)
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let pk_b_hex = SigningKey::from_bytes(&sk_b_bytes)
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        let key = compute_stage4_receipt_cas_key(&Stage4ReceiptKeyInput {
+            schema: STAGE4_RECEIPT_CAS_SCHEMA,
+            tool: "turbo-lean".into(),
+            tool_version: "0.1.0".into(),
+            target_blake3: "a".repeat(64),
+            policy_blake3: "b".repeat(64),
+        })
+        .unwrap();
+        assert_eq!(key.len(), 64);
+
+        let signed = sign_stage4_cas_receipt(
+            &key,
+            "pass",
+            1_700_000_000,
+            "all 4 modules verified",
+            Some(&"c".repeat(64)),
+            &sk_a_hex,
+        )
+        .unwrap();
+        verify_stage4_cas_receipt(&signed, &key, Some(&pk_a_hex)).unwrap();
+
+        // Untrusted pubkey must fail closed.
+        assert!(verify_stage4_cas_receipt(&signed, &key, Some(&pk_b_hex)).is_err());
+        // Wrong expected key must fail closed.
+        assert!(verify_stage4_cas_receipt(&signed, &"d".repeat(64), Some(&pk_a_hex)).is_err());
+        // Tampered summary must fail closed.
+        let mut bad_summary = signed.clone();
+        bad_summary.summary = "forged summary".into();
+        assert!(verify_stage4_cas_receipt(&bad_summary, &key, Some(&pk_a_hex)).is_err());
+        // Non-pass status must fail closed even before signature check.
+        let mut bad_status = signed;
+        bad_status.status = "fail".into();
+        assert!(verify_stage4_cas_receipt(&bad_status, &key, Some(&pk_a_hex)).is_err());
     }
 }

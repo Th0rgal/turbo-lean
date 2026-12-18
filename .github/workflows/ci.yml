@@ -1213,7 +1213,12 @@ jobs:
           fi
           echo "$out" | grep -q 'bubblewrap'
           # Onboarding surface: doctor and the MCP handshake, and `setup` without touching the runner's agents.
-          turbo-lean doctor --project-dir lean | tee doctor.log
+          # Doctor evaluates the project's default targets. Use the same user
+          # project as check so it never pulls in the Linux-only lean-sys shim.
+          printf 'name = "Smoke"\ndefaultTargets = ["T"]\n[[lean_lib]]\nname = "T"\n' > "$RUNNER_TEMP/proj/lakefile.toml"
+          git -C "$RUNNER_TEMP/proj" init -q
+          turbo-lean doctor --project-dir "$RUNNER_TEMP/proj" | tee doctor.log
+          grep -Fq 'project_config: Lake config passes the static gate' doctor.log
           grep -Eq 'mcp_handshake: initialize \+ tools/list OK: .*, [0-9]+ tools' doctor.log
           home="$(mktemp -d)"
           HOME="$home" turbo-lean setup --agent all --dry-run | tee setup.log

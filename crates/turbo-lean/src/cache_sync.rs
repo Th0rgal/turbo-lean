@@ -186,6 +186,78 @@ pub enum CacheCommands {
         #[arg(long)]
         dep_cones: bool,
     },
+    /// Sign and publish a content-addressed Stage-4 verification receipt (`PUT /v1/cas/receipts/{key}`)
+    ReceiptPush {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, default_value = "turbo-lean")]
+        tool: String,
+        #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+        tool_version: String,
+        #[arg(long)]
+        target_blake3: String,
+        #[arg(long)]
+        policy_blake3: String,
+        #[arg(long, default_value = "pass")]
+        status: String,
+        #[arg(long, default_value = "")]
+        summary: String,
+        #[arg(long)]
+        verification_receipt_blake3: Option<String>,
+        #[arg(long)]
+        signing_key: Option<String>,
+    },
+    /// Fetch and fail-closed Ed25519-verify a Stage-4 verification receipt (`GET /v1/cas/receipts/{key}`)
+    ReceiptPull {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, default_value = "turbo-lean")]
+        tool: String,
+        #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+        tool_version: String,
+        #[arg(long)]
+        target_blake3: String,
+        #[arg(long)]
+        policy_blake3: String,
+        #[arg(long)]
+        trusted_pubkey: Option<String>,
+    },
+    /// Store an untrusted proof subgoal witness in Proof CAS (`PUT /v1/cas/proofs/{goal_key}`)
+    ProofStore {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        goal: String,
+        #[arg(long)]
+        witness: String,
+        #[arg(long, default_value = "lean_proof_term")]
+        kind: String,
+        #[arg(long, default_value_t = 0)]
+        axioms_mask: u32,
+        #[arg(long)]
+        lean_githash: Option<String>,
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+    },
+    /// Look up a Proof CAS subgoal witness and re-check it through the Lean kernel (`0` TCB expansion)
+    ProofVerify {
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        goal: String,
+        #[arg(long, default_value_t = 0)]
+        axioms_mask: u32,
+        #[arg(long)]
+        lean_githash: Option<String>,
+        #[arg(long, default_value = ".")]
+        project_dir: PathBuf,
+        #[arg(long, default_value = "")]
+        prefix_source: String,
+        #[arg(long)]
+        decl_name: String,
+        #[arg(long)]
+        decl_signature: String,
+    },
 }
 
 /// `cas.lean.ci` options shared by `cache push` / `cache pull`.
@@ -400,6 +472,9 @@ pub struct CasPushSummary {
     /// Dependency-cone modules published in the manifest.
     #[serde(default)]
     pub dep_cone_modules: usize,
+    /// Signed `#893` replay/audit authority entries published to `/authority/{tree12}.auth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_entries_published: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,6 +489,8 @@ pub struct CasPullStats {
     pub needed_blobs: usize,
     pub downloaded_blobs: usize,
     pub reused_local_blobs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_entries_imported: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2705,6 +2782,7 @@ pub fn run_cache_push(
                     already_published: st.already_published,
                     deps_complete: st.deps_complete,
                     dep_cone_modules: st.dep_cone_modules,
+                    authority_entries_published: st.authority_entries_published,
                 };
                 if endpoint.source != CasUrlSource::Env {
                     return Ok(CachePushReport {
@@ -3421,6 +3499,210 @@ pub fn run_cache_command(
             }
             Ok(())
         }
+        CacheCommands::ReceiptPush {
+            url,
+            tool,
+            tool_version,
+            target_blake3,
+            policy_blake3,
+            status,
+            summary,
+            verification_receipt_blake3,
+            signing_key,
+        } => {
+            let cas_url = url
+                .or_else(|| std::env::var("LEANCI_CACHE_PROXY_URL").ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| std::env::var("TURBO_LEAN_REMOTE_CACHE").ok().filter(|s| !s.trim().is_empty()))
+                .ok_or_else(|| anyhow::anyhow!("`cache receipt-push` requires `--url` or `LEANCI_CACHE_PROXY_URL`"))?;
+            let sk = signing_key
+                .or_else(|| std::env::var("TURBO_LEAN_PACK_SIGNING_KEY").ok().filter(|s| !s.trim().is_empty()))
+                .ok_or_else(|| anyhow::anyhow!("`cache receipt-push` requires `--signing-key` or `TURBO_LEAN_PACK_SIGNING_KEY`"))?;
+            let key = crate::receipt::compute_stage4_receipt_cas_key(&crate::receipt::Stage4ReceiptKeyInput {
+                schema: crate::receipt::STAGE4_RECEIPT_CAS_SCHEMA,
+                tool,
+                tool_version,
+                target_blake3,
+                policy_blake3,
+            })?;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let signed = crate::receipt::sign_stage4_cas_receipt(
+                &key,
+                &status,
+                now_unix,
+                &summary,
+                verification_receipt_blake3.as_deref(),
+                &sk,
+            )?;
+            let tok = crate::rbe::resolve_rbe_auth_token(None);
+            publish_stage4_receipt_cas(&cas_url, &key, &signed, tok.as_deref())?;
+            let out = serde_json::json!({
+                "published": true,
+                "receipt_key": signed.receipt_key,
+                "status": signed.status,
+                "signer_pubkey_hex": signed.signer_pubkey_hex,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("[turbo-lean] PUBLISHED Stage-4 receipt {}", signed.receipt_key);
+            }
+            Ok(())
+        }
+        CacheCommands::ReceiptPull {
+            url,
+            tool,
+            tool_version,
+            target_blake3,
+            policy_blake3,
+            trusted_pubkey,
+        } => {
+            let cas_url = url
+                .or_else(|| std::env::var("LEANCI_CACHE_PROXY_URL").ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| std::env::var("TURBO_LEAN_REMOTE_CACHE").ok().filter(|s| !s.trim().is_empty()))
+                .ok_or_else(|| anyhow::anyhow!("`cache receipt-pull` requires `--url` or `LEANCI_CACHE_PROXY_URL`"))?;
+            let key = crate::receipt::compute_stage4_receipt_cas_key(&crate::receipt::Stage4ReceiptKeyInput {
+                schema: crate::receipt::STAGE4_RECEIPT_CAS_SCHEMA,
+                tool,
+                tool_version,
+                target_blake3,
+                policy_blake3,
+            })?;
+            let tok = crate::rbe::resolve_rbe_auth_token(None);
+            let found = lookup_stage4_receipt_cas(&cas_url, &key, trusted_pubkey.as_deref(), tok.as_deref())?;
+            let out = match found {
+                Some(rec) => serde_json::json!({
+                    "hit": true,
+                    "receipt_key": rec.receipt_key,
+                    "status": rec.status,
+                    "summary": rec.summary,
+                    "signer_pubkey_hex": rec.signer_pubkey_hex,
+                }),
+                None => serde_json::json!({
+                    "hit": false,
+                    "receipt_key": key,
+                }),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("[turbo-lean] Stage-4 receipt {key}: hit={}", out["hit"]);
+            }
+            Ok(())
+        }
+        CacheCommands::ProofStore {
+            url,
+            goal,
+            witness,
+            kind,
+            axioms_mask,
+            lean_githash,
+            project_dir,
+        } => {
+            let cas_url = url
+                .or_else(|| std::env::var("LEANCI_CACHE_PROXY_URL").ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| std::env::var("TURBO_LEAN_REMOTE_CACHE").ok().filter(|s| !s.trim().is_empty()))
+                .ok_or_else(|| anyhow::anyhow!("`cache proof-store` requires `--url` or `LEANCI_CACHE_PROXY_URL`"))?;
+            let lean_dir = resolve_lean_project_dir(&project_dir);
+            let tc = crate::module_builder::resolve_project_config(&lean_dir)
+                .map(|c| c.toolchain)
+                .unwrap_or_else(|_| "lean4".to_string());
+            let gh = lean_githash.unwrap_or_else(|| tc.clone());
+            let goal_key = crate::rbe::compute_proof_subgoal_cas_key(&gh, axioms_mask, &goal);
+            let rec = crate::rbe::ProofSubgoalCasRecord {
+                schema: crate::rbe::PROOF_SUBGOAL_CAS_SCHEMA,
+                kind,
+                lean_toolchain: tc,
+                witness,
+                metadata: serde_json::json!({}),
+            };
+            let tok = crate::rbe::resolve_rbe_auth_token(None);
+            crate::rbe::store_proof_subgoal_cas(&cas_url, &goal_key, &rec, tok.as_deref())?;
+            let out = serde_json::json!({
+                "stored": true,
+                "goal_key": goal_key,
+                "normalized_goal": crate::rbe::alpha_normalize_pruned_goal(&goal),
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("[turbo-lean] STORED proof subgoal {goal_key}");
+            }
+            Ok(())
+        }
+        CacheCommands::ProofVerify {
+            url,
+            goal,
+            axioms_mask,
+            lean_githash,
+            project_dir,
+            prefix_source,
+            decl_name,
+            decl_signature,
+        } => {
+            let cas_url = url
+                .or_else(|| std::env::var("LEANCI_CACHE_PROXY_URL").ok().filter(|s| !s.trim().is_empty()))
+                .or_else(|| std::env::var("TURBO_LEAN_REMOTE_CACHE").ok().filter(|s| !s.trim().is_empty()));
+            let lean_dir = resolve_lean_project_dir(&project_dir);
+            let tc = crate::module_builder::resolve_project_config(&lean_dir)
+                .map(|c| c.toolchain)
+                .unwrap_or_else(|_| "lean4".to_string());
+            let gh = lean_githash.unwrap_or_else(|| tc.clone());
+            let goal_key = crate::rbe::compute_proof_subgoal_cas_key(&gh, axioms_mask, &goal);
+            let ro_roots = crate::db::parse_ro_cas_dirs();
+            let tok = crate::rbe::resolve_rbe_auth_token(None);
+            let found = crate::rbe::lookup_proof_subgoal_cas(
+                &goal_key,
+                &ro_roots,
+                cas_url.as_deref(),
+                tok.as_deref(),
+            )?;
+            let out = match found {
+                None => serde_json::json!({
+                    "hit": false,
+                    "accepted": false,
+                    "goal_key": goal_key,
+                }),
+                Some(rec) => {
+                    match crate::rbe::verify_proof_subgoal_witness_with_kernel(
+                        store,
+                        &lean_dir,
+                        &prefix_source,
+                        &decl_name,
+                        &decl_signature,
+                        &rec,
+                    )? {
+                        crate::rbe::VerifiedProofWitnessOutcome::Accepted {
+                            witness,
+                            elapsed_ms,
+                        } => serde_json::json!({
+                            "hit": true,
+                            "accepted": true,
+                            "goal_key": goal_key,
+                            "witness": witness,
+                            "elapsed_ms": elapsed_ms,
+                        }),
+                        crate::rbe::VerifiedProofWitnessOutcome::Rejected { reason } => serde_json::json!({
+                            "hit": true,
+                            "accepted": false,
+                            "goal_key": goal_key,
+                            "rejected_reason": reason,
+                        }),
+                    }
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!(
+                    "[turbo-lean] proof subgoal {goal_key}: hit={} accepted={}",
+                    out["hit"], out["accepted"]
+                );
+            }
+            Ok(())
+        }
     }
 }
 
@@ -3591,6 +3873,10 @@ pub struct CasManifest {
     #[serde(default)]
     pub deps_complete: bool,
     pub modules: Vec<CasModule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_pubkey: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ed25519_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3989,6 +4275,9 @@ pub(crate) fn read_local_blob(candidates: &[(PathBuf, PathBuf)], hash: &str, siz
                 return Ok(bytes);
             }
         }
+        if let Some((_, bytes)) = crate::db::try_open_verified_ro_cas_blob(hash, Some(size))? {
+            return Ok(bytes);
+        }
     }
     anyhow::bail!("Local CAS blob {hash} is missing or corrupt; rebuild before `cache push`")
 }
@@ -4080,6 +4369,174 @@ struct CasPushStats {
     uploaded_bytes: u64,
     already_published: bool,
     deps_complete: bool,
+    authority_entries_published: Option<usize>,
+}
+
+fn cas_manifest_signing_digest(manifest: &CasManifest) -> Result<[u8; 32]> {
+    let mut unsigned = manifest.clone();
+    unsigned.ed25519_pubkey = None;
+    unsigned.ed25519_signature = None;
+    let payload = serde_json::to_vec(&unsigned)?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-cas-manifest-sig-v1\n");
+    h.update(&payload);
+    Ok(*h.finalize().as_bytes())
+}
+
+fn sign_cas_manifest_ed25519(manifest: &mut CasManifest, signing_key_hex: &str) -> Result<()> {
+    use ed25519_dalek::{Signer, SigningKey};
+    let sk = SigningKey::from_bytes(&pack::decode_hex_fixed::<32>(signing_key_hex.trim())?);
+    let dig = cas_manifest_signing_digest(manifest)?;
+    let sig = sk.sign(&dig);
+    manifest.ed25519_pubkey = Some(pack::encode_hex_bytes(sk.verifying_key().as_bytes()));
+    manifest.ed25519_signature = Some(pack::encode_hex_bytes(&sig.to_bytes()));
+    Ok(())
+}
+
+fn verify_cas_manifest_ed25519(manifest: &CasManifest, trusted_pubkey_hex: &str) -> Result<()> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let pk_bytes = pack::decode_hex_fixed::<32>(trusted_pubkey_hex.trim())?;
+    let vk = VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|_| CasIntegrityError("Invalid Ed25519 trusted public key".to_string()))?;
+    let emb_pk = manifest.ed25519_pubkey.as_deref().ok_or_else(|| {
+        CasIntegrityError("CAS manifest missing `ed25519_pubkey`".to_string())
+    })?;
+    let emb_sig = manifest.ed25519_signature.as_deref().ok_or_else(|| {
+        CasIntegrityError("CAS manifest missing `ed25519_signature`".to_string())
+    })?;
+    let emb_pk_bytes = pack::decode_hex_fixed::<32>(emb_pk.trim())
+        .map_err(|e| CasIntegrityError(format!("Malformed CAS manifest pubkey: {e}")))?;
+    if emb_pk_bytes != pk_bytes {
+        return Err(CasIntegrityError(
+            "CAS manifest Ed25519 public key does not match `TURBO_LEAN_PACK_TRUSTED_PUBKEY`".to_string(),
+        )
+        .into());
+    }
+    let sig_bytes = pack::decode_hex_fixed::<64>(emb_sig.trim())
+        .map_err(|e| CasIntegrityError(format!("Malformed CAS manifest signature: {e}")))?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let dig = cas_manifest_signing_digest(manifest)?;
+    vk.verify_strict(&dig, &sig).map_err(|_| {
+        CasIntegrityError("CAS manifest Ed25519 signature verification failed".to_string())
+    })?;
+    Ok(())
+}
+
+pub const CAS_BATCH_STREAM_MAGIC: &[u8; 8] = b"LCASB01\n";
+pub const CAS_BATCH_STREAM_MAX_HASHES: usize = 16_384;
+
+/// Encode a `WIRE_CONTRACT.md` Section 2A `LCASB01\n` `zstd`-compressed batch stream.
+pub fn encode_cas_batch_stream_zstd(
+    records: &[([u8; 32], &[u8])],
+    zstd_level: i32,
+) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(CAS_BATCH_STREAM_MAGIC);
+    for (hash_raw, payload) in records {
+        let len_u32 = u32::try_from(payload.len())
+            .context("Batch-stream blob exceeds 4 GiB u32 payload_len limit")?;
+        raw.extend_from_slice(hash_raw);
+        raw.extend_from_slice(&len_u32.to_le_bytes());
+        raw.extend_from_slice(payload);
+    }
+    raw.extend_from_slice(&[0u8; 36]);
+    Ok(zstd::stream::encode_all(&raw[..], zstd_level)?)
+}
+
+/// Decode and BLAKE3-verify a `WIRE_CONTRACT.md` Section 2A `LCASB01\n` `zstd`-compressed batch
+/// stream fail-closed, writing verified blobs into `dest_dir/<hash_hex>`.
+pub fn decode_cas_batch_stream_zstd<R: Read>(
+    mut reader: R,
+    expected_sizes: &HashMap<String, u64>,
+    dest_dir: &Path,
+) -> Result<HashSet<String>> {
+    let mut decoder = zstd::stream::read::Decoder::new(&mut reader)
+        .map_err(|e| CasIntegrityError(format!("CAS batch-stream is not a valid zstd stream: {e}")))?;
+    let mut magic = [0u8; 8];
+    decoder.read_exact(&mut magic).map_err(|e| {
+        CasIntegrityError(format!("CAS batch-stream truncated or corrupt before magic header: {e}"))
+    })?;
+    if &magic != CAS_BATCH_STREAM_MAGIC {
+        return Err(CasIntegrityError(format!(
+            "CAS batch-stream invalid magic header {:?} (expected `LCASB01\\n`)",
+            magic
+        ))
+        .into());
+    }
+    let mut received = HashSet::with_capacity(expected_sizes.len());
+    let mut hdr = [0u8; 36];
+    let mut io_buf = vec![0u8; 64 * 1024];
+    loop {
+        decoder.read_exact(&mut hdr).map_err(|e| {
+            CasIntegrityError(format!("CAS batch-stream truncated before 36-byte EOF sentinel: {e}"))
+        })?;
+        let mut hash_raw = [0u8; 32];
+        hash_raw.copy_from_slice(&hdr[..32]);
+        let payload_len = u32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
+        if hash_raw == [0u8; 32] {
+            if payload_len != 0 {
+                return Err(CasIntegrityError(format!(
+                    "CAS batch-stream zero-hash record has non-zero payload_len {payload_len}"
+                ))
+                .into());
+            }
+            break;
+        }
+        let hash_hex = pack::encode_hex_bytes(&hash_raw);
+        let Some(&exp_size) = expected_sizes.get(&hash_hex) else {
+            return Err(CasIntegrityError(format!(
+                "CAS batch-stream returned unsolicited blob `{hash_hex}`"
+            ))
+            .into());
+        };
+        if !received.insert(hash_hex.clone()) {
+            return Err(CasIntegrityError(format!(
+                "CAS batch-stream returned duplicate blob `{hash_hex}`"
+            ))
+            .into());
+        }
+        if payload_len as u64 != exp_size {
+            return Err(CasIntegrityError(format!(
+                "CAS batch-stream size mismatch for `{hash_hex}`: got {payload_len}, expected {exp_size}"
+            ))
+            .into());
+        }
+        let dest = dest_dir.join(&hash_hex);
+        let write_res = (|| -> Result<()> {
+            let mut out = std::io::BufWriter::new(fs::File::create(&dest)?);
+            let mut hasher = blake3::Hasher::new();
+            let mut rem = payload_len as usize;
+            while rem > 0 {
+                let chunk = rem.min(io_buf.len());
+                decoder.read_exact(&mut io_buf[..chunk]).map_err(|e| {
+                    CasIntegrityError(format!(
+                        "CAS batch-stream corrupt or truncated payload for `{hash_hex}`: {e}"
+                    ))
+                })?;
+                hasher.update(&io_buf[..chunk]);
+                out.write_all(&io_buf[..chunk])?;
+                rem -= chunk;
+            }
+            out.flush()?;
+            let actual = hasher.finalize();
+            if actual.as_bytes() != &hash_raw {
+                return Err(CasIntegrityError(format!(
+                    "BLAKE3 integrity mismatch in CAS batch-stream for `{hash_hex}`: got {}",
+                    actual.to_hex()
+                ))
+                .into());
+            }
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = fs::remove_file(&dest);
+            return Err(write_res.unwrap_err());
+        }
+    }
+    drop(decoder);
+    let mut eof_sink = [0u8; 256];
+    while reader.read(&mut eof_sink).unwrap_or(0) > 0 {}
+    Ok(received)
 }
 
 /// Explicit handoff from the trusted build to its publisher. Never load a receipt from
@@ -4379,7 +4836,7 @@ fn cas_push(
             });
         }
     }
-    let manifest = CasManifest {
+    let mut manifest = CasManifest {
         schema: CAS_MANIFEST_SCHEMA,
         repo: client.repo.clone(),
         commit: commit.to_string(),
@@ -4392,7 +4849,16 @@ fn cas_push(
         created_at_unix: 0,
         deps_complete,
         modules,
+        ed25519_pubkey: None,
+        ed25519_signature: None,
     };
+    let signing_key_opt = std::env::var("TURBO_LEAN_PACK_SIGNING_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(ref sk) = signing_key_opt {
+        sign_cas_manifest_ed25519(&mut manifest, sk)?;
+    }
     let body = serde_json::to_vec(&manifest)?;
     let path = client.repo_path(&format!(
         "manifests/{}.json?branch={}&keep={}",
@@ -4423,6 +4889,47 @@ fn cas_push(
                 )
             }
         };
+    let mut authority_entries_published = None;
+    if let Some(ref sk) = signing_key_opt {
+        let cfg = crate::module_builder::resolve_project_config(lean_dir)
+            .context("Cannot resolve Lean project config for remote authority export")?;
+        let auth_bundle = crate::authority_pack::export_bundle(store, &cfg, "all", sk)?;
+        let auth_bytes = serde_json::to_vec(&auth_bundle)?;
+        anyhow::ensure!(
+            auth_bytes.len() as u64 <= crate::authority_pack::MAX_BUNDLE_BYTES,
+            "Authority bundle of {} bytes exceeds MAX_BUNDLE_BYTES",
+            auth_bytes.len()
+        );
+        let auth_path = client.repo_path(&format!(
+            "authority/{}.auth?branch={}",
+            manifest.tree12,
+            percent_encode_segment(branch)
+        ));
+        match client.send("PUT", &auth_path, true, Some("application/json"), Some(&auth_bytes))? {
+            CasReply::Ok(resp) => {
+                let _ = std::io::copy(&mut resp.into_reader().take(64 * 1024), &mut std::io::sink());
+                authority_entries_published = Some(auth_bundle.entries.len());
+            }
+            CasReply::Status(409, _) => {
+                authority_entries_published = Some(auth_bundle.entries.len());
+            }
+            CasReply::Status(404 | 405 | 501, text) => {
+                eprintln!(
+                    "[turbo-lean] warning: CAS server does not implement `/authority/{}.auth` (HTTP {}): {}",
+                    manifest.tree12,
+                    text.trim(),
+                    client.base
+                );
+            }
+            CasReply::Status(code, text) => {
+                anyhow::bail!(
+                    "CAS authority publish for `{}` returned HTTP {code}: {}",
+                    client.repo,
+                    text.trim()
+                );
+            }
+        }
+    }
     Ok(CasAttempt::Done(CasPushStats {
         branch: branch.to_string(),
         dep_cone_modules,
@@ -4432,6 +4939,7 @@ fn cas_push(
         uploaded_bytes: uploaded.iter().sum(),
         already_published,
         deps_complete,
+        authority_entries_published,
     }))
 }
 
@@ -4515,6 +5023,137 @@ impl<R: Read> Read for CountingReader<R> {
             }
         }
     }
+}
+
+/// Materialize missing blobs from `TURBO_LEAN_RO_CAS_DIR` first (`O_RDONLY | O_NOFOLLOW` + BLAKE3),
+/// then fetch remaining blobs via `POST /v1/cas/blobs/batch-stream` (`LCASB01\n`), seamlessly
+/// falling back to per-blob `GET /v1/cas/blobs/{hash}` on `404`/`405` or omitted/large blobs.
+/// Returns `(http_downloaded_blob_count, http_downloaded_wire_bytes, ro_cas_hit_count)`.
+fn cas_materialize_or_fetch_blobs(
+    client: &CasClient,
+    items: &[(String, u64)],
+    blob_dir: &Path,
+) -> Result<(usize, u64, usize)> {
+    if items.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let ro_roots = crate::db::parse_ro_cas_dirs();
+    let mut ro_hits = 0usize;
+    let mut http_missing: Vec<(String, u64)> = Vec::with_capacity(items.len());
+    for (hash, size) in items {
+        let hit = crate::db::try_materialize_ro_cas_blob_to_path_in(
+            &ro_roots,
+            hash,
+            Some(*size),
+            &blob_dir.join(hash),
+        )
+        .map_err(|e| anyhow::Error::new(CasIntegrityError(format!("{e:#}"))))?;
+        if hit {
+            ro_hits += 1;
+        } else {
+            http_missing.push((hash.clone(), *size));
+        }
+    }
+    if http_missing.is_empty() {
+        return Ok((0, 0, ro_hits));
+    }
+
+    let mut batchable: Vec<(String, u64)> = Vec::new();
+    let mut single_gets: Vec<(String, u64)> = Vec::new();
+    for (h, sz) in http_missing {
+        if sz <= u32::MAX as u64 {
+            batchable.push((h, sz));
+        } else {
+            single_gets.push((h, sz));
+        }
+    }
+
+    let mut total_wire_bytes = 0u64;
+    let mut total_http_blobs = 0usize;
+
+    if batchable.len() >= 2 {
+        use std::sync::atomic::Ordering;
+        let mut batch_unsupported = false;
+        for chunk in batchable.chunks(CAS_BATCH_STREAM_MAX_HASHES) {
+            if batch_unsupported {
+                single_gets.extend(chunk.iter().cloned());
+                continue;
+            }
+            let hashes: Vec<&str> = chunk.iter().map(|(h, _)| h.as_str()).collect();
+            let req_body = serde_json::to_vec(&serde_json::json!({ "hashes": hashes }))?;
+            let authed = client.auth_reads.load(Ordering::Relaxed);
+            let mut reply = client.send(
+                "POST",
+                "/v1/cas/blobs/batch-stream",
+                authed,
+                Some("application/json"),
+                Some(&req_body),
+            )?;
+            if !authed && client.can_authenticate() {
+                if let CasReply::Status(401 | 403, _) = reply {
+                    let retry = client.send(
+                        "POST",
+                        "/v1/cas/blobs/batch-stream",
+                        true,
+                        Some("application/json"),
+                        Some(&req_body),
+                    )?;
+                    if matches!(retry, CasReply::Ok(_)) {
+                        client.auth_reads.store(true, Ordering::Relaxed);
+                    }
+                    reply = retry;
+                }
+            }
+            match reply {
+                CasReply::Status(404 | 405 | 501, _) => {
+                    batch_unsupported = true;
+                    single_gets.extend(chunk.iter().cloned());
+                }
+                CasReply::Status(code, text) => {
+                    anyhow::bail!(
+                        "CAS batch-stream returned HTTP {code}: {}",
+                        text.trim()
+                    );
+                }
+                CasReply::Ok(resp) => {
+                    let expected_map: HashMap<String, u64> = chunk.iter().cloned().collect();
+                    let mut counted = CountingReader {
+                        inner: resp.into_reader(),
+                        count: 0,
+                        transport_failed: false,
+                    };
+                    match decode_cas_batch_stream_zstd(&mut counted, &expected_map, blob_dir) {
+                        Ok(received) => {
+                            total_wire_bytes += counted.count;
+                            total_http_blobs += received.len();
+                            for (h, sz) in chunk {
+                                if !received.contains(h) {
+                                    single_gets.push((h.clone(), *sz));
+                                }
+                            }
+                        }
+                        Err(e) if counted.transport_failed => {
+                            return Err(anyhow::anyhow!(
+                                "CAS batch-stream download interrupted: {e:#}"
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    } else {
+        single_gets.extend(batchable);
+    }
+
+    if !single_gets.is_empty() {
+        let fetched = run_parallel(&single_gets, |(hash, size)| {
+            cas_fetch_blob(client, hash, *size, &blob_dir.join(hash))
+        })?;
+        total_http_blobs += fetched.len();
+        total_wire_bytes += fetched.iter().sum::<u64>();
+    }
+    Ok((total_http_blobs, total_wire_bytes, ro_hits))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4697,6 +5336,74 @@ fn cas_pull(
                 .collect(),
         });
     }
+    let is_untrusted = trust_domain == "untrusted";
+    let trusted_pubkey_opt = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if !is_untrusted {
+        if let Some(ref pk) = trusted_pubkey_opt {
+            if manifest.ed25519_pubkey.is_some() || manifest.ed25519_signature.is_some() {
+                verify_cas_manifest_ed25519(&manifest, pk)?;
+            }
+        }
+    }
+    let preverified_authority_bundle = if !is_untrusted {
+        if let Some(ref pk) = trusted_pubkey_opt {
+            let auth_path = client.repo_path(&format!(
+                "authority/{tree12}.auth?branch={}",
+                percent_encode_segment(branch)
+            ));
+            match client.get_small(&auth_path, crate::authority_pack::MAX_BUNDLE_BYTES) {
+                Ok(Err((404, _))) => None,
+                Ok(Err((code, text))) => {
+                    return Err(CasIntegrityError(format!(
+                        "CAS authority bundle `{tree12}.auth` failed (HTTP {code}): {}",
+                        text.trim()
+                    ))
+                    .into());
+                }
+                Err(e) => {
+                    return Err(CasIntegrityError(format!(
+                        "CAS authority bundle `{tree12}.auth` fetch failed: {e:#}"
+                    ))
+                    .into());
+                }
+                Ok(Ok(raw_auth)) => {
+                    let json_bytes = if raw_auth.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+                        let mut dec = zstd::stream::read::Decoder::new(&raw_auth[..])
+                            .map_err(|e| CasIntegrityError(format!("Invalid zstd authority bundle: {e}")))?;
+                        let mut out = Vec::new();
+                        (&mut dec)
+                            .take(crate::authority_pack::MAX_BUNDLE_BYTES + 1)
+                            .read_to_end(&mut out)
+                            .map_err(|e| CasIntegrityError(format!("Corrupt zstd authority bundle: {e}")))?;
+                        if out.len() as u64 > crate::authority_pack::MAX_BUNDLE_BYTES {
+                            return Err(CasIntegrityError(
+                                "Decompressed authority bundle exceeds MAX_BUNDLE_BYTES".to_string(),
+                            )
+                            .into());
+                        }
+                        out
+                    } else {
+                        raw_auth
+                    };
+                    let bundle: crate::authority_pack::AuthorityBundle =
+                        serde_json::from_slice(&json_bytes).map_err(|e| {
+                            CasIntegrityError(format!("Malformed CAS authority bundle `{tree12}.auth`: {e}"))
+                        })?;
+                    crate::authority_pack::verify_bundle(&bundle, pk)
+                        .map_err(|e| CasIntegrityError(format!("{e:#}")))?;
+                    Some(bundle)
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let to_fetch: Vec<(String, u64, String)> = needed
         .iter()
         .filter(|(h, (size, _))| {
@@ -4709,16 +5416,17 @@ fn cas_pull(
         .collect();
     let blob_dir = stage.join("blobs");
     fs::create_dir_all(&blob_dir)?;
-    let fetched = match run_parallel(&to_fetch, |(hash, size, _)| {
-        cas_fetch_blob(client, hash, *size, &blob_dir.join(hash))
-    }) {
-        Ok(sizes) => sizes,
-        // Bytes that do not match their BLAKE3 mean a tampered CAS: fail closed.
-        Err(e) if e.downcast_ref::<CasIntegrityError>().is_some() => return Err(e),
-        Err(e) => return Ok(CasAttempt::Unavailable(format!("{e:#}"))),
-    };
+    let fetch_pairs: Vec<(String, u64)> =
+        to_fetch.iter().map(|(h, s, _)| (h.clone(), *s)).collect();
+    let (http_downloaded_blobs, wire_fetched_bytes, ro_cas_hits) =
+        match cas_materialize_or_fetch_blobs(client, &fetch_pairs, &blob_dir) {
+            Ok(stats) => stats,
+            // Bytes that do not match their BLAKE3 or O_NOFOLLOW fail closed.
+            Err(e) if e.downcast_ref::<CasIntegrityError>().is_some() => return Err(e),
+            Err(e) => return Ok(CasAttempt::Unavailable(format!("{e:#}"))),
+        };
 
-    // Assemble a TLPK v2 pack of the fetched blobs and import it under the usual trust policy.
+    // Assemble a TLPK v2 pack of the fetched blobs and import it into the verified CAS domain.
     let pack_path = stage.join(format!("cas-{tree12}.tlpack"));
     {
         let header = pack::PackManifest {
@@ -4751,18 +5459,10 @@ fn cas_pull(
         }
         out.flush()?;
     }
-    let is_untrusted = trust_domain == "untrusted";
-    let has_env_pubkey = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty());
-    let (imported_actions, imported_blobs) = pack::import_pack_with_policy(
-        store,
-        &pack_path,
-        Some(trust_domain),
-        None,
-        !is_untrusted && !has_env_pubkey,
-    )
-    .with_context(|| format!("Failed to import CAS manifest {tree12}"))?;
+    let verified_dom = if is_untrusted { "untrusted" } else { "trusted" };
+    let (imported_actions, imported_blobs) =
+        pack::import_cas_manifest_pack_for_domain(store, &pack_path, verified_dom)
+            .with_context(|| format!("Failed to import CAS manifest {tree12}"))?;
     // Install dependency cones before hydrating, so the hydrated DAG already uses them.
     let dep_cone_report = if let Some(source) = dep_cones {
         match cas_pull_dep_cones(store, client, lean_dir, is_untrusted, source, &manifest, stage) {
@@ -4780,6 +5480,16 @@ fn cas_pull(
         HydrateCasSummary::default()
     } else {
         hydrate_lake_build_from_cas(store, lean_dir, trust_domain)
+    };
+    let authority_entries_imported = match (preverified_authority_bundle, trusted_pubkey_opt.as_deref()) {
+        (Some(bundle), Some(pk)) if !is_untrusted => {
+            let cfg = crate::module_builder::resolve_project_config(lean_dir)
+                .context("Cannot resolve Lean project config for remote authority import")?;
+            let rep = crate::authority_pack::import_bundle(store, &cfg, &bundle, pk)
+                .map_err(|e| CasIntegrityError(format!("{e:#}")))?;
+            Some(rep.verified_inserted + rep.audit_verified_inserted)
+        }
+        _ => None,
     };
     let (selection, ancestor_distance, matched_commit) = match ancestor {
         Some((d, c)) => ("ancestor", Some(d), Some(c)),
@@ -4799,7 +5509,7 @@ fn cas_pull(
         lean_toolchain: manifest.lean_toolchain.clone(),
         pack_asset: format!("manifests/{tree12}.json"),
         pack_sha256: String::new(),
-        pack_size_bytes: fetched.iter().sum(),
+        pack_size_bytes: wire_fetched_bytes,
         imported_actions,
         imported_blobs,
         modules_materialized: hydrate.modules_materialized,
@@ -4817,8 +5527,9 @@ fn cas_pull(
                 .map(|p| p.to_string_lossy().to_string())
                 .collect(),
             needed_blobs: needed.len(),
-            downloaded_blobs: to_fetch.len(),
-            reused_local_blobs: needed.len() - to_fetch.len(),
+            downloaded_blobs: http_downloaded_blobs,
+            reused_local_blobs: (needed.len() - to_fetch.len()) + ro_cas_hits,
+            authority_entries_imported,
         }),
         dep_cones: dep_cone_report,
     }))
@@ -5022,9 +5733,7 @@ fn cas_pull_dep_cones(
     let blob_dir = stage.join("dep-cone-blobs");
     fs::create_dir_all(&blob_dir)?;
     let fetch: Vec<(String, u64)> = to_fetch.into_iter().collect();
-    run_parallel(&fetch, |(hash, size)| {
-        cas_fetch_blob(client, hash, *size, &blob_dir.join(hash))
-    })?;
+    cas_materialize_or_fetch_blobs(client, &fetch, &blob_dir)?;
     let mut cones: BTreeMap<String, Vec<DepConeInstallModule>> = BTreeMap::new();
     if !planned_packs.is_empty() {
         planned_packs.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
@@ -5185,6 +5894,82 @@ pub fn maybe_auto_pull_on_cold_build(
         Err(e) => {
             eprintln!("[turbo-lean] auto_pull skipped: {e}");
         }
+    }
+}
+
+// --------------------------------------------------------------------------- Stage-4 Signed Receipt CAS HTTP Client (`/v1/cas/receipts/{key}`)
+
+/// Lookup and cryptographically verify a Stage-4 signed receipt at `GET /v1/cas/receipts/{key}`
+/// against `trusted_pubkey_opt` (`TURBO_LEAN_PACK_TRUSTED_PUBKEY` fallback).
+/// Returns `Ok(None)` strictly on HTTP `404`; fails closed (`Err`) on any signature, key, or schema tamper.
+pub fn lookup_stage4_receipt_cas(
+    cas_url: &str,
+    key: &str,
+    trusted_pubkey_opt: Option<&str>,
+    auth_token: Option<&str>,
+) -> Result<Option<crate::receipt::Stage4SignedCasReceipt>> {
+    let base = validate_cas_url(cas_url)?;
+    let key_norm = key.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        crate::db::canonical_digest(&key_norm),
+        "Invalid Stage-4 receipt CAS key `{key}`"
+    );
+    let endpoint = CasEndpoint::new(base, CasUrlSource::Explicit);
+    let client = CasClient::new(&endpoint, "stage4/receipts");
+    if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+        let _ = client.token.set(Some(tok.trim().to_string()));
+    }
+    let path = format!("/v1/cas/receipts/{key_norm}");
+    match client.get_small(&path, MAX_INDEX_BYTES)? {
+        Err((404, _)) => Ok(None),
+        Err((code, text)) => anyhow::bail!(
+            "Stage-4 receipt CAS GET `{path}` failed (HTTP {code}): {}",
+            text.trim()
+        ),
+        Ok(bytes) => {
+            let receipt: crate::receipt::Stage4SignedCasReceipt =
+                serde_json::from_slice(&bytes).context("Malformed Stage-4 receipt CAS JSON")?;
+            crate::receipt::verify_stage4_cas_receipt(&receipt, &key_norm, trusted_pubkey_opt)?;
+            Ok(Some(receipt))
+        }
+    }
+}
+
+/// Publish a Stage-4 Ed25519-signed receipt to `PUT /v1/cas/receipts/{key}`, verifying its
+/// self-signature and key binding before transmission.
+pub fn publish_stage4_receipt_cas(
+    cas_url: &str,
+    key: &str,
+    receipt: &crate::receipt::Stage4SignedCasReceipt,
+    auth_token: Option<&str>,
+) -> Result<()> {
+    let base = validate_cas_url(cas_url)?;
+    let key_norm = key.trim().to_ascii_lowercase();
+    anyhow::ensure!(
+        crate::db::canonical_digest(&key_norm),
+        "Invalid Stage-4 receipt CAS key `{key}`"
+    );
+    crate::receipt::verify_stage4_cas_receipt(
+        receipt,
+        &key_norm,
+        Some(receipt.signer_pubkey_hex.as_str()),
+    )?;
+    let endpoint = CasEndpoint::new(base, CasUrlSource::Explicit);
+    let client = CasClient::new(&endpoint, "stage4/receipts");
+    if let Some(tok) = auth_token.filter(|t| !t.trim().is_empty()) {
+        let _ = client.token.set(Some(tok.trim().to_string()));
+    }
+    let body = serde_json::to_vec(receipt)?;
+    let path = format!("/v1/cas/receipts/{key_norm}");
+    match client.send("PUT", &path, true, Some("application/json"), Some(&body))? {
+        CasReply::Ok(resp) => {
+            let _ = std::io::copy(&mut resp.into_reader().take(64 * 1024), &mut std::io::sink());
+            Ok(())
+        }
+        CasReply::Status(code, text) => anyhow::bail!(
+            "Stage-4 receipt CAS PUT `{path}` failed (HTTP {code}): {}",
+            text.trim()
+        ),
     }
 }
 

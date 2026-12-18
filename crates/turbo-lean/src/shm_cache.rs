@@ -2450,16 +2450,28 @@ fn cgroup_v2_ancestor_dirs(cgroup_root: &Path, rel: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Probe `<root><rel>/memory.max` up through every ancestor to `<root>/memory.max`, returning
-/// `(saw_any_v2_memory_max_file, min_numeric_limit)`.
-fn resolve_cgroup_v2_memory_max_probe(cgroup_root: &Path, rel: &str) -> (bool, Option<u64>) {
+/// Cgroup v2 hard limit file (the OOM-kill threshold).
+const CGROUP_V2_HARD_LIMIT: &[&str] = &["memory.max"];
+/// Cgroup v2 files bounding a memory *budget*: `memory.high` throttles and reclaims (page-cache
+/// thrash) well before `memory.max` OOM-kills, so budgets size from the tighter of the two (D1).
+const CGROUP_V2_BUDGET_LIMITS: &[&str] = &["memory.high", "memory.max"];
+
+/// Probe each of `files` in `<root><rel>` up through every ancestor to `<root>`, returning
+/// `(saw_any_v2_file, min_numeric_limit)`; `max`, unreadable and missing files impose nothing.
+fn resolve_cgroup_v2_memory_max_probe(
+    cgroup_root: &Path,
+    rel: &str,
+    files: &[&str],
+) -> (bool, Option<u64>) {
     let mut saw_v2_file = false;
     let mut min_limit: Option<u64> = None;
     for dir in cgroup_v2_ancestor_dirs(cgroup_root, rel) {
-        if let Ok(raw) = fs::read_to_string(dir.join("memory.max")) {
-            saw_v2_file = true;
-            if let Some(limit) = parse_cgroup_memory_max_bytes(&raw) {
-                min_limit = Some(min_limit.map_or(limit, |cur| cur.min(limit)));
+        for file in files {
+            if let Ok(raw) = fs::read_to_string(dir.join(file)) {
+                saw_v2_file = true;
+                if let Some(limit) = parse_cgroup_memory_max_bytes(&raw) {
+                    min_limit = Some(min_limit.map_or(limit, |cur| cur.min(limit)));
+                }
             }
         }
     }
@@ -2469,7 +2481,7 @@ fn resolve_cgroup_v2_memory_max_probe(cgroup_root: &Path, rel: &str) -> (bool, O
 /// Walk `<root><rel>/memory.max` up through every ancestor to `<root>/memory.max`, returning the
 /// tightest (minimum) numeric limit, or `None` when every level is `max` / unreadable.
 pub fn resolve_cgroup_v2_memory_max_bytes_at(cgroup_root: &Path, rel: &str) -> Option<u64> {
-    resolve_cgroup_v2_memory_max_probe(cgroup_root, rel).1
+    resolve_cgroup_v2_memory_max_probe(cgroup_root, rel, CGROUP_V2_HARD_LIMIT).1
 }
 
 /// Walk `<root>/memory<rel>/memory.limit_in_bytes` up through every ancestor to
@@ -2494,14 +2506,33 @@ pub fn resolve_effective_cgroup_memory_max_bytes_at(
     cgroup_root: &Path,
     proc_self_cgroup: Option<&str>,
 ) -> Option<u64> {
+    resolve_effective_cgroup_limit_bytes_at(cgroup_root, proc_self_cgroup, CGROUP_V2_HARD_LIMIT)
+}
+
+/// Like [`resolve_effective_cgroup_memory_max_bytes_at`], but the cgroup v2 walk also takes every
+/// ancestor's `memory.high`: the tightest limit a memory budget must fit under (D1).
+pub fn resolve_effective_cgroup_memory_budget_bytes_at(
+    cgroup_root: &Path,
+    proc_self_cgroup: Option<&str>,
+) -> Option<u64> {
+    resolve_effective_cgroup_limit_bytes_at(cgroup_root, proc_self_cgroup, CGROUP_V2_BUDGET_LIMITS)
+}
+
+fn resolve_effective_cgroup_limit_bytes_at(
+    cgroup_root: &Path,
+    proc_self_cgroup: Option<&str>,
+    v2_files: &[&str],
+) -> Option<u64> {
     let is_unified_v2_mount = cgroup_root.join("cgroup.controllers").is_file();
     if let Some(v2_rel) = proc_self_cgroup.and_then(parse_proc_self_cgroup_v2_path) {
-        let (saw_v2_file, v2_limit) = resolve_cgroup_v2_memory_max_probe(cgroup_root, &v2_rel);
+        let (saw_v2_file, v2_limit) =
+            resolve_cgroup_v2_memory_max_probe(cgroup_root, &v2_rel, v2_files);
         if saw_v2_file || is_unified_v2_mount {
             return v2_limit;
         }
     } else if proc_self_cgroup.is_none() {
-        let (saw_v2_file, v2_limit) = resolve_cgroup_v2_memory_max_probe(cgroup_root, "/");
+        let (saw_v2_file, v2_limit) =
+            resolve_cgroup_v2_memory_max_probe(cgroup_root, "/", v2_files);
         if saw_v2_file || is_unified_v2_mount {
             return v2_limit;
         }
@@ -2915,14 +2946,45 @@ pub fn run_command_with_receipt(
     Ok((output, receipt))
 }
 
-fn parse_cgroup_memory_limit_mb() -> Option<u64> {
-    let bytes = effective_cgroup_memory_max_bytes()?;
+/// Memory budget (MiB) under a cgroup limit of `bytes`, with the host path's 3/4 headroom rule.
+pub(crate) fn cgroup_budget_mb_from_limit_bytes(bytes: u64) -> Option<u64> {
     let mb = bytes / (1024 * 1024);
     (mb > 0).then(|| (mb.saturating_mul(3) / 4).max(1))
 }
 
+fn parse_cgroup_memory_limit_mb() -> Option<u64> {
+    let proc_cgroup = fs::read_to_string("/proc/self/cgroup").ok();
+    cgroup_budget_mb_from_limit_bytes(resolve_effective_cgroup_memory_budget_bytes_at(
+        Path::new(CGROUP_V2_ROOT),
+        proc_cgroup.as_deref(),
+    )?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for the live cgroup budget probe (`Some(None)` = no cgroup limit), so
+    /// budget tests do not depend on the cgroup the test host runs in.
+    pub(crate) static CGROUP_BUDGET_MB_OVERRIDE: std::cell::Cell<Option<Option<u64>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Detected budget (MiB) when this process runs under a cgroup memory limit: min(host-derived
+/// budget, cgroup-derived budget), both with the same headroom. `None` without a cgroup limit,
+/// so callers that are unbounded by default stay unbounded on unconstrained hosts (D1).
+pub(crate) fn cgroup_capped_budget_mb() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(forced) = CGROUP_BUDGET_MB_OVERRIDE.with(|c| c.get()) {
+        return forced;
+    }
+    let cgroup_mb = parse_cgroup_memory_limit_mb()?;
+    Some(probe_system_budget_mb_with(Some(cgroup_mb)))
+}
+
 fn probe_system_budget_mb() -> u64 {
-    let cgroup_mb = parse_cgroup_memory_limit_mb();
+    probe_system_budget_mb_with(parse_cgroup_memory_limit_mb())
+}
+
+fn probe_system_budget_mb_with(cgroup_mb: Option<u64>) -> u64 {
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
         if let Some(budget_mb) = parse_proc_meminfo_budget_mb(&meminfo) {
             return match cgroup_mb {
@@ -5306,6 +5368,54 @@ mod tests {
     }
 
     #[test]
+    fn test_cgroup_v2_budget_takes_tightest_memory_high_and_max_over_ancestors() {
+        const GIB: u64 = 1 << 30;
+        let proc = "0::/user.slice/app.slice/job.scope\n";
+        assert_eq!(
+            parse_proc_self_cgroup_v2_path("12:memory:/v1\n0::/user.slice/app.slice/job.scope\n"),
+            Some("/user.slice/app.slice/job.scope".to_string())
+        );
+        assert_eq!(parse_proc_self_cgroup_v2_path("0::/a/../b\n"), None);
+
+        // Missing files everywhere: no cap.
+        let root = cgroup_fixture_root("budget_high_max");
+        let leaf = root.join("user.slice/app.slice/job.scope");
+        fs::create_dir_all(&leaf).unwrap();
+        assert_eq!(resolve_effective_cgroup_memory_budget_bytes_at(&root, Some(proc)), None);
+
+        // `max` (unlimited) is ignored at every level.
+        fs::write(leaf.join("memory.high"), "max\n").unwrap();
+        fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        assert_eq!(resolve_effective_cgroup_memory_budget_bytes_at(&root, Some(proc)), None);
+
+        // `memory.high` below `memory.max` binds the budget, not the OOM-kill hard limit.
+        fs::write(leaf.join("memory.high"), format!("{}\n", 14 * GIB)).unwrap();
+        fs::write(leaf.join("memory.max"), format!("{}\n", 16 * GIB)).unwrap();
+        assert_eq!(
+            resolve_effective_cgroup_memory_budget_bytes_at(&root, Some(proc)),
+            Some(14 * GIB)
+        );
+        assert_eq!(
+            resolve_effective_cgroup_memory_max_bytes_at(&root, Some(proc)),
+            Some(16 * GIB),
+            "the OOM pre-flight guard keeps reading memory.max only"
+        );
+
+        // A tighter ancestor (either file) wins over the leaf.
+        fs::write(root.join("user.slice/memory.high"), format!("{}\n", 6 * GIB)).unwrap();
+        fs::write(root.join("user.slice/app.slice/memory.max"), format!("{}\n", 8 * GIB)).unwrap();
+        assert_eq!(
+            resolve_effective_cgroup_memory_budget_bytes_at(&root, Some(proc)),
+            Some(6 * GIB)
+        );
+
+        // The budget keeps the host path's 3/4 headroom rule.
+        assert_eq!(cgroup_budget_mb_from_limit_bytes(6 * GIB), Some(4608));
+        assert_eq!(cgroup_budget_mb_from_limit_bytes(1024), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_resolve_effective_cgroup_v2_max_does_not_fall_through_to_v1() {
         // Parse v1 memory path including multi-controller lines and traversal rejection.
         assert_eq!(
@@ -6308,7 +6418,7 @@ mod tests {
                     lake_inputs_digest: String::new(),
                     workspace_config_digest: cfg.canonical_config_digest.clone(),
                     allowed_axioms: crate::splitter::allowed_axioms(),
-                    kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                    kernel_policy_digest: crate::splitter::current_policy_identity(),
                     modules,
                     cfg: None,
                     dep_import_memo: crate::module_builder::DepImportMemo::default(),

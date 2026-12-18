@@ -282,6 +282,102 @@ mod output_ownership {
         Ok(())
     }
 
+    /// H-B11: the refresh preflight decides presence and type from one directory listing; a
+    /// directory or a symlink planted at a refreshed artifact path is still refused, a regular file
+    /// or an absent one is accepted, and the result matches a fresh run after the plant is removed.
+    #[test]
+    fn refresh_preflight_listing_memo_keeps_non_file_refusals() -> Result<()> { fixture(|tmp, _store| {
+        use std::os::unix::fs::symlink;
+        let root = project(tmp, "hb11-layout", "[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
+            &[("App/A.lean", "def a := 1\n"), ("App/B.lean", "def b := 2\n")])?;
+        let lib = root.join(".lake/build/lib/lean/App");
+        fs::create_dir_all(&lib)?;
+        fs::write(lib.join("A.olean"), b"x")?;
+        assert!(super::freshness::validate_check_layout(&root).is_ok(), "absent or regular artifacts pass");
+        fs::create_dir_all(lib.join("B.ilean"))?;
+        assert!(refused(super::freshness::validate_check_layout(&root)), "a directory at an artifact path is refused");
+        fs::remove_dir(lib.join("B.ilean"))?;
+        symlink(lib.join("A.olean"), lib.join("B.olean"))?;
+        assert!(refused(super::freshness::validate_check_layout(&root)), "a symlink at an artifact path is refused");
+        fs::remove_file(lib.join("B.olean"))?;
+        assert!(super::freshness::validate_check_layout(&root).is_ok());
+        Ok(())
+    }) }
+
+    /// H-B11: the per-preflight resolver memo returns exactly what the uncached resolver does for
+    /// paths sharing prefixes (missing tails, a symlinked directory, a file mid-path, a dangling
+    /// symlink that fails closed), and a build directory swapped for a symlink is still refused.
+    #[test]
+    fn preflight_resolver_memo_matches_uncached_resolution_hb11() -> Result<()> { fixture(|tmp, _store| {
+        use crate::module_builder::{canonicalize_path_with_missing_tail as plain, canonicalize_path_with_missing_tail_memo as memo};
+        use std::os::unix::fs::symlink;
+        let base = tmp.canonicalize()?.join("hb11-resolve");
+        fs::create_dir_all(base.join("real/sub"))?;
+        fs::write(base.join("real/file.txt"), b"x")?;
+        symlink(base.join("real"), base.join("link"))?;
+        symlink(base.join("gone"), base.join("dangling"))?;
+        let mut cache = std::collections::HashMap::new();
+        for rel in ["real/sub", "real/sub/missing/deeper", "link", "link/sub", "link/sub/missing", "link/file.txt", "real/file.txt/x", "missing/a/b", "link/missing.olean", "real/sub/Mod.olean"] {
+            let p = base.join(rel);
+            assert_eq!(memo(&p, &mut cache)?, plain(&p)?, "{rel}");
+            assert_eq!(memo(&p, &mut cache)?, plain(&p)?, "{rel} (memoized)");
+        }
+        assert!(memo(&base.join("link/sub"), &mut cache)?.starts_with(base.join("real")), "a symlinked prefix resolves to its target");
+        assert!(plain(&base.join("dangling")).is_err() && memo(&base.join("dangling"), &mut cache).is_err());
+        assert!(plain(&base.join("dangling/x")).is_err() && memo(&base.join("dangling/x"), &mut cache).is_err());
+
+        let root = project(tmp, "hb11-resolve-layout", "[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
+            &[("App/A.lean", "def a := 1\n")])?;
+        let (lib, elsewhere) = (root.join(".lake/build/lib/lean/App"), root.join(".lake/elsewhere"));
+        fs::create_dir_all(&lib)?;
+        assert!(super::freshness::validate_check_layout(&root).is_ok());
+        fs::remove_dir(&lib)?;
+        fs::create_dir_all(&elsewhere)?;
+        symlink(&elsewhere, &lib)?;
+        assert!(refused(super::freshness::validate_check_layout(&root)), "a symlinked artifact directory is refused");
+        Ok(())
+    }) }
+
+    /// H-B11 diagnostic (`TL_DIAG_LAYOUT=<dir>`): wall time of `validate_check_layout` on a real tree.
+    #[test]
+    #[ignore]
+    fn diag_validate_check_layout_time() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_LAYOUT") else { return Ok(()) };
+        let dir = Path::new(&dir).canonicalize()?;
+        let t = std::time::Instant::now();
+        let cfg = crate::module_builder::resolve_project_config(&dir)?;
+        eprintln!("LAYOUT config {:.2}s deps={}", t.elapsed().as_secs_f64(), cfg.dep_pkgs.len());
+        for i in 0..3 {
+            let t = std::time::Instant::now();
+            let r = super::freshness::validate_check_layout(&dir);
+            eprintln!("LAYOUT run{i} {:.2}s ok={}", t.elapsed().as_secs_f64(), r.is_ok());
+        }
+        // Split: snapshot, spec construction, refresh-output visit (mirrors `validate_check_layout`).
+        let t = std::time::Instant::now();
+        let cfg = crate::module_builder::snapshot_import_config(&dir)?;
+        let t_snap = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        let mut specs = Vec::new();
+        let mut per_pkg = Vec::new();
+        for (i, pkg) in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs).enumerate().filter(|(_, p)| p.pkg_root.starts_with(&cfg.root_pkg.pkg_root)) {
+            let before = specs.len();
+            let mut names: Vec<String> = pkg.exes.iter().map(|e| e.root.clone()).collect();
+            for lib in &pkg.libs {
+                let below = lib.roots.iter().map(|r| crate::module_builder::GlobSpec::AndSubmodules(r.clone()));
+                for glob in lib.globs.iter().cloned().chain(below) {
+                    names.extend(crate::module_builder::expand_glob_in_dir(&pkg.lib_src_dir(lib), &glob, false)?.into_iter().map(|(m, _)| m));
+                }
+            }
+            specs.extend(names.iter().filter_map(|m| crate::module_builder::resolve_module_in_package(pkg, i == 0, m)));
+            per_pkg.push((pkg.name.clone(), specs.len() - before));
+        }
+        let t_specs = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        super::build::validate_refresh_outputs(&cfg, &specs)?;
+        eprintln!("LAYOUT split snapshot={t_snap:.2}s specs={t_specs:.2}s ({} specs: {per_pkg:?}) visit={:.2}s", specs.len(), t.elapsed().as_secs_f64());
+        Ok(())
+    }
+
     /// H-B8 diagnostic (`TL_DIAG_PROJECT=<dir>`, `--ignored --nocapture`): which root seed makes the
     /// Lake-file-input DAG build fail, and how long it takes.
     #[test]
@@ -1367,7 +1463,7 @@ mod check_ownership {
                 lake_inputs_digest: crate::module_builder::workspace_lake_inputs_digest(&cfg)?,
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: std::collections::BTreeMap::from([(
                     "P/A.lean".into(),
                     crate::module_builder::VerifiedDepModuleEntry {
@@ -1974,7 +2070,7 @@ mod check_ownership {
                 lake_inputs_digest: crate::module_builder::workspace_lake_inputs_digest(&cfg)?,
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: entry
                     .into_iter()
                     .map(|e| ("Smoke/A.lean".to_string(), e))
@@ -2923,7 +3019,7 @@ mod check_ownership {
                 lake_inputs_digest: inputs_digest.to_string(),
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: std::collections::BTreeMap::from([(
                     "Smoke/A.lean".to_string(),
                     crate::module_builder::VerifiedDepModuleEntry {
@@ -7009,10 +7105,184 @@ lean_lib «PrintAxioms» where
         fs::write(&trace, inject_extra_dynlib(&orig)?)?;
         assert_eq!(collect("alpha").unwrap_err().to_string(), "local only", "an extra linked object the rsp does not name must read as non-local");
         fs::write(&trace, orig)?;
+        // Exact order (review B03 §5.3): the response file's object order must equal Lake's traced order.
+        let rsp_orig = fs::read_to_string(&rsp)?;
+        let mut lines: Vec<&str> = rsp_orig.lines().collect();
+        let objs: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.contains(".c.o.export")).map(|(i, _)| i).collect();
+        assert!(objs.len() == 2);
+        lines.swap(objs[0], objs[1]);
+        fs::write(&rsp, format!("{}\n", lines.join("\n")))?;
+        assert!(collect("alpha").is_err(), "reordered link objects are refused");
+        // An absolute library path outside the toolchain and project is refused (local only).
+        fs::write(&rsp, rsp_orig.replace("\"-fuse-ld=lld\"", "\"-Wl,-rpath,/opt/elsewhere/lib\""))?;
+        assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&rsp, &rsp_orig)?;
         fs::write(&rsp, fs::read_to_string(&rsp)?.replace("App/Main.c.o.export", "MainB.c.o.export"))?;
         assert!(collect("alpha").is_err());
         fs::remove_dir_all(tmp)?;
         Ok(())
+    }
+
+    /// H-B4' (review B03 §5.3): the native tool identity is defined only for a toolchain whose bundled
+    /// compiler and linker exist inside it and whose symlinks resolve inside it; an in-tree symlink
+    /// target's replacement changes the stamps; link arguments may not reach outside it.
+    #[cfg(unix)]
+    #[test]
+    fn exe_link_native_identity_is_confined_to_the_toolchain_hb4() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("exe-tc-{}-{}", std::process::id(), pack::next_tmp_id()));
+        let tc = tmp.join("tc");
+        for d in ["bin", "include", "lib/lean/Init", "lib/glibc"] { fs::create_dir_all(tc.join(d))?; }
+        for (f, b) in [("bin/clang", "c"), ("bin/ld.lld", "l"), ("lib/libc++.so.1.0", "x"), ("lib/lean/libLean.a", "a"), ("lib/lean/Init/Core.olean", "o")] { fs::write(tc.join(f), b)?; }
+        symlink("libc++.so.1.0", tc.join("lib/libc++.so"))?;
+        let res = (|| -> Result<()> {
+            let stamps = toolchain_native_stamps(&tc)?.context("in-tree toolchain")?;
+            assert!(stamps.iter().any(|s| s.starts_with("lib/lean/libLean.a")) && !stamps.iter().any(|s| s.contains("Core.olean")), "{stamps:?}");
+            // Replacing the target behind an in-tree symlink changes its stamp.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::remove_file(tc.join("lib/libc++.so.1.0"))?;
+            fs::write(tc.join("lib/libc++.so.1.0"), "y2")?;
+            assert_ne!(toolchain_native_stamps(&tc)?.context("still in-tree")?, stamps);
+            // An escaping or broken symlink, or a missing bundled tool, leaves the identity undefined.
+            fs::write(tmp.join("outside.so"), "z")?;
+            symlink(tmp.join("outside.so"), tc.join("lib/libext.so"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            fs::remove_file(tc.join("lib/libext.so"))?;
+            symlink(tc.join("lib/gone.so"), tc.join("lib/libbroken.so"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            fs::remove_file(tc.join("lib/libbroken.so"))?;
+            fs::remove_file(tc.join("bin/ld.lld"))?;
+            symlink("/usr/bin/ld", tc.join("bin/ld.lld"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            fs::remove_file(tc.join("bin/ld.lld"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            // Link arguments: toolchain/project paths only, bundled lld only.
+            let proj = tmp.join("proj");
+            fs::create_dir_all(&proj)?;
+            let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let t = tc.to_string_lossy().into_owned();
+            let o = proj.join("x.c.o.export").to_string_lossy().into_owned();
+            assert!(link_args_confined(&a(&[&o, "-L", &format!("{t}/lib"), "--sysroot", &t, "-fuse-ld=lld", "-lc"]), &tc, &proj));
+            for bad in ["-fuse-ld=bfd", "-Wl,-rpath,/usr/lib", "-L/usr/lib", "/usr/lib/libfoo.a", "-B/usr/bin", "--ld-path=/usr/bin/ld"] {
+                assert!(!link_args_confined(&a(&[&o, bad]), &tc, &proj), "{bad}");
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        res
+    }
+
+    /// H-B4': a clean-worktree rebuild restores the whole Lake link of an executable from CAS (Lake then
+    /// replays it as up to date), even when a cache-excluded module keeps `module_full` unpublished; any
+    /// change to a linked `.c`, a Lake configuration or the compiler environment selects another key; a
+    /// stale entry fails the Lake-trace freshness check and a foreign file set is refused.
+    #[cfg(unix)]
+    #[test]
+    fn executable_link_is_restored_from_cas_by_exact_inputs_hb4() -> Result<()> {
+        use crate::module_builder::{resolve_project_config, resolve_requested_exe_link_targets};
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("exe-cas-{}-{}", std::process::id(), pack::next_tmp_id()));
+        fs::create_dir_all(tmp.join("proj/App"))?;
+        let root = tmp.join("proj").canonicalize()?;
+        let tc = "leanprover/lean4:v4.36.0";
+        for (p, s) in [("lean-toolchain", format!("{tc}\n")), ("lakefile.toml", "name = \"app\"\ndefaultTargets = [\"App\", \"tool\", \"other\"]\n[[lean_lib]]\nname = \"App\"\n[[lean_exe]]\nname = \"tool\"\nroot = \"Main\"\n[[lean_exe]]\nname = \"other\"\nroot = \"Other\"\n".into()), ("App.lean", "import App.A\nimport App.Eff\n".into()), ("App/A.lean", "def a : Nat := 7\n".into()), ("App/Eff.lean", "unsafe def effImpl : Nat := 3\n@[implemented_by effImpl] def eff : Nat := 3\n".into()), ("Main.lean", "import App\ndef main : IO Unit := IO.println s!\"{a + eff}\"\n".into()), ("Other.lean", "def main : IO Unit := IO.println 5\n".into())] {
+            fs::write(root.join(p), s)?;
+        }
+        let res = (|| -> Result<()> {
+            let mut store = TurboStore::open(Some(&tmp.join("store")))?;
+            let run = |s: &mut TurboStore| -> Result<String> {
+                run_build_command_with_diagnostics_and_audit(s, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, false)?;
+                Ok(String::from_utf8(Command::new(root.join(".lake/build/bin/tool")).output()?.stdout)?.trim().to_string())
+            };
+            assert_eq!(run(&mut store)?, "10");
+            let cfg = resolve_project_config(&root)?;
+            let exes = resolve_requested_exe_link_targets(&cfg, &[]).0;
+            let tool = exes.iter().find(|t| t.lake_spec.ends_with("/tool:exe")).context("tool")?.clone();
+            let other = exes.iter().find(|t| t.lake_spec.ends_with("/other:exe")).context("other")?.clone();
+            let key = executable_link_cache_key(&cfg, tc, &tool)?.context("tool key")?;
+            let entry = store.get_cached_action(&key, "local_unaudited")?.context("published exe link")?;
+            assert_eq!(entry.len(), 4 + 3 * 4, "binary sidecars plus four objects with sidecars");
+            let bin = root.join(".lake/build/bin/tool");
+            let linked = fs::read(&bin)?;
+            // Clean worktree: modules come back from CAS and the link is restored rather than relinked.
+            fs::remove_dir_all(root.join(".lake/build"))?;
+            assert_eq!(run(&mut store)?, "10");
+            assert_eq!(fs::read(&bin)?, linked);
+            let lake = Command::new("lake").current_dir(&root).args(["build", "tool", "-v"]).env("SANDBOXED_ALLOW_RAW_LAKE", "1").output()?;
+            let log = String::from_utf8_lossy(&lake.stdout).into_owned();
+            assert!(lake.status.success() && log.contains("Replayed tool:exe") && !log.contains("Linking") && !log.contains("Compiling"), "{log}");
+            fs::remove_dir_all(root.join(".lake/build/bin"))?;
+            assert!(restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
+            assert_eq!(fs::read(&bin)?, linked);
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(fs::metadata(&bin)?.permissions().mode() & 0o111 != 0, "restored binary is executable");
+            }
+            // A foreign file set under the key is refused.
+            let err = restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &other).unwrap_err();
+            assert!(err.to_string().contains("does not match its link closure"), "{err:#}");
+            // A forged output kind (an object recorded as an `.olean`) is refused before anything is
+            // materialized (validate_cached_outputs), leaving the worktree untouched.
+            let obj_rel = ".lake/build/ir/App/A.c.o.export";
+            let obj_blob = entry.iter().find(|o| o.rel_path == obj_rel).context("object blob")?.blob_hash.clone();
+            let obj_kind = entry.iter().find(|o| o.rel_path == obj_rel).context("object blob")?.kind.clone();
+            store.conn.execute("UPDATE blobs SET kind = 'olean' WHERE blob_hash = ?1", rusqlite::params![obj_blob])?;
+            fs::remove_file(&bin)?;
+            let forged = restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool);
+            assert!(forged.is_err() && !bin.exists(), "forged output kind must be refused: {forged:?}");
+            store.conn.execute("UPDATE blobs SET kind = ?2 WHERE blob_hash = ?1", rusqlite::params![obj_blob, obj_kind])?;
+            // The restored response file must pass publication's link-contract checks: under a
+            // configuration whose toolchain is elsewhere, the Lake-trace-fresh candidate links outside
+            // it and is rolled back.
+            let mut elsewhere = cfg.clone();
+            elsewhere.toolchain_lib = tmp.join("other-toolchain/lib");
+            assert!(!restore_cached_executable(&mut store, &root, "app", &elsewhere, &key, "local_unaudited", &tool)?);
+            assert!(!bin.exists(), "rolled back to the pre-restore state (binary was absent)");
+            assert!(restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
+            // Inputs: a linked `.c`, a Lake configuration and the compiler environment all select new keys.
+            let c = root.join(".lake/build/ir/App/A.c");
+            let c_orig = fs::read(&c)?;
+            fs::write(&c, [c_orig.as_slice(), b"\n/* changed */\n"].concat())?;
+            assert_ne!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
+            // The stale entry materializes, but its object traces name the old `.c`: not fresh. The
+            // rejected restore is rolled back: every pre-existing output is back byte for byte (review
+            // B03 §5.5), and no transaction backup is left behind.
+            let snapshot = |paths: &[PathBuf]| -> Vec<Option<Vec<u8>>> { paths.iter().map(|p| fs::read(p).ok()).collect() };
+            let watched: Vec<PathBuf> = ["bin/tool", "bin/tool.trace", "bin/tool.rsp", "ir/App/A.c.o.export", "ir/App/A.c.o.export.trace", "ir/Main.c.o.export"].iter().map(|r| root.join(".lake/build").join(r)).collect();
+            fs::write(&watched[0], b"pre-existing binary")?;
+            let before = snapshot(&watched);
+            assert!(!restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
+            assert_eq!(snapshot(&watched), before, "a rejected restore preserves the previous outputs");
+            let leftovers = WalkDir::new(root.join(".lake/build")).into_iter().flatten().filter(|e| e.file_name().to_string_lossy().contains(".turbo_tmp_exe_txn")).count();
+            assert_eq!(leftovers, 0, "no transaction residue");
+            fs::write(&c, &c_orig)?;
+            assert_eq!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
+            let lakefile = fs::read_to_string(root.join("lakefile.toml"))?;
+            fs::write(root.join("lakefile.toml"), format!("{lakefile}# moreLinkArgs edits change the key\n"))?;
+            assert_ne!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
+            fs::write(root.join("lakefile.toml"), &lakefile)?;
+            // An external compiler, or a compile setting turbo-lean does not mirror, is not cached.
+            std::env::set_var("LEAN_CC", "/nonexistent/cc");
+            let with_cc = executable_link_cache_key(&cfg, tc, &tool);
+            std::env::remove_var("LEAN_CC");
+            assert_eq!(with_cc?, None);
+            let mut native = cfg.clone();
+            native.root_pkg.native_unsupported = Some("moreLeancArgs".into());
+            assert_eq!(executable_link_cache_key(&native, tc, &tool)?, None);
+            // An edited source relinks and the new binary is correct.
+            fs::write(root.join("App/A.lean"), "def a : Nat := 8\n")?;
+            assert_eq!(run(&mut store)?, "11");
+            // An audited build neither publishes nor restores an executable link.
+            let mut audited = TurboStore::open(Some(&tmp.join("store-audit")))?;
+            fs::write(root.join("App/Eff.lean"), "def eff : Nat := 3\n")?; // KernelGate refuses `implemented_by` in an audit
+            fs::remove_dir_all(root.join(".lake/build"))?;
+            run_build_command_with_diagnostics_and_audit(&mut audited, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, true)?;
+            let key8 = executable_link_cache_key(&cfg, tc, &tool)?.context("key")?;
+            assert!(audited.get_cached_action(&key8, "trusted")?.is_none() && audited.get_cached_action(&key8, "local_unaudited")?.is_none());
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        res
     }
 
 #[cfg(unix)]

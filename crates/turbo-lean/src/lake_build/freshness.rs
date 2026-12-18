@@ -39,7 +39,7 @@ pub(crate) fn load_verified_project_manifest(
         || manifest.lake_inputs_digest != expected_inputs
         || manifest.workspace_config_digest != cfg.canonical_config_digest
         || manifest.allowed_axioms != crate::splitter::allowed_axioms()
-        || manifest.kernel_policy_digest != crate::splitter::current_kernel_policy_digest()
+        || manifest.kernel_policy_digest != crate::splitter::current_policy_identity()
     {
         return None;
     }
@@ -357,11 +357,13 @@ pub(crate) fn are_all_project_oleans_replayed_in_store(
                         return false;
                     }
                 }
-                _ => {
-                    if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &olean_path) {
+                Some((mod_name, _)) => {
+                    if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &mod_name, &olean_path) {
                         return false;
                     }
                 }
+                // Authority is bound to a module name: an `.olean` without one has none.
+                None => return false,
             }
             if let Ok((imps, _)) =
                 crate::module_builder::read_olean_binary_imports_cached(&olean_path)
@@ -395,7 +397,7 @@ pub(crate) fn are_all_project_oleans_replayed_in_store(
             if !replay_batch.is_audited_in_store(store, &cfg, &lean_path, &m, &path) {
                 return false;
             }
-        } else if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &path) {
+        } else if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &m, &path) {
             return false;
         }
         let Ok((imps, _)) = crate::module_builder::read_olean_binary_imports_cached(&path) else {
@@ -524,7 +526,7 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
             if !replay_batch.is_audited_in_store(store, cfg, &replay_lp, m, path) {
                 pending_roots.push(m.clone());
             }
-        } else if !replay_batch.is_replayed_in_store(store, cfg, &replay_lp, path) {
+        } else if !replay_batch.is_replayed_in_store(store, cfg, &replay_lp, m, path) {
             pending_deps.push(m.clone());
         }
     }
@@ -868,7 +870,7 @@ pub(super) fn verify_module_olean_and_imports_replayed_in_store(
     let root_ok = if crate::splitter::module_has_allowed_ffi(mod_name) {
         replay_batch.is_audited_in_store(store, &cfg, &lean_path, mod_name, olean_path)
     } else {
-        replay_batch.is_replayed_in_store(store, &cfg, &lean_path, olean_path)
+        replay_batch.is_replayed_in_store(store, &cfg, &lean_path, mod_name, olean_path)
     };
     if !root_ok {
         return None;
@@ -891,7 +893,7 @@ pub(super) fn verify_module_olean_and_imports_replayed_in_store(
         let dep_ok = if crate::splitter::module_has_allowed_ffi(&m) {
             replay_batch.is_audited_in_store(store, &cfg, &lean_path, &m, &path)
         } else {
-            replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &path)
+            replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &m, &path)
         };
         if !dep_ok {
             return None;
@@ -6732,7 +6734,7 @@ mod tests {
         name: &str,
         lib_glob_root: &str,
     ) -> crate::module_builder::PackageConfig {
-        crate::module_builder::PackageConfig {
+        crate::module_builder::PackageConfig { recipes_deferred: None,
             name: name.to_string(),
             base_name: String::new(),
             pkg_root: pkg_root.to_path_buf(),
@@ -6770,6 +6772,7 @@ mod tests {
                 native_unsupported: None,
                 lib_name: None,
                 link_unsupported: None,
+                refused_src_dir: None,
             }],
             exes: Vec::new(),
             extern_libs: Vec::new(),

@@ -646,7 +646,7 @@ pub(super) fn load_cached_pkg_manifest<'a>(
                                 || m.workspace_config_digest == cfg.canonical_config_digest)
                                 && m.allowed_axioms == crate::splitter::allowed_axioms()
                                 && m.kernel_policy_digest
-                                    == crate::splitter::current_kernel_policy_digest())) =>
+                                    == crate::splitter::current_policy_identity())) =>
                 {
                     Some(m.clone())
                 }
@@ -3001,7 +3001,7 @@ pub(super) fn lake_closure_export_info_inner(
                             && (!strict_policy
                                 || (m.allowed_axioms == crate::splitter::allowed_axioms()
                                     && m.kernel_policy_digest
-                                        == crate::splitter::current_kernel_policy_digest())) =>
+                                        == crate::splitter::current_policy_identity())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -3579,7 +3579,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
                             && (!strict_policy
                                 || (m.allowed_axioms == crate::splitter::allowed_axioms()
                                     && m.kernel_policy_digest
-                                        == crate::splitter::current_kernel_policy_digest())) =>
+                                        == crate::splitter::current_policy_identity())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -5034,7 +5034,7 @@ pub(super) fn is_dep_olean_fresh(
                     && m.pkg_config_digest == spec.pkg_config_digest
                     && m.allowed_axioms == crate::splitter::allowed_axioms()
                     && m.kernel_policy_digest
-                        == crate::splitter::current_kernel_policy_digest() =>
+                        == crate::splitter::current_policy_identity() =>
             {
                 m
             }
@@ -7815,7 +7815,7 @@ impl ReplayLookupBatchCache {
         } else {
             None
         };
-        let policy_dig = crate::splitter::current_kernel_policy_digest();
+        let policy_dig = crate::splitter::current_policy_identity();
         let canon_root_lib = {
             let p = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
             canonicalize_dir_cached(&p).unwrap_or(p)
@@ -8059,8 +8059,15 @@ impl ReplayLookupBatchCache {
                         self.node_meta[uid] = None;
                         self.node_header_sigs[uid] = None;
                     }
+                    // Every frame above an unfinished node's `Exit` descends from it, so meeting it
+                    // again is a back-edge: a cyclic import graph has no topological closure
+                    // (H-C3a-03). Only `Exit` memoizes a node, after all its children completed,
+                    // so a failed walk leaves no partial closure behind for later reuse.
                     if !visiting.insert(uid) {
-                        continue;
+                        anyhow::bail!(
+                            "Cyclic binary import closure: `{}` transitively imports itself: fail-closed",
+                            self.node_pool[uid].display()
+                        );
                     }
                     let cur_path = self.node_pool[uid].clone();
                     let pre_sig = path_olean_stat_sig(&cur_path);
@@ -8130,6 +8137,13 @@ impl ReplayLookupBatchCache {
                 }
                 Frame::Exit(uid, child_ids, direct_resolved, direct_tc, direct_non_tc) => {
                     visiting.remove(&uid);
+                    if let Some(&cid) = child_ids.iter().find(|&&cid| self.node_meta[cid].is_none()) {
+                        anyhow::bail!(
+                            "Incomplete binary import closure: `{}` finished before its import `{}`: fail-closed",
+                            self.node_pool[uid].display(),
+                            self.node_pool[cid].display()
+                        );
+                    }
                     let reach_bits = merge_reach_bits(
                         uid,
                         child_ids
@@ -8392,17 +8406,28 @@ impl ReplayLookupBatchCache {
         &mut self,
         store: &TurboStore,
         cfg: &ProjectConfig,
+        mod_name: &str,
         olean_path: &Path,
         binds_policy: bool,
     ) -> bool {
-        self.verify_replayed_in_store_authority(store, cfg, olean_path, binds_policy, String::new())
-            .is_some()
+        self.verify_replayed_in_store_authority(
+            store,
+            cfg,
+            mod_name,
+            olean_path,
+            binds_policy,
+            String::new(),
+        )
+        .is_some()
     }
 
+    /// Replay authority of `olean_path` as module `mod_name`: rows are keyed and MAC-bound by
+    /// the canonical module name, so a row of another name never vouches for this one.
     pub(crate) fn verify_replayed_in_store_authority(
         &mut self,
         store: &TurboStore,
         cfg: &ProjectConfig,
+        mod_name: &str,
         olean_path: &Path,
         binds_policy: bool,
         artifact_digest: String,
@@ -8418,6 +8443,7 @@ impl ReplayLookupBatchCache {
             .ok()?;
         if !store.has_kernel_replayed_olean_with_key(
             &key,
+            mod_name,
             &dig,
             &env_dig,
             crate::zygote::ZYGOTE_REPLAY_VERSION,
@@ -8436,11 +8462,12 @@ impl ReplayLookupBatchCache {
         store: &TurboStore,
         cfg: &ProjectConfig,
         lean_path_env: &str,
+        mod_name: &str,
         olean_path: &Path,
     ) -> bool {
         let _ = lean_path_env;
         let binds_policy = self.is_root_olean(olean_path);
-        self.is_replayed_in_store_with_binds_policy(store, cfg, olean_path, binds_policy)
+        self.is_replayed_in_store_with_binds_policy(store, cfg, mod_name, olean_path, binds_policy)
     }
 
     pub(crate) fn is_audited_in_store_with_binds_policy(
@@ -8483,6 +8510,7 @@ impl ReplayLookupBatchCache {
         let policy_dig = crate::zygote::compute_module_audit_policy_digest(cfg, mod_name);
         if !store.has_kernel_audited_olean_with_key(
             &key,
+            mod_name,
             &dig,
             &env_dig,
             crate::zygote::ZYGOTE_REPLAY_VERSION,
@@ -8600,7 +8628,7 @@ pub(crate) fn compute_olean_transitive_env_digest(
     let memo = OLEAN_TRANSITIVE_ENV_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
     let binds_policy = is_root_project_olean_path(cfg, olean_path);
     let policy_dig = if binds_policy {
-        crate::splitter::current_kernel_policy_digest()
+        crate::splitter::current_policy_identity()
     } else {
         String::new()
     };
@@ -8675,6 +8703,7 @@ pub(crate) fn is_olean_replayed_in_store(
     store: &TurboStore,
     cfg: &ProjectConfig,
     lean_path_env: &str,
+    mod_name: &str,
     olean_path: &Path,
 ) -> bool {
     if cfg.lean_githash.is_empty() {
@@ -8691,6 +8720,7 @@ pub(crate) fn is_olean_replayed_in_store(
         return false;
     };
     store.has_kernel_replayed_olean(
+        mod_name,
         &dig,
         &env_dig,
         crate::zygote::ZYGOTE_REPLAY_VERSION,
@@ -9213,7 +9243,7 @@ pub(super) fn record_verified_dep_source_cached(
     let _ = fs::create_dir_all(&build_dir);
     let manifest_path = build_dir.join(".turbo_verified_sources.json");
     let allowed_axioms = crate::splitter::allowed_axioms();
-    let kernel_policy_digest = crate::splitter::current_kernel_policy_digest();
+    let kernel_policy_digest = crate::splitter::current_policy_identity();
     // Recorded alongside the entries so every reader can tell whether these `.olean` files were
     // elaborated against the Lake file inputs currently on disk. Workspace-wide, matching
     // `lake_build::load_verified_project_manifest`: a module of this package imports dependency
@@ -9486,7 +9516,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
             && (m.lake_inputs_digest == expected_ws_inputs || dep_closure_input_free)
             && (!node.is_root_pkg || m.workspace_config_digest == cfg.canonical_config_digest)
             && m.allowed_axioms == crate::splitter::allowed_axioms()
-            && m.kernel_policy_digest == crate::splitter::current_kernel_policy_digest()
+            && m.kernel_policy_digest == crate::splitter::current_policy_identity()
         {
             m.modules.get(&rel_src)
         } else {
@@ -10182,6 +10212,7 @@ mod tests {
             native_unsupported: None,
             lib_name: None,
             link_unsupported: None,
+            refused_src_dir: None,
         }
     }
 
@@ -10205,7 +10236,7 @@ mod tests {
         libs: Vec<LeanLibConfig>,
         inputs: Vec<InputTargetConfig>,
     ) -> PackageConfig {
-        PackageConfig {
+        PackageConfig { recipes_deferred: None,
             name: "verity".to_string(),
             base_name: "verity".to_string(),
             pkg_root: root,
