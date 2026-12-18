@@ -9175,7 +9175,7 @@ thread_local! {
     /// (B02-05): a project config that depended on them is not memoized by `PROJECT_CONFIG_MEMO`,
     /// whose watch list does not cover every source; `SourceImports`' own stat-guarded memo still
     /// makes the repeat cheap.
-    static META_IF_SOURCE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static META_IF_SOURCE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
