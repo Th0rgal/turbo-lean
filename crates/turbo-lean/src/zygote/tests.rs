@@ -4509,6 +4509,55 @@ use super::*;
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
+    /// H-C4b: after a restart (empty process memo and index state, same store), the worktree
+    /// scan gets each `.olean`'s hash and parsed imports from the persistent digest index
+    /// without reading a byte, and observes exactly what the first scan did.
+    #[test]
+    fn test_worktree_scan_reuses_persistent_digest_index_after_restart() {
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_scan_ix_{}", next_tmp_id()));
+        let ix_root = std::env::temp_dir().join(format!("turbo_scan_ix_store_{}", next_tmp_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        fs::create_dir_all(&ix_root).unwrap();
+        let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
+        let Ok((_env, lean_bin)) =
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
+        else {
+            return;
+        };
+        if Command::new(&lean_bin).arg("--version").output().is_err() {
+            return;
+        }
+        let wt = fs::canonicalize(&tmp_dir).unwrap();
+        let lib = wt.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib).unwrap();
+        let a = compile_test_olean(&lean_bin, &lib, "ScanIx", "def scanIx : Nat := 1\n");
+        fs::write(lib.join("ScanIx.olean"), &a).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        let lp = lib.to_string_lossy().to_string();
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let r = std::sync::Arc::clone(&reads);
+        digest_test_hooks::set("file_digest_after_stat", move || {
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        TEST_DEFAULT_INDEX_ROOT.with(|c| c.replace(Some(ix_root.clone())));
+        let scan = || scan_worktree_modules_and_sources(&wt, &lp, None, &[wt.clone()]).expect("stable scan").0;
+        let first = scan();
+        let after_first = reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(after_first >= 1);
+        forget_process_state_for_test(&ix_root, &wt);
+        let second = scan();
+        TEST_DEFAULT_INDEX_ROOT.with(|c| c.replace(None));
+        digest_test_hooks::clear();
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), after_first, "restart re-read the closure");
+        let m = (&first["ScanIx"], &second["ScanIx"]);
+        assert_eq!(m.0.olean_hash, blake3::hash(&a).to_hex().to_string());
+        assert_eq!((&m.0.olean_hash, &m.0.deps, &m.0.import_specs), (&m.1.olean_hash, &m.1.deps, &m.1.import_specs));
+        assert!(!m.1.deps.is_empty(), "parsed imports must round-trip through the index");
+        forget_process_state_for_test(&ix_root, &wt);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_dir_all(&ix_root);
+    }
+
     #[test]
     fn test_cow_cone_digest_binds_transitive_import_bytes() {
         let tmp_dir = std::env::temp_dir().join(format!("turbo_cone_{}", next_tmp_id()));

@@ -4253,6 +4253,8 @@ pub(super) fn scan_worktree_modules_and_sources(
     let mut modules = std::collections::BTreeMap::new();
     let mut watched_stats = Vec::new();
     let mut seen_watched = std::collections::HashSet::new();
+    // H-C4b: stable observations persist across daemon restarts (one load, one write).
+    let _digest_index = DigestIndexSession::begin(&split_lean_path(effective_lean_path));
 
     for dir in split_lean_path(effective_lean_path) {
         if is_toolchain_dir_match(&dir, tc_lib) || !dir.is_dir() {
