@@ -117,3 +117,41 @@ Each new test was confirmed to fail against the pre-fix code:
 - C04-07: compile-recipe and Rust acceptance semantics still rely on the manual `AUTHORITY_SEMANTICS_VERSION`.
 - C04-11: the stat-identity assumption across restarts.
 - C04-13: end-to-end authority-invariant tests.
+
+## 6. Stage-1 measurement (boat `xlarge`, frozen SHA `9e57f686`, `$0.50`)
+
+Environment: unmodified `riemann-hypothesis` `6825a872`, 16 vCPU / 32 GiB, job scope `memory.high` 22.6 GiB, cgroup-derived replay budget 17,327 MiB.
+
+Receipt: [`benchmarks/exp_c04_stage1_receipt.json`](../../../benchmarks/exp_c04_stage1_receipt.json).
+
+| Phase | Result |
+| --- | --- |
+| 0 setup | `lake exe cache get` 228 s, `lake build` 4 s (31,853 jobs), 32 worktrees in 9 s, release build 91 s |
+| 1 tests | **67/67** focused unit tests (spine, admission, validator, digest index, pool gate, authority, verifier, scope); **15/15** `p5_cow_zygote_pool` |
+| 2 cold attach, `TURBO_LEAN_REPLAY_SPINE=1` | **Failed after 1,757.7 s**. One isolated replay of `TauCeti.Analysis.Contour.Cycle.Winding` died with `std::bad_alloc` under the 17,327 MiB `RLIMIT_DATA` cap (EXP-C01 saw the same module fail at 21.8 GB). Rows reached 3,968: 136 rows/min overall, peak 320/min. PSI ≤ 0.19 %, 0 OOM kills, cgroup peak 21.4 GiB, 36.6 GB read. |
+| 3 Rust-only rebuild + daemon restart | **H-C4a PASS**: 3,968 of 3,968 replay rows reused across the rebuild (EXP-C03: 0 of 8,126). **H-C4b: 0 hits** (cause below; 95,582 index rows rewritten, 18.1 GiB re-read). Gate line at 152 s (EXP-C03: 180 s); hygiene 15.5 s. |
+| 4 classic replay, 15-min cap | 2,176 rows: **183.6 rows/min after the gate line** (spine run at the same mark: 2,240 rows, 177/min). Max 4 children, PSI ≤ 0.1 %, 0 OOM kills. |
+| 5 bundle import + ladder | Skipped: the phase 2 attach did not complete. |
+
+Details behind phases 2 and 3:
+- **Spine routing:** the spine started in 4.3 s (1,591 roots, 1,968 MiB of `.olean`). It was routed only **8 of 473 slices**, and **all 8 were refused by `ReplayValidator`** (D04-03). Those slices then replayed through the classic fallback. The final live child was `TauCeti…Brauer.MaximalUnramified` replaying alone, growing past 13.5 GiB.
+- **H-C4b cause:** each `file_digest_index` row MAC binds `TURBO_LEAN_BUILD_EPOCH`, which `build.rs` derives from every Rust source. So any Rust edit invalidates the whole index.
+
+## 7. Findings
+
+**Confirmed:**
+- **H-C4a:** verifier-scoped authority survives Rust-only releases.
+- **D3 / C04-10 / D04-01:** no reclaim livelock and 0 OOM kills under both replay modes (PSI ≤ 0.19 %).
+- **Replay rate:** about 180 rows/min in the first 15 minutes, against 82/min averaged over 30 min in EXP-C03 D3 v2. This is not like-for-like: the window is shorter, and the 819 root modules were deferred as delta modules (0 policy-audited, 15,111 gated).
+
+**Falsified, or not achieved:**
+- **H-C4c (spine speedup): not demonstrated.** Only 8 of 473 slices were routed (a 50 % spine share holds only about 2 GiB of spine), and the validator refused all 8. Spine and classic ran at equal rates (177 vs 184 rows/min).
+- **Full cold attach on a 32 GiB machine: infeasible as built.** A single-module replay of `TauCeti.Analysis.Contour.Cycle.Winding` needs more than about 17–22 GB. Next step: either a ≥ 64 GiB VM (lean.ci `xlarge` 64 GiB / `2xlarge` 96 GiB), or reducing replay memory for that module.
+
+**New defects:**
+- **D04-03 (HIGH, false positives):** the shared per-module validator rejects legitimate Lean 4.37 modules. Lean realizes auxiliary constants such as `X.congr_simp` and `X.eq_1` on demand in each module that needs them, so modules that do not import each other declare identical copies. The validator treats such a duplicate, or a reference resolved to the environment's first copy, as an import-closure violation.
+  - Examples: `AlgEquiv.ofCommutes.congr_simp`; `MonoidHom.mk.congr_simp` referenced from `TauCeti.GroupTheory.SemidirectProduct.Graph`; `TypeVec.appendFun.eq_1` in `Mathlib.Data.QPF.Multivariate.Constructions.Fix`.
+  - The same validator now guards classic replay, so it needs this fix before any merge.
+  - Fix: accept byte-identical duplicates of realizable auxiliary declarations (same name, type and value), and resolve references through the module's own declared copy (module data), not the environment's first-owner map. Keep rejecting any non-identical collision.
+- **D04-04 (MEDIUM):** the `file_digest_index` row MAC must not bind the build epoch. Content digests do not depend on the turbo-lean build, so bind the store HMAC key plus an index schema version instead.
+- **D04-05 (MEDIUM, to confirm):** in the main checkout the gate audited 0 policy modules, because the 819 root modules are classified as delta (source mtime newer than the cache-restored `.olean`). Their compile-on-import path stays gated, but the root-module audit coverage of a fresh attach needs confirming.

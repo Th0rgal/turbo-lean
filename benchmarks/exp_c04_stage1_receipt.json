@@ -1,0 +1,505 @@
+{
+ "meta": {
+  "exp": "EXP-C04 stage-1",
+  "turbo_lean_sha": "9e57f686eb20e3c33de17e0e8e2da6dc16bdc0cf",
+  "corpus": "leanprover-community/riemann-hypothesis@6825a87285a4e3f7504c68d78a5963a2c93ed67c (unmodified)",
+  "T0_utc": "2026-12-18T07:48:46Z",
+  "T0_epoch": 1797580126
+ },
+ "phase0": {
+  "status": "ok",
+  "done_at_min": 6.1,
+  "host": {
+   "nproc": 16,
+   "mem_total_kib": 32858984,
+   "swap_total_kib": 2097148,
+   "kernel": "7.0.0-44-generic",
+   "disk_avail": "222G"
+  },
+  "job_scope_memory_max": 26918076416,
+  "job_scope_memory_high": 24226271232,
+  "rustc": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+  "cargo_build_wall_s": 91,
+  "lean_toolchain": "leanprover/lean4:v4.37.0",
+  "lake_cache_get": {
+   "exit": 0,
+   "wall_s": 228,
+   "modules": 819,
+   "sha256_failures": 0
+  },
+  "lake_build": {
+   "exit": 0,
+   "wall_s": 4,
+   "jobs": 31853
+  },
+  "worktrees": 32,
+  "worktree_setup_s": 9,
+  "lake_build_dir": "2.1G",
+  "packages_dir": "13G"
+ },
+ "phase1": {
+  "status": "pass",
+  "done_at_min": 8.8,
+  "unit": {
+   "cmd": "cargo test --release -p turbo-lean --bin turbo-lean -- spine memory_admission replay_validator digest_index pool_gate authority verifier cow_attach_scope --test-threads=4",
+   "exit": 0,
+   "passed": 67,
+   "failed": 0,
+   "filtered_out": 1205,
+   "wall_s": 183
+  },
+  "p5_cow_zygote_pool": {
+   "exit": 0,
+   "passed": 15,
+   "failed": 0,
+   "wall_s": 131
+  }
+ },
+ "phase2": {
+  "status": "attach_failed",
+  "outcome": "pool.attach isError=true after 1757.7 s (exit 0 of driver); gate never completed",
+  "error_verbatim": "CoW pool `.olean` closure failed independent kernel replay & policy axiom audit: [TurboLean.KernelReplay] independent kernel re-check of `TauCeti.Analysis.Contour.Cycle.Winding` failed (exit=signal: 6 (SIGABRT) (core dumped)):\nlibc++abi: terminating due to uncaught exception of type std::bad_alloc: std::bad_alloc\nworker failed to allocate under the per-worker memory cap of 17327 MiB (RLIMIT_DATA from --max-memory-mb / TURBO_LEAN_MAX_MEMORY_MB) (the worker died with signal 6 delivering it); the cap is 2x the per-worker share, floored at 2048 MiB, so it rises only once --max-memory-mb / TURBO_LEAN_MAX_MEMORY_MB divided by the worker count (--jobs / TURBO_LEAN_JOBS, or TURBO_LEAN_REPLAY_JOBS where set) exceeds 2048 MiB; raise the budget or lower the worker count until it does",
+  "attach_wall_s": 1757.8,
+  "gate_line_at_s": 147,
+  "store": "$W/home_s",
+  "env": {
+   "TURBO_LEAN_REPLAY_SPINE": "1",
+   "TURBO_LEAN_MAX_MEMORY_MB": "unset (cgroup-derived budget 17327 MiB)"
+  },
+  "daemon_log_lines": [
+   "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+   "[turbo-lean] pool gate `9fe4cf40195c450c7d40246a89b45a35d02b50fee9fff81777f10056c12e80cd`: source/package hygiene over 15111 module(s) 7.3s",
+   "[turbo-lean] pool gate `9fe4cf40195c450c7d40246a89b45a35d02b50fee9fff81777f10056c12e80cd`: 15111 module(s), 0 policy-audited; reused 0 (memo) + 0 (store authority) + 0 replay row(s) of policy-audited modules; replaying 15111, auditing 0",
+   "[turbo-lean] kernel replay spine: 1591 root(s), 1968 MiB of .olean (estimate 3464 MiB), ready in 4.3s; 8 of 473 slice(s) routed, at most 8 live fork(s)",
+   "[turbo-lean] kernel replay plan: 473 slice(s) of 15111 module(s), budget 17327 MiB (children admitted within 12995 MiB), heaviest estimates [3362, 2010, 2000] MiB",
+   "[turbo-lean] kernel replay spine stopped (every routed slice finished); peak 8 of at most 8 live fork(s)"
+  ],
+  "spine": {
+   "routed_slices": 8,
+   "total_slices": 473,
+   "roots": 1591,
+   "olean_mib": 1968,
+   "estimate_mib": 3464,
+   "ready_s": 4.3,
+   "max_live_forks": 8,
+   "peak_live_forks": 8,
+   "stopped": "every routed slice finished",
+   "routed_slices_refused_by_validator": 8,
+   "refusal_reasons": [
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.Algebra.Algebra.Equiv` declares `AlgEquiv.ofCommutes.congr_simp`, which a spine module outside the import closure of `TauCeti.Algebra.Algebra.Equiv` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.CategoryTheory.Preorder.MayerVietoris` declares `LE.le.hom.congr_simp`, which a spine module outside the import closure of `TauCeti.CategoryTheory.Preorder.MayerVietoris` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.LinearAlgebra.Basis.Submodule` declares `Module.finBasis.congr_simp`, which a spine module outside the import closure of `TauCeti.LinearAlgebra.Basis.Submodule` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.Analysis.SpecialFunctions.Complex.Log.Bounds` declares `AddGroupSeminorm.mk.congr_simp`, which a spine module outside the import closure of `TauCeti.Analysis.SpecialFunctions.Complex.Log.Bounds` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.Algebra.Order.BigOperators.Group.Finset` declares `Nat.castOrderEmbedding.congr_simp`, which a spine module outside the import closure of `TauCeti.Algebra.Order.BigOperators.Group.Finset` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.RingTheory.MvPolynomial.HomogeneousLocalization` declares `HomogeneousLocalization.Away.lift.congr_simp`, which a spine module outside the import closure of `TauCeti.RingTheory.MvPolynomial.HomogeneousLocalization` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.Algebra.Module.Submodule.OrbitRelQuotient` declares `AddMonoidHom.mk.congr_simp`, which a spine module outside the import closure of `TauCeti.Algebra.Module.Submodule.OrbitRelQuotient` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.Analysis.Calculus.ContinuousLinearMapInverse` declares `ContinuousLinearMap.bilinearRestrictScalars.congr_simp`, which a spine module outside the import closure of `TauCeti.Analysis.Calculus.ContinuousLinearMapInverse` also declares"
+   ],
+   "spine_server_rss_max_gib": 3.4
+  },
+  "replay_plan": {
+   "slices": 473,
+   "modules": 15111,
+   "budget_mib": 17327,
+   "children_admitted_within_mib": 12995,
+   "heaviest_estimates_mib": [
+    3362,
+    2010,
+    2000
+   ]
+  },
+  "authority_rows_final": 3968,
+  "rows_per_min_overall": 136.4,
+  "rows_per_min_peak_window": 320.0,
+  "rows_timeline_per_min": [
+   [
+    0.0,
+    0
+   ],
+   [
+    1.0,
+    0
+   ],
+   [
+    2.0,
+    0
+   ],
+   [
+    3.0,
+    64
+   ],
+   [
+    4.0,
+    192
+   ],
+   [
+    5.0,
+    512
+   ],
+   [
+    6.0,
+    736
+   ],
+   [
+    7.0,
+    928
+   ],
+   [
+    8.0,
+    1184
+   ],
+   [
+    9.1,
+    1440
+   ],
+   [
+    10.1,
+    1600
+   ],
+   [
+    11.1,
+    1760
+   ],
+   [
+    12.1,
+    1920
+   ],
+   [
+    13.1,
+    1984
+   ],
+   [
+    14.1,
+    2112
+   ],
+   [
+    15.1,
+    2240
+   ],
+   [
+    16.1,
+    2464
+   ],
+   [
+    17.1,
+    2688
+   ],
+   [
+    18.1,
+    2880
+   ],
+   [
+    19.1,
+    3072
+   ],
+   [
+    20.1,
+    3296
+   ],
+   [
+    21.1,
+    3456
+   ],
+   [
+    22.1,
+    3616
+   ],
+   [
+    23.1,
+    3712
+   ],
+   [
+    24.1,
+    3840
+   ],
+   [
+    25.1,
+    3968
+   ],
+   [
+    26.1,
+    3968
+   ],
+   [
+    27.1,
+    3968
+   ],
+   [
+    28.1,
+    3968
+   ],
+   [
+    29.1,
+    3968
+   ]
+  ],
+  "rows_stalled_from_min": 25.1,
+  "last_live_child": "--kernel-replay-module TauCeti.NumberTheory.ClassFieldTheory.Brauer.MaximalUnramified alone from ~T+18 min, RSS 13.5 GiB at T+29.1 min growing ~1 GiB/min",
+  "classic_children": {
+   "max": 4,
+   "mean": 2.58,
+   "rss_sum_max_gib": 26.23,
+   "note": "procmon 5 s sampling from T+4.2 min (15 s before; first version missed --kernel-replay-module children)"
+  },
+  "cgroup": {
+   "memory_peak_bytes": 22993174528,
+   "memory_peak_gib": 21.41,
+   "anon_gib_max": 18.1,
+   "file_gib_max": 14.26,
+   "events": {
+    "low": "0",
+    "high": "0",
+    "max": "0",
+    "oom": "0",
+    "oom_kill": "0",
+    "oom_group_kill": "0",
+    "sock_throttled": "0"
+   }
+  },
+  "psi": {
+   "some_avg60_max": 0.19,
+   "full_avg60_max": 0.19,
+   "some_total_s": 2.1,
+   "full_total_s": 2.1
+  },
+  "vda_read_bytes_delta": 36587470848,
+  "oom_kills": 0,
+  "compare_exp_c03_classic_d3v2_rows_per_min": 82
+ },
+ "phase3": {
+  "status": "done (stopped 300 s after gate line, replay remaining)",
+  "rebuild": {
+   "change": "appended `// EXP-C04 phase 3: Rust-only no-op rebuild marker` to crates/turbo-lean/src/main.rs",
+   "exit": 0,
+   "wall_s": 55,
+   "bin_sha256_before": "9d928c75a092d3ca0707899908d328d99e5f6f0b58d1c84a65fe5928914359eb",
+   "bin_sha256_after": "9edcfa5aff6b7f62972d4af2e81639167acb807c7c8441162097698f36fee877",
+   "version_after": "turbo-lean 0.1.0 (9e57f686-dirty)"
+  },
+  "daemon_restart": "phase-2 daemon cgroup killed before rebuild; new daemon spawned by the re-attach",
+  "gate_line": "[turbo-lean] pool gate `066f038bb51086a19e8b983a9a9482b12e6490548dda98b7f37c937b8bceaa2b`: 15111 module(s), 0 policy-audited; reused 0 (memo) + 3968 (store authority) + 0 replay row(s) of policy-audited modules; replaying 11143, auditing 0",
+  "H_C4a": {
+   "result": "PASS",
+   "reused_store_authority_rows": 3968,
+   "rows_in_store_before": 3968,
+   "replaying": 11143
+  },
+  "gate_line_at_s": 152,
+  "gate_line_at_s_cold_phase2": 147,
+  "gate_line_at_s_exp_c03": 180,
+  "gate_parts": {
+   "source_package_hygiene_s": 15.5,
+   "source_package_hygiene_s_cold_phase2": 7.3,
+   "pool_attach_timing_line": "not emitted: it is printed only after the gate (audit_cow_pool_closure_oleans) returns, and the run was stopped 300 s after the gate line with replay remaining"
+  },
+  "H_C4b": {
+   "result": "NO HITS across the Rust-only rebuild (by construction)",
+   "file_digest_index_rows_before": 95582,
+   "build_epoch_before": "db49da71393f282be4fe2c903815ac849b54e0d2e259a36803596b54a16a395e",
+   "file_digest_index_rows_after": 95582,
+   "build_epoch_after": "6740ca40b4f5acf003b0d267a1f74798e2526f19cf35e9c36d228200df4aeb8c",
+   "rows_rewritten_this_run": 95582,
+   "rewritten_at_s_after_start": 35,
+   "cause": "row_mac binds TURBO_LEAN_BUILD_EPOCH (db.rs compute_file_digest_index_mac), and build.rs:823-856 hashes every file under crates/turbo-lean/src (plus Cargo.toml, build.rs, lean/TurboLean) into the epoch, so any Rust edit makes every row a MAC miss",
+   "vda_read_bytes_first_60s": 19415670784,
+   "vda_read_gib_total_run": 18.48
+  },
+  "spine": {
+   "roots": 173,
+   "olean_mib": 1453,
+   "estimate_mib": 2691,
+   "ready_s": 1.2,
+   "routed_slices": 14,
+   "total_slices": 354,
+   "peak_live_forks": 14,
+   "max_live_forks": 14,
+   "did_not_pass": 10,
+   "did_not_pass_reasons": [
+    "uncaught exception: [TurboLean.ReplayValidator] `Subgroup.semidirectGraphAction_symm_apply_val` in `TauCeti.GroupTheory.SemidirectProduct.Graph` refers to `MonoidHom.mk.congr_simp`, which is outside the import closure of `TauCeti.GroupTheory.SemidirectProduct.Graph`",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.LinearAlgebra.FreeModule.SmithSubquotient` declares `Matrix.toLinearEquiv.congr_simp`, which a spine module outside the import closure of `TauCeti.LinearAlgebra.FreeModule.SmithSubquotient` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `MvQPF.Fix.ind_aux` in `Mathlib.Data.QPF.Multivariate.Constructions.Fix` refers to `TypeVec.appendFun.eq_1`, which is outside the import closure of `Mathlib.Data.QPF.Multivariate.Constructions.Fix`",
+    "uncaught exception: [TurboLean.ReplayValidator] `Mathlib.RingTheory.MvPolynomial.Symmetric.FundamentalTheorem` declares `AlgEquiv.ofBijective.congr_simp`, which a spine module outside the import closure of `Mathlib.RingTheory.MvPolynomial.Symmetric.FundamentalTheorem` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `TauCeti.RepresentationTheory.Continuous.TopRep.KernelCokernel` declares `ContinuousLinearMap.codRestrict.congr_simp`, which a spine module outside the import closure of `TauCeti.RepresentationTheory.Continuous.TopRep.KernelCokernel` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `Language.map_id` in `Mathlib.Computability.Language` refers to `MonoidHom.mk.congr_simp`, which is outside the import closure of `Mathlib.Computability.Language`",
+    "uncaught exception: [TurboLean.ReplayValidator] `Mathlib.Probability.Distributions.Gaussian.Real` declares `Homeomorph.mk.congr_simp`, which a spine module outside the import closure of `Mathlib.Probability.Distributions.Gaussian.Real` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `Mathlib.Algebra.Homology.Factorizations.CM5b` declares `CochainComplex.mappingCone.congr_simp`, which a spine module outside the import closure of `Mathlib.Algebra.Homology.Factorizations.CM5b` also declares",
+    "uncaught exception: [TurboLean.ReplayValidator] `Mathlib.Geometry.Group.Growth.QuotientInter` declares `Function.invFunOn.congr_simp`, which a spine module outside the import closure of `Mathlib.Geometry.Group.Growth.QuotientInter` also declares",
+    "INTERNAL PANIC: out of memory"
+   ],
+   "spine_server_rss_max_gib": 2.81
+  },
+  "replay_plan": {
+   "slices": 354,
+   "modules": 11143,
+   "budget_mib": 17327,
+   "children_admitted_within_mib": 12995,
+   "heaviest_estimates_mib": [
+    2264,
+    2051,
+    2049
+   ]
+  },
+  "rows": {
+   "at_gate": 3968,
+   "at_stop": 5481,
+   "post_gate_window_s": 300,
+   "rows_per_min_post_gate": 302.6
+  },
+  "cgroup": {
+   "memory_peak_bytes": 20582821888,
+   "anon_gib_max": 9.83,
+   "file_gib_max": 17.74,
+   "oom_kill": 0
+  },
+  "psi": {
+   "some_avg60_max": 0.0,
+   "full_avg60_max": 0.0
+  },
+  "classic_children": {
+   "max": 4,
+   "mean": 2.23
+  }
+ },
+ "phase4": {
+  "status": "done (stopped at 900 s cap)",
+  "store": "$W/home_c",
+  "env": {
+   "TURBO_LEAN_REPLAY_SPINE": "unset",
+   "TURBO_LEAN_MAX_MEMORY_MB": "unset"
+  },
+  "binary": "phase-3 rebuilt binary (9e57f686 + appended comment in main.rs), sha256 9edcfa5a...",
+  "daemon_log_lines": [
+   "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+   "[turbo-lean] pool gate `066f038bb51086a19e8b983a9a9482b12e6490548dda98b7f37c937b8bceaa2b`: source/package hygiene over 15111 module(s) 11.6s",
+   "[turbo-lean] pool gate `066f038bb51086a19e8b983a9a9482b12e6490548dda98b7f37c937b8bceaa2b`: 15111 module(s), 0 policy-audited; reused 0 (memo) + 0 (store authority) + 0 replay row(s) of policy-audited modules; replaying 15111, auditing 0",
+   "[turbo-lean] kernel replay plan: 473 slice(s) of 15111 module(s), budget 17327 MiB (children admitted within 8663 MiB), heaviest estimates [3362, 2940, 2934] MiB"
+  ],
+  "gate_line_at_s": 192,
+  "replay_plan": {
+   "slices": 473,
+   "modules": 15111,
+   "budget_mib": 17327,
+   "children_admitted_within_mib": 8663,
+   "heaviest_estimates_mib": [
+    3362,
+    2940,
+    2934
+   ]
+  },
+  "rows_at_cap": 2176,
+  "rows_per_min_since_start": 144.1,
+  "rows_per_min_post_gate": 183.6,
+  "rows_timeline_per_min": [
+   [
+    0.0,
+    0
+   ],
+   [
+    1.0,
+    0
+   ],
+   [
+    2.0,
+    0
+   ],
+   [
+    3.0,
+    0
+   ],
+   [
+    4.0,
+    32
+   ],
+   [
+    5.0,
+    128
+   ],
+   [
+    6.0,
+    352
+   ],
+   [
+    7.0,
+    544
+   ],
+   [
+    8.0,
+    768
+   ],
+   [
+    9.1,
+    928
+   ],
+   [
+    10.1,
+    1088
+   ],
+   [
+    11.1,
+    1280
+   ],
+   [
+    12.1,
+    1536
+   ],
+   [
+    13.1,
+    1664
+   ],
+   [
+    14.1,
+    1888
+   ],
+   [
+    15.1,
+    2176
+   ]
+  ],
+  "classic_children": {
+   "max": 4,
+   "mean": 2.23,
+   "rss_sum_max_gib": 18.3
+  },
+  "psi": {
+   "some_avg60_max": 0.1,
+   "full_avg60_max": 0.1,
+   "some_total_s": 0.8
+  },
+  "cgroup": {
+   "memory_peak_bytes": 20467523584,
+   "anon_gib_max": 11.23,
+   "file_gib_max": 13.78,
+   "oom_kill": 0
+  },
+  "vda_read_gib": 30.1,
+  "comparison_same_window_15min": {
+   "spine_phase2_rows_at_15.1_min": 2240,
+   "classic_phase4_rows_at_15.1_min": 2176,
+   "spine_phase2_rows_per_min_post_gate_first_15min": 177.1,
+   "classic_rows_per_min_post_gate": 183.6,
+   "exp_c03_classic_d3v2_rows_per_min": 82
+  }
+ },
+ "phase5": {
+  "status": "skipped",
+  "reason": "Phase 2 pool.attach did not complete (isError after 1757.7 s: TauCeti.Analysis.Contour.Cycle.Winding kernel re-check std::bad_alloc under 17327 MiB per-worker cap); brief runs Phase 5 only if Phase 2 attach completed"
+ },
+ "deliverables": {
+  "results_json": "$W/results.json",
+  "logs_tar_gz": "$W/logs.tar.gz",
+  "logs_tar_gz_bytes": 511575
+ },
+ "summary": {
+  "finished_at_utc": "2026-12-18T08:53Z",
+  "finished_at_T0_plus_min": 64,
+  "phase0": "ok",
+  "phase1": "PASS unit 67/67, p5 15/15",
+  "phase2": "attach FAILED at 1757.7 s (std::bad_alloc in TauCeti.Analysis.Contour.Cycle.Winding re-check under 17327 MiB per-worker RLIMIT_DATA); 3968 rows; spine routed 8/473 slices, all 8 refused by ReplayValidator (congr_simp duplicates)",
+  "phase3": "H-C4a PASS (3968 store-authority rows reused across Rust-only rebuild); H-C4b NO HITS (build epoch hashes all crates/turbo-lean/src, 95582 digest rows invalidated and rewritten, 18.1 GiB re-read); gate line 152 s",
+  "phase4": "classic 2176 rows in 15 min (183.6/min post-gate) vs spine 2240 at same time (177/min) -> no spine speedup",
+  "phase5": "skipped (phase 2 attach did not complete)",
+  "oom_kills_cgroup": 0,
+  "processes_left": "none (all turbo-lean / turbo_zygote killed; VM not destroyed)",
+  "note_tl_worktree": "tl checkout left dirty by phase-3 comment line in crates/turbo-lean/src/main.rs; phase 4 ran on that rebuilt binary"
+ }
+}
