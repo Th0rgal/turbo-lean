@@ -2615,12 +2615,15 @@ relaxedAutoImplicit = true
             assert_eq!(got.libs, want.libs, "root={root}");
             assert_eq!(got.exes, want.exes, "root={root}");
             assert_eq!(got.default_targets, want.default_targets, "root={root}");
+            // Target names keep Lake's canonical spelling: a segment that needs escaping
+            // (these hyphenated ones) stays `«...»`-wrapped, as
+            // `exe_lake_build_spec_keeps_the_canonical_exe_name` pins.
             let exe = |n: &str| got.exes.iter().find(|e| e.name == n).unwrap();
-            assert_eq!(exe("demo-test").root, "TestMain");
-            assert!(!exe("demo-test").is_default_target);
-            assert_eq!(exe("demo-main").root, "Main");
-            assert!(exe("demo-main").is_default_target);
-            assert_eq!(exe("demo-tool").root, "Tool");
+            assert_eq!(exe("«demo-test»").root, "TestMain");
+            assert!(!exe("«demo-test»").is_default_target);
+            assert_eq!(exe("«demo-main»").root, "Main");
+            assert!(exe("«demo-main»").is_default_target);
+            assert_eq!(exe("«demo-tool»").root, "Tool");
             let lib = |n: &str| got.libs.iter().find(|l| l.name == n).unwrap();
             assert_eq!(lib("Fixtures").src_dir, Some(PathBuf::from("fixtures")));
             assert_eq!(lib("Strings").src_dir, Some(PathBuf::from("where")));
