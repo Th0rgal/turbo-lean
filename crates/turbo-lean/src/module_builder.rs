@@ -22425,30 +22425,41 @@ end Fixture
             Ok((off, prefetch_import_closure(&fx.app, top, 4)))
         })?;
         assert_eq!((off, then.modules), (ImportPrefetchReport::default(), 2), "--jobs 1 visits nothing");
-        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
-            eprintln!("skipping the --jobs 4 half: one CPU caps the prefetch at one worker");
-        } else {
-            // Another test's prefetch may hold the process budget for a moment, and then this one
-            // does not run, so it may need a few tries.
-            let timer = crate::phase_timing::PhaseTimer::new();
-            let mut ran = None;
-            for _ in 0..20 {
-                let (on, then) = in_one_window(|| {
-                    let _timer = crate::phase_timing::activate_phase_timer(&timer);
-                    let on = prefetch_import_closure_for_refresh(&fx.app, top, Some(4));
-                    Ok((on, prefetch_import_closure(&fx.app, top, 4)))
-                })?;
-                if on.workers > 0 {
-                    ran = Some((on, then));
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            let (on, then) = ran.ok_or_else(|| anyhow::anyhow!("--jobs 4 never ran: the prefetch worker budget stayed busy"))?;
-            assert_eq!((on.modules, then), (2, ImportPrefetchReport::default()), "{on:?}");
-            assert!(timer.finish().phases_ms.contains_key("import_prefetch"));
-        }
+        // The `--jobs 4` half asserts a prefetch whose workers really ran, so it runs alone in a
+        // child process (as `import_prefetch_stores_what_the_walks_store` does): in this process
+        // another test's prefetch can hold the process-wide worker budget, and a retry loop
+        // against that is flaky on a busy host.
+        run_prefetch_test_in_child("import_prefetch_follows_jobs_4", &dir, &[])?;
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The `--jobs 4` refresh prefetch runs its workers, the next same-window prefetch call has
+    /// nothing left to visit, and the running prefetch is the `import_prefetch` timing phase.
+    /// Runs alone in a child (see [`run_prefetch_test_in_child`]), driven by
+    /// [`import_prefetch_visits_each_module_once_per_window_and_follows_jobs`]: the worker budget
+    /// is process-wide, and a sibling test's prefetch holding it would starve this one.
+    #[test]
+    fn import_prefetch_follows_jobs_4() -> Result<()> {
+        let Some(dir) = prefetch_child_dir() else {
+            return Ok(());
+        };
+        if std::thread::available_parallelism().map_or(1, |n| n.get()) < 2 {
+            eprintln!("skipping: one CPU caps the prefetch at one worker");
+            println!("{PREFETCH_CHILD_PASSED}");
+            return Ok(());
+        }
+        let fx = prefetch_fixture_at(&dir)?;
+        let timer = crate::phase_timing::PhaseTimer::new();
+        let (on, then) = in_one_window(|| {
+            let _timer = crate::phase_timing::activate_phase_timer(&timer);
+            let on = prefetch_import_closure_for_refresh(&fx.app, &fx.targets, Some(4));
+            Ok((on, prefetch_import_closure(&fx.app, &fx.targets, 4)))
+        })?;
+        anyhow::ensure!(on.workers > 0, "the child's prefetch owns the worker budget: {on:?}");
+        assert_eq!((on.modules, then), (2, ImportPrefetchReport::default()), "{on:?}");
+        assert!(timer.finish().phases_ms.contains_key("import_prefetch"));
+        println!("{PREFETCH_CHILD_PASSED}");
         Ok(())
     }
 
