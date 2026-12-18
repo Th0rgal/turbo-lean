@@ -37,21 +37,25 @@ pub use self::dep_cone::*;
 mod prefetch;
 pub(crate) use self::prefetch::*;
 
-/// The write-side trust-domain rule, both directions: a kernel-audited build must not write the
-/// `local_unaudited` CAS domain, and a fast-local (unaudited) build may write ONLY
-/// `local_unaudited`. A caller that accepts a wider CLI value downgrades it explicitly first
-/// (the `turbo-lean build` CLI maps `trusted` to `local_unaudited` when `--audit` is off) and
-/// passes the effective domain here.
-pub(crate) fn resolve_build_trust_domain(domain: &str, audit: bool) -> Result<()> {
-    anyhow::ensure!(
-        !audit || domain != "local_unaudited",
-        "kernel audit cannot use the `local_unaudited` trust domain"
-    );
-    anyhow::ensure!(
-        audit || domain == "local_unaudited",
-        "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{domain}`)"
-    );
-    Ok(())
+/// Resolve the requested trust domain into the one the build writes, holding the rule in both
+/// directions: a kernel-audited build must not write the `local_unaudited` CAS domain (the
+/// domain passes through unchanged), and a fast-local (unaudited) build writes ONLY
+/// `local_unaudited` -- `trusted` downgrades to it here, explicitly (nothing built without
+/// kernel replay may land under `trusted`), and any other domain is refused.
+pub(crate) fn resolve_build_trust_domain(domain: &str, audit: bool) -> Result<String> {
+    if audit {
+        anyhow::ensure!(
+            domain != "local_unaudited",
+            "kernel audit cannot use the `local_unaudited` trust domain"
+        );
+        return Ok(domain.to_string());
+    }
+    match domain {
+        "trusted" | "local_unaudited" => Ok("local_unaudited".to_string()),
+        _ => anyhow::bail!(
+            "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{domain}`)"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -81,12 +85,14 @@ mod tests {
 
     #[test]
     fn resolve_build_trust_domain_checks_both_directions() {
-        assert!(resolve_build_trust_domain("trusted", true).is_ok());
-        assert!(resolve_build_trust_domain("untrusted:ci", true).is_ok());
-        assert!(resolve_build_trust_domain("local_unaudited", false).is_ok());
+        assert_eq!(resolve_build_trust_domain("trusted", true).unwrap(), "trusted");
+        assert_eq!(resolve_build_trust_domain("untrusted:ci", true).unwrap(), "untrusted:ci");
+        assert_eq!(resolve_build_trust_domain("local_unaudited", false).unwrap(), "local_unaudited");
+        // The explicit fast-local downgrade lives inside the resolver.
+        assert_eq!(resolve_build_trust_domain("trusted", false).unwrap(), "local_unaudited");
         let audit_lu = resolve_build_trust_domain("local_unaudited", true).unwrap_err().to_string();
         assert!(audit_lu.contains("kernel audit cannot use"), "{audit_lu}");
-        for no_audit in ["trusted", "untrusted:ci", "custom"] {
+        for no_audit in ["untrusted:ci", "custom"] {
             let err = resolve_build_trust_domain(no_audit, false).unwrap_err().to_string();
             assert!(err.contains("must only use `local_unaudited`"), "{no_audit}: {err}");
         }

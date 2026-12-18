@@ -5917,7 +5917,8 @@ fn build_project_modules_native_inner(
     kernel_audit: bool,
 ) -> Result<NativeBuildReport> {
     let kernel_audit = kernel_audit || is_untrusted;
-    resolve_build_trust_domain(trust_domain, kernel_audit)?;
+    let resolved_trust_domain = resolve_build_trust_domain(trust_domain, kernel_audit)?;
+    let trust_domain = resolved_trust_domain.as_str();
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     // Clear dependency setup-info memo at the start of each native build so long-lived
     // daemon/MCP processes never reuse stale setup metadata across dep updates or cone installs.
