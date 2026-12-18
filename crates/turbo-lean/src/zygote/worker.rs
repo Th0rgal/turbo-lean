@@ -5946,7 +5946,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "ddb34d22f69bfa625e5c56d94ef9df8012be2a76ab58c8af7119d75d618d0ff5";
+        "8f0c5a9fc90890230894dbf8fbd1add69d4e795fbb65271d202692074f62d9c2";
 
     /// Blank only the test module declaration or body. Keep every byte offset
     /// and line number so subsequent writers are checked against the original spans.

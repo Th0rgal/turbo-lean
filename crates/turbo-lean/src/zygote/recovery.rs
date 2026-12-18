@@ -184,6 +184,8 @@ pub(crate) struct Ladder {
     modules: Vec<String>,
     rung: Rung,
     units: std::collections::VecDeque<Vec<String>>,
+    /// Modules whose unit passed, in slice order: `Commit` requires exactly `modules`.
+    passed: Vec<String>,
     terminal: Option<Step>,
     pub runs: usize,
 }
@@ -191,7 +193,7 @@ pub(crate) struct Ladder {
 impl Ladder {
     pub fn new(modules: Vec<String>) -> Self {
         let units = std::collections::VecDeque::from([modules.clone()]);
-        Self { modules, rung: Rung::Parallel, units, terminal: None, runs: 0 }
+        Self { modules, rung: Rung::Parallel, units, passed: Vec::new(), terminal: None, runs: 0 }
     }
 
     pub fn rung(&self) -> Rung {
@@ -202,9 +204,23 @@ impl Ladder {
         if let Some(t) = &self.terminal {
             return t.clone();
         }
+        // Bounded (Director model patch on `4ec8a96`): keep one run for every module not yet
+        // passed. Once the budget is down to that, a multi-module part runs as singletons, so
+        // capacity splits cannot spend the retries on ever more subgroups.
+        if self.rung == Rung::SoloParts
+            && self.runs >= 4 + self.passed.len()
+            && self.units.front().is_some_and(|u| u.len() > 1)
+        {
+            for m in self.units.pop_front().unwrap_or_default().into_iter().rev() {
+                self.units.push_front(vec![m]);
+            }
+        }
         match self.units.front() {
+            Some(_) if self.runs >= 4 + self.modules.len() => Step::Fail("kernel replay slice attempt limit reached".into()),
             Some(u) => Step::Run { unit: u.clone(), solo: self.rung != Rung::Parallel },
-            None => Step::Commit,
+            // Commit only on exact, ordered coverage of the slice.
+            None if self.passed == self.modules => Step::Commit,
+            None => Step::Fail("kernel replay slice coverage incomplete".into()),
         }
     }
 
@@ -219,6 +235,9 @@ impl Ladder {
     pub fn split_front_for_capacity(&mut self) -> bool {
         match self.units.pop_front() {
             Some(u) if u.len() > 1 => {
+                // Capacity forced this slice into serial parts: a part that then fails for
+                // resources must keep its pending siblings (Director model patch on `4ec8a96`).
+                self.rung = Rung::SoloParts;
                 let mid = u.len() / 2;
                 self.units.push_front(u[mid..].to_vec());
                 self.units.push_front(u[..mid].to_vec());
@@ -233,7 +252,7 @@ impl Ladder {
     }
 
     pub fn on_success(&mut self) {
-        self.units.pop_front();
+        self.passed.extend(self.units.pop_front().unwrap_or_default());
     }
 
     pub fn on_failure(&mut self, class: FailureClass, detail: &str) {
@@ -362,5 +381,85 @@ mod tests {
         assert_eq!(ChildEnd::of(&std::process::ExitStatus::from_raw(9)), Signaled(9));
         assert_eq!(ChildEnd::of(&std::process::ExitStatus::from_raw(3 << 8)), Exited(3));
         assert_eq!(ChildEnd::of(&std::process::ExitStatus::from_raw(0)), Exited(0));
+    }
+
+    /// Director model patch on `4ec8a96`: after a capacity split and a failing part, the pending
+    /// siblings stay queued, and `Commit` needs every module in order.
+    #[test]
+    fn director_capacity_split_preserves_pending_siblings() {
+        let modules = ["A", "B", "C", "D"].map(str::to_string).to_vec();
+        let mut l = Ladder::new(modules.clone());
+        l.started();
+        l.on_failure(FailureClass::Resource, "parallel");
+        assert!(l.split_front_for_capacity());
+        l.started();
+        l.on_failure(FailureClass::Resource, "solo AB");
+        let mut passed = Vec::new();
+        while let Step::Run { unit, solo } = l.next() {
+            assert!(solo);
+            l.started();
+            passed.extend(unit);
+            l.on_success();
+        }
+        assert_eq!(l.next(), Step::Commit);
+        assert_eq!(passed, modules);
+    }
+
+    /// Director model patch on `4ec8a96`: under every capacity (1 ≤ fits < n ≤ 32) the ladder
+    /// covers every module in order within n + 4 runs, and a last singleton failing alone is
+    /// infeasible after exactly one run per module.
+    #[test]
+    fn director_split_resource_bounds() {
+        for n in 2..=32 {
+            for fits in 1..n {
+                let modules: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+                let mut l = Ladder::new(modules.clone());
+                let mut passed = Vec::new();
+                while let Step::Run { unit, solo } = l.next() {
+                    if unit.len() > fits {
+                        assert!(l.split_front_for_capacity());
+                        continue;
+                    }
+                    assert!(solo);
+                    l.started();
+                    if unit.len() > 1 {
+                        l.on_failure(FailureClass::Resource, "part");
+                    } else {
+                        passed.extend(unit);
+                        l.on_success();
+                    }
+                }
+                assert_eq!(l.next(), Step::Commit);
+                assert_eq!(passed, modules);
+                assert!(l.runs <= n + 4);
+            }
+        }
+        let mut l = Ladder::new((0..8).map(|i| i.to_string()).collect());
+        while let Step::Run { unit, solo } = l.next() {
+            if unit.len() > 1 {
+                assert!(l.split_front_for_capacity());
+                continue;
+            }
+            assert!(solo);
+            l.started();
+            if unit[0] == "7" {
+                l.on_failure(FailureClass::Resource, "last");
+            } else {
+                l.on_success();
+            }
+        }
+        assert_eq!(l.next(), Step::Infeasible("7".into()));
+        assert_eq!(l.runs, 8);
+    }
+
+    /// Director model patch on `4ec8a96`: a lost unit can never commit.
+    #[test]
+    fn director_commit_requires_all_modules() {
+        let mut l = Ladder::new(vec!["A".into(), "B".into()]);
+        assert!(l.split_front_for_capacity());
+        l.units.pop_back();
+        l.started();
+        l.on_success();
+        assert!(matches!(l.next(), Step::Fail(_)));
     }
 }

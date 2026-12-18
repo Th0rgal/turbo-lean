@@ -205,11 +205,19 @@ pub(crate) const COUNT_ONLY_HEAVY_MB: u64 = 4_096;
 /// - **Otherwise** (operator budget alone, `MemAvailable`): nothing realized is in the base. Every
 ///   child is charged at least max(prediction, observed), plus the known resident and reserved
 ///   memory, plus the newcomer.
-/// - **Nothing running:** admitted (alone, bounded by the cgroup and the stall stop).
+/// - **Nothing running:** the start alone, with outside memory (reserved; resident unless the
+///   capacity counts it) charged against idle headroom ([`start_alone`]).
 /// - **Unknown capacity:** admitted unless heavy and something else runs.
 pub(crate) fn admit(cap: &Capacity, running: &[Running], outside: Outside, predicted_mb: u64) -> bool {
     if running.is_empty() {
-        return start_alone(cap, predicted_mb) == StartAlone::Start;
+        // Outside memory of ours (reserved, and resident unless the capacity already counts
+        // it) is charged against idle headroom too (Director model patch on `4ec8a96`).
+        let extra = if cap.includes_children {
+            outside.reserved_mb
+        } else {
+            outside.reserved_mb.saturating_add(outside.resident_mb)
+        };
+        return start_alone(cap, predicted_mb.saturating_add(extra)) == StartAlone::Start;
     }
     if cap.source == CapacitySource::Unknown {
         return predicted_mb < COUNT_ONLY_HEAVY_MB && running.iter().all(|r| r.predicted_mb < COUNT_ONLY_HEAVY_MB);
@@ -574,6 +582,9 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                     Gate::Go => {}
                     Gate::Wait => break,
                     Gate::Split => {
+                        // The split slice now runs its parts serially, alone.
+                        queue.pop_front();
+                        solo_queue.push_back(slice);
                         events.push((t, Event::Split { slice }));
                         continue;
                     }
@@ -1166,5 +1177,15 @@ mod tests {
         let r = simulate(&stage1_tail(), &cfg);
         assert_eq!(r.outcome, Err("horizon".into()));
         assert!(kinds(&r, |e| matches!(e, Event::Kill { .. })).is_empty());
+    }
+
+    /// Director model patch on `4ec8a96`: a first start with nothing running charges outside
+    /// memory (resident and reserved) against an operator-only limit.
+    #[test]
+    fn director_first_start_charges_outside() {
+        let cap = effective_capacity(None, Some(1000), None);
+        for (resident_mb, reserved_mb) in [(300, 0), (0, 300), (100, 101), (100, 100)] {
+            assert_eq!(admit(&cap, &[], Outside { resident_mb, reserved_mb }, 800), resident_mb + reserved_mb <= 200);
+        }
     }
 }

@@ -647,6 +647,18 @@ That is at most 2 + 2 + n child runs per slice. **Authority is atomic per slice*
 - **Spine.** A resumed slice no longer goes back to the spine.
 - **Typed batch-only incompatibility** (`slice_incompatible`) is isolation, not a retry: each member alone, and any member's failure is its verdict.
 
+**Ladder repairs (Director HOLD on `f300836`/`4ec8a96`; Director model patch `c05-4ec8-model.patch`, ported into the production `Ladder`):**
+- **Pending siblings are kept.** A capacity split moves the slice to serial parts (`SoloParts`). Before, after the split ABCD → AB | CD, a resource failure of AB replaced the queue with A, B, and the ladder committed without C and D.
+- **Exact coverage.** `Commit` requires the modules that passed to equal the slice's modules, in order. Otherwise the step is `Fail("… coverage incomplete")`.
+- **Bounded runs.** At most n + 4 runs per slice. Once only one run per unfinished module is left, multi-module parts run as singletons. Before, 8 modules with room for 1 took 16 attempts against a maximum of 12. Typed-isolation member runs count against the same budget in the executor.
+- **Outside memory at the first start.** The model's idle `admit` charges outside memory: reserved, and resident unless the capacity already counts it. Before, 800 MiB plus 300 MiB resident was admitted under an operator-only limit of 1000 MiB. The simulator's split now moves the slice to the solo queue.
+- **Executor.** A ladder limit (attempt budget, coverage) stops the run with a message naming the slice and the run count. A child's own verdict keeps its own report.
+- **Tests:**
+  - `director_capacity_split_preserves_pending_siblings`;
+  - `director_split_resource_bounds`: every 2 ≤ n ≤ 32 and every capacity 1 ≤ fits < n give ordered coverage within n + 4 runs, and a last singleton is infeasible after exactly 8 runs for 8 modules;
+  - `director_commit_requires_all_modules`;
+  - `director_first_start_charges_outside`.
+
 Tests on the real executor, through the argv spy (`test_kernel_replay_closure_argv_and_per_module_retry_ladder_end_to_end`):
 - an allocation failure climbs closure → closure alone → `Rc.Base`, `Rc.Good` alone, then commits with the ledger cleared;
 - every child failing an allocation stops after closure → closure alone → `Rc.Base`: infeasible, `Rc.Base` named, ledger kept, no further child;

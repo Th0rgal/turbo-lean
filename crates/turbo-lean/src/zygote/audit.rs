@@ -2840,7 +2840,19 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     }
                     return Ok(());
                 }
-                super::recovery::Step::Fail(_) => anyhow::bail!("{last_detail}"),
+                // A child's verdict keeps its own report; a ladder limit (attempt budget,
+                // incomplete coverage) names itself and the slice.
+                super::recovery::Step::Fail(reason) => {
+                    if !last_detail.is_empty() && reason.ends_with(&last_detail) {
+                        anyhow::bail!("{last_detail}");
+                    }
+                    anyhow::bail!(
+                        "[TurboLean.KernelReplay] {reason}: slice of {} module(s) from `{}` after {} child run(s); stopping, nothing recorded for the slice",
+                        slice.len(),
+                        slice[0],
+                        ladder.runs
+                    );
+                }
                 super::recovery::Step::Infeasible(m) => anyhow::bail!(
                     "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: `{m}` failed for resources replaying alone (retry ladder of a slice of {} module(s), {} child run(s)); stopping, nothing recorded for the slice:\n{last_detail}",
                     slice.len(),
@@ -2869,6 +2881,8 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                                 unit.len()
                             );
                             for m in &unit {
+                                // Isolation runs count against the slice's attempt budget too.
+                                ladder.started();
                                 if let UnitEnd::Failed { detail, .. } = run_unit(std::slice::from_ref(m), slot)? {
                                     anyhow::bail!("{detail}");
                                 }
