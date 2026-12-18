@@ -202,6 +202,8 @@ The test now works by position:
 
 Against the real guard, the Director's probes, re-run with a temporary scanner-only file (`new_writer`, `import_bundle` in another file, a space before `(`, a newline before `(`), all fail now. A comment-only control passes.
 
+**Reconciled with Director `753b48c`** (`exp/multi-agent/director-writer-guard-f8df332e`, based on `f8df332`). That commit was not cherry-picked: its base still had the name-based test this branch had replaced, so it would conflict and duplicate. Instead, its stronger element is merged into the position guard: **function references** count as uses, so a path or receiver use without a call (`let write = Store::install_authority_rows;`, a method value passed on) must also lie in a hashed span. Its controls were added to `authority_row_writer_guard_mutations`: a block-comment gap before `(`, and `impl A` / `impl B` namesake methods under a qualified header. Against the real guard, scanner-only probes fail for `new_writer`, a namesake with a space, a function reference and a comment gap; a comment-only control passes.
+
 **At the #896 integration**, `AUTHORITY_ROW_CALLS` grows by:
 - the grouped sinks, `install_authority_rows_inner` and `install_verified_group_rows`;
 - explicitly, the selection and dispatch calls that an inner-sink check cannot see: `snapshot_authority_preparer` (`publish.rs:9024`) and `publish_verified_group` (`publish.rs:7079`).

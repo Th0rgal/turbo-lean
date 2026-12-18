@@ -5965,9 +5965,13 @@ mod worker_embed_tests {
         String::from_utf8(out).expect("only ASCII bytes are written")
     }
 
-    /// Byte offsets of calls of `name` in masked code: `name`, then optional whitespace (newlines
-    /// included), an optional turbofish `::<…>`, optional whitespace, then `(`. Not a definition
-    /// (`fn name`), not part of a longer identifier.
+    /// Byte offsets of uses of `name` in masked code. A use is either of:
+    /// - a call: `name`, then optional whitespace (newlines included), an optional turbofish
+    ///   `::<…>`, optional whitespace, then `(`;
+    /// - a reference: `name` reached through a path or a receiver (`Store::name`, `x.name`), even
+    ///   without a call, such as a function value passed on or stored (from Director `753b48c`).
+    ///
+    /// Not a definition (`fn name`), not part of a longer identifier.
     fn call_sites(masked: &str, name: &str) -> Vec<usize> {
         let b = masked.as_bytes();
         let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -5991,6 +5995,10 @@ mod worker_embed_tests {
                 let mut j = i + name.len();
                 if b.get(j).is_some_and(|&c| ident(c)) {
                     return false;
+                }
+                // A path or receiver reference counts whether or not it is called.
+                if before.ends_with("::") || before.ends_with('.') {
+                    return true;
                 }
                 j = skip_ws(j);
                 if masked[j..].starts_with("::") {
@@ -6101,6 +6109,20 @@ mod worker_embed_tests {
         // Not calls: comments, strings, char-adjacent text, a definition, a longer identifier.
         let not_calls = "fn quiet() {\n    // store.install_authority_rows(&[], &[])\n    /* install_authority_rows( */\n    let _ = \"install_authority_rows(\";\n    let _ = r#\"install_authority_rows(\"#;\n    install_authority_rows_count(1);\n}\nfn install_authority_rows(rows: &[R]) {}\n";
         assert!(check(vec![f("a.rs", hashed_a), f("z.rs", not_calls)]).is_empty());
+        // Function references (no call), from Director `753b48c`: a path value, a method value
+        // passed on, and a block comment between the name and `(`.
+        for use_ in [
+            "let write = Store::install_authority_rows;",
+            "rows.chunks(9).try_for_each(|c| apply(c, Store::install_authority_rows))?;",
+            "s.install_authority_rows /* gap */ (&[], &[])?;",
+        ] {
+            let text = format!("fn helper(s: &S) {{\n    {use_}\n}}\n");
+            assert_eq!(check(vec![f("a.rs", hashed_a), f("z.rs", &text)]), ["z.rs:2 install_authority_rows"], "{use_:?}");
+        }
+        // Namesake methods in two impls: a qualified header covers only its own impl's method.
+        let two = "impl A {\n    fn import_bundle(s: &S) { s.install_authority_rows(&[], &[]); }\n}\nimpl B {\n    fn import_bundle(s: &S) { s.install_authority_rows(&[], &[]); }\n}\n";
+        let only_a: &[(&str, &str, &[&str])] = &[("p.rs", two, &["impl A / fn import_bundle"])];
+        assert_eq!(unhashed_row_calls(only_a, &[f("p.rs", two)], AUTHORITY_ROW_CALLS), ["p.rs:5 install_authority_rows"]);
         // Hashed `impl` blocks and qualified headers.
         let imp = "impl Store {\n    fn w1(&self) { self.install_authority_rows(&[], &[]); }\n    fn w2(&self) { self.install_authority_rows(&[], &[]); }\n}\n";
         let whole: &[(&str, &str, &[&str])] = &[("s.rs", imp, &["impl Store"])];
