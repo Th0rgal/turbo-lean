@@ -4939,6 +4939,7 @@ pub fn run_ci_verify_command(
             }
         }
     }
+    update_both(format!(":host_effects_audits:{}\n", crate::splitter::audited_pinned_modules_policy()).as_bytes());
     let active_excludes = crate::splitter::active_exclude_patterns();
     if !active_excludes.is_empty() {
         let s = format!(":exclude:{}\n", active_excludes.join(","));

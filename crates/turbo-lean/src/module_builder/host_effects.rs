@@ -401,6 +401,10 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if clean_pinned && crate::splitter::host_effects_trusted(module_name) {
         return false;
     }
+    // H-B11a' Mechanism B: a reviewed module at exactly its reviewed source digest.
+    if clean_pinned && !cfg.is_untrusted && crate::splitter::audited_pinned_module(module_name, &analysis.blake3).is_some() {
+        return false;
+    }
     let reads_host = if clean_pinned {
         analysis.pinned_reads_host_state
     } else {
@@ -523,6 +527,10 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     // elaborators that emit messages). The pin fixes its source; the trust list is part of the
     // kernel policy digest, so verdicts reached under it are never reused without it.
     if clean_pinned && crate::splitter::host_effects_trusted(module_name) {
+        return false;
+    }
+    // H-B11a' Mechanism B: the same reviewed-digest rule as the cached path.
+    if clean_pinned && !cfg.is_untrusted && crate::splitter::audited_pinned_module(module_name, blake3::hash(src_raw.as_bytes()).as_bytes()).is_some() {
         return false;
     }
     let reads_host = if clean_pinned {

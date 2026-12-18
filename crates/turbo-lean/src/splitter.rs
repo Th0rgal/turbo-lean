@@ -762,6 +762,74 @@ pub fn allow_macro_cmd_enabled() -> bool {
 }
 
 /// Whether `[host_effects] trust` covers dependency module `module`.
+/// H-B11a' Mechanism B: a clean git-pinned dependency module whose exact source was reviewed, at a
+/// pinned revision, to elaborate without reading host state, and whose host reads (in what it
+/// registers or defines) are reachable from importers only through `invoked_by` syntax or the public
+/// `host_helpers` it defines - or, for a registered linter, only emit messages. Its Lake `.olean` is
+/// reused like a `[host_effects] trust` entry, but only at that exact source digest, and every source
+/// mentioning one of its tokens or helpers is itself treated as reading host state (importers keep
+/// the taint the module used to pass down). Never applies in untrusted mode.
+pub(crate) struct AuditedPinnedModule {
+    pub(crate) module: &'static str,
+    /// BLAKE3 (hex) of the exact reviewed source.
+    pub(crate) source_blake3: &'static str,
+    /// Syntax whose use runs the module's host reads at the user's elaboration.
+    pub(crate) invoked_by: &'static [&'static str],
+    /// Public host-reading definitions another source could call itself.
+    pub(crate) host_helpers: &'static [&'static str],
+    /// Package, revision and the reviewed behavior.
+    pub(crate) review: &'static str,
+}
+
+pub(crate) const AUDITED_PINNED_MODULES: &[AuditedPinnedModule] = &[
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Linter.Header",
+        source_blake3: "45b42cafffa9ad581ba5d41a1570d9d8842c83308cd595a7722ed60030f3afab",
+        invoked_by: &[],
+        host_helpers: &["isInLibraryRoot", "inLibraryRootMutex", "headerLinter"],
+        review: "mathlib b19a33db: elaborating the module runs no host read (its `initialize`s run when \
+            an importer loads it). The registered stateful linter (`registerStatefulLinter (τ := Unit)`) reads \
+            only `pathExists`/`readFile` of the library root to decide whether to lint, and acts only through \
+            `Linter.logLint` messages: no importer environment depends on it.",
+    },
+    AuditedPinnedModule {
+        module: "Batteries.Linter.Frontend",
+        source_blake3: "d1f843e2b497b51707278e9ce583995f9dde28f39673f7bc1ca686dd74f49645",
+        invoked_by: &["#lint", "#list_linters"],
+        host_helpers: &["lintCore", "mapOnWorkers", "groupedByFilename", "formatLinterResults"],
+        review: "batteries 18769424: elaborating the module runs no host read (only `initialize \
+            registerTraceClass`). `LEAN_NUM_THREADS` and search-path file lookups happen only inside the \
+            `#lint`/`#list_linters` commands and the listed helpers.",
+    },
+];
+
+/// The audit entry for `module` at exactly `source_blake3`.
+pub(crate) fn audited_pinned_module(module: &str, source_blake3: &[u8; 32]) -> Option<&'static AuditedPinnedModule> {
+    let hex = blake3::Hash::from(*source_blake3).to_hex();
+    AUDITED_PINNED_MODULES.iter().find(|a| a.module == module && a.source_blake3 == hex.as_str())
+}
+
+/// Digest of [`AUDITED_PINNED_MODULES`] for policy keys (verdicts reached under the table).
+pub(crate) fn audited_pinned_modules_policy() -> String {
+    let mut h = blake3::Hasher::new();
+    for a in AUDITED_PINNED_MODULES {
+        for part in [a.module, a.source_blake3, a.review].into_iter().chain(a.invoked_by.iter().copied()).chain(a.host_helpers.iter().copied()) {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Whether comment- and string-free `unquoted` source uses an audited module's invoking syntax or
+/// names one of its host-reading helpers (anywhere: fail closed).
+fn invokes_audited_host_effects(unquoted: &str) -> bool {
+    AUDITED_PINNED_MODULES.iter().any(|a| {
+        a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
+            || a.host_helpers.iter().any(|h| contains_lean_ident_segment(unquoted, h))
+    })
+}
+
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
     normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV)
         .iter()
@@ -4864,7 +4932,7 @@ pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, false) {
+    if has_unterminated_guillemet || binds_host_reader(&unquoted, false) || invokes_audited_host_effects(&unquoted) {
         return true;
     }
     if ["#eval", "#eval!"]
@@ -5115,7 +5183,7 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    if has_unterminated_guillemet || binds_host_reader(&unquoted, true) {
+    if has_unterminated_guillemet || binds_host_reader(&unquoted, true) || invokes_audited_host_effects(&unquoted) {
         return true;
     }
     // `#eval` can run imported host readers this single-file scan cannot see: always fail closed.

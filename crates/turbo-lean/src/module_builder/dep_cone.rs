@@ -248,7 +248,9 @@ fn own_manifest_requires(pkg_root: &Path) -> Option<(Vec<String>, Vec<u8>)> {
 /// own manifest lists qualifies too (a package's `.olean`s are only meaningful against the exact
 /// dependencies they were compiled with).
 pub(crate) fn dep_cone_keys(cfg: &ProjectConfig) -> BTreeMap<PathBuf, DepConeKey> {
-    let host_effects = splitter::normalized_policy_env_vec(splitter::TRUSTED_HOST_EFFECTS_ENV);
+    let mut host_effects = splitter::normalized_policy_env_vec(splitter::TRUSTED_HOST_EFFECTS_ENV);
+    // Verdicts reached under the built-in audit table (H-B11a' Mechanism B) are keyed by it too.
+    host_effects.push(format!("audits:{}", splitter::audited_pinned_modules_policy()));
     let by_name: HashMap<&str, &PackageConfig> = cfg
         .dep_pkgs
         .iter()
