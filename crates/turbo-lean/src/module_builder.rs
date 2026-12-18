@@ -37,10 +37,19 @@ pub use self::dep_cone::*;
 mod prefetch;
 pub(crate) use self::prefetch::*;
 
-pub(crate) fn validate_audit_domain(domain: &str, audit: bool) -> Result<()> {
+/// The write-side trust-domain rule, both directions: a kernel-audited build must not write the
+/// `local_unaudited` CAS domain, and a fast-local (unaudited) build may write ONLY
+/// `local_unaudited`. A caller that accepts a wider CLI value downgrades it explicitly first
+/// (the `turbo-lean build` CLI maps `trusted` to `local_unaudited` when `--audit` is off) and
+/// passes the effective domain here.
+pub(crate) fn resolve_build_trust_domain(domain: &str, audit: bool) -> Result<()> {
     anyhow::ensure!(
         !audit || domain != "local_unaudited",
         "kernel audit cannot use the `local_unaudited` trust domain"
+    );
+    anyhow::ensure!(
+        audit || domain == "local_unaudited",
+        "fast-local unaudited build must only use `local_unaudited` CAS trust domain (got `{domain}`)"
     );
     Ok(())
 }
@@ -68,6 +77,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
+    }
+
+    #[test]
+    fn resolve_build_trust_domain_checks_both_directions() {
+        assert!(resolve_build_trust_domain("trusted", true).is_ok());
+        assert!(resolve_build_trust_domain("untrusted:ci", true).is_ok());
+        assert!(resolve_build_trust_domain("local_unaudited", false).is_ok());
+        let audit_lu = resolve_build_trust_domain("local_unaudited", true).unwrap_err().to_string();
+        assert!(audit_lu.contains("kernel audit cannot use"), "{audit_lu}");
+        for no_audit in ["trusted", "untrusted:ci", "custom"] {
+            let err = resolve_build_trust_domain(no_audit, false).unwrap_err().to_string();
+            assert!(err.contains("must only use `local_unaudited`"), "{no_audit}: {err}");
+        }
     }
     /// Build `proj` requiring a clean git-pinned dependency `dep_lint` whose `DepLint/*.lean` files
     /// are `files`. Returns `(proj, dep_checkout)`.

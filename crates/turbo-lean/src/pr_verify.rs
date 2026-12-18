@@ -4834,9 +4834,10 @@ pub fn run_ci_verify_command(
     } else {
         "trusted".to_string()
     };
-    // ci-verify always kernel-audits; only the `trusted` domain may publish or restore the
-    // `.turbo_verified_sources.json` manifest (never `local_unaudited` or a custom domain).
-    crate::module_builder::validate_audit_domain(&trust_domain, true)?;
+    // ci-verify always kernel-audits, so the domain must not be `local_unaudited`; whether the
+    // `.turbo_verified_sources.json` manifest may publish or restore is scoped separately by
+    // `trusted_manifest` below (only the `trusted` domain, never `untrusted:ci` or a custom one).
+    crate::module_builder::resolve_build_trust_domain(&trust_domain, true)?;
     let trusted_manifest = trust_domain == "trusted";
     let toolchain = detect_toolchain(&canon_dir);
     let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(

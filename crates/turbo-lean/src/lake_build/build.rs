@@ -1841,17 +1841,19 @@ fn run_build(
     };
     let (is_untrusted, preserve) = (trust_domain.starts_with("untrusted"), worktree_auto_link_disabled(&canon_dir));
     let effective_audit = audit || is_untrusted;
-    crate::module_builder::validate_audit_domain(&trust_domain, effective_audit)?;
     anyhow::ensure!(!is_untrusted || has_lake_config(&canon_dir), "untrusted builds require a Lake configuration");
     let audit_mode = if effective_audit { "kernel_replay" } else { "fast_local" };
-    let effective_trust_domain = if !effective_audit {
-        match trust_domain.as_str() {
-            "trusted" | "local_unaudited" => "local_unaudited".to_string(),
-            other => anyhow::bail!("`turbo-lean build --trust-domain {other}` requires `--audit`; fast-local builds may only write to `local_unaudited`"),
-        }
-    } else {
-        trust_domain.clone()
+    // Fast-local (`--audit` off): `--trust-domain trusted` is an EXPLICIT downgrade to the
+    // `local_unaudited` CAS domain (nothing built without kernel replay may land under
+    // `trusted`); any other domain is refused outright. With `--audit`, the domain passes
+    // through unchanged, and resolve_build_trust_domain holds the invariant in both directions.
+    let effective_trust_domain = match (effective_audit, trust_domain.as_str()) {
+        (false, "trusted") => "local_unaudited".to_string(),
+        (false, "local_unaudited") => trust_domain.clone(),
+        (false, other) => anyhow::bail!("`turbo-lean build --trust-domain {other}` requires `--audit`; fast-local builds may only write to `local_unaudited`"),
+        (true, _) => trust_domain.clone(),
     };
+    crate::module_builder::resolve_build_trust_domain(&effective_trust_domain, effective_audit)?;
     let trusted_audit = effective_audit && effective_trust_domain == "trusted";
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt, mut explicit_dag) = (Vec::new(), targets.clone(), None, None);
