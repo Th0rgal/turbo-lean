@@ -11823,23 +11823,28 @@ mod tests {
         fs::remove_file(shadowing.join("Shadow.lean")).unwrap();
         let edited = cfg(&shadowing, "followed_memo_b");
         assert_eq!(trust(&edited), Ok(()));
-        // The same root, digest and window with its `Shadow` back: the memo keeps no `Ok` the
-        // edit could make stale, so the walk reads the shadow again.
-        fs::write(shadowing.join("Shadow.lean"), "prelude\n").unwrap();
-        let refused = own_targets_refusal_memo(&edited, &pkg, &refusals, &["Sib"]);
-        assert_eq!(
-            refused, outside,
-            "a root module added within one memo window"
-        );
-        // Every distinct key is a new entry; the map never holds more than its cap.
+        // (The stale-grant case - the same root, digest and window refusing once `Shadow`
+        // returns - is `followed_target_walk_memo_never_serves_a_stale_grant`'s own; this test
+        // keeps the key dimensions and the cap.)
+        // Every distinct key is a new entry; the map never holds more than its cap. Each missing
+        // root must REFUSE: only an Err is cached (an Ok would insert nothing and let the cap
+        // assertion pass vacuously over an empty map).
         for i in 0..OWN_TARGETS_MEMO_CAP + 8 {
             let mut other = pkg.clone();
             other.pkg_root = root.join(format!("missing_{i}"));
-            let _ = own_targets_refusal_memo(&plain_cfg, &other, &refusals, &["Sib"]);
+            assert_eq!(
+                own_targets_refusal_memo(&plain_cfg, &other, &refusals, &["Sib"]),
+                Err(PinnedTrustRefusal::UnreadModules),
+                "missing_{i}"
+            );
         }
         let memo = OWN_TARGETS_MEMO.get();
         let len = memo.map_or(0, |m| m.lock().map_or(0, |g| g.len()));
-        assert!(len <= OWN_TARGETS_MEMO_CAP, "{len}");
+        assert!(
+            len > 0 && len <= OWN_TARGETS_MEMO_CAP,
+            "after {} cached refusals the cap branch must have run and kept entries: {len}",
+            OWN_TARGETS_MEMO_CAP + 8
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
