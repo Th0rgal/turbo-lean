@@ -1987,6 +1987,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
             }
         }
     }
+    hasher.update(format!(":host_effects_audits:{}\n", crate::splitter::audited_pinned_modules_policy()).as_bytes());
     let active_excludes = crate::splitter::active_exclude_patterns();
     if !active_excludes.is_empty() {
         hasher.update(format!(":exclude:{}\n", active_excludes.join(",")).as_bytes());

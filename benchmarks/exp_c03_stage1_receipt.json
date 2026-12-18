@@ -1,0 +1,2334 @@
+{
+ "sha_f603273": {
+  "phase0": {
+   "host": {
+    "vcpu": 16,
+    "mem_total_gib": 31.34,
+    "kernel": "7.0.0-44-generic",
+    "os": "Ubuntu 24.04.4 LTS",
+    "disk_avail": "254G of 294G",
+    "scope_memory_max": 26918080512,
+    "scope_memory_high": 24226271232,
+    "cgroup_setup": "job scope procs moved to /main leaf; subtree_control +memory +pids"
+   },
+   "git": "2.43.0 (Ubuntu); TURBO_LEAN_GIT unset (no Git>=2.46 built)",
+   "rust": "rustc 1.97.1 (8bab26f4f 2026-07-14)",
+   "elan": "private ELAN_HOME=$W/elan (elan-init, elan 4.5.0 (36ddaff58 2026-11-30))",
+   "lean_toolchain": "leanprover/lean4:v4.37.0",
+   "turbo_lean": {
+    "sha": "f603273d9b0ebaf98aa59a79453f36e76821398b",
+    "version": "turbo-lean 0.1.0 (f603273d)",
+    "cargo_build_wall_s": 120,
+    "binary_sha256": "aba7077af92a7fc5ec4de899f8c1299d79a68fbccd21a73180ae4877f981854c"
+   },
+   "corpus": {
+    "repo": "leanprover-community/riemann-hypothesis",
+    "sha": "6825a87285a4e3f7504c68d78a5963a2c93ed67c",
+    "modified": false,
+    "cache_get_wall_s": 262,
+    "cache_get_note": "Mathlib + Tau Ceti + project (grh, 819 modules) caches fetched",
+    "lake_build_wall_s": 6,
+    "lake_build": "Build completed successfully (31853 jobs)",
+    "lake_build_size": "2.1G",
+    "packages_size": "13G"
+   },
+   "worktrees": {
+    "n": 32,
+    "wall_s": 12.4,
+    "layout": "git worktree add --detach; cp -al .lake/build; .lake/packages symlink to W/rh/.lake/packages"
+   },
+   "daemon_stderr_capture": "SHA spawns the daemon with stderr=/dev/null, no log env, and scrubs LD_PRELOAD from its env. Measurement shim W/tlbin/libdlog.so (source in logs.tar.gz tlbin/dlog.c): in turbo-lean clients it re-injects LD_PRELOAD only into a spawn whose argv contains serve and whose env has TL_DAEMON_LOG; inside serve it dup2s TL_DAEMON_LOG onto fd 2 and unsets LD_PRELOAD so workers never see it. Binary unmodified; daemon stop unaffected."
+  },
+  "phase1": {
+   "unit_filters": {
+    "cmd": "cargo test --release -p turbo-lean --bin turbo-lean -- memory_admission cow_attach_scope test_cow_cone_digest authority cgroup inbound daemon leader store_unavailable hb11 --test-threads=4",
+    "passed": 48,
+    "failed": [],
+    "summary": [
+     "test result: ok. 48 passed; 0 failed; 0 ignored; 0 measured; 1166 filtered out; finished in 33.72s"
+    ],
+    "wall_s_incl_build": 171,
+    "tests": {
+     "authority_pack::tests::authority_audit_rows_need_the_local_audit_policy": "ok",
+     "authority_pack::tests::authority_import_without_trust_root_is_refused": "ok",
+     "authority_pack::tests::authority_changed_dependency_gets_no_row_for_dependent": "ok",
+     "authority_pack::tests::authority_modified_olean_gets_no_row": "ok",
+     "db::tests::authority_lookups_bulk_load_once_per_batch": "ok",
+     "db::tests::pre_panic_guard_olean_authority_is_stale_locally_and_on_import": "ok",
+     "authority_pack::tests::authority_round_trip_grants_lookup_hits_in_fresh_store": "ok",
+     "authority_pack::tests::authority_tampered_or_untrusted_bundles_are_rejected": "ok",
+     "db::sealpolicy::aux_caches_fastcheck_daemon_and_dep_cones_fail_closed": "ok",
+     "lake_build::cache::slice1a_tests::pkg_authority_and_exe_roots_fail_closed_cold_and_warm": "ok",
+     "lake_build::env::slice1b_leanpath_tests::end_to_end_lean_path_utf8_symlink_cwd_and_daemon_mcp_isolation": "ok",
+     "module_builder::tests::cached_analysis_without_runs_at_elab_field_is_conservative_hb11": "ok",
+     "mcp::tests::test_agent_step_policy_isolation_in_no_daemon_mode": "ok",
+     "mcp::tests::test_blank_inbound_mcp_policy_runs_in_process_without_ambient_leak": "ok",
+     "module_builder::tests::clean_pinned_module_that_runs_nothing_at_elaboration_is_reusable_hb11": "ok",
+     "mcp::tests::test_mcp_fast_check_isolates_daemon_and_project_policy": "ok",
+     "module_builder::tests::test_dep_cone_retains_authority_with_unimported_manifest_sibling_and_drops_missing_imported": "ok",
+     "module_builder::tests::test_native_scheduler_audit_authority_gated_on_ancestor_and_live_digest_acceptance": "ok",
+     "shm_cache::tests::test_cgroup_memory_events_oom_kill": "ok",
+     "shm_cache::tests::test_cgroup_oom_kill_delta_when_counter_appears_mid_run": "ok",
+     "shm_cache::tests::test_cgroup_v2_budget_takes_tightest_memory_high_and_max_over_ancestors": "ok",
+     "shm_cache::tests::test_parse_cgroup_memory_max_bytes": "ok",
+     "shm_cache::tests::test_parse_proc_self_cgroup_v2_path": "ok",
+     "shm_cache::tests::test_resolve_cgroup_v2_memory_max_walks_ancestors_and_takes_minimum": "ok",
+     "shm_cache::tests::test_resolve_effective_cgroup_v2_max_does_not_fall_through_to_v1": "ok",
+     "zygote::audit::memory_admission_tests::admission_fits_estimates_in_budget_and_runs_oversized_alone": "ok",
+     "zygote::audit::memory_admission_tests::rss_estimate_scales_with_closure_bytes": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::audit_policy_digest_binds_toolchain_policy_map_and_pinned_ffi": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::exe_only_cone_is_deferred_but_shared_library_deps_stay": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::exe_root_imported_by_a_library_module_is_importable_and_kept": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::exe_roots_named_as_library_roots_are_importable": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::no_exe_roots_is_a_no_op": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::refused_lib_src_dir_resolves_inside_the_worktree_or_fails_closed": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::singleflight_eviction_keeps_held_locks": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::source_gate_checks_every_attach_and_every_ambiguous_source": "ok",
+     "zygote::tests::daemon_discovery_ignores_request_policy_but_workers_do_not": "ok",
+     "module_builder::tests::verified_import_cone_row_follows_authority_rows_end_to_end": "ok",
+     "server::tests::request_axiom_policy_ignores_ambient_env_when_inbound_policy_is_set": "ok",
+     "zygote::tests::test_closed_daemon_transport_is_recoverable": "ok",
+     "pack::tests::test_local_daemon_request_rejects_named_sorry_target": "ok",
+     "zygote::tests::test_daemon_leader_lock_admits_exactly_one_daemon_per_store": "ok",
+     "zygote::tests::test_daemon_stop_recognizes_the_serve_subcommand_only": "ok",
+     "zygote::tests::test_daemon_timeout_with_live_leader_is_busy_not_dead": "ok",
+     "zygote::tests::test_mcp_404_rereads_daemon_record_and_retries_once": "ok",
+     "zygote::tests::test_store_unavailable_reply_is_a_live_daemon_not_an_expired_one": "ok",
+     "zygote::tests::test_daemon_eval_with_lake_input_dir_needs_tracks_edits_without_identity_mismatch": "ok",
+     "zygote::tests::test_cow_cone_digest_binds_transitive_import_bytes": "ok",
+     "zygote::tests::test_audit_compiled_modules_parallel_multichunk_persists_kernel_audited_authority": "ok"
+    }
+   },
+   "p5_cow_zygote_pool": {
+    "passed": 15,
+    "failed": [],
+    "summary": [
+     "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.53s"
+    ],
+    "wall_s_incl_build": 96,
+    "tests": {
+     "cow_zygote_pool_n4_and_n8_worktrees_isolation_latency_and_rss": "ok",
+     "regression_f1_single_decl_rejects_sibling_sorry_and_disallowed_axiom": "ok",
+     "regression_f2_forged_skip_kernel_tc_olean_rejected": "ok",
+     "regression_f3_post_attach_helper_lean_edit_reclassifies_and_invalidates": "ok",
+     "regression_f4_per_request_policy_toml_and_lake_options": "ok",
+     "regression_f5_lake_srcdir_and_zero_scope_leak_delta": "ok",
+     "regression_f6_empty_base_modules_standalone_worktree": "ok",
+     "regression_f7_cache_dir_isolation_and_dead_daemon_respawn": "ok",
+     "regression_f9_worktree_confinement_and_multifile_evict": "ok",
+     "regression_v3_d1_empty_base_never_hijacks_prebuilt_and_identical_oleans_share_base": "ok",
+     "regression_v3_d2_toml_and_caller_allowed_axioms_honored_in_base_and_delta_audits": "ok",
+     "regression_v3_d3_single_decl_inside_mutual_block": "ok",
+     "regression_v3_d4_relative_lean_path_resolved_against_worktree": "ok",
+     "regression_v3_d5_evicted_worktree_fork_reaped_with_zero_zombies": "ok",
+     "shared_daemon_reused_across_distinct_identical_binary_paths_and_mtimes": "ok"
+    },
+    "note": "includes regression_f2_forged_skip_kernel_tc_olean_rejected ... ok"
+   }
+  },
+  "phase2": {
+   "probe": "MCP turbo_check_decl target 1 (src/Lib/PadicComparison/CrystallineFrobenius.lean :: New.Variety.exists_primes_over_prod_le) in W/rh, fresh store, cap 600 s",
+   "runs": [
+    {
+     "store": "home_d9",
+     "wall_s": 60.0,
+     "note": "includes one-time proof worker build (27 s wait)"
+    },
+    {
+     "store": "home_d9b",
+     "wall_s": 28.6
+    },
+    {
+     "store": "home_d9c",
+     "wall_s": 24.7,
+     "daemon_stderr_lines": 0
+    }
+   ],
+   "stale_host_effect_refusal_seen": false,
+   "exp_c02_16_root_causes_seen": 0,
+   "result": "isError=true",
+   "error_verbatim": "cannot resolve Lake output ownership for $W/rh/.lake/packages/TauCeti",
+   "root_cause_analysis": "6825a872 requires TauCeti (v4.37.0, 8da081f3). Its lakefile.toml sets package field downloadCacheService = \"TauCetiProject-TauCeti-trusted\" (+ [[cache_service]]). dag.rs:4241-4243 keeps downloadCacheService unsupported (fail-closed) -> classify_lake_field Unknown -> output_ownership_known=false -> build.rs visit_workspace_outputs ensure!(pkg.output_ownership_known || (root != project && pkg.output_dirs_known)) fails. D9 cannot be evaluated on this corpus pin: the request is refused before host-effect trust is reached. Corpus not modified, no allowlist added.",
+   "d9_worktree": {
+    "worktree_probe": {
+     "where": "W/wt/wt_01 (.lake/packages symlinked), store W/home",
+     "mcp_turbo_check_decl": {
+      "wall_s": 26.8,
+      "err_verbatim_as_returned_truncated_by_turbo_lean_at_240_chars": "Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La"
+     },
+     "cli_check_full_error_verbatim": "[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (5s elapsed)...\n[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (10s elapsed)...\n[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (15s elapsed)...\n[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (20s elapsed)...\nError: Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. Lake's trace cannot observe host state (environment, files), so their `.olean`s cannot be proven fresh, and turbo-lean never deletes dependency-checkout artifacts.\n\nRoot causes (10 of 16 shown):\n  - `Batteries.Linter.Frontend` (package `batteries`): reads host state (environment variables, files) at elaboration or import time\n  - `LeanSearchClient.LoogleSyntax` (package `LeanSearchClient`): reads host state (environment variables, files) at elaboration or import time\n  - `LeanSearchClient.Syntax` (package `LeanSearchClient`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.FindDeprecations` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.Header` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.ValidatePRTitle` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Says` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Plausible.Testable` (package `plausible`): reads host state (environment variables, files) at elaboration or import time\n  - `ProofWidgets.Component.Basic` (package `proofwidgets`): embeds files via `include_str`/`include_bin` that Lake does not trace\n  - `ProofWidgets.Component.FilterDetails` (package `proofwidgets`): embeds files via `include_str`/`include_bin` that Lake does not trace\n\n16 root cause(s) are in clean git-pinned dependencies. If you accept that they only read host state inside elaborators that do not change the `.olean`, merge these names into `trust` in the existing `[host_effects]` table of turbo-lean.toml, keeping its current entries (a second `[host_effects]` table is a TOML error), or add this table if there is none:\n\n[host_effects]\ntrust = [\n  \"Batteries.Linter.Frontend\",\n  \"LeanSearchClient.LoogleSyntax\",\n  \"LeanSearchClient.Syntax\",\n  \"Mathlib.Tactic.Linter.FindDeprecations\",\n  \"Mathlib.Tactic.Linter.Header\",\n  \"Mathlib.Tactic.Linter.ValidatePRTitle\",\n  \"Mathlib.Tactic.Says\",\n  \"Plausible.Testable\",\n  \"ProofWidgets.Component.Basic\",\n  \"ProofWidgets.Component.FilterDetails\",\n  \"ProofWidgets.Component.HtmlDisplay\",\n  \"ProofWidgets.Component.MakeEditLink\",\n  \"ProofWidgets.Component.OfRpcMethod\",\n  \"ProofWidgets.Component.PenroseDiagram\",\n  \"ProofWidgets.Component.RefreshComponent\",\n  \"ProofWidgets.Presentation.Expr\",\n]\n\nThis declares that exactly these modules build host-independent `.olean`s (your audited claim, bound into the kernel policy digest). It clears the 7738 importers too. See docs/AGENT_ONBOARDING.md#trust-model\n",
+     "stale_host_effect_refusal_seen": true,
+     "refused_total": 7754,
+     "root_causes": 16,
+     "collateral": 7738,
+     "root_cause_names": [
+      "Batteries.Linter.Frontend",
+      "LeanSearchClient.LoogleSyntax",
+      "LeanSearchClient.Syntax",
+      "Mathlib.Tactic.Linter.FindDeprecations",
+      "Mathlib.Tactic.Linter.Header",
+      "Mathlib.Tactic.Linter.ValidatePRTitle",
+      "Mathlib.Tactic.Says",
+      "Plausible.Testable",
+      "ProofWidgets.Component.Basic",
+      "ProofWidgets.Component.FilterDetails",
+      "ProofWidgets.Component.HtmlDisplay",
+      "ProofWidgets.Component.MakeEditLink",
+      "ProofWidgets.Component.OfRpcMethod",
+      "ProofWidgets.Component.PenroseDiagram",
+      "ProofWidgets.Component.RefreshComponent",
+      "ProofWidgets.Presentation.Expr"
+     ],
+     "identical_to_exp_c02_16": true,
+     "git_2_43_accepted": "yes: no 'FIRST: trusted git is unavailable' block; message says the 16 are in clean git-pinned dependencies (TURBO_LEAN_GIT unset)",
+     "cli_eval_note": "turbo-lean eval --no-rebuild-upstream on the same file returned ok:true with kernel_gate_active:false (not kernel-gated; not comparable)"
+    },
+    "w_rh_vs_worktree": "In W/rh (real .lake/packages dir) every request fails earlier with the TauCeti Lake-output-ownership refusal; in symlinked-packages worktrees the request reaches the D9 host-effect gate and is refused there. pool.attach in W/rh is not affected by the ownership check (Phase 3 gate ran)."
+   }
+  },
+  "phase3": {
+   "attach_ok": false,
+   "outcome": "aborted by worker at 41.2 min client wall (stalled ~12 min in memory.high reclaim livelock); daemon SIGTERM -> client got verbatim error",
+   "client_error_verbatim": "Shared daemon request failed: Truncated local response",
+   "false_start_note": "first launch (harness bug: attach.sh did not source the private ELAN_HOME) was refused in 0.03 s by the fail-closed toolchain gate (Could not locate installed `lean` ... leanprover/lean4:v4.37.0); store wiped and relaunched; logs in p3/false_start",
+   "daemon_stderr_lines": [
+    "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+    "[turbo-lean] pool gate `01c9c1946a97bc07cd3ed09d8e13e851017ac17c53107568e254c6249accac2d`: source/package hygiene over 15930 module(s) 42.1s",
+    "[turbo-lean] pool gate `01c9c1946a97bc07cd3ed09d8e13e851017ac17c53107568e254c6249accac2d`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority); replaying 15930, auditing 819"
+   ],
+   "pool_attach_timing_line": null,
+   "kernel_replay_plan_line": null,
+   "hygiene_s": 42.1,
+   "gate_modules": 15930,
+   "policy_audited": 819,
+   "reused_memo": 0,
+   "reused_store_authority": 0,
+   "replaying": 15930,
+   "auditing": 819,
+   "replay_rows_final": 5938,
+   "audit_rows_final": 0,
+   "replay_row_growth_per_min": {
+    "cols": [
+     "min_since_attach",
+     "replay_auth_rows",
+     "anon_gib",
+     "file_gib",
+     "psi_some_avg60"
+    ],
+    "rows": [
+     [
+      0,
+      0,
+      0.03,
+      0.0,
+      0.0
+     ],
+     [
+      1,
+      0,
+      0.12,
+      2.22,
+      0.88
+     ],
+     [
+      2,
+      0,
+      0.16,
+      4.34,
+      4.43
+     ],
+     [
+      3,
+      0,
+      0.27,
+      8.26,
+      5.11
+     ],
+     [
+      4,
+      0,
+      0.29,
+      11.77,
+      2.51
+     ],
+     [
+      5,
+      0,
+      0.31,
+      13.77,
+      1.0
+     ],
+     [
+      6,
+      0,
+      0.31,
+      14.46,
+      0.58
+     ],
+     [
+      7,
+      0,
+      0.31,
+      15.18,
+      1.29
+     ],
+     [
+      8,
+      0,
+      0.31,
+      15.7,
+      1.03
+     ],
+     [
+      9,
+      0,
+      0.31,
+      16.14,
+      0.72
+     ],
+     [
+      10,
+      0,
+      0.78,
+      13.82,
+      1.43
+     ],
+     [
+      11,
+      0,
+      1.01,
+      12.75,
+      1.4
+     ],
+     [
+      12,
+      110,
+      1.34,
+      12.64,
+      0.69
+     ],
+     [
+      13,
+      526,
+      1.98,
+      12.29,
+      0.57
+     ],
+     [
+      14,
+      718,
+      2.57,
+      11.72,
+      1.01
+     ],
+     [
+      15,
+      910,
+      3.31,
+      11.67,
+      0.37
+     ],
+     [
+      16,
+      1166,
+      4.2,
+      11.19,
+      0.76
+     ],
+     [
+      17,
+      1486,
+      4.4,
+      10.89,
+      0.65
+     ],
+     [
+      18,
+      2194,
+      5.25,
+      10.62,
+      0.94
+     ],
+     [
+      19,
+      2802,
+      5.77,
+      10.04,
+      0.78
+     ],
+     [
+      20,
+      3186,
+      6.97,
+      9.69,
+      1.53
+     ],
+     [
+      21,
+      3474,
+      7.99,
+      8.98,
+      1.1
+     ],
+     [
+      22,
+      3858,
+      4.15,
+      8.92,
+      0.44
+     ],
+     [
+      23,
+      4178,
+      6.76,
+      9.0,
+      0.15
+     ],
+     [
+      24,
+      4818,
+      6.12,
+      9.19,
+      0.05
+     ],
+     [
+      25,
+      5298,
+      9.0,
+      8.35,
+      0.99
+     ],
+     [
+      26,
+      5362,
+      11.75,
+      6.83,
+      5.41
+     ],
+     [
+      27,
+      5650,
+      15.16,
+      4.7,
+      5.21
+     ],
+     [
+      28,
+      5874,
+      18.68,
+      1.7,
+      5.64
+     ],
+     [
+      29,
+      5906,
+      21.47,
+      0.0,
+      12.03
+     ],
+     [
+      30,
+      5906,
+      21.48,
+      0.0,
+      22.26
+     ],
+     [
+      31,
+      5906,
+      21.47,
+      0.0,
+      21.4
+     ],
+     [
+      32,
+      5906,
+      21.47,
+      0.0,
+      22.38
+     ],
+     [
+      33,
+      5906,
+      21.47,
+      0.0,
+      27.14
+     ],
+     [
+      34,
+      5906,
+      21.47,
+      0.09,
+      31.84
+     ],
+     [
+      35,
+      5938,
+      21.52,
+      0.0,
+      25.96
+     ],
+     [
+      36,
+      5938,
+      21.52,
+      0.0,
+      22.84
+     ],
+     [
+      37,
+      5938,
+      21.52,
+      0.0,
+      21.65
+     ],
+     [
+      38,
+      5938,
+      21.52,
+      0.0,
+      21.04
+     ],
+     [
+      39,
+      5938,
+      21.52,
+      0.0,
+      20.75
+     ],
+     [
+      40,
+      5938,
+      21.52,
+      0.0,
+      20.28
+     ]
+    ]
+   },
+   "concurrent_replay_workers": 4,
+   "peak_rss_largest_child_gib": 10.17,
+   "largest_child_comm": "turbo_zygote_ee",
+   "largest_worker_cmd_note": "turbo_zygote --kernel-replay-closure Mathlib.MeasureTheory.Measure.TotalVariation.Defs Mathlib.Probability.Kernel.WithDensity ... (9.41 GiB); TauCeti closure 7.65 GiB; TauCeti module 5.80 GiB",
+   "block_cgroup_peak_gib": 22.19,
+   "block_cgroup_events": {
+    "low": "0",
+    "high": "0",
+    "max": "0",
+    "oom": "0",
+    "oom_kill": "0",
+    "oom_group_kill": "0",
+    "sock_throttled": "0"
+   },
+   "scope_memory_high_gib": 22.56,
+   "scope_memory_high_events": 935213,
+   "psi_mem_some_avg60_max": 31.84,
+   "vda_read_bytes_delta": 929374065152,
+   "vda_read_gib": 865.5,
+   "oom_kills": 0,
+   "livelock_evidence": "heavy replay workers: utime frozen >5 min while stime grew ~53 ticks/s; pgmajfault 3.0M; anon 23.1 GiB, file ~1 MiB; PSI full 20-32%",
+   "d3_assessment": "D3 memory-weighted admission admitted 3 heavy slices (9.4+7.6+5.8 GiB RSS) concurrently under a 22.56 GiB effective memory.high (taken over ancestors per shm_cache.rs) -> no OOM but a reclaim livelock; replay throughput before the stall ~300-410 rows/min with load avg ~5 on 16 vCPU",
+   "host_noise": "root-owned nice-19 ascii-* and tar processes used ~2.5 cores during the scan phase"
+  },
+  "phase4": {
+   "basis": "Phase 3 did not succeed; run on the 5938 replay rows that exist (0 audit rows)",
+   "key_setup": "ephemeral Ed25519 test keys: 32-byte seeds from os.urandom -> W/keys/sk_{a,b}.hex (mode 600, never printed); pubkey derived independently with python cryptography 41.0.7 (Ed25519PrivateKey.from_private_bytes) and matched the exporter's reported pubkey; signing via TURBO_LEAN_PACK_SIGNING_KEY env, trust root via --trusted-pubkey",
+   "export": {
+    "cmd": "turbo-lean --cache-dir W/home authority export --json --out W/auth.bundle -p W/rh",
+    "entries": 5938,
+    "modules": 5938,
+    "out": "$W/auth.bundle",
+    "pubkey": "db83beb160a9a6edb86a1a190ff05737e0c7add8ad14a7d79418604e311f85b7",
+    "status": "ok",
+    "wall_s": 0.34,
+    "bundle_bytes": 1411778,
+    "pubkey_matches_independent_derivation": true
+   },
+   "import_fresh_home2": {
+    "cmd": "turbo-lean --cache-dir W/home2 authority import --json --trusted-pubkey <pk_a> -p W/rh W/auth.bundle",
+    "report": {
+     "audit_verified_inserted": 0,
+     "digest_mismatch": 0,
+     "entries": 5938,
+     "env_mismatch": 0,
+     "policy_mismatch": 0,
+     "unresolved": 0,
+     "verified_inserted": 5938
+    },
+    "status": "ok",
+    "wall_s": 115.3
+   },
+   "attach_home2_rh_cold": {
+    "target_s": 60,
+    "met": false,
+    "gate_plan_line_at_s": 250,
+    "hygiene_s": 11.0,
+    "gate_line": "15930 module(s), 819 policy-audited; reused 0 (memo) + 5137 (store authority); replaying 10793, auditing 819",
+    "note": "stopped 90 s after the gate line (340 s): 10793 modules still to replay (Phase 3 closure incomplete), so the attach could not finish; 5137 of 5938 imported rows reused"
+   },
+   "attach_second_worktree": {
+    "target_s": 5,
+    "met": false,
+    "note": "not run: first attach on home2 could not complete (requires full closure authority)"
+   },
+   "warm_reattach_after_restart_home": {
+    "target_s": 5,
+    "met": false,
+    "gate_plan_line_at_s": 180,
+    "hygiene_s": 5.8,
+    "gate_line": "15930 module(s), 819 policy-audited; reused 0 (memo) + 5137 (store authority); replaying 10793, auditing 819",
+    "note": "new daemon on W/home; identical reuse to the imported store (import parity); stopped 90 s after the gate line"
+   },
+   "negatives": {
+    "tampered_byte_flip": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle has a malformed entry: refusing",
+     "refused": true,
+     "detail": "flip offset 705889 (0x61 -> 0x60, inside an entry)"
+    },
+    "tampered_valid_hex_digit_in_entry_digest": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle Ed25519 signature verification failed",
+     "refused": true
+    },
+    "tampered_header_created_plus_1": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle Ed25519 signature verification failed",
+     "refused": true
+    },
+    "untrusted_key_bundle": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle Ed25519 public key does not match the trusted public key",
+     "refused": true,
+     "detail": "bundle signed with key B, --trusted-pubkey A"
+    },
+    "no_trust_root": {
+     "rc": 1,
+     "error_verbatim": "Error: Refusing to import replay authority without a trust root: pass --trusted-pubkey or set TURBO_LEAN_PACK_TRUSTED_PUBKEY",
+     "refused": true
+    },
+    "home3_rows_after_all_refusals": 0,
+    "modified_olean_scratch_worktree": {
+     "detail": "W/wt/wt_scratch, unlinked copy of Lib/Adelic/Adeles/AdditiveCharacter.olean with 1 byte flipped (byte 348989); import into fresh W/home4 -p wt_scratch",
+     "report": {
+      "audit_verified_inserted": 0,
+      "digest_mismatch": 1,
+      "entries": 5938,
+      "env_mismatch": 563,
+      "policy_mismatch": 0,
+      "unresolved": 0,
+      "verified_inserted": 5374
+     },
+     "status": "ok",
+     "modified_module_granted": false,
+     "note": "the modified module is a digest_mismatch and its 563 downstream dependents are env_mismatch; 5374 granted"
+    },
+    "forged_skipKernelTC": "covered by p5 regression_f2_forged_skip_kernel_tc_olean_rejected ... ok (Phase 1)"
+   }
+  },
+  "phase5": {
+   "rounds": 1,
+   "round2": "dropped (time budget; turbo arms cannot produce verified results on this corpus pin)",
+   "timebox_s": 600,
+   "store": "W/home (5938 replay rows from Phase 3 at start; 8126 at end after turbo_pool replay)",
+   "arms_run": {
+    "stock_lake": [
+     1,
+     4,
+     16,
+     32
+    ],
+    "turbo_mcp": [
+     1,
+     4,
+     16,
+     32
+    ],
+    "turbo_pool": [
+     1
+    ]
+   },
+   "turbo_pool_blocked": "pool.attach needs replay of ~10k modules not covered by store authority (Phase 3 livelock); one documented N=1 block: attach TimeoutError() at 420 s (gate: 15111 module(s), 0 policy-audited; reused 0 (memo) + 5139 (store authority); replaying 9972, auditing 0), first pool.check TIMEOUT at the 600 s timebox, block cgroup peak 21.70 GiB; N=4/16/32 not run",
+   "turbo_mcp_verdicts": {
+    "FAIL | D9 refusal": 321,
+    "TIMEOUT | -": 1
+   },
+   "turbo_mcp_note": "every turbo_check_decl in every worktree is refused by the D9 host-effect gate (16 root causes, 7754 modules); broken/sorry 'correct' counts are coincidental (refusal = FAIL), valid = 0 at every N",
+   "stock_lake_note": "stock `lake env lean` accepts the sorry probe (exit 0 with a warning) -> expected PASS for this arm; 0 OOM at N=32 (block cgroup peak 16.45 GiB)",
+   "category_format": "by_category in table: valid a/b, broken a/b, sorry a/b",
+   "rows": [
+    {
+     "label": "stock_lake_N1",
+     "arm": "stock_lake",
+     "n": 1,
+     "round": 1,
+     "checks_done": 7,
+     "checks_total": 7,
+     "timed_out": false,
+     "wall_s": 69.069,
+     "checks_per_min": 6.08,
+     "p50_s": 9.546,
+     "p95_s": 11.841,
+     "p99_s": 12.443,
+     "max_s": 12.593,
+     "correct": 7,
+     "total": 7,
+     "by_category": {
+      "broken": "1/1",
+      "sorry": "1/1",
+      "valid": "5/5"
+     },
+     "errors": 0,
+     "wrong": [],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 1.394,
+     "block_start_sys_used_gib": 2.29,
+     "min_avail_gib": 27.652,
+     "max_sum_pss_gib": 3.003,
+     "max_procs": 2,
+     "block_cgroup_peak_gib": 1.796,
+     "oom_kill": 0
+    },
+    {
+     "label": "stock_lake_N16",
+     "arm": "stock_lake",
+     "n": 16,
+     "round": 1,
+     "checks_done": 97,
+     "checks_total": 97,
+     "timed_out": false,
+     "wall_s": 179.275,
+     "checks_per_min": 32.46,
+     "p50_s": 23.362,
+     "p95_s": 35.821,
+     "p99_s": 41.201,
+     "max_s": 43.661,
+     "correct": 97,
+     "total": 97,
+     "by_category": {
+      "broken": "16/16",
+      "sorry": "1/1",
+      "valid": "80/80"
+     },
+     "errors": 0,
+     "wrong": [],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 9.25,
+     "block_start_sys_used_gib": 2.148,
+     "min_avail_gib": 19.938,
+     "max_sum_pss_gib": 8.552,
+     "max_procs": 32,
+     "block_cgroup_peak_gib": 9.247,
+     "oom_kill": 0
+    },
+    {
+     "label": "stock_lake_N32",
+     "arm": "stock_lake",
+     "n": 32,
+     "round": 1,
+     "checks_done": 193,
+     "checks_total": 193,
+     "timed_out": false,
+     "wall_s": 398.544,
+     "checks_per_min": 29.06,
+     "p50_s": 46.063,
+     "p95_s": 91.771,
+     "p99_s": 111.822,
+     "max_s": 127.838,
+     "correct": 193,
+     "total": 193,
+     "by_category": {
+      "broken": "32/32",
+      "sorry": "1/1",
+      "valid": "160/160"
+     },
+     "errors": 0,
+     "wrong": [],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 15.607,
+     "block_start_sys_used_gib": 2.281,
+     "min_avail_gib": 13.448,
+     "max_sum_pss_gib": 12.771,
+     "max_procs": 64,
+     "block_cgroup_peak_gib": 16.449,
+     "oom_kill": 0
+    },
+    {
+     "label": "stock_lake_N4",
+     "arm": "stock_lake",
+     "n": 4,
+     "round": 1,
+     "checks_done": 25,
+     "checks_total": 25,
+     "timed_out": false,
+     "wall_s": 105.341,
+     "checks_per_min": 14.24,
+     "p50_s": 13.321,
+     "p95_s": 24.968,
+     "p99_s": 25.33,
+     "max_s": 25.422,
+     "correct": 25,
+     "total": 25,
+     "by_category": {
+      "broken": "4/4",
+      "sorry": "1/1",
+      "valid": "20/20"
+     },
+     "errors": 0,
+     "wrong": [],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 3.206,
+     "block_start_sys_used_gib": 2.093,
+     "min_avail_gib": 26.038,
+     "max_sum_pss_gib": 5.041,
+     "max_procs": 8,
+     "block_cgroup_peak_gib": 3.293,
+     "oom_kill": 0
+    },
+    {
+     "label": "turbo_mcp_N1",
+     "arm": "turbo_mcp",
+     "n": 1,
+     "round": 1,
+     "checks_done": 7,
+     "checks_total": 7,
+     "timed_out": false,
+     "wall_s": 121.779,
+     "checks_per_min": 3.45,
+     "p50_s": 16.486,
+     "p95_s": 21.103,
+     "p99_s": 22.568,
+     "max_s": 22.934,
+     "correct": 2,
+     "total": 7,
+     "by_category": {
+      "broken": "1/1",
+      "sorry": "1/1",
+      "valid": "0/5"
+     },
+     "errors": 0,
+     "wrong": [
+      {
+       "agent": 1,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "2_have_true",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "4_revert",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "5_have_rfl",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "6_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      }
+     ],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 1.033,
+     "block_start_sys_used_gib": 2.102,
+     "min_avail_gib": 28.201,
+     "max_sum_pss_gib": 0.159,
+     "max_procs": 2,
+     "block_cgroup_peak_gib": 0.67,
+     "oom_kill": 0
+    },
+    {
+     "label": "turbo_mcp_N16",
+     "arm": "turbo_mcp",
+     "n": 16,
+     "round": 1,
+     "checks_done": 97,
+     "checks_total": 97,
+     "timed_out": false,
+     "wall_s": 264.818,
+     "checks_per_min": 21.98,
+     "p50_s": 26.3,
+     "p95_s": 46.315,
+     "p99_s": 57.251,
+     "max_s": 59.598,
+     "correct": 17,
+     "total": 97,
+     "by_category": {
+      "broken": "16/16",
+      "sorry": "1/1",
+      "valid": "0/80"
+     },
+     "errors": 0,
+     "wrong": [
+      {
+       "agent": 8,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"landsIn_inf\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 4151 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 4140 only because they import one of those. La\", \"kind\": \"error\", \"loc\": \""
+      },
+      {
+       "agent": 7,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"exists_isPullbackVia\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 4911 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 4900 only because they import one of those. La\", \"kind\": \"error\","
+      },
+      {
+       "agent": 12,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"TimesBNat.shiftEnd_naturality\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5266 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5255 only because they import one of those. La\", \"kind\":"
+      },
+      {
+       "agent": 3,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"map_biprod_lift_neg_biprodAddEquiv_symm\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5636 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5625 only because they import one of those. La"
+      },
+      {
+       "agent": 5,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.absIntegrallyClosedSubrings.exists_cocone_iSup\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5986 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 5970 only because they impo"
+      },
+      {
+       "agent": 10,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"bijective_restrict_genericPt\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 6650 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 6634 only because they import one of those. La\", \"kind\": "
+      }
+     ],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 1.471,
+     "block_start_sys_used_gib": 2.682,
+     "min_avail_gib": 27.183,
+     "max_sum_pss_gib": 1.141,
+     "max_procs": 17,
+     "block_cgroup_peak_gib": 1.936,
+     "oom_kill": 0
+    },
+    {
+     "label": "turbo_mcp_N32",
+     "arm": "turbo_mcp",
+     "n": 32,
+     "round": 1,
+     "checks_done": 192,
+     "checks_total": 193,
+     "timed_out": true,
+     "wall_s": 600.002,
+     "checks_per_min": 19.2,
+     "p50_s": 61.667,
+     "p95_s": 141.623,
+     "p99_s": 164.458,
+     "max_s": 187.82,
+     "correct": 33,
+     "total": 193,
+     "by_category": {
+      "broken": "32/32",
+      "sorry": "1/1",
+      "valid": "0/160"
+     },
+     "errors": 1,
+     "wrong": [
+      {
+       "agent": 8,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"landsIn_inf\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 4151 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 4140 only because they import one of those. La\", \"kind\": \"error\", \"loc\": \""
+      },
+      {
+       "agent": 7,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"exists_isPullbackVia\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 4911 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 4900 only because they import one of those. La\", \"kind\": \"error\","
+      },
+      {
+       "agent": 32,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"relFreeAb.mem_of_mk_mem\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 4293 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 4282 only because they import one of those. La\", \"kind\": \"erro"
+      },
+      {
+       "agent": 28,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"iterate_frobEnd_teichmuller\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5361 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 5345 only because they import one of those. La\", \"kind\": \""
+      },
+      {
+       "agent": 21,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"diagGL_mul_permGL\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5649 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 5633 only because they import one of those. La\", \"kind\": \"error\", \"l"
+      },
+      {
+       "agent": 12,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"TimesBNat.shiftEnd_naturality\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5266 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5255 only because they import one of those. La\", \"kind\":"
+      }
+     ],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 2.48,
+     "block_start_sys_used_gib": 2.756,
+     "min_avail_gib": 26.101,
+     "max_sum_pss_gib": 2.083,
+     "max_procs": 33,
+     "block_cgroup_peak_gib": 4.033,
+     "oom_kill": 0
+    },
+    {
+     "label": "turbo_mcp_N4",
+     "arm": "turbo_mcp",
+     "n": 4,
+     "round": 1,
+     "checks_done": 25,
+     "checks_total": 25,
+     "timed_out": false,
+     "wall_s": 179.164,
+     "checks_per_min": 8.37,
+     "p50_s": 19.011,
+     "p95_s": 31.135,
+     "p99_s": 35.111,
+     "max_s": 36.205,
+     "correct": 5,
+     "total": 25,
+     "by_category": {
+      "broken": "4/4",
+      "sorry": "1/1",
+      "valid": "0/20"
+     },
+     "errors": 0,
+     "wrong": [
+      {
+       "agent": 3,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"map_biprod_lift_neg_biprodAddEquiv_symm\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5636 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5625 only because they import one of those. La"
+      },
+      {
+       "agent": 1,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 2,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"exists_agreeModEps_of_range_subset\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 8206 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 8190 only because they import one of those. La\", \"k"
+      },
+      {
+       "agent": 3,
+       "step": "2_have_true",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"map_biprod_lift_neg_biprodAddEquiv_symm\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5636 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5625 only because they import one of those. La"
+      },
+      {
+       "agent": 4,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"localGroupAlgebra_le_endPreserving\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 10331 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 10315 only because they import one of those. \", \"k"
+      },
+      {
+       "agent": 1,
+       "step": "2_have_true",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      }
+     ],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 1.216,
+     "block_start_sys_used_gib": 2.132,
+     "min_avail_gib": 27.989,
+     "max_sum_pss_gib": 0.403,
+     "max_procs": 5,
+     "block_cgroup_peak_gib": 1.311,
+     "oom_kill": 0
+    },
+    {
+     "label": "turbo_pool_N1",
+     "arm": "turbo_pool",
+     "n": 1,
+     "round": 1,
+     "checks_done": 0,
+     "checks_total": 7,
+     "timed_out": true,
+     "wall_s": 600.008,
+     "checks_per_min": 0.0,
+     "p50_s": null,
+     "p95_s": null,
+     "p99_s": null,
+     "max_s": null,
+     "correct": 0,
+     "total": 1,
+     "by_category": {
+      "valid": "0/1"
+     },
+     "errors": 1,
+     "wrong": [
+      {
+       "agent": 1,
+       "step": "1_unchanged",
+       "verdict": "TIMEOUT",
+       "expected": "PASS",
+       "tail": ""
+      }
+     ],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 21.94,
+     "block_start_sys_used_gib": 2.343,
+     "min_avail_gib": 7.054,
+     "max_sum_pss_gib": 21.469,
+     "max_procs": 6,
+     "block_cgroup_peak_gib": 21.697,
+     "oom_kill": 0
+    }
+   ],
+   "table_md": "| arm | N | rnd | correct (valid/broken/sorry) | checks/min | p50 s | p95 s | p99 s | sysRAM \u0394 GiB | \u03a3PSS GiB | agent-step procs | wall s |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n| stock_lake | 1 | 1 | 7/7 (5/5/1/1/1/1) | 6.08 | 9.546 | 11.841 | 12.443 | 1.394 | 3.003 | 0 | 69 |\n| stock_lake | 16 | 1 | 97/97 (80/80/16/16/1/1) | 32.46 | 23.362 | 35.821 | 41.201 | 9.25 | 8.552 | 0 | 179 |\n| stock_lake | 32 | 1 | 193/193 (160/160/32/32/1/1) | 29.06 | 46.063 | 91.771 | 111.822 | 15.607 | 12.771 | 0 | 399 |\n| stock_lake | 4 | 1 | 25/25 (20/20/4/4/1/1) | 14.24 | 13.321 | 24.968 | 25.33 | 3.206 | 5.041 | 0 | 105 |\n| turbo_mcp | 1 | 1 | 2/7 (0/5/1/1/1/1) | 3.45 | 16.486 | 21.103 | 22.568 | 1.033 | 0.159 | 0 | 122 |\n| turbo_mcp | 16 | 1 | 17/97 (0/80/16/16/1/1) | 21.98 | 26.3 | 46.315 | 57.251 | 1.471 | 1.141 | 0 | 265 |\n| turbo_mcp | 32 | 1 | 33/193 (0/160/32/32/1/1) TIMEBOX | 19.2 | 61.667 | 141.623 | 164.458 | 2.48 | 2.083 | 0 | 600 |\n| turbo_mcp | 4 | 1 | 5/25 (0/20/4/4/1/1) | 8.37 | 19.011 | 31.135 | 35.111 | 1.216 | 0.403 | 0 | 179 |\n| turbo_pool | 1 | 1 | 0/1 (0/1/-/-) TIMEBOX | 0.0 | None | None | None | 21.94 | 21.469 | 0 | 600 |\n"
+  },
+  "wall": {
+   "start_unix": 1797551229,
+   "end_unix": 1797559362,
+   "total_min": 135
+  },
+  "summary": {
+   "phase0": "ok: turbo-lean f603273d built (120 s), rh 6825a872 unmodified, cache get 262 s, lake build 6 s, 32 worktrees 12.4 s, Git 2.43 without TURBO_LEAN_GIT",
+   "phase1": "unit filters 48/48 pass; p5_cow_zygote_pool 15/15 pass",
+   "phase2": "D9 NOT fixed: in symlinked-package worktrees turbo_check_decl is refused by the stale host-effect gate with the identical 16 EXP-C02 root causes (7754 modules refused, 7738 collateral); in W/rh the request is refused earlier by a NEW Lake-output-ownership refusal for TauCeti (downloadCacheService fail-closed)",
+   "phase3": "cold pool.attach NOT ok: hygiene 42.1 s, gate replaying 15930/auditing 819, ~300-410 rows/min with 4 concurrent workers, then a memory.high reclaim livelock (block peak 22.19 GiB vs scope memory.high 22.56 GiB, PSI 31.8%, 865 GiB disk reads, 0 OOM) stalled replay at 5938 rows; aborted at 41.2 min",
+   "phase4": "export 5938 rows 0.34 s; fresh import 5938/5938 in 115 s; imported-store attach reuses 5137 (identical to origin store) but cannot finish (10793 to replay): <60 s, 2nd worktree <5 s, warm <5 s targets NOT met; all 5 bundle negatives refused; modified .olean -> digest_mismatch 1 + 563 env_mismatch",
+   "phase5": "stock_lake N=1/4/16/32: 6.1/14.2/32.5/29.1 checks/min, all correct, 0 OOM; turbo_mcp N=1/4/16/32: 0 valid (every check refused by D9 gate); turbo_pool blocked (attach timeout at 420 s, N=1 only)"
+  },
+  "deliverables": {
+   "results_json": "$W/results.json",
+   "logs_tar_gz": "$W/logs.tar.gz",
+   "logs_tar_gz_bytes": 1944544
+  }
+ },
+ "sha_24e97b11": {
+  "active_sha": "24e97b11841b0b2cce43b68ce16ea8db30419764",
+  "phase0": {
+   "sha": "24e97b11841b0b2cce43b68ce16ea8db30419764",
+   "version": "turbo-lean 0.1.0 (24e97b11)",
+   "base": "50348b72 (Director integration); H-B11 (c95fe78e) absent",
+   "cargo_build_wall_s": 66,
+   "binary_sha256": "0b080c0b1423546109b7e8d0af56fce7465a865be678e33b3e6a9e4a21db5164",
+   "reused_from_f603273": "host, cgroup /main leaf, private elan, rh 6825a872 unmodified + cache, 32 worktrees, LD_PRELOAD daemon-stderr shim"
+  },
+  "phase1": {
+   "unit_filters": {
+    "cmd": "cargo test --release -p turbo-lean --bin turbo-lean -- memory_admission cow_attach_scope test_cow_cone_digest authority cgroup inbound daemon leader store_unavailable --test-threads=4 (hb11 dropped)",
+    "passed": 46,
+    "failed": [],
+    "summary": [
+     "test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 1166 filtered out; finished in 17.99s"
+    ],
+    "wall_s_incl_build": 108,
+    "tests": {
+     "authority_pack::tests::authority_audit_rows_need_the_local_audit_policy": "ok",
+     "authority_pack::tests::authority_changed_dependency_gets_no_row_for_dependent": "ok",
+     "authority_pack::tests::authority_modified_olean_gets_no_row": "ok",
+     "authority_pack::tests::authority_import_without_trust_root_is_refused": "ok",
+     "db::tests::authority_lookups_bulk_load_once_per_batch": "ok",
+     "db::tests::pre_panic_guard_olean_authority_is_stale_locally_and_on_import": "ok",
+     "authority_pack::tests::authority_round_trip_grants_lookup_hits_in_fresh_store": "ok",
+     "authority_pack::tests::authority_tampered_or_untrusted_bundles_are_rejected": "ok",
+     "db::sealpolicy::aux_caches_fastcheck_daemon_and_dep_cones_fail_closed": "ok",
+     "lake_build::cache::slice1a_tests::pkg_authority_and_exe_roots_fail_closed_cold_and_warm": "ok",
+     "lake_build::env::slice1b_leanpath_tests::end_to_end_lean_path_utf8_symlink_cwd_and_daemon_mcp_isolation": "ok",
+     "mcp::tests::test_agent_step_policy_isolation_in_no_daemon_mode": "ok",
+     "mcp::tests::test_blank_inbound_mcp_policy_runs_in_process_without_ambient_leak": "ok",
+     "mcp::tests::test_mcp_fast_check_isolates_daemon_and_project_policy": "ok",
+     "module_builder::tests::test_dep_cone_retains_authority_with_unimported_manifest_sibling_and_drops_missing_imported": "ok",
+     "module_builder::tests::test_native_scheduler_audit_authority_gated_on_ancestor_and_live_digest_acceptance": "ok",
+     "shm_cache::tests::test_cgroup_memory_events_oom_kill": "ok",
+     "shm_cache::tests::test_cgroup_oom_kill_delta_when_counter_appears_mid_run": "ok",
+     "shm_cache::tests::test_cgroup_v2_budget_takes_tightest_memory_high_and_max_over_ancestors": "ok",
+     "shm_cache::tests::test_parse_cgroup_memory_max_bytes": "ok",
+     "shm_cache::tests::test_parse_proc_self_cgroup_v2_path": "ok",
+     "shm_cache::tests::test_resolve_cgroup_v2_memory_max_walks_ancestors_and_takes_minimum": "ok",
+     "shm_cache::tests::test_resolve_effective_cgroup_v2_max_does_not_fall_through_to_v1": "ok",
+     "zygote::audit::memory_admission_tests::admission_fits_estimates_in_budget_and_runs_oversized_alone": "ok",
+     "zygote::audit::memory_admission_tests::rss_estimate_scales_with_closure_bytes": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::audit_policy_digest_binds_toolchain_policy_map_and_pinned_ffi": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::exe_only_cone_is_deferred_but_shared_library_deps_stay": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::exe_root_imported_by_a_library_module_is_importable_and_kept": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::exe_roots_named_as_library_roots_are_importable": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::no_exe_roots_is_a_no_op": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::refused_lib_src_dir_resolves_inside_the_worktree_or_fails_closed": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::singleflight_eviction_keeps_held_locks": "ok",
+     "zygote::dispatch::cow_attach_scope_tests::source_gate_checks_every_attach_and_every_ambiguous_source": "ok",
+     "zygote::tests::daemon_discovery_ignores_request_policy_but_workers_do_not": "ok",
+     "module_builder::tests::verified_import_cone_row_follows_authority_rows_end_to_end": "ok",
+     "server::tests::request_axiom_policy_ignores_ambient_env_when_inbound_policy_is_set": "ok",
+     "zygote::tests::test_closed_daemon_transport_is_recoverable": "ok",
+     "pack::tests::test_local_daemon_request_rejects_named_sorry_target": "ok",
+     "zygote::tests::test_daemon_leader_lock_admits_exactly_one_daemon_per_store": "ok",
+     "zygote::tests::test_daemon_stop_recognizes_the_serve_subcommand_only": "ok",
+     "zygote::tests::test_daemon_timeout_with_live_leader_is_busy_not_dead": "ok",
+     "zygote::tests::test_mcp_404_rereads_daemon_record_and_retries_once": "ok",
+     "zygote::tests::test_store_unavailable_reply_is_a_live_daemon_not_an_expired_one": "ok",
+     "zygote::tests::test_daemon_eval_with_lake_input_dir_needs_tracks_edits_without_identity_mismatch": "ok",
+     "zygote::tests::test_cow_cone_digest_binds_transitive_import_bytes": "ok",
+     "zygote::tests::test_audit_compiled_modules_parallel_multichunk_persists_kernel_audited_authority": "ok"
+    }
+   },
+   "p5_cow_zygote_pool": {
+    "passed": 15,
+    "failed": [],
+    "summary": [
+     "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.98s"
+    ],
+    "wall_s": 37,
+    "tests": {
+     "cow_zygote_pool_n4_and_n8_worktrees_isolation_latency_and_rss": "ok",
+     "regression_f1_single_decl_rejects_sibling_sorry_and_disallowed_axiom": "ok",
+     "regression_f2_forged_skip_kernel_tc_olean_rejected": "ok",
+     "regression_f3_post_attach_helper_lean_edit_reclassifies_and_invalidates": "ok",
+     "regression_f4_per_request_policy_toml_and_lake_options": "ok",
+     "regression_f5_lake_srcdir_and_zero_scope_leak_delta": "ok",
+     "regression_f6_empty_base_modules_standalone_worktree": "ok",
+     "regression_f7_cache_dir_isolation_and_dead_daemon_respawn": "ok",
+     "regression_f9_worktree_confinement_and_multifile_evict": "ok",
+     "regression_v3_d1_empty_base_never_hijacks_prebuilt_and_identical_oleans_share_base": "ok",
+     "regression_v3_d2_toml_and_caller_allowed_axioms_honored_in_base_and_delta_audits": "ok",
+     "regression_v3_d3_single_decl_inside_mutual_block": "ok",
+     "regression_v3_d4_relative_lean_path_resolved_against_worktree": "ok",
+     "regression_v3_d5_evicted_worktree_fork_reaped_with_zero_zombies": "ok",
+     "shared_daemon_reused_across_distinct_identical_binary_paths_and_mtimes": "ok"
+    }
+   }
+  },
+  "phase2": {
+   "question": "Do B1.4 (Git 2.43 no-promisor shadow repo) + symlinked .lake/packages resolution clear the 16 EXP-C02 D9 root causes?",
+   "answer": "No. All 16 still refuse, with output byte-identical to f603273 (7754 refused = 16 root causes + 7738 collateral). Git 2.43 is accepted (no 'trusted git unavailable' block; '16 root cause(s) are in clean git-pinned dependencies'), so the refusal is on the host-effect classification itself, not git.",
+   "mcp_w_rh_fresh_store": {
+    "wall_s": 21.389,
+    "err_verbatim": "cannot resolve Lake output ownership for $W/rh/.lake/packages/TauCeti",
+    "note": "W/rh (real .lake/packages) still refused earlier by the TauCeti Lake-output-ownership gate (downloadCacheService fail-closed); D9 gate not reached"
+   },
+   "mcp_wt01_fresh_store": {
+    "wall_s": 23.928,
+    "err_verbatim_truncated_240_by_turbo_lean": "Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La"
+   },
+   "cli_check_wt01_full_error_verbatim": "[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (5s elapsed)...\n[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (10s elapsed)...\n[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (15s elapsed)...\n[turbo-lean] refreshing upstream imports for src/Lib/PadicComparison/CrystallineFrobenius.lean (20s elapsed)...\nError: Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. Lake's trace cannot observe host state (environment, files), so their `.olean`s cannot be proven fresh, and turbo-lean never deletes dependency-checkout artifacts.\n\nRoot causes (10 of 16 shown):\n  - `Batteries.Linter.Frontend` (package `batteries`): reads host state (environment variables, files) at elaboration or import time\n  - `LeanSearchClient.LoogleSyntax` (package `LeanSearchClient`): reads host state (environment variables, files) at elaboration or import time\n  - `LeanSearchClient.Syntax` (package `LeanSearchClient`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.FindDeprecations` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.Header` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Linter.ValidatePRTitle` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Mathlib.Tactic.Says` (package `mathlib`): reads host state (environment variables, files) at elaboration or import time\n  - `Plausible.Testable` (package `plausible`): reads host state (environment variables, files) at elaboration or import time\n  - `ProofWidgets.Component.Basic` (package `proofwidgets`): embeds files via `include_str`/`include_bin` that Lake does not trace\n  - `ProofWidgets.Component.FilterDetails` (package `proofwidgets`): embeds files via `include_str`/`include_bin` that Lake does not trace\n\n16 root cause(s) are in clean git-pinned dependencies. If you accept that they only read host state inside elaborators that do not change the `.olean`, merge these names into `trust` in the existing `[host_effects]` table of turbo-lean.toml, keeping its current entries (a second `[host_effects]` table is a TOML error), or add this table if there is none:\n\n[host_effects]\ntrust = [\n  \"Batteries.Linter.Frontend\",\n  \"LeanSearchClient.LoogleSyntax\",\n  \"LeanSearchClient.Syntax\",\n  \"Mathlib.Tactic.Linter.FindDeprecations\",\n  \"Mathlib.Tactic.Linter.Header\",\n  \"Mathlib.Tactic.Linter.ValidatePRTitle\",\n  \"Mathlib.Tactic.Says\",\n  \"Plausible.Testable\",\n  \"ProofWidgets.Component.Basic\",\n  \"ProofWidgets.Component.FilterDetails\",\n  \"ProofWidgets.Component.HtmlDisplay\",\n  \"ProofWidgets.Component.MakeEditLink\",\n  \"ProofWidgets.Component.OfRpcMethod\",\n  \"ProofWidgets.Component.PenroseDiagram\",\n  \"ProofWidgets.Component.RefreshComponent\",\n  \"ProofWidgets.Presentation.Expr\",\n]\n\nThis declares that exactly these modules build host-independent `.olean`s (your audited claim, bound into the kernel policy digest). It clears the 7738 importers too. See docs/AGENT_ONBOARDING.md#trust-model\n",
+   "identical_to_f603273": true,
+   "still_refused": [
+    "Batteries.Linter.Frontend",
+    "LeanSearchClient.LoogleSyntax",
+    "LeanSearchClient.Syntax",
+    "Mathlib.Tactic.Linter.FindDeprecations",
+    "Mathlib.Tactic.Linter.Header",
+    "Mathlib.Tactic.Linter.ValidatePRTitle",
+    "Mathlib.Tactic.Says",
+    "Plausible.Testable",
+    "ProofWidgets.Component.Basic",
+    "ProofWidgets.Component.FilterDetails",
+    "ProofWidgets.Component.HtmlDisplay",
+    "ProofWidgets.Component.MakeEditLink",
+    "ProofWidgets.Component.OfRpcMethod",
+    "ProofWidgets.Component.PenroseDiagram",
+    "ProofWidgets.Component.RefreshComponent",
+    "ProofWidgets.Presentation.Expr"
+   ],
+   "cleared": [],
+   "reasons_verbatim": {
+    "Batteries.Linter.Frontend": "reads host state (environment variables, files) at elaboration or import time",
+    "LeanSearchClient.LoogleSyntax": "reads host state (environment variables, files) at elaboration or import time",
+    "LeanSearchClient.Syntax": "reads host state (environment variables, files) at elaboration or import time",
+    "Mathlib.Tactic.Linter.FindDeprecations": "reads host state (environment variables, files) at elaboration or import time",
+    "Mathlib.Tactic.Linter.Header": "reads host state (environment variables, files) at elaboration or import time",
+    "Mathlib.Tactic.Linter.ValidatePRTitle": "reads host state (environment variables, files) at elaboration or import time",
+    "Mathlib.Tactic.Says": "reads host state (environment variables, files) at elaboration or import time",
+    "Plausible.Testable": "reads host state (environment variables, files) at elaboration or import time",
+    "ProofWidgets.Component.Basic": "embeds files via `include_str`/`include_bin` that Lake does not trace",
+    "ProofWidgets.Component.FilterDetails": "embeds files via `include_str`/`include_bin` that Lake does not trace"
+   },
+   "reasons_inferred_for_unlisted": {
+    "ProofWidgets.Component.HtmlDisplay": "(not printed: turbo-lean lists 10 of 16) source uses include_str \"../../widget/js/*.js\" -> matches 'embeds files via `include_str`/`include_bin` that Lake does not trace'",
+    "ProofWidgets.Component.MakeEditLink": "(not printed: turbo-lean lists 10 of 16) source uses include_str \"../../widget/js/*.js\" -> matches 'embeds files via `include_str`/`include_bin` that Lake does not trace'",
+    "ProofWidgets.Component.OfRpcMethod": "(not printed: turbo-lean lists 10 of 16) source uses include_str \"../../widget/js/*.js\" -> matches 'embeds files via `include_str`/`include_bin` that Lake does not trace'",
+    "ProofWidgets.Component.PenroseDiagram": "(not printed: turbo-lean lists 10 of 16) source uses include_str \"../../widget/js/*.js\" -> matches 'embeds files via `include_str`/`include_bin` that Lake does not trace'",
+    "ProofWidgets.Component.RefreshComponent": "(not printed: turbo-lean lists 10 of 16) source uses include_str \"../../widget/js/*.js\" -> matches 'embeds files via `include_str`/`include_bin` that Lake does not trace'",
+    "ProofWidgets.Presentation.Expr": "(not printed: turbo-lean lists 10 of 16) source uses include_str \"../../widget/js/*.js\" -> matches 'embeds files via `include_str`/`include_bin` that Lake does not trace'"
+   },
+   "by_reason": {
+    "reads host state (environment variables, files) at elaboration or import time": [
+     "Batteries.Linter.Frontend",
+     "LeanSearchClient.LoogleSyntax",
+     "LeanSearchClient.Syntax",
+     "Mathlib.Tactic.Linter.FindDeprecations",
+     "Mathlib.Tactic.Linter.Header",
+     "Mathlib.Tactic.Linter.ValidatePRTitle",
+     "Mathlib.Tactic.Says",
+     "Plausible.Testable"
+    ],
+    "embeds files via include_str/include_bin that Lake does not trace": [
+     "ProofWidgets.Component.Basic",
+     "ProofWidgets.Component.FilterDetails",
+     "ProofWidgets.Component.HtmlDisplay",
+     "ProofWidgets.Component.MakeEditLink",
+     "ProofWidgets.Component.OfRpcMethod",
+     "ProofWidgets.Component.PenroseDiagram",
+     "ProofWidgets.Component.RefreshComponent",
+     "ProofWidgets.Presentation.Expr"
+    ]
+   },
+   "trust_list_added": false
+  },
+  "phase3": {
+   "attach_ok": false,
+   "store": "fresh W/home_n",
+   "outcome": "same memory.high reclaim livelock as f603273; daemon SIGTERM by worker at 32.4 min client wall (replay stalled at ~6098 rows, PSI ~22%, worker's own shell throttled)",
+   "client_error_verbatim": "Shared daemon request failed: Truncated local response",
+   "daemon_stderr_lines": [
+    "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+    "[turbo-lean] pool gate `e9d1df8be914b81444251a9b7021180886ede0713e803f69de40c912cca2e07f`: source/package hygiene over 15930 module(s) 23.7s",
+    "[turbo-lean] pool gate `e9d1df8be914b81444251a9b7021180886ede0713e803f69de40c912cca2e07f`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority); replaying 15930, auditing 819"
+   ],
+   "pool_attach_timing_line": null,
+   "kernel_replay_plan_line": null,
+   "hygiene_s": 23.7,
+   "gate": "15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority); replaying 15930, auditing 819",
+   "replay_rows_final": 6098,
+   "audit_rows_final": 0,
+   "replay_row_growth_per_min": {
+    "cols": [
+     "min",
+     "replay_rows",
+     "anon_gib",
+     "file_gib",
+     "psi_some_avg60"
+    ],
+    "rows": [
+     [
+      0,
+      0,
+      0.04,
+      2.84,
+      0.0
+     ],
+     [
+      1,
+      0,
+      0.27,
+      11.27,
+      0.01
+     ],
+     [
+      2,
+      0,
+      0.31,
+      14.47,
+      0.15
+     ],
+     [
+      3,
+      0,
+      0.71,
+      14.68,
+      0.21
+     ],
+     [
+      4,
+      0,
+      1.24,
+      14.88,
+      0.28
+     ],
+     [
+      5,
+      302,
+      1.49,
+      11.9,
+      0.13
+     ],
+     [
+      6,
+      654,
+      2.23,
+      10.87,
+      0.04
+     ],
+     [
+      7,
+      1006,
+      3.1,
+      10.84,
+      0.08
+     ],
+     [
+      8,
+      1454,
+      3.87,
+      10.79,
+      0.2
+     ],
+     [
+      9,
+      2290,
+      4.63,
+      10.78,
+      0.16
+     ],
+     [
+      10,
+      2994,
+      5.32,
+      10.86,
+      0.11
+     ],
+     [
+      11,
+      3314,
+      6.96,
+      9.3,
+      0.58
+     ],
+     [
+      12,
+      3730,
+      9.1,
+      8.23,
+      0.51
+     ],
+     [
+      13,
+      4114,
+      6.0,
+      8.29,
+      0.29
+     ],
+     [
+      14,
+      4978,
+      6.45,
+      8.69,
+      0.1
+     ],
+     [
+      15,
+      5298,
+      9.88,
+      8.76,
+      0.47
+     ],
+     [
+      16,
+      5714,
+      13.61,
+      6.34,
+      1.51
+     ],
+     [
+      17,
+      5906,
+      17.57,
+      2.8,
+      2.29
+     ],
+     [
+      28,
+      6098,
+      20.77,
+      0.0,
+      21.39
+     ],
+     [
+      32,
+      6098,
+      20.37,
+      0.04,
+      20.99
+     ]
+    ],
+    "note": "samplers were themselves throttled late in the run (scope-wide memory.high)"
+   },
+   "concurrent_heavy_slices": "TauCeti.NumberTheory.ClassFieldTheory... closure 6.93 GiB, TauCeti...CMField module 4.72 GiB, Mathlib.MeasureTheory.Measure.TotalVariation... closure 8.74 GiB (same 3 as f603273)",
+   "peak_rss_largest_child_gib": 9.97,
+   "block_cgroup_peak_gib": 21.56,
+   "block_cgroup_events": {
+    "low": "0",
+    "high": "0",
+    "max": "0",
+    "oom": "0",
+    "oom_kill": "0",
+    "oom_group_kill": "0",
+    "sock_throttled": "0"
+   },
+   "throttling_cgroup": "parent job slice memory.high = 22.56 GiB (memory.events high = 9603392 cumulative); job scope high also 22.56 GiB",
+   "psi_mem_some_avg60_max": 21.39,
+   "vda_read_gib": 517.7,
+   "oom_kills": 0,
+   "comparison_f603273": "replay rate higher early (warm page cache: 5906 rows by ~20 min vs ~29 min) but the same 3 heavy slices co-admitted -> same stall at ~6000 rows"
+  },
+  "phase4": {
+   "basis": "subset re-run on 24e97b11 over the 6098 rows left by its Phase 3 (attach targets not runnable: closure incomplete)",
+   "export": {
+    "entries": 6098,
+    "modules": 6098,
+    "out": "$W/auth_n.bundle",
+    "pubkey": "db83beb160a9a6edb86a1a190ff05737e0c7add8ad14a7d79418604e311f85b7",
+    "status": "ok",
+    "wall_s": 1.48
+   },
+   "import_fresh_home_n2": {
+    "report": {
+     "audit_verified_inserted": 0,
+     "digest_mismatch": 0,
+     "entries": 6098,
+     "env_mismatch": 0,
+     "policy_mismatch": 0,
+     "unresolved": 0,
+     "verified_inserted": 6098
+    },
+    "status": "ok",
+    "wall_s": 226.3
+   },
+   "negatives": {
+    "tampered_valid_hex_digit": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle Ed25519 signature verification failed"
+    },
+    "untrusted_trust_root": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle Ed25519 public key does not match the trusted public key"
+    },
+    "home_n3_rows": 0
+   },
+   "not_rerun": "attach <60 s / 2nd worktree <5 s / warm <5 s (same blocker as f603273: 10k modules unreplayed); modified-.olean and no-trust-root cases (f603273 results in sha_f603273.phase4)"
+  },
+  "phase5": {
+   "rerun": false,
+   "reason": "time budget; on 24e97b11 turbo_mcp is blocked by the identical D9 refusal (Phase 2) and turbo_pool by the same attach livelock (Phase 3); stock_lake does not depend on the turbo-lean SHA. f603273 ladder in sha_f603273.phase5"
+  },
+  "summary": {
+   "phase0": "24e97b11 built 66 s (base 50348b72, H-B11 absent)",
+   "phase1": "unit filters (no hb11) 46/46 pass; p5 15/15 pass",
+   "phase2": "B1.4 + symlinked packages clear 0 of 16: all 16 still refuse (8 host-state reads, 8 ProofWidgets include_str), output identical to f603273; W/rh still refused first by TauCeti ownership gate",
+   "phase3": "cold attach NOT ok: same 3 heavy slices co-admitted -> memory.high reclaim livelock at ~6098/15930 rows; stopped at 32.4 min",
+   "phase4": "subset: export 6098, fresh import 6098/6098 (226 s), tamper + untrusted refused",
+   "phase5": "not re-run (see phase5.reason)"
+  },
+  "wall": {
+   "start_unix": 1797551229,
+   "end_unix": 1797562156,
+   "total_min": 182,
+   "note": "includes session restart for the SHA switch"
+  },
+  "deliverables": {
+   "results_json": "$W/results.json",
+   "logs_tar_gz": "$W/logs.tar.gz",
+   "logs_tar_gz_bytes": 1950829
+  }
+ },
+ "active_sha": "bcba6e70f50bb880b69a558e4e65719e3d61e013",
+ "sha_bcba6e70": {
+  "phase0": {
+   "version": "turbo-lean 0.1.0 (bcba6e70)",
+   "base": "24e97b11 + bcba6e70 'admit replay/audit children within half the memory budget ... (EXP-C03 D3)'; H-B11 absent",
+   "cargo_build_wall_s": 115,
+   "binary_sha256": "f6da436ecceb6be4b71a2cf3cc5df5bf43c3b252c10f71996552346ef18306af"
+  },
+  "phase1": {
+   "unit_filters_no_hb11": {
+    "passed": 46,
+    "failed": [],
+    "summary": "test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 1166 filtered out; finished in 25.55s",
+    "wall_s_incl_build": 138
+   },
+   "p5": "not re-run (parent asked for the unit filter only)"
+  },
+  "phase2": "not re-run; D9 stands (24e97b11: 16/16 still refused). In symlinked-package worktrees the turbo_mcp ladder below again hits the D9 host-effect refusal (not the TauCeti/D10 ownership refusal, which only fires in W/rh with a real .lake/packages dir).",
+  "phase3_resume": {
+   "store": "W/home (8126 replay rows written by f603273/24e97b11 binaries, not 5938: the f603273 turbo_pool N=1 block added rows)",
+   "fresh_daemon": true,
+   "attach_ok": false,
+   "outcome": "stopped by worker at the 30-min cap (deadline); no livelock",
+   "client_error_verbatim": "Shared daemon request failed: Truncated local response",
+   "daemon_stderr_lines": [
+    "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+    "[turbo-lean] pool gate `600b6dc8327af60b4b0efa3482bc6b77ff45d84ae1915e8c031826830043d995`: source/package hygiene over 15930 module(s) 39.3s",
+    "[turbo-lean] pool gate `600b6dc8327af60b4b0efa3482bc6b77ff45d84ae1915e8c031826830043d995`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority); replaying 15930, auditing 819",
+    "[turbo-lean] kernel replay plan: 504 slice(s) of 15930 module(s), budget 17327 MiB (children admitted within 8663 MiB), heaviest estimates [4799, 4796, 4796] MiB"
+   ],
+   "gate_line": "15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority); replaying 15930, auditing 819",
+   "plan_line": "kernel replay plan: 504 slice(s) of 15930 module(s), budget 17327 MiB (children admitted within 8663 MiB), heaviest estimates [4799, 4796, 4796] MiB",
+   "store_authority_reuse": "0 of 8126: rows written by the older binaries are not accepted by bcba6e70 and are re-replayed and overwritten in place (same primary key); authority export from W/home afterwards yields only the 2474 rows re-verified by bcba6e70 -> old rows' replay_mac no longer verifies (authority is binary/build-bound)",
+   "hygiene_s": 39.3,
+   "fresh_rows_at_stop": 2474,
+   "rows_per_min": {
+    "avg_30min": 82,
+    "first_25min": "~50 (1254 rows; 1-2 children, heavy TauCeti slices)",
+    "last_5min": "~220"
+   },
+   "concurrency": "1-2 replay children at spot checks (vs 4 on f603273), spot-check child RSS 3.4-4.0 GiB; 0.5 s sampler peak child RSS 10.2 GiB (estimates in the plan line: <= 4.8 GiB)",
+   "progress_series": {
+    "cols": [
+     "min",
+     "fresh_rows",
+     "anon_gib",
+     "file_gib",
+     "psi_some_avg60"
+    ],
+    "rows": [
+     [
+      0.1,
+      null,
+      0.02,
+      0.0,
+      0.0
+     ],
+     [
+      1.1,
+      null,
+      0.03,
+      0.25,
+      0.29
+     ],
+     [
+      2.1,
+      null,
+      0.06,
+      1.31,
+      0.45
+     ],
+     [
+      3.1,
+      null,
+      0.08,
+      3.19,
+      0.38
+     ],
+     [
+      4.1,
+      null,
+      0.27,
+      9.11,
+      0.24
+     ],
+     [
+      5.1,
+      null,
+      0.31,
+      16.33,
+      1.15
+     ],
+     [
+      6.1,
+      null,
+      0.31,
+      19.04,
+      1.07
+     ],
+     [
+      7.1,
+      null,
+      0.37,
+      17.89,
+      0.39
+     ],
+     [
+      8.1,
+      null,
+      0.43,
+      16.69,
+      0.13
+     ],
+     [
+      9.1,
+      null,
+      0.45,
+      18.24,
+      0.04
+     ],
+     [
+      10.1,
+      null,
+      0.92,
+      18.61,
+      0.75
+     ],
+     [
+      11.1,
+      null,
+      0.71,
+      18.87,
+      1.31
+     ],
+     [
+      12.1,
+      null,
+      0.91,
+      18.37,
+      0.95
+     ],
+     [
+      13.1,
+      null,
+      1.1,
+      17.16,
+      2.91
+     ],
+     [
+      14.1,
+      null,
+      1.72,
+      16.07,
+      3.9
+     ],
+     [
+      15.1,
+      null,
+      2.39,
+      15.6,
+      2.65
+     ],
+     [
+      16.1,
+      null,
+      3.15,
+      15.73,
+      2.02
+     ],
+     [
+      17.1,
+      null,
+      4.02,
+      14.38,
+      4.92
+     ],
+     [
+      25.7,
+      1318,
+      2.68,
+      10.84,
+      0.5
+     ],
+     [
+      26.1,
+      1414,
+      3.07,
+      10.87,
+      0.32
+     ],
+     [
+      26.7,
+      1478,
+      3.62,
+      10.89,
+      0.18
+     ],
+     [
+      27.1,
+      1542,
+      4.08,
+      10.91,
+      0.11
+     ],
+     [
+      27.7,
+      1734,
+      4.51,
+      10.96,
+      0.06
+     ],
+     [
+      28.1,
+      1830,
+      4.83,
+      10.98,
+      0.03
+     ],
+     [
+      28.7,
+      2054,
+      5.37,
+      11.04,
+      0.01
+     ],
+     [
+      29.1,
+      2186,
+      5.85,
+      11.07,
+      0.01
+     ],
+     [
+      29.7,
+      2395,
+      6.21,
+      11.02,
+      0.14
+     ],
+     [
+      30.1,
+      2474,
+      5.97,
+      10.1,
+      1.89
+     ],
+     [
+      30.7,
+      2474,
+      0.0,
+      10.1,
+      1.07
+     ],
+     [
+      31.1,
+      2474,
+      0.0,
+      10.07,
+      0.69
+     ],
+     [
+      31.7,
+      2474,
+      0.0,
+      9.61,
+      0.39
+     ],
+     [
+      32.2,
+      2474,
+      0.0,
+      9.43,
+      0.25
+     ],
+     [
+      32.7,
+      2474,
+      0.0,
+      9.43,
+      0.14
+     ],
+     [
+      33.2,
+      2474,
+      0.0,
+      9.43,
+      0.09
+     ],
+     [
+      33.7,
+      2474,
+      0.0,
+      9.43,
+      0.05
+     ],
+     [
+      34.2,
+      2474,
+      0.0,
+      9.35,
+      0.03
+     ],
+     [
+      34.7,
+      2474,
+      0.0,
+      9.27,
+      0.01
+     ],
+     [
+      35.2,
+      2474,
+      0.0,
+      9.27,
+      0.01
+     ],
+     [
+      35.7,
+      2474,
+      0.0,
+      9.26,
+      0.0
+     ],
+     [
+      36.2,
+      2474,
+      0.0,
+      9.26,
+      0.0
+     ],
+     [
+      36.7,
+      2474,
+      0.0,
+      9.26,
+      0.0
+     ],
+     [
+      37.2,
+      2474,
+      0.0,
+      9.26,
+      0.0
+     ],
+     [
+      37.7,
+      2474,
+      0.0,
+      9.26,
+      0.0
+     ]
+    ],
+    "gap": "sampler broken 03:12-03:21 by a worker edit to authrows.py (fixed); fresh_rows metric added at 03:20"
+   },
+   "peak_rss_largest_child_gib": 10.2,
+   "block_cgroup_peak_gib": 20.65,
+   "block_cgroup_events": {
+    "low": "0",
+    "high": "0",
+    "max": "0",
+    "oom": "0",
+    "oom_kill": "0",
+    "oom_group_kill": "0",
+    "sock_throttled": "0"
+   },
+   "psi_mem_some_avg60_max": 4.92,
+   "vda_read_gib": 39.2,
+   "oom_kills": 0,
+   "assessment": "D3 half-budget admission removed the memory.high reclaim livelock (PSI <= 4.9%, page cache kept ~10-19 GiB) but cut replay throughput to ~82 rows/min average over 30 min; a full 15930-module cold attach would take hours at this rate"
+  },
+  "phase4_subset": {
+   "export": {
+    "entries": 2474,
+    "modules": 2474,
+    "out": "$W/auth_c.bundle",
+    "pubkey": "db83beb160a9a6edb86a1a190ff05737e0c7add8ad14a7d79418604e311f85b7",
+    "status": "ok",
+    "wall_s": 0.07
+   },
+   "import_fresh_home_c2": {
+    "report": {
+     "audit_verified_inserted": 0,
+     "digest_mismatch": 0,
+     "entries": 2474,
+     "env_mismatch": 0,
+     "policy_mismatch": 0,
+     "unresolved": 0,
+     "verified_inserted": 2474
+    },
+    "status": "ok",
+    "wall_s": 60.8
+   },
+   "negatives": {
+    "tampered_valid_hex_digit": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle Ed25519 signature verification failed"
+    },
+    "untrusted_trust_root": {
+     "rc": 1,
+     "error_verbatim": "Error: Authority bundle Ed25519 public key does not match the trusted public key"
+    },
+    "home_c3_rows": 0
+   },
+   "not_run": "attach <60 s, 2nd worktree <5 s, warm re-attach <5 s: impossible without a completed closure (13.5k modules unreplayed)"
+  },
+  "phase5": {
+   "turbo_mcp": [
+    {
+     "label": "c_turbo_mcp_N1",
+     "arm": "turbo_mcp",
+     "n": 1,
+     "round": 1,
+     "checks_done": 7,
+     "checks_total": 7,
+     "timed_out": false,
+     "wall_s": 133.836,
+     "checks_per_min": 3.14,
+     "p50_s": 17.777,
+     "p95_s": 25.024,
+     "p99_s": 27.086,
+     "max_s": 27.602,
+     "correct": 2,
+     "total": 7,
+     "by_category": {
+      "broken": "1/1",
+      "sorry": "1/1",
+      "valid": "0/5"
+     },
+     "errors": 0,
+     "wrong": [
+      {
+       "agent": 1,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "2_have_true",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "4_revert",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "5_have_rfl",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 1,
+       "step": "6_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      }
+     ],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 1.102,
+     "block_start_sys_used_gib": 2.913,
+     "min_avail_gib": 27.321,
+     "max_sum_pss_gib": 0.159,
+     "max_procs": 2,
+     "block_cgroup_peak_gib": 1.143,
+     "oom_kill": 0
+    },
+    {
+     "label": "c_turbo_mcp_N4",
+     "arm": "turbo_mcp",
+     "n": 4,
+     "round": 1,
+     "checks_done": 25,
+     "checks_total": 25,
+     "timed_out": false,
+     "wall_s": 180.927,
+     "checks_per_min": 8.29,
+     "p50_s": 19.053,
+     "p95_s": 30.628,
+     "p99_s": 34.075,
+     "max_s": 35.105,
+     "correct": 5,
+     "total": 25,
+     "by_category": {
+      "broken": "4/4",
+      "sorry": "1/1",
+      "valid": "0/20"
+     },
+     "errors": 0,
+     "wrong": [
+      {
+       "agent": 3,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"map_biprod_lift_neg_biprodAddEquiv_symm\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5636 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5625 only because they import one of those. La"
+      },
+      {
+       "agent": 1,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      },
+      {
+       "agent": 2,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"exists_agreeModEps_of_range_subset\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 8206 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 8190 only because they import one of those. La\", \"k"
+      },
+      {
+       "agent": 3,
+       "step": "2_have_true",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"map_biprod_lift_neg_biprodAddEquiv_symm\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 5636 dependency module(s) are refused: 11 on their own account (host-state dependence, or modules no trust list can admit) and 5625 only because they import one of those. La"
+      },
+      {
+       "agent": 4,
+       "step": "1_unchanged",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"localGroupAlgebra_le_endPreserving\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 10331 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 10315 only because they import one of those. \", \"k"
+      },
+      {
+       "agent": 1,
+       "step": "2_have_true",
+       "verdict": "FAIL",
+       "expected": "PASS",
+       "tail": "{\"decl\": \"New.Variety.exists_primes_over_prod_le\", \"err\": \"Refusing to trust stale external host-effect dependency module(s): 7754 dependency module(s) are refused: 16 on their own account (host-state dependence, or modules no trust list can admit) and 7738 only because they import one of those. La\""
+      }
+     ],
+     "attach_s_max": null,
+     "max_agent_step_procs": 0,
+     "peak_sys_used_delta_gib": 1.226,
+     "block_start_sys_used_gib": 2.996,
+     "min_avail_gib": 27.114,
+     "max_sum_pss_gib": 0.415,
+     "max_procs": 5,
+     "block_cgroup_peak_gib": 0.784,
+     "oom_kill": 0
+    }
+   ],
+   "turbo_mcp_verdicts": {
+    "FAIL | D9 host-effect refusal": 32
+   },
+   "table_md": "| arm | N | rnd | correct (valid/broken/sorry) | checks/min | p50 s | p95 s | p99 s | sysRAM \u0394 GiB | \u03a3PSS GiB | agent-step procs | wall s |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n| turbo_mcp | 1 | 1 | 2/7 (0/5/1/1/1/1) | 3.14 | 17.777 | 25.024 | 27.086 | 1.102 | 0.159 | 0 | 134 |\n| turbo_mcp | 4 | 1 | 5/25 (0/20/4/4/1/1) | 8.29 | 19.053 | 30.628 | 34.075 | 1.226 | 0.415 | 0 | 181 |\n",
+   "turbo_pool": "not run: pool.attach cannot complete (Phase 3 resume)",
+   "stock_lake": "not re-run: independent of turbo-lean SHA; f603273 numbers in sha_f603273.phase5 (N=1/4/16/32: 6.08/14.24/32.46/29.06 checks/min, all correct, 0 OOM)"
+  },
+  "phase3_resume2_same_binary": {
+   "started": "03:34:09Z",
+   "stopped": "03:43:46Z (cap; cgroup killed)",
+   "store": "W/home after resume 1 (2474 rows written by bcba6e70)",
+   "daemon_stderr_lines": [
+    "[turbo-lean] pool.attach: deferred 1 executable-only module(s) out of the CoW base: scripts.Cache",
+    "[turbo-lean] pool gate `600b6dc8327af60b4b0efa3482bc6b77ff45d84ae1915e8c031826830043d995`: source/package hygiene over 15930 module(s) 9.4s",
+    "[turbo-lean] pool gate `600b6dc8327af60b4b0efa3482bc6b77ff45d84ae1915e8c031826830043d995`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 1745 (store authority); replaying 14185, auditing 819",
+    "[turbo-lean] kernel replay plan: 467 slice(s) of 14185 module(s), budget 17327 MiB (children admitted within 8663 MiB), heaviest estimates [4799, 4796, 4323] MiB"
+   ],
+   "gate_line": "15930 module(s), 819 policy-audited; reused 0 (memo) + 1745 (store authority); replaying 14185, auditing 819",
+   "plan_line": "kernel replay plan: 467 slice(s) of 14185 module(s), budget 17327 MiB (children admitted within 8663 MiB), heaviest estimates [4799, 4796, 4323] MiB",
+   "hygiene_s": 9.4,
+   "same_binary_reuse": "1745 of 2474 bcba6e70 rows reused as store authority (729 not reused)",
+   "fresh_rows_at_stop": 316,
+   "replay_started_after_min": 6.8,
+   "series": {
+    "cols": [
+     "min",
+     "fresh_rows",
+     "anon_gib",
+     "file_gib",
+     "psi_some_avg60"
+    ],
+    "rows": [
+     [
+      0.0,
+      0,
+      0.05,
+      0.1,
+      0.0
+     ],
+     [
+      0.8,
+      0,
+      0.25,
+      6.24,
+      0.52
+     ],
+     [
+      1.0,
+      0,
+      0.28,
+      10.68,
+      0.44
+     ],
+     [
+      1.8,
+      0,
+      0.34,
+      15.47,
+      0.7
+     ],
+     [
+      2.0,
+      0,
+      0.36,
+      15.45,
+      0.55
+     ],
+     [
+      2.8,
+      0,
+      0.42,
+      15.32,
+      0.25
+     ],
+     [
+      3.0,
+      0,
+      0.42,
+      15.32,
+      0.19
+     ],
+     [
+      3.8,
+      0,
+      0.42,
+      15.32,
+      0.08
+     ],
+     [
+      4.0,
+      0,
+      0.46,
+      15.17,
+      0.06
+     ],
+     [
+      4.8,
+      0,
+      0.74,
+      15.31,
+      0.76
+     ],
+     [
+      5.0,
+      0,
+      0.7,
+      15.33,
+      0.6
+     ],
+     [
+      5.8,
+      0,
+      0.67,
+      15.06,
+      0.3
+     ],
+     [
+      6.0,
+      0,
+      0.68,
+      15.14,
+      0.23
+     ],
+     [
+      6.8,
+      104,
+      1.13,
+      15.14,
+      0.1
+     ],
+     [
+      7.0,
+      168,
+      1.08,
+      15.1,
+      0.08
+     ],
+     [
+      7.8,
+      236,
+      1.53,
+      14.7,
+      0.06
+     ],
+     [
+      8.0,
+      236,
+      1.68,
+      14.46,
+      0.05
+     ],
+     [
+      8.8,
+      300,
+      2.23,
+      13.74,
+      0.52
+     ],
+     [
+      9.0,
+      308,
+      2.3,
+      13.65,
+      0.84
+     ],
+     [
+      9.8,
+      316,
+      0.0,
+      13.11,
+      1.32
+     ]
+    ]
+   },
+   "livelock": false,
+   "psi_mem_some_avg60_max": 1.32,
+   "attach_ok": false,
+   "note": "warm re-attach and turbo_pool N=1/N=4 skipped (attach did not complete). Duplicate sampler rows (two p3_mon instances)."
+  }
+ },
+ "summary": {
+  "f603273": {
+   "phase0": "ok: turbo-lean f603273d built (120 s), rh 6825a872 unmodified, cache get 262 s, lake build 6 s, 32 worktrees 12.4 s, Git 2.43 without TURBO_LEAN_GIT",
+   "phase1": "unit filters 48/48 pass; p5_cow_zygote_pool 15/15 pass",
+   "phase2": "D9 NOT fixed: in symlinked-package worktrees turbo_check_decl is refused by the stale host-effect gate with the identical 16 EXP-C02 root causes (7754 modules refused, 7738 collateral); in W/rh the request is refused earlier by a NEW Lake-output-ownership refusal for TauCeti (downloadCacheService fail-closed)",
+   "phase3": "cold pool.attach NOT ok: hygiene 42.1 s, gate replaying 15930/auditing 819, ~300-410 rows/min with 4 concurrent workers, then a memory.high reclaim livelock (block peak 22.19 GiB vs scope memory.high 22.56 GiB, PSI 31.8%, 865 GiB disk reads, 0 OOM) stalled replay at 5938 rows; aborted at 41.2 min",
+   "phase4": "export 5938 rows 0.34 s; fresh import 5938/5938 in 115 s; imported-store attach reuses 5137 (identical to origin store) but cannot finish (10793 to replay): <60 s, 2nd worktree <5 s, warm <5 s targets NOT met; all 5 bundle negatives refused; modified .olean -> digest_mismatch 1 + 563 env_mismatch",
+   "phase5": "stock_lake N=1/4/16/32: 6.1/14.2/32.5/29.1 checks/min, all correct, 0 OOM; turbo_mcp N=1/4/16/32: 0 valid (every check refused by D9 gate); turbo_pool blocked (attach timeout at 420 s, N=1 only)"
+  },
+  "24e97b11": {
+   "phase0": "24e97b11 built 66 s (base 50348b72, H-B11 absent)",
+   "phase1": "unit filters (no hb11) 46/46 pass; p5 15/15 pass",
+   "phase2": "B1.4 + symlinked packages clear 0 of 16: all 16 still refuse (8 host-state reads, 8 ProofWidgets include_str), output identical to f603273; W/rh still refused first by TauCeti ownership gate",
+   "phase3": "cold attach NOT ok: same 3 heavy slices co-admitted -> memory.high reclaim livelock at ~6098/15930 rows; stopped at 32.4 min",
+   "phase4": "subset: export 6098, fresh import 6098/6098 (226 s), tamper + untrusted refused",
+   "phase5": "not re-run (see phase5.reason)"
+  },
+  "bcba6e70": {
+   "phase1": "unit filters (no hb11) 46/46",
+   "phase3": "resume on W/home: reused 0 of 8126 (old-binary rows not accepted); plan line present; no livelock (PSI<=4.9%) but 2474/15930 rows in 30 min (~82/min) -> attach not ok within cap",
+   "phase4": "export 2474 / import 2474/2474 (61 s); tamper + untrusted refused; attach targets not runnable",
+   "phase5": "turbo_mcp N=1,4: 0 valid, 32/32 D9 refusals; turbo_pool not runnable; stock_lake reused from f603273",
+   "phase3_resume2": "same-binary resume: reused 1745/2474 store authority, replaying 14185 (467 slices); 316 rows in ~4 min of replay, PSI <= 0.84%, no livelock; stopped at 03:44Z cap"
+  }
+ },
+ "wall": {
+  "start_unix": 1797551229,
+  "end_unix": 1797565446,
+  "total_min": 236
+ },
+ "deliverables": {
+  "results_json": "$W/results.json",
+  "logs_tar_gz": "$W/logs.tar.gz",
+  "logs_tar_gz_bytes": 2424747
+ }
+}

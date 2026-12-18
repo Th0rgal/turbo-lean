@@ -2971,6 +2971,7 @@ pub(crate) struct AttachedWorktree {
     pub toolchain: String,
     pub toolchain_policy: String,
     pub base_label: String,
+    pub full_base_label: String,
     pub attach_delta_label: String,
     pub delta_label: String,
     pub checked_delta_labels: std::collections::HashSet<String>,

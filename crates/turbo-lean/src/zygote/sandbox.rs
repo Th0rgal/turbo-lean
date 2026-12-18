@@ -117,6 +117,329 @@ fn search_path(raw: &str, snapshot: &Path, tc: &Path) -> Result<String> {
 
 const SANDBOX_STAGING_DIR: &str = "/tmp/turbo-lean-staging";
 
+/// Environment toggle for unprivileged Linux Landlock filesystem/TCP defense-in-depth
+/// (`"0"|"false"|"off"` disables; `"1"|"true"|"auto"` or unset enables when supported).
+pub const SANDBOX_LANDLOCK_ENV: &str = "TURBO_LEAN_SANDBOX_LANDLOCK";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LandlockOutcome {
+    Enforced { abi: u32 },
+    Unsupported,
+    Disabled,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+))]
+mod landlock_raw {
+    pub const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    pub const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    pub const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+
+    pub const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    pub const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+
+    pub const ACCESS_FS_EXECUTE: u64 = 1 << 0;
+    pub const ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
+    pub const ACCESS_FS_READ_FILE: u64 = 1 << 2;
+    pub const ACCESS_FS_READ_DIR: u64 = 1 << 3;
+    pub const ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+
+    pub const ACCESS_NET_BIND_TCP: u64 = 1 << 0;
+    pub const ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+
+    #[repr(C)]
+    pub struct LandlockRulesetAttr {
+        pub handled_access_fs: u64,
+        pub handled_access_net: u64,
+    }
+
+    #[repr(C, packed)]
+    pub struct LandlockPathBeneathAttr {
+        pub allowed_access: u64,
+        pub parent_fd: i32,
+    }
+
+    pub fn handled_fs_for_abi(abi: u32) -> u64 {
+        match abi {
+            0 => 0,
+            1 => (1u64 << 13) - 1,
+            2 => (1u64 << 14) - 1,
+            _ => (1u64 << 15) - 1, // ABI v3 & v4
+        }
+    }
+}
+
+/// Probe the highest Linux Landlock ABI supported by the running kernel, clamped to ABI v1..=v4.
+pub fn probe_landlock_abi() -> Option<u32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+    ))]
+    {
+        let rc = unsafe {
+            libc::syscall(
+                landlock_raw::SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+                landlock_raw::LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        if rc >= 1 {
+            Some((rc as u32).min(4))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+    )))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parse_landlock_mode_from(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim) {
+        None | Some("") => None,
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") => Some(false),
+        Some(_) => Some(true),
+    }
+}
+
+/// Pre-allocated Landlock policy safe to apply inside `CommandExt::pre_exec` with zero post-fork
+/// heap allocations.
+#[derive(Debug, Clone)]
+pub struct PreparedLandlockPolicy {
+    entries: Vec<(std::ffi::CString, bool)>,
+    restrict_tcp: bool,
+}
+
+impl PreparedLandlockPolicy {
+    pub fn build(ro_paths: &[&Path], rw_paths: &[&Path], restrict_tcp: bool) -> Result<Self> {
+        let mut entries = Vec::with_capacity(ro_paths.len() + rw_paths.len());
+        let mut push_path = |p: &Path, writable: bool| -> Result<()> {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                let c = std::ffi::CString::new(p.as_os_str().as_bytes())
+                    .with_context(|| format!("NUL byte in Landlock path `{}`", p.display()))?;
+                entries.push((c, writable));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (p, writable);
+            }
+            Ok(())
+        };
+        for p in ro_paths {
+            push_path(p, false)?;
+        }
+        for p in rw_paths {
+            push_path(p, true)?;
+        }
+        Ok(Self {
+            entries,
+            restrict_tcp,
+        })
+    }
+
+    /// Apply this Landlock ruleset in the current process / post-`fork` child (`pre_exec`-safe:
+    /// performs zero heap allocation). Gracefully returns `Ok(LandlockOutcome::Unsupported)` on
+    /// kernels without Landlock enabled.
+    pub fn apply_in_child(&self) -> std::io::Result<LandlockOutcome> {
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        ))]
+        {
+            use landlock_raw::*;
+            let Some(abi) = probe_landlock_abi() else {
+                return Ok(LandlockOutcome::Unsupported);
+            };
+            let handled_fs = handled_fs_for_abi(abi);
+            let use_net = abi >= 4 && self.restrict_tcp;
+            let attr = LandlockRulesetAttr {
+                handled_access_fs: handled_fs,
+                handled_access_net: if use_net {
+                    ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
+                } else {
+                    0
+                },
+            };
+            let attr_size = if use_net { 16usize } else { 8usize };
+            let ruleset_fd = unsafe {
+                libc::syscall(
+                    SYS_LANDLOCK_CREATE_RULESET,
+                    &attr as *const LandlockRulesetAttr,
+                    attr_size,
+                    0u32,
+                )
+            };
+            if ruleset_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                    return Ok(LandlockOutcome::Unsupported);
+                }
+                return Err(err);
+            }
+            let rfd = ruleset_fd as libc::c_int;
+            for (c_path, writable) in &self.entries {
+                let pfd = unsafe { libc::open(c_path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+                if pfd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ENOENT) {
+                        continue;
+                    }
+                    unsafe { libc::close(rfd) };
+                    return Err(err);
+                }
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let fstat_rc = unsafe { libc::fstat(pfd, &mut st) };
+                if fstat_rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    unsafe {
+                        libc::close(pfd);
+                        libc::close(rfd);
+                    }
+                    return Err(err);
+                }
+                let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+                let allowed_access = match (*writable, is_dir) {
+                    (false, true) => ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR,
+                    (false, false) => ACCESS_FS_EXECUTE | ACCESS_FS_READ_FILE,
+                    (true, true) => handled_fs,
+                    (true, false) => {
+                        (ACCESS_FS_EXECUTE
+                            | ACCESS_FS_READ_FILE
+                            | ACCESS_FS_WRITE_FILE
+                            | ACCESS_FS_TRUNCATE)
+                            & handled_fs
+                    }
+                };
+                let rule = LandlockPathBeneathAttr {
+                    allowed_access,
+                    parent_fd: pfd,
+                };
+                let add_rc = unsafe {
+                    libc::syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        rfd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        &rule as *const LandlockPathBeneathAttr,
+                        0u32,
+                    )
+                };
+                let add_err = if add_rc < 0 {
+                    Some(std::io::Error::last_os_error())
+                } else {
+                    None
+                };
+                unsafe { libc::close(pfd) };
+                if let Some(err) = add_err {
+                    unsafe { libc::close(rfd) };
+                    return Err(err);
+                }
+            }
+            if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                let err = std::io::Error::last_os_error();
+                unsafe { libc::close(rfd) };
+                return Err(err);
+            }
+            let restrict_rc =
+                unsafe { libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, rfd, 0u32) };
+            let restrict_err = if restrict_rc < 0 {
+                Some(std::io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe { libc::close(rfd) };
+            if let Some(err) = restrict_err {
+                if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) {
+                    return Ok(LandlockOutcome::Unsupported);
+                }
+                return Err(err);
+            }
+            Ok(LandlockOutcome::Enforced { abi })
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")
+        )))]
+        {
+            Ok(LandlockOutcome::Unsupported)
+        }
+    }
+}
+
+// A filesystem-restricted process cannot perform bubblewrap's mount operations.
+// Let bubblewrap finish first, then resolve the policy paths in its new namespace.
+// Keep the launcher separate from the workload's library search path.
+#[cfg(target_os = "linux")]
+pub(crate) fn use_landlock() -> bool {
+    parse_landlock_mode_from(std::env::var(SANDBOX_LANDLOCK_ENV).ok().as_deref())
+        .unwrap_or_else(|| !crate::module_builder::is_test_bwrap_override_active())
+        && probe_landlock_abi().is_some()
+}
+
+#[cfg(target_os = "linux")]
+const LAUNCHER: &str = "/.turbo-lean-landlock";
+#[cfg(target_os = "linux")]
+pub(crate) const LANDLOCK_EXEC: &str = "__landlock-exec";
+
+/// Caller appends `-- PROGRAM ARGS...`. Only mount the executable, never its parent.
+#[cfg(target_os = "linux")]
+pub(crate) fn append_landlock_launcher(
+    cmd: &mut Command,
+    ro: &[&Path],
+    scratch: Option<&Path>,
+    library_path: &str,
+) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    // Cargo's unit test harness cannot dispatch private CLI commands.
+    #[cfg(test)]
+    let exe = exe.ancestors().skip(1)
+        .map(|dir| dir.join("turbo-lean"))
+        .find(|path| path.is_file())
+        .context("build the launcher first with cargo build -p turbo-lean")?;
+    ensure!(exe.is_file(), "missing sandbox launcher {}", exe.display());
+    cmd.arg("--ro-bind").arg(exe).arg(LAUNCHER)
+        .args(["--", LAUNCHER, LANDLOCK_EXEC, library_path])
+        .arg(scratch.unwrap_or(Path::new("")))
+        .args(ro);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn landlock_exec(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let library_path = args.next().context("missing library path")?;
+    let scratch = args.next().context("missing scratch path")?;
+    let roots: Vec<_> = args.by_ref().take_while(|a| a != "--").collect();
+    let program = args.next().context("missing Landlock workload")?;
+    ensure!(Path::new(&program).is_absolute(), "expected absolute workload path");
+    let mut ro = vec![Path::new("/usr"), Path::new("/bin"), Path::new("/lib"),
+        Path::new("/lib64"), Path::new("/etc")];
+    ro.extend(roots.iter().map(Path::new));
+    let mut rw = vec![Path::new("/tmp"), Path::new("/proc"), Path::new("/dev")];
+    if !scratch.is_empty() {
+        rw.push(Path::new(&scratch));
+    }
+    let policy = PreparedLandlockPolicy::build(&ro, &rw, true)?;
+    ensure!(
+        matches!(policy.apply_in_child()?, LandlockOutcome::Enforced { .. }),
+        "Landlock unavailable inside sandbox after successful host probe"
+    );
+    let mut child = Command::new(program);
+    if !library_path.is_empty() {
+        child.env("LD_LIBRARY_PATH", library_path);
+    }
+    Err(child.args(args).exec()).context("launch Landlock workload")
+}
+
 /// Only the verified closure, toolchain, worker and runtime libraries cross
 /// the boundary. Never fall back to a live project tree on snapshot failure.
 #[allow(clippy::too_many_arguments)]
@@ -204,7 +527,7 @@ pub(super) fn sandboxed_zygote_command(
             vars.push((key, value.clone()));
         }
     }
-    let mut cmd = Command::new(bwrap);
+    let mut cmd = Command::new(&bwrap);
     cmd.env_clear().args([
         "--unshare-all",
         "--new-session",
@@ -242,7 +565,14 @@ pub(super) fn sandboxed_zygote_command(
             mounted.push(path);
         }
     }
-    cmd.args(["--chdir", "/tmp", "--"]).arg(zygote);
+    cmd.args(["--chdir", "/tmp"]);
+    #[cfg(target_os = "linux")]
+    if use_landlock() {
+        let mut ro = vec![Path::new("/nix/store")];
+        ro.extend(mounted.iter().map(PathBuf::as_path));
+        append_landlock_launcher(&mut cmd, &ro, None, "")?;
+    }
+    cmd.arg("--").arg(zygote);
     Ok(cmd)
 }
 
@@ -444,6 +774,114 @@ wait
             }
         }
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn landlock_launcher_runs_after_bubblewrap_mounts() -> Result<()> {
+        let _lock = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if probe_landlock_abi().is_none() {
+            eprintln!("kernel does not support Landlock");
+            return Ok(());
+        }
+        let project = std::env::current_dir()?;
+        let bwrap = crate::module_builder::probe_bwrap_sandbox(&project);
+        let mut cmd = Command::new(bwrap.as_deref().unwrap_or(Path::new("bwrap")));
+        cmd.env_clear().args([
+            "--unshare-all", "--new-session", "--die-with-parent", "--clearenv",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        ]);
+        for dir in ["/usr", "/bin", "/lib", "/lib64", "/nix/store", "/etc/ld.so.cache"] {
+            cmd.args(["--ro-bind-try", dir, dir]);
+        }
+        // Identical writable tmpfs mounts. Only /scratch is in the Landlock policy.
+        cmd.args(["--tmpfs", "/scratch", "--tmpfs", "/unlisted", "--chdir", "/tmp"]);
+        append_landlock_launcher(
+            &mut cmd,
+            &[Path::new("/nix/store")],
+            Some(Path::new("/scratch")),
+            "/usr/lib",
+        )?;
+        cmd.args([
+            "--", "/bin/sh", "-ec",
+            r#"test "$LD_LIBRARY_PATH" = /usr/lib
+               test "$1" = "two words"
+               echo ok > /tmp/ok
+               echo ok > /scratch/ok
+               test -d /unlisted
+               if (echo unexpected > /unlisted/probe) 2>/dev/null; then
+                   echo "unlisted tmpfs was writable" >&2
+                   exit 1
+               fi
+               echo ready"#,
+            "sh", "two words",
+        ]);
+        let args: Vec<_> = cmd.get_args().collect();
+        let sep = args.iter().position(|a| *a == "--").unwrap();
+        assert_eq!(args[sep + 1], LAUNCHER);
+        assert_eq!(args[sep + 2], LANDLOCK_EXEC);
+        assert!(args[..sep].contains(&std::ffi::OsStr::new("--tmpfs")));
+        if bwrap.is_none() {
+            ensure!(std::env::var_os("GITHUB_ACTIONS").is_none(), "CI requires real bubblewrap");
+            eprintln!("bubblewrap unavailable for combined startup test");
+            return Ok(());
+        }
+        let output = cmd.output()?;
+        ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"ready\n");
+        Ok(())
+    }
+
+    #[test]
+    fn landlock_restricts_unlisted_paths_and_allows_granted_rw_hierarchy() -> Result<()> {
+        let Some(abi) = probe_landlock_abi() else {
+            return Ok(());
+        };
+        assert!((1..=4).contains(&abi), "clamped Landlock ABI must be in 1..=4, got {abi}");
+        let dir = std::env::temp_dir().join(format!("landlock_test_{}", crate::pack::next_tmp_id()));
+        let allowed = dir.join("allowed");
+        let forbidden = dir.join("forbidden");
+        fs::create_dir_all(&allowed)?;
+        fs::create_dir_all(&forbidden)?;
+        let secret = forbidden.join("secret.txt");
+        fs::write(&secret, "top-secret\n")?;
+        let out_ok = allowed.join("ok.txt");
+
+        let policy = PreparedLandlockPolicy::build(
+            &[
+                Path::new("/bin"),
+                Path::new("/usr"),
+                Path::new("/lib"),
+                Path::new("/lib64"),
+                Path::new("/etc"),
+                Path::new("/nix"),
+            ],
+            &[allowed.as_path(), Path::new("/dev")],
+            true,
+        )?;
+        let script = format!(
+            "echo allowed > {:?} && ! cat {:?} >/dev/null 2>&1 && ! touch {:?}/evil 2>/dev/null",
+            out_ok, secret, forbidden
+        );
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(&script);
+        unsafe {
+            cmd.pre_exec(move || {
+                match policy.apply_in_child()? {
+                    LandlockOutcome::Enforced { .. } => Ok(()),
+                    other => Err(std::io::Error::other(format!("unexpected {other:?}"))),
+                }
+            });
+        }
+        let status = cmd.status()?;
+        let ok_contents = fs::read_to_string(&out_ok).unwrap_or_default();
+        let evil_exists = forbidden.join("evil").exists();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(status.success(), "Landlock child check failed: {status}");
+        assert_eq!(ok_contents.trim(), "allowed");
+        assert!(!evil_exists, "Landlock failed to block write to forbidden directory");
         Ok(())
     }
 }
