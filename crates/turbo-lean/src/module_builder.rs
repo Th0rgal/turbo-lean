@@ -23685,6 +23685,52 @@ lean_lib «Analysis» where
         Ok(())
     }
 
+    /// EXP-B06 part 1 (teorth/analysis: mathlib fc4f59e5, batteries b4b25a38): the seven reviewed
+    /// root causes of EXP-B05's analysis refusal are admitted only at their exact digests; the global
+    /// `says` taint is unchanged (NormNum.Ineq is admitted as a Prop-only user, not by relaxing it), and
+    /// users of FindDeprecations' command or helpers and of the old Frontend namespace stay tainted.
+    #[test]
+    fn analysis_pin_audited_roots_are_digest_exact_b06() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for (module, file) in [
+            ("Mathlib.Tactic.Linter.Header", "mathlib-fc4f59e5-Linter-Header.lean"),
+            ("Mathlib.Tactic.Linter.UnusedTactic", "mathlib-fc4f59e5-Linter-UnusedTactic.lean"),
+            ("Batteries.Tactic.Lint.Frontend", "batteries-b4b25a38-Tactic-Lint-Frontend.lean"),
+            ("Mathlib.Tactic.Says", "mathlib-fc4f59e5-Tactic-Says.lean"),
+            ("Mathlib.Tactic.Linter.ValidatePRTitle", "mathlib-fc4f59e5-Linter-ValidatePRTitle.lean"),
+            ("Mathlib.Tactic.Linter.FindDeprecations", "mathlib-fc4f59e5-Linter-FindDeprecations.lean"),
+            ("Mathlib.Tactic.NormNum.Ineq", "mathlib-fc4f59e5-NormNum-Ineq.lean"),
+        ] {
+            let src = fs::read_to_string(fixtures.join(file))?;
+            assert!(crate::splitter::audited_pinned_module(module, blake3::hash(src.as_bytes()).as_bytes()).is_some(), "{module} at its reviewed digest");
+            assert!(crate::splitter::audited_pinned_module(module, blake3::hash(format!("{src}\n").as_bytes()).as_bytes()).is_none(), "{module}: one more byte");
+            assert!(crate::splitter::audited_pinned_module("Mathlib.Other", blake3::hash(src.as_bytes()).as_bytes()).is_none(), "{module}: per module");
+            assert!(crate::splitter::pinned_dep_source_may_read_host_state(&src), "{module}: unaudited, the source is still refused");
+        }
+        // NormNum.Ineq: the same `says` moved into a `def` is a different digest (not admitted), and the
+        // global taint still applies to every other `says` user.
+        let ineq = fs::read_to_string(fixtures.join("mathlib-fc4f59e5-NormNum-Ineq.lean"))?;
+        let moved = format!("{ineq}\ndef leak : Nat := by simp? says exact 0\n");
+        assert!(crate::splitter::audited_pinned_module("Mathlib.Tactic.NormNum.Ineq", blake3::hash(moved.as_bytes()).as_bytes()).is_none());
+        for src in [
+            "theorem t (n : Nat) : n + 0 = n := by simp? says simp only [Nat.add_zero]",
+            "#clear_deprecations \"2024-01-01\" \"2024-02-01\"",
+            "#clear_deprecations \"2024-01-01\" \"2024-02-01\" really",
+            "open Mathlib.Tactic in\ndef x := rewriteOneFile",
+            "def y := Mathlib.Tactic.deprecatedHashMap",
+            "open Batteries.Tactic.Lint in\ndef z := lintCore",
+            "#lint",
+        ] {
+            assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
+            assert!(crate::splitter::source_may_read_host_state(src), "{src}");
+        }
+        // `Mathlib.Tactic`'s umbrella shape (imports only) and same-named words elsewhere stay clean.
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state(
+            "module\npublic import Mathlib.Tactic.Linter.FindDeprecations\npublic import Mathlib.Tactic.NormNum.Ineq\npublic import Batteries.Tactic.Lint.Frontend\n"));
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state("def removeRanges := 1\ndef parseLine := 2\ndef validateTitle := 3\n"));
+        Ok(())
+    }
+
     /// H-B11a' Mechanism B: a reviewed clean pinned module is reused only at exactly its reviewed
     /// source digest, on both the cached and raw paths, never in untrusted mode; sources that use its
     /// invoking syntax or call its host-reading helpers keep reading host state in both detectors.

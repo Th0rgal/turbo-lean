@@ -871,6 +871,102 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             three containers holding the kind name (an importer reading one could rebuild the kind). \
             `#show_kind` and `allow_unused_tactic` read no host state.",
     },
+    // EXP-B06 (teorth/analysis 554b68e7: mathlib fc4f59e5, batteries b4b25a38, Lean v4.36.0). Each entry
+    // is pinned to its own exact source; the b19a33db / 18769424 entries above are unaffected.
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Linter.Header",
+        source_blake3: "8bdac82fc3d8c69cd1f5c2f5eaea395c311652d02a05669d25e1ce76f413f504",
+        invoked_by: &[],
+        host_helpers: &[("isInLibraryRoot", "Mathlib.Linter"), ("inLibraryRootMutex", "Mathlib.Linter"), ("headerLinter", "Mathlib.Linter.Style.Header")],
+        review: "mathlib fc4f59e5 (Lean v4.36.0). Same effects as the b19a33db entry: own elaboration reads no \
+            host state (`initialize inLibraryRootMutex`, `initialize addLinter headerLinter`, options, a pure \
+            header parser). Registered linter `headerLinter` (a plain linter here, first command only): \
+            `pathExists`/`readFile` of the library root (`isInLibraryRoot`, cached in the mutex) and \
+            `directoryDependencyCheck`'s file reads; output only warnings, errors and import suggestions. \
+            Lean v4.36 `runLinters` restores the command state except messages and trace state \
+            (Elab/Command.lean:380): diagnostics and build success, never an importer's `.olean`.",
+    },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Linter.UnusedTactic",
+        source_blake3: "681ee51d89fdd72f9a8bd55e3a6cc80e06b404cff483149388d559662a868947",
+        invoked_by: &[],
+        host_helpers: &[
+            ("ignoreTacticKindsRef", "Mathlib.Linter.UnusedTactic"),
+            ("initialAllowedUnusedTactics", "Mathlib.Linter.UnusedTactic"),
+            ("allowedUnusedTacticExt", "Mathlib.Linter.UnusedTactic"),
+        ],
+        review: "mathlib fc4f59e5. Same contract as the b19a33db entry (differences: the `swap_var` special \
+            case instead of `seq_focus` padding, doc text): no host read; names `Mathlib.Tactic.Says.says` \
+            only as data in `initialAllowedUnusedTactics` and `ignoreTacticKindsRef`; linter output is \
+            diagnostics only (Lean v4.36 Elab/Command.lean:380).",
+    },
+    AuditedPinnedModule {
+        module: "Batteries.Tactic.Lint.Frontend",
+        source_blake3: "b57a0f7ca99b03fcbdf1bd5452ad17dd737d40e6345080943daad6550f35f547",
+        invoked_by: &["#lint", "#list_linters"],
+        host_helpers: &[
+            ("lintCore", "Batteries.Tactic.Lint"), ("mapOnWorkers", "Batteries.Tactic.Lint"), ("lintDecl", "Batteries.Tactic.Lint"),
+            ("groupedByFilename", "Batteries.Tactic.Lint"), ("formatLinterResults", "Batteries.Tactic.Lint"),
+            ("traceLintCore", "Batteries.Tactic.Lint"), ("traceLint", "Batteries.Tactic.Lint"),
+        ],
+        review: "batteries b4b25a38 (the module before its rename to `Batteries.Linter.Frontend`; everything lives \
+            in `Batteries.Tactic.Lint`, no aliases). Same code and effects as the 18769424 entry: \
+            `LEAN_NUM_THREADS`, hardware concurrency, `IO.monoMsNow`, `IO.mkRef`, dedicated `EIO.asTask` \
+            workers (`lintCore`, `mapOnWorkers`), the source search path and `findWithExt` \
+            (`groupedByFilename`), stdout (`traceLintCore`, `traceLint`), each registered linter's test \
+            (`lintDecl`); all only inside `#lint` or the listed helpers; `#list_linters` reads the extension.",
+    },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Says",
+        source_blake3: "f06d5a0807e906288213e3a1059f80899d93b3171c93760f59cf0e788c5612b9",
+        invoked_by: &["says"],
+        host_helpers: &[("says", "Mathlib.Tactic.Says")],
+        review: "mathlib fc4f59e5. Identical code to the b19a33db entry (only the `set_option doc.verso*` lines \
+            differ): `IO.getEnv \"CI\"` inside the `says` elab_rules selects whose proof term closes the goal, \
+            so every user of `says` (and of the syntax kind) stays tainted.",
+    },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Linter.ValidatePRTitle",
+        source_blake3: "77632af8ff95b3724a07b4ed2f8b01fd4b7998aac6dcc4f6c47be1f7fd532ceb",
+        invoked_by: &[],
+        host_helpers: &[],
+        review: "mathlib fc4f59e5. Own elaboration: eleven `#eval Parser.run prTitle \"<literal>\"` checks under \
+            `#guard_msgs` - pure parser runs on string literals (no `IO`, no environment or file access), \
+            deterministic output compared by `#guard_msgs`; they add no declaration. `prTitle`, \
+            `isAbbreviation`, `validateTitle` are pure. No host read anywhere in the module.",
+    },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Linter.FindDeprecations",
+        source_blake3: "9d5c8ce012f88255517504a22d1806d27b5000601a1f815caa779a348d393b41",
+        invoked_by: &["#clear_deprecations"],
+        host_helpers: &[
+            ("getPosAfterImports", "Mathlib.Tactic"), ("addAfterImports", "Mathlib.Tactic"),
+            ("deprecatedHashMap", "Mathlib.Tactic"), ("removeDeprecations", "Mathlib.Tactic"),
+            ("rewriteOneFile", "Mathlib.Tactic"),
+        ],
+        review: "mathlib fc4f59e5. Own elaboration: no host read (a local `ToString` instance, structures, \
+            defs, one `elab`). Host effects - `IO.FS.readFile` (`getPosAfterImports`, `addAfterImports`, \
+            `deprecatedHashMap`, `removeDeprecations`, `rewriteOneFile`), `IO.FS.writeFile`, \
+            `IO.FS.removeFile` and running `lake build` (`IO.Process.output`, `rewriteOneFile`) - happen \
+            only inside `#clear_deprecations` or those helpers. `repos`, `getDeprecatedInfo` (environment \
+            only), `removeRanges`, `parseLine`, `importLT` read no host state.",
+    },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.NormNum.Ineq",
+        source_blake3: "8d63de1f6a562e0543a97e573a9590e4b5b221208ad73fb8787af7190132b4c0",
+        invoked_by: &[],
+        host_helpers: &[],
+        review: "mathlib fc4f59e5. A `says` USER, admitted under the Director's Prop-only ruling (the global \
+            `says` taint is unchanged): its only two `says` (lines 102, 138: `simp? at h says simp only [...] \
+            at h`) are inside the tactic proofs of `theorem isNNRat_lt_true` and `theorem isRat_lt_true`. \
+            With `CI` set the goal is closed by `simp?`'s proof, otherwise by `simp only`'s: two proofs of \
+            the same `Prop`, definitionally equal to every importer (proof irrelevance). No `def`, \
+            `instance` or `norm_num` extension body uses `says`, and nothing else reads host state. The \
+            reused `.olean` is still kernel-replayed with every imported module before a check uses it, \
+            and reuse stays local (never flattened into a trusted publication). Caveats: the set of \
+            auxiliary declarations `simp` adds while proving may differ between the two runs (all are \
+            theorems that nothing names), and build success may differ (CI re-verifies the suggestion).",
+    },
     AuditedPinnedModule {
         module: "Plausible.Testable",
         source_blake3: "fb50d6fbf6c8fbd5ef5d032cc072f0e1123ed019c703521eb89b8a2b38142ee4",
