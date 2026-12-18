@@ -4155,7 +4155,8 @@ pub(crate) struct LakeInputSeedPlan {
     /// fails at config resolution; only the dependency case is live.
     pub(crate) unsupported_input_exes: Vec<String>,
     /// Whether the seed lists are live: some package declares Lake file inputs and the project
-    /// has a Lake config. When false, the three seed lists are empty.
+    /// has a Lake config. When false, `lib_seeds` and `dag_seeds` are empty (the input and
+    /// `unsupported_input_exes` lists are filled from the configs either way).
     pub(crate) seeds_live: bool,
 }
 
@@ -4214,7 +4215,7 @@ pub(crate) fn lake_input_seed_plan(
     let mut input_libs: Vec<String> = Vec::new();
     let mut input_exes: Vec<String> = Vec::new();
     let mut input_exe_dag_seeds: Vec<String> = Vec::new();
-    let mut unsupported_input_exes: Vec<String> = Vec::new();
+    let mut unsupported_input_exes_with_reasons: Vec<(String, String)> = Vec::new();
     if !cfg.root_pkg.inputs.is_empty() {
         input_libs.extend(
             cfg.root_pkg
@@ -4239,13 +4240,24 @@ pub(crate) fn lake_input_seed_plan(
                     input_libs.push(name);
                 }
             }
-            // One spec source, so an `unsupported` executable (a duplicate root in a
-            // dependency) never lands in the refresh or seed lists; name it instead of
-            // dropping it silently, so the caller can defer the inputs digest.
-            for e in dp.exes.iter().filter(|e| !e.needs.is_empty() && e.unsupported.is_some()) {
-                unsupported_input_exes.push(format!("{}/{}", dp_base, e.name));
+            // The spec source is the one predicate: an input-bearing executable it yields no
+            // spec for (an `unsupported` duplicate root today, any future refusal alike) is
+            // named, with the reader's reason, instead of being dropped silently, so the
+            // caller can defer the inputs digest and the user can see which dependency config
+            // to fix. Computed as the complement of the yielded specs, never as a second
+            // hand copy of the filter.
+            let kept: Vec<(String, String)> =
+                crate::module_builder::pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty()).collect();
+            for e in dp.exes.iter().filter(|e| !e.needs.is_empty()) {
+                let spec = crate::module_builder::exe_lake_build_spec(dp, e);
+                if !kept.iter().any(|(k, _)| *k == spec) {
+                    unsupported_input_exes_with_reasons.push((
+                        format!("{}/{}", dp_base, e.name),
+                        e.unsupported.clone().unwrap_or_default(),
+                    ));
+                }
             }
-            for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty()) {
+            for (exe, default) in kept {
                 input_exes.push(exe);
                 input_exe_dag_seeds.push(default);
             }
@@ -4263,14 +4275,25 @@ pub(crate) fn lake_input_seed_plan(
             skipped_libs.join(", ")
         );
     }
-    unsupported_input_exes.sort();
-    unsupported_input_exes.dedup();
-    if !unsupported_input_exes.is_empty() {
+    unsupported_input_exes_with_reasons.sort();
+    unsupported_input_exes_with_reasons.dedup();
+    if !unsupported_input_exes_with_reasons.is_empty() {
+        // The deferral has no fix inside this run: it clears only when the named dependency
+        // config changes, so the message carries the reader's reason (the duplicate root and
+        // the config path) rather than an actionless "deferring".
+        let detail: Vec<String> = unsupported_input_exes_with_reasons
+            .iter()
+            .map(|(spec, why)| if why.is_empty() { spec.clone() } else { format!("{spec}: {why}") })
+            .collect();
         eprintln!(
-            "[turbo-lean] Lake file inputs changed: input-bearing executables with unsupported configs cannot be refreshed; deferring the inputs digest ({})",
-            unsupported_input_exes.join(", ")
+            "[turbo-lean] Lake file inputs changed: input-bearing executables with unsupported configs cannot be refreshed, so the inputs digest stays deferred and every later check repeats this refresh until the named dependency config is fixed ({})",
+            detail.join("; ")
         );
     }
+    let unsupported_input_exes: Vec<String> = unsupported_input_exes_with_reasons
+        .into_iter()
+        .map(|(spec, _)| spec)
+        .collect();
     let has_pkg_inputs =
         !cfg.root_pkg.inputs.is_empty() || cfg.dep_pkgs.iter().any(|dp| !dp.inputs.is_empty());
     let seeds_live = has_pkg_inputs && has_lake_config(dir);

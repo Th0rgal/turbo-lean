@@ -9630,7 +9630,17 @@ pub(crate) fn input_bearing_libs_for_module(cfg: &ProjectConfig, mod_name: &str)
 /// `resolve_requested_exe_link_targets` has always spelled it), where dropping the `«»` for a
 /// name that is no plain identifier would give the same target two spellings.
 pub(crate) fn exe_lake_build_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
-    format!("@{}/{}:exe", pkg_target_base_name(pkg), exe.name)
+    format!("{}:exe", exe_lake_target_base(pkg, exe))
+}
+
+/// The Lake build key of `exe`'s package-default facet: `@<pkg>/<exe>:default`, on the same
+/// `@<pkg>/<exe>` spelling as [`exe_lake_build_spec`].
+pub(crate) fn exe_lake_default_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
+    format!("{}:default", exe_lake_target_base(pkg, exe))
+}
+
+fn exe_lake_target_base(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
+    format!("@{}/{}", pkg_target_base_name(pkg), exe.name)
 }
 
 /// The `(:exe, :default)` Lake build keys of every executable of `pkg` that `filter` admits,
@@ -9645,7 +9655,7 @@ pub(crate) fn pkg_exe_lake_build_specs<'a>(
     pkg.exes
         .iter()
         .filter(move |e| e.unsupported.is_none() && filter(e))
-        .map(move |e| (exe_lake_build_spec(pkg, e), format!("@{}/{}:default", pkg_target_base_name(pkg), e.name)))
+        .map(move |e| (exe_lake_build_spec(pkg, e), exe_lake_default_spec(pkg, e)))
 }
 
 /// Every `lean_exe` target (formatted as `@<pkg>/<exe>:exe`) whose root module is `mod_name`.
@@ -9659,18 +9669,12 @@ pub(crate) fn pkg_exe_lake_build_specs<'a>(
 /// duplicate root in a dependency) is never returned: its build key would have Lake evaluate
 /// the very configuration the reader refused.
 pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for exe in &cfg.root_pkg.exes {
-        if exe.unsupported.is_none() && exe.root == mod_name {
-            out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
-        }
-    }
+    // Built on the one spec source, so the unsupported filter cannot drift from it.
+    let mut out: Vec<String> = pkg_exe_lake_build_specs(&cfg.root_pkg, |e| e.root == mod_name)
+        .map(|(exe, _)| exe)
+        .collect();
     for dp in &cfg.dep_pkgs {
-        for exe in &dp.exes {
-            if exe.unsupported.is_none() && exe.root == mod_name {
-                out.push(exe_lake_build_spec(dp, exe));
-            }
-        }
+        out.extend(pkg_exe_lake_build_specs(dp, |e| e.root == mod_name).map(|(exe, _)| exe));
     }
     out
 }
@@ -9679,23 +9683,22 @@ pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec
 /// whose root module is `mod_name`; an `unsupported` executable is left out, as in
 /// [`exe_targets_for_module`].
 pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
+    // Built on the one spec source, like [`exe_targets_for_module`].
     let mut out = Vec::new();
     if !cfg.root_pkg.inputs.is_empty() {
-        for exe in &cfg.root_pkg.exes {
-            if exe.unsupported.is_none() && !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
-            }
-        }
+        out.extend(
+            pkg_exe_lake_build_specs(&cfg.root_pkg, |e| !e.needs.is_empty() && e.root == mod_name)
+                .map(|(exe, _)| exe),
+        );
     }
     for dp in &cfg.dep_pkgs {
         if dp.inputs.is_empty() {
             continue;
         }
-        for exe in &dp.exes {
-            if exe.unsupported.is_none() && !exe.needs.is_empty() && exe.root == mod_name {
-                out.push(exe_lake_build_spec(dp, exe));
-            }
-        }
+        out.extend(
+            pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty() && e.root == mod_name)
+                .map(|(exe, _)| exe),
+        );
     }
     out
 }
@@ -11084,10 +11087,21 @@ pub(crate) fn resolve_requested_exe_link_targets(
         }
     };
     let push_default_pkg_exes =
-        |pkg: &PackageConfig, push: &mut dyn FnMut(&PackageConfig, &LeanExeConfig)| {
+        |pkg: &PackageConfig, push: &mut dyn FnMut(&PackageConfig, &LeanExeConfig)| -> Result<()> {
             if !pkg.default_targets.is_empty() {
                 for dt in &pkg.default_targets {
                     if let Some(exe) = pkg.exes.iter().find(|e| e.name == *dt) {
+                        // A default-target entry naming an executable the reader refused gets
+                        // the same error as an explicit request: Lake would build and link it
+                        // for this request, and a silent drop would report success without
+                        // the binary.
+                        if let Some(why) = &exe.unsupported {
+                            anyhow::bail!(
+                                "cannot build `{}` (a default target of `{}`): {why}",
+                                exe.name,
+                                pkg_target_base_name(pkg)
+                            );
+                        }
                         push(pkg, exe);
                     }
                 }
@@ -11096,6 +11110,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     push(pkg, exe);
                 }
             }
+            Ok(())
         };
     if normalized.is_empty() {
         let mut push_non_excluded = |pkg: &PackageConfig, exe: &LeanExeConfig| {
@@ -11103,7 +11118,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                 push_exe(pkg, exe);
             }
         };
-        push_default_pkg_exes(root_pkg, &mut push_non_excluded);
+        push_default_pkg_exes(root_pkg, &mut push_non_excluded)?;
         return Ok((exe_targets, Vec::new()));
     }
     let mut module_prep_targets = Vec::with_capacity(normalized.len());
@@ -11161,7 +11176,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
         if let Some(pf) = pkg_filter {
             if let Some(pkg) = find_pkg(pf.strip_prefix('@').unwrap_or(pf)) {
                 if item_raw.is_empty() && facet_opt.is_none() {
-                    push_default_pkg_exes(pkg, &mut push_exe);
+                    push_default_pkg_exes(pkg, &mut push_exe)?;
                 } else if !item_raw.is_empty() {
                     let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
                     if !lib_shadows {
@@ -11182,12 +11197,12 @@ pub(crate) fn resolve_requested_exe_link_targets(
         } else if explicit_pkg {
             if facet_opt.is_none() {
                 if let Some(pkg) = find_pkg(item_raw) {
-                    push_default_pkg_exes(pkg, &mut push_exe);
+                    push_default_pkg_exes(pkg, &mut push_exe)?;
                 }
             }
         } else if item_raw.is_empty() {
             if facet_opt.is_none() {
-                push_default_pkg_exes(root_pkg, &mut push_exe);
+                push_default_pkg_exes(root_pkg, &mut push_exe)?;
             }
         } else if let Some(pkg) = ws_pkgs().find(|p| pkg_declares_target(p, &item_name)) {
             let lib_shadows = pkg.libs.iter().any(|l| l.name == item_name);
@@ -11206,7 +11221,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         } else if facet_opt.is_none() {
             if let Some(pkg) = find_pkg(item_body) {
-                push_default_pkg_exes(pkg, &mut push_exe);
+                push_default_pkg_exes(pkg, &mut push_exe)?;
             }
         }
         if matched_exe_with_exe_facet {
@@ -15056,20 +15071,24 @@ mod tests {
     fn duplicate_exe_roots_fail_only_the_executables_in_a_dependency() -> Result<()> {
         let dir = prescan_fixture()?;
         let lf = dir.0.join("lakefile.lean");
-        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\ninput_file data where\n  path := \"d.txt\"\nlean_exe first where\n  root := `Main\n  needs := #[data]\nlean_exe second where\n  root := `Main\n  needs := #[data]\nlean_exe tool where\n  root := `Tool\n  needs := #[data]\n";
+        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\ninput_file data where\n  path := \"d.txt\"\n@[default_target] lean_exe first where\n  root := `Main\n  needs := #[data]\nlean_exe second where\n  root := `Main\n  needs := #[data]\nlean_exe tool where\n  root := `Tool\n  needs := #[data]\n";
         fs::write(dir.0.join("d.txt"), "x\n")?;
         fs::write(&lf, dup)?;
         let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
         assert!(err.contains("Duplicate Lake executable root"), "{err}");
         let dep = parse_lakefile_lean(&dir.0, &lf, false)?;
-        assert_eq!(dep.exes.len(), 2);
-        for exe in &dep.exes {
+        assert_eq!(dep.exes.len(), 3);
+        assert_eq!(dep.exes.iter().filter(|e| e.root == "Main").count(), 2);
+        for exe in dep.exes.iter().filter(|e| e.root == "Main") {
             let why = exe.unsupported.as_deref().unwrap_or_default();
             assert!(why.contains("Duplicate Lake executable root `Main`"), "{}: {why}", exe.name);
         }
+        let tool = dep.exes.iter().find(|e| e.name == "tool").unwrap();
+        assert!(tool.unsupported.is_none(), "the clean sibling executable stays supported: {:?}", tool.unsupported);
         // Resolve a workspace that requires (and imports) the ambiguous package: the spec
-        // builders and the link-target resolver exclude both executables, the sibling library
-        // still resolves, and an explicit request is not rewritten to `:default`.
+        // builders and the link-target resolver exclude both ambiguous executables, the sibling
+        // library still resolves, and an explicit request for an ambiguous executable errors
+        // with the reader's recorded reason.
         let root = dir.0.join("proj");
         let dep_dir = root.join(".lake/packages/dup");
         fs::create_dir_all(&root)?;
@@ -15097,6 +15116,14 @@ mod tests {
         assert_eq!(specs, vec![("@dup/tool:exe".to_string(), "@dup/tool:default".to_string())]);
         let err = resolve_requested_exe_link_targets(&cfg, &["@dup/first:exe".to_string()]).unwrap_err().to_string();
         assert!(err.contains("Duplicate Lake executable root"), "an explicit request carries the reader's reason: {err}");
+        // A request selecting the dependency through its default targets gets the same error
+        // (`first` is `@[default_target]`): Lake would build and link it, so a silent drop
+        // would report success without the binary.
+        let err = resolve_requested_exe_link_targets(&cfg, &["@dup".to_string()]).unwrap_err().to_string();
+        assert!(
+            err.contains("Duplicate Lake executable root") && err.contains("default target"),
+            "a default-target entry naming a refused executable errors like an explicit request: {err}"
+        );
         let (exes, _) = resolve_requested_exe_link_targets(&cfg, &["@dup/tool:exe".to_string()])?;
         assert_eq!(exes.len(), 1, "a clean explicit request still links");
         Ok(())
