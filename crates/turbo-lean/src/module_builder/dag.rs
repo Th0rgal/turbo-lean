@@ -5834,8 +5834,11 @@ pub(super) fn blank_inert_root_commands(raw: &str, pkg_root: &Path, lean_path: &
 /// The 1-based opening line of the construct behind an end-of-input lexical error: the outermost
 /// unclosed `/-` for "unterminated block comment", or the first `/--` doc comment with no code
 /// after it for the dangling case. A minimal mirror of [`lakefile_lexical_guard`]'s walk (line
-/// comments, nested block comments, string literals); `None` when the shape is not found, in
-/// which case the caller keeps its prefix-replay attribution.
+/// comments, nested block comments, string literals); `None` when the shape is not found, and
+/// the caller then falls back to its prefix-replay attribution. Char and raw string literals are
+/// deliberately not modeled: the guard refuses both at top level ("char literal" / "raw string
+/// literal", non-end-of-input errors), so neither can precede a reachable end-of-input error,
+/// and anything this mirror still misreads lands on the fallback.
 fn eof_guard_opener_line(src: &str, err: &str) -> Option<usize> {
     let (mut chars, mut line) = (src.char_indices().peekable(), 1usize);
     // (opening line, code seen after its close) per closed `/--` doc comment, in file order.
@@ -5911,6 +5914,9 @@ fn eof_guard_opener_line(src: &str, err: &str) -> Option<usize> {
         }
     }
     if err == "dangling `/--` doc comment" {
+        // First unmarked = the guard's own first offender: by its `next_doc <= next_code` rule a
+        // doc that only another doc follows is the dangling one, and exactly that doc stays
+        // unmarked here (code marks only the newest closed doc).
         return docs.iter().find(|(_, code_after)| !code_after).map(|&(l, _)| l);
     }
     None
@@ -5926,10 +5932,14 @@ pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: String) 
     const EOF_ERRS: [&str; 2] = ["unterminated block comment", "dangling `/--` doc comment"];
     let (mut lines, mut out, mut err) = (src.split('\n').collect::<Vec<_>>(), Vec::new(), first);
     for _ in 0..16 {
+        // An end-of-input error is attributed to its construct's own opener and ends the
+        // derivation; when the opener scan finds no construct (a scanner/guard divergence), the
+        // prefix replay below is the fallback, as the scan's doc promises.
         if EOF_ERRS.contains(&err.as_str()) {
-            let opener = eof_guard_opener_line(&lines.join("\n"), &err);
-            out.push(opener.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
-            break;
+            if let Some(n) = eof_guard_opener_line(&lines.join("\n"), &err) {
+                out.push(format!("{err} (line {n})"));
+                break;
+            }
         }
         let line = (1..=lines.len()).find(|&k| lakefile_lexical_guard(&lines[..k].join("\n"), is_root_pkg).err().as_ref() == Some(&err));
         out.push(line.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
@@ -14738,6 +14748,22 @@ mod tests {
         let first = lakefile_lexical_guard(dangling, true).unwrap_err();
         assert_eq!(first, "dangling `/--` doc comment");
         assert_eq!(lexical_guard_errors(dangling, true, first), "dangling `/--` doc comment (line 6)");
+        // Two docs with no code between them: the FIRST is the guard's dangling offender (its
+        // next doc comes before any code, the guard's `next_doc <= next_code` rule), and the
+        // attribution agrees with the guard, not with the later tail doc.
+        let doc_pair = "import Lake\nopen Lake DSL\n/-- a -/\n/-- b -/\nlean_lib A\n/-- tail -/\n";
+        let first = lakefile_lexical_guard(doc_pair, true).unwrap_err();
+        assert_eq!(first, "dangling `/--` doc comment");
+        assert_eq!(lexical_guard_errors(doc_pair, true, first), "dangling `/--` doc comment (line 3)");
+        // On a scanner/guard divergence (no unclosed construct in the text handed in), the
+        // attribution falls back to prefix replay instead of dropping the line number.
+        let diverged = "import Lake\n/- fine\n-/\nlean_lib A\n";
+        let msg = lexical_guard_errors(diverged, true, "unterminated block comment".to_string());
+        assert!(msg.starts_with("unterminated block comment (line 2)"), "{msg}");
+        // A top-level char literal is refused by the guard itself, a non-end-of-input error, so
+        // it can never precede a reachable end-of-input attribution.
+        let char_lit = "import Lake\ndef q : Char := '\"'\n/- broken\n";
+        assert_eq!(lakefile_lexical_guard(char_lit, true).unwrap_err(), "char literal");
     }
 
     /// The executable default-target loop must run before that check: with only a
