@@ -866,12 +866,23 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn derive_lean_sysroot_from_bin",
             "fn partition_replay_targets",
             "fn parse_project_ffi_allow",
+            "fn snapshot_pinned_dir_raw_fd",
         ],
     ),
     (
         "zygote/spine.rs",
         include_str!("spine.rs"),
-        &["const VERDICT_OK", "const VERDICT_REFUSED", "fn classify_spine_output"],
+        &[
+            "const VERDICT_OK",
+            "const VERDICT_REFUSED",
+            "fn classify_spine_output",
+            "impl SpineServer / fn start",
+            "impl SpineServer / fn child_status",
+            "impl SpineForks / fn replay",
+            "impl SpineForks / fn confirm",
+            "impl SpineForks / fn wait_exit",
+            "impl SpineRouting / fn replay",
+        ],
     ),
     (
         "zygote/dispatch.rs",
@@ -946,6 +957,26 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
     ),
     ("zygote/budget.rs", include_str!("budget.rs"), &["fn is_strict_standard_axioms_env"]),
     ("trusted_tools.rs", include_str!("../trusted_tools.rs"), &["fn trusted_sys_path"]),
+    (
+        "zygote/closure.rs",
+        include_str!("closure.rs"),
+        &[
+            "impl MaterializedClosure / fn binding",
+            "impl ClosureSnapshot / fn binding",
+            "impl ClosureSnapshot / fn rebind",
+            "fn fstatat_dir_sig",
+            "impl OleanFileStatSig / fn from_meta",
+            "impl OleanFileStatSig / fn ctime_ns",
+            "fn dev_records_subsecond_timestamps",
+            "fn forced_ts_granularity_ns",
+            "fn digest_olean_path_entry_tiered",
+            "fn resolve_closure_module",
+            "fn resolve_closure_module_with_githash",
+            "fn read_file_digest",
+            "fn probe_subsecond_ctime",
+            "fn olean_companion_paths",
+        ],
+    ),
     // The Lean spec gates linked into this binary through the C ABI (hygiene item admission,
     // `turbo_spec_verify_hygiene_item_admitted`), hashed whole.
     (
@@ -957,6 +988,16 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
 
 /// A [`VERIFIER_RUST_BOUNDARY`] header that hashes its file whole (a non-Rust source).
 pub(crate) const VERIFIER_BOUNDARY_WHOLE_FILE: &str = "*";
+
+/// The text a [`VERIFIER_RUST_BOUNDARY`] header names: [`rust_item_text`] of `header`, or for a
+/// qualified header `outer / inner` (a method whose name its file defines more than once, e.g.
+/// `impl SpineForks / fn replay`), the one item `inner` inside the one item `outer`.
+pub(crate) fn boundary_item_text<'a>(src: &'a str, header: &str) -> Option<&'a str> {
+    match header.split_once(" / ") {
+        Some((outer, inner)) => rust_item_text(rust_item_text(src, outer)?, inner),
+        None => rust_item_text(src, header),
+    }
+}
 
 /// The text of the one item of `src` whose header is `header` (followed by `(`, `<`, `:`, ` ` or
 /// `{`, never by an identifier character or a quote), through the `}` that closes its body or a
@@ -1050,7 +1091,7 @@ pub(crate) fn verifier_rust_boundary_digest(boundary: &[(&str, &str, &[&str])]) 
         field(path.as_bytes());
         for header in *headers {
             field(header.as_bytes());
-            let item = (*header != VERIFIER_BOUNDARY_WHOLE_FILE).then(|| rust_item_text(src, header)).flatten();
+            let item = (*header != VERIFIER_BOUNDARY_WHOLE_FILE).then(|| boundary_item_text(src, header)).flatten();
             field(item.unwrap_or(src).as_bytes());
         }
     }
@@ -1228,7 +1269,7 @@ pub(crate) fn verifier_boundary_with_item_edit(file_idx: usize, header: &str) ->
     let edited = if header == VERIFIER_BOUNDARY_WHOLE_FILE {
         format!("{src}\n-- mutated\n")
     } else {
-        let item = rust_item_text(src, header).expect("boundary header resolves");
+        let item = boundary_item_text(src, header).expect("boundary header resolves");
         let at = item.as_ptr() as usize - src.as_ptr() as usize + item.len() - 1;
         format!("{}\n// mutated\n{}", &src[..at], &src[at..])
     };
@@ -5649,6 +5690,7 @@ mod worker_embed_tests {
                 "splitter.rs",
                 "zygote/budget.rs",
                 "trusted_tools.rs",
+                "zygote/closure.rs",
                 "../../../lean/TurboLean/PolicyGates.lean",
             ]
         );
@@ -5661,9 +5703,10 @@ mod worker_embed_tests {
                 continue;
             }
             for header in *headers {
-                let item = rust_item_text(src, header)
+                let item = boundary_item_text(src, header)
                     .unwrap_or_else(|| panic!("{path}: `{header}` must name exactly one item"));
-                assert!(item.starts_with(header) && (item.ends_with('}') || item.ends_with(';')), "{path}: {item}");
+                let innermost = header.rsplit(" / ").next().unwrap();
+                assert!(item.starts_with(innermost) && (item.ends_with('}') || item.ends_with(';')), "{path}: {item}");
                 assert!(item.len() < src.len() / 4, "{path}: `{header}` must not run over the file");
             }
         }
@@ -5697,47 +5740,56 @@ mod worker_embed_tests {
     /// re-verified against on use, policy values bound per row). `?::name` marks a name the crate
     /// defines more than once (methods such as `new`, `from`); it is pinned by name only.
     const REVIEWED_DIRECT_CALLEES: &[&str] = &[
-        "?::acquire", "zygote/audit.rs::acquire_with", "zygote/budget.rs::append_memory_kill_note",
-        "zygote/budget.rs::apply_worker_rlimit", "module_builder/freshness.rs::artifact_hash_shm_allowed",
-        "?::as_ref", "?::as_str", "zygote/budget.rs::audit_timeout_ms",
-        "splitter.rs::audited_pinned_modules_policy", "db.rs::authority_row_mac", "?::binding",
-        "db.rs::bytes", "module_builder/freshness.rs::canonicalize_dir_cached",
+        "zygote/spine.rs::abort", "?::acquire", "zygote/audit.rs::acquire_with",
+        "zygote/budget.rs::append_memory_kill_note", "zygote/budget.rs::apply_worker_rlimit",
+        "module_builder/freshness.rs::artifact_hash_shm_allowed", "?::as_ref", "?::as_str",
+        "zygote/budget.rs::audit_timeout_ms", "splitter.rs::audited_pinned_modules_policy",
+        "db.rs::authority_row_mac", "?::binding", "db.rs::bytes",
+        "module_builder/freshness.rs::canonicalize_dir_cached",
         "module_builder/host_effects.rs::canonicalize_path_with_missing_tail",
-        "zygote/budget.rs::child_rlimit_mb", "zygote/closure.rs::clear", "module_builder/freshness.rs::clone",
+        "zygote/budget.rs::child_rlimit_mb", "zygote/spine.rs::child_status", "zygote/closure.rs::clear",
+        "module_builder/freshness.rs::clone", "zygote/closure.rs::closure_cache_base",
         "zygote/spine.rs::collect", "?::command", "lake_build/build.rs::commit",
         "zygote/worker.rs::compiler_failure", "db.rs::compute_import_cone_mac",
-        "db.rs::compute_kernel_authority_mac", "splitter.rs::current_policy_identity", "?::default",
-        "?::drop", "zygote/worker.rs::ensure_zygote_binary_at",
-        "zygote/budget.rs::error_names_definite_memory_cap", "zygote/budget.rs::error_names_memory_cap",
-        "splitter.rs::extra_allowed_axiom_patterns", "zygote/spine.rs::finish_one",
-        "shm_cache.rs::forgive_child_exit_status", "?::from", "kernel.rs::from_str", "?::get",
-        "db.rs::get_or_create_verified_replay_hmac_key_checked", "zygote/budget.rs::inbound_setting",
-        "?::is_empty", "db.rs::is_store_outside_disallowed_roots", "db.rs::is_well_formed",
-        "zygote/spine.rs::lock", "db.rs::mac_eq", "zygote/budget.rs::memory_kill_note",
-        "zygote/dispatch.rs::module_name_to_lean_paths", "?::new", "?::next",
+        "db.rs::compute_kernel_authority_mac", "zygote/spine.rs::confirm", "zygote/closure.rs::ctime_ns",
+        "splitter.rs::current_policy_identity", "?::default", "?::drop",
+        "zygote/worker.rs::ensure_zygote_binary_at", "zygote/budget.rs::error_names_definite_memory_cap",
+        "zygote/budget.rs::error_names_memory_cap", "splitter.rs::extra_allowed_axiom_patterns",
+        "db.rs::extract_file_stat_tuple", "zygote/spine.rs::finish_one",
+        "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
+        "kernel.rs::from_str", "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
+        "zygote/budget.rs::inbound_setting", "?::is_empty",
+        "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
+        "db.rs::is_store_outside_disallowed_roots", "zygote/closure.rs::is_toolchain_dir_match",
+        "db.rs::is_well_formed", "?::load", "zygote/spine.rs::lock", "db.rs::mac_eq",
+        "zygote/budget.rs::memory_kill_note", "zygote/dispatch.rs::module_name_to_lean_paths",
+        "module_builder/dag.rs::module_name_to_rel_slash", "?::new", "?::next",
         "zygote/dispatch.rs::normalized_policy_csv", "db.rs::note_authority_row", "db.rs::now_unix",
         "module_builder/dag.rs::olean_root_ptr_offset", "mcp.rs::parse",
         "zygote/audit.rs::plan_memory_weighted_replay_slices",
-        "module_builder/host_effects.rs::probe_bwrap_sandbox", "?::read",
+        "module_builder/host_effects.rs::probe_bwrap_sandbox", "zygote/closure.rs::probe_ctime_fence",
+        "?::read", "zygote/closure.rs::read_file_digest_opts",
         "module_builder/freshness.rs::read_olean_binary_imports_cached",
         "module_builder/dag.rs::read_olean_header_prefix", "zygote/budget.rs::reader_timeout_context",
-        "splitter.rs::reject_checking_weakening_for_module", "zygote/audit.rs::release", "?::replay",
-        "zygote/audit.rs::replay_batch_byte_budget", "zygote/audit.rs::replay_closure_batch_size",
-        "zygote/budget.rs::replay_jobs_env", "zygote/audit.rs::replay_memory_budget_mb",
-        "zygote/audit.rs::replay_module_cost_lookup", "zygote/spine.rs::replay_spine_enabled",
-        "zygote/budget.rs::replay_worker_budget_with_jobs", "zygote/budget.rs::request_policy",
-        "module_builder/freshness.rs::resolve_artifact_bundle_hashes",
+        "zygote/closure.rs::rebind", "splitter.rs::reject_checking_weakening_for_module",
+        "zygote/audit.rs::release", "?::replay", "zygote/audit.rs::replay_batch_byte_budget",
+        "zygote/audit.rs::replay_closure_batch_size", "zygote/budget.rs::replay_jobs_env",
+        "zygote/audit.rs::replay_memory_budget_mb", "zygote/audit.rs::replay_module_cost_lookup",
+        "zygote/spine.rs::replay_spine_enabled", "zygote/budget.rs::replay_worker_budget_with_jobs",
+        "zygote/budget.rs::request_policy", "module_builder/freshness.rs::resolve_artifact_bundle_hashes",
         "module_builder/dag.rs::resolve_olean_along_search_dirs", "?::retire", "zygote/spine.rs::routes",
         "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
-        "zygote/closure.rs::run_digest_test_hook", "?::send", "zygote/audit.rs::set_resident",
-        "?::snapshot_pinned_dir_raw_fd", "?::spawn", "splitter.rs::split_lean_source_fast_no_cone",
-        "?::start", "zygote/closure.rs::take", "c_abi.rs::turbo_spec_verify_hygiene_item_admitted",
-        "module_builder/freshness.rs::update_lp", "db.rs::upsert", "?::write", "db.rs::write_tx",
-        "zygote/worker.rs::zygote_scratch_lean_path", "zygote/worker.rs::zygote_scratch_olean_path",
+        "zygote/closure.rs::run_digest_test_hook", "?::send", "zygote/audit.rs::set_resident", "?::spawn",
+        "zygote/closure.rs::split_lean_path", "splitter.rs::split_lean_source_fast_no_cone", "?::start",
+        "zygote/spine.rs::submit", "zygote/closure.rs::take",
+        "c_abi.rs::turbo_spec_verify_hygiene_item_admitted", "module_builder/freshness.rs::update_lp",
+        "db.rs::upsert", "zygote/spine.rs::wait_exit", "zygote/spine.rs::with_server", "?::write",
+        "db.rs::write_tx", "zygote/worker.rs::zygote_scratch_lean_path",
+        "zygote/worker.rs::zygote_scratch_olean_path",
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "bca622389206c32cb134af39014f685fcf1cd011223d2d1d83faadecfbff3ae4";
+        "4bd3d7880492b13788eb6d77e445fd51f7d48ee7c66c44e81b59e386b415f951";
 
     /// The crate functions that the Rust items of `boundary` call directly (`name(`, `.name(`,
     /// `name::<..>(`) and that are not themselves boundary items: name -> `Some((file, text))` when
@@ -5753,19 +5805,23 @@ mod worker_embed_tests {
             let b = text.as_bytes();
             for (i, _) in text.match_indices("fn ") {
                 let n = text[i + 3..].bytes().take_while(|&c| ident(c)).count();
-                if (i == 0 || !ident(b[i - 1])) && n > 0 {
+                // Not a header string such as `"impl T / fn m"` in the boundary table.
+                let in_header = i > 0 && b[i - 1] == b'"' || text[..i].ends_with("/ ");
+                if (i == 0 || !ident(b[i - 1])) && !in_header && n > 0 {
                     defs.entry(&text[i + 3..i + 3 + n]).or_default().push(fi);
                 }
             }
         }
         let hashed: BTreeSet<&str> = boundary
             .iter()
-            .flat_map(|(_, _, headers)| headers.iter().filter_map(|h| h.strip_prefix("fn ")))
+            // A qualified (`impl T / fn m`) item hashes one of several same-named methods: calls of
+            // that name stay listed (name-only) rather than being taken as hashed.
+            .flat_map(|(_, _, headers)| headers.iter().filter(|h| !h.contains(" / ")).filter_map(|h| h.strip_prefix("fn ")))
             .collect();
         let mut callees: BTreeMap<&str, Option<(usize, &str)>> = BTreeMap::new();
         for (_, src, headers) in boundary {
             for header in headers.iter().filter(|h| **h != VERIFIER_BOUNDARY_WHOLE_FILE) {
-                let item = rust_item_text(src, header).unwrap();
+                let item = boundary_item_text(src, header).unwrap();
                 let b = item.as_bytes();
                 let mut i = 0;
                 while i < b.len() {

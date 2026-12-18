@@ -423,17 +423,18 @@ pub(crate) fn snapshot_parent_search_path(snap: &ClosureSnapshot) -> Option<Stri
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn snapshot_pinned_dir_raw_fd(
-    snap: &ClosureSnapshot,
-) -> Option<std::os::unix::io::RawFd> {
-    use std::os::unix::io::AsRawFd;
-    snap.materialized.as_ref().map(|m| m.dir_fd.as_raw_fd())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn snapshot_pinned_dir_raw_fd(_snap: &ClosureSnapshot) -> Option<i32> {
-    None
+/// The pinned directory of `snap`'s materialized closure, which the worker reads (Linux only).
+pub(crate) fn snapshot_pinned_dir_raw_fd(snap: &ClosureSnapshot) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        snap.materialized.as_ref().map(|m| m.dir_fd.as_raw_fd())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = snap;
+        None
+    }
 }
 
 pub(crate) fn ensure_live_closure_matches_snapshot(

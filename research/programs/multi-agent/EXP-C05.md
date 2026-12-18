@@ -63,9 +63,41 @@ Hashing the full call closure of the boundary items would hash most of the crate
 | 3. Re-checked on use | Source gate and hygiene, snapshot binding, MAC verification, freshness | Applies at once; nothing cached |
 | 4. Reviewed tripwire | Every other crate function a boundary item calls directly | Fails a test until classified |
 
-For category 4, `verifier_boundary_direct_callees_are_reviewed` pins 88 direct callees by name and by a digest of their text. Calling a new helper, or editing a pinned one, fails the test until the author does one of three things: moves the helper into the boundary, bumps `AUTHORITY_SEMANTICS_VERSION`, or re-pins it as non-semantic.
+For category 4, `verifier_boundary_direct_callees_are_reviewed` pins the direct callees. Calling a new helper, or editing a pinned one, fails the test until the author does one of three things: moves the helper into the boundary, bumps `AUTHORITY_SEMANTICS_VERSION`, or re-pins it as non-semantic.
 
-Reviewing the direct-callee set moved **30 Rust items into the hashed boundary** (35 → 65 items). They decide verdicts but were neither hashed nor bound per row:
+**What is pinned, reconciled.** A name the crate defines exactly once is pinned with a digest of its body. A name defined more than once (`?::name`) is pinned by name only: it enters the list, but not the digest (`filter_map` over resolved entries).
+
+| Commit | Pinned names | With body digest | Name-only | Hashed boundary entries |
+| --- | --- | --- | --- | --- |
+| `4fab301` | 88 | 68 | 20 | 66 (65 Rust items + `PolicyGates.lean`) |
+| this commit | 105 | 85 | 20 | 86 (85 Rust items + `PolicyGates.lean`) |
+
+**Name-only entries: actual implementations reviewed.** Each `?::` name below was resolved by hand at every call site in the boundary items:
+
+| Name | Implementation called | Classification |
+| --- | --- | --- |
+| `as_ref`, `as_str`, `get`, `is_empty`, `next`, `from`, `send`, `spawn`, `read`, `write`, `load`, `drop` | std, `rusqlite`, channels, atomics, `fs`; one nested `impl Drop` lies inside the hashed item | library; nothing to classify |
+| `default` | `HashMap::default`; derived `PoolGatePlan::default` | library / derived |
+| `new` | `blake3::Hasher`, `Command`, collections; `MemoryAdmission`, `Permits`, `ResidentBudgetRelease`, `ReplayLookupBatchCache::new` | constructors. The cache's lookup methods `is_{replayed,audited}_in_store_with_binds_policy` are hashed. |
+| `command` | local closure in `compile_embedded_zygote_modules` → `zygote_compile_command` | inside a hashed item; the callee is hashed |
+| `acquire`, `retire`, `start` (`SpineRouting::start`) | admission/spine permits, spine retirement and routing | non-verdict: they route, admit or fall back to classic replay, never accept |
+| `binding` | `ClosureSnapshot::binding` → `MaterializedClosure::binding` | **verdict-bearing: now hashed** (qualified headers) |
+| `replay` | `SpineRouting::replay` → `SpineForks::replay` → `confirm` (exit status 0 plus the per-module verdict) → `wait_exit` → `SpineServer::child_status`; `SpineServer::start` builds the spine worker's arguments | **verdict-bearing: now hashed** |
+| `snapshot_pinned_dir_raw_fd` (pinned name-only at `4fab301`) | the pinned snapshot directory the worker reads | **verdict-bearing: now hashed.** Its two `cfg` variants were merged into one function with identical behaviour. |
+
+Hashing `binding` exposed its helpers. These are now hashed too:
+- `rebind`;
+- the stat signatures (`fstatat_dir_sig`, `OleanFileStatSig::from_meta` / `ctime_ns`);
+- the timestamp trust (`dev_records_subsecond_timestamps`, `forced_ts_granularity_ns`, `probe_subsecond_ctime`);
+- the digest and resolution that rebind compares (`digest_olean_path_entry_tiered`, `read_file_digest`, `resolve_closure_module*`, `olean_companion_paths`).
+
+The next layer (`read_file_digest_opts`, `probe_ctime_fence`, the toolchain-builtin checks) is pinned with body digests.
+
+**Qualified headers.** `impl T / fn m` names a method whose name its file defines more than once. Such methods are never taken as "already hashed" by name, so other same-named calls stay listed. The scanner also ignores `fn` inside header strings.
+
+**Revisit at integration.** Classify the new direct callees and re-review the name-only entries when integrating #896 (`bf0cde02`) and #897. Both move code under `snapshot_authority_recorder`, `install_authority_rows` and `kernel_replay_modules_exec_pinned`.
+
+At `4fab301`, reviewing the direct-callee set moved **30 Rust items into the hashed boundary** (35 → 65 items; this commit adds 20 more, above). They decide verdicts but were neither hashed nor bound per row:
 - the worker bootstrap environment, `PATH`s (`verifier_path`, `trusted_sys_path`) and env scrubbing;
 - sandbox search-path validation;
 - FFI allow parsing;
@@ -136,6 +168,6 @@ Moved logic that no item can name, such as a closure, is bound by bumping `AUTHO
   - once it is an item, the same edit changes the digest, and an edit of an unrelated function does not.
 - `db::tests::authority_rows_follow_every_verifier_boundary_item`, end to end on a real store:
   - records replay, audit and import-cone rows;
-  - an edit inside each of the 66 hashed entries (65 Rust items plus the whole-file Lean spec) makes all three rows miss;
+  - an edit inside each hashed entry (86 now: 85 Rust items plus the whole-file Lean spec) makes all three rows miss;
   - edits outside every item of every boundary file keep all three.
   The test iterates the live boundary, so items added at integration are mutation-tested automatically.

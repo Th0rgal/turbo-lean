@@ -12201,7 +12201,7 @@ mod tests {
                 items += 1;
             }
         }
-        assert!(items >= 66, "every hashed item was mutated: {items}");
+        assert!(items >= 86, "every hashed item was mutated: {items}");
         assert_eq!(observe(), (true, true, true), "lookups under mutated verifiers changed nothing");
         fs::remove_dir_all(dir)?;
         Ok(())
