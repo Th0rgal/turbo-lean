@@ -21921,7 +21921,9 @@ end Fixture
     /// template lives at a stable fixture-keyed path under the cargo target directory and is
     /// reused across runs and processes, so a run leaks no built Lean project into the system
     /// temp dir and a one-process-per-test runner pays the Lake build at most once per fixture
-    /// change.
+    /// change. A process that cannot hold the template lock builds a `.private-*` sibling of
+    /// the stable path instead (outside the locked sweep's `.build-*` prefix, never scanned
+    /// without the lock), which also goes with the target directory.
     enum PrefetchTemplate {
         Built(PathBuf),
         /// No `lake` runs in the fixture's `app/`, for this reason.
@@ -21951,34 +21953,64 @@ end Fixture
         fixture.update(lake_version_for_template_key().as_bytes());
         fixture.update(&[0]);
         let hex = fixture.finalize().to_hex();
+        prefetch_template_base().join(format!("import_prefetch_template_{}", &hex.as_str()[..16]))
+    }
+
+    /// Where the template and every scratch beside it live, so residue goes with the target
+    /// directory (`cargo clean`) and never lingers in the system temp dir.
+    fn prefetch_template_base() -> PathBuf {
         // CARGO_TARGET_TMPDIR is a compile-time constant cargo sets for integration tests and
         // benches only, never in a running test's environment, so it is read with `option_env!`.
         // A relative CARGO_TARGET_DIR resolves against the cwd cargo was invoked from, which a
         // test process cannot know (its own cwd would land the template inside the source
         // tree): take the manifest-relative fallback for any relative value.
         let manifest_target = || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        let base = match option_env!("CARGO_TARGET_TMPDIR") {
+        match option_env!("CARGO_TARGET_TMPDIR") {
             Some(t) => PathBuf::from(t),
             None => std::env::var_os("CARGO_TARGET_DIR")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .unwrap_or_else(manifest_target)
                 .join("tmp"),
-        };
-        base.join(format!("import_prefetch_template_{}", &hex.as_str()[..16]))
+        }
     }
 
     /// The template recipe's version: bump on any change to the fixture-write/build steps, so
     /// an old key never serves a template an older recipe built.
     const PREFETCH_TEMPLATE_RECIPE_VERSION: &str = "prefetch-template-recipe-v2";
 
-    /// `lake --version` on this host, one spawn per test process, for the template key.
+    /// `lake --version` on this host, one spawn per test process, for the template key. Probed
+    /// from a scratch directory carrying the FIXTURE's `lean-toolchain`, the same toolchain
+    /// `build_prefetch_template_into` builds with (it runs from `app/` for exactly that reason):
+    /// keyed on the default toolchain's lake instead, a default bump would rebuild an identical
+    /// template, and uninstalling the fixture toolchain while a default remains would keep
+    /// serving a stale `Built` marker where the build now reaches the NoLake skip.
     fn lake_version_for_template_key() -> &'static str {
         static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        V.get_or_init(|| match Command::new("lake").arg("--version").output() {
-            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-            Ok(o) => format!("lake-version-exit-{}", o.status),
-            Err(e) => format!("no-lake-{:?}", e.kind()),
+        V.get_or_init(|| {
+            let toolchain = IMPORT_PREFETCH_FIXTURE
+                .iter()
+                .find(|(rel, _)| *rel == "app/lean-toolchain")
+                .map(|(_, body)| *body)
+                .unwrap_or_default();
+            let probe = prefetch_template_base().join(format!(
+                "import_prefetch_lakev_probe_{}_{}",
+                std::process::id(),
+                crate::pack::next_tmp_id()
+            ));
+            let ver = (|| -> std::io::Result<String> {
+                fs::create_dir_all(&probe)?;
+                fs::write(probe.join("lean-toolchain"), toolchain)?;
+                let o = Command::new("lake").arg("--version").current_dir(&probe).output()?;
+                Ok(if o.status.success() {
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                } else {
+                    format!("lake-version-exit-{}", o.status)
+                })
+            })()
+            .unwrap_or_else(|e| format!("no-lake-{:?}", e.kind()));
+            let _ = fs::remove_dir_all(&probe);
+            ver
         })
     }
 
@@ -22011,14 +22043,23 @@ end Fixture
         Ok(None)
     }
 
-    /// Builds into a process-private system-temp dir: the path no other process's locked sweep
-    /// scans, for platforms or states where the template lock cannot be held.
-    fn build_private_prefetch_template() -> PrefetchTemplate {
-        let private = std::env::temp_dir().join(format!(
-            "turbo_prefetch_template_private_{}_{}",
+    /// A process-private sibling of the stable template. Its `.private-*` suffix sits outside
+    /// the locked sweep's `{name}.build-*` prefix, so it is never scanned or deleted by a
+    /// process that holds the lock, which keeps it safe to build and use WITHOUT the lock; and
+    /// it lives in the template's own parent, so `cargo clean` removes it instead of it
+    /// lingering in the system temp dir.
+    fn private_prefetch_template_dir(stable: &Path) -> PathBuf {
+        stable.with_extension(format!(
+            "private-{}-{}",
             std::process::id(),
             crate::pack::next_tmp_id()
-        ));
+        ))
+    }
+
+    /// Builds into a process-private `.private-*` sibling: a path no other process's locked
+    /// sweep scans, for platforms or states where the template lock cannot be held.
+    fn build_private_prefetch_template(stable: &Path) -> PrefetchTemplate {
+        let private = private_prefetch_template_dir(stable);
         let _ = fs::remove_dir_all(&private);
         match build_prefetch_template_into(&private) {
             Ok(None) => PrefetchTemplate::Built(private),
@@ -22055,7 +22096,13 @@ end Fixture
         let lock_path = stable.with_extension("lock");
         let lock_guard = match crate::shm_cache::acquire_flock(&lock_path, true, false) {
             Ok(Some(g)) => g,
-            Ok(None) | Err(_) => return build_private_prefetch_template(),
+            Ok(None) => return build_private_prefetch_template(&stable),
+            Err(e) => {
+                // A failed lock take used to surface as `Failed`; the private build keeps the
+                // run going, and the cause (a misconfigured target dir, say) stays visible.
+                eprintln!("prefetch template lock {}: {e:#}; building process-private", lock_path.display());
+                return build_private_prefetch_template(&stable);
+            }
         };
         let _held = lock_guard;
         if ok_marker(&stable).is_file() {
@@ -22092,12 +22139,9 @@ end Fixture
                     } else {
                         // Never hand out a `.build-<pid>` path: it outlives this lock, and the
                         // next process's locked sweep would delete it mid-use. Park the finished
-                        // build under a private system-temp name outside the sweep's parent.
-                        let private = std::env::temp_dir().join(format!(
-                            "turbo_prefetch_template_private_{}_{}",
-                            std::process::id(),
-                            crate::pack::next_tmp_id()
-                        ));
+                        // build under a `.private-*` sibling outside the sweep's prefix (one
+                        // rename inside one directory, so no cross-device move can bite).
+                        let private = private_prefetch_template_dir(&stable);
                         let _ = fs::remove_dir_all(&private);
                         match fs::rename(&dir, &private) {
                             Ok(()) => PrefetchTemplate::Built(private),
@@ -23654,9 +23698,11 @@ lean_lib «Analysis» where
         Ok(())
     }
 
-    /// B02-05: a project config whose root `meta if ... require` gate read workspace source imports
-    /// is not served from `PROJECT_CONFIG_MEMO` (whose watch list omits those sources): adding an
-    /// import of the conditional package between two trusted resolutions in one memo window refuses.
+    /// B02-05: a project config whose root `meta if ... require` gate read workspace source
+    /// imports is NEVER served from `PROJECT_CONFIG_MEMO` (whose watch list omits those
+    /// sources): every resolution re-reads them, by design (`SourceImports`' own stat-guarded
+    /// memo is what keeps the repeat cheap), so an import of the conditional package added
+    /// between two resolutions refuses instead of riding a stale config.
     #[test]
     fn meta_if_config_is_not_memoized_past_a_new_conditional_import() -> Result<()> {
         let _env = native_build_env_guard();
@@ -23669,46 +23715,21 @@ lean_lib «Analysis» where
         fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\n\nmeta if get_config? env = some \"dev\" then\nrequire «doc-gen4» from git\n  \"https://github.com/leanprover/doc-gen4\" @ \"v4.36.0\"\n\npackage app\n\nlean_lib App\n")?;
         fs::write(dir.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "doc-gen4", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/doc-gen4", "configFile": "lakefile.toml"}]}"#)?;
         fs::write(dir.join("App.lean"), "def a := 1\n")?;
-        // Age every input past the stat trust window so the first resolution is memo-eligible,
-        // and skip visibly where this filesystem's stat signatures are never memo-trusted.
-        age_past_stat_trust_window();
-        let lf_sig = path_regular_stat_sig_nofollow(&dir.join("lakefile.lean"))
-            .ok_or_else(|| anyhow::anyhow!("stat sig missing"))?;
-        if !crate::zygote::dev_records_subsecond_timestamps(&lf_sig) {
-            eprintln!("SKIP meta_if_config_is_not_memoized_past_a_new_conditional_import: no subsecond timestamps here, so the config memo never stores");
-            let _ = fs::remove_dir_all(&dir);
-            return Ok(());
-        }
+        clear_project_config_memo();
         let walks = || super::dag::META_IF_SOURCE_WALKS.with(|c| c.get());
-        in_one_window(|| {
-            let window = current_memo_window();
-            // Idempotent per attempt, WITHOUT undoing the aging above: rewrite (and re-age) only
-            // when a previous attempt left the import in place.
-            let base_src = "def a := 1\n";
-            if fs::read_to_string(dir.join("App.lean"))? != base_src {
-                fs::write(dir.join("App.lean"), base_src)?;
-                age_past_stat_trust_window();
-            }
-            clear_project_config_memo();
-            let w0 = walks();
-            let first = resolve_project_config(&dir);
-            assert!(first.is_ok(), "nothing imports the conditional package yet: {:?}", first.err());
-            assert!(walks() > w0, "positive control: the first resolution's `meta if` gate must consult workspace source imports");
-            let w1 = walks();
-            let again = resolve_project_config(&dir);
-            assert!(again.is_ok(), "{:?}", again.err());
-            if current_memo_window() != window {
-                // A window move legitimately uncaches; return Ok so in_one_window retries
-                // (a panic here would end the test before the wrapper's own move check).
-                return Ok(());
-            }
-            assert_eq!(walks(), w1, "positive control: the unchanged second resolution must be a memo hit (no source walk)");
-            fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
-            let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
-            assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
-            assert!(walks() > w1, "the refusing resolution must re-read the sources instead of serving the memo");
-            Ok(())
-        })?;
+        let w0 = walks();
+        let first = resolve_project_config(&dir);
+        assert!(first.is_ok(), "nothing imports the conditional package yet: {:?}", first.err());
+        assert!(walks() > w0, "positive control: the first resolution's `meta if` gate must consult workspace source imports");
+        let w1 = walks();
+        let again = resolve_project_config(&dir);
+        assert!(again.is_ok(), "{:?}", again.err());
+        assert!(walks() > w1, "a `meta if` config is never memoized: the unchanged second resolution re-reads the sources (SourceImports' stat-guarded memo keeps that cheap)");
+        let w2 = walks();
+        fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
+        let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
+        assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
+        assert!(walks() > w2, "the refusing resolution re-reads the sources too");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
