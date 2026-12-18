@@ -1651,14 +1651,18 @@ pub(super) fn plan_replay_slices_with(
 
 /// Admission of replay children by estimated RSS (D3): a child starts only when the running
 /// estimates plus its own fit the budget, or when nothing else runs (an over-budget slice runs
-/// alone, bounded by its `RLIMIT_DATA`). A zero budget admits everything (count-only scheduling).
+/// alone, bounded by its `RLIMIT_DATA`), but never beside a resident process that it does not fit
+/// next to. A zero budget admits everything (count-only scheduling).
 pub(super) struct MemoryAdmission {
     budget_mb: u64,
     in_use_mb: std::sync::Mutex<u64>,
     cv: std::sync::Condvar,
-    /// Held outside any slot (the replay spine server, H-C4c): counts against the budget but does
-    /// not keep an over-budget slice from running alone.
+    /// Held outside any slot (budget shaping): counts against the budget but does not keep an
+    /// over-budget slice from running alone.
     reserved_mb: std::sync::atomic::AtomicU64,
+    /// A resident process outside any slot (the replay spine server, H-C4c, C04-10): counts
+    /// against the budget, and a slice running alone must fit beside it too.
+    resident_mb: std::sync::atomic::AtomicU64,
 }
 
 pub(super) struct AdmissionSlot<'a> {
@@ -1682,7 +1686,14 @@ impl MemoryAdmission {
             in_use_mb: std::sync::Mutex::new(0),
             cv: std::sync::Condvar::new(),
             reserved_mb: std::sync::atomic::AtomicU64::new(0),
+            resident_mb: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub(super) fn set_resident(&self, mb: u64) {
+        let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        self.resident_mb.store(mb, std::sync::atomic::Ordering::SeqCst);
+        self.cv.notify_all();
     }
 
     pub(super) fn set_reserved(&self, mb: u64) {
@@ -1693,16 +1704,42 @@ impl MemoryAdmission {
 
     /// Wait for room for `est_mb`; `None` once `cancelled()` (another slice failed).
     pub(super) fn acquire(&self, est_mb: u64, cancelled: &dyn Fn() -> bool) -> Option<AdmissionSlot<'_>> {
+        self.acquire_with(est_mb, cancelled, &|| {})
+    }
+
+    /// [`Self::acquire`]; when `est_mb` does not fit beside the resident reservation even with
+    /// nothing else running, `retire_resident` is called (without the lock) and must end that
+    /// resident process and clear its reservation (`set_resident(0)`) instead of the slice
+    /// exceeding the budget.
+    pub(super) fn acquire_with(
+        &self,
+        est_mb: u64,
+        cancelled: &dyn Fn() -> bool,
+        retire_resident: &dyn Fn(),
+    ) -> Option<AdmissionSlot<'_>> {
         let est = if self.budget_mb == 0 { 0 } else { est_mb };
         let mut g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = false;
         loop {
             // Checked before every grant, also after a wake-up that found room (#D3-01).
             if cancelled() {
                 return None;
             }
             let reserved = self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst);
-            if self.budget_mb == 0 || *g == 0 || g.saturating_add(est).saturating_add(reserved) <= self.budget_mb {
+            let resident = self.resident_mb.load(std::sync::atomic::Ordering::SeqCst);
+            let alone = *g == 0 && (resident == 0 || est.saturating_add(resident) <= self.budget_mb);
+            if self.budget_mb == 0
+                || alone
+                || g.saturating_add(est).saturating_add(reserved).saturating_add(resident) <= self.budget_mb
+            {
                 break;
+            }
+            if *g == 0 && resident > 0 && !retired {
+                retired = true;
+                drop(g);
+                retire_resident();
+                g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+                continue;
             }
             g = self
                 .cv
@@ -1996,6 +2033,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         _ => None,
     };
     let routes = |i: usize| spine.as_ref().is_some_and(|sp| sp.routes(i));
+    // C04-09: classic children (and spine fallbacks) keep their own cap; spine forks are capped by
+    // the spine's own permits (`TURBO_LEAN_REPLAY_SPINE_JOBS`), held for each fork's lifetime.
+    let classic_permits = super::spine::Permits::new(parallelism);
     let parallelism = spine.as_ref().map_or(parallelism, |sp| parallelism.max(sp.jobs));
     let anon_budget_mb = mem_budget_mb.map_or(0, replay_anon_budget_mb);
     // While the spine is resident the children share its pages instead of each mapping their own
@@ -2014,8 +2054,17 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     };
     let admission = MemoryAdmission::new(spine_anon_mb);
     if let Some(sp) = &spine {
-        admission.set_reserved(sp.spine_est_mb);
+        admission.set_resident(sp.spine_est_mb);
     }
+    // Stopping the spine returns its share: the classic children's share applies again.
+    let stop_spine = |why: &str| {
+        if spine.as_ref().is_some_and(|sp| sp.retire(why)) {
+            admission.set_resident(0);
+            admission.set_reserved(spine_anon_mb.saturating_sub(anon_budget_mb));
+        }
+    };
+    // C04-10: a slice that does not fit beside the resident spine stops it first.
+    let retire_spine = || stop_spine("a slice does not fit beside it in the memory budget");
     let slot_est_mb = |i: usize| match &spine {
         Some(sp) if sp.routes(i) => sp.fork_est_mb[i],
         _ => slice_est_mb[i],
@@ -2137,7 +2186,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 .max(std::time::Duration::from_secs(if slice.len() > 1 { 600 } else { 0 }));
             let outcome = sp.replay(slice, timeout);
             if sp.finish_one() {
-                admission.set_reserved(spine_anon_mb.saturating_sub(anon_budget_mb));
+                stop_spine("every routed slice finished");
             }
             match outcome {
                 super::spine::SpineOutcome::Passed => return Ok(()),
@@ -2151,18 +2200,23 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             if slot.take().is_some() {
                 slot = Some(
                     admission
-                        .acquire(slice_est_mb[idx], failed)
+                        .acquire_with(slice_est_mb[idx], failed, &retire_spine)
                         .ok_or_else(|| anyhow::anyhow!("kernel replay cancelled"))?,
                 );
             }
         }
-        let res = run_replay_slice(slice);
+        let res = {
+            let _classic = classic_permits.acquire();
+            run_replay_slice(slice)
+        };
         drop(slot);
         res
     };
     if parallelism <= 1 {
         for (idx, batch) in batches.iter().enumerate() {
-            run_routed(idx, None, &|| false)?;
+            // Never cancelled; a lone slice is admitted unless it must first stop the spine.
+            let slot = admission.acquire_with(slot_est_mb(idx), &|| false, &retire_spine);
+            run_routed(idx, slot, &|| false)?;
             if let Some(f) = on_slice_replayed.as_mut() {
                 f(batch)?;
             }
@@ -2181,7 +2235,8 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
     std::thread::scope(|s| {
         for _ in 0..parallelism {
-            let (done_tx, run_routed, slot_est_mb) = (done_tx.clone(), &run_routed, &slot_est_mb);
+            let (done_tx, run_routed, slot_est_mb, retire_spine) =
+                (done_tx.clone(), &run_routed, &slot_est_mb, &retire_spine);
             let (next_idx, first_err, set_err) = (&next_idx, &first_err, &set_err);
             let (order, admission) = (&order, &admission);
             s.spawn(move || loop {
@@ -2194,7 +2249,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     break;
                 }
                 let idx = order[pos];
-                let Some(slot) = admission.acquire(slot_est_mb(idx), &failed) else {
+                let Some(slot) = admission.acquire_with(slot_est_mb(idx), &failed, retire_spine) else {
                     break;
                 };
                 if let Err(e) = run_routed(idx, Some(slot), &failed) {
@@ -4616,8 +4671,8 @@ mod memory_admission_tests {
         let _y = free.acquire(u64::MAX / 2, &never).unwrap();
     }
 
-    /// The spine server's reservation (H-C4c) counts against the budget but never keeps a slice
-    /// from running alone; lowering it wakes waiting slices.
+    /// The budget-shaping reservation (the classic share once the spine is gone) counts against
+    /// the budget but never keeps a slice from running alone; lowering it wakes waiting slices.
     #[test]
     fn reservation_counts_against_the_budget_but_never_blocks_a_lone_slice() {
         let adm = MemoryAdmission::new(10_000);
@@ -4637,6 +4692,51 @@ mod memory_admission_tests {
         });
         assert!(started.load(std::sync::atomic::Ordering::SeqCst));
         drop(alone);
+    }
+
+    /// C04-10: a resident spine counts against the budget for every slice, also one running alone:
+    /// a slice that fits beside it is admitted with the spine resident, one that does not waits for
+    /// the running slices and then retires the spine first; in-use + resident never exceeds the
+    /// budget.
+    #[test]
+    fn resident_spine_bounds_a_lone_slice_which_retires_it_first() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+        let adm = MemoryAdmission::new(10_000);
+        let never = || false;
+        let retired = AtomicUsize::new(0);
+        let retire = || {
+            retired.fetch_add(1, SeqCst);
+            adm.set_resident(0);
+        };
+        let resident_at_grant = AtomicU64::new(u64::MAX);
+        adm.set_resident(7_000);
+        // A 3 GB fallback fits beside the 7 GB spine exactly.
+        let small = adm.acquire_with(3_000, &never, &retire).unwrap();
+        assert_eq!(retired.load(SeqCst), 0);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                // 9 GB cannot run beside the spine: it waits for `small`, then retires the spine.
+                let big = adm.acquire_with(9_000, &never, &retire).unwrap();
+                resident_at_grant.store(adm.resident_mb.load(SeqCst), SeqCst);
+                big
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(retired.load(SeqCst), 0, "not retired while another slice runs");
+            assert_eq!(resident_at_grant.load(SeqCst), u64::MAX, "over budget beside the spine: must wait");
+            drop(small);
+            drop(h.join().unwrap());
+        });
+        assert_eq!(retired.load(SeqCst), 1);
+        assert_eq!(resident_at_grant.load(SeqCst), 0, "admitted only once the spine was gone");
+        // Without a resident spine an oversized slice still runs alone, retiring nothing.
+        let alone = adm.acquire_with(50_000, &never, &retire).unwrap();
+        assert_eq!(retired.load(SeqCst), 1);
+        drop(alone);
+        // A lone slice that fits beside the resident spine does not retire it.
+        adm.set_resident(4_000);
+        let fits = adm.acquire_with(6_000, &never, &retire).unwrap();
+        assert_eq!((retired.load(SeqCst), adm.resident_mb.load(SeqCst)), (1, 4_000));
+        drop(fits);
     }
 
     #[test]

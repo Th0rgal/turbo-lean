@@ -2551,7 +2551,10 @@ def spineReplayChild (spine : Environment) (mods : Array Name) : IO UInt32 := do
     children share its pages copy-on-write without reference-count writes), print
     `spine-ready <n>`, then for each stdin line `replay\t<socket>\t<module>...` fork a child whose
     stdout/stdin and stderr are connected to `<socket>` and `<socket>.err` (as `fork_clone:`), and
-    answer `forked <pid>`. EOF on stdin ends the server. -/
+    answer `forked <pid>`. `status\t<pid>` (and `kill\t<pid>`, which first sends it `SIGKILL`) on
+    a forked child the server has not yet reaped answers `running <pid>`, or reaps it and answers
+    `exited <pid> <raw wait status>` once; anything else answers `unknown <pid>`. Only the server
+    reaps its children, so a `kill` can never reach a reused PID. EOF on stdin ends the server. -/
 def kernelReplaySpineServer (spineMods : Array Name) : IO Unit := do
   if spineMods.isEmpty || spineMods.any (·.isAnonymous) then
     throw <| IO.userError "--kernel-replay-spine-server requires at least one module"
@@ -2569,7 +2572,6 @@ def kernelReplaySpineServer (spineMods : Array Name) : IO Unit := do
       break
     match line.trimAscii.toString.splitOn "\t" with
     | "replay" :: path :: mods@(_ :: _) =>
-      clones ← TurboLean.ZygoteFork.reapClones clones
       TurboLean.ZygoteFork.finalizeTaskManager
       let pid ← try TurboLean.ZygoteFork.posixForkRaw catch e =>
         TurboLean.ZygoteFork.initTaskManager
@@ -2585,6 +2587,18 @@ def kernelReplaySpineServer (spineMods : Array Name) : IO Unit := do
       TurboLean.ZygoteFork.initTaskManager
       clones := clones.push pid
       stdout.putStrLn s!"forked {pid}"
+    | [op, p] =>
+      let pid := (p.toNat?.getD 0).toUInt32
+      if (op == "status" || op == "kill") && pid != 0 && clones.contains pid then
+        if op == "kill" then TurboLean.ZygoteFork.posixKillSigkill pid
+        let (r, st) ← TurboLean.ZygoteFork.posixWaitPidNoHang pid
+        if r == 0 then
+          stdout.putStrLn s!"running {pid}"
+        else
+          clones := clones.erase pid
+          stdout.putStrLn (if r == pid then s!"exited {pid} {st}" else s!"unknown {pid}")
+      else
+        stdout.putStrLn s!"unknown {p}"
     | _ => stdout.putStrLn "error malformed spine request"
     stdout.flush
 

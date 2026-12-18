@@ -75,6 +75,11 @@ opaque posixKillSigkill (pid : UInt32) : IO Unit
 @[extern c inline "({ extern int waitpid(int, int *, int); extern int *__errno_location(void) __attribute__((weak)); int target = ((uint32_t)(#1) == 0) ? -1 : (int)(#1); int status = 0; int r = -1; for (;;) { r = waitpid(target, &status, 0); if (r >= 0) break; if (__errno_location && *__errno_location() == 4) continue; break; } uint32_t out_pid = (r > 0) ? (uint32_t)r : 0u; uint32_t out_st = (r > 0) ? (uint32_t)status : 0u; lean_object *p = lean_alloc_ctor(0, 2, 0); lean_ctor_set(p, 0, lean_box_uint32(out_pid)); lean_ctor_set(p, 1, lean_box_uint32(out_st)); lean_io_result_mk_ok(p); })"]
 opaque posixWaitPid (pid : UInt32) : IO (UInt32 × UInt32)
 
+/-- Non-blocking `waitpid(pid, WNOHANG)` on the child `pid > 0`, retrying on `EINTR`. Returns
+    `(pid, rawWaitStatus)` once it is reaped, `(0, 0)` while it runs, `(0xFFFFFFFF, 0)` on error. -/
+@[extern c inline "({ extern int waitpid(int, int *, int); extern int *__errno_location(void) __attribute__((weak)); int status = 0; int r = -1; for (;;) { r = waitpid((int)(#1), &status, 1); if (r >= 0) break; if (__errno_location && *__errno_location() == 4) continue; break; } lean_object *p = lean_alloc_ctor(0, 2, 0); lean_ctor_set(p, 0, lean_box_uint32(r < 0 ? 0xFFFFFFFFu : (uint32_t)r)); lean_ctor_set(p, 1, lean_box_uint32(r > 0 ? (uint32_t)status : 0u)); lean_io_result_mk_ok(p); })"]
+opaque posixWaitPidNoHang (pid : UInt32) : IO (UInt32 × UInt32)
+
 /-- Write all bytes of `ba` to `fd`, retrying on partial writes and `EINTR`. Returns `true` iff all bytes were written. -/
 @[extern c inline "({ extern long write(int, const void *, size_t); extern int *__errno_location(void) __attribute__((weak)); int fd = (int)(#1); const uint8_t *buf = lean_sarray_cptr(#2); size_t len = lean_sarray_size(#2); size_t off = 0; int ok = 1; while (off < len) { long w = write(fd, buf + off, len - off); if (w < 0) { if (__errno_location && *__errno_location() == 4) continue; ok = 0; break; } if (w == 0) { ok = 0; break; } off += (size_t)w; } lean_io_result_mk_ok(lean_box(ok ? 1 : 0)); })"]
 opaque posixWriteAll (fd : UInt32) (ba : @& ByteArray) : IO Bool
