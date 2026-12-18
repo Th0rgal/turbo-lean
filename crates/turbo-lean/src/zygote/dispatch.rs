@@ -4230,26 +4230,26 @@ fn detect_worktree_dirty_lean_paths(canon_wt: &Path) -> std::collections::BTreeS
     dirty
 }
 
-struct ScannedOleanModule {
-    olean_path: PathBuf,
-    olean_hash: String,
-    olean_mtime_ns: i128,
-    deps: Vec<String>,
-    import_specs: Vec<crate::module_builder::ParsedImport>,
-    is_module: bool,
-    lean_source_path: Option<PathBuf>,
+pub(super) struct ScannedOleanModule {
+    pub(super) olean_path: PathBuf,
+    pub(super) olean_hash: String,
+    pub(super) olean_mtime_ns: i128,
+    pub(super) deps: Vec<String>,
+    pub(super) import_specs: Vec<crate::module_builder::ParsedImport>,
+    pub(super) is_module: bool,
+    pub(super) lean_source_path: Option<PathBuf>,
 }
 
-fn scan_worktree_modules_and_sources(
+pub(super) fn scan_worktree_modules_and_sources(
     canon_wt: &Path,
     effective_lean_path: &str,
     tc_lib: Option<&Path>,
     src_roots: &[PathBuf],
-) -> (
+) -> Result<(
     std::collections::BTreeMap<String, ScannedOleanModule>,
     std::collections::BTreeMap<String, (PathBuf, FastFileStatKey)>,
     Vec<FastFileStatKey>,
-) {
+)> {
     let mut modules = std::collections::BTreeMap::new();
     let mut watched_stats = Vec::new();
     let mut seen_watched = std::collections::HashSet::new();
@@ -4282,21 +4282,35 @@ fn scan_worktree_modules_and_sources(
             if modules.contains_key(&mod_name) {
                 continue;
             }
-            let olean_entry = digest_olean_path_entry(path);
-            // D7: the stat-trusted process digest memo (`read_file_digest`) instead of a full
-            // re-read per attach, so a 2nd..Nth worktree sharing the same `.olean` inodes (or a
-            // warm re-attach) hashes nothing new.
-            let olean_hash = read_file_digest_opts(path, false)
-                .ok()
-                .flatten()
-                .map(|r| r.hash)
-                .unwrap_or_else(|| blake3::hash(&olean_entry.bytes).to_hex().to_string());
-            let olean_stat = fast_file_stat_key(path);
-            let olean_mtime_ns = olean_stat.as_ref().map(|s| s.mtime_ns).unwrap_or(0);
-            if let Some(sk) = olean_stat {
-                if seen_watched.insert(sk.path.clone()) {
-                    watched_stats.push(sk);
+            // D7: ONE stable observation per artifact (#D7-01): the hash, the imports and the
+            // watched stat all come from the same `digest_olean_path_entry` read (which goes
+            // through the stat-trusted process digest memo). An unstable or unparseable artifact
+            // (e.g. a concurrent rebuild) is retried, then fails the attach closed (#D7-02).
+            let mut observed = None;
+            for _ in 0..3 {
+                let e = digest_olean_path_entry(path);
+                if let (Some(h), Some(sig), true) = (e.hashes[0].clone(), e.stats[0], e.deps.is_some()) {
+                    observed = Some((e, h, sig));
+                    break;
                 }
+            }
+            let Some((olean_entry, olean_hash, sig)) = observed else {
+                anyhow::bail!(
+                    "`.olean` `{}` of `{mod_name}` could not be read as one stable, parseable observation (concurrent rebuild?): pool.attach fails closed; retry once the build settles",
+                    path.display()
+                );
+            };
+            let olean_mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
+            let sk = FastFileStatKey {
+                path: path.to_path_buf(),
+                dev: sig.dev,
+                ino: sig.ino,
+                size: sig.size,
+                mtime_ns: olean_mtime_ns,
+                ctime_ns: sig.ctime_ns(),
+            };
+            if seen_watched.insert(sk.path.clone()) {
+                watched_stats.push(sk);
             }
             let lean_source_path = module_name_to_lean_path(&mod_name, src_roots);
             let (import_specs, is_module) = olean_entry
@@ -4308,7 +4322,7 @@ fn scan_worktree_modules_and_sources(
                     olean_path: path.to_path_buf(),
                     olean_hash,
                     olean_mtime_ns,
-                    deps: olean_entry.deps.unwrap_or_default(),
+                    deps: olean_entry.deps.unwrap_or_default(), // `Some` checked above
                     import_specs,
                     is_module,
                     lean_source_path,
@@ -4369,7 +4383,7 @@ fn scan_worktree_modules_and_sources(
         }
     }
 
-    (modules, lean_sources, watched_stats)
+    Ok((modules, lean_sources, watched_stats))
 }
 
 /// Executable-only scope of a workspace: `lean_exe` roots that no `lean_lib` of the same package
@@ -5563,7 +5577,7 @@ fn attach_worktree_internal(
         &effective_lean_path,
         tc_lib.as_deref(),
         &src_roots,
-    );
+    )?;
     let scan_s = attach_t0.elapsed().as_secs_f64();
     let dirty_lean_paths = detect_worktree_dirty_lean_paths(&canon_wt);
     let mut dirty_module_names: std::collections::HashSet<String> = dirty_lean_paths

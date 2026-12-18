@@ -1482,11 +1482,19 @@ pub(crate) fn verify_proof_irrelevant_olean_update_exec(
 /// The memory budget kernel replay plans against: an operator `TURBO_LEAN_MAX_MEMORY_MB`, else
 /// the detected cgroup budget (D1). `None` (no budget known) keeps count-only scheduling.
 pub(super) fn replay_memory_budget_mb() -> Option<u64> {
-    std::env::var("TURBO_LEAN_MAX_MEMORY_MB")
+    let explicit = std::env::var("TURBO_LEAN_MAX_MEMORY_MB")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&mb| mb > 0)
-        .or_else(crate::shm_cache::cgroup_capped_budget_mb)
+        .filter(|&mb| mb > 0);
+    combine_replay_budgets(explicit, crate::shm_cache::cgroup_capped_budget_mb())
+}
+
+/// An operator budget never plans past the detected cgroup budget (#D3-02).
+pub(super) fn combine_replay_budgets(explicit: Option<u64>, cgroup: Option<u64>) -> Option<u64> {
+    match (explicit, cgroup) {
+        (Some(e), Some(c)) => Some(e.min(c)),
+        (e, c) => e.or(c),
+    }
 }
 
 /// Share of the memory budget the admitted children's estimated private (anonymous) RSS may
@@ -1515,7 +1523,7 @@ pub(super) fn replay_slice_rss_estimate_mb(closure_bytes: u64) -> u64 {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&p| p > 0)
         .unwrap_or(150);
-    512 + (closure_bytes / (1024 * 1024)).saturating_mul(pct) / 100
+    512u64.saturating_add((closure_bytes / (1024 * 1024)).saturating_mul(pct) / 100)
 }
 
 /// D3: split slices whose estimated child RSS exceeds a quarter of `budget_mb` into contiguous
@@ -1534,31 +1542,57 @@ pub(super) fn plan_memory_weighted_replay_slices(
         dirs.push(cfg.toolchain_lib_lean.clone());
     }
     let tc_gh = (!cfg.lean_githash.is_empty()).then_some(cfg.lean_githash.as_str());
-    // module -> (non-toolchain imports, own `.olean` bytes); `None` for toolchain/unresolved.
-    let mut info: std::collections::HashMap<String, Option<(Vec<String>, u64)>> =
-        std::collections::HashMap::new();
-    let mut lookup = |m: &str| -> Option<(Vec<String>, u64)> {
-        if let Some(v) = info.get(m) {
-            return v.clone();
+    plan_replay_slices_with(batches, budget_mb, |m| {
+        let Some(p) = crate::module_builder::resolve_olean_along_search_dirs(&dirs, m) else {
+            return ModuleCost::Unknown;
+        };
+        if !cfg.toolchain_lib_lean.as_os_str().is_empty()
+            && crate::module_builder::is_verified_toolchain_olean_file(&cfg.toolchain_lib_lean, tc_gh, &p)
+        {
+            return ModuleCost::Toolchain;
         }
-        let v = crate::module_builder::resolve_olean_along_search_dirs(&dirs, m)
-            .filter(|p| {
-                cfg.toolchain_lib_lean.as_os_str().is_empty()
-                    || !crate::module_builder::is_verified_toolchain_olean_file(
-                        &cfg.toolchain_lib_lean,
-                        tc_gh,
-                        p,
-                    )
-            })
-            .and_then(|p| {
-                let (imps, _) = crate::module_builder::read_olean_binary_imports_cached(&p).ok()?;
-                let bytes = fs::metadata(&p).map_or(0, |md| md.len());
-                Some((imps.into_iter().map(|i| i.module).collect(), bytes))
-            });
-        info.insert(m.to_string(), v.clone());
-        v
+        match (
+            crate::module_builder::read_olean_binary_imports_cached(&p),
+            fs::metadata(&p),
+        ) {
+            (Ok((imps, _)), Ok(md)) => {
+                ModuleCost::Known(imps.into_iter().map(|i| i.module).collect(), md.len())
+            }
+            _ => ModuleCost::Unknown,
+        }
+    })
+}
+
+/// Estimate input for one module of a replay slice's import closure.
+#[derive(Clone)]
+pub(super) enum ModuleCost {
+    /// Non-toolchain module: its direct imports and its own `.olean` bytes.
+    Known(Vec<String>, u64),
+    /// A verified toolchain artifact: zero estimated cost, imports not followed.
+    Toolchain,
+    /// Unresolved, unreadable header or missing metadata (#D3-02): the slice's cost is unknown.
+    Unknown,
+}
+
+/// Estimate of a slice whose closure cost is unknown: admitted only when nothing else runs.
+pub(super) const UNKNOWN_SLICE_ESTIMATE_MB: u64 = u64::MAX / 4;
+
+/// D3 planner over an injectable cost lookup: split slices whose estimate exceeds a quarter of
+/// `budget_mb` into contiguous runs of at most [`HEAVY_REPLAY_SLICE_MODULES`] (slices list their
+/// modules in global topological order, so a contiguous run keeps the "no outside module bridges
+/// two members" invariant), and estimate each slice from the `.olean` bytes of the union of its
+/// members' transitive import closures (shared dependencies counted once per slice). A slice
+/// touching any [`ModuleCost::Unknown`] module gets [`UNKNOWN_SLICE_ESTIMATE_MB`].
+pub(super) fn plan_replay_slices_with(
+    batches: Vec<Vec<String>>,
+    budget_mb: u64,
+    lookup: impl Fn(&str) -> ModuleCost,
+) -> (Vec<Vec<String>>, Vec<u64>) {
+    let mut memo: std::collections::HashMap<String, ModuleCost> = std::collections::HashMap::new();
+    let mut cost = |m: &str| -> ModuleCost {
+        memo.entry(m.to_string()).or_insert_with(|| lookup(m)).clone()
     };
-    let mut closure_bytes = |members: &[String]| -> u64 {
+    let mut estimate = |members: &[String]| -> u64 {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut work: Vec<String> = members.to_vec();
         let mut total = 0u64;
@@ -1566,20 +1600,24 @@ pub(super) fn plan_memory_weighted_replay_slices(
             if !seen.insert(m.clone()) {
                 continue;
             }
-            if let Some((imps, bytes)) = lookup(&m) {
-                total += bytes;
-                work.extend(imps.into_iter().filter(|i| !seen.contains(i)));
+            match cost(&m) {
+                ModuleCost::Known(imps, bytes) => {
+                    total = total.saturating_add(bytes);
+                    work.extend(imps.into_iter().filter(|i| !seen.contains(i)));
+                }
+                ModuleCost::Toolchain => {}
+                ModuleCost::Unknown => return UNKNOWN_SLICE_ESTIMATE_MB,
             }
         }
-        total
+        replay_slice_rss_estimate_mb(total)
     };
     let mut out_batches = Vec::with_capacity(batches.len());
     let mut out_est = Vec::with_capacity(batches.len());
     for batch in batches {
-        let est = replay_slice_rss_estimate_mb(closure_bytes(&batch));
+        let est = estimate(&batch);
         if est.saturating_mul(4) > budget_mb && batch.len() > HEAVY_REPLAY_SLICE_MODULES {
             for chunk in batch.chunks(HEAVY_REPLAY_SLICE_MODULES) {
-                out_est.push(replay_slice_rss_estimate_mb(closure_bytes(chunk)));
+                out_est.push(estimate(chunk));
                 out_batches.push(chunk.to_vec());
             }
         } else {
@@ -1622,9 +1660,13 @@ impl MemoryAdmission {
     pub(super) fn acquire(&self, est_mb: u64, cancelled: &dyn Fn() -> bool) -> Option<AdmissionSlot<'_>> {
         let est = if self.budget_mb == 0 { 0 } else { est_mb };
         let mut g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
-        while *g > 0 && g.saturating_add(est) > self.budget_mb && self.budget_mb > 0 {
+        loop {
+            // Checked before every grant, also after a wake-up that found room (#D3-01).
             if cancelled() {
                 return None;
+            }
+            if self.budget_mb == 0 || *g == 0 || g.saturating_add(est) <= self.budget_mb {
+                break;
             }
             g = self
                 .cv
@@ -1632,7 +1674,7 @@ impl MemoryAdmission {
                 .map(|(g, _)| g)
                 .unwrap_or_else(|e| e.into_inner().0);
         }
-        *g += est;
+        *g = g.saturating_add(est);
         Some(AdmissionSlot { admission: self, mb: est })
     }
 }
@@ -4465,7 +4507,105 @@ mod memory_admission_tests {
 
     #[test]
     fn rss_estimate_scales_with_closure_bytes() {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("TURBO_LEAN_REPLAY_CLOSURE_RSS_PCT");
         assert_eq!(replay_slice_rss_estimate_mb(0), 512);
         assert_eq!(replay_slice_rss_estimate_mb(10 * 1024 * 1024 * 1024), 512 + 15_360);
+        assert!(replay_slice_rss_estimate_mb(u64::MAX) >= 512, "saturating");
+    }
+
+    #[test]
+    fn cancellation_is_checked_before_every_grant() {
+        // Already cancelled with zero usage: no grant.
+        let adm = MemoryAdmission::new(10);
+        assert!(adm.acquire(1, &|| true).is_none());
+        // Cancelled while waiting, then the blocking slot is released: the waiter is not admitted.
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let held = adm.acquire(8, &|| false).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                barrier.wait();
+                adm.acquire(8, &|| cancelled.load(std::sync::atomic::Ordering::SeqCst)).is_some()
+            });
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(held);
+            assert!(!h.join().unwrap(), "a cancelled waiter must not be admitted after release");
+        });
+    }
+
+    fn graph_cost(
+        g: &'static [(&'static str, &'static [&'static str], u64)],
+        unknown: &'static [&'static str],
+    ) -> impl Fn(&str) -> ModuleCost {
+        move |m: &str| {
+            if unknown.contains(&m) {
+                return ModuleCost::Unknown;
+            }
+            match g.iter().find(|(n, _, _)| *n == m) {
+                Some((_, imps, mb)) => ModuleCost::Known(
+                    imps.iter().map(|s| s.to_string()).collect(),
+                    mb * 1024 * 1024,
+                ),
+                None => ModuleCost::Toolchain,
+            }
+        }
+    }
+
+    #[test]
+    fn heavy_slice_splits_into_contiguous_4_4_3_and_counts_shared_deps_once() {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("TURBO_LEAN_REPLAY_CLOSURE_RSS_PCT");
+        static G: &[(&str, &[&str], u64)] = &[
+            ("Base", &["Init"], 4000),
+            ("T0", &["Base"], 1), ("T1", &["Base"], 1), ("T2", &["Base"], 1), ("T3", &["Base"], 1),
+            ("T4", &["Base"], 1), ("T5", &["Base"], 1), ("T6", &["Base"], 1), ("T7", &["Base"], 1),
+            ("T8", &["Base"], 1), ("T9", &["Base"], 1), ("T10", &["Base"], 1),
+        ];
+        let targets: Vec<String> = (0..11).map(|i| format!("T{i}")).collect();
+        let (batches, est) = plan_replay_slices_with(vec![targets.clone()], 8_000, graph_cost(G, &[]));
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 4, 3]);
+        assert_eq!(batches.concat(), targets, "exact target set, original order, no duplicates");
+        // Shared `Base` (4000 MiB) counted once per slice: 512 + 1.5 * (4000 + 4) MiB.
+        assert_eq!(est[0], 512 + (4004 * 150) / 100);
+        // A light slice is not split.
+        let (b2, _) = plan_replay_slices_with(vec![targets.clone()], 1_000_000, graph_cost(G, &[]));
+        assert_eq!(b2.len(), 1);
+    }
+
+    #[test]
+    fn unknown_closure_costs_are_admitted_alone() {
+        static G: &[(&str, &[&str], u64)] = &[("A", &["Hdr"], 1), ("B", &["Gone"], 1), ("Hdr", &[], 1)];
+        let (_, est) = plan_replay_slices_with(
+            vec![vec!["A".into()], vec!["B".into()]],
+            10_000,
+            graph_cost(G, &["Hdr", "Gone"]),
+        );
+        assert_eq!(est, vec![UNKNOWN_SLICE_ESTIMATE_MB, UNKNOWN_SLICE_ESTIMATE_MB]);
+        // Two unknown-cost slices never run together under a known budget.
+        let adm = MemoryAdmission::new(10_000);
+        let first = adm.acquire(est[0], &|| false).unwrap();
+        let second_started = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _b = adm.acquire(est[1], &|| false).unwrap();
+                second_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!second_started.load(std::sync::atomic::Ordering::SeqCst));
+            drop(first);
+        });
+        assert!(second_started.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn operator_budget_never_exceeds_the_cgroup_budget() {
+        assert_eq!(combine_replay_budgets(Some(64_000), Some(20_000)), Some(20_000));
+        assert_eq!(combine_replay_budgets(Some(8_000), Some(20_000)), Some(8_000));
+        assert_eq!(combine_replay_budgets(None, Some(20_000)), Some(20_000));
+        assert_eq!(combine_replay_budgets(Some(8_000), None), Some(8_000));
+        assert_eq!(combine_replay_budgets(None, None), None);
     }
 }

@@ -3654,6 +3654,43 @@ use super::*;
     }
 
     #[test]
+    fn test_worktree_scan_uses_one_stable_observation_and_fails_closed() {
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_scan_{}", next_tmp_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
+        let Ok((_env, lean_bin)) =
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
+        else {
+            return;
+        };
+        if Command::new(&lean_bin).arg("--version").output().is_err() {
+            return;
+        }
+        let wt = fs::canonicalize(&tmp_dir).unwrap();
+        let lib = wt.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib).unwrap();
+        let a = compile_test_olean(&lean_bin, &lib, "ScanA", "def scanA : Nat := 1\n");
+        fs::write(lib.join("ScanA.olean"), &a).unwrap();
+        let lp = lib.to_string_lossy().to_string();
+        let (mods, _, watched) =
+            scan_worktree_modules_and_sources(&wt, &lp, None, &[wt.clone()]).expect("stable scan");
+        let m = &mods["ScanA"];
+        // The module hash is the BLAKE3 of the primary `.olean` bytes (never an entry-description
+        // fallback) and the watched stat is the same object.
+        assert_eq!(m.olean_hash, blake3::hash(&a).to_hex().to_string());
+        let w = watched.iter().find(|w| w.path == lib.join("ScanA.olean")).expect("watched");
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(w.ino, fs::metadata(lib.join("ScanA.olean")).unwrap().ino());
+        // An unparseable artifact is not a module with an empty import list: the scan fails closed.
+        fs::write(lib.join("Broken.olean"), b"not an olean").unwrap();
+        let Err(err) = scan_worktree_modules_and_sources(&wt, &lp, None, &[wt.clone()]) else {
+            panic!("an unparseable `.olean` must fail the scan closed");
+        };
+        assert!(format!("{err:#}").contains("Broken"), "{err:#}");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_cow_cone_digest_binds_transitive_import_bytes() {
         let tmp_dir = std::env::temp_dir().join(format!("turbo_cone_{}", next_tmp_id()));
         fs::create_dir_all(&tmp_dir).unwrap();
