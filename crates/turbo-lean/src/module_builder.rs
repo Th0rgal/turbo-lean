@@ -23646,18 +23646,31 @@ end Fixture
         )
     }
 
-    /// A fresh process-private sibling path of the stable template. Its `.private-*` suffix
-    /// sits outside the locked sweep's `{name}.build-*` prefix, so no lock holder deletes it
-    /// MID-USE: its owner holds a shared flock on [`PRIVATE_OWNER_LOCK`] inside it for the
-    /// process's lifetime, and the sweep removes only what an exclusive try-take proves
-    /// unowned. It is reclaimed once its owner is gone (that sweep arm) or with the target
-    /// directory (`cargo clean`).
-    fn private_prefetch_template_dir(stable: &Path) -> PathBuf {
-        let name = stable.file_name().and_then(|n| n.to_str()).unwrap_or("import_prefetch_template");
-        stable
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(private_sibling_name(name))
+    /// The one (parent, name) reading behind every process-private `.private-*` sibling of the
+    /// stable template (the suffix sits outside the locked sweep's `{name}.build-*` prefix; the
+    /// owner holds a shared flock on [`PRIVATE_OWNER_LOCK`] inside it for the process's
+    /// lifetime; the sweep removes only what an exclusive try-take proves unowned; `cargo
+    /// clean` reclaims the rest). `None` for a stable path with no real parent or no UTF-8
+    /// file name, so no caller can fall back to `.` and park into the process CWD while its
+    /// sibling arm returns `Failed` for the same shape.
+    fn private_parent_and_name(stable: &Path) -> Option<(&Path, &str)> {
+        let parent = stable.parent().filter(|p| !p.as_os_str().is_empty())?;
+        Some((parent, stable.file_name().and_then(|n| n.to_str())?))
+    }
+
+    /// A stable path with no real parent must refuse (`None`), never read as `.`: the park arm
+    /// would otherwise rename a finished build into the process CWD while
+    /// [`build_private_prefetch_template`] returns `Failed` for the same stable.
+    #[test]
+    fn private_template_parent_and_name_refuses_parentless_stables() {
+        assert_eq!(private_parent_and_name(Path::new("a/b")), Some((Path::new("a"), "b")));
+        assert!(private_parent_and_name(Path::new("bare")).is_none(), "an empty parent means the CWD, which no arm may adopt");
+        assert!(private_parent_and_name(Path::new("/")).is_none());
+        let failed = matches!(
+            build_private_prefetch_template(Path::new("/")),
+            PrefetchTemplate::Failed(why) if why.contains("no parent directory")
+        );
+        assert!(failed, "a parentless stable must fail with the no-parent cause");
     }
 
     /// The ownership lock inside every `.private-*` dir: held SHARED by the creating process
@@ -23700,7 +23713,19 @@ end Fixture
             ));
         };
         match crate::shm_cache::acquire_flock(&private.join(PRIVATE_OWNER_LOCK), false, false) {
-            Ok(Some(guard)) => std::mem::forget(guard),
+            Ok(Some(guard)) => {
+                // One stat after the take: a locked sweep that won the race unlinked this dir
+                // (and its lock file) while the open fd blocked, so the lock landed on an
+                // unlinked inode. Unreachable by the trace in the doc above; the stat keeps
+                // the never-adopt-a-swept-dir invariant local instead of resting on it.
+                if !private.join(PRIVATE_OWNER_LOCK).exists() {
+                    return PrefetchTemplate::Failed(format!(
+                        "private template dir {} was swept while its owner lock was being taken",
+                        private.display()
+                    ));
+                }
+                std::mem::forget(guard);
+            }
             // No flock on this filesystem: the sweeper's try-take answers the same, so it
             // keeps everything here and ownership is moot.
             Ok(None) => {}
@@ -23728,9 +23753,8 @@ end Fixture
     /// flock-no-op arm lands here, where the unowned-dir sweep arm or `cargo clean` reclaims
     /// it.
     fn build_private_prefetch_template(stable: &Path) -> PrefetchTemplate {
-        let name = stable.file_name().and_then(|n| n.to_str()).unwrap_or("import_prefetch_template");
-        match stable.parent() {
-            Some(parent) => build_private_prefetch_template_in(parent, name),
+        match private_parent_and_name(stable) {
+            Some((parent, name)) => build_private_prefetch_template_in(parent, name),
             None => PrefetchTemplate::Failed(format!(
                 "private template dir beside {}: no parent directory",
                 stable.display()
@@ -23769,7 +23793,7 @@ end Fixture
                 // it there). The flock-no-op arm above keeps the in-parent sibling: that
                 // parent is writable, its flock just does nothing.
                 eprintln!("prefetch template lock {}: {e:#}; building process-private in the system temp dir", lock_path.display());
-                let name = stable.file_name().and_then(|n| n.to_str()).unwrap_or("import_prefetch_template");
+                let name = private_parent_and_name(&stable).map_or("import_prefetch_template", |(_, n)| n);
                 return build_private_prefetch_template_in(&std::env::temp_dir(), name);
             }
         };
@@ -23792,8 +23816,9 @@ end Fixture
                         // Lake project per process): removal only under a non-blocking
                         // EXCLUSIVE take HELD ACROSS the delete, so the unowned proof cannot
                         // go stale between the test and the removal, and a creator blocked
-                        // on this very take would land its lock on an unlinked inode rather
-                        // than adopt a half-removed dir. Namespace- and host-independent by
+                        // on this very take lands its lock on an unlinked inode, which its
+                        // post-take stat detects (it bails rather than adopt a half-removed
+                        // dir). Namespace- and host-independent by
                         // flock's own semantics, where a pid probe reads a foreign-namespace
                         // owner as dead. An unsupported flock (`Ok(None)`) and every error
                         // KEEP the entry.
@@ -23830,9 +23855,10 @@ end Fixture
                     // lock keeps it alive until this process exits, and the unowned-dir sweep
                     // arm reclaims it after. No race with a sweeper: parking happens under
                     // the very template lock the sweep needs.
-                    let mut parked = Err(std::io::Error::new(std::io::ErrorKind::Other, "unreachable: no rename attempted"));
+                    let mut parked = Err(std::io::Error::new(std::io::ErrorKind::Other, "no parent directory to park beside"));
                     for _ in 0..2 {
-                        let candidate = private_prefetch_template_dir(&stable);
+                        let Some((park_parent, park_name)) = private_parent_and_name(&stable) else { break };
+                        let candidate = park_parent.join(private_sibling_name(park_name));
                         match fs::rename(&dir, &candidate) {
                             Ok(()) => {
                                 parked = Ok(candidate);
