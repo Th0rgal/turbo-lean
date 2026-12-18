@@ -99,7 +99,9 @@ TURBO_LEAN_PACK_TRUSTED_PUBKEY=<hex> turbo-lean --json authority import auth.jso
 
 The bundle holds the replay rows and per-module audit rows whose local MAC verifies, as
 `(module, replay digest, environment digest[, audit policy digest])` under a header binding the
-Lean githash, the replay version and the verifier build epoch. Export refuses to run without a
+Lean githash, the replay version and the verifier digest: embedded `ZygoteWorker` sources, replay /
+scanner / authority-semantics versions and the Lean githash, so turbo-lean builds that differ only
+in other Rust code share authority (local rows too). Export refuses to run without a
 signing key; import refuses without a trust root, on any signature, canonical-form or header
 mismatch. An entry becomes a local authority row only when the module resolves along the
 project's Lean search path to an `.olean` with exactly that replay digest and its locally

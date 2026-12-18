@@ -498,8 +498,9 @@ const REPLAY_AUTHORITY_TABLES: [&str; 4] = [
     "verified_import_cones",
 ];
 
-/// `PRAGMA user_version` of `state.db`; v9 binds module names into authority rows (H-C3a-01).
-pub(crate) const STATE_DB_SCHEMA_VERSION: i64 = 9;
+/// `PRAGMA user_version` of `state.db`; v9 binds module names into authority rows (H-C3a-01),
+/// v10 binds the verifier digest instead of the build epoch (H-C4a).
+pub(crate) const STATE_DB_SCHEMA_VERSION: i64 = 10;
 
 const VERIFIER_REPLAY_HMAC_KEY_FILENAME: &str = ".verifier_replay_hmac_key";
 
@@ -572,10 +573,13 @@ fn mac_eq(stored: &str, expected: &str) -> bool {
             == 0
 }
 
+/// Import-cone and row MACs bind the verifier digest (`zygote_verifier_digest`), not the CLI build
+/// epoch: authority survives a Rust-only rebuild and dies with any verifier change.
 fn compute_import_cone_mac(key: &[u8; 32], cone_digest: &str, toolchain_hash: &str) -> String {
     let mut h = blake3::Hasher::new_keyed(key);
-    h.update(b"turbo-lean-verified-import-cone-mac-v1\n");
-    for part in [crate::TURBO_LEAN_BUILD_EPOCH, cone_digest, toolchain_hash] {
+    h.update(b"turbo-lean-verified-import-cone-mac-v2\n");
+    let verifier = crate::zygote::zygote_verifier_digest(toolchain_hash);
+    for part in [verifier.as_str(), cone_digest, toolchain_hash] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
@@ -583,16 +587,17 @@ fn compute_import_cone_mac(key: &[u8; 32], cone_digest: &str, toolchain_hash: &s
     h.finalize().to_hex().to_string()
 }
 
-/// Keyed MAC of a replay row (`policy_digest = None`) or an audit row. The v3 domains bind the
-/// canonical module name (H-C3a-01): a row recorded under one name never authenticates another
-/// name with the same digest tuple, and v2 rows (digest tuple only) never verify.
+/// Keyed MAC of a replay row (`policy_digest = None`) or an audit row. The domains bind the
+/// canonical module name (H-C3a-01, v3) and, since v4, the verifier digest of the row's toolchain
+/// instead of the CLI build epoch (H-C4a): older rows never verify.
 fn compute_kernel_authority_mac(key: &[u8; 32], row: &AuthorityRow<'_>) -> String {
     let mut h = blake3::Hasher::new_keyed(key);
     h.update(match row.policy_digest {
-        None => b"turbo-lean-verifier-replay-mac-v3\n".as_slice(),
-        Some(_) => b"turbo-lean-verifier-audit-mac-v3\n".as_slice(),
+        None => b"turbo-lean-verifier-replay-mac-v4\n".as_slice(),
+        Some(_) => b"turbo-lean-verifier-audit-mac-v4\n".as_slice(),
     });
-    let parts = [crate::TURBO_LEAN_BUILD_EPOCH, row.module_name, row.artifact_digest, row.environment_digest, row.toolchain_hash];
+    let verifier = crate::zygote::zygote_verifier_digest(row.toolchain_hash);
+    let parts = [verifier.as_str(), row.module_name, row.artifact_digest, row.environment_digest, row.toolchain_hash];
     for part in parts.into_iter().chain(row.policy_digest) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
@@ -1211,8 +1216,9 @@ impl TurboStore {
                 crate::pack::purge_pre_epoch_locks_sidecars_durable(root)?;
             }
             let tx = write_tx(conn)?;
-            // v9 keys both authority tables by module name (H-C3a-01): rows of older shapes are
-            // dropped, never reinterpreted (their v2 MACs authenticate no name either).
+            // Every migration drops both authority tables and recreates them in the current
+            // shape: rows of an older identity (v9: unnamed, v10: build-epoch-bound) are never
+            // reinterpreted, and their MACs would not verify either.
             tx.execute_batch(
                 "DROP TABLE IF EXISTS kernel_replayed_oleans_auth;
                  DROP TABLE IF EXISTS kernel_audited_oleans_auth;",
@@ -1220,14 +1226,14 @@ impl TurboStore {
             for (since, ddl) in [
                 (2, WORKTREE_LEASES_DDL),
                 (3, KERNEL_REPLAYED_OLEANS_DDL),
-                (9, KERNEL_REPLAYED_OLEANS_AUTH_DDL),
-                (9, KERNEL_AUDITED_OLEANS_AUTH_DDL),
+                (STATE_DB_SCHEMA_VERSION, KERNEL_REPLAYED_OLEANS_AUTH_DDL),
+                (STATE_DB_SCHEMA_VERSION, KERNEL_AUDITED_OLEANS_AUTH_DDL),
             ] {
                 if uver < since {
                     tx.execute_batch(ddl)?;
                 }
             }
-            // Before v8 every cache table is stale; v8 -> v9 only changes authority identity.
+            // Before v8 every cache table is stale; v8 -> v9 -> v10 only change authority identity.
             let stale_caches: &[&str] = if uver < 8 {
                 &["file_stat_cache", "file_split_cache", "lake_env_cache", "inflight_leases", "attestations", "action_outputs", "actions"]
             } else {
@@ -3530,7 +3536,7 @@ impl TurboStore {
 
     /// Whether this store attests that every module of the imported `.olean` cone `cone_digest`
     /// (see `ReplayLookupBatchCache::import_cone_digest`) had a valid replay or audit authority row.
-    /// The row's MAC is keyed by the replay HMAC key and bound to the build epoch like the row MACs.
+    /// The row's MAC is keyed by the replay HMAC key and bound to the verifier digest like the row MACs.
     pub(crate) fn has_verified_import_cone(
         &self,
         key: &[u8; 32],
@@ -11824,6 +11830,87 @@ mod tests {
         drop((store, dst));
         fs::remove_dir_all(dir)?;
         fs::remove_dir_all(dst_dir)?;
+        Ok(())
+    }
+
+    /// H-C4a: authority rows and import-cone rows are bound to the verifier digest, not to the
+    /// CLI build. Two builds with the same verifier (sources, versions, toolchain) share them; a
+    /// changed verifier source, protocol version or toolchain never reuses them.
+    #[test]
+    fn authority_rows_follow_verifier_digest_across_builds() -> Result<()> {
+        use crate::zygote::{
+            verifier_modules_with_edit, with_simulated_verifier, VERIFIER_VERSIONS as V,
+            ZYGOTE_EMBEDDED_MODULES as MODS,
+        };
+        let (dir, _) = tmp_store("authority_verifier_digest")?;
+        let (a, e, tc) = ("11".repeat(32), "22".repeat(32), "tc");
+        let v = crate::zygote::ZYGOTE_REPLAY_VERSION;
+        // Build A records one replay row, one audit row and one import cone.
+        with_simulated_verifier(V, MODS, || -> Result<()> {
+            let store = TurboStore::open(Some(&dir))?;
+            assert!(store.record_kernel_replayed_olean(&a, &e, v, tc, "A.M", &[])?);
+            assert!(store.record_kernel_audited_olean(&a, &e, v, tc, "pol", "A.M", &[])?);
+            let key = store.load_verified_replay_hmac_key(&[]).unwrap();
+            store.record_verified_import_cone(&key, "cone", tc)
+        })?;
+        // (replay, audit, cone, exported replay rows) as seen by a fresh store handle.
+        let observe = |tc: &str| {
+            let store = TurboStore::open(Some(&dir)).unwrap();
+            let key = store.load_verified_replay_hmac_key(&[]).unwrap();
+            (
+                store.has_kernel_replayed_olean_with_key(&key, "A.M", &a, &e, v, tc),
+                store.has_kernel_audited_olean_with_key(&key, "A.M", &a, &e, v, tc, "pol"),
+                store.has_verified_import_cone(&key, "cone", tc),
+                store.export_verified_kernel_replayed_oleans(&[]).unwrap().len(),
+            )
+        };
+        let all = (true, true, true, 1);
+        // Build B: other Rust code (another process, another epoch), same verifier inputs.
+        assert_eq!(with_simulated_verifier(V, &MODS.to_vec(), || observe(tc)), all);
+        assert_eq!(observe(tc), all, "the real build's verifier is the simulated one");
+        // A changed verifier source in any module, or a changed protocol/semantics version.
+        for idx in [0, MODS.len() - 1] {
+            let edited = verifier_modules_with_edit(idx, "\n-- edited\n");
+            assert_eq!(with_simulated_verifier(V, &edited, || observe(tc)), (false, false, false, 0), "source {idx}");
+        }
+        for bumped in [(V.0 + 1, V.1, V.2), (V.0, V.1 + 1, V.2), (V.0, V.1, V.2 + 1)] {
+            assert_eq!(with_simulated_verifier(bumped, MODS, || observe(tc)), (false, false, false, 0), "{bumped:?}");
+        }
+        // Another toolchain: the rows' own key misses, and the MAC binds the toolchain's
+        // verifier digest as well.
+        assert_eq!(observe("tc2"), (false, false, false, 1));
+        assert_ne!(crate::zygote::zygote_verifier_digest(tc), crate::zygote::zygote_verifier_digest("tc2"));
+        assert_eq!(observe(tc), all, "lookups under other verifiers changed nothing");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// H-C4a migration: v9 authority rows (MACs bound to the build epoch) are dropped and the
+    /// tables recreated; the rest of the store is kept.
+    #[test]
+    fn sqlite_v9_to_v10_migration_drops_build_bound_authority_rows_only() -> Result<()> {
+        let (dir, store) = tmp_store("authority_v9_v10")?;
+        store.put_lake_env("proj_v9", &HashMap::from([("LEAN_PATH".to_string(), "kept".to_string())]))?;
+        store.record_kernel_replayed_olean("aa", "ee", 2, "tc", "Old.M", &[])?;
+        store.record_kernel_audited_olean("aa", "ee", 2, "tc", "pol", "Old.M", &[])?;
+        let key = store.load_verified_replay_hmac_key(&[]).unwrap();
+        store.record_verified_import_cone(&key, "cone", "tc")?;
+        store.conn.execute_batch("PRAGMA user_version = 9;")?;
+        drop(store);
+        let migrated = TurboStore::open(Some(&dir))?;
+        let uv: i64 = migrated.conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
+        assert!(migrated.get_lake_env("proj_v9")?.is_some(), "v9 -> v10 keeps non-authority caches");
+        for t in REPLAY_AUTHORITY_TABLES {
+            let n: i64 = migrated.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))?;
+            assert_eq!(n, 0, "{t}");
+        }
+        assert!(!migrated.has_kernel_replayed_olean("Old.M", "aa", "ee", 2, "tc", &[]));
+        assert!(migrated.record_kernel_replayed_olean("aa", "ee", 2, "tc", "Old.M", &[])?);
+        assert!(migrated.record_kernel_audited_olean("aa", "ee", 2, "tc", "pol", "Old.M", &[])?);
+        assert!(migrated.has_kernel_replayed_olean("Old.M", "aa", "ee", 2, "tc", &[]));
+        drop(migrated);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
