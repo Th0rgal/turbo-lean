@@ -1945,15 +1945,26 @@ pub(super) fn replay_stall_window_s() -> Option<u64> {
 }
 
 /// The result of one replay child attempt (D05-01 repair). It is [`ReplayPreempted`] only when
-/// the owning wait loop delivered the cancellation **and** the reaped child terminated by that
-/// signal. Otherwise (success, a real rejection, a crash, an I/O or timeout error) it is the
-/// attempt's actual result, even if a cancellation was requested.
+/// the owning wait loop delivered the cancellation, **and** the reaped child terminated by that
+/// signal, **and** the child had not already reported a rejection: an explicit rejection marker
+/// on its stderr stands before the cancellation (`recovery::classify`). Otherwise (success, a
+/// real rejection, a crash, an I/O or timeout error) it is the attempt's actual result, even if a
+/// cancellation was requested.
 pub(super) fn attempt_outcome(
     out: Result<std::process::Output>,
     cancel: Option<&crate::module_builder::ChildCancel>,
 ) -> Result<std::process::Output> {
     match (out, cancel) {
-        (Ok(o), Some(c)) if c.cancelled(&o.status) => {
+        (Ok(o), Some(c))
+            if c.cancelled(&o.status)
+                && super::recovery::classify(
+                    super::recovery::ChildEnd::of(&o.status),
+                    true,
+                    super::recovery::OomEvidence::Unknown,
+                    true,
+                    &String::from_utf8_lossy(&o.stderr),
+                ) == Some(super::recovery::FailureClass::Resource) =>
+        {
             crate::shm_cache::forgive_child_exit_status(&o.status);
             Err(anyhow::Error::new(ReplayPreempted))
         }
@@ -2581,8 +2592,6 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 base_timeout.max(std::time::Duration::from_secs(600))
             }
         };
-        // OOM-kill evidence: the ancestors' `oom_kill` counters at spawn and at reap.
-        let oom_at_spawn = super::stall::ancestor_pressure().oom_kills;
         let out = run_child(&mut cmd, timeout, slot).map_err(|e| {
             if e.is::<ReplayPreempted>() {
                 return e;
@@ -2595,7 +2604,6 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 "Failed to execute independent kernel replay",
             )
         })?;
-        let oom_at_reap = super::stall::ancestor_pressure().oom_kills;
         if out.status.success() {
             return check_replay_diagnostics(&out, slice);
         }
@@ -2621,7 +2629,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         let class = super::recovery::classify(
             super::recovery::ChildEnd::of(&out.status),
             slot.is_some_and(|s| s.cancel_token().delivered()),
-            super::recovery::OomEvidence::from_counters(oom_at_spawn, oom_at_reap),
+            // No attempt-private cgroup, so no OOM attribution: shared-level `oom_kill` is pressure,
+            // not victim attribution, and an unowned SIGKILL stays unexplained.
+            super::recovery::OomEvidence::for_attempt(None),
             true,
             &stderr,
         );
@@ -5888,6 +5898,40 @@ mod memory_admission_tests {
             }
         }
         assert_eq!(stood + killed, 30);
+    }
+
+    /// A delivered cancellation does not hide a rejection the child had already reported: with a
+    /// rejection marker on stderr, the SIGKILLed attempt is a failure (classified Correctness, never
+    /// retried), not a cancellation to replay.
+    #[cfg(unix)]
+    #[test]
+    fn attempt_outcome_preserves_a_rejection_before_a_delivered_kill() {
+        use std::os::unix::process::ExitStatusExt;
+        let tok = crate::module_builder::ChildCancel::default();
+        tok.request();
+        tok.mark_delivered_for_test();
+        let killed = |stderr: &str| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(libc::SIGKILL),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        let out = attempt_outcome(killed("kernel exception: declaration type mismatch\n(kernel) bad"), Some(&tok))
+            .expect("not a cancellation");
+        assert_eq!(out.status.signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            super::super::recovery::classify(
+                super::super::recovery::ChildEnd::of(&out.status),
+                true,
+                super::super::recovery::OomEvidence::Unknown,
+                true,
+                &String::from_utf8_lossy(&out.stderr)
+            ),
+            Some(super::super::recovery::FailureClass::Correctness)
+        );
+        // Without a rejection, the same delivered kill is a cancellation.
+        assert!(attempt_outcome(killed(""), Some(&tok)).unwrap_err().is::<ReplayPreempted>());
     }
 
     /// D05-01: a replay error other than cancellation still cancels the run (fail closed), and a

@@ -483,7 +483,19 @@ On a stop (correctness, timeout, unexplained, or infeasible), every running chil
 | any other `SIGKILL`: failed delivery, no `oom_kill` rise, **or missing `memory.events`** | Unexplained | never |
 | other signals | Unexplained | never |
 
-`recovery::tests::race_table` holds 19 rows covering requested or not, delivered or not, each end, OOM evidence, diagnostics and stderr. Residual limit: with several children running, an `oom_kill` rise is attributed to whichever child died of `SIGKILL` in that window; a coincidental foreign `SIGKILL` in the same window would be counted as memory.
+**Second probe (Director, `c05-1359-probe.rs`).** Two issues, both repaired:
+- **Shared-level OOM is not attribution.** With the attempt's scope at `oom_kill` 0 throughout and only a shared parent going 0 → 1 (a sibling's OOM), the summed ancestor counter rose, and the old code labelled an unrelated `SIGKILL` `Attributable`, hence `Resource`. Now `Attributable` comes only from an **attempt-private** counter (`OomEvidence::for_attempt`). Replay runs no attempt in a private cgroup, so production evidence is `Unknown` and an unowned `SIGKILL` stays unexplained and terminal; the replay path no longer reads ancestor `oom_kill` at all. In the model, a new `per_attempt_cgroups` flag (off by default, as in production) is the only way an OOM kill becomes attributable.
+- **A rejection stands first.** `classify(Signaled(9), delivered, NotSeen, diagnostics_ok = false, "kernel exception: declaration type mismatch")` returned `Resource`. An explicit rejection marker, or failing diagnostics, is now `Correctness` before cancellation, OOM evidence, a timeout or an allocation marker. `attempt_outcome` no longer short-circuits a delivered kill: such a kill is a cancellation only if the child's own report classifies as `Resource`.
+
+Tests:
+- `a_shared_level_oom_never_attributes_a_kill`: the probe's cgroup tree.
+- 5 new `race_table` rows: rejection plus delivered `SIGKILL`, rejection plus attributable OOM, rejection plus timeout, failing diagnostics plus delivered `SIGKILL`.
+- `attempt_outcome_preserves_a_rejection_before_a_delivered_kill`.
+- `model_retries_an_oom_kill_only_with_attributable_evidence`: shared events, no retry.
+
+Results: unit suites 234/234, `p5_cow_zygote_pool` 15/15, focused 48 tests 6 of 6 repeats. The tripwire was re-pinned (140 = 118 + 22): `ancestor_pressure` left the replay path, and `OomEvidence::for_attempt` is inside the hashed `impl OomEvidence`.
+
+`recovery::tests::race_table` holds 24 rows covering requested or not, delivered or not, each end, OOM evidence, diagnostics and stderr. Residual limit: with several children running, an `oom_kill` rise is attributed to whichever child died of `SIGKILL` in that window; a coincidental foreign `SIGKILL` in the same window would be counted as memory.
 
 **Ladder (`Ladder`), resource failures only.**
 1. Parallel.

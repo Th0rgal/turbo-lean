@@ -24,11 +24,17 @@ impl ChildEnd {
     }
 }
 
-/// Evidence that the kernel OOM killer killed the child.
+/// Evidence that the kernel OOM killer killed *this* child.
+///
+/// Only a counter private to the attempt (its own cgroup's `oom_kill`) attributes a kill to it.
+/// `oom_kill` at a level the attempt shares with others (the job scope, a parent slice) is
+/// pressure, not victim attribution. A sibling's OOM raises it just as well (Director probe on the
+/// summed ancestor counters). Replay does not run attempts in private cgroups, so production
+/// evidence is [`OomEvidence::Unknown`] ([`OomEvidence::for_attempt`]), and an unowned `SIGKILL`
+/// stays unexplained and terminal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum OomEvidence {
-    /// `memory.events` `oom_kill` rose, at a level containing the child, between its spawn and its
-    /// reap.
+    /// The attempt-private `oom_kill` counter rose between spawn and reap.
     Attributable,
     /// The counter was read at both ends and did not rise.
     NotSeen,
@@ -37,7 +43,18 @@ pub(crate) enum OomEvidence {
 }
 
 impl OomEvidence {
-    /// From `oom_kill` counters read at spawn and at reap.
+    /// Evidence for one attempt from its **private** `oom_kill` counter, read at spawn and at reap.
+    /// `None`: there is no private counter (shared levels never qualify), so the evidence is
+    /// `Unknown`.
+    pub(crate) fn for_attempt(private_counter: Option<(u64, u64)>) -> Self {
+        match private_counter {
+            Some((at_spawn, at_reap)) => Self::from_counters(Some(at_spawn), Some(at_reap)),
+            None => OomEvidence::Unknown,
+        }
+    }
+
+    /// From an attempt-private `oom_kill` counter read at spawn and at reap. Never pass counters of
+    /// shared levels.
     pub(crate) fn from_counters(at_spawn: Option<u64>, at_reap: Option<u64>) -> Self {
         match (at_spawn, at_reap) {
             (Some(a), Some(b)) if b > a => OomEvidence::Attributable,
@@ -78,10 +95,9 @@ pub(crate) const ALLOCATION_MARKERS: &[&str] =
 ///
 /// | End | Class |
 /// | --- | --- |
-/// | timeout | `Timeout`, whatever was requested |
 /// | exit 0 with clean diagnostics | success, even if a cancellation was requested or delivered |
-/// | exit 0 with failing diagnostics | `Correctness` |
-/// | non-zero exit with a rejection marker | `Correctness`, also when an allocation marker is present (mixed: never retried) |
+/// | **any** other end with a rejection marker, or failing diagnostics | `Correctness`: an explicit rejection stands before cancellation, OOM evidence, a timeout or an allocation marker |
+/// | timeout | `Timeout`, whatever was requested |
 /// | non-zero exit with only an allocation marker | `Resource` (the child's own evidence) |
 /// | any other non-zero exit | `Correctness` |
 /// | `SIGKILL` delivered by the owning wait loop (`owned_cancel_delivered`) | `Resource` |
@@ -96,11 +112,16 @@ pub(crate) fn classify(
     stderr: &str,
 ) -> Option<FailureClass> {
     let has = |markers: &[&str]| markers.iter().any(|m| stderr.contains(m));
+    if end == ChildEnd::Exited(0) && diagnostics_ok {
+        return None;
+    }
+    // An explicit rejection (or failing diagnostics) is the verdict, whatever ended the child.
+    if has(REJECTION_MARKERS) || !diagnostics_ok {
+        return Some(FailureClass::Correctness);
+    }
     match end {
         ChildEnd::TimedOut => Some(FailureClass::Timeout),
-        ChildEnd::Exited(0) if diagnostics_ok => None,
         ChildEnd::Exited(0) => Some(FailureClass::Correctness),
-        ChildEnd::Exited(_) if has(REJECTION_MARKERS) => Some(FailureClass::Correctness),
         ChildEnd::Exited(_) if has(ALLOCATION_MARKERS) => Some(FailureClass::Resource),
         ChildEnd::Exited(_) => Some(FailureClass::Correctness),
         ChildEnd::Signaled(9) if owned_cancel_delivered || oom == OomEvidence::Attributable => Some(FailureClass::Resource),
@@ -139,12 +160,42 @@ mod tests {
             (false, false, Signaled(9), NotSeen, true, "", Some(Unexplained), "SIGKILL, no OOM kill counted"),
             (true, true, Signaled(11), Attributable, true, "", Some(Unexplained), "SIGSEGV is never memory"),
             (true, true, TimedOut, Attributable, true, "", Some(Timeout), "timeout wins over request and evidence"),
-            (false, false, TimedOut, Unknown, true, "std::bad_alloc", Some(Timeout), "timeout with a marker"),
+            (false, false, TimedOut, Unknown, true, "std::bad_alloc", Some(Timeout), "timeout with an allocation marker"),
+            // Explicit rejections stand before cancellation, OOM evidence and timeouts (Director probe).
+            (true, true, Signaled(9), NotSeen, false, "kernel exception: declaration type mismatch", Some(Correctness), "rejection diagnostic + delivered SIGKILL"),
+            (true, true, Signaled(9), NotSeen, true, "(kernel) declaration type mismatch", Some(Correctness), "rejection marker + delivered SIGKILL"),
+            (false, false, Signaled(9), Attributable, true, "[TurboLean.ReplayValidator] refers outside", Some(Correctness), "rejection + attributable OOM"),
+            (true, true, TimedOut, Unknown, true, "(kernel) bad", Some(Correctness), "rejection + timeout"),
+            (true, true, Signaled(9), NotSeen, false, "", Some(Correctness), "failing diagnostics + delivered SIGKILL"),
         ];
         for &(requested, delivered, end, oom, diag, stderr, expected, case) in rows {
             let _ = requested;
             assert_eq!(classify(end, delivered, oom, diag, stderr), expected, "{case}");
         }
+    }
+
+    /// The Director's probe: the attempt's scope shows `oom_kill` 0 throughout and only a shared
+    /// parent goes 0 → 1 (a sibling's OOM). The summed ancestor counter rises, which the old
+    /// code read as `Attributable`. Production evidence never comes from shared levels:
+    /// `for_attempt(None)` is `Unknown`, and the unowned `SIGKILL` is unexplained.
+    #[test]
+    fn a_shared_level_oom_never_attributes_a_kill() {
+        let root = std::env::temp_dir().join(format!("tl_oom_attr_{}", crate::pack::next_tmp_id()));
+        let scope = root.join("scope");
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(scope.join("memory.events"), "oom_kill 0\n").unwrap();
+        std::fs::write(root.join("memory.events"), "oom_kill 0\n").unwrap();
+        let start = super::super::stall::ancestor_pressure_at(&root, "/scope").oom_kills;
+        std::fs::write(root.join("memory.events"), "oom_kill 1\n").unwrap();
+        let end = super::super::stall::ancestor_pressure_at(&root, "/scope").oom_kills;
+        assert_eq!((start, end), (Some(0), Some(1)), "shared-level pressure rose");
+        let evidence = OomEvidence::for_attempt(None);
+        assert_eq!(evidence, Unknown);
+        assert_eq!(classify(Signaled(9), false, evidence, true, ""), Some(Unexplained));
+        // Only an attempt-private counter attributes.
+        assert_eq!(OomEvidence::for_attempt(Some((0, 1))), Attributable);
+        assert_eq!(OomEvidence::for_attempt(Some((2, 2))), NotSeen);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

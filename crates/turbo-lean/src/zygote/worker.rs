@@ -5771,9 +5771,9 @@ mod worker_embed_tests {
     /// defines more than once (methods such as `new`, `from`); it is pinned by name only.
     const REVIEWED_DIRECT_CALLEES: &[&str] = &[
         "zygote/spine.rs::abort", "?::acquire", "zygote/audit.rs::acquire_with",
-        "zygote/stall.rs::ancestor_pressure", "zygote/budget.rs::append_memory_kill_note",
-        "zygote/budget.rs::apply_worker_rlimit", "module_builder/freshness.rs::artifact_hash_shm_allowed",
-        "?::as_ref", "?::as_str", "zygote/stall.rs::assess", "zygote/budget.rs::audit_timeout_ms",
+        "zygote/budget.rs::append_memory_kill_note", "zygote/budget.rs::apply_worker_rlimit",
+        "module_builder/freshness.rs::artifact_hash_shm_allowed", "?::as_ref", "?::as_str",
+        "zygote/stall.rs::assess", "zygote/budget.rs::audit_timeout_ms",
         "splitter.rs::audited_pinned_modules_policy", "db.rs::authority_row_mac", "?::begin",
         "zygote/audit.rs::bind_audit_closure", "zygote/closure.rs::bind_failure_detail", "?::binding",
         "db.rs::bytes", "zygote/audit.rs::cancel_all", "zygote/audit.rs::cancel_token",
@@ -5790,8 +5790,9 @@ mod worker_embed_tests {
         "db.rs::emit_replay_skip_note", "zygote/worker.rs::ensure_zygote_binary_at",
         "zygote/budget.rs::error_names_definite_memory_cap", "zygote/budget.rs::error_names_memory_cap",
         "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple",
-        "zygote/spine.rs::finish_one", "shm_cache.rs::forgive_child_exit_status", "?::from",
-        "zygote/recovery.rs::from_counters", "zygote/closure.rs::from_meta", "kernel.rs::from_str", "?::get",
+        "zygote/spine.rs::finish_one", "zygote/recovery.rs::for_attempt",
+        "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/recovery.rs::from_counters",
+        "zygote/closure.rs::from_meta", "kernel.rs::from_str", "?::get",
         "db.rs::get_or_create_verified_replay_hmac_key_checked", "zygote/budget.rs::inbound_setting",
         "trusted_tools.rs::invalidate_git_filter_memo", "?::is_empty",
         "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
@@ -5831,7 +5832,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "fd4f3e9097789f35ac5d405bfa59a22f605634b765c34701f908e6c8ecaa5400";
+        "725c847346a262ab47832aab0a7f9f3df485b85869467be6df75ed88c4edd655";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.

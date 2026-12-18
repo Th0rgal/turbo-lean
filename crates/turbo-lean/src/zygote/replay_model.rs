@@ -370,6 +370,8 @@ pub(crate) struct SimConfig {
     pub per_child_rss: bool,
     /// Per-child user CPU readable (no-progress evidence for the stall rule).
     pub per_child_cpu: bool,
+    /// Every attempt runs in its own cgroup with a private `oom_kill` counter (production: no).
+    pub per_attempt_cgroups: bool,
     pub window_s: u64,
 }
 
@@ -477,9 +479,10 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                 continue;
             };
             let c = running.remove(i);
-            // The simulated recovery kill is always delivered by the owner; the kernel model's OOM
-            // kill is attributable only when `memory.events` is available.
-            let oom = match (c.oom, cfg.events) {
+            // The simulated recovery kill is always delivered by the owner. The kernel model's OOM
+            // kill is attributable only with attempt-private cgroups; shared-level `memory.events`
+            // is pressure, not victim attribution (production: none, so unknown).
+            let oom = match (c.oom, cfg.per_attempt_cgroups) {
                 (true, true) => OomEvidence::Attributable,
                 (false, true) => OomEvidence::NotSeen,
                 (_, false) => OomEvidence::Unknown,
@@ -642,6 +645,7 @@ mod tests {
             events: true,
             per_child_rss: true,
             per_child_cpu: true,
+            per_attempt_cgroups: false,
             window_s: 120,
         }
     }
@@ -840,8 +844,9 @@ mod tests {
         assert_eq!(classify(TimedOut, true, Attributable, true, ""), Some(Timeout));
     }
 
-    /// In the simulator, a kernel OOM kill without `memory.events` is unexplained: the run stops,
-    /// with no retry; with the counter it is attributable and retried alone.
+    /// In the simulator, a kernel OOM kill is attributable only with attempt-private cgroups
+    /// (then retried down the ladder). With shared-level `memory.events` only (production), or with
+    /// none, it is unexplained: the run stops with no retry.
     #[test]
     fn model_retries_an_oom_kill_only_with_attributable_evidence() {
         let slices = vec![
@@ -853,13 +858,17 @@ mod tests {
         cfg.high_mb = 40_000;
         cfg.max_mb = 40_000;
         cfg.throttle_rate = 1.0;
+        cfg.per_attempt_cgroups = true;
         let with = simulate(&slices, &cfg);
         assert_ne!(with.runs[0], 1, "attributable: replayed down the ladder ({:?})", with.outcome);
-        cfg.events = false;
-        let without = simulate(&slices, &cfg);
-        assert!(without.outcome.clone().unwrap_err().starts_with("Unexplained"), "{:?}", without.outcome);
-        assert_eq!(without.runs[0], 1, "never retried without evidence");
-        assert!(without.events.iter().all(|(_, e)| *e != Event::Record { slice: 0 }));
+        for (events, per_attempt) in [(true, false), (false, false)] {
+            cfg.events = events;
+            cfg.per_attempt_cgroups = per_attempt;
+            let without = simulate(&slices, &cfg);
+            assert!(without.outcome.clone().unwrap_err().starts_with("Unexplained"), "events={events}: {:?}", without.outcome);
+            assert_eq!(without.runs[0], 1, "never retried without attributable evidence");
+            assert!(without.events.iter().all(|(_, e)| *e != Event::Record { slice: 0 }));
+        }
     }
 
     #[test]
