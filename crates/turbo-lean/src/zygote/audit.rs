@@ -5702,6 +5702,74 @@ mod memory_admission_tests {
         let _ = _running;
     }
 
+    /// The exhausted-headroom correction, made explicit (Director, on `8b9c349`): a start with
+    /// nothing of ours running into known exhausted headroom
+    /// - rechecks on the condition variable's 500 ms timeout, never in a busy loop (the probe is
+    ///   read a handful of times over the bounded wait);
+    /// - ends `Exhausted` and strands nothing: no slot, no charge, and the reserved and resident
+    ///   amounts are exactly as before;
+    /// - leaves no residue for the next start, which is admitted at once when it fits;
+    /// - beside a resident process, retires it exactly once (the resident's memory is ours) and
+    ///   still ends `Exhausted` when the headroom stays short;
+    /// - is promptly cancellable, with nothing held.
+    #[test]
+    fn exhausted_headroom_wait_rechecks_without_spinning_and_strands_nothing() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        let probes = Arc::new(AtomicUsize::new(0));
+        let headroom = Arc::new(AtomicU64::new(0));
+        let (p, h) = (probes.clone(), headroom.clone());
+        let wait = std::time::Duration::from_millis(1_200);
+        let adm = MemoryAdmission::new(17_359).with_idle_headroom(
+            Box::new(move || {
+                p.fetch_add(1, SeqCst);
+                Some(h.load(SeqCst))
+            }),
+            wait,
+        );
+        adm.reserved_mb.store(150, SeqCst);
+        let t0 = std::time::Instant::now();
+        assert!(matches!(adm.acquire_bounded(800, &|| false, &|| {}), Acquired::Exhausted { headroom_mb: 0, est_mb: 800 }));
+        assert!(t0.elapsed() >= wait);
+        let reads = probes.load(SeqCst);
+        assert!((2..=6).contains(&reads), "rechecked on the condvar timeout, not spinning: {reads} probe reads");
+        // Nothing stranded.
+        assert_eq!(adm.slot_count(), 0);
+        assert_eq!(adm.state.lock().unwrap().in_use_mb, 0);
+        assert_eq!((adm.reserved_mb.load(SeqCst), adm.resident_mb.load(SeqCst)), (150, 0));
+        // No residue: a start that fits is admitted at once, and its release leaves nothing.
+        headroom.store(1_000, SeqCst);
+        let t1 = std::time::Instant::now();
+        let slot = match adm.acquire_bounded(800, &|| false, &|| {}) {
+            Acquired::Slot(s) => s,
+            _ => panic!("a fitting start after an exhausted one must be admitted"),
+        };
+        assert!(t1.elapsed() < std::time::Duration::from_millis(200), "no leftover wait");
+        assert_eq!(adm.slot_count(), 1);
+        drop(slot);
+        assert_eq!((adm.slot_count(), adm.state.lock().unwrap().in_use_mb), (0, 0));
+
+        // Beside a resident process: retired exactly once, then still exhausted.
+        let resident = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(0)), std::time::Duration::from_millis(600));
+        resident.set_resident(300);
+        let retires = AtomicUsize::new(0);
+        let retire = || {
+            retires.fetch_add(1, SeqCst);
+            resident.set_resident(0);
+        };
+        assert!(matches!(resident.acquire_bounded(800, &|| false, &retire), Acquired::Exhausted { .. }));
+        assert_eq!(retires.load(SeqCst), 1, "the resident is retired once, not in a loop");
+        assert_eq!((resident.slot_count(), resident.state.lock().unwrap().in_use_mb, resident.resident_mb.load(SeqCst)), (0, 0, 0));
+
+        // Promptly cancellable mid-wait, nothing held.
+        let long = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(0)), std::time::Duration::from_secs(30));
+        let start = std::time::Instant::now();
+        let cancel = || start.elapsed() > std::time::Duration::from_millis(300);
+        assert!(matches!(long.acquire_bounded(800, &cancel, &|| {}), Acquired::Cancelled));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "cancelled within one recheck");
+        assert_eq!((long.slot_count(), long.state.lock().unwrap().in_use_mb), (0, 0));
+    }
+
     /// Two workers waiting on known exhausted capacity both get `Exhausted` within the bound: no
     /// deadlock, no slot left.
     #[test]
