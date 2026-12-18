@@ -786,7 +786,11 @@ pub(crate) struct AuditedPinnedModule {
     pub(crate) invoked_by: &'static [&'static str],
     /// Public host-interacting definitions another source could call itself, with their namespace: a
     /// source can only resolve one if it names it and every segment of that namespace (qualified,
-    /// opened, renamed, or in an enclosing `namespace`); a re-exporter or wrapper names it too.
+    /// opened, renamed, or in an enclosing `namespace`); a re-exporter or wrapper names it too. EVERY
+    /// name under which the audited file itself exposes such a definition must be listed - each
+    /// in-module `alias`, `abbrev`, `export` or secondary `namespace` declaration, with its own
+    /// namespace (e.g. Frontend's deprecated `Batteries.Tactic.Lint` aliases) - because the audited
+    /// module is not tainted and so cannot pass the taint on through them.
     pub(crate) host_helpers: &'static [(&'static str, &'static str)],
     /// Package, revision and the reviewed effect inventory.
     pub(crate) review: &'static str,
