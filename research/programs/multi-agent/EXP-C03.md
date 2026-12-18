@@ -83,3 +83,20 @@ About the `turbo_mcp` row:
 3. **D9 / D10 with Program B**: a sound fail-closed rule for the 16 modules (ProofWidgets in-package `include_str`, linters), and a passive `downloadCacheService`.
 4. **D7**: a persisted stat-keyed digest index for `< 5 s` warm re-attach.
 5. **The 729-row gap.**
+
+## 6. Pre-merge hardening (cross-family review `648ef3ce`)
+
+All BLOCKER, HIGH and MEDIUM items are addressed, each with regression tests:
+
+| Commit | Items | Changes |
+| --- | --- | --- |
+| `20cc712` | H-C3a-01..06 | Module name bound into replay/audit MACs, SQL keys, lookups and bundles; schema v9 drops unnamed rows. Import uses one frozen closure snapshot, re-checked before publishing. Cyclic or incomplete closures are rejected. Bundle input: 64 MiB regular file, bounded before signature verification. Exclusive `0600` atomic export. All-or-nothing transactional install with the actual row count reported. |
+| `707742b` | H-C3c-01..04, D6/D8-01 | Leadership lock errors fail closed. Retirement needs exclusive leadership plus the exact record. Generation nonce proven by `/health`. Stale-route recovery is discovery-only (injected-transport tests: zero spawns). Canonical record identity. Generation-safe shutdown. |
+| `eff49c5` | D3-01..03, D7-01/02 | Cancellation re-checked before every grant. Unknown closure cost is admitted alone. Operator budget capped by the cgroup budget. Injectable planner with a 4/4/3 graph test. The worktree scan takes one stable observation and fails closed. |
+
+**Verification on the merged head:**
+- Focused unit tests: 89/89 (authority, admission, scope, cone, scan, daemon, `server::`, transport, cgroup, inbound, store).
+- `p5_cow_zygote_pool`: 15/15.
+- `zygote::tests`: 152/153. The one failure, `test_zygote_transitive_olean_closure_and_module_visibility_isolation`, is a known intermittent that also fails on the unmodified base; it passes 2/2 when run alone.
+
+**Not exercised on this host** (no `bwrap`; Git 2.43 < 2.46): two `dep_cone` tests and one `pr-verify` test.
