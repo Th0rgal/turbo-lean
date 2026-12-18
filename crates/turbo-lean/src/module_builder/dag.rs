@@ -9006,8 +9006,15 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
             let Ok(p) = p else { ok = false; continue };
             let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             if n == ".git" || (n == "packages" && names.last().is_some_and(|l| l == ".lake")) { continue; }
-            // A listed entry that cannot be inspected (dangling symlink, race, permission) is unknown.
-            let Ok(meta) = fs::metadata(&p) else { ok = false; continue };
+            // A dangling symlink is a confirmed absence (`fs::metadata` follows it to a target
+            // that is not there), like a missing directory above: a stale `.venv/bin/python3` or
+            // an editor's lock link must not read the whole walk as incomplete. Any other
+            // failure (race, permission, I/O) leaves the walk unknown.
+            let meta = match fs::metadata(&p) {
+                Ok(meta) => meta,
+                Err(e) if not_found(&e) => continue,
+                Err(_) => { ok = false; continue }
+            };
             let is_dir = meta.is_dir();
             if is_dir { names.push(n); ok &= go(&p, names, seen, f, dirs); names.pop(); }
             else if p.extension().is_some_and(|e| e == "lean" || e == "olean") {
@@ -16272,6 +16279,23 @@ mod tests {
             assert!(!si.read_all, "an unreadable directory must not read as empty");
             assert!(si.may_import_package(&dir.join("nonexistent-dep"), None), "incomplete imports fail closed");
         }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// A dangling symlink among the sources (a stale `.venv/bin/python3`, an editor's lock
+    /// link) is a confirmed absence: the walk stays complete and the imports stay usable.
+    #[cfg(unix)]
+    #[test]
+    fn source_imports_dangling_symlink_is_not_incomplete() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl-srcimp-dangle-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("A.lean"), "import Foo\n")?;
+        std::os::unix::fs::symlink(dir.join("missing-target"), dir.join("gone.lean"))?;
+        std::os::unix::fs::symlink(dir.join("missing-dir"), dir.join("gonedir"))?;
+        let si = SourceImports::of_packages([dir.as_path()]);
+        assert!(si.read_all, "a dangling symlink is an absence, not an unreadable source");
+        assert!(!si.may_import_package(&dir.join("nonexistent-dep"), None), "complete imports stay usable");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
