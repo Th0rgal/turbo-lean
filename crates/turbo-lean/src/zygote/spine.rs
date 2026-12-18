@@ -5,23 +5,26 @@
 //! imports a spine (an import-closed module set below the routed slices) once, and every routed
 //! slice is replayed in a `fork()` of it that shares the spine copy-on-write. The worker enforces
 //! the soundness checks (`replaySliceAgainstSpine` in `ZygoteWorker.lean`); this side only ever
-//! accepts the exact verdict `spine-replay ok` with clean diagnostics. Anything else (refusal,
-//! kernel error, crash, timeout, dead server) falls back to the classic child for that slice, so
-//! authority is never recorded without a passing replay.
+//! accepts the exact verdict `spine-replay ok` with completely read clean diagnostics from a child
+//! the server reaped with wait status 0. Anything else (refusal, kernel error, crash, abnormal
+//! exit, read error, timeout, dead server) falls back to the classic child for that slice, so
+//! authority is never recorded without a passing replay. Every request is bounded by one deadline;
+//! a child is only ever killed through the server that has not yet reaped it.
 
 use super::audit::{check_module_diagnostics, kernel_reader_command, replay_slice_rss_estimate_mb, ModuleCost};
 use anyhow::Result;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const VERDICT_OK: &str = "spine-replay ok";
 const VERDICT_REFUSED: &str = "spine-replay refused\t";
-/// A forked child connects its channels right after `fork()`; this only bounds a lost child.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bound on one control exchange with the server and on a forked child connecting its channels
+/// (right after `fork()`); only a lost child or a stuck server reaches it.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) fn replay_spine_enabled() -> bool {
     cfg!(target_os = "linux") && std::env::var("TURBO_LEAN_REPLAY_SPINE").as_deref() == Ok("1")
@@ -180,7 +183,91 @@ pub(super) fn classify_spine_output(stdout: &str, stderr: &str, slice: &[String]
     SpineOutcome::Failed(if err.is_empty() { format!("no verdict (stdout {stdout:?})") } else { err.to_string() })
 }
 
-/// One running `--kernel-replay-spine-server`.
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A counting semaphore that records its peak (C04-09): at most `cap` permits are held at once.
+pub(super) struct Permits {
+    cap: usize,
+    /// (held, peak held)
+    state: Mutex<(usize, usize)>,
+    cv: Condvar,
+}
+
+pub(super) struct Permit<'a>(&'a Permits);
+
+impl Permits {
+    pub(super) fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), state: Mutex::new((0, 0)), cv: Condvar::new() }
+    }
+
+    pub(super) fn acquire(&self) -> Permit<'_> {
+        let mut g = lock(&self.state);
+        while g.0 >= self.cap {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.0 += 1;
+        g.1 = g.1.max(g.0);
+        Permit(self)
+    }
+
+    pub(super) fn peak(&self) -> usize {
+        lock(&self.state).1
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).0 -= 1;
+        self.0.cv.notify_one();
+    }
+}
+
+/// `poll(2)` until one of `fds` is ready (`Ok(true)`) or `limit` passes (`Ok(false)`).
+fn poll_until(fds: &mut [libc::pollfd], limit: Instant) -> Result<bool> {
+    loop {
+        let left = limit.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        let ms = left.as_millis().clamp(1, 1000) as libc::c_int;
+        match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) } {
+            r if r > 0 => return Ok(true),
+            0 => {}
+            _ => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e.into());
+                }
+            }
+        }
+    }
+}
+
+fn set_nonblocking(fd: std::os::fd::RawFd) -> Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    anyhow::ensure!(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0,
+        "cannot make fd {fd} non-blocking: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+/// `true` once `pid` (our child) has exited, without reaping it: its zombie keeps the
+/// process-group id reserved until the group has been signalled.
+fn exited_unreaped(pid: i32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+    };
+    r != 0 || unsafe { info.si_pid() } != 0
+}
+
+/// One running `--kernel-replay-spine-server`. Every control exchange (one request line, one reply
+/// line) is bounded by a deadline; a server that misses one is stopped, never reused.
 pub(super) struct SpineServer {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
@@ -189,6 +276,9 @@ pub(super) struct SpineServer {
     stderr_tail: Arc<Mutex<String>>,
     dir: PathBuf,
     next: u64,
+    /// Bound on one control exchange and on a forked child connecting its channels.
+    control_timeout: Duration,
+    stopped: bool,
     _pinned: Option<std::os::fd::OwnedFd>,
 }
 
@@ -202,7 +292,6 @@ impl SpineServer {
         rlimit_mb: Option<u64>,
         ready_timeout: Duration,
     ) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
         use std::os::unix::process::CommandExt;
         anyhow::ensure!(!roots.is_empty(), "empty replay spine");
         let (mut cmd, _) = kernel_reader_command(store_root, cfg, lean_path_env, &[], false)?;
@@ -248,8 +337,21 @@ impl SpineServer {
             .args(roots)
             // A panic aborts the server (and any fork) instead of leaving a damaged spine alive;
             // without dumping its multi-GiB image into the project directory.
-            .env("LEAN_ABORT_ON_PANIC", "1")
-            .process_group(0)
+            .env("LEAN_ABORT_ON_PANIC", "1");
+        Self::spawn(cmd, pinned, ready_timeout, CONTROL_TIMEOUT)
+    }
+
+    /// Spawn `cmd` as a spine server (its own process group) and wait for `spine-ready`.
+    fn spawn(
+        mut cmd: std::process::Command,
+        pinned: Option<std::os::fd::OwnedFd>,
+        ready_timeout: Duration,
+        control_timeout: Duration,
+    ) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -285,7 +387,7 @@ impl SpineServer {
                 if super::is_runtime_panic_text(&line) {
                     p.store(true, Ordering::SeqCst);
                 }
-                let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
+                let mut t = lock(&tail);
                 if t.len() < 64 * 1024 {
                     t.push_str(&line);
                     t.push('\n');
@@ -293,19 +395,60 @@ impl SpineServer {
             }
         });
         let stdin = child.stdin.take();
-        let mut server = Self { child, stdin, lines, poisoned, stderr_tail, dir, next: 0, _pinned: pinned };
-        match server.lines.recv_timeout(ready_timeout) {
-            Ok(l) if l.starts_with("spine-ready ") && !server.poisoned.load(Ordering::SeqCst) => Ok(server),
-            other => {
+        let mut server = Self {
+            child,
+            stdin,
+            lines,
+            poisoned,
+            stderr_tail,
+            dir,
+            next: 0,
+            control_timeout,
+            stopped: false,
+            _pinned: pinned,
+        };
+        // A server that stops reading its commands must not block a request past its deadline.
+        let nonblocking = server.stdin.as_ref().map_or(Ok(()), |s| set_nonblocking(s.as_raw_fd()));
+        match (nonblocking, server.lines.recv_timeout(ready_timeout)) {
+            (Ok(()), Ok(l)) if l.starts_with("spine-ready ") && !server.poisoned.load(Ordering::SeqCst) => Ok(server),
+            (nb, other) => {
                 server.shutdown();
-                let tail = server.stderr_tail.lock().map(|t| t.clone()).unwrap_or_default();
-                anyhow::bail!("replay spine server did not start ({other:?}): {}", tail.trim())
+                let tail = lock(&server.stderr_tail).clone();
+                anyhow::bail!("replay spine server did not start ({nb:?}, {other:?}): {}", tail.trim())
             }
         }
     }
 
+    /// One control exchange: write `line` and read its one reply line, both by `deadline` (at most
+    /// `control_timeout` from now). Fails once the server has panicked.
+    fn command(&mut self, line: &str, deadline: Instant) -> Result<String> {
+        use std::os::fd::AsRawFd;
+        let deadline = deadline.min(Instant::now() + self.control_timeout);
+        let stdin = self.stdin.as_mut().ok_or_else(|| anyhow::anyhow!("replay spine server stopped"))?;
+        let mut buf = format!("{line}\n").into_bytes();
+        while !buf.is_empty() {
+            match stdin.write(&buf) {
+                Ok(0) => anyhow::bail!("replay spine server closed its control pipe"),
+                Ok(n) => drop(buf.drain(..n)),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    let mut pfd = [libc::pollfd { fd: stdin.as_raw_fd(), events: libc::POLLOUT, revents: 0 }];
+                    anyhow::ensure!(poll_until(&mut pfd, deadline)?, "replay spine server stopped reading commands");
+                }
+                Err(e) => anyhow::bail!("replay spine server control pipe: {e}"),
+            }
+        }
+        let op = line.split('\t').next().unwrap_or_default();
+        let reply = self
+            .lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|e| anyhow::anyhow!("replay spine server did not answer `{op}`: {e}"))?;
+        anyhow::ensure!(!self.poisoned.load(Ordering::SeqCst), "replay spine server panicked");
+        Ok(reply)
+    }
+
     /// Ask the server to fork a child for `slice`; the returned request owns the child's channels.
-    fn submit(&mut self, slice: &[String]) -> Result<SpineRequest> {
+    fn submit(&mut self, slice: &[String], deadline: Instant) -> Result<SpineRequest> {
         anyhow::ensure!(
             !slice.is_empty() && slice.iter().all(|m| !m.trim().is_empty() && !m.contains(['\t', '\n', '\r'])),
             "slice module names cannot be sent to the replay spine"
@@ -317,11 +460,14 @@ impl SpineServer {
         let err = std::os::unix::net::UnixListener::bind(&err_path)?;
         out.set_nonblocking(true)?;
         err.set_nonblocking(true)?;
-        let mut req = SpineRequest { pid: 0, out, err, paths: [out_path, err_path] };
-        let stdin = self.stdin.as_mut().ok_or_else(|| anyhow::anyhow!("replay spine server stopped"))?;
-        writeln!(stdin, "replay\t{}\t{}", req.paths[0].display(), slice.join("\t"))?;
-        stdin.flush()?;
-        let reply = self.lines.recv_timeout(CONNECT_TIMEOUT)?;
+        let mut req = SpineRequest {
+            pid: 0,
+            out,
+            err,
+            paths: [out_path, err_path],
+            connect_by: Instant::now() + self.control_timeout,
+        };
+        let reply = self.command(&format!("replay\t{}\t{}", req.paths[0].display(), slice.join("\t")), deadline)?;
         req.pid = reply
             .strip_prefix("forked ")
             .and_then(|p| p.trim().parse::<i32>().ok())
@@ -330,18 +476,34 @@ impl SpineServer {
         Ok(req)
     }
 
+    /// The raw wait status of forked child `pid` once the server has reaped it (`None` while it
+    /// runs); `kill` first has the server `SIGKILL` it (the server only signals children it has not
+    /// reaped, so never a reused PID).
+    fn child_status(&mut self, pid: i32, kill: bool, deadline: Instant) -> Result<Option<i32>> {
+        let op = if kill { "kill" } else { "status" };
+        let reply = self.command(&format!("{op}\t{pid}"), deadline)?;
+        let w: Vec<&str> = reply.split(' ').collect();
+        match w.as_slice() {
+            ["running", p] if p.parse() == Ok(pid) => Ok(None),
+            ["exited", p, st] if p.parse() == Ok(pid) => Ok(Some(st.parse::<u32>()? as i32)),
+            _ => anyhow::bail!("replay spine server answered {reply:?} to `{op} {pid}`"),
+        }
+    }
+
+    /// Idempotent: close the control pipe, give the server 2 s to exit, then `SIGKILL` its process
+    /// group (every fork) before reaping it, so the group id cannot have been reused.
     fn shutdown(&mut self) {
+        if std::mem::replace(&mut self.stopped, true) {
+            return;
+        }
         self.stdin.take();
+        let pid = self.child.id() as i32;
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                break;
-            }
+        while Instant::now() < deadline && !exited_unreaped(pid) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // The forks share the server's process group and die with it (`PR_SET_PDEATHSIG`).
         unsafe {
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            libc::kill(-pid, libc::SIGKILL);
         }
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -359,6 +521,8 @@ struct SpineRequest {
     out: std::os::unix::net::UnixListener,
     err: std::os::unix::net::UnixListener,
     paths: [PathBuf; 2],
+    /// The child must have connected both channels by then.
+    connect_by: Instant,
 }
 
 impl Drop for SpineRequest {
@@ -369,61 +533,199 @@ impl Drop for SpineRequest {
     }
 }
 
+/// Cap on one captured channel of a forked child.
+const MAX_CHANNEL_BYTES: usize = 16 << 20;
+
 impl SpineRequest {
-    /// Collect the child's stdout and stderr until both close, killing it after `timeout`.
-    fn finish(self, timeout: Duration) -> Result<(String, String)> {
-        let deadline = Instant::now() + CONNECT_TIMEOUT;
-        let accept = |l: &std::os::unix::net::UnixListener| -> Result<std::os::unix::net::UnixStream> {
-            loop {
-                match l.accept() {
-                    Ok((s, _)) => {
-                        s.set_nonblocking(false)?;
-                        return Ok(s);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(e) => return Err(anyhow::anyhow!("replay spine child {} did not connect: {e}", self.pid)),
-                }
+    /// Accept and read the child's stdout and stderr until both reach EOF, all by `deadline`, on
+    /// this thread (nothing to join). Any accept or read error, a missing connection or an
+    /// unfinished channel is an error, never a short capture.
+    fn collect(&self, deadline: Instant) -> Result<[Vec<u8>; 2]> {
+        use std::os::fd::AsRawFd;
+        let listeners = [&self.out, &self.err];
+        let mut streams: [Option<std::os::unix::net::UnixStream>; 2] = [None, None];
+        let mut bufs = [Vec::new(), Vec::new()];
+        let mut done = [false; 2];
+        let mut chunk = vec![0u8; 64 * 1024];
+        while !(done[0] && done[1]) {
+            let connected = streams.iter().all(Option::is_some);
+            let limit = if connected { deadline } else { deadline.min(self.connect_by) };
+            let mut fds: Vec<(usize, libc::pollfd)> = (0..2)
+                .filter(|&i| !done[i])
+                .map(|i| {
+                    let fd = streams[i].as_ref().map_or_else(|| listeners[i].as_raw_fd(), |s| s.as_raw_fd());
+                    (i, libc::pollfd { fd, events: libc::POLLIN, revents: 0 })
+                })
+                .collect();
+            let mut pfds: Vec<libc::pollfd> = fds.iter().map(|f| f.1).collect();
+            if !poll_until(&mut pfds, limit)? {
+                anyhow::ensure!(
+                    connected,
+                    "replay spine child {} did not connect its {} channel(s)",
+                    self.pid,
+                    if streams[0].is_none() { "stdout" } else { "stderr" }
+                );
+                anyhow::bail!("replay spine child {} timed out", self.pid);
             }
-        };
-        let (mut out, mut err) = (accept(&self.out)?, accept(&self.err)?);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let tx2 = tx.clone();
-        let read_out = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = out.read_to_end(&mut b);
-            let _ = tx.send(());
-            b
-        });
-        let read_err = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = err.read_to_end(&mut b);
-            let _ = tx2.send(());
-            b
-        });
-        let end = Instant::now() + timeout;
-        let mut timed_out = false;
-        for _ in 0..2 {
-            if rx.recv_timeout(end.saturating_duration_since(Instant::now())).is_err() {
-                timed_out = true;
-                // The child still holds its sockets open, so `pid` is still that child.
-                unsafe {
-                    libc::kill(self.pid, libc::SIGKILL);
+            for (f, p) in fds.iter_mut().zip(&pfds) {
+                f.1.revents = p.revents;
+            }
+            for (i, pfd) in fds {
+                if pfd.revents == 0 {
+                    continue;
                 }
-                break;
+                let Some(stream) = streams[i].as_mut() else {
+                    match listeners[i].accept() {
+                        Ok((s, _)) => {
+                            s.set_nonblocking(true)?;
+                            streams[i] = Some(s);
+                        }
+                        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                        Err(e) => anyhow::bail!("replay spine child {}: accept failed: {e}", self.pid),
+                    }
+                    continue;
+                };
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => {
+                            done[i] = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            bufs[i].extend_from_slice(&chunk[..n]);
+                            anyhow::ensure!(
+                                bufs[i].len() <= MAX_CHANNEL_BYTES,
+                                "replay spine child {} wrote more than {MAX_CHANNEL_BYTES} bytes",
+                                self.pid
+                            );
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                        Err(e) => anyhow::bail!("replay spine child {}: reading its output failed: {e}", self.pid),
+                    }
+                }
             }
         }
-        let out = read_out.join().unwrap_or_default();
-        let err = read_err.join().unwrap_or_default();
-        anyhow::ensure!(!timed_out, "replay spine child {} timed out after {timeout:?}", self.pid);
-        Ok((String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
+        Ok(bufs)
     }
+}
+
+/// Bound on reaping a child after the server was told to kill it.
+const REAP_GRACE: Duration = Duration::from_secs(10);
+
+/// A spine server and the permits of its live forks. A slice passes only when (C04-04) both
+/// channels were read completely, the output is the exact clean verdict, and the server reaped
+/// the child with wait status 0; and (C04-09) at most `jobs` forks are alive at once: a permit is
+/// held from the fork request until the server reported the child reaped, or was stopped.
+pub(super) struct SpineForks {
+    server: Mutex<Option<SpineServer>>,
+    pub(super) permits: Permits,
+}
+
+impl SpineForks {
+    pub(super) fn new(server: SpineServer, jobs: usize) -> Self {
+        Self { server: Mutex::new(Some(server)), permits: Permits::new(jobs) }
+    }
+
+    /// Run `f` on the running server; a server whose exchange fails is stopped (the rest replays
+    /// classically).
+    fn with_server<T>(&self, f: impl FnOnce(&mut SpineServer) -> Result<T>) -> Result<T> {
+        let mut guard = lock(&self.server);
+        let server = guard.as_mut().ok_or_else(|| anyhow::anyhow!("replay spine server is not running"))?;
+        let res = f(server);
+        if res.is_err() {
+            *guard = None;
+        }
+        res
+    }
+
+    /// Stop the server (and every fork); `true` when it was running.
+    pub(super) fn stop(&self) -> bool {
+        lock(&self.server).take().is_some()
+    }
+
+    /// Replay one slice in a fork of the spine, everything bounded by `timeout`.
+    pub(super) fn replay(&self, slice: &[String], timeout: Duration) -> SpineOutcome {
+        let _permit = self.permits.acquire();
+        let deadline = Instant::now() + timeout;
+        let req = match self.with_server(|s| s.submit(slice, deadline)) {
+            Ok(req) => req,
+            Err(e) => return SpineOutcome::Failed(format!("replay spine server failed: {e:#}")),
+        };
+        match self.confirm(&req, slice, deadline) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                self.abort(req.pid);
+                SpineOutcome::Failed(format!("{e:#}"))
+            }
+        }
+    }
+
+    fn confirm(&self, req: &SpineRequest, slice: &[String], deadline: Instant) -> Result<SpineOutcome> {
+        let [out, err] = req.collect(deadline)?;
+        let status = self.wait_exit(req.pid, deadline)?;
+        let (stdout, stderr) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+        Ok(match classify_spine_output(&stdout, &stderr, slice) {
+            SpineOutcome::Passed if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) => {
+                SpineOutcome::Failed(format!(
+                    "replay spine child {} printed `{VERDICT_OK}` but ended with wait status {status:#x}: {}",
+                    req.pid,
+                    stderr.trim()
+                ))
+            }
+            other => other,
+        })
+    }
+
+    /// Poll the server until it has reaped `pid`; the raw wait status.
+    fn wait_exit(&self, pid: i32, deadline: Instant) -> Result<i32> {
+        let mut nap = Duration::from_millis(1);
+        loop {
+            if let Some(status) = self.with_server(|s| s.child_status(pid, false, deadline))? {
+                return Ok(status);
+            }
+            anyhow::ensure!(Instant::now() + nap < deadline, "replay spine child {pid} did not exit in time");
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(50));
+        }
+    }
+
+    /// Have the server kill and reap an unconfirmed child; a server that cannot within
+    /// `REAP_GRACE` is stopped, which kills its whole process group.
+    fn abort(&self, pid: i32) {
+        let grace = Instant::now() + REAP_GRACE;
+        let mut kill = true;
+        loop {
+            match self.with_server(|s| s.child_status(pid, kill, grace)) {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < grace => {
+                    kill = false;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    self.stop();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// `TURBO_LEAN_REPLAY_SPINE_JOBS` (default: available parallelism): the most spine forks alive at
+/// once, never more than the routed slices.
+pub(super) fn spine_fork_jobs(routed: usize) -> usize {
+    std::env::var("TURBO_LEAN_REPLAY_SPINE_JOBS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+        .min(routed)
+        .max(1)
 }
 
 /// A started spine and the routing state of one `kernel_replay_modules_exec_pinned` run.
 pub(super) struct SpineRouting {
-    server: Mutex<Option<SpineServer>>,
+    forks: SpineForks,
     pub(super) plan: SpinePlan,
     /// Per-slice admission estimate of a fork (its own members' bytes, not the closure).
     pub(super) fork_est_mb: Vec<u64>,
@@ -465,12 +767,7 @@ impl SpineRouting {
         let plan = plan_replay_spine_with(batches, cap_bytes, lookup)?;
         let spine_est_mb = replay_slice_rss_estimate_mb(plan.bytes);
         let routed = plan.eligible.iter().filter(|&&e| e).count();
-        let jobs = std::env::var("TURBO_LEAN_REPLAY_SPINE_JOBS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
-            .min(routed);
+        let jobs = spine_fork_jobs(routed);
         let started = Instant::now();
         let server = match SpineServer::start(
             store_root,
@@ -488,14 +785,14 @@ impl SpineRouting {
             }
         };
         eprintln!(
-            "[turbo-lean] kernel replay spine: {} root(s), {} MiB of .olean (estimate {spine_est_mb} MiB), ready in {:.1}s; {routed} of {} slice(s) routed, {jobs} fork job(s)",
+            "[turbo-lean] kernel replay spine: {} root(s), {} MiB of .olean (estimate {spine_est_mb} MiB), ready in {:.1}s; {routed} of {} slice(s) routed, at most {jobs} live fork(s)",
             plan.roots.len(),
             plan.bytes / (1024 * 1024),
             started.elapsed().as_secs_f64(),
             batches.len()
         );
         Some(Self {
-            server: Mutex::new(Some(server)),
+            forks: SpineForks::new(server, jobs),
             fork_est_mb: own_bytes.into_iter().map(replay_slice_rss_estimate_mb).collect(),
             plan,
             spine_est_mb,
@@ -510,41 +807,29 @@ impl SpineRouting {
 
     /// Replay one routed slice in a fork of the spine.
     pub(super) fn replay(&self, slice: &[String], timeout: Duration) -> SpineOutcome {
-        let req = {
-            let mut guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(server) = guard.as_mut() else {
-                return SpineOutcome::Failed("replay spine server is not running".into());
-            };
-            match server.submit(slice) {
-                Ok(req) => req,
-                Err(e) => {
-                    // A server that cannot fork is dropped: the rest replays classically.
-                    *guard = None;
-                    return SpineOutcome::Failed(format!("replay spine server failed: {e:#}"));
-                }
-            }
-        };
-        let outcome = match req.finish(timeout) {
-            Ok((stdout, stderr)) => classify_spine_output(&stdout, &stderr, slice),
-            Err(e) => SpineOutcome::Failed(format!("{e:#}")),
-        };
-        let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
-        match (outcome, guard.as_ref()) {
-            (SpineOutcome::Passed, Some(s)) if !s.poisoned.load(Ordering::SeqCst) => SpineOutcome::Passed,
-            (SpineOutcome::Passed, _) => SpineOutcome::Failed("replay spine server panicked or stopped".into()),
-            (other, _) => other,
-        }
+        self.forks.replay(slice, timeout)
     }
 
-    /// Account one finished routed slice; returns `true` when it was the last (the server stops).
+    /// Account one finished routed slice; `true` when it was the last.
     pub(super) fn finish_one(&self) -> bool {
-        if self.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.server.lock().unwrap_or_else(|e| e.into_inner()).take();
-            return true;
+        self.remaining.fetch_sub(1, Ordering::SeqCst) == 1
+    }
+
+    /// Stop the spine server (later routed slices replay classically); `true` for the call that
+    /// stopped it, which reports the peak fork concurrency.
+    pub(super) fn retire(&self, why: &str) -> bool {
+        let stopped = self.forks.stop();
+        if stopped {
+            eprintln!(
+                "[turbo-lean] kernel replay spine stopped ({why}); peak {} of at most {} live fork(s)",
+                self.forks.permits.peak(),
+                self.jobs
+            );
         }
-        false
+        stopped
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -606,6 +891,166 @@ mod tests {
             classify_spine_output("spine-replay refused\t`M` is already in the spine\n", "", &slice),
             SpineOutcome::Refused(r) if r == "`M` is already in the spine"
         ));
+    }
+
+    /// A stand-in spine server speaking the worker's protocol, whose children act out the first
+    /// module name: `ok`, `sleep` (`ok` after 300 ms), `ok-exit3` / `ok-abort` (`ok`, then exit 3 /
+    /// `SIGABRT`), `noconnect`, `stdout-only`, `hang` (connects both channels, never ends);
+    /// `die-server` ends the server. It records the peak of forked-but-unreported children in
+    /// `argv[1]` and every killed PID in `argv[2]`.
+    const FAKE_SPINE_SERVER: &str = r#"
+import os, sys, socket, time, signal
+peak_file, kill_file = sys.argv[1], sys.argv[2]
+def out(line):
+    sys.stdout.write(line + "\n"); sys.stdout.flush()
+def connect(path, fd):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(path); os.dup2(s.fileno(), fd); s.close()
+def child(path, mode):
+    if mode == "noconnect": time.sleep(3600)
+    connect(path, 1)
+    if mode == "stdout-only": time.sleep(3600)
+    connect(path + ".err", 2)
+    if mode == "hang": time.sleep(3600)
+    if mode == "sleep": time.sleep(0.3)
+    os.write(1, b"spine-replay ok\n")
+    if mode == "ok-abort": os.kill(os.getpid(), signal.SIGABRT)
+    os._exit(3 if mode == "ok-exit3" else 0)
+clones, peak = set(), 0
+out("spine-ready 1")
+while True:
+    line = sys.stdin.readline()
+    if not line: break
+    parts = line.rstrip("\n").split("\t")
+    if parts[0] == "replay" and len(parts) >= 3:
+        if parts[2] == "die-server": os._exit(7)
+        pid = os.fork()
+        if pid == 0:
+            try: child(parts[1], parts[2])
+            finally: os._exit(1)
+        clones.add(pid); peak = max(peak, len(clones))
+        open(peak_file, "w").write(str(peak))
+        out("forked %d" % pid)
+    elif len(parts) == 2 and parts[0] in ("status", "kill") and parts[1].isdigit() and int(parts[1]) in clones:
+        pid = int(parts[1])
+        if parts[0] == "kill":
+            os.kill(pid, signal.SIGKILL); open(kill_file, "a").write("%d\n" % pid)
+        r, st = os.waitpid(pid, os.WNOHANG)
+        if r == 0: out("running %d" % pid)
+        else: clones.discard(pid); out("exited %d %d" % (pid, st))
+    else:
+        out("unknown " + parts[-1])
+"#;
+
+    struct FakeSpine {
+        tmp: PathBuf,
+        forks: SpineForks,
+    }
+
+    impl Drop for FakeSpine {
+        fn drop(&mut self) {
+            self.forks.stop();
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    impl FakeSpine {
+        /// `None` (skip) without `python3`.
+        fn start(jobs: usize) -> Option<Self> {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let Some(python) = std::env::split_paths(&path).map(|d| d.join("python3")).find(|p| p.is_file()) else {
+                eprintln!("skipped: no python3 for the fake spine server");
+                return None;
+            };
+            let tmp = std::env::temp_dir().join(format!("tl_fake_spine_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+            std::fs::create_dir_all(&tmp).unwrap();
+            std::fs::write(tmp.join("server.py"), FAKE_SPINE_SERVER).unwrap();
+            let mut cmd = std::process::Command::new(python);
+            cmd.arg("-I").arg(tmp.join("server.py")).arg(tmp.join("peak")).arg(tmp.join("killed"));
+            let server = SpineServer::spawn(cmd, None, Duration::from_secs(30), Duration::from_secs(5)).expect("fake server");
+            Some(Self { tmp, forks: SpineForks::new(server, jobs) })
+        }
+
+        fn ask(&self, mode: &str, timeout: Duration) -> SpineOutcome {
+            self.forks.replay(&[mode.to_string()], timeout)
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.tmp.join(name)).unwrap_or_default()
+        }
+    }
+
+    /// C04-04/C04-06: `spine-replay ok` passes only with a clean, server-confirmed exit; a child
+    /// that never connects, connects only stdout, or hangs fails within its bound, is killed and
+    /// reaped by the server, and the server keeps serving.
+    #[test]
+    fn spine_fault_injection_requires_clean_exit_and_bounds_every_request() {
+        let Some(fake) = FakeSpine::start(4) else { return };
+        let long = Duration::from_secs(60);
+        assert!(matches!(fake.ask("ok", long), SpineOutcome::Passed));
+        failed_with(fake.ask("ok-exit3", long), "printed `spine-replay ok` but ended with wait status 0x300");
+        failed_with(fake.ask("ok-abort", long), "printed `spine-replay ok` but ended with wait status");
+        assert!(fake.read("killed").is_empty(), "nothing was killed so far");
+        for (mode, timeout, needle, bound) in [
+            ("noconnect", long, "did not connect its stdout channel", 5),
+            ("stdout-only", long, "did not connect its stderr channel", 5),
+            ("hang", Duration::from_secs(1), "timed out", 1),
+        ] {
+            let t = Instant::now();
+            failed_with(fake.ask(mode, timeout), needle);
+            let took = t.elapsed();
+            assert!(took >= Duration::from_secs(bound) && took < Duration::from_secs(bound + 10), "{mode}: {took:?}");
+        }
+        assert_eq!(fake.read("killed").lines().count(), 3, "each stuck child is killed through the server");
+        assert!(matches!(fake.ask("ok", long), SpineOutcome::Passed), "the server stays healthy");
+        assert!(fake.forks.stop(), "still running");
+        failed_with(fake.ask("ok", long), "not running");
+    }
+
+    /// C04-09: `TURBO_LEAN_REPLAY_SPINE_JOBS` bounds the live forks (forked, not yet reaped).
+    #[test]
+    fn spine_jobs_bound_live_forks() {
+        let _env_guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_REPLAY_SPINE_JOBS");
+        std::env::set_var("TURBO_LEAN_REPLAY_SPINE_JOBS", "2");
+        let (two, capped) = (spine_fork_jobs(10), spine_fork_jobs(1));
+        std::env::set_var("TURBO_LEAN_REPLAY_SPINE_JOBS", "0");
+        let fallback = spine_fork_jobs(1);
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_REPLAY_SPINE_JOBS", v),
+            None => std::env::remove_var("TURBO_LEAN_REPLAY_SPINE_JOBS"),
+        }
+        assert_eq!((two, capped, fallback), (2, 1, 1));
+        let Some(fake) = FakeSpine::start(two) else { return };
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (0..6).map(|_| s.spawn(|| fake.ask("sleep", Duration::from_secs(60)))).collect();
+            for h in hs {
+                let o = h.join().unwrap();
+                assert!(matches!(o, SpineOutcome::Passed), "{o:?}");
+            }
+        });
+        assert_eq!(fake.read("peak"), "2", "live forks seen by the server");
+        assert_eq!(fake.forks.permits.peak(), 2);
+    }
+
+    /// C04-06: a server that dies with requests pending fails all of them promptly (its process
+    /// group, with every fork, is killed), and later requests fail without it.
+    #[test]
+    fn spine_server_death_fails_every_pending_request() {
+        let Some(fake) = FakeSpine::start(4) else { return };
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            let hangs: Vec<_> = (0..2).map(|_| s.spawn(|| fake.ask("hang", Duration::from_secs(120)))).collect();
+            while fake.read("peak") != "2" {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            failed_with(fake.ask("die-server", Duration::from_secs(120)), "replay spine server failed");
+            for h in hangs {
+                failed_with(h.join().unwrap(), "");
+            }
+        });
+        assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+        failed_with(fake.ask("ok", Duration::from_secs(60)), "not running");
+        assert!(!fake.forks.stop());
     }
 
     /// Compiled fixture project `Sp` (lean v4.36.0): `Base <- Mid <- Top`, an unrelated `Extra`
@@ -693,15 +1138,15 @@ mod tests {
         ms.iter().map(|m| m.to_string()).collect()
     }
 
-    fn start(fx: &SpFixture, roots: &[&str]) -> SpineServer {
-        SpineServer::start(&fx.store_root, &fx.cfg, &fx.lean_path_env, &names(roots), None, None, Duration::from_secs(300))
-            .expect("spine server starts")
+    fn start(fx: &SpFixture, roots: &[&str]) -> SpineForks {
+        let server =
+            SpineServer::start(&fx.store_root, &fx.cfg, &fx.lean_path_env, &names(roots), None, None, Duration::from_secs(300))
+                .expect("spine server starts");
+        SpineForks::new(server, 3)
     }
 
-    fn ask(server: &mut SpineServer, slice: &[&str]) -> SpineOutcome {
-        let slice = names(slice);
-        let (out, err) = server.submit(&slice).unwrap().finish(Duration::from_secs(300)).unwrap();
-        classify_spine_output(&out, &err, &slice)
+    fn ask(server: &SpineForks, slice: &[&str]) -> SpineOutcome {
+        server.replay(&names(slice), Duration::from_secs(300))
     }
 
     fn failed_with(o: SpineOutcome, needle: &str) {
@@ -728,29 +1173,57 @@ mod tests {
         let _env_guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let Some(fx) = sp_fixture("server") else { return };
 
-        let mut server = start(&fx, &["Sp.Base"]);
-        assert!(matches!(ask(&mut server, &["Sp.Mid"]), SpineOutcome::Passed));
-        assert!(matches!(ask(&mut server, &["Sp.Mid", "Sp.Top"]), SpineOutcome::Passed));
-        refused_with(ask(&mut server, &["Sp.Base"]), "`Sp.Base` is already in the spine");
-        refused_with(ask(&mut server, &["Sp.Mid", "Sp.Base"]), "`Sp.Base` is already in the spine");
-        refused_with(ask(&mut server, &["Sp.Top"]), "`Sp.Top` imports `Sp.Mid`, which is outside the spine");
-        let reqs: Vec<_> = (0..3).map(|_| server.submit(&names(&["Sp.Mid", "Sp.Top"])).unwrap()).collect();
-        for req in reqs {
-            let (out, err) = req.finish(Duration::from_secs(300)).unwrap();
-            assert!(matches!(classify_spine_output(&out, &err, &names(&["Sp.Mid"])), SpineOutcome::Passed), "{out:?} {err:?}");
+        let server = start(&fx, &["Sp.Base"]);
+        assert!(matches!(ask(&server, &["Sp.Mid"]), SpineOutcome::Passed));
+        assert!(matches!(ask(&server, &["Sp.Mid", "Sp.Top"]), SpineOutcome::Passed));
+        refused_with(ask(&server, &["Sp.Base"]), "`Sp.Base` is already in the spine");
+        refused_with(ask(&server, &["Sp.Mid", "Sp.Base"]), "`Sp.Base` is already in the spine");
+        refused_with(ask(&server, &["Sp.Top"]), "`Sp.Top` imports `Sp.Mid`, which is outside the spine");
+        std::thread::scope(|s| {
+            let hs: Vec<_> = (0..3).map(|_| s.spawn(|| ask(&server, &["Sp.Mid", "Sp.Top"]))).collect();
+            for h in hs {
+                let o = h.join().unwrap();
+                assert!(matches!(o, SpineOutcome::Passed), "{o:?}");
+            }
+        });
+        // C04-06: the server kills only children it has not reaped; a killed child is reaped
+        // (whatever it had reached) and the server keeps serving.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let req = server.with_server(|s| s.submit(&names(&["Sp.Mid", "Sp.Top"]), deadline)).unwrap();
+        let mut kill = true;
+        let status = loop {
+            match server.with_server(|s| s.child_status(req.pid, kill, deadline)).unwrap() {
+                Some(st) => break st,
+                None => kill = false,
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(status == 0 || (libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL), "{status:#x}");
+        let reaped = req.pid;
+        drop(req);
+        {
+            // Not through `with_server`, which would stop the server on these errors.
+            let mut g = lock(&server.server);
+            let s = g.as_mut().unwrap();
+            for (pid, kill) in [(1, true), (std::process::id() as i32, true), (reaped, true), (reaped, false)] {
+                let e = s.child_status(pid, kill, deadline).expect_err("not an unreaped child of the server");
+                assert!(format!("{e:#}").contains(&format!("unknown {pid}")), "{e:#}");
+            }
         }
+        assert!(matches!(ask(&server, &["Sp.Mid"]), SpineOutcome::Passed), "the server stays healthy");
+        assert_eq!(server.permits.peak(), 3);
         drop(server);
 
-        let mut server = start(&fx, &["Sp.Base", "Sp.Extra"]);
+        let server = start(&fx, &["Sp.Base", "Sp.Extra"]);
         failed_with(
-            ask(&mut server, &["Sp.Leak"]),
+            ask(&server, &["Sp.Leak"]),
             "`sp_leak` in `Sp.Leak` refers to `Sp.secret`, which is outside the import closure of `Sp.Leak`",
         );
         failed_with(
-            ask(&mut server, &["Sp.Dup"]),
+            ask(&server, &["Sp.Dup"]),
             "`Sp.Dup` declares `Sp.secret`, which a spine module outside the import closure of `Sp.Dup` also declares",
         );
-        assert!(matches!(ask(&mut server, &["Sp.Mid"]), SpineOutcome::Passed), "a server survives failed children");
+        assert!(matches!(ask(&server, &["Sp.Mid"]), SpineOutcome::Passed), "a server survives failed children");
         drop(server);
         // Without check (b) `Leak` would pass against that spine; its own closure rejects it.
         let classic = super::super::kernel_replay_modules_exec_pinned(
@@ -758,9 +1231,9 @@ mod tests {
         );
         assert!(format!("{:#}", classic.expect_err("classic replay rejects Leak")).contains("Sp.secret"));
 
-        let mut server = start(&fx, &["Sp.Base", "Lean"]);
-        failed_with(ask(&mut server, &["Sp.Bad"]), "(kernel) declaration type mismatch");
-        assert!(matches!(ask(&mut server, &["Sp.Mid"]), SpineOutcome::Passed));
+        let server = start(&fx, &["Sp.Base", "Lean"]);
+        failed_with(ask(&server, &["Sp.Bad"]), "(kernel) declaration type mismatch");
+        assert!(matches!(ask(&server, &["Sp.Mid"]), SpineOutcome::Passed));
     }
 
     /// `kernel_replay_modules_exec_pinned` with `TURBO_LEAN_REPLAY_SPINE=1`: the routed slice

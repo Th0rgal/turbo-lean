@@ -46,6 +46,9 @@ def posixKillSigkill (_pid : UInt32) : IO Unit :=
 def posixWaitPid (_pid : UInt32) : IO (UInt32 × UInt32) :=
   pure (0, 0)
 
+def posixWaitPidNoHang (_pid : UInt32) : IO (UInt32 × UInt32) :=
+  pure (0xFFFFFFFF, 0)
+
 def posixWriteAll (_fd : UInt32) (_ba : @& ByteArray) : IO Bool :=
   pure false
 
