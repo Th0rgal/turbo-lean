@@ -811,7 +811,10 @@ pub(crate) fn audited_pinned_module(module: &str, source_blake3: &[u8; 32]) -> O
     AUDITED_PINNED_MODULES.iter().find(|a| a.module == module && a.source_blake3 == hex.as_str())
 }
 
-/// Digest of [`AUDITED_PINNED_MODULES`] for policy keys (verdicts reached under the table).
+/// Digest of [`AUDITED_PINNED_MODULES`] for policy keys (verdicts reached under the table): folded
+/// into the lake_build/cache and pr_verify action keys, dependency-cone keys and the zygote CoW audit
+/// policy. Not into `current_kernel_policy_digest`, whose empty value means "strict default"; the
+/// table is source, so any edit to it also changes `TURBO_LEAN_BUILD_EPOCH`.
 pub(crate) fn audited_pinned_modules_policy() -> String {
     let mut h = blake3::Hasher::new();
     for a in AUDITED_PINNED_MODULES {
