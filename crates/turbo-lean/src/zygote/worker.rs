@@ -5878,44 +5878,79 @@ mod worker_embed_tests {
     /// items too.
     const AUTHORITY_ROW_SINKS: &[&str] = &["install_authority_rows"];
 
-    /// Row-writer rule, by construction: every function that calls an authority-row sink (and
-    /// every sink) is a hashed boundary item, so rows a permissive build granted never survive a
-    /// stricter one. Unlike the direct-callee tripwire this follows the sinks back to their
-    /// callers, so a path that reaches a sink from outside the boundary (the #896 publication
-    /// path) fails here.
+    // Check source offsets against the same item slices the verifier hashes. This is a
+    // maintenance check for direct references, not name resolution or a macro expander.
+    fn check_writer_spans(
+        text: &str,
+        headers: &[&str],
+        sink: &str,
+    ) -> Result<Vec<String>, usize> {
+        let spans: Vec<_> = headers.iter().filter_map(|&header| {
+            let item = boundary_item_text(text, header)?;
+            let start = item.as_ptr() as usize - text.as_ptr() as usize;
+            Some((start..start + item.len(), header))
+        }).collect();
+        let mut writers = Vec::new();
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        for (i, _) in text.match_indices(sink) {
+            let (before, after) = (&text[..i], &text[i + sink.len()..]);
+            if before.bytes().next_back().is_some_and(ident) || after.bytes().next().is_some_and(ident) {
+                continue;
+            }
+            if before.rsplit('\n').next().unwrap().trim_start().starts_with("//") {
+                continue;
+            }
+            let prefix = before.trim_end();
+            if !after.trim_start().starts_with('(') && !prefix.ends_with('.') && !prefix.ends_with("::") {
+                continue;
+            }
+            let Some((_, header)) = spans.iter().find(|(span, _)| span.contains(&i)) else {
+                return Err(before.bytes().filter(|&b| b == b'\n').count() + 1);
+            };
+            writers.push((*header).to_owned());
+        }
+        Ok(writers)
+    }
+
     #[test]
     fn verifier_boundary_covers_every_authority_row_writer() {
-        use std::collections::BTreeSet;
-        let hashed: BTreeSet<&str> = VERIFIER_RUST_BOUNDARY
-            .iter()
-            .flat_map(|(_, _, headers)| headers.iter().filter_map(|h| h.rsplit(" / ").next().unwrap().strip_prefix("fn ")))
-            .collect();
-        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-        let mut writers: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut writers = std::collections::BTreeSet::new();
         for (path, text) in production_sources() {
-            let mut current: Option<String> = None;
-            for line in text.lines() {
-                let t = line.trim_start();
-                let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub(super) ")).or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
-                if let Some(rest) = t.strip_prefix("fn ") {
-                    current = Some(rest.bytes().take_while(|&c| ident(c)).map(char::from).collect());
-                    continue;
-                }
-                for sink in AUTHORITY_ROW_SINKS {
-                    let call = format!("{sink}(");
-                    let hit = line.match_indices(&call).any(|(i, _)| i == 0 || !ident(line.as_bytes()[i - 1]));
-                    if hit && !line.trim_start().starts_with("//") {
-                        writers.insert((path.clone(), current.clone().unwrap_or_default()));
-                    }
-                }
+            let headers = VERIFIER_RUST_BOUNDARY.iter()
+                .find(|(file, _, _)| *file == path)
+                .map_or(&[][..], |(_, _, headers)| *headers);
+            for sink in AUTHORITY_ROW_SINKS {
+                let found = check_writer_spans(&text, headers, sink)
+                    .unwrap_or_else(|line| panic!("unhashed reference to {sink} at {path}:{line}"));
+                writers.extend(found.into_iter().map(|header| (path.clone(), header)));
             }
         }
-        let unhashed: Vec<_> = writers.iter().filter(|(_, f)| !hashed.contains(f.as_str())).collect();
-        assert!(unhashed.is_empty(), "authority-row writers outside the verifier boundary: {unhashed:?}");
-        assert!(AUTHORITY_ROW_SINKS.iter().all(|s| hashed.contains(s)), "every sink is hashed");
-        for expected in ["record_kernel_replayed_olean", "record_kernel_audited_olean", "import_attested_replayed_oleans", "import_bundle"] {
-            assert!(writers.iter().any(|(_, f)| f == expected), "{expected} writes rows: {writers:?}");
+        for sink in AUTHORITY_ROW_SINKS {
+            assert!(writers.contains(&("db.rs".to_owned(), format!("fn {sink}"))));
         }
+        for (file, header) in [
+            ("db.rs", "fn record_kernel_replayed_olean"),
+            ("db.rs", "fn record_kernel_audited_olean"),
+            ("db.rs", "fn import_attested_replayed_oleans"),
+            ("authority_pack.rs", "fn import_bundle"),
+        ] {
+            assert!(writers.contains(&(file.to_owned(), header.to_owned())), "{file} {header}: {writers:?}");
+        }
+    }
+
+    #[test]
+    fn verifier_boundary_writer_spans_reject_namesakes_and_split_calls() {
+        let sink = "install_authority_rows";
+        for gap in ["", " ", "\n  ", " /* gap */ "] {
+            let call = format!("s.{sink}{gap}(&[], &[])?;");
+            let src = format!("fn import_bundle() {{ {call} }}");
+            assert!(check_writer_spans(&src, &[], sink).is_err());
+            assert_eq!(check_writer_spans(&src, &["fn import_bundle"], sink).unwrap(), ["fn import_bundle"]);
+            let methods = format!("impl A {{ {src} }}\nimpl B {{ {src} }}");
+            let second_line = src.lines().count() + 1;
+            assert_eq!(check_writer_spans(&methods, &["impl A / fn import_bundle"], sink), Err(second_line));
+        }
+        assert!(check_writer_spans("fn helper() { let write = Store::install_authority_rows; }", &[], sink).is_err());
     }
 
     /// The crate functions that the Rust items of `boundary` call directly (`name(`, `.name(`,
