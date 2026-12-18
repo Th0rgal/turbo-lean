@@ -1,7 +1,7 @@
 # `EXP-C05` — Full-closure authority bundle and 32-agent ladder (pre-VM prototype)
 
 **Branch**: `exp/multi-agent/epoch5-full-authority-bundle-and-32agent-ladder`, rebased on `origin/main` `07adea60` (PR `#894`: TauCeti `downloadCacheService` ownership, the `Mathlib.Init` D9 clearance, and `current_policy_identity()`). It carries the EXP-C04 commits and `exp_c04_stage1_receipt.json`.
-**Status**: awaiting the pre-VM delta review. No VM spend yet (cap `$1.20`).
+**Status**: Stage 1 ran on frozen `7fc24dd` and was incomplete (§5). Spend `$0.54` of the `$1.20` cap.
 
 ## 1. Changes
 
@@ -171,3 +171,43 @@ Moved logic that no item can name, such as a closure, is bound by bumping `AUTHO
   - an edit inside each hashed entry (86 now: 85 Rust items plus the whole-file Lean spec) makes all three rows miss;
   - edits outside every item of every boundary file keep all three.
   The test iterates the live boundary, so items added at integration are mutation-tested automatically.
+
+## 5. Stage 1 results (frozen `7fc24dd`, lean.ci `xlarge`, `$0.54`)
+
+**Custody.** Provider harvest failed for every path (`harvest_provider_output_missing`), and lean.ci reaped the VM at about 11:25Z, 3 h 14 min before its TTL. Every number below comes from the worker's persisted mission events. `benchmarks/exp_c05_stage1_receipt.json` is the compact reconstruction (sha256 `38e288ca…b012`) and lists the event sequence numbers.
+
+| Phase | Result |
+| --- | --- |
+| 0 | Capacity: 16 vCPU, 64.3 GiB; job scope `memory.max` 50.23 GiB, `memory.high` 45.21 GiB, no swap. Build 70 s (binary `d37cec85…`); `lake build` 31,853 jobs; 32 worktrees |
+| 1 | Unit set 72/72; `p5_cow_zygote_pool` 15/15 |
+| 2 | **Incomplete**: stalled at the job scope's `memory.high`, then the VM was reaped |
+| 3–5 | Not reached |
+
+**Phase 2: cold attach, classic replay.** It started at 10:54:21Z.
+
+**Gate.** 15,930 modules; hygiene took 12.1 s. **819 modules were selected for policy audit.** That is the gate's selection: no audit row had completed when replay stalled, since audits follow replay. D04-05's effect is confirmed only at the selection level.
+
+**Plan.** 498 slices; budget 34,719 MiB; children admitted within 17,359 MiB; heaviest estimates 4,799 / 4,145 / 4,049 MiB.
+
+| Point | Replay rows | Audit rows | Anon | Max children | Largest child |
+| --- | --- | --- | --- | --- | --- |
+| Minute 5 (11:00Z) | 1,338 | 0 | 3.52 GiB | 5 | 7.49 GiB |
+| Minute 16 (11:10Z) | 15,866 | 0 | 37.28 GiB | 8 | 31.3 GiB |
+| **Phase-wide peak** | 15,866 (frozen from ≤ 11:10:45Z to ≥ 11:20:28Z) | 0 | **44.48 GiB** | **8** | **34,081 MiB** HWM |
+
+Phase-wide memory peaks:
+- the attach cgroup peaked at 46,069 MiB and the job scope at 46,304 MiB, against `memory.high` 46,295 MiB (45.21 GiB);
+- the job scope logged ≥ 1,063,111 high events; the attach cgroup logged 0 high and 0 max events;
+- PSI full avg60 reached 56.08;
+- OOM kills: 0; `bad_alloc`: none.
+
+The largest child was pid 177111, a slice headed by `Mathlib.MeasureTheory.Measure.TotalVariation.Defs`, `Probability.Kernel.WithDensity` and `Probability.Kernel.RadonNikodym`, at 34,081 MiB. That is 7.1× the heaviest estimate. The second was a `TauCeti.NumberTheory.ClassFieldTheory…` slice at 11,876 MiB HWM.
+
+**Findings.**
+1. **D3 cost model (R-16 follow-up).** Per-slice estimates come from `.olean` sizes, and one 4-module slice needed 34 GiB. Admission kept live anon (44.5 GiB) above its own 34.7 GiB budget because it admits on estimates rather than observed RSS. Two children then held the cgroup at `memory.high`: replay stopped advancing, with no kill and no error. That is the infeasible-memory STOP class, by stall rather than OOM.
+   Candidate fixes for Stage 2:
+   - admission on measured RSS (or a per-module RSS table recorded from replay);
+   - a slice-size cap of 1 for modules above an RSS threshold;
+   - a stall detector (no rows within N minutes while pinned at `memory.high`) that fails the slice and re-plans it alone.
+2. **The rate before the stall is a new data point.** The run reached 15,866 rows in about 16 min (about 990 rows/min, against about 82 in EXP-C04 classic D3 v2). It is not comparable as a completion time, because the last 64 modules never finished.
+3. **Infrastructure.** lean.ci harvest was unavailable, and the reap came 46 min after T0. The next brief must print a compact `results.json` with its sha256 in the transcript after every phase (it was planned, but my receipt notes arrived only between the worker's turns).
