@@ -11427,10 +11427,15 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     }
                 }
             } else {
-                // No `defaultTargets` means every target is selected (`finalize_package_config`
-                // reads an empty list the same way), so this request covers every executable:
-                // one the reader refused errors exactly like a named default target above,
-                // never a silent drop that would report success without the binary.
+                // No `defaultTargets` means every target is selected - turbo-lean's OWN model
+                // (`finalize_package_config` reads an empty list the same way), and a
+                // DELIBERATE divergence from Lake: Lake v4.36.0 builds NOTHING for an
+                // empty-defaults package (`resolveDefaultPackageTarget` flat-maps the empty
+                // list, Lake/CLI/Build.lean:115-118, and the no-argument path goes through it
+                // too). The checker's posture is to take the whole selection, so an
+                // executable the reader refused errors exactly like a named default target
+                // above: handing out only part of a selection it could not fully read would
+                // report a verified state nothing verified.
                 for exe in &pkg.exes {
                     if let Some(why) = exe_refusal_reason(exe) {
                         anyhow::bail!(
