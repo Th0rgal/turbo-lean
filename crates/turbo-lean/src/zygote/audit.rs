@@ -1049,9 +1049,7 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
     let audit_rlimit_mb = if is_untrusted {
         None
     } else {
-        audit_budget
-            .per_worker_memory_mb
-            .map(super::rlimit_mb_for_worker_share)
+        audit_budget.child_rlimit_mb()
     };
     if is_untrusted || chunks.len() <= 1 {
         for chunk in chunks {
@@ -1327,10 +1325,7 @@ pub(crate) fn replay_and_audit_on_bound_snapshot(
         // fan-out reads (`replay_jobs_env`); the worker count below is clamped by the
         // budget's parallelism too. This path audits trusted artifacts only.
         let audit_budget = super::replay_worker_budget_with_jobs(super::replay_jobs_env(), false);
-        let audit_rlimit_mb = audit_budget
-            .per_worker_memory_mb
-            .map(super::rlimit_mb_for_worker_share)
-            .or(audit_mem_budget_mb);
+        let audit_rlimit_mb = audit_budget.child_rlimit_mb();
         let parallelism = super::replay_jobs_env()
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
@@ -1651,7 +1646,7 @@ pub(super) fn plan_replay_slices_with(
 
 /// Admission of replay children by estimated RSS (D3): a child starts only when the running
 /// estimates plus its own fit the budget, or when nothing else runs (an over-budget slice runs
-/// alone, bounded by its `RLIMIT_DATA`), but never beside a resident process that it does not fit
+/// alone, bounded by the cgroup, or by its `RLIMIT_DATA` under an operator budget), but never beside a resident process that it does not fit
 /// next to. A zero budget admits everything (count-only scheduling).
 pub(super) struct MemoryAdmission {
     budget_mb: u64,
@@ -2035,16 +2030,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             .min(batches.len())
             .min(replay_budget.parallelism.max(1))
     };
-    let per_worker_rlimit_mb = if is_untrusted {
-        None
-    } else {
-        // Without an operator budget, a detected (cgroup) budget still bounds any one child:
-        // a slice that cannot fit fails (and bisects) instead of evicting the page cache.
-        replay_budget
-            .per_worker_memory_mb
-            .map(super::rlimit_mb_for_worker_share)
-            .or(mem_budget_mb)
-    };
+    // Without an operator budget no `RLIMIT_DATA` is applied: the cgroup bounds RSS and admission
+    // the concurrency (`ReplayWorkerBudget::child_rlimit_mb`).
+    let per_worker_rlimit_mb = if is_untrusted { None } else { replay_budget.child_rlimit_mb() };
     // EXP-C04 H-C4c (opt-in, trusted only): slices whose closure lies in one shared spine replay in
     // CoW forks of a spine server; everything else (and any spine non-pass) uses the classic child.
     let spine = match mem_budget_mb {
@@ -2055,6 +2043,8 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 lean_path_env,
                 &batches,
                 budget_mb,
+                // The whole budget as the server's `RLIMIT_DATA`, under an operator budget only.
+                replay_budget.per_worker_memory_mb.map(|_| budget_mb),
                 pinned_dir_raw_fd,
                 std::time::Duration::from_millis(super::audit_timeout_ms(false))
                     .max(std::time::Duration::from_secs(600)),

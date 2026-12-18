@@ -752,6 +752,7 @@ impl SpineRouting {
         lean_path_env: &str,
         batches: &[Vec<String>],
         budget_mb: u64,
+        server_rlimit_mb: Option<u64>,
         pinned_dir_raw_fd: Option<i32>,
         ready_timeout: Duration,
         lookup: impl Fn(&str) -> ModuleCost,
@@ -782,7 +783,7 @@ impl SpineRouting {
             lean_path_env,
             &plan.roots,
             pinned_dir_raw_fd,
-            Some(budget_mb),
+            server_rlimit_mb,
             ready_timeout,
         ) {
             Ok(s) => s,

@@ -557,6 +557,16 @@ pub(crate) fn rlimit_mb_for_worker_share(share_mb: u64) -> u64 {
 }
 
 impl ReplayWorkerBudget {
+    /// The hard `RLIMIT_DATA` (MiB) of one replay/audit child: the headroomed operator share, and
+    /// none without an operator budget. A cgroup-derived cap would meter virtual private writable
+    /// mappings against an RSS-sized budget: a lone single-module replay with 13.5 GiB RSS died of
+    /// `bad_alloc` under a 17,327 MiB cgroup-derived cap (EXP-C04 Stage 1). Without an operator
+    /// budget the cgroup's own `memory.max` / `memory.high` bound RSS, and memory admission (D3)
+    /// bounds how many children run beside it.
+    pub(crate) fn child_rlimit_mb(&self) -> Option<u64> {
+        self.per_worker_memory_mb.map(rlimit_mb_for_worker_share)
+    }
+
     /// Apply the per-worker cap as a real `RLIMIT_DATA` on the spawned worker: rlimits survive
     /// `exec`, so the cap reaches the worker whatever it execs into, and it binds in the child
     /// itself where the parent-side RSS watchdog only samples between polls. `RLIMIT_AS` is
@@ -767,17 +777,32 @@ pub(crate) fn replay_worker_budget_with_jobs(
         .map(|n| n.get())
         .unwrap_or(4);
     let explicit_mb = positive_env("TURBO_LEAN_MAX_MEMORY_MB");
-    let mut budget = replay_worker_budget_from(
+    replay_worker_budget_resolved(
         jobs.filter(|&n| n > 0)
             .or_else(|| positive_env("TURBO_LEAN_JOBS")),
-        explicit_mb.or_else(crate::shm_cache::cgroup_capped_budget_mb),
+        explicit_mb,
+        explicit_mb.is_none().then(crate::shm_cache::cgroup_capped_budget_mb).flatten(),
         cpus,
         positive_env("TURBO_LEAN_REPLAY_WORKER_RSS_MB").unwrap_or(DEFAULT_REPLAY_WORKER_RSS_MB),
         is_untrusted,
-    );
-    // D1: a cgroup-detected budget narrows the worker count (and batch size) so N workers fit
-    // under `memory.high` / `memory.max`, but it is not an operator-chosen per-worker cap: no
-    // `RLIMIT_DATA` share is derived from it (same rule as the unbudgeted zygote spawn path).
+    )
+}
+
+/// [`replay_worker_budget_from`] for an operator budget `explicit_mb`, else the detected
+/// `cgroup_mb`. D1: a cgroup-detected budget narrows the worker count (and batch size) so N
+/// workers fit under `memory.high` / `memory.max`, but it is not an operator-chosen per-worker
+/// cap: no per-worker share, hence no `RLIMIT_DATA`, is derived from it (same rule as the
+/// unbudgeted zygote spawn path).
+pub(crate) fn replay_worker_budget_resolved(
+    jobs: Option<usize>,
+    explicit_mb: Option<u64>,
+    cgroup_mb: Option<u64>,
+    cpus: usize,
+    est_worker_rss_mb: u64,
+    is_untrusted: bool,
+) -> ReplayWorkerBudget {
+    let mut budget =
+        replay_worker_budget_from(jobs, explicit_mb.or(cgroup_mb), cpus, est_worker_rss_mb, is_untrusted);
     if explicit_mb.is_none() {
         budget.per_worker_memory_mb = None;
     }
@@ -1351,6 +1376,25 @@ mod tests {
                 Some(v) => std::env::set_var(k, v),
                 None => std::env::remove_var(k),
             }
+        }
+    }
+
+    /// A detected cgroup budget clamps the replay width but never yields a child `RLIMIT_DATA`;
+    /// an operator budget yields the headroomed per-worker share, as before.
+    #[test]
+    fn replay_child_rlimit_from_operator_budget_only_not_cgroup() {
+        let resolve = |jobs, explicit, cgroup| replay_worker_budget_resolved(jobs, explicit, cgroup, 16, 4096, false);
+        // EXP-C04 Stage 1: no operator budget, cgroup budget 17,327 MiB.
+        let b = resolve(None, None, Some(17_327));
+        assert_eq!((b.parallelism, b.per_worker_memory_mb, b.child_rlimit_mb()), (4, None, None));
+        assert_eq!(resolve(Some(1), None, Some(17_327)).child_rlimit_mb(), None, "a lone child too");
+        assert_eq!(resolve(None, None, None).child_rlimit_mb(), None);
+        // Operator budget: 2 x max(budget / workers, 2048 MiB floor), whatever the cgroup says.
+        for cgroup in [None, Some(8_192)] {
+            let b = resolve(Some(4), Some(16_384), cgroup);
+            assert_eq!((b.parallelism, b.child_rlimit_mb()), (4, Some(8_192)), "{cgroup:?}");
+            assert_eq!(resolve(Some(1), Some(17_327), cgroup).child_rlimit_mb(), Some(34_654));
+            assert_eq!(resolve(Some(8), Some(1_024), cgroup).child_rlimit_mb(), Some(4_096), "floored");
         }
     }
 

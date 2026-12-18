@@ -11447,6 +11447,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 &fx.lean_path_env,
                 &batches,
                 8192,
+                Some(8192),
                 None,
                 std::time::Duration::from_secs(300),
                 lookup,
