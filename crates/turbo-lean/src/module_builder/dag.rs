@@ -17108,8 +17108,12 @@ mod tests {
     /// loads those lakefiles and only the confined build refuses the directory. The record is a
     /// root-package tolerance for UNSELECTED targets: a refused target that is selected by
     /// default fails `finalize_package_config` closed instead (the
-    /// `src_dir_refusal_fails_closed_only_for_selected_root_targets` subject), and a package
-    /// that declares no `defaultTargets` reads every root target as selected.
+    /// `src_dir_refusal_fails_closed_only_for_selected_root_targets` subject), a package that
+    /// declares no `defaultTargets` reads every root target as selected, and a dependency's
+    /// refusal fails its parse at once. Binding resolution runs the other way: a referenced
+    /// column-0 `def` survives `blank_inert_root_commands` and the root's declaration gate
+    /// refuses it, so the recording rows use literal forms on the root and the bound rows read
+    /// the lakefile as a dependency.
     #[test]
     fn src_dir_type_errors_fail_the_parse_and_containment_still_records() -> Result<()> {
         let dir = prescan_fixture()?;
@@ -17139,34 +17143,20 @@ mod tests {
         let lf = dir.0.join("lakefile.lean");
         fs::write(&lf, "import Lake\nopen Lake DSL\npackage demo\nlean_lib Foo where\n  srcDir := myDir\n")?;
         assert!(parse_lakefile_lean(&dir.0, &lf, true).is_err(), "an UNBOUND `srcDir` name must fail the root parse: Lake refuses to load that lakefile");
-        // A BOUND name is a lakefile Lake loads and resolves, on the root too: the library and
-        // executable arms resolve it through the lakefile's own bindings, the `/`-joined
-        // segment forms included - bound-name-led AND literal-led - and a bound value the
-        // containment gate refuses still records instead of failing the parse.
+        // The refused literal forms record on ROOT targets kept unselected by `Keep` - the
+        // plain literal (upstream's original class, the parity control), the literal-led join
+        // (recording the joined text), and the executable arm - with a resolved clean join
+        // untouched beside them.
         fs::write(
             &lf,
-            "import Lake\nopen Lake DSL\ndef srcRoot : FilePath := \"src\"\ndef dotsUp : FilePath := \"..\"\npackage demo\nlean_lib Foo where\n  srcDir := srcRoot\nlean_lib Joined where\n  srcDir := \"src\" / \"lib\"\nlean_lib Esc where\n  srcDir := dotsUp\nlean_lib PEsc where\n  srcDir := \"..\"\nlean_lib JEsc where\n  srcDir := \"../x\" / \"y\"\nlean_exe app where\n  srcDir := srcRoot / \"cli\"\nlean_exe escApp where\n  srcDir := dotsUp\n",
+            "import Lake\nopen Lake DSL\npackage demo\n@[default_target] lean_lib Keep\nlean_lib Joined where\n  srcDir := \"src\" / \"lib\"\nlean_lib PEsc where\n  srcDir := \"..\"\nlean_lib JEsc where\n  srcDir := \"../x\" / \"y\"\nlean_exe escApp where\n  srcDir := \"..\"\n",
         )?;
         let pkg = parse_lakefile_lean(&dir.0, &lf, true)?;
-        let foo = pkg.libs.iter().find(|l| l.name == "Foo").unwrap();
-        assert_eq!(foo.src_dir.as_deref(), Some(Path::new("src")), "{:?}", foo.src_dir);
-        assert!(!foo.src_dir_refused && foo.unsupported.is_none(), "{:?}", foo.unsupported);
         let joined = pkg.libs.iter().find(|l| l.name == "Joined").unwrap();
         assert_eq!(joined.src_dir.as_deref(), Some(Path::new("src/lib")), "a literal-led join resolves like a bound-name join: {:?}", joined.src_dir);
         assert!(!joined.src_dir_refused && joined.unsupported.is_none(), "{:?}", joined.unsupported);
-        let app = pkg.exes.iter().find(|e| e.name == "app").unwrap();
-        assert_eq!(app.src_dir.as_deref(), Some(Path::new("src/cli")), "{:?}", app.src_dir);
-        assert!(!app.src_dir_refused && app.unsupported.is_none(), "{:?}", app.unsupported);
-        let esc = pkg.libs.iter().find(|l| l.name == "Esc").unwrap();
-        assert!(esc.src_dir_refused && esc.src_dir.is_none());
-        let why = esc.unsupported.as_deref().unwrap_or_default();
-        assert!(why.contains("must be relative and free of `..`"), "a bound value takes the same containment tolerance as a literal: {why}");
-        // Every refused form records the resolved-and-joined raw the gate saw — the bound
-        // name, the plain literal (upstream's original class, the parity control), the
-        // literal-led join, and the executable arms — not only plain literals.
-        assert_eq!(esc.refused_src_dir.as_deref(), Some(Path::new("..")), "bound-name refusal records what Lake would see: {:?}", esc.refused_src_dir);
         let pesc = pkg.libs.iter().find(|l| l.name == "PEsc").unwrap();
-        assert!(pesc.src_dir_refused);
+        assert!(pesc.src_dir_refused && pesc.src_dir.is_none());
         assert_eq!(pesc.refused_src_dir.as_deref(), Some(Path::new("..")), "{:?}", pesc.refused_src_dir);
         let jesc = pkg.libs.iter().find(|l| l.name == "JEsc").unwrap();
         assert!(jesc.src_dir_refused && jesc.src_dir.is_none());
@@ -17174,13 +17164,40 @@ mod tests {
         let esc_app = pkg.exes.iter().find(|e| e.name == "escApp").unwrap();
         assert!(esc_app.src_dir_refused && esc_app.src_dir.is_none());
         assert_eq!(esc_app.refused_src_dir.as_deref(), Some(Path::new("..")), "{:?}", esc_app.refused_src_dir);
+        // A BOUND name is a lakefile Lake loads and resolves - but never as the ROOT, whose
+        // declaration gate refuses the referenced `def` lines themselves (they survive
+        // `blank_inert_root_commands` exactly because the `srcDir` fields reference them)...
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\ndef srcRoot : FilePath := \"src\"\npackage demo\nlean_lib Foo where\n  srcDir := srcRoot\nlean_exe app where\n  srcDir := srcRoot / \"cli\"\n",
+        )?;
+        let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
+        assert!(err.contains("Unsupported top-level declaration `def srcRoot"), "a referenced column-0 `def` fails the root parse: {err}");
+        // ...so binding resolution is measured on a DEPENDENCY, the bound name and the
+        // bound-name-led `/`-join alike.
+        let pkg = parse_lakefile_lean(&dir.0, &lf, false)?;
+        let foo = pkg.libs.iter().find(|l| l.name == "Foo").unwrap();
+        assert_eq!(foo.src_dir.as_deref(), Some(Path::new("src")), "{:?}", foo.src_dir);
+        assert!(!foo.src_dir_refused && foo.unsupported.is_none(), "{:?}", foo.unsupported);
+        let app = pkg.exes.iter().find(|e| e.name == "app").unwrap();
+        assert_eq!(app.src_dir.as_deref(), Some(Path::new("src/cli")), "{:?}", app.src_dir);
+        assert!(!app.src_dir_refused && app.unsupported.is_none(), "{:?}", app.unsupported);
+        // A bound value the containment gate refuses fails a DEPENDENCY's parse at once:
+        // `target_src_dir` records only on the root, and the root never resolves bindings, so
+        // no role observes a bound-name refusal as a record.
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\ndef dotsUp : FilePath := \"..\"\npackage demo\nlean_lib Esc where\n  srcDir := dotsUp\n",
+        )?;
+        let err = parse_lakefile_lean(&dir.0, &lf, false).unwrap_err().to_string();
+        assert!(err.contains("must be relative and free of `..`"), "a bound value takes the same containment gate as a literal: {err}");
         // A NON-plain lakefile (an `open` beyond the exact `open Lake DSL` form) resolves no
-        // bindings, so the bound name keeps failing the parse there.
+        // bindings even on a dependency, so the bound name keeps failing the parse there.
         fs::write(
             &lf,
             "import Lake\nopen Lake DSL\nopen System\ndef srcRoot : FilePath := \"src\"\npackage demo\nlean_lib Foo where\n  srcDir := srcRoot\n",
         )?;
-        assert!(parse_lakefile_lean(&dir.0, &lf, true).is_err(), "a non-plain lakefile must not resolve the binding");
+        assert!(parse_lakefile_lean(&dir.0, &lf, false).is_err(), "a non-plain lakefile must not resolve the binding");
         Ok(())
     }
 
