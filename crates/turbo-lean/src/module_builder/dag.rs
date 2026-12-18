@@ -112,6 +112,11 @@ pub struct LeanLibConfig {
     /// Shared/dynlib linker setting (`moreLinkObjs`, `moreLinkLibs`, `moreLinkArgs`, `weakLinkArgs`, `libName`, `libPrefixOnWindows`).
     #[serde(default)]
     pub link_unsupported: Option<String>,
+    /// Raw `srcDir` of a root library the static gate refused (`target_src_dir`, e.g. `".."`):
+    /// consumers that can prove containment (the CoW pool's source roots) resolve it relative to
+    /// the package `srcDir`; everything else keeps treating the target as unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_src_dir: Option<PathBuf>,
 }
 /// Static `input_file` / `input_dir` target (Lake's declarative file inputs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3778,6 +3783,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             native_unsupported: None,
                             lib_name: None,
                             link_unsupported: None,
+                            refused_src_dir: None,
                         });
                         section = Section::LeanLib(lib_idx);
                     }
@@ -4040,7 +4046,11 @@ pub(super) fn parse_lakefile_toml_inner(
                 }
                 match key {
                     "name" => lib.name = lake_module_ident(&parse_toml_string(&val_accum)?)?,
-                    "srcDir" => { lib.src_dir = target_src_dir(toml_path_field(), &mut lib.unsupported, is_root_pkg, &location)?; lib.src_dir_refused = lib.src_dir.is_none(); }
+                    "srcDir" => {
+                        lib.src_dir = target_src_dir(toml_path_field(), &mut lib.unsupported, is_root_pkg, &location)?;
+                        lib.src_dir_refused = lib.src_dir.is_none();
+                        lib.refused_src_dir = lib.src_dir_refused.then(|| parse_toml_string(&val_accum).ok().map(PathBuf::from)).flatten();
+                    }
                     "roots" => {
                         lib.roots = parse_toml_string_array(&val_accum)?
                             .into_iter()
@@ -6176,7 +6186,12 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                         let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
-                            "srcDir" => { lib.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut lib.unsupported, is_root_pkg, &location)?; lib.src_dir_refused = lib.src_dir.is_none(); }
+                            "srcDir" => {
+                                lib.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut lib.unsupported, is_root_pkg, &location)?;
+                                lib.src_dir_refused = lib.src_dir.is_none();
+                                let raw = val_accum.trim();
+                                lib.refused_src_dir = (lib.src_dir_refused && raw.starts_with('"')).then(|| plain_string_literal(raw).ok().map(PathBuf::from)).flatten();
+                            }
                             "roots" => {
                                 lib.roots = parse_lean_ident_array_expr(&val_accum)?;
                                 if lib.roots.is_empty() { empty_roots.insert(lib_idx); }
@@ -6346,6 +6361,7 @@ pub(super) fn process_top_level_lake_decl(
             src_dir: None, roots: Vec::new(), globs: Vec::new(), more_lean_args: Vec::new(), weak_lean_args: Vec::new(),
             lean_options: BTreeMap::new(), precompile_modules: None, platform_independent: None, default_facets: Vec::new(),
             is_default_target: is_def, needs: Vec::new(), custom_target_needs: Vec::new(), unsupported: None, native_unsupported: None, lib_name: None, link_unsupported: None,
+            refused_src_dir: None,
         });
         if trimmed.split_whitespace().eq(["lean_lib", "where"]) { pkg.libs[idx].name.clear(); }
         *current_block = if has_block(trimmed) { DeclBlock::LeanLib { idx, braced: trimmed.ends_with('{') } } else { DeclBlock::None };
@@ -14460,6 +14476,7 @@ mod tests {
             native_unsupported: None,
             lib_name: None,
             link_unsupported: None,
+            refused_src_dir: None,
         }
     }
 

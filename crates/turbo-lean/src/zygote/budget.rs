@@ -330,6 +330,17 @@ pub(crate) fn has_inbound_mcp_policy() -> bool {
     INBOUND_POLICY.with(|policy| policy.borrow().is_some())
 }
 
+/// An inbound `/mcp` caller policy is installed and every value is blank: it grants nothing
+/// beyond the strict default, it only masks the ambient env for inbound-aware readers (C2-a).
+pub(crate) fn inbound_mcp_policy_is_blank() -> bool {
+    INBOUND_POLICY.with(|policy| {
+        policy
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.values().all(|v| v.trim().is_empty()))
+    })
+}
+
 pub(crate) fn inbound_setting(key: &str) -> Option<String> {
     INBOUND_POLICY
         .with(|p| p.borrow().as_ref().map(|p| p.get(key).cloned()))
@@ -746,8 +757,8 @@ pub(crate) fn replay_jobs_env() -> Option<usize> {
     positive_env("TURBO_LEAN_REPLAY_JOBS").or_else(|| positive_env("TURBO_LEAN_JOBS"))
 }
 
-/// Live replay budget from `jobs` (else `TURBO_LEAN_JOBS`), `TURBO_LEAN_MAX_MEMORY_MB` and
-/// `TURBO_LEAN_REPLAY_WORKER_RSS_MB`.
+/// Live replay budget from `jobs` (else `TURBO_LEAN_JOBS`), `TURBO_LEAN_MAX_MEMORY_MB` (else the
+/// cgroup-capped detected budget, D1) and `TURBO_LEAN_REPLAY_WORKER_RSS_MB`.
 pub(crate) fn replay_worker_budget_with_jobs(
     jobs: Option<usize>,
     is_untrusted: bool,
@@ -755,14 +766,22 @@ pub(crate) fn replay_worker_budget_with_jobs(
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    replay_worker_budget_from(
+    let explicit_mb = positive_env("TURBO_LEAN_MAX_MEMORY_MB");
+    let mut budget = replay_worker_budget_from(
         jobs.filter(|&n| n > 0)
             .or_else(|| positive_env("TURBO_LEAN_JOBS")),
-        positive_env("TURBO_LEAN_MAX_MEMORY_MB"),
+        explicit_mb.or_else(crate::shm_cache::cgroup_capped_budget_mb),
         cpus,
         positive_env("TURBO_LEAN_REPLAY_WORKER_RSS_MB").unwrap_or(DEFAULT_REPLAY_WORKER_RSS_MB),
         is_untrusted,
-    )
+    );
+    // D1: a cgroup-detected budget narrows the worker count (and batch size) so N workers fit
+    // under `memory.high` / `memory.max`, but it is not an operator-chosen per-worker cap: no
+    // `RLIMIT_DATA` share is derived from it (same rule as the unbudgeted zygote spawn path).
+    if explicit_mb.is_none() {
+        budget.per_worker_memory_mb = None;
+    }
+    budget
 }
 
 /// Export the effective `--jobs` / `--max-memory-mb` budget for kernel replay. `check --jobs`
@@ -1305,12 +1324,27 @@ mod tests {
 
         // With no memory budget, an explicit TURBO_LEAN_REPLAY_JOBS is the cap-site
         // worker count as-is: never clamped by TURBO_LEAN_JOBS or the CPU count.
+        // (Pin "no cgroup limit" so the test host's own cgroup cannot clamp it, D1.)
+        crate::shm_cache::CGROUP_BUDGET_MB_OVERRIDE.with(|c| c.set(Some(None)));
         std::env::set_var("TURBO_LEAN_JOBS", "2");
         std::env::set_var("TURBO_LEAN_REPLAY_JOBS", "8");
         assert_eq!(
             replay_worker_budget_with_jobs(replay_jobs_env(), false).parallelism,
             8
         );
+        clear();
+
+        // D1: with no explicit budget, a cgroup-capped detected budget (8192 MiB) clamps the
+        // replay width to what fits (2 x 4096 MiB) without deriving an RLIMIT_DATA share.
+        crate::shm_cache::CGROUP_BUDGET_MB_OVERRIDE.with(|c| c.set(Some(Some(8192))));
+        let b = replay_worker_budget_with_jobs(Some(8), false);
+        assert_eq!(b.parallelism, 2);
+        assert_eq!(b.per_worker_memory_mb, None);
+        // An explicit `--max-memory-mb` stays authoritative over the detected budget.
+        std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", "16384");
+        let b = replay_worker_budget_with_jobs(Some(8), false);
+        assert_eq!((b.parallelism, b.per_worker_memory_mb), (4, Some(4096)));
+        crate::shm_cache::CGROUP_BUDGET_MB_OVERRIDE.with(|c| c.set(None));
 
         for (k, v) in prev {
             match v {

@@ -2058,6 +2058,60 @@ use super::*;
     }
 
     #[test]
+    fn test_store_unavailable_reply_is_a_live_daemon_not_an_expired_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_store_unavail_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("not-a-dir"), b"x").unwrap();
+        let bad_root = dir.join("not-a-dir/store");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.ends_with(b"\r\n\r\n{}") {
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                    assert!(n > 0, "client closed early");
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                assert!(crate::server::open_request_store(&mut stream, Some(&bad_root)).is_none());
+            }
+        });
+        let request = |path: &str| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("http://{addr}/{path}"),
+                "application/json",
+                b"{}",
+                Some(5000),
+                None,
+                || {},
+            )
+            .unwrap_err()
+        };
+        // `/check-shard`: never an expired-daemon (SIGTERM) error; falls back locally.
+        let err = request("check-shard");
+        assert!(!is_expired_daemon_transport_error(&err), "{err:#}");
+        assert!(is_daemon_store_unavailable_error(&err), "{err:#}");
+        assert!(finish_check_shard_request(Err(err)).unwrap().is_none());
+        // `/eval`: likewise a local fallback, not an error or a daemon restart.
+        let err = request("eval");
+        assert!(!is_expired_daemon_transport_error(&err), "{err:#}");
+        assert!(finish_eval_http_request(Err(err)).unwrap().is_none());
+        server.join().unwrap();
+        // Other daemon errors are neither.
+        let other = anyhow::anyhow!("HTTP request failed (500): {{\"error\":\"proof failed\"}}");
+        assert!(!is_daemon_store_unavailable_error(&other));
+        assert!(finish_check_shard_request(Err(other)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_daemon_stop_recognizes_the_serve_subcommand_only() {
         for args in [
             b"turbo-lean\0serve\0".as_slice(),
@@ -3377,6 +3431,70 @@ use super::*;
         let bytes = fs::read(&out).unwrap();
         let _ = fs::remove_file(&out);
         bytes
+    }
+
+    #[test]
+    fn test_cow_cone_digest_binds_transitive_import_bytes() {
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_cone_{}", next_tmp_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
+        let Ok((_env, lean_bin)) =
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
+        else {
+            return;
+        };
+        if Command::new(&lean_bin).arg("--version").output().is_err() {
+            return;
+        }
+        let lib = tmp_dir.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        let put = |name: &str, src: &str| {
+            let bytes = compile_test_olean(&lean_bin, &lib, name, src);
+            fs::write(lib.join(format!("{name}.olean")), &bytes).unwrap();
+            bytes
+        };
+        let a1 = put("ConeA", "def coneA : Nat := 1\n");
+        put("ConeB", "import ConeA\ndef coneB : Nat := coneA\n");
+        put(
+            "ConeC",
+            "import ConeB\ntheorem coneC : coneB = coneB := rfl\n",
+        );
+        put("ConeD", "def coneD : Nat := 4\n");
+        let a2 = compile_test_olean(&lean_bin, &lib, "ConeA", "def coneA : Nat := 2\n");
+        assert_ne!(a1, a2);
+        let lp = lib.to_string_lossy().to_string();
+
+        let s1 = ClosureSnapshot::take("ConeC,ConeD", &lp, None);
+        assert!(s1.complete);
+        let d1 = snapshot_cone_digests(&s1);
+        for m in ["ConeA", "ConeB", "ConeC", "ConeD"] {
+            assert!(d1.contains_key(m), "missing cone digest for {m}: {d1:?}");
+        }
+        assert!(!d1.keys().any(|m| m == "Init" || m.starts_with("Init.")));
+        assert_eq!(
+            d1,
+            snapshot_cone_digests(&s1),
+            "cone digests are deterministic"
+        );
+
+        // Swap only `ConeA`'s bytes: `ConeB`/`ConeC` keep identical own bytes (a stale `.olean`
+        // that may no longer typecheck), yet their cone digests must change; `ConeD` must not.
+        fs::write(lib.join("ConeA.olean"), &a2).unwrap();
+        let s2 = ClosureSnapshot::take("ConeC,ConeD", &lp, None);
+        assert!(s2.complete);
+        let d2 = snapshot_cone_digests(&s2);
+        assert_eq!(
+            snapshot_module_artifact_set_digest(&s1, "ConeB"),
+            snapshot_module_artifact_set_digest(&s2, "ConeB"),
+        );
+        for m in ["ConeA", "ConeB", "ConeC"] {
+            assert_ne!(
+                d1[m], d2[m],
+                "{m}'s cone digest must bind its imports' bytes"
+            );
+        }
+        assert_eq!(d1["ConeD"], d2["ConeD"]);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
