@@ -1655,6 +1655,9 @@ mod check_ownership {
             let store = TurboStore::open(Some(&proj.join(".store")))?;
             assert!(lake_inputs_changed_since_manifest(&proj), "no inputs digest is recorded yet");
             recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("App.lean"), false, true, false, false)?;
+            // The seed plan ran to the hydrate step (as the sibling cone test pins), so the
+            // deferred digest below is the deferral arm's doing, not an early return's.
+            assert_eq!(crate::phase_timing::check_activity(), "hydrating traces");
             assert!(
                 lake_inputs_changed_since_manifest(&proj),
                 "an unrefreshable input-bearing dependency executable must keep the inputs digest deferred"
@@ -1664,6 +1667,108 @@ mod check_ownership {
         crate::phase_timing::set_check_activity("");
         let _ = fs::remove_dir_all(&proj);
         res
+    }
+
+    /// The control for the deferral above: the same dependency with DISTINCT executable roots
+    /// has nothing the reader refuses, so the recheck records the inputs digest and
+    /// `lake_inputs_changed_since_manifest` flips to false. This is what shows the
+    /// `unsupported_input_exes` arm, not some unrelated failure, is what keeps the ambiguous
+    /// fixture deferred.
+    #[test]
+    fn supported_input_exes_record_the_inputs_digest() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let proj = std::env::temp_dir().join(format!(
+            "turbo_lake_inputs_cleanrecord_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(proj.join("vendor/dep"))?;
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n",
+        )?;
+        fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
+        fs::write(
+            proj.join("vendor/dep/lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage dep\ninput_file hand where\n  path := \"data.txt\"\nlean_exe dupa where\n  root := `DupRoot\n  needs := #[hand]\nlean_exe dupb where\n  root := `OtherRoot\n  needs := #[hand]\n",
+        )?;
+        fs::write(proj.join("vendor/dep/lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
+        fs::write(proj.join("vendor/dep/data.txt"), "x\n")?;
+        fs::write(proj.join("vendor/dep/DupRoot.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(proj.join("vendor/dep/OtherRoot.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            r#"{"version":7,"packagesDir":".lake/packages","packages":[{"type":"path","name":"dep","dir":"vendor/dep","inherited":false,"scope":""}]}"#,
+        )?;
+        let built = crate::module_builder::resolve_project_config(&proj).is_ok()
+            && Command::new("lake").arg("build").arg("App").current_dir(&proj).output().is_ok_and(|o| o.status.success());
+        let res = (|| -> Result<()> {
+            if !built {
+                return Ok(());
+            }
+            let store = TurboStore::open(Some(&proj.join(".store")))?;
+            assert!(lake_inputs_changed_since_manifest(&proj), "no inputs digest is recorded yet");
+            recheck_dependents_if_nonlocal_for_check(&store, &proj, Path::new("App.lean"), false, true, false, false)?;
+            assert_eq!(crate::phase_timing::check_activity(), "hydrating traces");
+            assert!(
+                !lake_inputs_changed_since_manifest(&proj),
+                "with nothing refused, the recheck records the inputs digest"
+            );
+            Ok(())
+        })();
+        crate::phase_timing::set_check_activity("");
+        let _ = fs::remove_dir_all(&proj);
+        res
+    }
+
+    /// A ROOT-package input-bearing executable the reader refused enters the deferral
+    /// complement: it fails config resolution only when it is SELECTED (a default target, or
+    /// any target when none is declared), so a non-default one reaches the seed plan, where
+    /// recording the inputs digest over it would drop its refresh silently. A supported root
+    /// executable beside it keeps its seed specs. Config-only, so it needs no `lake`.
+    #[test]
+    fn root_refused_input_exes_enter_the_deferral_complement() -> Result<()> {
+        let proj = std::env::temp_dir().join(format!(
+            "turbo_lake_inputs_rootdefer_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(&proj)?;
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app\n@[default_target] lean_lib App\ninput_file hand where\n  path := \"data.txt\"\nlean_exe escTool where\n  srcDir := \"..\"\n  needs := #[hand]\nlean_exe cleanTool where\n  root := `CleanTool\n  needs := #[hand]\n",
+        )?;
+        fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
+        fs::write(proj.join("EscTool.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(proj.join("CleanTool.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(proj.join("data.txt"), "x\n")?;
+        let cfg = crate::module_builder::resolve_project_config(&proj)?;
+        let esc = cfg.root_pkg.exes.iter().find(|e| e.name == "escTool").unwrap();
+        assert!(esc.src_dir_refused && esc.unsupported.is_some(), "{:?}", esc.unsupported);
+        let plan = lake_input_seed_plan(&proj, &cfg, None);
+        assert_eq!(
+            plan.unsupported_input_exes,
+            vec!["app/escTool".to_string()],
+            "the refused root executable is named for the deferral"
+        );
+        assert!(
+            plan.input_exes.iter().any(|s| s == "@app/cleanTool:exe")
+                && !plan.input_exes.iter().any(|s| s.contains("escTool")),
+            "the supported sibling keeps its seed spec, the refused one yields none: {:?}",
+            plan.input_exes
+        );
+        let _ = fs::remove_dir_all(&proj);
+        Ok(())
     }
 
     /// #797: `--disallow-statement-changes` refuses a statement change against `HEAD` before any
