@@ -392,6 +392,20 @@ pub(crate) fn ensure_bound_audit_closure(
     Ok((mat.search_path.clone(), mat.dir.clone()))
 }
 
+/// Fails if any module of `snap` no longer resolves along the live search path to the same
+/// `.olean` and companions it was scanned from (`ClosureSnapshot::rebind` observed a change), so
+/// authority computed from the snapshot is only published while the live closure still matches.
+pub(crate) fn ensure_live_closure_unchanged(snap: &ClosureSnapshot, phase: &'static str) -> Result<()> {
+    let binding = snap.rebind();
+    anyhow::ensure!(
+        binding != ClosureBinding::Changed,
+        "Live `.olean` closure changed before `{}` ({}): fail-closed",
+        phase,
+        snap.bind_failure_detail(binding)
+    );
+    Ok(())
+}
+
 pub(crate) fn snapshot_parent_search_path(snap: &ClosureSnapshot) -> Option<String> {
     let mat = snap.materialized.as_ref()?;
     #[cfg(target_os = "linux")]
@@ -3394,7 +3408,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
                     &node.olean_path,
                 )
             } else {
-                replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, &node.olean_path)
+                replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, mod_name, &node.olean_path)
             };
             if is_ver {
                 if let Ok(td) =
@@ -3416,6 +3430,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
                             store,
                             &cfg,
                             &lean_path_env,
+                            mod_name,
                             &node.olean_path,
                         )
                     };
@@ -3434,14 +3449,14 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
             all_cached_verified = false;
         }
         for (ext_mod, ext_path) in &ext_oleans {
-            let is_ver = replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path);
+            let is_ver = replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path);
             if is_ver {
                 if let Ok(td) =
                     crate::module_builder::compute_module_artifact_tier_digests_with_policy(
                         ext_path, true,
                     )
                 {
-                    if replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path) {
+                    if replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path) {
                         verified_in_store.insert(ext_mod.clone(), td.full.clone());
                         let ck = csimp_observation_cache_action_key(&td.full);
                         if let Ok(Some(outs)) = store.get_cached_action(&ck, "trusted") {

@@ -9796,7 +9796,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 "unified replay_and_audit must NOT record authority for post-replay swapped Leaf.olean"
             );
             assert!(
-                !lookup_bad.is_replayed_in_store(&store2, &cfg, &lean_path_env, &leaf_olean),
+                !lookup_bad.is_replayed_in_store(&store2, &cfg, &lean_path_env, "Sw.Leaf", &leaf_olean),
                 "unified replay_and_audit must NOT record replay authority for post-replay swapped Leaf.olean"
             );
         }));
@@ -10143,7 +10143,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         for m in ["Base", "Leaf"] {
             let olean = olean_dir.join(format!("{m}.olean"));
             assert!(
-                lookup.is_replayed_in_store(&store, &cfg, &lean_path_env, &olean),
+                lookup.is_replayed_in_store(&store, &cfg, &lean_path_env, &format!("Ck.{m}"), &olean),
                 "replayed `Ck.{m}` must be checkpointed despite the later audit failure: {err:#}"
             );
         }
@@ -10326,7 +10326,13 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let store = TurboStore::open(Some(&store_root)).unwrap();
         let replayed = |m: &str| {
             crate::module_builder::ReplayLookupBatchCache::new(&store, &cfg, &lean_path_env)
-                .is_replayed_in_store(&store, &cfg, &lean_path_env, &olean_dir.join(m))
+                .is_replayed_in_store(
+                    &store,
+                    &cfg,
+                    &lean_path_env,
+                    &format!("Rc.{}", m.trim_end_matches(".olean")),
+                    &olean_dir.join(m),
+                )
         };
         for (jobs, modules, kept) in [
             ("1", &["Rc.Base", "Rc.Bad"][..], &["Base.olean"][..]),

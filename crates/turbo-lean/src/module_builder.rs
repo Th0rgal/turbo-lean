@@ -8775,7 +8775,7 @@ lean_lib Smoke where
             let cfg = resolve_project_config(&proj).unwrap();
             let (lp_env, _) = build_lean_search_path(&cfg, false);
             assert!(
-                !is_olean_replayed_in_store(store, &cfg, &lp_env, &dep_olean),
+                !is_olean_replayed_in_store(store, &cfg, &lp_env, "Dep.Bad", &dep_olean),
                 "{path}: forged `.olean` must never gain store DB replay authority"
             );
         };
@@ -14321,7 +14321,7 @@ root = "Main"
             ],
         )?;
         assert!(
-            !is_olean_replayed_in_store(&ext_store, &cfg, &lp_env, &dep_olean),
+            !is_olean_replayed_in_store(&ext_store, &cfg, &lp_env, "Dep.Bad", &dep_olean),
             "unauthenticated SQLite row must never grant replay authority"
         );
         let check_err = crate::check::evaluate_check_command_value(
@@ -14388,7 +14388,7 @@ root = "Main"
             ],
         )?;
         assert!(
-            !is_olean_replayed_in_store(&local_store, &cfg, &lp_env, &dep_olean),
+            !is_olean_replayed_in_store(&local_store, &cfg, &lp_env, "Dep.Bad", &dep_olean),
             "checkout-local store must never be accepted as replay authority"
         );
         let local_check_err = crate::check::evaluate_check_command_value(
@@ -14434,7 +14434,7 @@ root = "Main"
         let mid_olean = env_proj.join(".lake/build/lib/lean/Pkg/Mid.olean");
         let base_olean = env_proj.join(".lake/build/lib/lean/Pkg/Base.olean");
         assert!(
-            is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, &mid_olean),
+            is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, "Pkg.Mid", &mid_olean),
             "freshly audited Mid.olean must hold authenticated replay authority under Base v1"
         );
         fs::write(env_proj.join("Pkg/Base.lean"), "def k : Nat := 2\n")?;
@@ -14455,7 +14455,7 @@ root = "Main"
             String::from_utf8_lossy(&recompile_base.stderr)
         );
         assert!(
-            !is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, &mid_olean),
+            !is_olean_replayed_in_store(&ext_store, &env_cfg, &env_lp, "Pkg.Mid", &mid_olean),
             "editing child Base.olean must invalidate parent Mid.olean replay authority"
         );
 
@@ -18854,6 +18854,7 @@ globs = ["Down.+"]
                 &store1,
                 &cfg1,
                 &lp1,
+                "Anc.Child",
                 &proj1.join(".lake/build/lib/lean/Anc/Child.olean")
             ),
             "unaccepted warm Child (`in_degree > 0` whose ancestor failed audit) must NEVER receive replayed authority"

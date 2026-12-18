@@ -5058,7 +5058,7 @@ fn audit_cow_pool_closure_oleans(
                 policy.matches_ambient
                     && lookup.is_audited_in_store(store, &cfg, effective_lean_path, m, path)
             } else {
-                lookup.is_replayed_in_store(store, &cfg, effective_lean_path, path)
+                lookup.is_replayed_in_store(store, &cfg, effective_lean_path, m, path)
             };
         memo_hits += usize::from(memo_hit);
         store_hits += usize::from(store_hit);

@@ -2,29 +2,38 @@
 //!
 //! A bundle carries `(module_name, artifact_digest, environment_digest[, policy_digest])` entries
 //! taken from this store's HMAC-verified `kernel_replayed_oleans_auth` rows and, with a
-//! `policy_digest`, its `kernel_audited_oleans_auth` rows. Import verifies the signature against the pack trust root
-//! (`--trusted-pubkey` / `TURBO_LEAN_PACK_TRUSTED_PUBKEY`, fail closed when unset), the header
-//! against the local toolchain, replay version and verifier build epoch, and then grants a local
-//! HMAC row to an entry only when the `.olean` the module resolves to along the project's Lean
-//! search path has exactly that replay digest and its locally recomputed transitive environment
-//! digest (the function the replay lookup uses) is the entry's; an audit entry additionally needs
-//! the locally computed `compute_module_audit_policy_digest` of the module to equal its policy
-//! digest. Nothing else is inserted, so a bundle never vouches for bytes, closures or policies
-//! that are not this host's.
+//! `policy_digest`, its `kernel_audited_oleans_auth` rows; both MACs bind the module name, so a
+//! name never carries another name's authority. Import reads the bundle as a bounded regular
+//! file, verifies the signature against the pack trust root (`--trusted-pubkey` /
+//! `TURBO_LEAN_PACK_TRUSTED_PUBKEY`, fail closed when unset), the header against the local
+//! toolchain, replay version and verifier build epoch, and then grants a local HMAC row to an
+//! entry only when one bound, immutable snapshot of the local closure (`ClosureSnapshot`) gives
+//! the module exactly that replay digest and transitive environment digest (the function the
+//! replay lookup uses); an audit entry additionally needs the locally computed
+//! `compute_module_audit_policy_digest` of the module to equal its policy digest. The snapshot,
+//! and the live closure it was taken from, are re-checked before the accepted rows are published
+//! in one transaction. Nothing else is inserted, so a bundle never vouches for bytes, closures or
+//! policies that are not this host's.
 
-use crate::db::TurboStore;
+use crate::db::{AuthorityRow, TurboStore};
 use crate::module_builder::{
     compute_replayed_olean_ilean_digest, project_disallowed_replay_store_roots,
     resolve_project_config, try_build_lean_search_path, ProjectConfig, ReplayLookupBatchCache,
 };
-use crate::pack::{decode_hex_fixed, encode_hex_bytes, AttestedOleanReplay};
+use crate::pack::{decode_hex_fixed, encode_hex_bytes};
 use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) const AUTHORITY_BUNDLE_FORMAT: &str = "turbo-lean-replay-authority-v1";
+/// Largest bundle file read (and written): parsing is bounded before the signature is checked.
+pub(crate) const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+/// Most entries a bundle may carry (two per module: replay and audit).
+pub(crate) const MAX_BUNDLE_ENTRIES: usize = 1 << 17;
+/// Longest module name or header string.
+pub(crate) const MAX_BUNDLE_FIELD_BYTES: usize = 4096;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum AuthorityCommands {
@@ -106,12 +115,19 @@ pub(crate) struct AuthorityBundle {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+/// Outcome of `import_bundle`. Every accepted entry is published in one store transaction, so an
+/// `Err` installs nothing and an `Ok` installs all accepted rows or (when the store declines
+/// replay authority) none: `verified_inserted + audit_verified_inserted + declined` is the
+/// number of accepted entries. Re-importing a bundle rewrites (refreshes) the same rows and
+/// reports the same counts.
 pub(crate) struct ImportReport {
     pub entries: usize,
-    /// Replay rows inserted.
+    /// Replay rows written.
     pub verified_inserted: usize,
-    /// Audit rows inserted.
+    /// Audit rows written.
     pub audit_verified_inserted: usize,
+    /// Accepted entries the store declined to record (no replay authority in this store).
+    pub declined: usize,
     pub digest_mismatch: usize,
     pub env_mismatch: usize,
     /// Audit entries whose policy digest is not this host's for the module.
@@ -193,6 +209,7 @@ pub(crate) fn sign_bundle(
 /// key and verifies under it.
 pub(crate) fn verify_bundle(bundle: &AuthorityBundle, trusted_pubkey_hex: &str) -> Result<()> {
     use ed25519_dalek::{Signature, VerifyingKey};
+    check_bundle_bounds(bundle)?;
     let pk = decode_hex_fixed::<32>(trusted_pubkey_hex)?;
     let vk = VerifyingKey::from_bytes(&pk)
         .map_err(|_| anyhow::anyhow!("Invalid Ed25519 trusted public key"))?;
@@ -214,6 +231,56 @@ pub(crate) fn verify_bundle(bundle: &AuthorityBundle, trusted_pubkey_hex: &str) 
     let sig = Signature::from_bytes(&decode_hex_fixed::<64>(&bundle.signature.ed25519_signature)?);
     vk.verify_strict(&canonical_digest(&bundle.header, &bundle.entries), &sig)
         .map_err(|_| anyhow::anyhow!("Authority bundle Ed25519 signature verification failed"))
+}
+
+/// Format-level size limits, checked before any signature or digest work.
+fn check_bundle_bounds(bundle: &AuthorityBundle) -> Result<()> {
+    let h = &bundle.header;
+    let mut fields = [&h.format, &h.toolchain_hash, &h.exporter_build_epoch, &h.exporter_bin_digest]
+        .into_iter()
+        .chain(bundle.entries.iter().map(|e| &e.module_name));
+    anyhow::ensure!(
+        bundle.entries.len() <= MAX_BUNDLE_ENTRIES,
+        "Authority bundle has {} entries, above the limit of {MAX_BUNDLE_ENTRIES}: refusing",
+        bundle.entries.len()
+    );
+    anyhow::ensure!(
+        fields.all(|f| f.len() <= MAX_BUNDLE_FIELD_BYTES),
+        "Authority bundle has a module name or header field above {MAX_BUNDLE_FIELD_BYTES} bytes: refusing"
+    );
+    Ok(())
+}
+
+/// Reads and parses a bundle through one `O_NOFOLLOW` handle: a regular file of at most
+/// `MAX_BUNDLE_BYTES` that keeps its size, inode and timestamps while it is read.
+pub(crate) fn read_bundle_file(input: &Path) -> Result<AuthorityBundle> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let ident = |m: &std::fs::Metadata| {
+        (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+    };
+    let (file, meta) = crate::db::open_regular_nofollow(input).with_context(|| {
+        format!("Authority bundle `{}` is not a readable regular file", input.display())
+    })?;
+    anyhow::ensure!(
+        meta.len() <= MAX_BUNDLE_BYTES,
+        "Authority bundle `{}` is {} bytes, above the limit of {MAX_BUNDLE_BYTES}: refusing",
+        input.display(),
+        meta.len()
+    );
+    crate::zygote::run_digest_test_hook("authority_bundle_read");
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    (&file).take(MAX_BUNDLE_BYTES + 1).read_to_end(&mut bytes)?;
+    let after = file.metadata()?;
+    anyhow::ensure!(
+        bytes.len() as u64 == meta.len() && ident(&after) == ident(&meta),
+        "Authority bundle `{}` changed while it was read: refusing",
+        input.display()
+    );
+    let bundle: AuthorityBundle =
+        serde_json::from_slice(&bytes).context("Malformed authority bundle")?;
+    check_bundle_bounds(&bundle)?;
+    Ok(bundle)
 }
 
 /// Header checks against this host: format, replay version, Lean toolchain, verifier epoch.
@@ -322,67 +389,125 @@ pub(crate) fn import_bundle(
         store.root.display()
     );
     let (lean_path, _) = try_build_lean_search_path(cfg, false)?;
-    let mut batch = ReplayLookupBatchCache::new(store, cfg, &lean_path);
-    batch.set_batch_read_only(true);
     let mut report = ImportReport { entries: bundle.entries.len(), ..Default::default() };
-    let mut accepted = Vec::new();
-    let mut audit_accepted = Vec::new();
-    let mut digests: std::collections::HashMap<PathBuf, Option<String>> = Default::default();
+    // Pass 1 (live, only a filter): entries that cannot match are classified without binding a
+    // snapshot of their closure. Nothing observed here is published.
+    let mut live = ReplayLookupBatchCache::new(store, cfg, &lean_path);
+    let mut live_digests: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut candidates = Vec::new();
     for e in &bundle.entries {
-        let Some(olean) = batch.resolve_module_olean(&e.module_name) else {
+        let Some(olean) = live.resolve_module_olean(&e.module_name) else {
             report.unresolved += 1;
             continue;
         };
-        let dig = digests
+        let dig = live_digests
             .entry(olean.clone())
             .or_insert_with(|| compute_replayed_olean_ilean_digest(&olean).ok());
         if dig.as_deref() != Some(e.artifact_digest.as_str()) {
             report.digest_mismatch += 1;
             continue;
         }
-        if let Some(p) = &e.policy_digest {
-            if crate::zygote::compute_module_audit_policy_digest(cfg, &e.module_name) != *p {
-                report.policy_mismatch += 1;
-                continue;
-            }
+        if e.policy_digest.as_ref().is_some_and(|p| {
+            crate::zygote::compute_module_audit_policy_digest(cfg, &e.module_name) != *p
+        }) {
+            report.policy_mismatch += 1;
+            continue;
         }
-        let binds_policy = batch.is_root_module_olean(&olean);
-        match batch.compute_env_digest_with_binds_policy(cfg, &olean, binds_policy) {
-            // An import of the module does not resolve (or its header is unreadable) locally.
+        let binds_policy = live.is_root_module_olean(&olean);
+        match live.compute_env_digest_with_binds_policy(cfg, &olean, binds_policy) {
+            // An import does not resolve, its header is unreadable, or the graph is cyclic.
             Err(_) => report.unresolved += 1,
             Ok(env) if env != e.environment_digest => report.env_mismatch += 1,
-            Ok(_) if e.policy_digest.is_some() => audit_accepted.push(e),
-            Ok(_) => accepted.push(AttestedOleanReplay {
-                artifact_digest: e.artifact_digest.clone(),
-                environment_digest: e.environment_digest.clone(),
-                replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
-                toolchain_hash: cfg.lean_githash.clone(),
-                module_name: e.module_name.clone(),
-            }),
+            Ok(_) => candidates.push(e),
         }
     }
-    let allowed: HashSet<String> = [cfg.lean_githash.clone()].into();
-    report.verified_inserted =
-        store.import_attested_replayed_oleans(&accepted, "trusted", &allowed, &disallowed)?;
-    for e in audit_accepted {
-        store.record_kernel_audited_olean(
-            &e.artifact_digest,
-            &e.environment_digest,
-            crate::zygote::ZYGOTE_REPLAY_VERSION,
-            &cfg.lean_githash,
-            e.policy_digest.as_deref().unwrap_or_default(),
-            &e.module_name,
-            &disallowed,
-        )?;
-        report.audit_verified_inserted += 1;
+    if candidates.is_empty() {
+        return Ok(report);
+    }
+    // Pass 2 (authoritative, H-C3a-02): digests and environments of the candidates come from one
+    // bound immutable snapshot of their whole closure, as `snapshot_authority_recorder` does.
+    crate::zygote::run_digest_test_hook("authority_import_bind");
+    let mods: Vec<String> = candidates.iter().map(|e| e.module_name.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+    let snap = crate::zygote::materialize_bound_audit_closure(cfg, &mods, &lean_path)?;
+    let (snap_lp, _) = crate::zygote::ensure_bound_audit_closure(&snap, "authority_import_snapshot")?;
+    let parent_lp = crate::zygote::snapshot_parent_search_path(&snap).unwrap_or(snap_lp);
+    let mut snap_batch = ReplayLookupBatchCache::new(store, cfg, &parent_lp);
+    let mut observed: HashMap<&str, (String, String)> = HashMap::new();
+    let mut rows = Vec::with_capacity(candidates.len());
+    for e in candidates {
+        let m = e.module_name.as_str();
+        if !observed.contains_key(m) {
+            let snap_olean = snap_batch.resolve_module_olean(m).with_context(|| {
+                format!("Module `{m}` has no `.olean` in the bound closure snapshot: fail-closed")
+            })?;
+            let (orig, _) = snap.entries.get(m).and_then(Option::as_ref).with_context(|| {
+                format!("Module `{m}` has no origin entry in the bound closure snapshot: fail-closed")
+            })?;
+            // Root/dependency policy binding follows the module's live identity.
+            let binds_policy = live.is_root_module_olean(orig);
+            let dig = compute_replayed_olean_ilean_digest(&snap_olean)?;
+            let env = snap_batch.compute_env_digest_with_binds_policy(cfg, &snap_olean, binds_policy)?;
+            observed.insert(m, (dig, env));
+        }
+        let (dig, env) = &observed[m];
+        if *dig != e.artifact_digest {
+            report.digest_mismatch += 1;
+        } else if *env != e.environment_digest {
+            report.env_mismatch += 1;
+        } else {
+            rows.push(AuthorityRow {
+                module_name: m,
+                artifact_digest: &e.artifact_digest,
+                environment_digest: &e.environment_digest,
+                replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
+                toolchain_hash: &cfg.lean_githash,
+                policy_digest: e.policy_digest.as_deref(),
+            });
+        }
+    }
+    // Publish only while the snapshot is still sealed and the live closure still matches it, so
+    // no row stands for a closure that changed during the import.
+    crate::zygote::ensure_bound_audit_closure(&snap, "authority_import_publish")?;
+    crate::zygote::ensure_live_closure_unchanged(&snap, "authority_import_publish")?;
+    match store.install_authority_rows(&rows, &disallowed)? {
+        Some((replay, audit)) => {
+            report.verified_inserted = replay;
+            report.audit_verified_inserted = audit;
+        }
+        None => report.declined = rows.len(),
     }
     Ok(report)
 }
 
+/// Publishes `bytes` at `out` through an exclusively created (`O_CREAT | O_EXCL | O_NOFOLLOW`,
+/// `0600`) staging file in the destination directory, renamed into place relative to the same
+/// directory handle. A pre-existing or symlinked staging name is skipped, never written through,
+/// and a failure leaves any previous `out` untouched.
 fn write_atomic(out: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = out.with_extension(format!("tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("Failed to write `{}`", tmp.display()))?;
-    std::fs::rename(&tmp, out).with_context(|| format!("Failed to install `{}`", out.display()))
+    use std::io::Write;
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    let name = out
+        .file_name()
+        .with_context(|| format!("Export path `{}` has no file name", out.display()))?;
+    let leaf = std::ffi::CString::new(name.as_bytes()).context("NUL in export path")?;
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = crate::db::open_dir_fd(parent, false)
+        .with_context(|| format!("Cannot open export directory `{}`", parent.display()))?;
+    let stem = format!(".{}", name.to_string_lossy());
+    let (mut f, tmp) = crate::db::open_unique_staging_file_at(dir.as_raw_fd(), &stem, 0o600)
+        .with_context(|| format!("Cannot create a staging file in `{}`", parent.display()))?;
+    let res = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        if unsafe { libc::renameat(dir.as_raw_fd(), tmp.as_ptr(), dir.as_raw_fd(), leaf.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        crate::db::durability_barrier(&dir)
+    })();
+    if res.is_err() {
+        let _ = crate::db::unlinkat_in_dir(&dir, &tmp);
+    }
+    res.with_context(|| format!("Failed to install `{}`", out.display()))
 }
 
 pub(crate) fn run_authority_command(
@@ -398,7 +523,13 @@ pub(crate) fn run_authority_command(
                 "Refusing to export unsigned replay authority: pass --signing-key or set TURBO_LEAN_PACK_SIGNING_KEY",
             )?;
             let bundle = export_bundle(store, &cfg, modules, &sk)?;
-            write_atomic(out, &serde_json::to_vec(&bundle)?)?;
+            let bytes = serde_json::to_vec(&bundle)?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= MAX_BUNDLE_BYTES,
+                "Authority bundle of {} bytes exceeds the import limit of {MAX_BUNDLE_BYTES}: export a module subset",
+                bytes.len()
+            );
+            write_atomic(out, &bytes)?;
             let n: BTreeSet<&str> = bundle.entries.iter().map(|e| e.module_name.as_str()).collect();
             if json {
                 println!(
@@ -420,18 +551,16 @@ pub(crate) fn run_authority_command(
             let pk = resolve_key(trusted_pubkey.as_deref(), "TURBO_LEAN_PACK_TRUSTED_PUBKEY").context(
                 "Refusing to import replay authority without a trust root: pass --trusted-pubkey or set TURBO_LEAN_PACK_TRUSTED_PUBKEY",
             )?;
-            let bytes = std::fs::read(input)
-                .with_context(|| format!("Failed to read `{}`", input.display()))?;
-            let bundle: AuthorityBundle =
-                serde_json::from_slice(&bytes).context("Malformed authority bundle")?;
+            let bundle = read_bundle_file(input)?;
             let report = import_bundle(store, &cfg, &bundle, &pk)?;
             if json {
                 println!("{}", serde_json::json!({"status": "ok", "report": report}));
             } else {
                 println!(
-                    "Imported authority: {} replay + {} audit verified_inserted, {} digest_mismatch, {} env_mismatch, {} policy_mismatch, {} unresolved (of {})",
+                    "Imported authority: {} replay + {} audit verified_inserted, {} declined, {} digest_mismatch, {} env_mismatch, {} policy_mismatch, {} unresolved (of {})",
                     report.verified_inserted,
                     report.audit_verified_inserted,
+                    report.declined,
                     report.digest_mismatch,
                     report.env_mismatch,
                     report.policy_mismatch,
@@ -461,39 +590,59 @@ mod tests {
     /// `Au.Leaf` and `Au.Top` (importing `Au.Leaf`) built with the v4.36.0 toolchain, or `None`
     /// when `lake` is unavailable. A failing build of the fixture is a test failure.
     fn build_project(dir: &Path, leaf_body: &str) -> Option<(PathBuf, ProjectConfig)> {
+        let top = "import Au.Leaf\ndef topVal : Nat := leafVal + 1\n";
+        build_lib(dir, "Au", &[("Leaf", leaf_body), ("Top", top)])
+    }
+
+    /// Library `lib` with modules `lib.<name>` of the given sources, built like `build_project`.
+    fn build_lib(dir: &Path, lib: &str, mods: &[(&str, &str)]) -> Option<(PathBuf, ProjectConfig)> {
         let proj = dir.join("proj");
-        fs::create_dir_all(proj.join("Au")).unwrap();
+        fs::create_dir_all(proj.join(lib)).unwrap();
         fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        let roots: Vec<String> = mods.iter().map(|(m, _)| format!("\"{lib}.{m}\"")).collect();
         fs::write(
             proj.join("lakefile.toml"),
-            "name = \"au\"\ndefaultTargets = [\"Au\"]\n[[lean_lib]]\nname = \"Au\"\nroots = [\"Au.Leaf\", \"Au.Top\"]\n",
+            format!(
+                "name = \"{}\"\ndefaultTargets = [\"{lib}\"]\n[[lean_lib]]\nname = \"{lib}\"\nroots = [{}]\n",
+                lib.to_lowercase(),
+                roots.join(", ")
+            ),
         )
         .unwrap();
-        fs::write(proj.join("Au/Leaf.lean"), leaf_body).unwrap();
-        fs::write(proj.join("Au/Top.lean"), "import Au.Leaf\ndef topVal : Nat := leafVal + 1\n").unwrap();
+        for (m, body) in mods {
+            fs::write(proj.join(format!("{lib}/{m}.lean")), body).unwrap();
+        }
         let lake = |args: &[&str]| {
             Command::new("lake").args(args).env("LEAN_NUM_THREADS", "2").current_dir(&proj).output()
         };
         if !lake(&["--version"]).is_ok_and(|o| o.status.success()) {
             return None;
         }
-        let out = lake(&["build", "Au"]).unwrap();
-        assert!(out.status.success(), "lake build Au failed: {}", String::from_utf8_lossy(&out.stdout));
+        let out = lake(&["build", lib]).unwrap();
+        assert!(out.status.success(), "lake build {lib} failed: {}", String::from_utf8_lossy(&out.stdout));
         Some((proj.clone(), resolve_project_config(&proj).unwrap()))
     }
 
     fn olean(proj: &Path, m: &str) -> PathBuf {
-        proj.join(format!(".lake/build/lib/lean/Au/{m}.olean"))
+        olean_in(proj, "Au", m)
+    }
+
+    fn olean_in(proj: &Path, lib: &str, m: &str) -> PathBuf {
+        proj.join(format!(".lake/build/lib/lean/{lib}/{m}.olean"))
     }
 
     /// Records replay and audit rows exactly like `snapshot_authority_recorder` (digest + env
     /// digest of the on-disk `.olean`), standing in for an actual kernel replay of the fixture.
     fn seed_rows(store: &TurboStore, cfg: &ProjectConfig, proj: &Path) -> Result<()> {
+        seed_lib_rows(store, cfg, proj, "Au", &["Leaf", "Top"])
+    }
+
+    fn seed_lib_rows(store: &TurboStore, cfg: &ProjectConfig, proj: &Path, lib: &str, mods: &[&str]) -> Result<()> {
         let (lp, _) = try_build_lean_search_path(cfg, false)?;
         let mut batch = ReplayLookupBatchCache::new(store, cfg, &lp);
         let roots = project_disallowed_replay_store_roots(cfg);
-        for m in ["Leaf", "Top"] {
-            let (p, name) = (olean(proj, m), format!("Au.{m}"));
+        for m in mods {
+            let (p, name) = (olean_in(proj, lib, m), format!("{lib}.{m}"));
             let dig = compute_replayed_olean_ilean_digest(&p)?;
             let env = batch.compute_env_digest_with_binds_policy(cfg, &p, batch.is_root_module_olean(&p))?;
             let (v, tc) = (crate::zygote::ZYGOTE_REPLAY_VERSION, &cfg.lean_githash);
@@ -506,12 +655,24 @@ mod tests {
 
     /// (replay hit, audit hit) of `Au.<m>` in `store`.
     fn hits(store: &TurboStore, cfg: &ProjectConfig, proj: &Path, m: &str) -> (bool, bool) {
+        hits_as(store, cfg, &olean(proj, m), &format!("Au.{m}"))
+    }
+
+    /// (replay hit, audit hit) of the `.olean` at `p` looked up as module `name`.
+    fn hits_as(store: &TurboStore, cfg: &ProjectConfig, p: &Path, name: &str) -> (bool, bool) {
         let (lp, _) = try_build_lean_search_path(cfg, false).unwrap();
-        let p = olean(proj, m);
         let mut batch = ReplayLookupBatchCache::new(store, cfg, &lp);
-        let replayed = batch.is_replayed_in_store(store, cfg, &lp, &p);
-        let audited = batch.is_audited_in_store(store, cfg, &lp, &format!("Au.{m}"), &p);
+        let replayed = batch.is_replayed_in_store(store, cfg, &lp, name, p);
+        let audited = batch.is_audited_in_store(store, cfg, &lp, name, p);
         (replayed, audited)
+    }
+
+    /// (replay rows, audit rows) stored, whatever their MACs.
+    fn row_counts(store: &TurboStore) -> (i64, i64) {
+        let count = |t: &str| {
+            store.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap()
+        };
+        (count("kernel_replayed_oleans_auth"), count("kernel_audited_oleans_auth"))
     }
 
     struct Fixture {
@@ -711,6 +872,390 @@ mod tests {
         let report = import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pubkey(SK_A))?;
         assert_eq!((report.verified_inserted, report.audit_verified_inserted), (2, 2), "{report:?}");
         assert_eq!(hits(&dst, &fx.cfg, &fx.proj, "Top"), (true, true));
+        Ok(())
+    }
+
+    /// A signed bundle over `entries` with this host's header (no store rows needed).
+    fn bundle_of(cfg: &ProjectConfig, entries: Vec<AuthorityEntry>) -> AuthorityBundle {
+        let header = AuthorityHeader {
+            format: AUTHORITY_BUNDLE_FORMAT.to_string(),
+            toolchain_hash: cfg.lean_githash.clone(),
+            replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
+            exporter_build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            exporter_bin_digest: String::new(),
+            created: 1,
+        };
+        sign_bundle(header, entries, SK_A).unwrap()
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_authority_{tag}_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// H-C3a-01: imported authority is bound to the entry's module name.
+    #[test]
+    fn authority_import_for_one_name_never_grants_another() -> Result<()> {
+        let Some(fx) = fixture("names") else { return Ok(()) };
+        let mut dst = TurboStore::open(Some(&fx.dir.join("store_dst")))?;
+        import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pubkey(SK_A))?;
+        let leaf = olean(&fx.proj, "Leaf");
+        assert_eq!(hits_as(&dst, &fx.cfg, &leaf, "Au.Leaf"), (true, true));
+        // The same bytes and closure looked up under any other name have no authority.
+        assert_eq!(hits_as(&dst, &fx.cfg, &leaf, "Au.Top"), (false, false));
+        assert_eq!(hits_as(&dst, &fx.cfg, &leaf, "Au.Other"), (false, false));
+        let key = dst.load_verified_replay_hmac_key(&[]).unwrap();
+        let e = fx.bundle.entries.iter().find(|e| e.module_name == "Au.Leaf").unwrap();
+        let (v, tc) = (crate::zygote::ZYGOTE_REPLAY_VERSION, &fx.cfg.lean_githash);
+        assert!(dst.has_kernel_replayed_olean_with_key(&key, "Au.Leaf", &e.artifact_digest, &e.environment_digest, v, tc));
+        assert!(!dst.has_kernel_replayed_olean_with_key(&key, "Au.Other", &e.artifact_digest, &e.environment_digest, v, tc));
+        // A bundle entry renamed to another module is a signature failure, and re-signed it
+        // does not match that module's local bytes.
+        let mut renamed = fx.bundle.clone();
+        renamed.entries.iter_mut().filter(|e| e.module_name == "Au.Leaf").for_each(|e| e.module_name = "Au.Top".into());
+        renamed.entries.sort();
+        renamed.entries.dedup();
+        let mut dst2 = TurboStore::open(Some(&fx.dir.join("store_dst2")))?;
+        assert!(import_bundle(&mut dst2, &fx.cfg, &renamed, &pubkey(SK_A)).is_err());
+        let resigned = bundle_of(&fx.cfg, renamed.entries.clone());
+        let report = import_bundle(&mut dst2, &fx.cfg, &resigned, &pubkey(SK_A))?;
+        assert_eq!(report.digest_mismatch, 2, "{report:?}");
+        assert_eq!(hits(&dst2, &fx.cfg, &fx.proj, "Leaf"), (false, false));
+        // Store rows renamed in place no longer export or grant anything.
+        let src = TurboStore::open(Some(&fx.dir.join("store_src")))?;
+        for t in ["kernel_replayed_oleans_auth", "kernel_audited_oleans_auth"] {
+            src.conn.execute(&format!("UPDATE {t} SET module_name = 'Au.Renamed' WHERE module_name = 'Au.Leaf'"), [])?;
+        }
+        let exported = export_bundle(&src, &fx.cfg, "all", SK_A)?;
+        assert!(exported.entries.iter().all(|e| e.module_name == "Au.Top"), "{:?}", exported.entries);
+        Ok(())
+    }
+
+    /// `Ch.Top -> Ch.Mid -> Ch.Leaf`, with rows for all three exported as a bundle, and the
+    /// `Ch.Leaf` `.olean` of a different body.
+    fn chain_fixture(tag: &str) -> Option<(Fixture, Vec<u8>)> {
+        let env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp_dir(tag);
+        let mods = |leaf: &'static str| {
+            [("Leaf", leaf), ("Mid", "import Ch.Leaf\ndef midVal : Nat := leafVal + 1\n"), ("Top", "import Ch.Mid\ndef topVal : Nat := midVal + 1\n")]
+        };
+        let Some((proj, cfg)) = build_lib(&dir, "Ch", &mods("def leafVal : Nat := 1\n")) else {
+            eprintln!("skipped: `lake` (Lean v4.36.0 toolchain) unavailable for the authority fixture");
+            let _ = fs::remove_dir_all(&dir);
+            return None;
+        };
+        let (other, _) = build_lib(&dir.join("other"), "Ch", &mods("def leafVal : Nat := 2\n")).unwrap();
+        let other_leaf = fs::read(olean_in(&other, "Ch", "Leaf")).unwrap();
+        let src = TurboStore::open(Some(&dir.join("store_src"))).unwrap();
+        seed_lib_rows(&src, &cfg, &proj, "Ch", &["Leaf", "Mid", "Top"]).unwrap();
+        let bundle = export_bundle(&src, &cfg, "all", SK_A).unwrap();
+        assert_eq!(bundle.entries.len(), 6);
+        Some((Fixture { dir, proj, cfg, bundle, _env: env }, other_leaf))
+    }
+
+    /// H-C3a-02: one bound closure per import. A three-level dependency that changes or
+    /// disappears during the import never yields a row for the changed closure.
+    #[test]
+    fn authority_import_binds_one_closure_across_three_level_mutation() -> Result<()> {
+        use crate::zygote::digest_test_hooks;
+        let Some((fx, other_leaf)) = chain_fixture("chain") else { return Ok(()) };
+        let leaf = olean_in(&fx.proj, "Ch", "Leaf");
+        let (orig_leaf, orig_ilean) = (fs::read(&leaf)?, fs::read(leaf.with_extension("ilean"))?);
+        let restore = || {
+            fs::write(&leaf, &orig_leaf).unwrap();
+            fs::write(leaf.with_extension("ilean"), &orig_ilean).unwrap();
+        };
+        let pk = pubkey(SK_A);
+        // Changed after the live pre-check, before the snapshot: the snapshot sees the new Leaf,
+        // so Leaf's digest and Mid's and Top's environments no longer match.
+        let mut dst = TurboStore::open(Some(&fx.dir.join("store_bind")))?;
+        let (l, bytes) = (leaf.clone(), other_leaf.clone());
+        digest_test_hooks::set("authority_import_bind", move || fs::write(&l, &bytes).unwrap());
+        let res = import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk);
+        digest_test_hooks::clear();
+        let report = res?;
+        assert_eq!(
+            report,
+            ImportReport { entries: 6, digest_mismatch: 2, env_mismatch: 4, ..Default::default() }
+        );
+        assert_eq!(row_counts(&dst), (0, 0));
+        restore();
+        // Changed after the rows were computed, before publication: in-place rewrite, removal,
+        // and a companion-only change all fail the import with nothing installed.
+        type Mutation = Box<dyn Fn(&Path)>;
+        let mutations: Vec<(&str, Mutation)> = vec![
+            ("rewrite", Box::new(move |p: &Path| fs::write(p, &other_leaf).unwrap())),
+            ("remove", Box::new(|p: &Path| fs::remove_file(p).unwrap())),
+            ("companion", Box::new(|p: &Path| {
+                let ilean = p.with_extension("ilean");
+                let mut b = fs::read(&ilean).unwrap();
+                b.push(b'\n');
+                fs::write(ilean, b).unwrap();
+            })),
+        ];
+        for (tag, mutate) in mutations {
+            let mut dst = TurboStore::open(Some(&fx.dir.join(format!("store_{tag}"))))?;
+            let l = leaf.clone();
+            let mutate = std::rc::Rc::new(mutate);
+            let m = mutate.clone();
+            digest_test_hooks::set("authority_import_publish", move || m(&l));
+            let res = import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk);
+            digest_test_hooks::clear();
+            let err = res.expect_err(tag);
+            assert!(format!("{err:#}").contains("changed"), "{tag}: {err:#}");
+            assert_eq!(row_counts(&dst), (0, 0), "{tag}");
+            restore();
+        }
+        // The unchanged closure imports in full.
+        let mut dst = TurboStore::open(Some(&fx.dir.join("store_ok")))?;
+        let report = import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk)?;
+        assert_eq!((report.verified_inserted, report.audit_verified_inserted), (3, 3), "{report:?}");
+        assert_eq!(hits_as(&dst, &fx.cfg, &olean_in(&fx.proj, "Ch", "Top"), "Ch.Top"), (true, true));
+        Ok(())
+    }
+
+    /// H-C3a-03: cyclic import graphs (made by swapping built `.olean`s) have no closure, from
+    /// any entry and in any order, and get no rows; a valid diamond does.
+    #[test]
+    fn authority_cyclic_closures_get_no_rows_and_diamond_does() -> Result<()> {
+        let env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp_dir("cycles");
+        let mods = [
+            ("P", "def p : Nat := 1\n"),
+            ("Q", "def q : Nat := 2\n"),
+            ("R", "def r : Nat := 3\n"),
+            ("S", "def s : Nat := 4\n"),
+            ("ImpP", "import Cy.P\ndef ip : Nat := p\n"),
+            ("ImpQ", "import Cy.Q\ndef iq : Nat := q\n"),
+            ("ImpR", "import Cy.R\ndef ir : Nat := r\n"),
+            ("ImpQS", "import Cy.Q\nimport Cy.S\ndef iqs : Nat := q + s\n"),
+            ("Left", "import Cy.S\ndef left : Nat := s\n"),
+            ("Right", "import Cy.S\ndef right : Nat := s + 1\n"),
+            ("Top", "import Cy.Left\nimport Cy.Right\ndef top : Nat := left + right\n"),
+        ];
+        let Some((proj, cfg)) = build_lib(&dir, "Cy", &mods) else {
+            eprintln!("skipped: `lake` (Lean v4.36.0 toolchain) unavailable for the authority fixture");
+            return Ok(());
+        };
+        let _fx = Fixture { dir: dir.clone(), proj: proj.clone(), cfg: cfg.clone(), bundle: bundle_of(&cfg, vec![]), _env: env };
+        let path = |m: &str| olean_in(&proj, "Cy", m);
+        let (lp, _) = try_build_lean_search_path(&cfg, false)?;
+        let scenarios: [(&str, &[(&str, &str)], &[&str]); 4] = [
+            ("self", &[("Q", "ImpQ")], &["Q", "ImpQ"]),
+            ("two", &[("P", "ImpQ"), ("Q", "ImpP")], &["P", "Q", "ImpP", "ImpQ"]),
+            ("three", &[("P", "ImpQ"), ("Q", "ImpR"), ("R", "ImpP")], &["P", "Q", "R"]),
+            ("extra", &[("P", "ImpQS"), ("Q", "ImpP")], &["P", "Q"]),
+        ];
+        for (tag, swaps, members) in scenarios {
+            let saved: Vec<(PathBuf, Vec<u8>)> =
+                swaps.iter().map(|(t, _)| (path(t), fs::read(path(t)).unwrap())).collect();
+            let sources: Vec<Vec<u8>> = swaps.iter().map(|(_, src)| fs::read(path(src)).unwrap()).collect();
+            for ((t, _), bytes) in swaps.iter().zip(&sources) {
+                fs::write(path(t), bytes)?;
+            }
+            let store = TurboStore::open(Some(&dir.join(format!("store_{tag}"))))?;
+            let forward: Vec<&str> = members.to_vec();
+            let backward: Vec<&str> = members.iter().rev().copied().collect();
+            for order in [forward, backward] {
+                let mut shared = ReplayLookupBatchCache::new(&store, &cfg, &lp);
+                for m in &order {
+                    let err = shared.compute_env_digest_with_binds_policy(&cfg, &path(m), false);
+                    assert!(err.is_err(), "{tag}: Cy.{m} (shared batch, order {order:?})");
+                    let mut fresh = ReplayLookupBatchCache::new(&store, &cfg, &lp);
+                    assert!(fresh.compute_env_digest_with_binds_policy(&cfg, &path(m), true).is_err(), "{tag}: Cy.{m}");
+                }
+            }
+            let entries = members
+                .iter()
+                .map(|m| AuthorityEntry {
+                    module_name: format!("Cy.{m}"),
+                    artifact_digest: compute_replayed_olean_ilean_digest(&path(m)).unwrap(),
+                    environment_digest: "ab".repeat(32),
+                    policy_digest: None,
+                })
+                .collect();
+            let mut dst = TurboStore::open(Some(&dir.join(format!("dst_{tag}"))))?;
+            let report = import_bundle(&mut dst, &cfg, &bundle_of(&cfg, entries), &pubkey(SK_A))?;
+            assert_eq!(report.unresolved, members.len(), "{tag}: {report:?}");
+            assert_eq!(row_counts(&dst), (0, 0), "{tag}");
+            for (p, bytes) in saved {
+                fs::write(p, bytes)?;
+            }
+        }
+        // The diamond `Top -> {Left, Right} -> S` shares `S` without being a cycle.
+        let src = TurboStore::open(Some(&dir.join("store_diamond")))?;
+        seed_lib_rows(&src, &cfg, &proj, "Cy", &["S", "Left", "Right", "Top"])?;
+        let bundle = export_bundle(&src, &cfg, "Cy.S,Cy.Left,Cy.Right,Cy.Top", SK_A)?;
+        let mut dst = TurboStore::open(Some(&dir.join("dst_diamond")))?;
+        let report = import_bundle(&mut dst, &cfg, &bundle, &pubkey(SK_A))?;
+        assert_eq!((report.verified_inserted, report.audit_verified_inserted), (4, 4), "{report:?}");
+        assert_eq!(hits_as(&dst, &cfg, &path("Top"), "Cy.Top"), (true, true));
+        Ok(())
+    }
+
+    /// H-C3a-04: the bundle is a bounded, regular, stable file, and format limits hold before
+    /// the signature is checked.
+    #[test]
+    fn authority_bundle_input_is_bounded_regular_and_stable() -> Result<()> {
+        use crate::zygote::digest_test_hooks;
+        let dir = tmp_dir("input");
+        let header = AuthorityHeader {
+            format: AUTHORITY_BUNDLE_FORMAT.into(),
+            toolchain_hash: "ab".repeat(20),
+            replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
+            exporter_build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.into(),
+            exporter_bin_digest: String::new(),
+            created: 1,
+        };
+        let entry = |m: String| AuthorityEntry {
+            module_name: m,
+            artifact_digest: "11".repeat(32),
+            environment_digest: "22".repeat(32),
+            policy_digest: None,
+        };
+        let good = sign_bundle(header.clone(), vec![entry("A.B".into())], SK_A)?;
+        let file = dir.join("good.json");
+        fs::write(&file, serde_json::to_vec(&good)?)?;
+        assert_eq!(read_bundle_file(&file)?.entries, good.entries);
+        let err = |p: &Path| format!("{:#}", read_bundle_file(p).expect_err("must refuse"));
+        // Size: one byte over the limit is refused before reading; exactly the limit is read
+        // (and then fails to parse).
+        let big = dir.join("big.json");
+        let f = fs::File::create(&big)?;
+        f.set_len(MAX_BUNDLE_BYTES + 1)?;
+        assert!(err(&big).contains("above the limit"), "{}", err(&big));
+        f.set_len(MAX_BUNDLE_BYTES)?;
+        assert!(err(&big).contains("Malformed"), "{}", err(&big));
+        fs::remove_file(&big)?;
+        // Non-regular inputs: directory, FIFO, symlink to a valid bundle.
+        let fifo = dir.join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())?;
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&file, &link)?;
+        for p in [dir.clone(), fifo, link] {
+            assert!(err(&p).contains("not a readable regular file"), "{}: {}", p.display(), err(&p));
+        }
+        // Input that grows while it is read.
+        let f2 = file.clone();
+        digest_test_hooks::set("authority_bundle_read", move || {
+            use std::io::Write;
+            fs::OpenOptions::new().append(true).open(&f2).unwrap().write_all(b" ").unwrap();
+        });
+        let changed = err(&file);
+        digest_test_hooks::clear();
+        assert!(changed.contains("changed while it was read"), "{changed}");
+        // Format limits: entry count, module name and header field length.
+        let many = AuthorityBundle {
+            entries: (0..=MAX_BUNDLE_ENTRIES).map(|i| entry(format!("M{i}"))).collect(),
+            ..good.clone()
+        };
+        let long_name = sign_bundle(header.clone(), vec![entry("M".repeat(MAX_BUNDLE_FIELD_BYTES + 1))], SK_A)?;
+        let mut long_header = good.clone();
+        long_header.header.exporter_bin_digest = "0".repeat(MAX_BUNDLE_FIELD_BYTES + 1);
+        for (tag, b) in [("entries", &many), ("name", &long_name), ("header", &long_header)] {
+            let e = format!("{:#}", verify_bundle(b, &pubkey(SK_A)).expect_err(tag));
+            assert!(e.contains("above"), "{tag}: {e}");
+        }
+        let long_file = dir.join("long.json");
+        fs::write(&long_file, serde_json::to_vec(&long_name)?)?;
+        assert!(err(&long_file).contains("above"), "{}", err(&long_file));
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// H-C3a-05: export stages through an exclusively created temp file in the target directory.
+    #[test]
+    fn authority_export_staging_is_exclusive_and_atomic() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir("export");
+        let out = dir.join("bundle.json");
+        // Deterministic staging names: `.bundle.json.<pid>.<attempt>.0.tmp`.
+        crate::db::STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = Some(0));
+        let staged = |attempt: u32| dir.join(format!(".bundle.json.{}.{attempt}.0.tmp", std::process::id()));
+        fs::write(staged(0), b"keep")?;
+        let victim = dir.join("victim");
+        fs::write(&victim, b"victim")?;
+        std::os::unix::fs::symlink(&victim, staged(1))?;
+        let res = write_atomic(&out, b"one");
+        crate::db::STAGING_NANOS_HOOK.with(|h| *h.borrow_mut() = None);
+        res?;
+        assert_eq!(fs::read(&out)?, b"one");
+        assert_eq!(fs::metadata(&out)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(staged(0))?, b"keep", "pre-existing staging file untouched");
+        assert!(fs::symlink_metadata(staged(1))?.file_type().is_symlink());
+        assert_eq!(fs::read(&victim)?, b"victim", "symlinked staging name never written through");
+        assert!(!staged(2).exists());
+        // Concurrent exports never share a staging file: the result is one complete payload.
+        let payloads: Vec<Vec<u8>> = (0..8u8).map(|i| vec![b'a' + i; 256 * 1024]).collect();
+        std::thread::scope(|s| {
+            for p in &payloads {
+                let out = &out;
+                s.spawn(move || write_atomic(out, p).unwrap());
+            }
+        });
+        assert!(payloads.contains(&fs::read(&out)?));
+        let leftovers = |prefix: &str| {
+            fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+                .count()
+        };
+        assert_eq!(leftovers(".bundle.json."), 2, "only the two pre-existing staging entries remain");
+        // A failed publication (destination is a directory) cleans up and changes nothing.
+        let sub = dir.join("sub");
+        fs::create_dir(&sub)?;
+        fs::write(sub.join("inner"), b"inner")?;
+        assert!(write_atomic(&sub, b"two").is_err());
+        assert_eq!(fs::read(sub.join("inner"))?, b"inner");
+        assert_eq!(leftovers(".sub."), 0);
+        // An unwritable directory preserves the existing bundle.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))?;
+            let res = write_atomic(&out, b"three");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            assert!(res.is_err());
+            assert!(payloads.contains(&fs::read(&out)?));
+        }
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    /// H-C3a-06: an import publishes every accepted row or none, and reports what it wrote.
+    #[test]
+    fn authority_import_publishes_all_rows_or_none() -> Result<()> {
+        use crate::db::{AuthorityInstallFault, AUTHORITY_INSTALL_FAULT};
+        let Some(fx) = fixture("txn") else { return Ok(()) };
+        let mut dst = TurboStore::open(Some(&fx.dir.join("store_dst")))?;
+        let pk = pubkey(SK_A);
+        let mut with_fault = |f: AuthorityInstallFault| {
+            AUTHORITY_INSTALL_FAULT.with(|c| c.set(Some(f)));
+            let res = import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk);
+            AUTHORITY_INSTALL_FAULT.with(|c| c.set(None));
+            res
+        };
+        // Interrupted mixed replay/audit publication (rows: Leaf replay, Leaf audit, Top replay,
+        // Top audit): nothing stays installed.
+        for after in [1, 3] {
+            assert!(with_fault(AuthorityInstallFault::FailAfter(after)).is_err());
+        }
+        // A declined write is reported as such, not as inserted.
+        let declined = with_fault(AuthorityInstallFault::Decline)?;
+        assert_eq!(declined, ImportReport { entries: 4, declined: 4, ..Default::default() });
+        assert_eq!(row_counts(&dst), (0, 0));
+        assert_eq!(hits(&dst, &fx.cfg, &fx.proj, "Leaf"), (false, false));
+        // Success, and an identical re-import, report the rows actually written.
+        let full = ImportReport { entries: 4, verified_inserted: 2, audit_verified_inserted: 2, ..Default::default() };
+        assert_eq!(import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk)?, full);
+        assert_eq!(import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk)?, full);
+        assert_eq!(row_counts(&dst), (2, 2));
         Ok(())
     }
 }
