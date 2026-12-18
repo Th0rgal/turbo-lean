@@ -444,7 +444,8 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
 /// plain names, walked from the source directory (itself free of symlinks inside the package) one
 /// component at a time: never a symlink, never under `.lake`, staying inside the package, ending at a
 /// regular file whose canonical path is itself. Its bytes must equal the blob of that path in the
-/// manifest-pinned revision (`git cat-file blob <rev>:<path>`: exact path, byte-for-byte); the module
+/// manifest-pinned revision (`git cat-file blob <rev>:<path>` through `git_readonly_checkout`: exact path,
+/// byte-for-byte); the module
 /// source must not itself contain those bytes; the `.olean` (a regular file) must hold them as a
 /// persistent Lean string object ([`olean_embeds_lean_string`]); and the file must be no newer than
 /// the `.olean`. `false` (fail closed) otherwise, including when Mechanism A/B is disabled.
@@ -499,8 +500,10 @@ pub(crate) fn pinned_includes_embedded_in_lake_olean(
     if literals.iter().any(|l| l.as_bytes().windows(content.len().max(1)).any(|w| w == content.as_slice())) { return false; }
     if !olean_embeds_lean_string(&olean_bytes, &content) { return false; }
     // Byte-for-byte the blob of that exact path at the pinned revision (no pathspec interpretation).
+    // H-B13: through `git_readonly_checkout`, so Git 2.39..2.45 reads Lake's `--filter` clones via a
+    // shadow repository that can never lazily fetch (a missing blob is a hard error: fail closed).
     let Some(rel_str) = rel_to_pkg.to_str().map(|s| s.replace('\\', "/")) else { return false };
-    let Ok(mut git) = crate::trusted_tools::git(canon_pkg_root) else { return false };
+    let Ok(mut git) = crate::trusted_tools::git_readonly_checkout(canon_pkg_root) else { return false };
     git.arg("-C").arg(canon_pkg_root).args(["cat-file", "blob"]).arg(format!("{rev}:{rel_str}"));
     git.output().is_ok_and(|o| o.status.success() && o.stdout == content)
 }

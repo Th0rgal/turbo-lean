@@ -23139,7 +23139,7 @@ lean_lib «Analysis» where
         let res = (|| -> Result<()> {
             assert!(check(&verso)?, "verso 6674cf83 keeps the default output directories");
             assert!(dag::resolve_package_config_file(&dir, false, None).is_err(), "the full static reader still refuses verso");
-            assert!(dag::left_out_package_output_dirs(&dir, None).is_some_and(|d| d[0] == dir.join(".lake/build") && d.len() == 5));
+            assert!(dag::left_out_package_output_dirs(&dir, None, "app", true).is_some_and(|d| d[0] == dir.join(".lake/build") && d.len() == 5));
             let in_pkg = |field: &str| verso.replacen("package verso where\n", &format!("package verso where\n  {field}\n"), 1);
             for (case, src) in [
                 ("escaping buildDir", in_pkg("buildDir := \"../..\"")),
@@ -23178,6 +23178,86 @@ lean_lib «Analysis» where
             // column-0 separator.
             assert!(check(&format!("{verso}\ndef e : IO Unit := do\n  let x ← pure 1; pure ()\n"))?);
             assert!(check(&format!("{verso}\ndef b : List Nat := [1, 2]\n/-- a; b -/\ndef c := \"x; y\"\n"))?);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// H-B12 (teorth/analysis 5/5): a left-out dependency `lakefile.lean` the static reader cannot judge
+    /// (subverso `f9c40d40`: nine load-time `#eval` blocks, `meta if`) is placed only at exactly its
+    /// reviewed bytes, under its manifest package name, never in untrusted mode; doc-gen4 `b3ed25bf`'s
+    /// guillemet `package «doc-gen4»` reads like any bare package. End to end, analysis' four left-out
+    /// packages place, and a one-byte change to the audited file refuses ownership again.
+    #[test]
+    fn audited_left_out_lakefile_places_only_the_reviewed_bytes_hb12() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let subverso = fs::read_to_string(fixtures.join("subverso-f9c40d40-lakefile.lean"))?;
+        let docgen = fs::read_to_string(fixtures.join("doc-gen4-b3ed25bf-lakefile.lean"))?;
+        let dir = make_temp_test_dir("hb12_audited_lakefile");
+        let res = (|| -> Result<()> {
+            let at = |name: &str, src: &str, pkg: &str, audits: bool| -> Result<Option<Vec<PathBuf>>> {
+                let d = dir.join("probe").join(name);
+                fs::create_dir_all(&d)?;
+                fs::write(d.join("lakefile.lean"), src)?;
+                Ok(dag::left_out_package_output_dirs(&d, None, pkg, audits))
+            };
+            assert!(!dag::lakefile_lean_keeps_default_output_dirs(&fixtures.join("subverso-f9c40d40-lakefile.lean")), "the static reader refuses subverso's `#eval`s");
+            let placed = at("sv", &subverso, "subverso", true)?.context("the reviewed subverso lakefile is placed")?;
+            let build = dir.join("probe/sv/.lake/build");
+            assert_eq!(placed, vec![build.clone(), build.join("lib/lean"), build.join("lib"), build.join("bin"), build.join("ir")]);
+            assert!(at("sv", &subverso, "«subverso»", true)?.is_some(), "manifest names may carry guillemets");
+            assert!(at("sv", &subverso, "verso", true)?.is_none(), "the entry is per package");
+            assert!(at("sv", &subverso, "subverso", false)?.is_none(), "never in untrusted mode");
+            for (case, src) in [
+                ("trailing byte", format!("{subverso}\n")),
+                ("moved buildDir", subverso.replacen("    precompileModules := false -- supportsPrecompile Lean.versionString\n    leanOptions", "    precompileModules := false -- supportsPrecompile Lean.versionString\n    buildDir := \"../..\"\n    leanOptions", 1)),
+                ("one more #eval", subverso.replacen("end Compat", "#eval show CommandElabM Unit from do pure ()\nend Compat", 1)),
+            ] {
+                assert_ne!(src, subverso, "{case}: the mutation applies");
+                assert!(at("sv", &src, "subverso", true)?.is_none(), "{case} must fail closed");
+            }
+            // doc-gen4: the guillemet package name is one name; anything after it but `where` refuses.
+            assert!(dag::lakefile_lean_keeps_default_output_dirs(&fixtures.join("doc-gen4-b3ed25bf-lakefile.lean")), "doc-gen4 keeps the defaults");
+            for (case, decl) in [
+                ("braced", "package «doc-gen4» := {}"), ("parenthesized", "package «doc-gen4» (cfg)"),
+                ("trailing word", "package «doc-gen4» foo"), ("glued word", "package «doc-gen4»where"),
+                ("empty name", "package «»"), ("unterminated", "package «doc-gen4"), ("two names", "package «a» «b»"),
+                ("where on the next line", "package «doc-gen4»\n  where\n  buildDir := \"../../escape\""),
+                ("where with buildDir", "package «doc-gen4» where\n  buildDir := \"../../escape\""),
+                ("no space", "package«doc-gen4»"),
+            ] {
+                let src = docgen.replacen("package «doc-gen4»\n", &format!("{decl}\n"), 1);
+                assert_ne!(src, docgen, "{case}: the mutation applies");
+                assert!(at("dg", &src, "doc-gen4", true)?.is_none(), "{case} must fail closed");
+            }
+            assert!(at("dg", &docgen.replacen("package «doc-gen4»\n", "package «doc-gen4» where\n  precompileModules := false\n", 1), "doc-gen4", true)?.is_some());
+            // End to end, analysis' shape: four unimported, refused lakefiles.
+            let ws = dir.join("ws");
+            let entry = |n: &str| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.lean"}}"#);
+            for (n, src) in [("subverso", subverso.as_str()), ("doc-gen4", docgen.as_str())] {
+                fs::create_dir_all(ws.join(".lake/packages").join(n))?;
+                fs::write(ws.join(".lake/packages").join(n).join("lakefile.lean"), src)?;
+            }
+            fs::write(ws.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(ws.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(ws.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{}, {}]}}"#, entry("doc-gen4"), entry("subverso")))?;
+            fs::write(ws.join("App.lean"), "def a := 1\n")?;
+            crate::lake_build::validate_check_layout(&ws)?;
+            // Untrusted mode never leaves a refused config out (so the audit table, also gated off there,
+            // is never consulted).
+            let err = format!("{:#}", resolve_output_config(&ws, true, &[]).expect_err("untrusted resolution refuses"));
+            assert!(err.contains("fail-closed static Lake config gate"), "{err}");
+            let trusted = resolve_output_config(&ws, false, &[])?;
+            crate::lake_build::validate_output_layout(&trusted, &[])?;
+            fs::write(ws.join(".lake/packages/subverso/lakefile.lean"), format!("{subverso} "))?;
+            let err = format!("{:#}", crate::lake_build::validate_check_layout(&ws).expect_err("one changed byte"));
+            assert!(err.contains("ownership"), "{err}");
+            // The table is part of every persistent record's policy identity.
+            static OTHER: [dag::AuditedLeftOutLakefile; 0] = [];
+            let before = crate::splitter::current_policy_identity();
+            let after = dag::with_audited_left_out_lakefiles(&OTHER, crate::splitter::current_policy_identity);
+            assert_ne!(before, after);
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);
@@ -23334,6 +23414,146 @@ lean_lib «Analysis» where
         res
     }
 
+    /// H-B13 part 1: Mechanism A on a Lake partial clone (`--filter=blob:none`, `promisor = true`) with
+    /// a real Git 2.39..2.45 (Ubuntu 24.04's 2.43) reads the pinned blob through the no-lazy-fetch
+    /// shadow repository and admits the clean pinned module; an asset hidden from `status`
+    /// (`assume-unchanged`) whose bytes differ from the pinned blob still fails closed, as does any
+    /// visible edit. Needs `/usr/bin/git` in 2.39..2.45 and a trusted Git >= 2.46.
+    #[test]
+    fn pinned_include_str_reuse_reads_partial_clone_with_old_git_hb13() -> Result<()> {
+        let Some(new) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())? else { return Ok(()) };
+        let Some((old, old_v)) = crate::trusted_tools::system_old_git_for_test() else {
+            eprintln!("skipping: no /usr/bin/git in 2.39..2.45");
+            return Ok(());
+        };
+        let dir = make_temp_test_dir("hb13_promisor");
+        let src = dir.join("upstream");
+        let dep = dir.join(".lake/packages/dep");
+        let run = |cwd: &Path, args: &[&str]| -> Result<String> {
+            let out = Command::new(&new).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t")
+                .current_dir(cwd).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let res = (|| -> Result<()> {
+            fs::create_dir_all(src.join("Dep"))?;
+            fs::create_dir_all(src.join("widget"))?;
+            fs::write(src.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+            fs::write(src.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(src.join(".gitignore"), "/.lake/\n")?;
+            fs::write(src.join("widget/a.js"), "export const a = 1; // pinned\n")?;
+            fs::write(src.join("Dep/Asset.lean"), "def js : String := include_str \"..\" / \"widget\" / \"a.js\"\n")?;
+            run(&src, &["init", "-q", "-b", "main"])?;
+            run(&src, &["config", "uploadpack.allowFilter", "true"])?;
+            run(&src, &["add", "-A"])?;
+            run(&src, &["commit", "-q", "-m", "init"])?;
+            let rev = run(&src, &["rev-parse", "HEAD"])?;
+            fs::create_dir_all(dep.parent().context("packages dir")?)?;
+            run(&dir, &["clone", "-q", "--filter=blob:none", "--no-checkout", &format!("file://{}", src.display()), ".lake/packages/dep"])?;
+            run(&dep, &["checkout", "-q", "--detach", &rev])?;
+            let git_config = fs::read_to_string(dep.join(".git/config"))?;
+            assert!(git_config.contains("promisor"), "a real partial clone: {git_config}");
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(dir.join("App.lean"), "import Dep.Asset\n")?;
+            fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "dep", "rev": "{rev}", "url": "https://example.invalid/dep", "inherited": false, "configFile": "lakefile.toml"}}]}}"#))?;
+            let cfg = resolve_project_config(&dir)?;
+            let olean = dep.join(".lake/build/lib/lean/Dep/Asset.olean");
+            fs::create_dir_all(olean.parent().context("olean dir")?)?;
+            let compile = || -> Result<()> {
+                let out = Command::new(&cfg.lean_bin).current_dir(&dep).arg("-o").arg(&olean).arg("Dep/Asset.lean").output()?;
+                anyhow::ensure!(out.status.success(), "lean failed: {}", String::from_utf8_lossy(&out.stderr));
+                Ok(())
+            };
+            compile()?;
+            let verdict = || -> Result<bool> {
+                crate::module_builder::clear_clean_git_pin_memo();
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let src = dep.join("Dep/Asset.lean");
+                let raw = fs::read_to_string(&src)?;
+                let an = load_source_analysis_cached(&src)?;
+                let cached = source_ineligible_for_stamp_reuse_from_analysis(&cfg, &dep, "Dep.Asset", &src, &an);
+                let uncached = source_ineligible_for_stamp_reuse(&cfg, &dep, "Dep.Asset", &src, &raw);
+                anyhow::ensure!(cached == uncached, "cached/raw verdicts diverge: {cached} vs {uncached}");
+                Ok(!cached)
+            };
+            crate::trusted_tools::with_readonly_git(&old, old_v, || -> Result<()> {
+                assert!(verdict()?, "Git {old_v:?} admits the clean pinned partial clone through the shadow repository");
+                // Hidden from `status`: the bytes differ from the pinned blob, the `.olean` embeds them.
+                run(&dep, &["update-index", "--assume-unchanged", "widget/a.js"])?;
+                fs::write(dep.join("widget/a.js"), "export const a = 666; // altered\n")?;
+                let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+                fs::File::options().write(true).open(dep.join("widget/a.js"))?.set_modified(old_time)?;
+                compile()?;
+                assert!(!verdict()?, "an altered asset hidden from status differs from the pinned blob");
+                // A visible edit fails the clean-pin check itself.
+                run(&dep, &["update-index", "--no-assume-unchanged", "widget/a.js"])?;
+                assert!(!verdict()?, "a dirty partial clone is refused");
+                Ok(())
+            })?;
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// H-B13 part 2: the invocation-style roots of riemann-hypothesis' `Mathlib.Tactic.Common` closure
+    /// (`Says`, `Plausible.{Testable,Tactic}`, `LeanSearchClient.{Syntax,LoogleSyntax}`) are admitted
+    /// only at their reviewed digests; every source that uses their syntax (`says` picks the proof term
+    /// by the `CI` variable) or can resolve a listed helper keeps reading host state, while a passive
+    /// importer (`import LeanSearchClient`, prose, same-named words elsewhere) does not.
+    #[test]
+    fn audited_invocation_roots_admit_only_reviewed_bytes_and_keep_users_tainted_hb13() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let mut tactic_src = String::new();
+        for (module, file) in [
+            ("Mathlib.Tactic.Says", "mathlib-b19a33db-Tactic-Says.lean"),
+            ("Plausible.Testable", "plausible-a8bf4891-Testable.lean"),
+            ("Plausible.Tactic", "plausible-a8bf4891-Tactic.lean"),
+            ("LeanSearchClient.Syntax", "leansearchclient-bb1df0f7-Syntax.lean"),
+            ("LeanSearchClient.LoogleSyntax", "leansearchclient-bb1df0f7-LoogleSyntax.lean"),
+        ] {
+            let src = fs::read_to_string(fixtures.join(file))?;
+            assert!(crate::splitter::audited_pinned_module(module, blake3::hash(src.as_bytes()).as_bytes()).is_some(), "{module} at its reviewed digest");
+            assert!(crate::splitter::audited_pinned_module(module, blake3::hash(format!("{src}\n").as_bytes()).as_bytes()).is_none(), "{module}: one more byte");
+            assert!(crate::splitter::audited_pinned_module("Other.Module", blake3::hash(src.as_bytes()).as_bytes()).is_none(), "{module}: per module");
+            if module == "Plausible.Tactic" { tactic_src = src; }
+        }
+        // The pair is needed: `Plausible.Tactic` names `Testable.check` under `open Plausible`.
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state(&tactic_src), "Plausible.Tactic can resolve Testable's helper");
+        for src in [
+            "theorem t (n : Nat) : n + 0 = n := by simp? says simp only [Nat.add_zero]",
+            "example : ∀ n : Nat, n = n := by plausible",
+            "#test ∀ n : Nat, n = n",
+            "open Plausible in\n#eval Testable.check (1 = 1)",
+            "def c := Plausible.Testable.checkIO (1 = 1)",
+            "#leansearch \"successor is monotone.\"",
+            "example := #search \"successor is monotone.\"",
+            "example : True := by\n  #statesearch\n  trivial",
+            "#loogle Nat.succ_le_succ",
+            "example : 3 ≤ 5 := by\n  #loogle Nat.succ_le_succ\n  decide",
+            "open LeanSearchClient in\ndef f := queryLeanSearch \"x\" 1",
+            "def g := LeanSearchClient.leanSearchServer",
+            "open LeanSearchClient in\ndef h (s : SearchServer) := s.query \"x\" 1",
+            "open LeanSearchClient SearchServer in\ndef k := getTermSuggestions",
+            "def l := LeanSearchClient.getLoogleQueryJson \"x\"",
+        ] {
+            assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
+            assert!(crate::splitter::source_may_read_host_state(src), "{src}");
+        }
+        for src in [
+            // `Mathlib.Tactic.Common`'s shape: imports and registrations only.
+            "module\npublic meta import Plausible\npublic import LeanSearchClient\npublic import Mathlib.Tactic.Says\npublic meta section\nregister_hint 1000 trivial\n",
+            "/-- This lemma says that `n = n`. -/\ntheorem t (n : Nat) : n = n := rfl\n",
+            "def plausibleish := 1\ndef check := 2\ntheorem Testable.check_ok : True := trivial\n",
+            "def query := 1\ndef search := 2\n",
+        ] {
+            assert!(!crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
+        }
+        Ok(())
+    }
+
     /// H-B11a' Mechanism B: a reviewed clean pinned module is reused only at exactly its reviewed
     /// source digest, on both the cached and raw paths, never in untrusted mode; sources that use its
     /// invoking syntax or call its host-reading helpers keep reading host state in both detectors.
@@ -23483,7 +23703,7 @@ lean_lib «Analysis» where
     fn diag_refused_in_import_closure_hb11a() -> Result<()> {
         let (Ok(dir), Ok(root)) = (std::env::var("TL_DIAG_CLOSURE"), std::env::var("TL_DIAG_CLOSURE_ROOT")) else { return Ok(()) };
         let cfg = resolve_project_config(Path::new(&dir).canonicalize()?.as_path())?;
-        let (mut seen, mut todo, mut refused) = (std::collections::BTreeSet::new(), vec![root], Vec::new());
+        let (mut seen, mut todo, mut refused) = (std::collections::BTreeSet::new(), root.split(',').map(String::from).collect::<Vec<_>>(), Vec::new());
         while let Some(m) = todo.pop() {
             if !seen.insert(m.clone()) { continue; }
             let Some(spec) = cfg.dep_pkgs.iter().find_map(|p| resolve_module_in_package(p, false, &m)) else { continue };
@@ -23552,6 +23772,11 @@ lean_lib «Analysis» where
             Ok(cfg) => {
                 eprintln!("DIAG deps: {:?}", cfg.dep_pkgs.iter().map(|p| (p.name.clone(), p.output_ownership_known, p.output_dirs_known, p.unsupported.clone().map(|u| u.chars().take(120).collect::<String>()))).collect::<Vec<_>>());
                 eprintln!("DIAG manifest: {:?}", cfg.manifest_packages.iter().map(|m| m.name.clone()).collect::<Vec<_>>());
+                for m in &cfg.manifest_packages {
+                    let d = m.dir.canonicalize().unwrap_or_else(|_| m.dir.clone());
+                    if cfg.dep_pkgs.iter().any(|p| p.pkg_root == d) { continue; }
+                    eprintln!("DIAG left-out {} -> {:?}", m.name, dag::left_out_package_output_dirs(&d, m.config_file.as_deref(), &m.name, true).map(|v| v.len()));
+                }
             }
             Err(e) => eprintln!("DIAG resolve ERR {e:#}"),
         }

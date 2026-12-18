@@ -835,6 +835,93 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             linter module judged on its own). All run only inside `#lint` (`logError`/`logInfoAt`: \
             diagnostics and build success) or the listed helpers, including their deprecated \
             `Batteries.Tactic.Lint` aliases; `#list_linters` only reads the linter extension.",
+    },    // H-B13 part 2 (riemann-hypothesis 6825a872 pins; review notes in EXP-B05.md).
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Says",
+        source_blake3: "111f41061681a8db5ec8442c1c1d744c45236bcf48324ee8cdcbe86bfabc3f6c",
+        invoked_by: &["says"],
+        host_helpers: &[],
+        review: "mathlib b19a33db. Own elaboration: no host read (`register_option says.verify`, \
+            `says.no_verify_in_CI`; `initialize` registers the `says` kind with Batteries' unreachable-tactic \
+            linter, in-memory). Direct read - `IO.getEnv \"CI\"` in the anonymous `elab_rules` of the `says` \
+            tactic only: with `CI` set (or `says.verify`) `X says Y` runs `X` and the goal is closed by `X`'s \
+            proof term, otherwise by `Y`'s, so an importer USING `says` can produce a different `.olean` per \
+            host environment (invoked_by keeps it tainted); output - suggestions and errors. \
+            `evalTacticCapturingTryThis` runs a given tactic and reads no host state; no other public \
+            definition reads host state.",
+    },
+    AuditedPinnedModule {
+        module: "Plausible.Testable",
+        source_blake3: "fb50d6fbf6c8fbd5ef5d032cc072f0e1123ed019c703521eb89b8a2b38142ee4",
+        invoked_by: &["plausible", "#test"],
+        host_helpers: &[("checkIO", "Plausible.Testable"), ("check", "Plausible.Testable")],
+        review: "plausible a8bf4891. Own elaboration: no host read (`declare_config_elab`, the scoped pure \
+            `mk_decorations` tactic, `macro \"#test \"`; the `#eval` examples are comments). Host interaction: \
+            `Testable.checkIO` without `randomSeed` runs `Gen.run`, which draws from the global RNG \
+            `IO.stdGenRef` (seeded from OS entropy at process start); `Testable.check` calls it and only logs \
+            or throws (`CoreM PUnit`): diagnostics and build success. Reached only through `#test` (expands to \
+            `#eval Testable.check`), the `plausible` tactic of `Plausible.Tactic` (admits the goal on success), \
+            or by calling `checkIO`/`check`; `runSuite`/`runProp` are pure `Gen` values that need `Gen.run` \
+            (`Plausible.Gen`, judged on its own).",
+    },
+    AuditedPinnedModule {
+        module: "Plausible.Tactic",
+        source_blake3: "36d44f1ee6e923ed1c96e02112ab8d387a7cf47f27cc35ba13d4ffa1461a7e19",
+        invoked_by: &["plausible", "#test"],
+        host_helpers: &[],
+        review: "plausible a8bf4891. Own elaboration: no host read (`syntax plausibleSyntax`, one anonymous \
+            `elab_rules`; the rest is comments). The `plausible` tactic, at the user's elaboration, evaluates \
+            `Testable.check` (`unsafe evalExpr`; RNG from `IO.stdGenRef`, see `Plausible.Testable`) and then \
+            `admitGoal` (or throws on a counterexample, or admits when no `Testable` instance and \
+            `sorryIfNoTestable`): the proof term is `sorryAx` either way, the host decides diagnostics and \
+            build success. No named public definition.",
+    },
+    AuditedPinnedModule {
+        module: "LeanSearchClient.Syntax",
+        source_blake3: "52ab58cd52ef706d412bd8ca70e1c39a8e30d386aca8b24f9e564d242657f75a",
+        invoked_by: &["#leansearch", "#search", "#statesearch"],
+        host_helpers: &[
+            ("leanSearchCache", "LeanSearchClient"), ("stateSearchCache", "LeanSearchClient"),
+            ("getLeanSearchQueryJson", "LeanSearchClient"), ("getStateSearchQueryJson", "LeanSearchClient"),
+            ("queryLeanSearch", "LeanSearchClient"), ("queryStateSearch", "LeanSearchClient"),
+            ("leanSearchServer", "LeanSearchClient"),
+            ("query", "LeanSearchClient.SearchServer"), ("getCommandSuggestions", "LeanSearchClient.SearchServer"),
+            ("getTermSuggestions", "LeanSearchClient.SearchServer"), ("getTacticSuggestionGroups", "LeanSearchClient.SearchServer"),
+            ("searchCommandSuggestions", "LeanSearchClient.SearchServer"), ("searchTermSuggestions", "LeanSearchClient.SearchServer"),
+            ("searchTacticSuggestions", "LeanSearchClient.SearchServer"),
+            ("leanSearchCommandImpl", "LeanSearchClient"), ("searchCommandImpl", "LeanSearchClient"),
+            ("leanSearchTermImpl", "LeanSearchClient"), ("searchTermImpl", "LeanSearchClient"),
+            ("leanSearchTacticImpl", "LeanSearchClient"), ("stateSearchTacticImpl", "LeanSearchClient"),
+            ("searchTacticImpl", "LeanSearchClient"),
+        ],
+        review: "LeanSearchClient bb1df0f7. Own elaboration: no host read (`initialize` of two in-memory \
+            `IO.Ref` caches; syntax and elaborator declarations). Direct reads - `IO.getEnv \
+            LEANSEARCHCLIENT_LEANSEARCH_API_URL` / `LEANSEARCHCLIENT_LEANSTATESEARCH_API_URL`; external process \
+            and network - `IO.Process.output` of `curl` from `PATH` (`getLeanSearchQueryJson`, \
+            `getStateSearchQueryJson`); process-global cache state. Reached through `#leansearch`, `#search`, \
+            `#statesearch` (command, term, tactic: suggestions, warnings, errors; the term forms always \
+            elaborate to `defaultTerm` - `sorryAx` or `True.intro` - and tactic suggestions are checked \
+            `withoutModifyingState`), or the listed helpers: the query functions, the `SearchServer` methods \
+            and its `query` field (reached by dot notation on `leanSearchServer` or the `Inhabited` instance, \
+            which needs the `SearchServer` type named), and the elaborator implementations. `useragent`, \
+            `defaultTerm`, `checkTactic`, `incompleteSearchQuery` and `SearchResult` read no host state. \
+            Only syntax names and listed helpers count: `import LeanSearchClient` alone names no helper.",
+    },
+    AuditedPinnedModule {
+        module: "LeanSearchClient.LoogleSyntax",
+        source_blake3: "142922731a42fbf809189cc2ebd4a6ea239ce8378bedbcd5b347b0828260dead",
+        invoked_by: &["#loogle"],
+        host_helpers: &[
+            ("loogleCache", "LeanSearchClient"), ("getLoogleQueryJson", "LeanSearchClient"),
+            ("loogleCmdImpl", "LeanSearchClient"), ("loogleTermImpl", "LeanSearchClient"), ("loogleTacticImpl", "LeanSearchClient"),
+        ],
+        review: "LeanSearchClient bb1df0f7. Own elaboration: no host read (`initialize loogleCache`, an \
+            in-memory `IO.Ref`; syntax declarations; a `decide` example). Direct read - `IO.getEnv \
+            LEANSEARCHCLIENT_LOOGLE_API_URL`; external process and network - `IO.Process.output` of `curl` \
+            (`getLoogleQueryJson`); process-global cache. Reached through `#loogle` (command, term, tactic, and \
+            the low-priority no-op variants: suggestions, info, warnings, errors; the term form elaborates to \
+            `defaultTerm`, tactic suggestions are checked `withoutModifyingState`) or the listed helpers; \
+            `loogleUsage`, `justLoogleCmdImpl`, `justLoogleTacticImpl` and the parsers read no host state.",
     },
 ];
 
@@ -909,6 +996,7 @@ fn policy_identity_of(kernel_policy: &str) -> String {
     h.update(&(kernel_policy.len() as u64).to_le_bytes());
     h.update(kernel_policy.as_bytes());
     h.update(audited_pinned_modules_policy().as_bytes());
+    h.update(crate::module_builder::audited_left_out_lakefiles_policy().as_bytes());
     h.finalize().to_hex().to_string()
 }
 

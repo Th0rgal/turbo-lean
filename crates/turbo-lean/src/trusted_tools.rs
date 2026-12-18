@@ -649,6 +649,10 @@ fn merge_monotonic_filter_keys(gitdir: &Path, new_keys: &[String]) -> Vec<String
 /// The trusted Git binary, outside `repo` and allowed to run on it (`lazy_fetch_gate`).
 /// The trusted Git program and its version, before the lazy-fetch gate.
 fn trusted_git_program(repo: &Path) -> Result<(PathBuf, (u32, u32))> {
+    #[cfg(test)]
+    if let Some((program, version)) = READONLY_GIT_OVERRIDE.with(|c| c.borrow().clone()) {
+        return Ok((outside_checkout(&program, repo)?, version));
+    }
     static GIT: OnceLock<std::result::Result<(PathBuf, (u32, u32)), String>> = OnceLock::new();
     let (program, version) = GIT
         .get_or_init(|| {
@@ -865,6 +869,29 @@ pub(crate) fn git_readonly_checkout(repo: &Path) -> Result<GitCommand> {
         return git(repo);
     }
     shadow_checkout_git(&program, repo)
+}
+
+#[cfg(test)]
+thread_local! {
+    static READONLY_GIT_OVERRIDE: std::cell::RefCell<Option<(PathBuf, (u32, u32))>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Test hook: run `f` on this thread with `program` (version `version`) as the trusted Git, e.g. a
+/// real Git 2.43 on a Lake partial clone (H-B13).
+#[cfg(test)]
+pub(crate) fn with_readonly_git<R>(program: &Path, version: (u32, u32), f: impl FnOnce() -> R) -> R {
+    READONLY_GIT_OVERRIDE.with(|c| *c.borrow_mut() = Some((program.to_path_buf(), version)));
+    let r = f();
+    READONLY_GIT_OVERRIDE.with(|c| *c.borrow_mut() = None);
+    r
+}
+
+/// `/usr/bin/git` and its version when it is in 2.39..2.45 (Debian 12, Ubuntu 24.04), for tests.
+#[cfg(test)]
+pub(crate) fn system_old_git_for_test() -> Option<(PathBuf, (u32, u32))> {
+    let old = Path::new("/usr/bin/git");
+    let v = Command::new(old).arg("--version").output().ok().and_then(|o| parse_git_version(&String::from_utf8_lossy(&o.stdout)))?;
+    (MIN_GIT_FULL_CLONE..MIN_GIT).contains(&v).then(|| (old.to_path_buf(), v))
 }
 
 /// Run `program` (Git without `GIT_NO_LAZY_FETCH`) on `repo` through a private shadow repository
