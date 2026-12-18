@@ -213,6 +213,24 @@ Against the real guard, the Director's probes, re-run with a temporary scanner-o
 | Both pack guards, signature and verification semantics | `fn import_pack_replay_authority` (one copy), `fn pack_manifest_has_verified_ed25519`, `fn verify_pack_manifest_ed25519`, `fn compute_pack_attestation_digest_with_version`, `fn hash_lp`, `fn decode_hex_fixed` | `import_pack_replay_authority_gates_domain_signature_and_toolchain` |
 | dep_cone ownership, FFI, closure, producer env | `fn record_dep_cone_authority`, `impl DepConeSet` (`owner`, `lib_dirs`), `fn dep_cone_set`, `fn dep_cone_set_for`, `fn module_has_allowed_ffi` | gate cases added to `test_dep_cone_retains_authority_…` on real published cones: local source, env mismatch, no env, allowed FFI, closure outside the cones |
 
+**Batch-worker snapshot authority (selection residual, `b88e83d`).**
+- **One constructor.** The five `ModuleAuditAuthority::Snapshot` constructors in the native batch worker now call one hashed function, `snapshot_pass_authority(snap, replayed_now, audited_now, untrusted, already_replayed)`:
+  - a replay row only for a module replayed now, in a trusted build, not yet covered by a row;
+  - an audit row only for a module audited now, in a trusted build.
+- **No other way to build one.** `ModuleSnapshotAuthority` is a struct whose fields are private to `host_effects`, so that function is its only constructor; `publish.rs` reads it through `snapshot()` and `parts()`.
+- **Behavior.** Flags are unchanged, except that the dependency single replay no longer marks a replay row in untrusted builds (`SnapshotRecordPlan` already dropped those).
+- **Tests and mutations.**
+  - `snapshot_pass_authority_grants_only_new_trusted_rows` checks the full flag table, plus a source check of the single struct literal.
+  - The 4 flag-condition mutations are all killed.
+- **Still outside the hash:** the native scheduler's acceptance arm (which pass outcome counts as accepted), as noted before.
+
+**Exhausted-headroom correction, explicit (`f052612`).** `exhausted_headroom_wait_rechecks_without_spinning_and_strands_nothing` checks five properties:
+- **No spinning:** over a 1.2 s bounded wait the probe is read 2 to 6 times, on the condition variable's 500 ms timeout.
+- **Nothing stranded:** after `Exhausted`, no slot and no charge remain, and the reserved and resident amounts are unchanged.
+- **No residue:** the next fitting start is admitted at once.
+- **Resident retired once:** a resident process is retired exactly once, and the request still ends `Exhausted`.
+- **Cancellable:** a waiter can be cancelled mid-wait with nothing held.
+
 **Mutation run of the actual decisions** (`research/programs/multi-agent/c05_mutation_run.py`; results in `benchmarks/exp_c05_mutation_results.json`, sha256 `010fdcbf…00f6`). Each mutation was applied alone to the real source, the test binary rebuilt, the named tests run, and the file restored; the tree was clean afterwards. **19 of 22 killed.**
 
 | Decision | Mutation | Result |
