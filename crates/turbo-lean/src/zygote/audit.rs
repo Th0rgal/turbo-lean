@@ -2626,6 +2626,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         // reported it. A closure-level rejection (for example a collision between members)
         // must never be bypassed by replaying the members apart.
         let stderr = String::from_utf8_lossy(&out.stderr);
+        // A typed batch-only incompatibility (reported before any replay) isolates the members;
+        // it is not a verdict on any of them.
+        let isolate = replay_slice_incompatibility(&out, slice);
         let class = super::recovery::classify(
             super::recovery::ChildEnd::of(&out.status),
             slot.is_some_and(|s| s.cancel_token().delivered()),
@@ -2635,7 +2638,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             true,
             &stderr,
         );
-        if class != Some(super::recovery::FailureClass::Resource) {
+        if isolate.is_none() && class != Some(super::recovery::FailureClass::Resource) {
             anyhow::bail!(
                 "[TurboLean.KernelReplay] independent kernel replay of {} module(s) [{}] failed ({}, exit={}); not retried:\n{}{}",
                 slice.len(),
@@ -2647,12 +2650,18 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 ReplayWorkerBudget::memory_kill_note(&out.status, &stderr, per_worker_rlimit_mb)
             );
         }
-        eprintln!(
-            "[turbo-lean] kernel replay closure of {} module(s) from `{}` failed for resources (exit={}); replaying each module alone",
-            slice.len(),
-            slice[0],
-            out.status
-        );
+        match &isolate {
+            Some((first, second, constant)) => eprintln!(
+                "[turbo-lean] kernel replay slice of {} module(s): `{first}` and `{second}` both declare `{constant}` and neither imports the other (batch-only); replaying each module alone",
+                slice.len()
+            ),
+            None => eprintln!(
+                "[turbo-lean] kernel replay closure of {} module(s) from `{}` failed for resources (exit={}); replaying each module alone",
+                slice.len(),
+                slice[0],
+                out.status
+            ),
+        }
         for m in slice {
             let (mut single_cmd, single_timeout) = kernel_reader_command(
                 store_root,
@@ -3085,31 +3094,22 @@ fn audit_compiled_module_batch_exec_pinned_inner(
         pinned_dir_raw_fd,
     );
     let batch_status = out.as_ref().ok().map(|o| o.status);
-    // An allocation failure under the worker cap names the knob inside the error
-    // message itself, so `error_names_memory_cap` can classify it and a `{}` display
-    // keeps the exit status, module list and stderr beside the attribution.
-    let attempt = out.and_then(|o| {
-        parse_audit_modules_reply(&o, mod_names).map_err(|e| {
-            super::append_memory_kill_note(
-                e,
-                &o.status,
-                &String::from_utf8_lossy(&o.stderr),
-                applied_rlimit_mb,
-            )
-        })
-    });
-    match attempt {
-        Ok(_) => Ok(()),
-        // Any multi-module failure bisects to isolate the failing module, cap hits
-        // included: a worker loads the UNION of its modules' import closures, so halves
-        // with smaller unions (and, further down, single modules) can pass where the
-        // whole batch could not. When a batch's own death provably traced to the
-        // per-worker cap AND the halves still report a cap-shaped failure, the
-        // outermost CAPPED level decorates it with that attribution and the knobs that
-        // move it — even when an ancestor batch died for a reason of its own that was
-        // not cap-shaped.
-        Err(e) if mod_names.len() > 1 => {
-            let batch_capped = ReplayWorkerBudget::error_names_definite_memory_cap(&e);
+    match classify_audit_attempt(out, mod_names, applied_rlimit_mb) {
+        AuditAttempt::Pass => Ok(()),
+        // Only a positively evidenced resource failure is retried on smaller batches: a worker
+        // loads the UNION of its modules' import closures, so halves with smaller unions (and,
+        // further down, single modules) can pass where the whole batch could not. Everything
+        // else is the batch's verdict and is never retried: a structured rejection,
+        // violations, an invalid OK reply or module list, failing diagnostics, a timeout, an
+        // unexplained signal, a spawn or transport error. (Sibling roots that cannot be
+        // imported together, such as two `main`s, are isolated by the worker itself before
+        // any verdict: `auditModuleSlice` audits the halves in fresh child processes and
+        // validates every child reply strictly.) When a batch's own death was an allocation
+        // failure under the per-worker cap AND the halves still report a cap-shaped failure,
+        // the outermost CAPPED level decorates it with that attribution and the knobs that
+        // move it.
+        AuditAttempt::Resource(_) if mod_names.len() > 1 => {
+            let batch_capped = applied_rlimit_mb.is_some();
             let mid = mod_names.len() / 2;
             let halved = audit_compiled_module_batch_exec_pinned_inner(
                 store_root,
@@ -3182,7 +3182,101 @@ fn audit_compiled_module_batch_exec_pinned_inner(
                 Err(he) => Err(he),
             }
         }
-        Err(e) => Err(e),
+        AuditAttempt::Resource(e) | AuditAttempt::Terminal(e) => Err(e),
+    }
+}
+
+/// A typed batch-only incompatibility from a classic `--kernel-replay-closure` child
+/// (`sliceIncompatibility` in `ZygoteWorker.lean`), reported **before any replay**. It is
+/// accepted only when all of these hold:
+/// - exit code 3;
+/// - exactly one non-empty stdout line, the JSON object
+///   `{"slice_incompatible":{"first","second","constant"}}`;
+/// - two distinct members of `slice` named in it;
+/// - no rejection marker on stderr.
+///
+/// Nothing was verified, so the members are replayed apart, each its own verdict. Never
+/// inferred from generic stderr.
+pub(super) fn replay_slice_incompatibility(out: &std::process::Output, slice: &[String]) -> Option<(String, String, String)> {
+    if out.status.code() != Some(3) {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if super::recovery::REJECTION_MARKERS.iter().any(|m| stderr.contains(m)) {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let [line] = lines[..] else { return None };
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let obj = v.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let inc = obj.get("slice_incompatible")?.as_object()?;
+    let field = |k: &str| inc.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+    let (first, second, constant) = (field("first")?, field("second")?, field("constant")?);
+    (first != second && slice.contains(&first) && slice.contains(&second) && !constant.is_empty())
+        .then_some((first, second, constant))
+}
+
+/// One `--audit-modules` child attempt, classified from its raw output before any formatting.
+pub(super) enum AuditAttempt {
+    Pass,
+    /// A positively evidenced resource failure: no structured reply, and an allocation failure
+    /// without any rejection (`recovery::classify` = `Resource`). The only retryable failure.
+    Resource(anyhow::Error),
+    /// The batch's verdict, never retried: a structured rejection, violations, an invalid OK
+    /// reply or module list, failing diagnostics, a timeout, an unexplained signal, a spawn or
+    /// transport error.
+    Terminal(anyhow::Error),
+}
+
+/// Classify one audit child.
+///
+/// - A spawn, transport or timeout error is terminal.
+/// - A reply carrying a structured JSON verdict is never a resource failure, whatever stderr
+///   says: it passes only by `parse_audit_modules_reply`'s strict rules, otherwise it is
+///   terminal.
+/// - Without a structured reply, the child's end decides, through `recovery::classify` (no owned
+///   cancellation, no attempt-private OOM evidence). Only `Resource` is retryable. Rejection
+///   markers win over allocation markers.
+///
+/// The error text keeps the memory-cap note (attribution only; it never drives classification).
+pub(super) fn classify_audit_attempt(
+    out: Result<std::process::Output>,
+    mod_names: &[String],
+    applied_rlimit_mb: Option<u64>,
+) -> AuditAttempt {
+    let o = match out {
+        Ok(o) => o,
+        Err(e) => return AuditAttempt::Terminal(e),
+    };
+    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+    let structured = String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('{') && l.ends_with('}'))
+        .is_some_and(|l| serde_json::from_str::<ZygoteAuditModulesReply>(l).is_ok());
+    match parse_audit_modules_reply(&o, mod_names) {
+        Ok(_) => AuditAttempt::Pass,
+        Err(e) => {
+            let resource = !structured
+                && super::recovery::classify(
+                    super::recovery::ChildEnd::of(&o.status),
+                    false,
+                    super::recovery::OomEvidence::for_attempt(None),
+                    true,
+                    &stderr,
+                ) == Some(super::recovery::FailureClass::Resource);
+            let e = super::append_memory_kill_note(e, &o.status, &stderr, applied_rlimit_mb);
+            if resource {
+                AuditAttempt::Resource(e)
+            } else {
+                AuditAttempt::Terminal(e)
+            }
+        }
     }
 }
 
@@ -5898,6 +5992,35 @@ mod memory_admission_tests {
             }
         }
         assert_eq!(stood + killed, 30);
+    }
+
+    /// The typed batch-only incompatibility is accepted only in its exact form.
+    #[cfg(unix)]
+    #[test]
+    fn replay_slice_incompatibility_is_typed_and_narrow() {
+        use std::os::unix::process::ExitStatusExt;
+        let out = |code: i32, stdout: &str, stderr: &str| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        let slice = ["App.MainA".to_string(), "App.MainB".to_string()];
+        let line = r#"{"slice_incompatible":{"first":"App.MainA","second":"App.MainB","constant":"main"}}"#;
+        assert_eq!(
+            replay_slice_incompatibility(&out(3, line, ""), &slice),
+            Some(("App.MainA".into(), "App.MainB".into(), "main".into()))
+        );
+        for (code, stdout, stderr, why) in [
+            (1, line, "", "wrong exit code"),
+            (3, line, "(kernel) declaration type mismatch", "a rejection marker"),
+            (3, &format!("{line}\nmore"), "", "extra output"),
+            (3, r#"{"slice_incompatible":{"first":"App.MainA","second":"App.Other","constant":"main"}}"#, "", "a module outside the slice"),
+            (3, r#"{"slice_incompatible":{"first":"App.MainA","second":"App.MainA","constant":"main"}}"#, "", "the same module twice"),
+            (3, r#"{"slice_incompatible":{"first":"App.MainA","second":"App.MainB","constant":"main"},"ok":true}"#, "", "extra keys"),
+            (3, "App.MainB redeclares closure constant main", "", "untyped text"),
+        ] {
+            assert_eq!(replay_slice_incompatibility(&out(code, stdout, stderr), &slice), None, "{why}");
+        }
     }
 
     /// A delivered cancellation does not hide a rejection the child had already reported: with a

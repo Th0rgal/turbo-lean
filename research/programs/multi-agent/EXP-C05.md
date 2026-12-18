@@ -342,7 +342,42 @@ The end-to-end test `test_kernel_replay_closure_argv_and_per_module_retry_ladder
 
 The verifier boundary hashes the classifier, its markers, `impl ChildEnd` and `impl OomEvidence` (106 entries). The tripwire pins 140 names (118 + 22). The stall test's slow-healthy control now derives the fake children's user CPU from the virtual clock: it had flaked under load, because real-time CPU met a virtual monitor clock. Unit suites 224/224; `p5_cow_zygote_pool` 15/15; the focused tests (38) passed 6 of 6 repeats.
 
-**Open (policy-audit path, not changed).** `audit_compiled_module_batch…` bisects a failing audit batch into halves and then single modules on any failure; per `error_names_definite_memory_cap`, "a SIGSEGV or SIGKILL with no allocation signature takes the plain bisection path". That path also retries unexplained and correctness failures. It awaits a decision.
+**Policy-audit repair (Director decision; separate delta).**
+- **Classification.** `audit.rs` used to bisect every multi-module audit failure. The child's raw output is now classified before any formatting, by `classify_audit_attempt` (hashed):
+  - a structured JSON reply is a verdict: a pass, or terminal;
+  - with no structured reply, `recovery::classify` decides: only an allocation failure with no rejection is `Resource`;
+  - spawn, transport and timeout errors are terminal.
+- **Retries.** Only `Resource` is retried on halves. "Capped" now comes from that classification plus the applied cap, not from matching formatted text. The whole-batch cap attribution, the child-exit ledger (forgiven only after recovered halves) and all-or-nothing publication are unchanged.
+- **Never retried:**
+  - a structured rejection; violations; an invalid OK reply or module list;
+  - failing diagnostics;
+  - a timeout; an unexplained signal;
+  - a spawn or transport error.
+
+**Sibling roots (`App.MainA`/`App.MainB`, each with `main`).**
+- **Audit path.** The worker's own `auditModuleSlice` already isolates such roots before any verdict: when importing the whole batch fails, it audits the halves in fresh child processes and validates every child reply strictly. That path is unchanged.
+- **Replay path: a regression of mine, now fixed.** `ba0bf31` (no per-module replay after a closure rejection) had made the sibling-`main` replay fail with ``App.MainB` redeclares closure constant `main``. My regression filters did not include that test's name; the full `zygote::` run found it. It is fixed with a **typed, batch-only incompatibility** reported **before any replay**:
+  - `sliceIncompatibility` (`ZygoteWorker.lean`) looks for two slice members, neither in the other's import closure, declaring the same name differently (not identical copies, not duplicate theorems).
+  - The classic closure child then prints one JSON line, `{"slice_incompatible":{first,second,constant}}`, and exits 3 without replaying anything.
+  - `replay_slice_incompatibility` (hashed) accepts exactly that form: exit 3, a single line, two distinct members of the slice, and no rejection marker. Only then are the members replayed apart, each with its own verdict.
+  - A collision with a module of the declarer's own import closure stays a validator error. There is no generic stderr matching.
+
+**Tests.**
+
+| Test | What it shows |
+| --- | --- |
+| `test_audit_batch_retries_only_evidenced_resource_failures` (fake auditor; each member passes alone) | rejection, violations under `ok`, wrong module list, non-JSON, rejection mixed with an allocation marker, unexplained `SIGKILL`, timeout: one child run each, never retried. Allocation failure: retried on halves and passes. Spawn failure: an error, nothing ran. |
+| `test_uncapped_outer_death_is_terminal_and_never_bisected` | replaces the old nested-cap expectation: an outer death without allocation evidence runs once and carries no cap attribution |
+| `replay_slice_incompatibility_is_typed_and_narrow` | wrong exit code, rejection marker, extra output, a module outside the slice, the same module twice, extra keys and untyped text are all refused |
+| `test_audit_compiled_modules_bisects_colliding_root_main_modules_across_processes` (real worker; trusted, untrusted and the `sorryAx` control) | passes again |
+
+**Results.**
+- Full `zygote::` tree: everything passes except two Git-version tests (`tracked_files_in_*` need Git ≥ 2.46; the host has 2.43).
+- Other suites: 123/124; the one failure is the `bwrap`-gated `test_dep_cone_publish_install_and_untrusted_build`.
+- `p5_cow_zygote_pool` 15/15. The daemon tests pass on a rebuilt binary.
+- Verifier boundary: 108 entries, now including `classify_audit_attempt` and `replay_slice_incompatibility`; the Lean change is hashed through the embedded worker modules. Tripwire: 140 names, 117 with body digest and 23 name-only.
+
+**Open (policy-audit path), superseded by the repair above.** `audit_compiled_module_batch…` bisects a failing audit batch into halves and then single modules on any failure; per `error_names_definite_memory_cap`, "a SIGSEGV or SIGKILL with no allocation signature takes the plain bisection path". That path also retries unexplained and correctness failures. It awaits a decision.
 
 **Second review (on `85b0d53`), also repaired.**
 

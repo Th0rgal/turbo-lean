@@ -857,6 +857,8 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn compute_module_audit_policy_digest",
             "fn kernel_replay_modules_exec_pinned",
             "fn audit_compiled_module_batch_exec_pinned_inner",
+            "fn classify_audit_attempt",
+            "fn replay_slice_incompatibility",
             "fn kernel_reader_command",
             "fn project_ffi_allow_args",
             "fn ensure_bound_audit_closure",
@@ -5788,11 +5790,10 @@ mod worker_embed_tests {
         "pack/manifest.rs::decode_hex_fixed", "?::default", "module_builder/host_effects.rs::deliver",
         "module_builder/host_effects.rs::delivered", "?::drop", "phase_timing.rs::elapsed",
         "db.rs::emit_replay_skip_note", "zygote/worker.rs::ensure_zygote_binary_at",
-        "zygote/budget.rs::error_names_definite_memory_cap", "zygote/budget.rs::error_names_memory_cap",
-        "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple",
-        "zygote/spine.rs::finish_one", "zygote/recovery.rs::for_attempt",
-        "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/recovery.rs::from_counters",
-        "zygote/closure.rs::from_meta", "kernel.rs::from_str", "?::get",
+        "zygote/budget.rs::error_names_memory_cap", "splitter.rs::extra_allowed_axiom_patterns",
+        "db.rs::extract_file_stat_tuple", "?::field", "zygote/spine.rs::finish_one",
+        "zygote/recovery.rs::for_attempt", "shm_cache.rs::forgive_child_exit_status", "?::from",
+        "zygote/recovery.rs::from_counters", "zygote/closure.rs::from_meta", "kernel.rs::from_str", "?::get",
         "db.rs::get_or_create_verified_replay_hmac_key_checked", "zygote/budget.rs::inbound_setting",
         "trusted_tools.rs::invalidate_git_filter_memo", "?::is_empty",
         "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
@@ -5832,7 +5833,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "725c847346a262ab47832aab0a7f9f3df485b85869467be6df75ed88c4edd655";
+        "09a782b12ed4db117a0f107e9613bc6bfdf941151eccffada938ad2322e2c736";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.

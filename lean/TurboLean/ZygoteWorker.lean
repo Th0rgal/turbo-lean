@@ -2506,6 +2506,34 @@ def replayValidatedModules (base : Environment) (label : String)
   replayFullModulesOnto base (mods.map fun (m, _, full) => (m, full)) insertImported dupProofs foreign
   return none
 
+/-- Batch-only incompatibility of a classic slice, found before anything is replayed (no verdict):
+    two slice members, **neither in the other's import closure**, declare the same name with
+    different constants (not identical copies, not duplicate theorems). Each may be sound on its
+    own imports (two independent root modules each defining `main`), but they cannot share one
+    replay environment. Returns `(first declarer, second declarer, name)`. A collision with a
+    member of the module's own import closure is not batch-only: that stays a validator error. -/
+def sliceIncompatibility (base : Environment) (mods : Array (Name × Array Import × ModuleData)) :
+    Option (Name × Name × Name) := Id.run do
+  let mut sliceImports : Std.HashMap Name (Array Import) := {}
+  for (m, imports, _) in mods do
+    sliceImports := sliceImports.insert m imports
+  let mut closureMembers : Std.HashMap Name NameSet := {}
+  for (m, _, _) in mods do
+    match sliceImportClosure base "frontier" sliceImports m with
+    | .ok (_, members) => closureMembers := closureMembers.insert m members
+    | .error _ => return none
+  let mut firstDecl : Std.HashMap Name (Name × ConstantInfo) := {}
+  for (m, _, full) in mods do
+    for ci in full.constants do
+      match firstDecl[ci.name]? with
+      | none => firstDecl := firstDecl.insert ci.name (m, ci)
+      | some (m1, ci1) =>
+        if m1 != m then
+          let related := (closureMembers.getD m {}).contains m1 || (closureMembers.getD m1 {}).contains m
+          if !related && !eqConstantInfo ci ci1 && !dupTheoremMatch ci ci1 then
+            return some (m1, m, ci.name)
+  return none
+
 /-- `replayValidatedModules` for the classic children: a refusal is an error. -/
 def replayValidatedModulesOrThrow (base : Environment) (label : String)
     (mods : Array (Name × Array Import × ModuleData)) (insertImported : Bool) : IO Unit := do
@@ -2548,6 +2576,13 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
   let (_, imports) ← importModulesCore frontierImports |>.run
   let base ← finalizeImport imports frontierImports {} 0 false false (isModule := true)
   auditSample "frontier" moduleNames.size tImport
+  -- A typed, batch-only incompatibility, reported before any replay or verdict: the orchestrator
+  -- then replays the members apart (each its own verdict). Exit code 3 with a single JSON line.
+  if let some (m1, m2, n) := sliceIncompatibility base mods then
+    let out ← IO.getStdout
+    out.putStrLn s!"\{\"slice_incompatible\":\{\"first\":{(toString m1).quote},\"second\":{(toString m2).quote},\"constant\":{(toString n).quote}}}"
+    out.flush
+    IO.Process.exit 3
   replayValidatedModulesOrThrow base "frontier" mods (insertImported := false)
 
 /-! ### Spine replay (EXP-C04 H-C4c, opt-in `TURBO_LEAN_REPLAY_SPINE=1`)

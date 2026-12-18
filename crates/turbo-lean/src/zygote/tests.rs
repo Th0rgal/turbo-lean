@@ -8263,14 +8263,15 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
-    /// When the OUTERMOST batch dies for a reason that is not cap-shaped while a
-    /// NESTED half provably dies under the per-worker cap, the whole-batch
-    /// attribution (and its `TURBO_LEAN_AUDIT_BATCH_SIZE` advice) must still land —
-    /// exactly once, at the outermost CAPPED level — instead of being lost because
-    /// the one level allowed to decorate never saw a cap-shaped death of its own.
+    /// Policy-audit repair (Director decision): an OUTERMOST batch that dies with no
+    /// allocation evidence (a non-zero exit, no structured reply, no allocation marker) is
+    /// the batch's verdict. It is terminal and never bisected, even though its halves would
+    /// have died under the cap. This replaces the earlier expectation that the halves ran and
+    /// the nested capped level carried the whole-batch attribution. Cap attribution itself is
+    /// unchanged where the batch's own death is an allocation failure (see the tests above).
     #[test]
     #[cfg(unix)]
-    fn test_cap_attribution_lands_on_nested_capped_half_under_uncapped_outer_death() {
+    fn test_uncapped_outer_death_is_terminal_and_never_bisected() {
         use std::os::unix::fs::PermissionsExt;
         // Three failing children below land in the process-global child-exit
         // ledger and are never withdrawn; hold the shared lock so the ledger
@@ -8348,7 +8349,8 @@ for raw in sys.stdin:
         // The 4-module outer batch dies with no allocation signature (not
         // cap-shaped); the 2-module halves and the singles die under the applied cap
         // with the allocation signature.
-        let script = "#!/bin/sh\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" -ge 3 ]; then\n  echo \"stub reader: outer batch died for a non-allocation reason\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
+        let runs_log = tmp_dir.join("runs.log");
+        let script = format!("#!/bin/sh\necho run >> '{}'\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" -ge 3 ]; then\n  echo \"stub reader: outer batch died for a non-allocation reason\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n", runs_log.display());
         install_test_worker(&stub_path, &script);
         let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
             .iter()
@@ -8368,25 +8370,10 @@ for raw in sys.stdin:
         )
         .unwrap_err();
         let text = format!("{err:#}");
-        assert_eq!(
-            text.matches("whole-batch attribution").count(),
-            1,
-            "the advice must land exactly once though the outer death was not \
-             cap-shaped: {text}"
-        );
-        assert!(
-            text.contains("the 2-module batch first died"),
-            "the outermost CAPPED level (the nested half) carries the decoration, \
-             naming its own size: {text}"
-        );
-        assert!(text.contains("TURBO_LEAN_AUDIT_BATCH_SIZE"), "{text}");
-        // The failing single's own memory-kill note stays the only cap-classifier
-        // match (the decoration's wording must never re-classify the error).
-        assert_eq!(
-            text.matches("per-worker memory cap of 512 MiB").count(),
-            1,
-            "{text}"
-        );
+        assert!(text.contains("outer batch died for a non-allocation reason"), "the outer verdict: {text}");
+        assert_eq!(fs::read_to_string(&runs_log).unwrap().lines().count(), 1, "never bisected");
+        assert!(!text.contains("whole-batch attribution"), "{text}");
+        assert!(!text.contains("2-module"), "{text}");
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -10131,6 +10118,84 @@ theorem uncached_tail : 2 + 2 = 4 := rfl
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Policy-audit repair: a failing multi-module batch whose members each pass alone is
+    /// retried on halves **only** after a positively evidenced resource failure (an allocation
+    /// failure without a rejection, no structured reply). These are never retried, so they are
+    /// never turned into a pass:
+    /// - a structured rejection; violations under `ok: true`; an `ok` reply with the wrong module
+    ///   list; a reply that is not JSON;
+    /// - an allocation marker mixed with a rejection;
+    /// - an unexplained `SIGKILL`;
+    /// - a timeout;
+    /// - a spawn failure.
+    #[cfg(unix)]
+    #[test]
+    fn test_audit_batch_retries_only_evidenced_resource_failures() {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("turbo_lean_audit_no_retry_{}_{}", std::process::id(), crate::pack::next_tmp_id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(tmp.join("lakefile.toml"), "name = \"nr\"\n[[lean_lib]]\nname = \"Nr\"\n").unwrap();
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&tmp) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        };
+        let store_root = tmp.join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        let worker = ensure_zygote_binary_at(&store_root, &cfg.lean_bin, &build_auditor_bootstrap_env(&cfg))
+            .expect("prepare zygote worker");
+        let (log, mode) = (tmp.join("argv.log"), tmp.join("mode"));
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\n[ \"$1\" = --audit-modules ] || exit 99\nshift\nmods=''\nn=0\nfor a in \"$@\"; do case \"$a\" in --*) ;; *) mods=\"$a\"; n=$((n+1));; esac; done\nif [ \"$n\" -gt 1 ]; then\n  case \"$(cat '{mode}')\" in\n    reject) echo '{{\"ok\":false,\"audited\":[\"Nr.A\",\"Nr.B\"],\"violations\":[\"[TurboLean.KernelGate] custom axiom `x` in `Nr.A` is forbidden\"]}}'; exit 1;;\n    violations_ok) echo '{{\"ok\":true,\"audited\":[\"Nr.A\",\"Nr.B\"],\"violations\":[\"v\"]}}'; exit 0;;\n    wrong_list) echo '{{\"ok\":true,\"audited\":[\"Nr.A\"],\"violations\":[]}}'; exit 0;;\n    garbage) echo 'not json'; exit 0;;\n    mixed) echo '(kernel) declaration type mismatch' >&2; echo 'std::bad_alloc' >&2; exit 1;;\n    kill) kill -KILL $$;;\n    sleep) sleep 30;;\n    alloc) echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2; exit 134;;\n  esac\nfi\nprintf '{{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}}\\n' \"$mods\"\nexit 0\n",
+            log = log.display(),
+            mode = mode.display()
+        );
+        install_test_worker(&worker, &script);
+        for attempt in 0u32.. {
+            match Command::new(&worker).arg("--spy-probe").status() {
+                Ok(status) => {
+                    assert!(status.success());
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 100 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20))
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        let mods = ["Nr.A".to_string(), "Nr.B".to_string()];
+        let audit = || {
+            audit_compiled_module_batch_exec_pinned(&store_root, &cfg, &mods, &lean_path_env, &[], false, false, false, None, None)
+        };
+        let calls = || -> usize {
+            let n = fs::read_to_string(&log).unwrap_or_default().lines().count();
+            fs::write(&log, "").unwrap();
+            n
+        };
+        let _timeout = EnvVarGuard::capture("TURBO_LEAN_AUDIT_TIMEOUT_SECS");
+        std::env::set_var("TURBO_LEAN_AUDIT_TIMEOUT_SECS", "2");
+        for m in ["reject", "violations_ok", "wrong_list", "garbage", "mixed", "kill", "sleep"] {
+            fs::write(&mode, m).unwrap();
+            calls();
+            let err = audit().expect_err(m);
+            assert_eq!(calls(), 1, "{m}: never retried on halves (each member passes alone): {err:#}");
+        }
+        // Positive control: an evidenced allocation failure is retried on halves, which pass.
+        fs::write(&mode, "alloc").unwrap();
+        calls();
+        audit().expect("an allocation failure recovers on halves");
+        assert_eq!(calls(), 3, "batch, then one child per half");
+        // A spawn failure (the worker cannot be executed) is an error, never retried.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o600)).unwrap();
+        calls();
+        assert!(audit().is_err());
+        assert_eq!(calls(), 0, "nothing ran");
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]

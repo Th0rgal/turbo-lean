@@ -8,6 +8,8 @@
 pub(crate) enum ChildEnd {
     Exited(i32),
     Signaled(i32),
+    /// The replay timeout (the model's simulator; production reports timeouts as errors).
+    #[cfg_attr(not(test), allow(dead_code))]
     TimedOut,
 }
 
