@@ -12201,6 +12201,7 @@ fn build_module_dag_inner_unchecked(
     }
     validate_materialized_artifacts(cfg)?;
     let root_pkg = &cfg.root_pkg;
+    timeline!("dag_discovery_start", targets.len());
     let mut initial_specs: Vec<(DiscoveredModuleSpec, bool)> = Vec::new();
     // Shared-library identity is `(pkg_root, lib_name)`, never `origName`, so two dependencies
     // whose directories share a name cannot collide.
@@ -12784,6 +12785,7 @@ fn build_module_dag_inner_unchecked(
     let mut root_modules: Vec<_> = initial_specs.iter().map(|(s, _)| s.module_name.clone()).collect();
     root_modules.sort();
     root_modules.dedup();
+    timeline!("dag_discovery_end", initial_specs.len());
     let mut worklist = VecDeque::from(initial_specs);
     let mut expanded_shared_libs: HashSet<(PathBuf, String)> = HashSet::new();
     let enqueue_shared_lib_mods = |pkg_root: &Path,

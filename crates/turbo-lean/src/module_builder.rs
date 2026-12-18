@@ -24,6 +24,26 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use walkdir::WalkDir;
+
+// Diagnostic only. One clock across the driver, scheduler and scoped workers.
+pub(crate) static BUILD_CLOCK: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn start_build_timeline(start: Instant) {
+    if std::env::var("TURBO_LEAN_BUILD_TIMELINE").as_deref() == Ok("1") {
+        let _ = BUILD_CLOCK.set(start);
+    }
+}
+
+macro_rules! timeline {
+    ($event:literal, $data:expr) => {
+        if let Some(start) = crate::module_builder::BUILD_CLOCK.get() {
+            eprintln!("[build-us] {} {} {}", start.elapsed().as_micros(), $event, serde_json::json!($data));
+        }
+    };
+}
+
+pub(crate) use timeline;
+
 mod dag;
 pub use self::dag::*;
 mod freshness;
@@ -16538,8 +16558,93 @@ globs = ["Down.+"]
     /// Speed-2 (4): Zygote audit runs in micro-batches (not 1 subprocess per module when multiple
     /// candidates are ready) and overlaps with ongoing compilation / CAS blob hashing.
     #[test]
+    fn test_async_cas_failure_drains() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let _async = ScopedEnvVar::set("TURBO_LEAN_ASYNC_CAS", "1");
+        let _fail = ScopedEnvVar::set("TL_TEST_CAS_FAILURE", "1");
+        let dir = make_temp_test_dir("async_cas_failure");
+        let project = dir.join("proj");
+        fs::create_dir_all(&project)?;
+        fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(project.join("lakefile.toml"), "name = \"worker\"\ndefaultTargets = [\"Worker\"]\n[[lean_lib]]\nname = \"Worker\"\n")?;
+        fs::write(project.join("Worker.lean"), "def answer : Nat := 42\n")?;
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let run = |store: &mut TurboStore| build_project_modules_native(store, &project, &[], "trusted", 1, false, true, None);
+        let err = run(&mut store).unwrap_err();
+        assert!(format!("{err:#}").contains("injected CAS publication failure"), "{err:#}");
+        drop(_fail);
+        fs::remove_dir_all(project.join(".lake/build"))?;
+        let panic_flag = ScopedEnvVar::set("TL_TEST_CAS_FAILURE", "panic");
+        let err = run(&mut store).unwrap_err();
+        assert!(format!("{err:#}").contains("CAS worker panicked"), "{err:#}");
+        drop(panic_flag);
+        // Abort the last action after authority upserts. No independently
+        // committed observation or authority row may escape the group.
+        store.conn.execute_batch("CREATE TRIGGER reject_module BEFORE INSERT ON actions WHEN NEW.kind='module_unit' BEGIN SELECT RAISE(ABORT,'reject grouped module'); END;")?;
+        fs::remove_dir_all(project.join(".lake/build"))?;
+        let err = run(&mut store).unwrap_err();
+        assert!(format!("{err:#}").contains("reject grouped module"), "{err:#}");
+        store.conn.execute_batch("DROP TRIGGER reject_module")?;
+        let counts = |s: &TurboStore| s.conn.query_row(
+            "SELECT (SELECT count(*) FROM actions WHERE kind='csimp_obs'),
+                    (SELECT count(*) FROM kernel_replayed_oleans_auth WHERE module_name='Worker'),
+                    (SELECT count(*) FROM kernel_audited_oleans_auth WHERE module_name='Worker')",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)));
+        assert_eq!(counts(&store)?, (0, 0, 0));
+        fs::remove_dir_all(project.join(".lake/build"))?;
+        for race in ["cas_hash_start", "cas_read_postcheck"] {
+            let artifact = project.join(".lake/build/lib/lean/Worker.olean");
+            let trace = ScopedSchedulerTrace::start(Some(Arc::new(move |kind, _| {
+                if kind == race {
+                    fs::hard_link(&artifact, artifact.with_extension("relinked")).unwrap();
+                }
+            })));
+            assert_eq!(run(&mut store)?.modules_compiled, 1);
+            assert!(trace.take_events().iter().any(|e| e.kind == race));
+            drop(trace);
+            assert_eq!(store.conn.query_row("SELECT count(*) FROM actions WHERE kind='module_unit'", [], |r| r.get::<_, i64>(0))?, 0);
+            fs::remove_dir_all(project.join(".lake/build"))?;
+        }
+        assert_eq!(run(&mut store)?.modules_compiled, 1);
+        assert_eq!(counts(&store)?, (1, 1, 1));
+        fs::remove_dir_all(project.join(".lake/build"))?;
+        assert_eq!(run(&mut store)?.modules_cached, 1);
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn test_speed2_microbatched_audit_and_cas_overlap() -> Result<()> {
+        batch_overlap(None)
+    }
+
+    #[test]
+    fn test_async_cas_tiny_budget_drains() -> Result<()> {
+        batch_overlap(Some("tiny"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_join_retry_forgives_child_cap() -> Result<()> {
+        batch_overlap(Some("cap"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_join_retry_forgives_singleton_and_replay() -> Result<()> {
+        batch_overlap(Some("singleton"))?;
+        batch_overlap(Some("replay"))
+    }
+
+    fn batch_overlap(mode: Option<&str>) -> Result<()> {
         let _env_guard = native_build_env_guard();
+        let tiny = mode == Some("tiny");
+        let _async = tiny.then(|| ScopedEnvVar::set("TURBO_LEAN_ASYNC_CAS", "1"));
+        let _tiny = tiny.then(|| ScopedEnvVar::set("TL_TEST_TINY_CAS", "1"));
+        let inject = mode.is_some() && !tiny;
+        let _inject = inject.then(|| ScopedEnvVar::set("TL_TEST_JOIN_FAILURE", mode.unwrap()));
+        if inject { crate::shm_cache::reset_recorded_child_exit_status(); }
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "2");
         let _batch = ScopedEnvVar::set("TURBO_LEAN_AUDIT_BATCH_SIZE", "4");
         let dir = make_temp_test_dir("speed2_batch_overlap");
@@ -16602,6 +16707,14 @@ globs = ["Down.+"]
             None,
         )?;
         let ev1 = trace1.take_events();
+        if inject {
+            assert!(ev1.iter().any(|e| e.kind == "joined_retry"));
+            assert!(crate::shm_cache::take_recorded_child_exit_status().is_none());
+            assert_eq!(rep1.modules_compiled, 4);
+            drop(store);
+            fs::remove_dir_all(&dir)?;
+            return Ok(());
+        }
         assert_eq!(rep1.modules_compiled, 4);
         assert_eq!(
             ev1.iter().filter(|e| e.kind == "cas_hash_start").count(),
@@ -16609,7 +16722,7 @@ globs = ["Down.+"]
             "all 4 compiled modules must stream through the background CAS hashing worker"
         );
         assert!(
-            overlapped_compile_and_bg.load(Ordering::SeqCst),
+            tiny || overlapped_compile_and_bg.load(Ordering::SeqCst),
             "compilation of remaining ready modules must overlap with background Zygote audit / CAS hashing"
         );
 
@@ -16649,7 +16762,19 @@ globs = ["Down.+"]
     /// outputs on disk, and never accepts or schedules downstream dependents.
     #[test]
     fn test_speed2_cas_restored_audit_failure_fails_closed_and_cleans_up() -> Result<()> {
+        rejected_cas_audit(false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_join_retry_failed_fallback_retains_replay_status() -> Result<()> {
+        rejected_cas_audit(true)
+    }
+
+    fn rejected_cas_audit(inject: bool) -> Result<()> {
         let _env_guard = native_build_env_guard();
+        let _inject = inject.then(|| ScopedEnvVar::set("TL_TEST_JOIN_FAILURE", "replay"));
+        if inject { crate::shm_cache::reset_recorded_child_exit_status(); }
         let dir = make_temp_test_dir("speed2_cas_fail_closed");
         let proj_dir = dir.join("proj");
         fs::create_dir_all(proj_dir.join("CasFail"))?;
@@ -16715,6 +16840,14 @@ globs = ["Down.+"]
         .unwrap_err()
         .to_string();
         let events = trace.take_events();
+        #[cfg(unix)]
+        if inject {
+            use std::os::unix::process::ExitStatusExt;
+            let status = crate::shm_cache::take_recorded_child_exit_status();
+            crate::shm_cache::reset_recorded_child_exit_status();
+            assert!(events.iter().any(|e| e.kind == "joined_retry"));
+            assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGKILL));
+        }
         assert!(
             err.contains(
                 "In-kernel `.olean` audit rejected materialized CAS hit for module `CasFail.Base`"
@@ -16741,7 +16874,17 @@ globs = ["Down.+"]
     /// recompiled from clean source before any of its dependents is accepted or compiled.
     #[test]
     fn test_speed2_warm_adopted_audit_failure_falls_back_before_dependent_starts() -> Result<()> {
+        warm_fallback(false)
+    }
+
+    #[test]
+    fn test_join_retry_warm_adoption() -> Result<()> {
+        warm_fallback(true)
+    }
+
+    fn warm_fallback(inject: bool) -> Result<()> {
         let _env_guard = native_build_env_guard();
+        let _inject = inject.then(|| ScopedEnvVar::set("TL_TEST_JOIN_FAILURE", "1"));
         let _jobs = ScopedEnvVar::set("TURBO_LEAN_JOBS", "2");
         let dir = make_temp_test_dir("speed2_warm_fallback");
         let proj_dir = dir.join("proj");
@@ -16805,6 +16948,7 @@ globs = ["Down.+"]
             None,
         )?;
         let events = trace.take_events();
+        if inject { assert!(events.iter().any(|e| e.kind == "joined_retry")); }
         assert_eq!(
             rep.modules_up_to_date_reused, 1,
             "WarmFb.Good must still be WarmAdopted without recompiling"
@@ -17059,7 +17203,17 @@ globs = ["Down.+"]
 
     #[test]
     fn test_speed3_remote_cache_pull_push_tamper_fail_closed_and_untrusted_no_push() -> Result<()> {
+        remote_cache_roundtrip(false)
+    }
+
+    #[test]
+    fn test_async_cas_remote_push() -> Result<()> {
+        remote_cache_roundtrip(true)
+    }
+
+    fn remote_cache_roundtrip(async_cas: bool) -> Result<()> {
         let _env_guard = native_build_env_guard();
+        let _async = async_cas.then(|| ScopedEnvVar::set("TURBO_LEAN_ASYNC_CAS", "1"));
         let _bwrap_guard = BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -18395,7 +18549,18 @@ globs = ["Down.+"]
     #[test]
     fn test_hygiene_negative_control_modules_build_uncached_without_stamps_or_leakage() -> Result<()>
     {
+        hygiene_fallback(false)
+    }
+
+    #[test]
+    fn test_join_retry_waived_module() -> Result<()> {
+        hygiene_fallback(true)
+    }
+
+    fn hygiene_fallback(inject: bool) -> Result<()> {
         let _guard = native_build_env_guard();
+        let _inject = inject.then(|| ScopedEnvVar::set("TL_TEST_JOIN_FAILURE", "1"));
+        let trace = ScopedSchedulerTrace::start(None);
         let _neg = ScopedEnvVar::set(
             crate::splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
             "NegCtrl.*,NegRunner",
@@ -18431,6 +18596,7 @@ globs = ["Down.+"]
             None,
         )?;
         assert_eq!(rep.modules_compiled, 3, "{rep:?}");
+        if inject { assert!(trace.take_events().iter().any(|e| e.kind == "joined_retry" && e.modules.iter().any(|m| m == "NegCtrl.Bad"))); }
         assert!(
             rep.modules_outside_publication_gate
                 .contains(&"NegCtrl.Bad".to_string()),

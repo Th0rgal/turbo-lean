@@ -266,6 +266,13 @@ impl ArtifactStamp {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct PublicationChanged(String);
+impl std::fmt::Display for PublicationChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for PublicationChanged {}
+
 impl PublishFlockGuard {
     /// Snapshot all candidates (including missing companions) before any read, then
     /// discard the entire result if an old publisher changed the set or lock inode.
@@ -282,8 +289,7 @@ impl PublishFlockGuard {
         let stable_lock = || -> anyhow::Result<()> {
             anyhow::ensure!(
                 ArtifactStamp::at(&self.lock_path)? == legacy,
-                "Publication lock appeared or changed during artifact read: {}; retry the build",
-                self.lock_path.display()
+                PublicationChanged(format!("Publication lock appeared or changed during artifact read: {}; retry the build", self.lock_path.display()))
             );
             Ok(())
         };
@@ -296,8 +302,7 @@ impl PublishFlockGuard {
         for (path, stamp) in paths.iter().zip(before) {
             anyhow::ensure!(
                 ArtifactStamp::at(path)? == stamp,
-                "Artifact changed during publication read: {}; retry the build",
-                path.display()
+                PublicationChanged(format!("Artifact changed during publication read: {}; retry the build", path.display()))
             );
         }
         stable_lock()?;
@@ -2543,6 +2548,24 @@ fn resolve_effective_cgroup_limit_bytes_at(
 
 fn current_cgroup_v2_rel_path() -> Option<String> {
     parse_proc_self_cgroup_v2_path(&fs::read_to_string("/proc/self/cgroup").ok()?)
+}
+
+/// Remaining space before any enclosing v2 group starts throttling or OOMs.
+/// Read usage at the same level as each limit (siblings consume ancestor space).
+pub(crate) fn policy_memory_headroom() -> Option<u64> {
+    let rel = current_cgroup_v2_rel_path()?;
+    policy_memory_headroom_at(Path::new(CGROUP_V2_ROOT), &rel)
+}
+
+fn policy_memory_headroom_at(root: &Path, rel: &str) -> Option<u64> {
+    cgroup_v2_ancestor_dirs(root, rel).into_iter().filter_map(|dir| {
+        let limit = ["memory.high", "memory.max"].iter().filter_map(|file| {
+            fs::read_to_string(dir.join(file)).ok()?.trim().parse::<u64>().ok()
+        }).min()?;
+        let used = fs::read_to_string(dir.join("memory.current")).ok()
+            .and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(limit);
+        Some(limit.saturating_sub(used))
+    }).min()
 }
 
 /// Effective cgroup memory limit in bytes for this process (cgroup v2 ancestor walk; falls back
@@ -5175,6 +5198,22 @@ mod tests {
         );
         // cgroup v1 "unlimited" sentinel (PAGE_COUNTER_MAX * page size).
         assert_eq!(parse_cgroup_memory_max_bytes("9223372036854771712"), None);
+    }
+
+    #[test]
+    fn policy_headroom_accounts_for_siblings_and_throttling() {
+        let root = cgroup_fixture_root("policy-headroom");
+        let leaf = root.join("worker");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("memory.max"), "800").unwrap();
+        fs::write(leaf.join("memory.current"), "100").unwrap();
+        fs::write(root.join("memory.high"), "1000").unwrap();
+        fs::write(root.join("memory.max"), "max").unwrap();
+        fs::write(root.join("memory.current"), "900").unwrap();
+        assert_eq!(policy_memory_headroom_at(&root, "/worker"), Some(100));
+        fs::write(root.join("memory.current"), "1001").unwrap();
+        assert_eq!(policy_memory_headroom_at(&root, "/worker"), Some(0));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

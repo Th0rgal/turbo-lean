@@ -132,3 +132,10 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
   - **`K` (`TURBO_LEAN_CP_SCHED=1`)**: Falsified as a general scheduler (`Batteries 16j` **`+37.59%`**, `Cedar 4j` **`+19.14%`**, `Cedar 16j` `-0.74%` -> `R-15`).
   - **`H` (`TURBO_LEAN_JOIN_AUDIT=1`)**: Mixed (`B16 +0.61%`, `C16 -9.47%`; `2` and `15` join plans with `0` retries).
 - **Outcome**: **`PARTIAL` (durable receipts integrated; switches kept opt-in; `K` retired as `R-15`)** -> seeds **`EXP-A08`** (`H-A16` crash-safe multi-module group-commit CAS durability eliminating `95%+` of serial per-blob/per-directory `fsync` barriers + `H-A17` nonblocking path-referenced CAS handoff).
+
+### `EXP-A08` — Grouped CAS and path handoff
+- **PARTIAL**: `5ba7a076` → `5417bd5e`. [Receipt](programs/cold-build/EXP-A08.md), [78 runs](programs/cold-build/EXP-A08.csv), [pairs and traces](programs/cold-build/EXP-A08.json). G won 10/12 fast pairs but Cedar 16j regressed 13.53% wall and 18.24% CPU. Keep opt-in. One VM destroyed, $0.50 closed.
+
+### `EXP-A09` — Writer-side authority commits and reusable sync lanes
+- **PROTOTYPE** on `db80f594`. Same opt-in controls as A08. Keep live, ancestry, snapshot and policy validation on the accepting thread; enqueue the resulting rows and CSimp actions for the same transaction as the module. Metadata-only hits still drain through the writer. A failed group fails the build. Admission no longer waits for those writes, but artifact locks, snapshot preparation and remote operations can still take time.
+- **Hypothesis**: reusing up to six sync lanes removes repeated thread startup for singleton groups (275/288 in C16G). Limit groups to 128 file items, drain every barrier reply and join workers at writer exit. Measure `cas_prepare`→`cas_prepared`→`cas_enqueue`, `authority_prepare`→`authority_prepared`, `ingest_wait`→`ingest_ready`, `cas_metadata` and transaction overlap on separate fast and audit traces. Require wins without CPU regressions across both widths and both corpora before promotion. No default change.
