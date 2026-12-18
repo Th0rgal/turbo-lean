@@ -1651,8 +1651,9 @@ pub(super) fn plan_replay_slices_with(
 /// beside a resident process that it does not fit next to. A zero budget admits everything
 /// (count-only scheduling).
 ///
-/// D05-01 (EXP-C05 Stage 1): estimates can be far too low (a 32-module Mathlib slice estimated
-/// under 4.8 GiB peaked at 34 GiB beside an 11.9 GiB sibling and pinned the cgroup at
+/// D05-01 (EXP-C05 Stage 1): estimates can be far too low (a Mathlib slice of about 32 modules,
+/// inferred from its argv word count, estimated under 4.8 GiB peaked at 34,081 MiB beside an
+/// 11,876 MiB sibling and pinned the cgroup at
 /// `memory.high`). So each admitted child is charged the larger of its estimate and its observed
 /// anonymous RSS ([`Self::observe`]): a grown child holds the budget it really uses and blocks
 /// further admissions. Above the preemption threshold ([`Self::with_preemption_mb`]) with two or
@@ -4981,8 +4982,8 @@ mod memory_admission_tests {
     }
 
     /// D05-01: preemption only above the threshold, never of a child running alone, one victim
-    /// at a time, and never the anchor (largest charge): the Stage 1 pair keeps the 34 GiB child
-    /// and preempts its 11.9 GiB sibling.
+    /// at a time, and never the anchor (largest charge): the Stage 1 pair keeps the 34,081 MiB child
+    /// and preempts its 11,876 MiB sibling.
     #[test]
     fn preemption_keeps_the_largest_child_and_takes_one_younger_victim_at_a_time() {
         let adm = MemoryAdmission::new(17_359).with_preemption_mb(34_719);
@@ -5127,8 +5128,8 @@ mod memory_admission_tests {
     }
 
     /// D05-01 correctness and bounded concurrency on the Stage 1 tail. Every slice is recorded
-    /// exactly once, only from a successful attempt; the 34 GiB slice is never preempted; its
-    /// 11.9 GiB sibling is, and replays after the parallel phase, so the two never complete
+    /// exactly once, only from a successful attempt; the 34,081 MiB slice is never preempted; its
+    /// 11,876 MiB sibling is, and replays after the parallel phase, so the two never complete
     /// side by side; no slice runs more than twice. Without preemption (the Stage 1 build) the
     /// two heavy slices run side by side to their peaks, as on the VM.
     #[test]

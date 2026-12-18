@@ -70,7 +70,9 @@ For category 4, `verifier_boundary_direct_callees_are_reviewed` pins the direct 
 | Commit | Pinned names | With body digest | Name-only | Hashed boundary entries |
 | --- | --- | --- | --- | --- |
 | `4fab301` | 88 | 68 | 20 | 66 (65 Rust items + `PolicyGates.lean`) |
-| this commit | 105 | 85 | 20 | 86 (85 Rust items + `PolicyGates.lean`) |
+| `4f9f1f0` | 105 | 85 | 20 | 86 (85 Rust items + `PolicyGates.lean`) |
+| `85b0d53` (D05-01) | 116 | 96 | 20 | 87 |
+| this commit (row-writer coverage) | 126 | 105 | 21 | 97 (96 Rust items + `PolicyGates.lean`) |
 
 **Name-only entries: actual implementations reviewed.** Each `?::` name below was resolved by hand at every call site in the boundary items:
 
@@ -81,6 +83,8 @@ For category 4, `verifier_boundary_direct_callees_are_reviewed` pins the direct 
 | `new` | `blake3::Hasher`, `Command`, collections; `MemoryAdmission`, `Permits`, `ResidentBudgetRelease`, `ReplayLookupBatchCache::new` | constructors. The cache's lookup methods `is_{replayed,audited}_in_store_with_binds_policy` are hashed. |
 | `command` | local closure in `compile_embedded_zygote_modules` → `zygote_compile_command` | inside a hashed item; the callee is hashed |
 | `acquire`, `retire`, `start` (`SpineRouting::start`) | admission/spine permits, spine retirement and routing | non-verdict: they route, admit or fall back to classic replay, never accept |
+| `begin` | `DigestIndexSession::begin` (a digest-index cache session, from `import_bundle`) | plumbing |
+| `canonical_digest`, `is_hex64`, `lp` (`authority_pack.rs`; other files define the same names) | the bytes the bundle signature covers, their length-prefix encoding, and entry-digest well-formedness | **verdict-bearing: hashed** |
 | `binding` | `ClosureSnapshot::binding` → `MaterializedClosure::binding` | **verdict-bearing: now hashed** (qualified headers) |
 | `replay` | `SpineRouting::replay` → `SpineForks::replay` → `confirm` (exit status 0 plus the per-module verdict) → `wait_exit` → `SpineServer::child_status`; `SpineServer::start` builds the spine worker's arguments | **verdict-bearing: now hashed** |
 | `snapshot_pinned_dir_raw_fd` (pinned name-only at `4fab301`) | the pinned snapshot directory the worker reads | **verdict-bearing: now hashed.** Its two `cfg` variants were merged into one function with identical behaviour. |
@@ -94,6 +98,14 @@ Hashing `binding` exposed its helpers. These are now hashed too:
 The next layer (`read_file_digest_opts`, `probe_ctime_fence`, the toolchain-builtin checks) is pinned with body digests.
 
 **Qualified headers.** `impl T / fn m` names a method whose name its file defines more than once. Such methods are never taken as "already hashed" by name, so other same-named calls stay listed. The scanner also ignores `fn` inside header strings.
+
+**Row-writer coverage.** Hashing the import writers (`import_bundle`, `import_attested_replayed_oleans`) exposed their verdict-bearing callees. These are hashed:
+- bundle signature verification and header checks (`verify_bundle`, `check_header`, `canonical_digest`, `lp`, `is_hex64`);
+- import-side closure binding (`ensure_live_closure_unchanged`, `materialize_bound_audit_closure`);
+- the indexed artifact digest (`compute_replayed_olean_ilean_digest_indexed`);
+- the disallowed replay roots (`project_disallowed_replay_store_roots`).
+
+The next layer (`bind_audit_closure`, `ClosureSnapshot::materialize`, bundle bounds, hex decoding) is pinned with body digests.
 
 **Revisit at integration.** Classify the new direct callees and re-review the name-only entries when integrating #896 (`bf0cde02`) and #897. Both move code under `snapshot_authority_recorder`, `install_authority_rows` and `kernel_replay_modules_exec_pinned`.
 
@@ -145,7 +157,7 @@ It fails on the old rule (`left: [] right: ["Dz.A"]`).
 | Wrapper the C05 boundary names | Logic moved to (#896) |
 | --- | --- |
 | `snapshot_authority_recorder` (`zygote/audit.rs`) | `snapshot_authority_preparer`, `VerifiedAuthorityRow::as_row` |
-| `install_authority_rows` (`db.rs`) | `install_authority_rows_inner`, plus the grouped path `install_verified_group_rows` / `publish_verified_group` |
+| `install_authority_rows` (`db.rs`) | `install_authority_rows_inner`, plus the grouped publication path `publish_verified_group` → `stage_batch_inner` → `install_verified_group_rows` (`db.rs:2753`: `self.install_verified_group_rows(rows, Some(&tx))`) |
 | `kernel_replay_modules_exec_pinned` (`zygote/audit.rs`) | `replay_with_slot_limit` |
 
 A trial rebase of C05 onto `bf0cde02` conflicts in `kernel_replay_modules_exec_pinned`, which the spine, D3 and D04-01 commits rewrote. It was aborted; integration resolves it after #896 merges.
@@ -155,11 +167,24 @@ A trial rebase of C05 onto `bf0cde02` conflicts in `kernel_replay_modules_exec_p
 - `impl VerifiedAuthorityRow`, or `fn as_row` if that name is unique in its file;
 - `fn install_authority_rows_inner`;
 - `fn replay_with_slot_limit`;
-- `fn install_verified_group_rows` and `fn publish_verified_group`, if they write or select authority rows (the row-writer rule).
+- the whole authority path of the grouped publication, hop by hop. Traced at `bf0cde02`:
+  1. **Selection:** in `module_builder/publish.rs` (inside `build_project_modules_native_inner`, ~line 9024), `snapshot_authority_preparer(store, &cfg, &snap, …)` prepares `VerifiedAuthorityRow`s for `rep_mods`/`aud_mods`. They are routed to accepted jobs by `row.module` and grouped (~7056). This selection site must be extracted into a named function and hashed; hashing all of `build_project_modules_native_inner` would bind every build edit.
+  2. **Publish:** `publish.rs:7079` calls `publish_verified_group(group, observations, &rows, …)` (`db.rs:2573`). It enforces the trusted domain for rows, then goes either directly to `install_verified_group_rows(rows, None)` (no CAS actions, `db.rs:2603`) or through `stage_batch_inner(…, rows)` (`db.rs:2609`), which installs inside its CAS transaction at `db.rs:2753`: `self.install_verified_group_rows(rows, Some(&tx))`.
+  3. **Group install:** `install_verified_group_rows` (`db.rs:3613`) requires a single `roots` set, maps rows through `VerifiedAuthorityRow::as_row`, and calls `install_authority_rows_inner(…, outer)` (`db.rs:3621`).
+
+  So `fn publish_verified_group`, `fn stage_batch_inner`, `fn install_verified_group_rows`, `fn install_authority_rows_inner`, `fn as_row` (or `impl VerifiedAuthorityRow / fn as_row`), `fn snapshot_authority_preparer` and the extracted selection function all become boundary items. `stage_batch_inner` is large CAS staging code: hashing it whole binds CAS edits too, so the alternative is to narrow the hop by moving the in-transaction install into a small hashed function.
 
 Moved logic that no item can name, such as a closure, is bound by bumping `AUTHORITY_SEMANTICS_VERSION` instead.
 
-**Enforcement, not memory.** On the rebase, the wrappers' text changes, so the digest changes once (a one-time invalidation). `verifier_boundary_direct_callees_are_reviewed` then fails and names every new direct callee, so the integration cannot land until each one is classified.
+**Enforcement, not memory.** On the rebase, the wrappers' text changes, so the digest changes once (a one-time invalidation). `verifier_boundary_direct_callees_are_reviewed` then fails and names every new direct callee of a boundary item.
+
+That tripwire alone would **miss** the grouped publication path: it enters from `build_project_modules_native_inner` (not a boundary item) and reaches `install_authority_rows_inner` without passing through the hashed `install_authority_rows`. So the integration also extends `AUTHORITY_ROW_SINKS` with `install_authority_rows_inner` and `install_verified_group_rows`. `verifier_boundary_covers_every_authority_row_writer` then fails until every function that calls a sink is a hashed item.
+
+That test is on this branch now with the current sink, `install_authority_rows`. It found two unhashed row writers, now hashed:
+- `authority_pack.rs::import_bundle`;
+- `db.rs::import_attested_replayed_oleans` (signed-bundle import, which selects the rows a bundle grants).
+
+The test is line-based. Callers are attributed to the nearest preceding `fn` header, so a sink called from a closure counts against its enclosing function.
 
 **Mutation tests (on this branch):**
 - `verifier_boundary_extracted_helper_is_flagged_then_bound` reproduces the #896 pattern on a synthetic crate:
@@ -209,10 +234,15 @@ Phase-wide memory peaks:
 - PSI full avg60 reached 56.08;
 - OOM kills: 0; `bad_alloc`: none.
 
-The largest child was pid 177111, a slice headed by `Mathlib.MeasureTheory.Measure.TotalVariation.Defs`, `Probability.Kernel.WithDensity` and `Probability.Kernel.RadonNikodym`, at 34,081 MiB. That is 7.1× the heaviest estimate. The second was a `TauCeti.NumberTheory.ClassFieldTheory…` slice at 11,876 MiB HWM.
+The largest child was pid 177111, a slice headed by `Mathlib.MeasureTheory.Measure.TotalVariation.Defs`, `Probability.Kernel.WithDensity` and `Probability.Kernel.RadonNikodym`. Its observed HWM was **34,081 MiB (33.28 GiB)**, 7.1× the heaviest estimate.
+
+**Slice size: about 32 modules (inferred).** The full argv was never retrieved, so this is an inference, not a measurement:
+- the worker measured `wc -w` = 34 on pid 177111's cmdline (seq 573/574);
+- at `7fc24dd`, `audit.rs:2116-2117` builds the closure child as the binary, then `--kernel-replay-closure`, then one argument per module;
+- 34 − 2 = 32 modules, which matches the 64 modules still remaining across the two live children (15,930 − 15,866). The second was a `TauCeti.NumberTheory.ClassFieldTheory…` slice at 11,876 MiB HWM.
 
 **Findings.**
-1. **D3 cost model (R-16 follow-up).** Per-slice estimates come from `.olean` sizes, and one 4-module slice needed 34 GiB. Admission kept live anon (44.5 GiB) above its own 34.7 GiB budget because it admits on estimates rather than observed RSS. Two children then held the cgroup at `memory.high`: replay stopped advancing, with no kill and no error. That is the infeasible-memory STOP class, by stall rather than OOM.
+1. **D3 cost model (R-16 follow-up).** Per-slice estimates come from `.olean` sizes, and one slice of about 32 modules (inferred, above) peaked at 34,081 MiB. Its estimate was below a quarter of the budget, so the heavy-slice split into runs of 4 never applied. Admission kept live anon (44.5 GiB) above its own 34.7 GiB budget because it admits on estimates rather than observed RSS. Two children then held the cgroup at `memory.high`: replay stopped advancing, with no kill and no error. That is the infeasible-memory STOP class, by stall rather than OOM.
    Candidate fixes for Stage 2:
    - admission on measured RSS (or a per-module RSS table recorded from replay);
    - a slice-size cap of 1 for modules above an RSS threshold;
@@ -241,7 +271,7 @@ The parallel scheduling loop moved into `drive_replay_slices`, a generic driver 
 | Test | What it checks |
 | --- | --- |
 | `observed_rss_charges_the_slot_and_blocks_admission` | Using the Stage 1 numbers, a child at 34,081 MiB keeps newcomers out. |
-| `preemption_keeps_the_largest_child_and_takes_one_younger_victim_at_a_time` | The Stage 1 pair keeps the 34 GiB child and preempts its 11.9 GiB sibling. No preemption below the threshold, alone, or when disabled. |
+| `preemption_keeps_the_largest_child_and_takes_one_younger_victim_at_a_time` | The Stage 1 pair keeps the 34,081 MiB child and preempts its 11,876 MiB sibling. No preemption below the threshold, alone, or when disabled. |
 | `driver_replays_the_stage1_tail_without_coresident_peaks` | The real driver on the simulated Stage 1 tail (two heavy slices plus six small, 4 workers): every slice recorded exactly once, only from a successful attempt; the 34 GiB slice never preempted; the sibling preempted and replayed after the parallel phase; at most 2 attempts per slice; no co-resident completion. With preemption off (the Stage 1 build), the two heavy slices complete side by side, as on the VM. Passed 5 of 5 repeats. |
 | `driver_fails_closed_on_errors_and_never_records_a_preempted_attempt` | A rejection still cancels the run, and no later slice is recorded. A preempted slice is recorded once, after its solo replay. |
 | `preemption_kill_reaches_only_kernel_replay_children` | On real processes: the RSS sampler works, and the kill refuses a non-replay process. |
@@ -249,7 +279,7 @@ The parallel scheduling loop moved into `drive_replay_slices`, a generic driver 
 Regression: the unit suites pass 197/197 (verifier, mutation, closure, scope, spine, admission, authority, replay), and `p5_cow_zygote_pool` passes 15/15 with real replay children running through the new driver. The tripwire now pins 116 names: 96 with body digest and 20 name-only.
 
 **What this does not establish.**
-- Whether the 34 GiB slice completes alone under 45 GiB. On the VM it held flat at 34,078 MiB while throttled.
-- Whether 4-module or singleton slices would have lower peaks. That depends on where the RSS goes, which only a VM run with the new calibration logs can show.
+- Whether the inferred ~32-module slice (HWM 34,081 MiB) completes alone under 45 GiB. On the VM it held flat at 34,078 MiB while throttled.
+- Whether smaller slices (for example 4 modules, or singletons) would have lower peaks. That depends on where the RSS goes, which only a VM run with the new calibration logs can show.
 
 A Stage 2 VM would test both. It needs Director review first; no paid retry has been made.

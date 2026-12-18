@@ -868,6 +868,8 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn parse_project_ffi_allow",
             "fn snapshot_pinned_dir_raw_fd",
             "fn drive_replay_slices",
+            "fn ensure_live_closure_unchanged",
+            "fn materialize_bound_audit_closure",
         ],
     ),
     (
@@ -913,6 +915,7 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn compute_env_digest_with_binds_policy",
             "fn is_replayed_in_store_with_binds_policy",
             "fn is_audited_in_store_with_binds_policy",
+            "fn project_disallowed_replay_store_roots",
         ],
     ),
     (
@@ -924,6 +927,7 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn record_kernel_replayed_olean",
             "fn record_kernel_audited_olean",
             "fn install_authority_rows",
+            "fn import_attested_replayed_oleans",
         ],
     ),
     (
@@ -958,6 +962,16 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
     ),
     ("zygote/budget.rs", include_str!("budget.rs"), &["fn is_strict_standard_axioms_env"]),
     ("trusted_tools.rs", include_str!("../trusted_tools.rs"), &["fn trusted_sys_path"]),
+    (
+        "authority_pack.rs",
+        include_str!("../authority_pack.rs"),
+        &["fn import_bundle", "fn verify_bundle", "fn check_header", "fn canonical_digest", "fn lp", "fn is_hex64"],
+    ),
+    (
+        "zygote/digest_index.rs",
+        include_str!("digest_index.rs"),
+        &["fn compute_replayed_olean_ilean_digest_indexed"],
+    ),
     (
         "zygote/closure.rs",
         include_str!("closure.rs"),
@@ -5691,6 +5705,8 @@ mod worker_embed_tests {
                 "splitter.rs",
                 "zygote/budget.rs",
                 "trusted_tools.rs",
+                "authority_pack.rs",
+                "zygote/digest_index.rs",
                 "zygote/closure.rs",
                 "../../../lean/TurboLean/PolicyGates.lean",
             ]
@@ -5745,25 +5761,26 @@ mod worker_embed_tests {
         "zygote/budget.rs::append_memory_kill_note", "zygote/budget.rs::apply_worker_rlimit",
         "module_builder/freshness.rs::artifact_hash_shm_allowed", "?::as_ref", "?::as_str",
         "zygote/budget.rs::audit_timeout_ms", "splitter.rs::audited_pinned_modules_policy",
-        "db.rs::authority_row_mac", "?::binding", "db.rs::bytes",
+        "db.rs::authority_row_mac", "?::begin", "zygote/audit.rs::bind_audit_closure",
+        "zygote/closure.rs::bind_failure_detail", "?::binding", "db.rs::bytes",
         "module_builder/freshness.rs::canonicalize_dir_cached",
         "module_builder/host_effects.rs::canonicalize_path_with_missing_tail",
-        "zygote/budget.rs::child_rlimit_mb", "zygote/spine.rs::child_status", "zygote/closure.rs::clear",
-        "module_builder/freshness.rs::clone", "zygote/closure.rs::closure_cache_base",
-        "zygote/spine.rs::collect", "?::command", "lake_build/build.rs::commit",
-        "zygote/worker.rs::compiler_failure", "db.rs::compute_import_cone_mac",
+        "authority_pack.rs::check_bundle_bounds", "zygote/budget.rs::child_rlimit_mb",
+        "zygote/spine.rs::child_status", "zygote/closure.rs::clear", "module_builder/freshness.rs::clone",
+        "zygote/closure.rs::closure_cache_base", "zygote/spine.rs::collect", "?::command",
+        "lake_build/build.rs::commit", "zygote/worker.rs::compiler_failure", "db.rs::compute_import_cone_mac",
         "db.rs::compute_kernel_authority_mac", "zygote/spine.rs::confirm", "zygote/closure.rs::ctime_ns",
-        "splitter.rs::current_policy_identity", "?::default", "?::drop",
-        "zygote/worker.rs::ensure_zygote_binary_at", "zygote/budget.rs::error_names_definite_memory_cap",
-        "zygote/budget.rs::error_names_memory_cap", "splitter.rs::extra_allowed_axiom_patterns",
-        "db.rs::extract_file_stat_tuple", "zygote/spine.rs::finish_one",
-        "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
-        "kernel.rs::from_str", "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
-        "zygote/budget.rs::inbound_setting", "?::is_empty",
-        "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
+        "splitter.rs::current_policy_identity", "pack/manifest.rs::decode_hex_fixed", "?::default", "?::drop",
+        "db.rs::emit_replay_skip_note", "zygote/worker.rs::ensure_zygote_binary_at",
+        "zygote/budget.rs::error_names_definite_memory_cap", "zygote/budget.rs::error_names_memory_cap",
+        "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple",
+        "zygote/spine.rs::finish_one", "shm_cache.rs::forgive_child_exit_status", "?::from",
+        "zygote/closure.rs::from_meta", "kernel.rs::from_str", "?::get",
+        "db.rs::get_or_create_verified_replay_hmac_key_checked", "zygote/budget.rs::inbound_setting",
+        "?::is_empty", "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
         "db.rs::is_store_outside_disallowed_roots", "zygote/closure.rs::is_toolchain_dir_match",
         "db.rs::is_well_formed", "zygote/audit.rs::live_children", "?::load", "zygote/spine.rs::lock",
-        "db.rs::mac_eq", "zygote/budget.rs::memory_kill_note",
+        "db.rs::mac_eq", "zygote/closure.rs::materialize", "zygote/budget.rs::memory_kill_note",
         "zygote/dispatch.rs::module_name_to_lean_paths", "module_builder/dag.rs::module_name_to_rel_slash",
         "?::new", "?::next", "zygote/dispatch.rs::normalized_policy_csv", "db.rs::note_authority_row",
         "db.rs::now_unix", "zygote/audit.rs::observe", "zygote/audit.rs::observed_mb",
@@ -5785,16 +5802,92 @@ mod worker_embed_tests {
         "zygote/closure.rs::run", "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
         "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd_observed",
         "zygote/closure.rs::run_digest_test_hook", "?::send", "zygote/audit.rs::set_pid",
-        "zygote/audit.rs::set_resident", "?::spawn", "zygote/closure.rs::split_lean_path",
-        "splitter.rs::split_lean_source_fast_no_cone", "?::start", "zygote/spine.rs::submit",
-        "zygote/closure.rs::take", "c_abi.rs::turbo_spec_verify_hygiene_item_admitted",
-        "module_builder/freshness.rs::update_lp", "db.rs::upsert", "zygote/spine.rs::wait_exit",
-        "zygote/audit.rs::with_preemption_mb", "zygote/spine.rs::with_server", "?::write", "db.rs::write_tx",
+        "zygote/audit.rs::set_resident", "db.rs::skipped_replay_attestations_note", "?::spawn",
+        "zygote/closure.rs::split_lean_path", "splitter.rs::split_lean_source_fast_no_cone", "?::start",
+        "zygote/spine.rs::submit", "zygote/closure.rs::take",
+        "module_builder/host_effects.rs::try_build_lean_search_path",
+        "c_abi.rs::turbo_spec_verify_hygiene_item_admitted", "module_builder/freshness.rs::update_lp",
+        "db.rs::upsert", "zygote/spine.rs::wait_exit", "zygote/audit.rs::with_preemption_mb",
+        "zygote/spine.rs::with_server", "?::write", "db.rs::write_tx",
         "zygote/worker.rs::zygote_scratch_lean_path", "zygote/worker.rs::zygote_scratch_olean_path",
+        "zygote/worker.rs::zygote_verifier_digest",
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "d933e96643f245b913e8b4676c3f6458a33e5faed3b6413457633f8f7c873ea9";
+        "b37951b363e63614d994253285a508d357acc5c22fded74dd0790d8ca23dd954";
+
+    /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
+    /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.
+    fn production_sources() -> Vec<(String, String)> {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut dirs = vec![src_dir.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "tests.rs") {
+                    let mut text = fs::read_to_string(&p).unwrap();
+                    if let Some(i) = text.find("\n#[cfg(test)]\nmod ") {
+                        text.truncate(i);
+                    }
+                    files.push((p.strip_prefix(&src_dir).unwrap().to_string_lossy().into_owned(), text));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// The functions that write authority rows: every row reaches the store through one of these.
+    /// At the #896 integration its grouped sinks join (`install_authority_rows_inner`,
+    /// `install_verified_group_rows`), which makes its publication path (`publish_verified_group`
+    /// → `stage_batch_inner` → `install_verified_group_rows`) and the publish-side selection site
+    /// that prepares the rows (`snapshot_authority_preparer` from
+    /// `build_project_modules_native_inner`, to be extracted into a named function) boundary
+    /// items too.
+    const AUTHORITY_ROW_SINKS: &[&str] = &["install_authority_rows"];
+
+    /// Row-writer rule, by construction: every function that calls an authority-row sink (and
+    /// every sink) is a hashed boundary item, so rows a permissive build granted never survive a
+    /// stricter one. Unlike the direct-callee tripwire this follows the sinks back to their
+    /// callers, so a path that reaches a sink from outside the boundary (the #896 publication
+    /// path) fails here.
+    #[test]
+    fn verifier_boundary_covers_every_authority_row_writer() {
+        use std::collections::BTreeSet;
+        let hashed: BTreeSet<&str> = VERIFIER_RUST_BOUNDARY
+            .iter()
+            .flat_map(|(_, _, headers)| headers.iter().filter_map(|h| h.rsplit(" / ").next().unwrap().strip_prefix("fn ")))
+            .collect();
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut writers: BTreeSet<(String, String)> = BTreeSet::new();
+        for (path, text) in production_sources() {
+            let mut current: Option<String> = None;
+            for line in text.lines() {
+                let t = line.trim_start();
+                let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub(super) ")).or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
+                if let Some(rest) = t.strip_prefix("fn ") {
+                    current = Some(rest.bytes().take_while(|&c| ident(c)).map(char::from).collect());
+                    continue;
+                }
+                for sink in AUTHORITY_ROW_SINKS {
+                    let call = format!("{sink}(");
+                    let hit = line.match_indices(&call).any(|(i, _)| i == 0 || !ident(line.as_bytes()[i - 1]));
+                    if hit && !line.trim_start().starts_with("//") {
+                        writers.insert((path.clone(), current.clone().unwrap_or_default()));
+                    }
+                }
+            }
+        }
+        let unhashed: Vec<_> = writers.iter().filter(|(_, f)| !hashed.contains(f.as_str())).collect();
+        assert!(unhashed.is_empty(), "authority-row writers outside the verifier boundary: {unhashed:?}");
+        assert!(AUTHORITY_ROW_SINKS.iter().all(|s| hashed.contains(s)), "every sink is hashed");
+        for expected in ["record_kernel_replayed_olean", "record_kernel_audited_olean", "import_attested_replayed_oleans", "import_bundle"] {
+            assert!(writers.iter().any(|(_, f)| f == expected), "{expected} writes rows: {writers:?}");
+        }
+    }
 
     /// The crate functions that the Rust items of `boundary` call directly (`name(`, `.name(`,
     /// `name::<..>(`) and that are not themselves boundary items: name -> `Some((file, text))` when
@@ -5866,26 +5959,7 @@ mod worker_embed_tests {
     /// non-semantic with the values printed below.
     #[test]
     fn verifier_boundary_direct_callees_are_reviewed() {
-        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        // Production text of every crate source: `tests.rs` files and a top-level
-        // `#[cfg(test)] mod` (and everything after it) are skipped.
-        let mut files: Vec<(String, String)> = Vec::new();
-        let mut dirs = vec![src_dir.clone()];
-        while let Some(d) = dirs.pop() {
-            for e in fs::read_dir(&d).unwrap() {
-                let p = e.unwrap().path();
-                if p.is_dir() {
-                    dirs.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "tests.rs") {
-                    let mut text = fs::read_to_string(&p).unwrap();
-                    if let Some(i) = text.find("\n#[cfg(test)]\nmod ") {
-                        text.truncate(i);
-                    }
-                    files.push((p.strip_prefix(&src_dir).unwrap().to_string_lossy().into_owned(), text));
-                }
-            }
-        }
-        files.sort();
+        let files = production_sources();
         let callees = boundary_direct_callees(VERIFIER_RUST_BOUNDARY, &files);
         let listed: Vec<String> = callees
             .iter()
