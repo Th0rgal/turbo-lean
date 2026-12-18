@@ -1696,6 +1696,15 @@ impl MemoryAdmission {
         self.cv.notify_all();
     }
 
+    /// The resident process is gone: atomically drop its resident share and hold `reserved_mb`
+    /// as plain budget shaping instead (D04-01).
+    pub(super) fn transition_resident_to_reserved(&self, reserved_mb: u64) {
+        let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        self.resident_mb.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.reserved_mb.store(reserved_mb, std::sync::atomic::Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
     pub(super) fn set_reserved(&self, mb: u64) {
         let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
         self.reserved_mb.store(mb, std::sync::atomic::Ordering::SeqCst);
@@ -1749,6 +1758,27 @@ impl MemoryAdmission {
         }
         *g = g.saturating_add(est);
         Some(AdmissionSlot { admission: self, mb: est })
+    }
+}
+
+/// One-shot release of a resident process's admission share (D04-01): `release` always ends the
+/// resident process via `stop` (which may find it already gone) and, exactly once, moves its
+/// share from resident to plain reservation, whether or not this call was the one that stopped it.
+pub(super) struct ResidentBudgetRelease {
+    released: std::sync::atomic::AtomicBool,
+    reserved_after_mb: u64,
+}
+
+impl ResidentBudgetRelease {
+    pub(super) fn new(reserved_after_mb: u64) -> Self {
+        Self { released: std::sync::atomic::AtomicBool::new(false), reserved_after_mb }
+    }
+
+    pub(super) fn release(&self, admission: &MemoryAdmission, stop: impl FnOnce() -> bool) {
+        let _ = stop();
+        if !self.released.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            admission.transition_resident_to_reserved(self.reserved_after_mb);
+        }
     }
 }
 
@@ -2056,12 +2086,13 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     if let Some(sp) = &spine {
         admission.set_resident(sp.spine_est_mb);
     }
-    // Stopping the spine returns its share: the classic children's share applies again.
+    // Stopping the spine returns its share: the classic children's share applies again. The
+    // release is decoupled from who stopped the server (D04-01): a server that already died
+    // inside a failed exchange (`SpineForks::with_server`) must still free its resident share,
+    // or an oversized classic fallback would wait for it forever.
+    let spine_budget = ResidentBudgetRelease::new(spine_anon_mb.saturating_sub(anon_budget_mb));
     let stop_spine = |why: &str| {
-        if spine.as_ref().is_some_and(|sp| sp.retire(why)) {
-            admission.set_resident(0);
-            admission.set_reserved(spine_anon_mb.saturating_sub(anon_budget_mb));
-        }
+        spine_budget.release(&admission, || spine.as_ref().is_some_and(|sp| sp.retire(why)));
     };
     // C04-10: a slice that does not fit beside the resident spine stops it first.
     let retire_spine = || stop_spine("a slice does not fit beside it in the memory budget");
@@ -4643,6 +4674,49 @@ mod module_kernel_audit_reply_tests {
 #[cfg(test)]
 mod memory_admission_tests {
     use super::*;
+
+    #[test]
+    fn failed_spine_server_releases_resident_budget_for_oversized_classic_fallback() {
+        // Serial: the spine (7_000 of 10_000) died inside a failed exchange, so stopping it again
+        // finds nothing (`stop` returns false); the 9_000 classic fallback must still be admitted.
+        let adm = MemoryAdmission::new(10_000);
+        adm.set_resident(7_000);
+        let rel = ResidentBudgetRelease::new(0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let retire = || rel.release(&adm, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let got = adm.acquire_with(9_000, &|| false, &retire).is_some();
+                let _ = tx.send(got);
+            });
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "no deadlock");
+        });
+        assert_eq!(adm.resident_mb.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Parallel: another slot is held while the fallback waits; once it drops, the fallback
+        // (still oversized beside the stale resident share) retires it and is admitted.
+        let adm = MemoryAdmission::new(10_000);
+        adm.set_resident(7_000);
+        let rel = ResidentBudgetRelease::new(0);
+        let retire = || rel.release(&adm, || false);
+        let held = adm.acquire(1_000, &|| false).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let got = adm.acquire_with(9_000, &|| false, &retire).is_some();
+                let _ = tx.send(got);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(true), "no deadlock");
+        });
+        // The release happens once even when several waiters retire.
+        rel.release(&adm, || false);
+        assert_eq!(adm.resident_mb.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn admission_fits_estimates_in_budget_and_runs_oversized_alone() {
