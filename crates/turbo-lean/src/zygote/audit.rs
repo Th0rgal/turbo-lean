@@ -555,6 +555,40 @@ pub(crate) fn snapshot_authority_recorder<'a>(
     live_lean_path_env: &str,
     extra_root_lib: Option<&Path>,
 ) -> Result<impl FnMut(&[String], &[String]) -> Result<()> + 'a> {
+    let mut prepare = snapshot_authority_preparer(store, cfg, snap, live_lean_path_env, extra_root_lib)?;
+    Ok(move |replayed: &[String], audited: &[String]| {
+        for row in prepare(replayed, audited)? {
+            store.install_authority_rows(&[row.as_row()], &row.roots)?;
+        }
+        Ok(())
+    })
+}
+
+/// Only constructed after validating the entire bound snapshot. Capture the policy
+/// on the accepting thread; never reconstruct it from a writer's environment.
+pub(crate) struct VerifiedAuthorityRow {
+    pub(crate) module: String,
+    artifact: String,
+    environment: String,
+    policy: Option<String>,
+    toolchain: String,
+    pub(crate) roots: std::sync::Arc<[PathBuf]>,
+}
+
+impl VerifiedAuthorityRow {
+    pub(crate) fn as_row(&self) -> crate::db::AuthorityRow<'_> {
+        crate::db::AuthorityRow {
+            module_name: &self.module, artifact_digest: &self.artifact,
+            environment_digest: &self.environment, replay_version: ZYGOTE_REPLAY_VERSION,
+            toolchain_hash: &self.toolchain, policy_digest: self.policy.as_deref(),
+        }
+    }
+}
+
+pub(crate) fn snapshot_authority_preparer<'a>(
+    store: &'a TurboStore, cfg: &'a crate::module_builder::ProjectConfig,
+    snap: &'a ClosureSnapshot, live_lean_path_env: &str, extra_root_lib: Option<&Path>,
+) -> Result<impl FnMut(&[String], &[String]) -> Result<Vec<VerifiedAuthorityRow>> + 'a> {
     let (snap_lp, _) = ensure_bound_audit_closure(snap, "audit_record_authority")?;
     let parent_snap_lp = snapshot_parent_search_path(snap).unwrap_or(snap_lp);
     let live_batch = crate::module_builder::ReplayLookupBatchCache::new_with_extra_root_lib(
@@ -589,7 +623,7 @@ pub(crate) fn snapshot_authority_recorder<'a>(
         };
         Ok((snap_olean, live_batch.is_root_module_olean(orig_olean)))
     }
-    let record = move |replayed: &[String], audited: &[String]| -> Result<()> {
+    let record = move |replayed: &[String], audited: &[String]| -> Result<Vec<VerifiedAuthorityRow>> {
         let mods = replayed.iter().map(|m| (m, false));
         let mut rows = Vec::with_capacity(replayed.len() + audited.len());
         for (m, is_audit) in mods.chain(audited.iter().map(|m| (m, true))) {
@@ -616,28 +650,11 @@ pub(crate) fn snapshot_authority_recorder<'a>(
         // before any row is written: each check re-stats the whole closure, so a check per
         // module made recording a large cone (Mathlib) quadratic.
         ensure_bound_audit_closure(snap, "audit_record_post")?;
-        let (version, tc, roots) = (
-            ZYGOTE_REPLAY_VERSION,
-            &cfg.lean_githash,
-            live_batch.disallowed_roots(),
-        );
-        for (m, is_audit, dig, env_dig) in rows {
-            if is_audit {
-                let policy_dig = compute_module_audit_policy_digest(cfg, m);
-                store.record_kernel_audited_olean(
-                    &dig,
-                    &env_dig,
-                    version,
-                    tc,
-                    &policy_dig,
-                    m,
-                    roots,
-                )?;
-            } else {
-                store.record_kernel_replayed_olean(&dig, &env_dig, version, tc, m, roots)?;
-            }
-        }
-        Ok(())
+        let roots: std::sync::Arc<[PathBuf]> = live_batch.disallowed_roots().into();
+        Ok(rows.into_iter().map(|(m, audit, artifact, environment)| VerifiedAuthorityRow {
+            module: m.clone(), artifact, environment, toolchain: cfg.lean_githash.clone(),
+            policy: audit.then(|| compute_module_audit_policy_digest(cfg, m)), roots: roots.clone(),
+        }).collect())
     };
     Ok(record)
 }
@@ -1873,6 +1890,15 @@ pub(super) fn partition_replay_targets(
 }
 
 pub(crate) fn kernel_replay_modules_exec_pinned(
+    store_root: &Path, cfg: &crate::module_builder::ProjectConfig, mod_names: &[String],
+    lean_path_env: &str, extra_ro_binds: &[PathBuf], is_untrusted: bool,
+    pinned_dir_raw_fd: Option<i32>, on_slice_replayed: Option<&mut dyn FnMut(&[String]) -> Result<()>>,
+) -> Result<()> {
+    replay_with_slot_limit(store_root, cfg, mod_names, lean_path_env, extra_ro_binds,
+        is_untrusted, pinned_dir_raw_fd, on_slice_replayed, usize::MAX, None)
+}
+
+pub(crate) fn replay_with_slot_limit(
     store_root: &Path,
     cfg: &crate::module_builder::ProjectConfig,
     mod_names: &[String],
@@ -1881,6 +1907,8 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
     mut on_slice_replayed: Option<&mut dyn FnMut(&[String]) -> Result<()>>,
+    slots: usize,
+    failed_children: Option<&std::sync::Mutex<Vec<std::process::ExitStatus>>>,
 ) -> Result<()> {
     for m in mod_names {
         anyhow::ensure!(
@@ -1946,6 +1974,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     .unwrap_or(4)
             })
             .min(batches.len())
+            .min(slots.max(1))
             .min(replay_budget.parallelism.max(1))
     };
     let per_worker_rlimit_mb = if is_untrusted {
@@ -1971,7 +2000,15 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             top.join(", ")
         );
     }
-    let run_replay_slice = |slice: &[String]| -> Result<()> {
+    crate::module_builder::timeline!("partition", (mod_names.len(), batches.len(), parallelism));
+    let replay = |slice: &[String], statuses: &mut Vec<std::process::ExitStatus>| -> Result<()> {
+        #[cfg(all(test, unix))]
+        if failed_children.is_some() && std::env::var("TL_TEST_JOIN_FAILURE").as_deref() == Ok("replay") {
+            let status = std::process::Command::new("sh").args(["-c", "kill -KILL $$"]).status()?;
+            crate::shm_cache::record_child_exit_status(status);
+            statuses.push(status);
+            anyhow::bail!("injected replay failure");
+        }
         let (mut cmd, base_timeout) =
             kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
         if let Some(mb) = per_worker_rlimit_mb {
@@ -2007,6 +2044,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         if out.status.success() {
             return check_replay_diagnostics(&out, slice);
         }
+        statuses.push(out.status);
         if slice.len() == 1 {
             anyhow::bail!(
                 "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
@@ -2047,6 +2085,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     "Failed to execute independent kernel replay (`--kernel-replay-module`)",
                 )
             })?;
+            if !single_out.status.success() { statuses.push(single_out.status); }
             anyhow::ensure!(
                 single_out.status.success(),
                 "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
@@ -2065,6 +2104,18 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         // an OOM `SIGKILL` of a too-large batch) was recovered and must not mark this run.
         crate::shm_cache::forgive_child_exit_status(&out.status);
         Ok(())
+    };
+    let run_replay_slice = |slice: &[String]| {
+        crate::module_builder::timeline!("slice_start", slice);
+        // Capture every failed slice, including siblings suppressed by first_err.
+        // A closure recovered by single retries was already forgiven above.
+        let mut statuses = Vec::new();
+        let result = replay(slice, &mut statuses);
+        if result.is_err() {
+            if let Some(all) = failed_children { all.lock().unwrap().extend(statuses); }
+        }
+        crate::module_builder::timeline!("slice_end", slice);
+        result
     };
     if parallelism <= 1 {
         for batch in &batches {
