@@ -3247,8 +3247,12 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
 /// closed when it is a default target, and so does building any module it resolves. Dependencies
 /// (and non-root resolves of a root directory) keep failing closed at once. Only the containment
 /// refusal (`LakePathRefusal`) is recordable: Lake loads such a lakefile and only the confined
-/// build refuses the directory. A parse or type error (`srcDir = 42`, a non-literal expression)
-/// is a lakefile Lake refuses to load at all, so it keeps failing the parse.
+/// build refuses the directory. A `srcDir` naming a column-0 `def`/`abbrev` of a plain lakefile
+/// resolves through the bindings (`parse_lean_path_literal_with_bindings`) the way Lake
+/// evaluates it, so it never reaches this tolerance. What still fails the parse is what the
+/// static reader cannot take: a TOML type error (`srcDir = 42`), an unbound name (a lakefile
+/// Lake itself refuses to load), or an expression the reader cannot evaluate (which Lake may
+/// load; that residue stays fail-closed at the parse).
 pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<Option<PathBuf>> {
     match r {
         Err(e) if is_root_pkg && e.is::<LakePathRefusal>() => {
@@ -6412,7 +6416,10 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                         let declared_targets = if !is_root_pkg && key == "needs" { dep_declared_target_names(&pkg) } else { Vec::new() };
                         let lib = &mut pkg.libs[lib_idx];
                         match key {
-                            "srcDir" => { lib.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut lib.unsupported, is_root_pkg, &location)?; lib.src_dir_refused = lib.src_dir.is_none(); }
+                            // A plain lakefile's own `def`/`abbrev` bindings resolve a
+                            // `srcDir := name` the way Lake evaluates it; a non-plain one
+                            // resolves nothing (the `leanOptions` policy).
+                            "srcDir" => { let b = (!lean_option_bindings.scoped).then_some((&lean_option_bindings, line_no)); lib.src_dir = target_src_dir(parse_lean_path_literal_with_bindings(key, &val_accum, b), &mut lib.unsupported, is_root_pkg, &location)?; lib.src_dir_refused = lib.src_dir.is_none(); }
                             "roots" => {
                                 lib.roots = parse_lean_ident_array_expr(&val_accum)?;
                                 if lib.roots.is_empty() { empty_roots.insert(lib_idx); }
@@ -6453,7 +6460,9 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, is_ro
                         let exe = &mut pkg.exes[exe_idx];
                         match key {
                             "exeName" => exe.exe_name = Some(parse_lean_path_literal(key, &val_accum)?.to_string_lossy().replace('\\', "/")),
-                            "srcDir" => { exe.src_dir = target_src_dir(parse_lean_path_literal(key, &val_accum), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
+                            // Bindings as on the library arm: a bound `srcDir := name`
+                            // resolves like Lake; a non-plain lakefile resolves nothing.
+                            "srcDir" => { let b = (!lean_option_bindings.scoped).then_some((&lean_option_bindings, line_no)); exe.src_dir = target_src_dir(parse_lean_path_literal_with_bindings(key, &val_accum, b), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
                             "root" => exe.root = lake_name_literal(&val_accum, "root")?,
                             "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                             "platformIndependent" => exe.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
