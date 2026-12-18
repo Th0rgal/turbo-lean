@@ -1741,7 +1741,35 @@ pub(super) fn link_args_confined(args: &[String], tc_root: &Path, project: &Path
 /// Lake's 64-bit content hash of a regular file, through the stat-validated artifact hash cache, so the
 /// executable freshness check, the link-contract check and a later build reuse one read (H-B4'').
 fn lake_hex_of(path: &Path) -> Result<String> {
+    // At a transactional acceptance boundary (restore validation, publication) every digest comes
+    // from one fresh read of the file being judged, memoized only within that check, never from the
+    // cross-process stat cache (review B04-p1 §3).
+    if let Some(hit) = EXE_TXN_HASHES.with(|m| m.borrow().as_ref().map(|m| m.get(path).cloned())) {
+        if let Some(d) = hit { return Ok(d); }
+        let d = format!("{:016x}", crate::module_builder::lake_hash_bytes(&fs::read(path)?));
+        EXE_TXN_HASHES.with(|m| { if let Some(m) = m.borrow_mut().as_mut() { m.insert(path.to_owned(), d.clone()); } });
+        return Ok(d);
+    }
     Ok(format!("{:016x}", crate::module_builder::hash_single_artifact_file_cached(path, false, true)?.lake_hash))
+}
+
+thread_local! {
+    /// Transaction-local Lake hashes (`Some` inside an [`ExeTxnHashScope`]).
+    static EXE_TXN_HASHES: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, [`lake_hex_of`] reads each file fresh once instead of consulting the stat cache.
+struct ExeTxnHashScope;
+
+impl ExeTxnHashScope {
+    fn enter() -> Self {
+        EXE_TXN_HASHES.with(|m| *m.borrow_mut() = Some(std::collections::HashMap::new()));
+        ExeTxnHashScope
+    }
+}
+
+impl Drop for ExeTxnHashScope {
+    fn drop(&mut self) { EXE_TXN_HASHES.with(|m| *m.borrow_mut() = None); }
 }
 
 /// Every file of `target`'s Lake link, as [`linked_executable_paths`] publishes it.
@@ -1777,6 +1805,7 @@ pub(super) fn restore_cached_executable(
     // the previous files. Every filesystem error propagates.
     let txn = OutputTxn::begin(canon_dir, restored.iter())?;
     let verdict = (|| -> Result<bool> {
+        let _fresh = ExeTxnHashScope::enter();
         store.materialize_into_worktree(canon_dir, project_name, &outputs)?;
         #[cfg(unix)]
         let runnable = { use std::os::unix::fs::PermissionsExt; binary.symlink_metadata()?.permissions().mode() & 0o111 != 0 && binary.symlink_metadata()?.is_file() };
@@ -1855,6 +1884,7 @@ pub(super) fn publish_linked_executable(
     key: &str, target: &crate::module_builder::ResolvedExeLinkTarget, domain: &str, pin_level: i64, trusted_audit: bool,
 ) -> Result<bool> {
     anyhow::ensure!(executable_link_cache_key(cfg, toolchain, target)?.as_deref() == Some(key), "executable link inputs changed while linking `{}`", target.lake_spec);
+    let _fresh = ExeTxnHashScope::enter();
     let Some(paths) = linked_executable_paths(cfg, target)? else { return Ok(false) };
     if !executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target)) { return Ok(false); }
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
