@@ -762,6 +762,18 @@ The tripwire's source scanner now skips `#[cfg(test)] mod x;` files, so the mode
 
 1. Replace D05-01's accounting (Σ per-child `RssAnon` against the replay budget) with §7.2/§7.3. D05-01 over-counts CoW-shared pages of spine forks and ignores siblings and ancestors.
 2. Replace D05-01's threshold preemption with §7.5 stall diagnosis. Add the PSI, `memory.events` and per-child user-CPU sampler.
+3a. **Production split before start, and operator-fallback parity (local, Director-approved shared closure-union approach).**
+   - **Estimator.** `ClosureUnionEstimator` is the planner's estimator, now shared: any set of modules is costed from the `.olean` bytes of the union of their closures, memoized per module.
+   - **Driver.** When a slice's start alone meets known exhausted headroom (`Acquired::Exhausted`), the driver calls a `split` hook instead of stopping. The executor parks the slice's ladder with `split_front_for_capacity` (serial parts) and defers it to the solo pass. A single module cannot be split, so it still stops as infeasible.
+   - **Solo pass.** A parked slice is admitted there without a charge. `climb_slice_ladder` (hashed; the per-slice loop, extracted and unit-tested) gates **every** solo start with `MemoryAdmission::gate_solo_unit` and that unit's own estimate. The gate waits a bounded time, rechecking on the condvar's 500 ms timeout. Exhausted headroom splits the unit further, and a single module that still does not fit stops without being started. Solo retries after a resource failure are gated the same way (exhausted capacity per retry).
+   - **Operator fallback.** When the cgroup probe reports no capacity, the operator budget is the known capacity: headroom is the budget less our resident and reserved memory, as in the model. Retiring the resident can let an idle start through.
+   - **Behavior change.** With an operator budget on a host without cgroup limits, a single module predicted above that headroom now stops as infeasible instead of running alone.
+   - **Tests:**
+     - `capacity_split_recurses_to_parts_that_fit_and_commits_in_order`;
+     - `capacity_exhausted_single_module_stops_without_starting`;
+     - `solo_retries_are_gated_split_deferred_and_terminal_as_the_ladder_says`;
+     - `solo_unit_gate_and_operator_fallback`;
+     - `driver_defers_a_capacity_split_slice_to_the_solo_pass`.
 3. Replace the any-failure per-module fallback with `classify` plus the ladder. D05-01's deferred solo re-run becomes rung 2; halves, singletons and the infeasible stop are new. **Done (local)**: see the §7.6 port note. Not yet ported: splitting a unit before its start when the idle-headroom probe reports known exhausted capacity (`Ladder::split_front_for_capacity`, used by the model). Until then the executor stops the run with no child started (§7.3a).
 4. Keep the calibration log, and feed calibrated peaks into prediction.
 5. Each piece lands with its model test ported to the real executor; the verifier boundary and tripwire are re-pinned with review.

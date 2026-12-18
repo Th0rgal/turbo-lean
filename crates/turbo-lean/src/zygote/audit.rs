@@ -1664,6 +1664,51 @@ pub(super) enum ModuleCost {
     Unknown,
 }
 
+/// RSS estimate of a set of modules replayed by one child, from the `.olean` bytes of the union of
+/// their transitive (non-toolchain) import closures, shared dependencies counted once. The one
+/// estimator for planned slices and for the parts a capacity split makes of them (EXP-C05 §7.8,
+/// the shared closure-union approach), memoized per module.
+pub(super) struct ClosureUnionEstimator<L> {
+    lookup: L,
+    memo: std::collections::HashMap<String, ModuleCost>,
+}
+
+impl<L: Fn(&str) -> ModuleCost> ClosureUnionEstimator<L> {
+    pub(super) fn new(lookup: L) -> Self {
+        Self { lookup, memo: std::collections::HashMap::new() }
+    }
+
+    /// [`replay_slice_rss_estimate_mb`] of the closure union of `members`, or
+    /// [`UNKNOWN_SLICE_ESTIMATE_MB`] when any module of it has an unknown cost.
+    pub(super) fn estimate(&mut self, members: &[String]) -> u64 {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut work: Vec<String> = members.to_vec();
+        let mut total = 0u64;
+        while let Some(m) = work.pop() {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            let cost = match self.memo.get(&m) {
+                Some(c) => c.clone(),
+                None => {
+                    let c = (self.lookup)(&m);
+                    self.memo.insert(m.clone(), c.clone());
+                    c
+                }
+            };
+            match cost {
+                ModuleCost::Known(imps, bytes) => {
+                    total = total.saturating_add(bytes);
+                    work.extend(imps.into_iter().filter(|i| !seen.contains(i)));
+                }
+                ModuleCost::Toolchain => {}
+                ModuleCost::Unknown => return UNKNOWN_SLICE_ESTIMATE_MB,
+            }
+        }
+        replay_slice_rss_estimate_mb(total)
+    }
+}
+
 /// Estimate of a slice whose closure cost is unknown: admitted only when nothing else runs.
 pub(super) const UNKNOWN_SLICE_ESTIMATE_MB: u64 = u64::MAX / 4;
 
@@ -1678,29 +1723,8 @@ pub(super) fn plan_replay_slices_with(
     budget_mb: u64,
     lookup: impl Fn(&str) -> ModuleCost,
 ) -> (Vec<Vec<String>>, Vec<u64>) {
-    let mut memo: std::collections::HashMap<String, ModuleCost> = std::collections::HashMap::new();
-    let mut cost = |m: &str| -> ModuleCost {
-        memo.entry(m.to_string()).or_insert_with(|| lookup(m)).clone()
-    };
-    let mut estimate = |members: &[String]| -> u64 {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut work: Vec<String> = members.to_vec();
-        let mut total = 0u64;
-        while let Some(m) = work.pop() {
-            if !seen.insert(m.clone()) {
-                continue;
-            }
-            match cost(&m) {
-                ModuleCost::Known(imps, bytes) => {
-                    total = total.saturating_add(bytes);
-                    work.extend(imps.into_iter().filter(|i| !seen.contains(i)));
-                }
-                ModuleCost::Toolchain => {}
-                ModuleCost::Unknown => return UNKNOWN_SLICE_ESTIMATE_MB,
-            }
-        }
-        replay_slice_rss_estimate_mb(total)
-    };
+    let mut estimator = ClosureUnionEstimator::new(lookup);
+    let mut estimate = |members: &[String]| estimator.estimate(members);
     let mut out_batches = Vec::with_capacity(batches.len());
     let mut out_est = Vec::with_capacity(batches.len());
     for batch in batches {
@@ -1739,6 +1763,10 @@ pub(super) struct MemoryAdmission {
     /// Measured headroom for a start with nothing of ours running (`None` from the probe:
     /// capacity unknown), and the bounded wait before such a start is declared exhausted.
     idle_headroom: Option<(IdleHeadroomProbe, std::time::Duration)>,
+    /// Operator memory budget used as known capacity when the probe reports none (parity with
+    /// the model's operator-only capacity): headroom is the budget less our resident and reserved
+    /// memory. `None`: unknown capacity stays unknown.
+    operator_fallback_mb: Option<u64>,
     /// Running children above this total (charges plus reserved plus resident) preempt the
     /// youngest; 0 disables preemption.
     preempt_mb: u64,
@@ -1821,6 +1849,15 @@ impl Drop for AdmissionSlot<'_> {
 pub(super) type IdleHeadroomProbe = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// The outcome of [`MemoryAdmission::acquire_bounded`].
+/// [`MemoryAdmission::gate_solo_unit`]: whether one unit of a slice running alone may start.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum UnitGate {
+    Fits,
+    /// The measured headroom stayed below the unit's estimate for the whole bounded wait.
+    Exhausted { headroom_mb: u64, est_mb: u64 },
+    Cancelled,
+}
+
 pub(super) enum Acquired<'a> {
     Slot(AdmissionSlot<'a>),
     /// `cancelled()` (another slice failed).
@@ -1835,6 +1872,7 @@ impl MemoryAdmission {
         Self {
             budget_mb,
             idle_headroom: None,
+            operator_fallback_mb: None,
             preempt_mb: 0,
             state: std::sync::Mutex::new(AdmissionState::default()),
             cv: std::sync::Condvar::new(),
@@ -1849,6 +1887,55 @@ impl MemoryAdmission {
     pub(super) fn with_idle_headroom(mut self, probe: IdleHeadroomProbe, wait: std::time::Duration) -> Self {
         self.idle_headroom = Some((probe, wait));
         self
+    }
+
+    /// Use the operator budget `mb` as known capacity when the idle-headroom probe reports none.
+    pub(super) fn with_operator_fallback(mut self, mb: Option<u64>) -> Self {
+        self.operator_fallback_mb = mb;
+        self
+    }
+
+    /// Measured idle headroom now: the probe, else the operator budget less our resident and
+    /// reserved memory (outside memory the model charges too), else `None` (unknown).
+    fn idle_headroom_now(&self) -> Option<u64> {
+        let (probe, _) = self.idle_headroom.as_ref()?;
+        probe().or_else(|| {
+            self.operator_fallback_mb.map(|b| {
+                b.saturating_sub(self.resident_mb.load(std::sync::atomic::Ordering::SeqCst))
+                    .saturating_sub(self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst))
+            })
+        })
+    }
+
+    /// Gate the start of one unit of a slice that runs alone (its slot held, no child of ours
+    /// running): a known estimate above the measured idle headroom waits, rechecking on the
+    /// condition variable's 500 ms timeout (never spinning), for at most the bounded wait, then
+    /// reports [`UnitGate::Exhausted`]. Unknown capacity or an unknown-cost estimate starts.
+    pub(super) fn gate_solo_unit(&self, est_mb: u64, cancelled: &dyn Fn() -> bool) -> UnitGate {
+        let Some((_, wait)) = self.idle_headroom.as_ref() else {
+            return UnitGate::Fits;
+        };
+        if est_mb >= UNKNOWN_SLICE_ESTIMATE_MB {
+            return UnitGate::Fits;
+        }
+        let since = std::time::Instant::now();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancelled() {
+                return UnitGate::Cancelled;
+            }
+            match self.idle_headroom_now() {
+                None => return UnitGate::Fits,
+                Some(h) if est_mb <= h => return UnitGate::Fits,
+                Some(h) if since.elapsed() >= *wait => return UnitGate::Exhausted { headroom_mb: h, est_mb },
+                Some(_) => {}
+            }
+            g = self
+                .cv
+                .wait_timeout(g, std::time::Duration::from_millis(500))
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
     }
 
     /// Preempt above `preempt_mb` (0: never; ignored under a zero budget).
@@ -2005,7 +2092,7 @@ impl MemoryAdmission {
             // A start with nothing of ours running: unknown capacity starts alone; known exhausted
             // headroom waits (bounded), then is reported, never started into.
             let idle_exhausted = match &self.idle_headroom {
-                Some((probe, wait)) if fits && idle && est_mb < UNKNOWN_SLICE_ESTIMATE_MB => match probe() {
+                Some((_, wait)) if fits && idle && est_mb < UNKNOWN_SLICE_ESTIMATE_MB => match self.idle_headroom_now() {
                     Some(h) if est_mb > h => {
                         let since = *exhausted_since.get_or_insert_with(std::time::Instant::now);
                         if since.elapsed() >= *wait {
@@ -2104,6 +2191,132 @@ pub(super) fn attempt_outcome(
     }
 }
 
+/// One replay child's end, for the slice ladder ([`climb_slice_ladder`]).
+pub(super) enum UnitEnd {
+    Passed,
+    /// A typed batch-only incompatibility (reported before any replay): not a verdict.
+    Incompatible((String, String, String)),
+    /// A failed end: its class, the child's status (none when admission cancelled it before an
+    /// end was observed) and the run's error text.
+    Failed { class: super::recovery::FailureClass, status: Option<std::process::ExitStatus>, detail: String },
+}
+
+/// How one call of [`climb_slice_ladder`] ended without an error.
+pub(super) enum LadderEnd {
+    /// Every unit of the final rung passed; the failed children were forgiven.
+    Committed,
+    /// A unit must run alone and the caller runs several workers: the ladder and the failed
+    /// exit statuses, to continue in the one-worker solo pass.
+    Deferred(super::recovery::Ladder, Vec<std::process::ExitStatus>),
+}
+
+/// One slice's §7.6 ladder (shared `recovery::Ladder`), from its current rung to a verdict
+/// (EXP-C05, hashed):
+/// - a unit that must run alone waits for the solo pass when `defer_solo` (several workers);
+/// - **every** unit that runs alone is first gated against the measured idle headroom with its
+///   own estimate (`gate`): known exhausted headroom splits the unit (`split_front_for_capacity`)
+///   and a single module that does not fit stops the run as infeasible at this capacity, without
+///   starting it (per-retry exhausted capacity);
+/// - a resource failure climbs; any other failure stops with the child's own report;
+/// - typed batch-only isolation runs each member alone, counted against the attempt budget, and
+///   any member's failure is its verdict;
+/// - on commit, the failed children's exit statuses are forgiven; any stop keeps them.
+pub(super) fn climb_slice_ladder(
+    slice: &[String],
+    mut ladder: super::recovery::Ladder,
+    mut failed_ends: Vec<std::process::ExitStatus>,
+    defer_solo: bool,
+    gate: &mut dyn FnMut(&[String]) -> UnitGate,
+    run_unit: &mut dyn FnMut(&[String]) -> Result<UnitEnd>,
+) -> Result<LadderEnd> {
+    let mut last_detail = String::new();
+    loop {
+        match ladder.next() {
+            super::recovery::Step::Commit => {
+                for status in &failed_ends {
+                    crate::shm_cache::forgive_child_exit_status(status);
+                }
+                return Ok(LadderEnd::Committed);
+            }
+            // A child's verdict keeps its own report; a ladder limit (attempt budget,
+            // incomplete coverage) names itself and the slice.
+            super::recovery::Step::Fail(reason) => {
+                if !last_detail.is_empty() && reason.ends_with(&last_detail) {
+                    anyhow::bail!("{last_detail}");
+                }
+                anyhow::bail!(
+                    "[TurboLean.KernelReplay] {reason}: slice of {} module(s) from `{}` after {} child run(s); stopping, nothing recorded for the slice",
+                    slice.len(),
+                    slice[0],
+                    ladder.runs
+                );
+            }
+            super::recovery::Step::Infeasible(m) => anyhow::bail!(
+                "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: `{m}` failed for resources replaying alone (retry ladder of a slice of {} module(s), {} child run(s)); stopping, nothing recorded for the slice:\n{last_detail}",
+                slice.len(),
+                ladder.runs
+            ),
+            super::recovery::Step::Run { unit, solo } => {
+                if solo && defer_solo {
+                    return Ok(LadderEnd::Deferred(ladder, failed_ends));
+                }
+                if solo {
+                    match gate(&unit) {
+                        UnitGate::Fits => {}
+                        UnitGate::Cancelled => anyhow::bail!("kernel replay cancelled"),
+                        UnitGate::Exhausted { headroom_mb, est_mb } => {
+                            if ladder.split_front_for_capacity() {
+                                eprintln!(
+                                    "[turbo-lean] kernel replay unit of {} module(s) from `{}` is predicted at {est_mb} MiB above the measured headroom of {headroom_mb} MiB; splitting it",
+                                    unit.len(),
+                                    unit[0]
+                                );
+                                continue;
+                            }
+                            anyhow::bail!(
+                                "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: `{}` is predicted at {est_mb} MiB, but the measured headroom (limit − committed memory over the cgroup ancestry, or the operator budget) stayed at {headroom_mb} MiB with nothing of ours running; stopping without starting it, nothing recorded for its slice of {} module(s)",
+                                unit[0],
+                                slice.len()
+                            );
+                        }
+                    }
+                }
+                ladder.started();
+                match run_unit(&unit)? {
+                    UnitEnd::Passed => ladder.on_success(),
+                    UnitEnd::Incompatible((first, second, constant)) => {
+                        eprintln!(
+                            "[turbo-lean] kernel replay slice of {} module(s): `{first}` and `{second}` both declare `{constant}` and neither imports the other (batch-only); replaying each module alone",
+                            unit.len()
+                        );
+                        for m in &unit {
+                            ladder.started();
+                            if let UnitEnd::Failed { detail, .. } = run_unit(std::slice::from_ref(m))? {
+                                anyhow::bail!("{detail}");
+                            }
+                        }
+                        ladder.on_success();
+                    }
+                    UnitEnd::Failed { class, status, detail } => {
+                        if class == super::recovery::FailureClass::Resource {
+                            eprintln!(
+                                "[turbo-lean] kernel replay of {} module(s) from `{}` failed for resources ({:?}, run {}); climbing the retry ladder",
+                                unit.len(),
+                                unit[0],
+                                ladder.rung(),
+                                ladder.runs
+                            );
+                            failed_ends.extend(status);
+                        }
+                        last_detail = detail;
+                        ladder.on_failure(class, &last_detail);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Anonymous RSS (MiB) of process `pid`, from `/proc/<pid>/status`.
 pub(super) fn process_anon_rss_mb(pid: i32) -> Option<u64> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
@@ -2133,6 +2346,10 @@ pub(super) struct ReplayMonitor<'m> {
 /// **Scheduling.** Up to `parallelism` workers take slices in `order`, admit each with `est` and
 /// run it with `run`. The first error cancels the rest: no later admission.
 ///
+/// **Capacity.** A start with nothing of ours running into known exhausted headroom
+/// ([`Acquired::Exhausted`]) calls `split`: when it re-planned the slice (a capacity split), the
+/// slice is set aside for the solo pass; otherwise the run stops as infeasible.
+///
 /// **Retries.** A slice whose attempt ends in [`ReplayPreempted`] is set aside and run again
 /// after the parallel phase, alone. The executor returns it for a resource failure of the
 /// parallel attempt (a delivered and observed cancellation, see [`attempt_outcome`], or a resource
@@ -2160,18 +2377,19 @@ pub(super) fn drive_replay_slices<'a>(
     admission: &'a MemoryAdmission,
     est: &(dyn Fn(usize) -> u64 + Sync),
     retire: &(dyn Fn() + Sync),
+    split: &(dyn Fn(usize) -> bool + Sync),
     run: &(dyn Fn(usize, Option<AdmissionSlot<'a>>, &dyn Fn() -> bool) -> Result<()> + Sync),
     monitor: &ReplayMonitor<'_>,
     record: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<()> {
-    let deferred = drive_replay_pass(order, parallelism, admission, est, retire, run, monitor, record)?;
+    let deferred = drive_replay_pass(order, parallelism, admission, est, retire, split, run, monitor, record)?;
     if deferred.is_empty() {
         return Ok(());
     }
     eprintln!("[turbo-lean] kernel replay: replaying {} deferred slice(s) alone", deferred.len());
     // Alone, one worker, still monitored (the stall stop covers a lone child). Nothing can be
     // cancelled for retry here: preemption needs two running slots, and a stall stop is an error.
-    let again = drive_replay_pass(&deferred, 1, admission, est, retire, run, monitor, record)?;
+    let again = drive_replay_pass(&deferred, 1, admission, est, retire, split, run, monitor, record)?;
     anyhow::ensure!(again.is_empty(), "kernel replay: a slice was cancelled in its solo replay: fail-closed");
     Ok(())
 }
@@ -2184,6 +2402,7 @@ fn drive_replay_pass<'a>(
     admission: &'a MemoryAdmission,
     est: &(dyn Fn(usize) -> u64 + Sync),
     retire: &(dyn Fn() + Sync),
+    split: &(dyn Fn(usize) -> bool + Sync),
     run: &(dyn Fn(usize, Option<AdmissionSlot<'a>>, &dyn Fn() -> bool) -> Result<()> + Sync),
     monitor: &ReplayMonitor<'_>,
     record: &mut dyn FnMut(usize) -> Result<()>,
@@ -2216,6 +2435,12 @@ fn drive_replay_pass<'a>(
                 let slot = match admission.acquire_bounded(est(idx), &failed, retire) {
                     Acquired::Slot(slot) => slot,
                     Acquired::Cancelled => break,
+                    // §7.8: a slice that can be split is re-planned into serial parts for the
+                    // solo pass (each gated with its own estimate); a single module cannot be.
+                    Acquired::Exhausted { .. } if split(idx) => {
+                        deferred.lock().unwrap_or_else(|e| e.into_inner()).push(idx);
+                        continue;
+                    }
                     Acquired::Exhausted { headroom_mb, est_mb } => {
                         set_err(anyhow::anyhow!(
                             "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: replay slice {idx} is predicted at {est_mb} MiB, but the measured headroom (limit − committed memory over the cgroup ancestry) stayed at {headroom_mb} MiB with nothing of ours running; stopping without starting it"
@@ -2672,7 +2897,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     );
     let mut admission = MemoryAdmission::new(spine_anon_mb).with_preemption_mb(preempt_mb);
     if !is_untrusted {
-        admission = admission.with_idle_headroom(Box::new(super::stall::ancestor_idle_headroom_mb), start_wait);
+        admission = admission
+            .with_idle_headroom(Box::new(super::stall::ancestor_idle_headroom_mb), start_wait)
+            .with_operator_fallback(mem_budget_mb);
     }
     if let Some(sp) = &spine {
         admission.set_resident(sp.spine_est_mb);
@@ -2687,9 +2914,27 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     };
     // C04-10: a slice that does not fit beside the resident spine stops it first.
     let retire_spine = || stop_spine("a slice does not fit beside it in the memory budget");
-    let slot_est_mb = |i: usize| match &spine {
-        Some(sp) if sp.routes(i) => sp.fork_est_mb[i],
-        _ => slice_est_mb[i],
+    // EXP-C05 §7.6: each slice climbs the one production ladder (`recovery::Ladder`, shared with
+    // the model): the parallel attempt; then, deferred to the solo pass, the whole slice alone,
+    // its halves alone, a failing half's singletons alone. A singleton failing for resources
+    // while alone is infeasible at this capacity. Only a resource failure (`recovery::classify`
+    // on the child's own end and report) climbs; anything else stops the run at once. A deferred
+    // slice's ladder and the exit statuses of its failed children wait here for the solo pass;
+    // the statuses are forgiven only once the slice commits, so a stop keeps them in the ledger.
+    let ladders: std::sync::Mutex<
+        std::collections::HashMap<usize, (super::recovery::Ladder, Vec<std::process::ExitStatus>)>,
+    > = Default::default();
+    // A slice parked on its ladder (deferred to the solo pass) is admitted without a charge:
+    // each of its units is gated inside the run against the measured headroom
+    // (`MemoryAdmission::gate_solo_unit`).
+    let slot_est_mb = |i: usize| {
+        if ladders.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&i) {
+            return 0;
+        }
+        match &spine {
+            Some(sp) if sp.routes(i) => sp.fork_est_mb[i],
+            _ => slice_est_mb[i],
+        }
     };
     let mut order: Vec<usize> = (0..batches.len()).collect();
     order.sort_by_key(|&i| (!routes(i), std::cmp::Reverse(slice_est_mb[i])));
@@ -2726,24 +2971,6 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         }
         attempt_outcome(out, cancel.as_deref())
     };
-    // EXP-C05 §7.6: each slice climbs the one production ladder (`recovery::Ladder`, shared with
-    // the model): the parallel attempt; then, deferred to the solo pass, the whole slice alone,
-    // its halves alone, a failing half's singletons alone. A singleton failing for resources
-    // while alone is infeasible at this capacity. Only a resource failure (`recovery::classify`
-    // on the child's own end and report) climbs; anything else stops the run at once. A deferred
-    // slice's ladder and the exit statuses of its failed children wait here for the solo pass;
-    // the statuses are forgiven only once the slice commits, so a stop keeps them in the ledger.
-    let ladders: std::sync::Mutex<
-        std::collections::HashMap<usize, (super::recovery::Ladder, Vec<std::process::ExitStatus>)>,
-    > = Default::default();
-    enum UnitEnd {
-        Passed,
-        /// A typed batch-only incompatibility (reported before any replay): not a verdict.
-        Incompatible((String, String, String)),
-        /// A failed end for the ladder: its class, the child's status (none when admission
-        /// cancelled it before an end was observed) and the run's error text.
-        Failed { class: super::recovery::FailureClass, status: Option<std::process::ExitStatus>, detail: String },
-    }
     // One child replaying `unit`. `Err` stops the run (spawn failure, timeout, failing
     // diagnostics after a clean exit); a failed end goes to the ladder.
     let run_unit = |unit: &[String], slot: Option<&AdmissionSlot<'_>>| -> Result<UnitEnd> {
@@ -2823,90 +3050,51 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         };
         Ok(UnitEnd::Failed { class, status: Some(out.status), detail })
     };
-    let run_replay_slice = |idx: usize, slot: Option<&AdmissionSlot<'_>>| -> Result<()> {
+    // Closure-union estimates of the units a capacity split makes (§7.8, shared approach).
+    let estimator = std::sync::Mutex::new(ClosureUnionEstimator::new(replay_module_cost_lookup(cfg, lean_path_env)));
+    let unit_est = |unit: &[String]| estimator.lock().unwrap_or_else(|e| e.into_inner()).estimate(unit);
+    let run_replay_slice = |idx: usize, slot: Option<&AdmissionSlot<'_>>, failed: &dyn Fn() -> bool| -> Result<()> {
         let slice = &batches[idx];
         let resumed = ladders.lock().unwrap_or_else(|e| e.into_inner()).remove(&idx);
-        let first_pass = resumed.is_none();
-        let (mut ladder, mut failed_ends) =
+        // With several workers, a unit that must run alone waits for the one-worker solo pass.
+        let defer_solo = resumed.is_none() && parallelism > 1;
+        let (ladder, failed_ends) =
             resumed.unwrap_or_else(|| (super::recovery::Ladder::new(slice.clone()), Vec::new()));
-        let mut last_detail = String::new();
-        loop {
-            match ladder.next() {
-                super::recovery::Step::Commit => {
-                    // Every unit of the final rung passed: the failed children were recovered and
-                    // must not mark this run.
-                    for status in &failed_ends {
-                        crate::shm_cache::forgive_child_exit_status(status);
-                    }
-                    return Ok(());
-                }
-                // A child's verdict keeps its own report; a ladder limit (attempt budget,
-                // incomplete coverage) names itself and the slice.
-                super::recovery::Step::Fail(reason) => {
-                    if !last_detail.is_empty() && reason.ends_with(&last_detail) {
-                        anyhow::bail!("{last_detail}");
-                    }
-                    anyhow::bail!(
-                        "[TurboLean.KernelReplay] {reason}: slice of {} module(s) from `{}` after {} child run(s); stopping, nothing recorded for the slice",
-                        slice.len(),
-                        slice[0],
-                        ladder.runs
-                    );
-                }
-                super::recovery::Step::Infeasible(m) => anyhow::bail!(
-                    "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: `{m}` failed for resources replaying alone (retry ladder of a slice of {} module(s), {} child run(s)); stopping, nothing recorded for the slice:\n{last_detail}",
+        let mut gate = |unit: &[String]| admission.gate_solo_unit(unit_est(unit), failed);
+        let mut run = |unit: &[String]| run_unit(unit, slot);
+        match climb_slice_ladder(slice, ladder, failed_ends, defer_solo, &mut gate, &mut run)? {
+            LadderEnd::Committed => Ok(()),
+            LadderEnd::Deferred(ladder, failed_ends) => {
+                eprintln!(
+                    "[turbo-lean] kernel replay slice of {} module(s) from `{}` must run alone; replaying it after the parallel pass",
                     slice.len(),
-                    ladder.runs
-                ),
-                super::recovery::Step::Run { unit, solo } => {
-                    // "Alone" means nothing else of ours running: with several workers the slice
-                    // waits for the solo pass, which runs it with one worker.
-                    if solo && first_pass && parallelism > 1 {
-                        eprintln!(
-                            "[turbo-lean] kernel replay slice of {} module(s) from `{}` failed for resources; replaying it alone after the parallel pass",
-                            slice.len(),
-                            slice[0]
-                        );
-                        ladders.lock().unwrap_or_else(|e| e.into_inner()).insert(idx, (ladder, failed_ends));
-                        return Err(anyhow::Error::new(ReplayPreempted));
-                    }
-                    ladder.started();
-                    match run_unit(&unit, slot)? {
-                        UnitEnd::Passed => ladder.on_success(),
-                        UnitEnd::Incompatible((first, second, constant)) => {
-                            // Isolation, not a retry: each member alone, and any member's failure
-                            // is its verdict.
-                            eprintln!(
-                                "[turbo-lean] kernel replay slice of {} module(s): `{first}` and `{second}` both declare `{constant}` and neither imports the other (batch-only); replaying each module alone",
-                                unit.len()
-                            );
-                            for m in &unit {
-                                // Isolation runs count against the slice's attempt budget too.
-                                ladder.started();
-                                if let UnitEnd::Failed { detail, .. } = run_unit(std::slice::from_ref(m), slot)? {
-                                    anyhow::bail!("{detail}");
-                                }
-                            }
-                            ladder.on_success();
-                        }
-                        UnitEnd::Failed { class, status, detail } => {
-                            if class == super::recovery::FailureClass::Resource {
-                                eprintln!(
-                                    "[turbo-lean] kernel replay of {} module(s) from `{}` failed for resources ({:?}, run {}); climbing the retry ladder",
-                                    unit.len(),
-                                    unit[0],
-                                    ladder.rung(),
-                                    ladder.runs
-                                );
-                                failed_ends.extend(status);
-                            }
-                            last_detail = detail;
-                            ladder.on_failure(class, &last_detail);
-                        }
-                    }
-                }
+                    slice[0]
+                );
+                ladders.lock().unwrap_or_else(|e| e.into_inner()).insert(idx, (ladder, failed_ends));
+                Err(anyhow::Error::new(ReplayPreempted))
             }
         }
+    };
+    // §7.3a/§7.8: a slice whose start alone meets known exhausted headroom is split instead of
+    // stopping the run: its ladder takes the capacity split (serial parts), and it is replayed
+    // in the solo pass, each part gated against the measured headroom with its own estimate.
+    // A single module cannot be split: the driver stops as infeasible.
+    let split_for_capacity = |idx: usize| -> bool {
+        let mut parked = ladders.lock().unwrap_or_else(|e| e.into_inner());
+        if parked.contains_key(&idx) {
+            return false;
+        }
+        let mut ladder = super::recovery::Ladder::new(batches[idx].clone());
+        if !ladder.split_front_for_capacity() {
+            return false;
+        }
+        eprintln!(
+            "[turbo-lean] kernel replay slice of {} module(s) from `{}` does not fit the measured idle headroom; splitting it and replaying its parts alone",
+            batches[idx].len(),
+            batches[idx][0]
+        );
+        parked.insert(idx, (ladder, Vec::new()));
+        true
     };
     // A routed slice passes only on the spine's exact clean verdict; otherwise its fork slot is
     // traded for a classic one and the classic child decides (and reports) as without the spine.
@@ -2941,7 +3129,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         }
         let res = {
             let _classic = classic_permits.acquire();
-            run_replay_slice(idx, slot.as_ref())
+            run_replay_slice(idx, slot.as_ref(), failed)
         };
         // D05-01 calibration: a slice that outgrew its estimate says by how much.
         if let Some(s) = &slot {
@@ -2986,6 +3174,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         &admission,
         &slot_est_mb,
         &retire_spine,
+        &split_for_capacity,
         &run_routed,
         &monitor,
         &mut record,
@@ -5590,7 +5779,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         with_monitor(&t, None, |m| {
-            drive_replay_slices(&[0, 1, 2], 2, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&[0, 1, 2], 2, &adm, &|_| 1_000, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -5648,7 +5837,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         let err = with_monitor(&t, Some(120), |m| {
-            drive_replay_slices(&[0, 1], 2, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&[0, 1], 2, &adm, &|_| 1_000, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -5776,6 +5965,181 @@ mod memory_admission_tests {
         assert_eq!((long.slot_count(), long.state.lock().unwrap().in_use_mb), (0, 0));
     }
 
+    /// §7.8 production split, on the real ladder loop with fake children. A slice parked by the
+    /// driver's capacity split runs its parts alone, each gated with its own estimate: known
+    /// exhausted headroom splits a part further, down to single modules, which then pass in order
+    /// and commit. The gate is consulted before every solo start, never before a parallel one.
+    #[test]
+    fn capacity_split_recurses_to_parts_that_fit_and_commits_in_order() {
+        use super::super::recovery::Ladder;
+        let slice: Vec<String> = ["A", "B", "C", "D"].map(str::to_string).to_vec();
+        let mut ladder = Ladder::new(slice.clone());
+        assert!(ladder.split_front_for_capacity(), "the driver's split hook");
+        let mut gated = Vec::new();
+        let mut ran = Vec::new();
+        let mut gate = |u: &[String]| {
+            gated.push(u.to_vec());
+            if u.len() > 1 { UnitGate::Exhausted { headroom_mb: 600, est_mb: 900 } } else { UnitGate::Fits }
+        };
+        let mut run = |u: &[String]| {
+            ran.push(u.to_vec());
+            Ok(UnitEnd::Passed)
+        };
+        assert!(matches!(climb_slice_ladder(&slice, ladder, Vec::new(), false, &mut gate, &mut run).unwrap(), LadderEnd::Committed));
+        assert_eq!(ran, [["A"], ["B"], ["C"], ["D"]].map(|u| u.map(str::to_string).to_vec()));
+        assert_eq!(gated.len(), 6, "AB, A, B, CD, C, D: {gated:?}");
+    }
+
+    /// A single module whose estimate stays above the measured headroom is infeasible at this
+    /// capacity: the run stops naming it, and no child is started.
+    #[test]
+    fn capacity_exhausted_single_module_stops_without_starting() {
+        use super::super::recovery::Ladder;
+        let slice: Vec<String> = ["A", "B"].map(str::to_string).to_vec();
+        let mut ladder = Ladder::new(slice.clone());
+        assert!(ladder.split_front_for_capacity());
+        let mut gate = |_: &[String]| UnitGate::Exhausted { headroom_mb: 100, est_mb: 900 };
+        let mut started = 0;
+        let mut run = |_: &[String]| {
+            started += 1;
+            Ok(UnitEnd::Passed)
+        };
+        let err = format!("{:#}", climb_slice_ladder(&slice, ladder, Vec::new(), false, &mut gate, &mut run).err().unwrap());
+        assert!(err.contains("infeasible at this capacity") && err.contains("`A`") && err.contains("900 MiB"), "{err}");
+        assert_eq!(started, 0);
+    }
+
+    /// Exhausted capacity per retry (Director): after a resource failure of the parallel attempt,
+    /// the solo retries are gated too, and a whole-slice retry that no longer fits is split
+    /// instead of being started into exhausted headroom. With several workers the solo part is
+    /// deferred to the solo pass instead. A terminal failure stops at once, a cancelled gate
+    /// stops, and the ledger is forgiven only on commit.
+    #[cfg(unix)]
+    #[test]
+    fn solo_retries_are_gated_split_deferred_and_terminal_as_the_ladder_says() {
+        use super::super::recovery::{FailureClass, Ladder};
+        use std::os::unix::process::ExitStatusExt;
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let slice: Vec<String> = ["A", "B", "C", "D"].map(str::to_string).to_vec();
+        let kill = std::process::ExitStatus::from_raw(9);
+        let resource = || UnitEnd::Failed { class: FailureClass::Resource, status: Some(kill), detail: "bad_alloc".into() };
+
+        // Per-retry gate: parallel attempt fails for resources; the whole-slice retry does not fit.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        crate::shm_cache::record_child_exit_status(kill);
+        let mut gated = Vec::new();
+        let mut ran: Vec<Vec<String>> = Vec::new();
+        let mut gate = |u: &[String]| {
+            gated.push(u.len());
+            if u.len() > 2 { UnitGate::Exhausted { headroom_mb: 600, est_mb: 900 } } else { UnitGate::Fits }
+        };
+        let mut run = |u: &[String]| {
+            ran.push(u.to_vec());
+            Ok(if ran.len() == 1 { resource() } else { UnitEnd::Passed })
+        };
+        let end = climb_slice_ladder(&slice, Ladder::new(slice.clone()), Vec::new(), false, &mut gate, &mut run).unwrap();
+        assert!(matches!(end, LadderEnd::Committed));
+        assert_eq!(ran.iter().map(Vec::len).collect::<Vec<_>>(), [4, 2, 2], "parallel, then the split halves");
+        assert_eq!(gated, [4, 2, 2], "the parallel attempt is not gated; every solo start is");
+        assert_eq!(crate::shm_cache::take_recorded_child_exit_status(), None, "recovered: forgiven on commit");
+
+        // Several workers: the solo retry is deferred, ladder and statuses kept.
+        let mut run = |_: &[String]| Ok(resource());
+        let mut no_gate = |_: &[String]| -> UnitGate { panic!("not gated before the solo pass") };
+        match climb_slice_ladder(&slice, Ladder::new(slice.clone()), Vec::new(), true, &mut no_gate, &mut run).unwrap() {
+            LadderEnd::Deferred(l, ends) => assert_eq!((l.runs, ends.len()), (1, 1)),
+            LadderEnd::Committed => panic!("deferred"),
+        }
+
+        // Terminal: stops with the child's report, nothing more runs, the ledger is kept.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        crate::shm_cache::record_child_exit_status(kill);
+        let mut runs = 0;
+        let mut run = |_: &[String]| {
+            runs += 1;
+            Ok(UnitEnd::Failed { class: FailureClass::Correctness, status: Some(kill), detail: "(kernel) declaration type mismatch".into() })
+        };
+        let mut fits = |_: &[String]| UnitGate::Fits;
+        let err = format!("{:#}", climb_slice_ladder(&slice, Ladder::new(slice.clone()), Vec::new(), false, &mut fits, &mut run).err().unwrap());
+        assert!(err.contains("declaration type mismatch") && runs == 1, "{err}");
+        assert!(crate::shm_cache::take_recorded_child_exit_status().is_some(), "a stop keeps the ledger");
+
+        // A cancelled gate stops before starting.
+        let mut parked = Ladder::new(slice.clone());
+        assert!(parked.split_front_for_capacity());
+        let mut cancelled = |_: &[String]| UnitGate::Cancelled;
+        let mut never = |_: &[String]| -> Result<UnitEnd> { panic!("started after cancellation") };
+        assert!(climb_slice_ladder(&slice, parked, Vec::new(), false, &mut cancelled, &mut never).is_err());
+    }
+
+    /// The solo-unit gate and the operator fallback (parity with the model's operator-only
+    /// capacity): no spinning, unknown capacity or estimate starts, outside memory (resident and
+    /// reserved) is charged, and retiring the resident lets an idle start through.
+    #[test]
+    fn solo_unit_gate_and_operator_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        let wait = std::time::Duration::from_millis(1_100);
+        let none = MemoryAdmission::new(17_359);
+        assert_eq!(none.gate_solo_unit(900, &|| false), UnitGate::Fits, "no probe configured");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let r = reads.clone();
+        let probed = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(move || { r.fetch_add(1, SeqCst); Some(1_000) }), wait);
+        assert_eq!(probed.gate_solo_unit(800, &|| false), UnitGate::Fits);
+        reads.store(0, SeqCst);
+        let t0 = std::time::Instant::now();
+        assert_eq!(probed.gate_solo_unit(1_200, &|| false), UnitGate::Exhausted { headroom_mb: 1_000, est_mb: 1_200 });
+        assert!(t0.elapsed() >= wait);
+        assert!((2..=5).contains(&reads.load(SeqCst)), "rechecked on the condvar timeout, not spinning: {}", reads.load(SeqCst));
+        assert_eq!(probed.gate_solo_unit(UNKNOWN_SLICE_ESTIMATE_MB, &|| false), UnitGate::Fits, "unknown estimate");
+        assert_eq!(probed.gate_solo_unit(1_200, &|| true), UnitGate::Cancelled);
+        // Unknown capacity without an operator budget stays unknown.
+        let unknown = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| None), wait);
+        assert_eq!(unknown.gate_solo_unit(5_000, &|| false), UnitGate::Fits);
+        // Operator fallback: 1000 MiB less resident 300 and reserved 200.
+        let op = MemoryAdmission::new(17_359)
+            .with_idle_headroom(Box::new(|| None), std::time::Duration::from_millis(50))
+            .with_operator_fallback(Some(1_000));
+        op.set_resident(300);
+        op.reserved_mb.store(200, SeqCst);
+        assert_eq!(op.gate_solo_unit(500, &|| false), UnitGate::Fits);
+        assert_eq!(op.gate_solo_unit(600, &|| false), UnitGate::Exhausted { headroom_mb: 500, est_mb: 600 });
+        // An idle start under the fallback: exhausted beside the resident, admitted once the
+        // resident is retired (resident 0, reserved 200: 800 fits).
+        assert!(matches!(op.acquire_bounded(800, &|| false, &|| {}), Acquired::Exhausted { headroom_mb: 500, .. }));
+        let retire = || op.set_resident(0);
+        assert!(matches!(op.acquire_bounded(800, &|| false, &retire), Acquired::Slot(_)));
+        assert_eq!((op.slot_count(), op.state.lock().unwrap().in_use_mb), (0, 0), "released");
+    }
+
+    /// The driver's capacity split: a multi-module slice whose start alone meets known exhausted
+    /// headroom is re-planned by `split` and replayed in the solo pass (admitted there without a
+    /// charge, its parts gated inside the run) instead of stopping the run; a slice `split`
+    /// refuses (a single module) still stops it.
+    #[test]
+    fn driver_defers_a_capacity_split_slice_to_the_solo_pass() {
+        let adm = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(500)), std::time::Duration::from_millis(20));
+        let t = FakeTelemetry::new(None);
+        let parked = std::sync::Mutex::new(std::collections::HashSet::new());
+        let est = |i: usize| if parked.lock().unwrap().contains(&i) { 0 } else { 800 };
+        let split = |i: usize| parked.lock().unwrap().insert(i);
+        let runs = std::sync::Mutex::new(Vec::new());
+        let run = |i: usize, _s: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            runs.lock().unwrap().push(i);
+            Ok(())
+        };
+        let mut recorded = Vec::new();
+        with_monitor(&t, Some(120), |m| {
+            drive_replay_slices(&[0], 1, &adm, &est, &|| {}, &split, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!((runs.lock().unwrap().clone(), recorded), (vec![0], vec![0]), "replayed once, in the solo pass");
+        assert_eq!(adm.slot_count(), 0);
+    }
+
     /// Two workers waiting on known exhausted capacity both get `Exhausted` within the bound: no
     /// deadlock, no slot left.
     #[test]
@@ -5810,7 +6174,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         let err = with_monitor(&t, Some(120), |m| {
-            drive_replay_slices(&[0, 1], 2, &adm, &|_| 800, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&[0, 1], 2, &adm, &|_| 800, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -5917,7 +6281,7 @@ mod memory_admission_tests {
             sampled.set(at).unwrap();
             Ok(())
         };
-        drive_replay_slices(&[0], 1, &adm, &|_| 10, &|| {}, &run, &monitor, &mut |_| Ok(())).unwrap();
+        drive_replay_slices(&[0], 1, &adm, &|_| 10, &|| {}, &|_| false, &run, &monitor, &mut |_| Ok(())).unwrap();
         let elapsed = sampled.get().unwrap().elapsed();
         assert!(elapsed < Duration::from_secs(2), "waited for the monitor tick: {elapsed:?}");
     }
@@ -5970,7 +6334,7 @@ mod memory_admission_tests {
         let mut records = Vec::new();
         let order: Vec<usize> = (0..n).collect();
         with_monitor(&t, None, |m| {
-            drive_replay_slices(&order, 4, &adm, &|i| ests[i], &|| {}, &run, m, &mut |idx| {
+            drive_replay_slices(&order, 4, &adm, &|i| ests[i], &|| {}, &|_| false, &run, m, &mut |idx| {
                 records.push(idx);
                 Ok(())
             })
@@ -6035,7 +6399,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         let err = with_monitor(&t, None, |m| {
-            drive_replay_slices(&[0, 1], 2, &adm, &|i| [4_799, 4_145][i], &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&[0, 1], 2, &adm, &|i| [4_799, 4_145][i], &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -6075,7 +6439,7 @@ mod memory_admission_tests {
             let order: Vec<usize> = (0..workers).collect();
             let mut recorded = Vec::new();
             let err = with_monitor(&t, Some(120), |m| {
-                drive_replay_slices(&order, workers, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+                drive_replay_slices(&order, workers, &adm, &|_| 1_000, &|| {}, &|_| false, &run, m, &mut |i| {
                     recorded.push(i);
                     Ok(())
                 })
@@ -6114,7 +6478,7 @@ mod memory_admission_tests {
             };
             let mut recorded = Vec::new();
             with_monitor(&t, Some(120), |m| {
-                drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+                drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &|_| false, &run, m, &mut |i| {
                     recorded.push(i);
                     Ok(())
                 })
@@ -6146,7 +6510,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         with_monitor(&t, Some(120), |m| {
-            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -6193,7 +6557,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         with_monitor(&t, Some(120), |m| {
-            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -6234,7 +6598,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         with_monitor(&t, Some(120), |m| {
-            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -6284,7 +6648,7 @@ mod memory_admission_tests {
                 let order: Vec<usize> = (0..6).collect();
                 let mut recorded = Vec::new();
                 let res = with_monitor(&t, Some(120), |m| {
-                    drive_replay_slices(&order, 4, &adm, &|i| if i < 2 { 4_000 } else { 400 }, &|| {}, &run, m, &mut |i| {
+                    drive_replay_slices(&order, 4, &adm, &|i| if i < 2 { 4_000 } else { 400 }, &|| {}, &|_| false, &run, m, &mut |i| {
                         recorded.push(i);
                         Ok(())
                     })
@@ -6800,7 +7164,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         let err = with_monitor(&t, Some(120), |m| {
-            drive_replay_slices(&order, 1, &adm, &|_| 10, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&order, 1, &adm, &|_| 10, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })
@@ -6825,7 +7189,7 @@ mod memory_admission_tests {
         };
         let mut recorded = Vec::new();
         with_monitor(&t, Some(120), |m| {
-            drive_replay_slices(&order, 2, &adm, &|_| 10, &|| {}, &run, m, &mut |i| {
+            drive_replay_slices(&order, 2, &adm, &|_| 10, &|| {}, &|_| false, &run, m, &mut |i| {
                 recorded.push(i);
                 Ok(())
             })

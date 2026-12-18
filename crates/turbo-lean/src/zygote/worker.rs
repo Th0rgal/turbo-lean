@@ -873,6 +873,7 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn drive_replay_slices",
             "fn drive_replay_pass",
             "fn attempt_outcome",
+            "fn climb_slice_ladder",
             "fn ensure_live_closure_unchanged",
             "fn materialize_bound_audit_closure",
             // C05 selection extraction: which modules get rows, and from which pass.
@@ -5886,12 +5887,13 @@ mod worker_embed_tests {
         "module_builder/freshness.rs::ensure_node_closure",
         "zygote/worker.rs::ensure_zygote_binary_at", "?::enter",
         "zygote/budget.rs::error_names_definite_memory_cap",
-        "zygote/budget.rs::error_names_memory_cap",
+        "zygote/budget.rs::error_names_memory_cap", "zygote/audit.rs::estimate",
         "zygote/dispatch.rs::evict_idle_singleflight_locks",
         "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple",
         "zygote/spine.rs::finish_one", "zygote/recovery.rs::for_attempt",
         "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
-        "kernel.rs::from_str", "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
+        "kernel.rs::from_str", "zygote/audit.rs::gate_solo_unit", "?::get",
+        "db.rs::get_or_create_verified_replay_hmac_key_checked",
         "module_builder/freshness.rs::host_rss_guard", "zygote/budget.rs::inbound_setting",
         "module_builder/freshness.rs::intern_node", "trusted_tools.rs::invalidate_git_filter_memo",
         "module_builder/freshness.rs::invalidate_memo", "?::is_empty",
@@ -5945,8 +5947,9 @@ mod worker_embed_tests {
         "module_builder/host_effects.rs::set", "module_builder/freshness.rs::set_batch_read_only",
         "zygote/audit.rs::set_pid", "zygote/audit.rs::set_resident", "zygote/daemon.rs::signal",
         "db.rs::skipped_replay_attestations_note", "zygote/dispatch.rs::snapshot_cone_digests",
-        "?::spawn", "zygote/closure.rs::split_lean_path",
-        "splitter.rs::split_lean_source_fast_no_cone", "?::start", "zygote/recovery.rs::started",
+        "?::spawn", "zygote/recovery.rs::split_front_for_capacity",
+        "zygote/closure.rs::split_lean_path", "splitter.rs::split_lean_source_fast_no_cone",
+        "?::start", "zygote/recovery.rs::started",
         "module_builder/dep_cone.rs::store_csimp_observation_bytes", "zygote/spine.rs::submit",
         "zygote/closure.rs::take", "zygote/dispatch.rs::toolchain_lib_dir",
         "module_builder/host_effects.rs::try_build_lean_search_path",
@@ -5959,13 +5962,14 @@ mod worker_embed_tests {
         "module_builder/host_effects.rs::verify_package_module_source_hygiene",
         "module_builder/freshness.rs::verify_replayed_in_store_authority",
         "zygote/spine.rs::wait_exit", "zygote/audit.rs::with_idle_headroom",
-        "zygote/audit.rs::with_preemption_mb", "zygote/spine.rs::with_server", "?::write",
-        "db.rs::write_tx", "zygote/worker.rs::zygote_scratch_lean_path",
-        "zygote/worker.rs::zygote_scratch_olean_path", "zygote/worker.rs::zygote_verifier_digest",
+        "zygote/audit.rs::with_operator_fallback", "zygote/audit.rs::with_preemption_mb",
+        "zygote/spine.rs::with_server", "?::write", "db.rs::write_tx",
+        "zygote/worker.rs::zygote_scratch_lean_path", "zygote/worker.rs::zygote_scratch_olean_path",
+        "zygote/worker.rs::zygote_verifier_digest",
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "d30c4d8ba498531837d063a572c4641f3a8ccef66b4530929a3548666f2b256d";
+        "109a5c93a63b9be779d3246d9f5e88873e8c50833b38523beac052c32ee5e57e";
 
     /// Blank only the test module declaration or body. Keep every byte offset
     /// and line number so subsequent writers are checked against the original spans.
