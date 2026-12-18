@@ -47,3 +47,61 @@ The 2 failures in the combined set were those two real-daemon tests, run against
   2. Rust-only rebuild + restart: H-C4a row reuse, plus H-C4b index hits (target < 15 s to the gate).
   3. `authority export` → fresh-store import → cold attach (< 60 s) and a 2nd worktree (< 5 s).
   4. The 3-arm `N = 1, 4, 16, 32` ladder (`stock_lake`, `pool.check`, `turbo_mcp`), with valid/broken/`sorry` correctness.
+
+## 4. Pre-integration items (Director GO conditions, after `7fc24dd`)
+
+Stage 1 runs the frozen `7fc24dd`. The items below land on top of it. They change the verifier digest, so authority recorded by `7fc24dd` is not reused by this build (fail closed).
+
+### Transitive helpers of the verifier boundary
+
+Hashing the full call closure of the boundary items would hash most of the crate. A name-based scan reaches more than 3,500 functions, which amounts to the CLI build epoch again and would lose H-C4a. So every Rust input to a stored verdict is now covered by one of four categories, documented on `AUTHORITY_SEMANTICS_VERSION`:
+
+| Category | Covers | Effect of a change |
+| --- | --- | --- |
+| 1. Hashed | Boundary items, plus helpers that shape a verdict at record time whose output no row binds | Invalidates authority by itself |
+| 2. Value-bound | Helpers whose output each row binds: policy identity, closure / `.olean` / environment digests, toolchain | A changed output misses the rows; an unchanged output attests the same thing |
+| 3. Re-checked on use | Source gate and hygiene, snapshot binding, MAC verification, freshness | Applies at once; nothing cached |
+| 4. Reviewed tripwire | Every other crate function a boundary item calls directly | Fails a test until classified |
+
+For category 4, `verifier_boundary_direct_callees_are_reviewed` pins 88 direct callees by name and by a digest of their text. Calling a new helper, or editing a pinned one, fails the test until the author does one of three things: moves the helper into the boundary, bumps `AUTHORITY_SEMANTICS_VERSION`, or re-pins it as non-semantic.
+
+Reviewing the direct-callee set moved **30 Rust items into the hashed boundary** (35 → 65 items). They decide verdicts but were neither hashed nor bound per row:
+- the worker bootstrap environment, `PATH`s (`verifier_path`, `trusted_sys_path`) and env scrubbing;
+- sandbox search-path validation;
+- FFI allow parsing;
+- replay batching and slice partitioning;
+- the bound audit closure;
+- the trusted-toolchain `.olean` check and its header parsing;
+- the built-in axiom set (`STANDARD_AXIOMS`, `allowed_axioms*`, `axiom_allowed_under`, `glob_match`) and the `native_decide` / macro-command item rules;
+- the strict-standard-axioms switch;
+- the worker compile command and scratch sources;
+- the authority row writers.
+
+**Gap found and closed:** `lean/TurboLean/PolicyGates.lean`, the Lean spec linked into the CLI through the C ABI that decides hygiene item admission (`turbo_spec_verify_hygiene_item_admitted`), was hashed nowhere. It is now hashed whole: 497 lines, 7 commits in its history.
+
+**Residual limits, stated:**
+- Helpers two or more calls deep are covered by categories 2 and 3, or by review when their callers change. A deep helper that decides acceptance belongs in the boundary.
+- The scan is name-based. It cannot follow trait dispatch or closures passed in. Names defined more than once are pinned by name only.
+
+### D04-05: equal timestamps
+
+The freshness rule skipped the trace check whenever the source was *not newer* than the `.olean`, so equal mtimes counted as fresh. Linux file times come from a coarse clock: an edit within one tick of a build, or a `cp -p` / `tar` restore, gives equal mtimes. That edited module was classed base, and the stale `.olean` was served for it. This is a freshness error, not a kernel-soundness one: the base `.olean` is still replayed and audited.
+
+**Fix:** only an `.olean` strictly newer than its source skips the trace check.
+
+**Test:** `cow_attach_scope_equal_mtimes_with_stale_trace_are_stale` sets the mtimes equal to the nanosecond and checks three cases:
+
+| Case | Expected |
+| --- | --- |
+| Stale trace | stale |
+| Matching trace | current |
+| No trace | stale |
+
+It fails on the old rule (`left: [] right: ["Dz.A"]`).
+
+### Tests
+
+| Run | Result |
+| --- | --- |
+| Unit subset: validator, digest index, pool gate, authority, admission, spine, budget, cgroup, verifier, scope | 119/119 |
+| Equal-mtime test on the pre-fix rule | fails as expected |

@@ -803,6 +803,29 @@ pub(crate) fn verifier_provenance_ok(scanner_version: u32, replay_version: u32) 
 ///
 /// Unrelated Rust edits (`main.rs`, CLI, scheduling) must not bump it: they keep stored and
 /// portable authority valid.
+///
+/// Transitive helpers. Hashing the full call closure of the boundary would hash most of the crate
+/// (the CLI build epoch again), so each Rust input to a stored verdict is covered by one of:
+/// 1. **Hashed:** the boundary items plus the helpers they call that shape the worker's verdict
+///    at record time and whose output no row binds: the worker environment and `PATH`s, sandbox
+///    search paths, FFI allow arguments, replay batches and slices, the bound closure, the
+///    built-in axiom set and `native_decide` rule, trusted toolchain `.olean`s, the worker compile
+///    recipe, and the row writers. An edit invalidates authority by itself.
+/// 2. **Value-bound:** helpers whose *output* each row binds (`current_policy_identity`, closure,
+///    `.olean` / `.ilean` and environment digests, toolchain hash). A change that alters the output
+///    misses the rows (fail closed); one that keeps the output does not change what a row attests.
+///    Lean spec gates linked into the CLI through the C ABI (`PolicyGates.lean`) are hashed
+///    whole: their Rust declarations carry no behaviour.
+/// 3. **Re-checked on use:** checks run again on every attach and never read from authority
+///    (source gate and hygiene, snapshot binding, row and cone MAC verification, freshness).
+///    A change applies at once and needs no invalidation.
+/// 4. **Reviewed tripwire:** every other crate function a boundary item calls directly is pinned
+///    by name and text digest in `verifier_boundary_direct_callees_are_reviewed`. Editing one,
+///    or calling a new helper from a boundary item, fails that test until the author classifies
+///    the change: move the helper into the boundary (1), bump this version, or re-pin it as
+///    non-semantic. Helpers two or more calls deep are covered by (2) or (3), or by this review
+///    when their callers are edited; a deep helper that decides acceptance belongs in the
+///    boundary.
 pub(crate) const AUTHORITY_SEMANTICS_VERSION: u32 = 1;
 
 /// C04-07: the Rust verifier-acceptance boundary, hashed into [`zygote_verifier_digest`]. Each
@@ -835,6 +858,14 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn kernel_replay_modules_exec_pinned",
             "fn audit_compiled_module_batch_exec_pinned_inner",
             "fn kernel_reader_command",
+            "fn project_ffi_allow_args",
+            "fn ensure_bound_audit_closure",
+            "fn snapshot_parent_search_path",
+            "fn build_replay_closure_batches",
+            "fn build_auditor_bootstrap_env",
+            "fn derive_lean_sysroot_from_bin",
+            "fn partition_replay_targets",
+            "fn parse_project_ffi_allow",
         ],
     ),
     (
@@ -855,6 +886,8 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn compile_embedded_zygote_modules",
             "fn is_runtime_panic_text",
             "fn mark_runtime_panic",
+            "fn zygote_compile_command",
+            "fn write_zygote_scratch_sources",
         ],
     ),
     (
@@ -870,8 +903,60 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn is_audited_in_store_with_binds_policy",
         ],
     ),
-    ("db.rs", include_str!("../db.rs"), &["fn has_authority_row_with_key", "fn has_verified_import_cone"]),
+    (
+        "db.rs",
+        include_str!("../db.rs"),
+        &[
+            "fn has_authority_row_with_key",
+            "fn has_verified_import_cone",
+            "fn record_kernel_replayed_olean",
+            "fn record_kernel_audited_olean",
+            "fn install_authority_rows",
+        ],
+    ),
+    (
+        "module_builder/host_effects.rs",
+        include_str!("../module_builder/host_effects.rs"),
+        &["fn scrub_untrusted_env", "fn validate_untrusted_sandbox_search_paths"],
+    ),
+    (
+        "module_builder/dag.rs",
+        include_str!("../module_builder/dag.rs"),
+        &[
+            "fn verifier_path",
+            "fn is_verified_toolchain_olean_file",
+            "fn read_olean_header_version_and_githash",
+            "fn parse_olean_header_version_and_githash",
+        ],
+    ),
+    (
+        "splitter.rs",
+        include_str!("../splitter.rs"),
+        &[
+            "const STANDARD_AXIOMS",
+            "fn allowed_axioms",
+            "fn allowed_axioms_with_extra",
+            "fn native_violation_under",
+            "fn item_allowed",
+            "fn item_kind",
+            "fn axiom_allowed_under",
+            "fn allow_macro_cmd_enabled",
+            "fn glob_match",
+        ],
+    ),
+    ("zygote/budget.rs", include_str!("budget.rs"), &["fn is_strict_standard_axioms_env"]),
+    ("trusted_tools.rs", include_str!("../trusted_tools.rs"), &["fn trusted_sys_path"]),
+    // The Lean spec gates linked into this binary through the C ABI (hygiene item admission,
+    // `turbo_spec_verify_hygiene_item_admitted`), hashed whole.
+    (
+        "../../../lean/TurboLean/PolicyGates.lean",
+        include_str!("../../../../lean/TurboLean/PolicyGates.lean"),
+        &[VERIFIER_BOUNDARY_WHOLE_FILE],
+    ),
 ];
+
+/// A [`VERIFIER_RUST_BOUNDARY`] header that hashes its file whole (a non-Rust source).
+pub(crate) const VERIFIER_BOUNDARY_WHOLE_FILE: &str = "*";
 
 /// The text of the one item of `src` whose header is `header` (followed by `(`, `<`, `:`, ` ` or
 /// `{`, never by an identifier character or a quote), through the `}` that closes its body or a
@@ -965,7 +1050,8 @@ pub(crate) fn verifier_rust_boundary_digest(boundary: &[(&str, &str, &[&str])]) 
         field(path.as_bytes());
         for header in *headers {
             field(header.as_bytes());
-            field(rust_item_text(src, header).unwrap_or(src).as_bytes());
+            let item = (*header != VERIFIER_BOUNDARY_WHOLE_FILE).then(|| rust_item_text(src, header)).flatten();
+            field(item.unwrap_or(src).as_bytes());
         }
     }
     h.finalize().to_hex().to_string()
@@ -5500,12 +5586,29 @@ mod worker_embed_tests {
         let files: Vec<&str> = VERIFIER_RUST_BOUNDARY.iter().map(|(p, _, _)| *p).collect();
         assert_eq!(
             files,
-            ["zygote/audit.rs", "zygote/spine.rs", "zygote/dispatch.rs", "zygote/worker.rs", "module_builder/freshness.rs", "db.rs"]
+            [
+                "zygote/audit.rs",
+                "zygote/spine.rs",
+                "zygote/dispatch.rs",
+                "zygote/worker.rs",
+                "module_builder/freshness.rs",
+                "db.rs",
+                "module_builder/host_effects.rs",
+                "module_builder/dag.rs",
+                "splitter.rs",
+                "zygote/budget.rs",
+                "trusted_tools.rs",
+                "../../../lean/TurboLean/PolicyGates.lean",
+            ]
         );
         assert!(files.iter().all(|p| !p.ends_with("main.rs")), "a `main.rs` edit must keep authority");
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         for (path, src, headers) in VERIFIER_RUST_BOUNDARY {
             assert_eq!(*src, fs::read_to_string(src_dir.join(path)).unwrap(), "{path} is embedded as built");
+            if path.ends_with(".lean") {
+                assert_eq!(*headers, [VERIFIER_BOUNDARY_WHOLE_FILE], "{path}: a Lean source is hashed whole");
+                continue;
+            }
             for header in *headers {
                 let item = rust_item_text(src, header)
                     .unwrap_or_else(|| panic!("{path}: `{header}` must name exactly one item"));
@@ -5526,10 +5629,166 @@ mod worker_embed_tests {
         let inside = edited(&|s| s.replacen("fn check_module_diagnostics(", "fn check_module_diagnostics(\n// edit\n", 1));
         let renamed = edited(&|s| s.replacen("fn check_module_diagnostics(", "fn check_module_diagnostics_v2(", 1));
         assert!(inside != base && renamed != base && inside != renamed);
+        // Any edit of the linked Lean spec gates: authority lost.
+        let mut spec_edit = VERIFIER_RUST_BOUNDARY.to_vec();
+        let spec = spec_edit.iter_mut().find(|(p, _, _)| p.ends_with("PolicyGates.lean")).unwrap();
+        spec.1 = Box::leak(format!("{}\n-- edit\n", spec.1).into_boxed_str());
+        assert_ne!(verifier_rust_boundary_digest(&spec_edit), base, "the linked Lean spec gates are hashed");
         let (s, r, c) = VERIFIER_VERSIONS;
         let digest = |boundary: &str| verifier_sources_digest_with(s, r, c, boundary, ZYGOTE_EMBEDDED_MODULES);
         assert_eq!(digest(&base), verifier_sources_digest(s, r, c, ZYGOTE_EMBEDDED_MODULES));
         assert_ne!(digest(&inside), digest(&base), "the verifier digest covers the Rust boundary");
+    }
+
+    /// Category 4 of [`AUTHORITY_SEMANTICS_VERSION`]: every crate function a boundary item calls
+    /// directly that is not itself in the boundary, reviewed as non-semantic for stored authority
+    /// (resource limits, process plumbing, logging, row/cone MAC computation that a stored row is
+    /// re-verified against on use, policy values bound per row). `?::name` marks a name the crate
+    /// defines more than once (methods such as `new`, `from`); it is pinned by name only.
+    const REVIEWED_DIRECT_CALLEES: &[&str] = &[
+        "?::acquire", "zygote/audit.rs::acquire_with", "zygote/budget.rs::append_memory_kill_note",
+        "zygote/budget.rs::apply_worker_rlimit", "module_builder/freshness.rs::artifact_hash_shm_allowed",
+        "?::as_ref", "?::as_str", "zygote/budget.rs::audit_timeout_ms",
+        "splitter.rs::audited_pinned_modules_policy", "db.rs::authority_row_mac", "?::binding",
+        "db.rs::bytes", "module_builder/freshness.rs::canonicalize_dir_cached",
+        "module_builder/host_effects.rs::canonicalize_path_with_missing_tail",
+        "zygote/budget.rs::child_rlimit_mb", "zygote/closure.rs::clear", "module_builder/freshness.rs::clone",
+        "zygote/spine.rs::collect", "?::command", "lake_build/build.rs::commit",
+        "zygote/worker.rs::compiler_failure", "db.rs::compute_import_cone_mac",
+        "db.rs::compute_kernel_authority_mac", "splitter.rs::current_policy_identity", "?::default",
+        "?::drop", "zygote/worker.rs::ensure_zygote_binary_at",
+        "zygote/budget.rs::error_names_definite_memory_cap", "zygote/budget.rs::error_names_memory_cap",
+        "splitter.rs::extra_allowed_axiom_patterns", "zygote/spine.rs::finish_one",
+        "shm_cache.rs::forgive_child_exit_status", "?::from", "kernel.rs::from_str", "?::get",
+        "db.rs::get_or_create_verified_replay_hmac_key_checked", "zygote/budget.rs::inbound_setting",
+        "?::is_empty", "db.rs::is_store_outside_disallowed_roots", "db.rs::is_well_formed",
+        "zygote/spine.rs::lock", "db.rs::mac_eq", "zygote/budget.rs::memory_kill_note",
+        "zygote/dispatch.rs::module_name_to_lean_paths", "?::new", "?::next",
+        "zygote/dispatch.rs::normalized_policy_csv", "db.rs::note_authority_row", "db.rs::now_unix",
+        "module_builder/dag.rs::olean_root_ptr_offset", "mcp.rs::parse",
+        "zygote/audit.rs::plan_memory_weighted_replay_slices",
+        "module_builder/host_effects.rs::probe_bwrap_sandbox", "?::read",
+        "module_builder/freshness.rs::read_olean_binary_imports_cached",
+        "module_builder/dag.rs::read_olean_header_prefix", "zygote/budget.rs::reader_timeout_context",
+        "splitter.rs::reject_checking_weakening_for_module", "zygote/audit.rs::release", "?::replay",
+        "zygote/audit.rs::replay_batch_byte_budget", "zygote/audit.rs::replay_closure_batch_size",
+        "zygote/budget.rs::replay_jobs_env", "zygote/audit.rs::replay_memory_budget_mb",
+        "zygote/audit.rs::replay_module_cost_lookup", "zygote/spine.rs::replay_spine_enabled",
+        "zygote/budget.rs::replay_worker_budget_with_jobs", "zygote/budget.rs::request_policy",
+        "module_builder/freshness.rs::resolve_artifact_bundle_hashes",
+        "module_builder/dag.rs::resolve_olean_along_search_dirs", "?::retire", "zygote/spine.rs::routes",
+        "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
+        "zygote/closure.rs::run_digest_test_hook", "?::send", "zygote/audit.rs::set_resident",
+        "?::snapshot_pinned_dir_raw_fd", "?::spawn", "splitter.rs::split_lean_source_fast_no_cone",
+        "?::start", "zygote/closure.rs::take", "c_abi.rs::turbo_spec_verify_hygiene_item_admitted",
+        "module_builder/freshness.rs::update_lp", "db.rs::upsert", "?::write", "db.rs::write_tx",
+        "zygote/worker.rs::zygote_scratch_lean_path", "zygote/worker.rs::zygote_scratch_olean_path",
+    ];
+    /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
+    const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
+        "bca622389206c32cb134af39014f685fcf1cd011223d2d1d83faadecfbff3ae4";
+
+    /// Transitive-helper tripwire: the crate functions the verifier boundary calls directly, and
+    /// their text, are exactly the reviewed ones. A failure means a boundary item calls a new
+    /// helper, or a reviewed helper changed: classify it (see [`AUTHORITY_SEMANTICS_VERSION`]),
+    /// i.e. add it to [`VERIFIER_RUST_BOUNDARY`], bump the version, or re-pin it as
+    /// non-semantic with the values printed below.
+    #[test]
+    fn verifier_boundary_direct_callees_are_reviewed() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // Production text of every crate source: `tests.rs` files and a top-level
+        // `#[cfg(test)] mod` (and everything after it) are skipped.
+        let mut files: Vec<(String, String)> = Vec::new();
+        let mut dirs = vec![src_dir.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "tests.rs") {
+                    let mut text = fs::read_to_string(&p).unwrap();
+                    if let Some(i) = text.find("\n#[cfg(test)]\nmod ") {
+                        text.truncate(i);
+                    }
+                    files.push((p.strip_prefix(&src_dir).unwrap().to_string_lossy().into_owned(), text));
+                }
+            }
+        }
+        files.sort();
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut defs: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (fi, (_, text)) in files.iter().enumerate() {
+            let b = text.as_bytes();
+            for (i, _) in text.match_indices("fn ") {
+                let n = text[i + 3..].bytes().take_while(|&c| ident(c)).count();
+                if (i == 0 || !ident(b[i - 1])) && n > 0 {
+                    defs.entry(&text[i + 3..i + 3 + n]).or_default().push(fi);
+                }
+            }
+        }
+        let boundary: BTreeSet<&str> = VERIFIER_RUST_BOUNDARY
+            .iter()
+            .flat_map(|(_, _, headers)| headers.iter().filter_map(|h| h.strip_prefix("fn ")))
+            .collect();
+        // name -> (file, text) when the crate defines it once, `None` when more often.
+        let mut callees: BTreeMap<&str, Option<(usize, &str)>> = BTreeMap::new();
+        for (_, src, headers) in VERIFIER_RUST_BOUNDARY {
+            for header in headers.iter().filter(|h| **h != VERIFIER_BOUNDARY_WHOLE_FILE) {
+                let item = rust_item_text(src, header).unwrap();
+                let b = item.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    while i < b.len() && ident(b[i]) {
+                        i += 1;
+                    }
+                    let name = &item[start..i];
+                    let mut j = i;
+                    if item[j..].starts_with("::<") {
+                        j += item[j..].find(">(").filter(|&k| k < 80).map_or(0, |k| k + 1);
+                    }
+                    if b.get(j) != Some(&b'(') || item[..start].ends_with("fn ") || boundary.contains(name) {
+                        continue;
+                    }
+                    if let Some(fis) = defs.get(name) {
+                        let resolved = match fis[..] {
+                            [fi] => rust_item_text(&files[fi].1, &format!("fn {name}")).map(|t| (fi, t)),
+                            _ => None,
+                        };
+                        callees.entry(name).or_insert(resolved);
+                    }
+                }
+            }
+        }
+        let listed: Vec<String> = callees
+            .iter()
+            .map(|(n, r)| match r {
+                Some((fi, _)) => format!("{}::{n}", files[*fi].0),
+                None => format!("?::{n}"),
+            })
+            .collect();
+        let mut h = blake3::Hasher::new();
+        h.update(b"turbo-lean-verifier-boundary-direct-callees-v1");
+        for (n, t) in callees.iter().filter_map(|(n, r)| r.map(|(_, t)| (n, t))) {
+            for field in [n.as_bytes(), t.as_bytes()] {
+                h.update(&(field.len() as u64).to_le_bytes());
+                h.update(field);
+            }
+        }
+        let digest = h.finalize().to_hex().to_string();
+        // The scanner sees calls at all: the row MAC is computed outside the boundary.
+        assert!(listed.iter().any(|l| l == "db.rs::compute_kernel_authority_mac"), "{listed:#?}");
+        let repin = format!(
+            "verifier boundary direct callees changed: classify the change (AUTHORITY_SEMANTICS_VERSION \
+             doc, category 4), then re-pin\nREVIEWED_DIRECT_CALLEES = {listed:#?}\nREVIEWED_DIRECT_CALLEES_DIGEST = {digest:?}"
+        );
+        assert_eq!(listed, REVIEWED_DIRECT_CALLEES, "{repin}");
+        assert_eq!(digest, REVIEWED_DIRECT_CALLEES_DIGEST, "{repin}");
     }
 
     /// `rust_item_text` ends an item at its own closing brace or depth-0 `;`, skipping braces and

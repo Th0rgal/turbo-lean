@@ -4391,8 +4391,10 @@ pub(super) fn scan_worktree_modules_and_sources(
 /// Project modules whose `.olean` is missing or out of date with their `.lean` source: attach
 /// defers them (delta), so they are compiled from source and gated before any import.
 ///
-/// An `.olean` at least as new as its source is current. An older one is current only when its
-/// Lake `.trace` binds it to the source as it is now (D04-05): a fresh checkout restored by
+/// An `.olean` strictly newer than its source is current. An older one, or one with the same
+/// mtime, is current only when its Lake `.trace` binds it to the source as it is now. Equal
+/// timestamps prove nothing: Linux file times come from a coarse clock, so an edit right after a
+/// build can carry the `.olean`'s exact mtime. (D04-05: a fresh checkout restored by
 /// `lake exe cache get` keeps cache-time `.olean` mtimes below checkout-time source mtimes, and
 /// classing those modules as delta kept every root module out of the base gate's policy audit.
 /// The check is `module_builder`'s Lake freshness check (`verify_module_lake_sidecars_*`): full
@@ -4433,7 +4435,7 @@ fn attach_stale_source_modules(
         .filter(|(mod_name, (src, lean_stat))| match all_modules.get(*mod_name) {
             None => true,
             Some(scanned) => {
-                lean_stat.mtime_ns > scanned.olean_mtime_ns && !current(mod_name, src, scanned)
+                lean_stat.mtime_ns >= scanned.olean_mtime_ns && !current(mod_name, src, scanned)
             }
         })
         .map(|(mod_name, _)| mod_name.clone())
@@ -7646,6 +7648,37 @@ mod cow_attach_scope_tests {
             assert_eq!(stale_by_source(&wt), vec!["Dz.A"], "{toolchain}: no trace, older `.olean`");
             let _ = fs::remove_dir_all(&wt);
         }
+    }
+
+    /// D04-05: equal source and `.olean` mtimes (a coarse-clock tick, or `cp -p`/`tar` restores)
+    /// never prove freshness on their own. With a stale trace (the source was edited after the
+    /// build) the module is stale. With the trace matching the source it is current. With no
+    /// trace it is stale.
+    #[test]
+    fn cow_attach_scope_equal_mtimes_with_stale_trace_are_stale() {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(wt) = cache_restored_checkout("d0405_eq", "v4.36.0", DZ_A_CLEAN, DZ_B_CLEAN) else { return };
+        let (src, olean) = (wt.join("Dz/A.lean"), wt.join(".lake/build/lib/lean/Dz/A.olean"));
+        let pin_olean_to_source = || {
+            let t = fs::metadata(&src).unwrap().modified().unwrap();
+            fs::File::open(&olean).unwrap().set_modified(t).unwrap();
+            let mtime_ns = |p: &Path| {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::metadata(p).unwrap();
+                (m.mtime(), m.mtime_nsec())
+            };
+            assert_eq!(mtime_ns(&src), mtime_ns(&olean), "equal mtimes to the nanosecond");
+        };
+        fs::write(&src, format!("{DZ_A_CLEAN}theorem dzA2 : True := trivial
+")).unwrap();
+        pin_olean_to_source();
+        assert_eq!(stale_by_source(&wt), vec!["Dz.A"], "edited source, stale trace, equal mtimes");
+        fs::write(&src, DZ_A_CLEAN).unwrap();
+        pin_olean_to_source();
+        assert_eq!(stale_by_source(&wt), Vec::<String>::new(), "traced source, equal mtimes");
+        fs::remove_file(olean.with_extension("trace")).unwrap();
+        assert_eq!(stale_by_source(&wt), vec!["Dz.A"], "no trace, equal mtimes");
+        let _ = fs::remove_dir_all(&wt);
     }
 
     /// D04-05 (1): on a cache-restored checkout the root modules are in the CoW base and pass the
