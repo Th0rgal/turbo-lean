@@ -401,11 +401,8 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     if clean_pinned && crate::splitter::host_effects_trusted(module_name) {
         return false;
     }
-    // H-B11: a clean pinned module that runs nothing at elaboration compiles to a host-independent
-    // artifact, so Lake's `.olean` of it is reused even when it defines host readers (Batteries'
-    // `IO.Process`, which verity's `evmyul` imports). Importers are judged by their own analysis.
     let reads_host = if clean_pinned {
-        analysis.pinned_reads_host_state && analysis.pinned_runs_at_elab
+        analysis.pinned_reads_host_state
     } else {
         analysis.reads_host_state
     };

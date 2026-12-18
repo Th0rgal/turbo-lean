@@ -5093,22 +5093,6 @@ fn chunk_is_pure_linter_registration(chunk: &str) -> bool {
                 && name.chars().all(|c| is_lean_id_rest(c) || c == '.'))
 }
 
-/// Whether anything in `src` can run at elaboration or import time (H-B11): an elaboration trigger,
-/// `#eval`, `unsafe*IO`/`unsafeCast`, an `include_str` that escapes the package, or a source the
-/// scanner cannot read safely. A clean git-pinned module for which this is false compiles to an
-/// artifact that cannot depend on host state, even when it defines (or re-exports) host readers;
-/// [`pinned_dep_source_may_read_host_state`] still reports such bindings.
-pub(crate) fn pinned_dep_source_runs_at_elaboration(src: &str) -> bool {
-    let comment_free = strip_lean_comments(src);
-    let clean = strip_string_literals_inner(&comment_free, true);
-    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
-    has_unterminated_guillemet
-        || include_escapes_package(&comment_free, &unquoted)
-        || ["#eval", "#eval!"].iter().any(|w| contains_lean_word(&unquoted, w))
-        || unquoted_has_elab_exec_trigger(&unquoted)
-        || ["unsafeCast", "unsafeIO", "unsafeBaseIO", "unsafePerformIO"].iter().any(|w| contains_lean_ident_segment(&unquoted, w))
-}
-
 /// Host-read detector for **clean git-pinned dependency packages** (e.g. Mathlib's linters).
 ///
 /// Unlike [`source_may_read_host_state`], which taints a file as soon as *any* elaboration trigger and
