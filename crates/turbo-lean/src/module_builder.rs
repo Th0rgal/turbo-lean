@@ -23168,6 +23168,138 @@ lean_lib «Analysis» where
         res
     }
 
+    /// H-B11a' Mechanism A: a clean git-pinned dependency module whose only host effect is an
+    /// untraced `include_str` reuses Lake's `.olean` exactly when that `.olean` embeds the tracked
+    /// asset's current bytes and is not older than it; the cached and raw verdicts always agree.
+    #[test]
+    fn pinned_include_str_reuse_requires_embedded_current_tracked_asset_hb11a() -> Result<()> {
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("hb11a_include");
+        let dep = dir.join(".lake/packages/dep");
+        fs::create_dir_all(dep.join("Dep"))?;
+        fs::create_dir_all(dep.join("widget"))?;
+        fs::write(dep.join("lakefile.toml"), "name = \"dep\"\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join(".gitignore"), "/.lake/\n/widget/gen.js\n")?;
+        fs::write(dep.join("widget/a.js"), "export const a = 1; // ✓\n")?;
+        let src_of = |path: &str| format!("def js : String := include_str \"..\" / {}\n", path.split('/').map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(" / "));
+        fs::write(dep.join("Dep/Asset.lean"), src_of("widget/a.js"))?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::trusted_tools::git(&dep)?.arg("-C").arg(&dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert!(crate::trusted_tools::git(&dep)?.args(["init", "-q"]).arg(&dep).status()?.success());
+        let commit = |msg: &str| -> Result<String> {
+            git(&["add", "."])?;
+            git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", msg])?;
+            git(&["rev-parse", "HEAD"])
+        };
+        let res = (|| -> Result<()> {
+            let rev1 = commit("init")?;
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(dir.join("App.lean"), "import Dep.Asset\n")?;
+            let pin = |rev: &str| fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "dep", "rev": "{rev}", "url": "https://example.invalid/dep", "inherited": false, "configFile": "lakefile.toml"}}]}}"#));
+            pin(&rev1)?;
+            let reset = || { crate::module_builder::clear_clean_git_pin_memo(); crate::module_builder::reset_lake_inputs_tag_memo(); };
+            let cfg = resolve_project_config(&dir)?;
+            let olean = dep.join(".lake/build/lib/lean/Dep/Asset.olean");
+            fs::create_dir_all(olean.parent().context("olean dir")?)?;
+            let compile = || -> Result<()> {
+                let out = Command::new(&cfg.lean_bin).current_dir(&dep).arg("-o").arg(&olean).arg("Dep/Asset.lean").output()?;
+                anyhow::ensure!(out.status.success(), "lean failed: {} {}", cfg.lean_bin.display(), String::from_utf8_lossy(&out.stderr));
+                Ok(())
+            };
+            compile()?;
+            // Verdicts on both paths; they must agree.
+            let verdict = |cfg: &ProjectConfig| -> Result<bool> {
+                reset();
+                let src = dep.join("Dep/Asset.lean");
+                let raw = fs::read_to_string(&src)?;
+                let an = load_source_analysis_cached(&src)?;
+                let cached = source_ineligible_for_stamp_reuse_from_analysis(cfg, &dep, "Dep.Asset", &src, &an);
+                let uncached = source_ineligible_for_stamp_reuse(cfg, &dep, "Dep.Asset", &src, &raw);
+                anyhow::ensure!(cached == uncached, "cached/raw verdicts diverge: {cached} vs {uncached}");
+                Ok(!cached)
+            };
+            assert!(verdict(&cfg)?, "a fresh embed of a tracked, confined asset is reusable");
+            // Asset-only revision update with Lake's stale `.olean` kept (Lake's trace misses it).
+            fs::write(dep.join("widget/a.js"), "export const a = 2;\n")?;
+            let rev2 = commit("asset only")?;
+            pin(&rev2)?;
+            let cfg2 = resolve_project_config(&dir)?;
+            assert!(!verdict(&cfg2)?, "a stale .olean after an asset-only update is refused");
+            // Content check alone: the asset made older than the stale `.olean`.
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            fs::File::options().write(true).open(dep.join("widget/a.js"))?.set_modified(old)?;
+            assert!(!verdict(&cfg2)?, "the stale .olean does not embed the current asset");
+            // Rebuilt: reusable again; then the mtime check alone (asset newer than the `.olean`).
+            compile()?;
+            assert!(verdict(&cfg2)?);
+            let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+            fs::File::options().write(true).open(dep.join("widget/a.js"))?.set_modified(newer)?;
+            assert!(!verdict(&cfg2)?, "an asset newer than the .olean is refused");
+            fs::File::options().write(true).open(dep.join("widget/a.js"))?.set_modified(old)?;
+            assert!(verdict(&cfg2)?);
+            // Variants of the include itself, each committed so the checkout stays clean and pinned.
+            for (case, setup, include) in [
+                ("untracked (ignored) asset", "widget/gen.js", "widget/gen.js"),
+                ("asset under .lake", ".lake/x.js", ".lake/x.js"),
+                ("symlinked asset", "widget/link.js", "widget/link.js"),
+                ("escaping the package", "", "../../outside.js"),
+            ] {
+                if case == "symlinked asset" { std::os::unix::fs::symlink("a.js", dep.join(setup))?; }
+                else if !setup.is_empty() { fs::write(dep.join(setup), "export const a = 2;\n")?; }
+                if case == "escaping the package" { fs::write(dir.join(".lake/outside.js"), "x")?; }
+                fs::write(dep.join("Dep/Asset.lean"), src_of(include))?;
+                let rev = commit(case)?;
+                pin(&rev)?;
+                let cfg_v = resolve_project_config(&dir)?;
+                let _ = compile();
+                assert!(!verdict(&cfg_v)?, "{case} must be refused");
+            }
+            for src in ["def b : ByteArray := include_bin \"x\"\n", "def s : Option String := include_str? \"x\"\n", "def s : String := include_str (\"x\" ++ \"y\")\n"] {
+                assert!(crate::splitter::extract_include_str_paths_strict(src).is_none(), "{src}");
+            }
+            assert!(!olean_embeds_lean_string(b"abc", b"abc"), "a bare substring is not a string object");
+            let obj = |rc: [u8; 4], tag: u8| -> Vec<u8> {
+                let mut v = rc.to_vec();
+                v.extend_from_slice(&[1, 0, 0, tag]);
+                for n in [4u64, 4, 3] { v.extend_from_slice(&n.to_le_bytes()); }
+                v.extend_from_slice(b"abc\0");
+                v
+            };
+            assert!(olean_embeds_lean_string(&obj([0; 4], 249), b"abc"));
+            assert!(!olean_embeds_lean_string(&obj([0; 4], 248), b"abc"), "another object kind");
+            assert!(!olean_embeds_lean_string(&obj([1, 0, 0, 0], 249), b"abc"), "not a persistent object");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_D9=<project dir>`, `TL_DIAG_D9_MODS=A,B,..`): how the host-effect
+    /// detectors classify given dependency modules of a real workspace.
+    #[test]
+    #[ignore]
+    fn diag_d9_root_causes_hb11a() -> Result<()> {
+        let (Ok(dir), Ok(mods)) = (std::env::var("TL_DIAG_D9"), std::env::var("TL_DIAG_D9_MODS")) else { return Ok(()) };
+        let cfg = resolve_project_config(Path::new(&dir).canonicalize()?.as_path())?;
+        for m in mods.split(',') {
+            let Some(spec) = cfg.dep_pkgs.iter().find_map(|p| resolve_module_in_package(p, false, m)) else { eprintln!("D9 {m}: unresolved"); continue };
+            let src = fs::read_to_string(&spec.src_path)?;
+            let root = canonicalize_dir_cached(&spec.pkg_root).unwrap_or(spec.pkg_root.clone());
+            let clean = pkg_root_is_clean_git_pinned_dep(&cfg, &root);
+            let hdr = parse_header_info(&src);
+            eprintln!("D9 {m}: clean_pinned={clean} pinned_reads={} reads={} include={} exec={} disallowed={} imports={:?}",
+                crate::splitter::pinned_dep_source_may_read_host_state(&src), crate::splitter::source_may_read_host_state(&src),
+                freshness::source_uses_include_str(&src), crate::splitter::source_may_execute_elab_host_effects(&src, false),
+                spec_source_has_disallowed_elab_host_effects(&cfg, &spec, &src), hdr.imports);
+        }
+        Ok(())
+    }
+
     /// H-B10b diagnostic (`TL_DIAG_REFUSED=<dir with *-lakefile.{lean,toml}>`): why the dependency-mode
     /// parser refuses a real config.
     #[test]
