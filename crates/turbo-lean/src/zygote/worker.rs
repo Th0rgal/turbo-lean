@@ -782,10 +782,15 @@ pub(crate) fn verifier_provenance_ok(scanner_version: u32, replay_version: u32) 
     scanner_version == ZYGOTE_SCANNER_VERSION && replay_version == ZYGOTE_REPLAY_VERSION
 }
 
-/// Version of the Rust code that takes part in a kernel-replay / audit authority verdict without
-/// being one of the embedded verifier sources hashed by [`zygote_verifier_digest`]. Bump it by
-/// hand whenever a change could accept a module that an older build refused, or changes what an
-/// authority row attests:
+/// Version of the Rust code that takes part in a kernel-replay / audit authority verdict. The
+/// Rust items that decide acceptance are hashed automatically ([`VERIFIER_RUST_BOUNDARY`]), so an
+/// edit of one of them invalidates authority by itself. Bump this by hand for a semantic change
+/// the boundary does not contain: a helper outside it that one of its items now depends on, a
+/// moved or renamed item (also add it to the boundary), or a Lean toolchain that keeps its
+/// githash but changes what the kernel accepts (equal githashes are assumed to be semantically
+/// equal trusted toolchains). Bump in both directions: a change that could accept a module an
+/// older build refused, and a correction of a previously permissive verifier (otherwise authority
+/// the permissive build granted stays usable under the stricter one). The areas are:
 /// - acceptance of worker replies and exits: `check_module_diagnostics`, audit JSON / violation
 ///   parsing and the bisect/retry acceptance in `zygote/audit.rs`;
 /// - the arguments and environment handed to the replay/audit worker: `--skip-child-replay`,
@@ -796,13 +801,186 @@ pub(crate) fn verifier_provenance_ok(scanner_version: u32, replay_version: u32) 
 ///   lookups, the import-cone check, and the replay / environment digests
 ///   (`compute_replayed_olean_ilean_digest`, `transitive_env_digest`).
 ///
-/// Unrelated Rust edits must not bump it: they keep stored and portable authority valid.
+/// Unrelated Rust edits (`main.rs`, CLI, scheduling) must not bump it: they keep stored and
+/// portable authority valid.
 pub(crate) const AUTHORITY_SEMANTICS_VERSION: u32 = 1;
+
+/// C04-07: the Rust verifier-acceptance boundary, hashed into [`zygote_verifier_digest`]. Each
+/// entry is a source file (path relative to `src/`, its text embedded at build time) and the
+/// items in it that decide whether a module is accepted or what an authority row attests: reply
+/// and exit acceptance, the worker arguments and environment, the policy hook, the authority
+/// recorder and lookups, the replay / environment digests and the worker compile recipe. An item
+/// is its text from the header (`fn name`, `const NAME`, `impl Type`) through its closing `}` or
+/// `;`, so edits elsewhere in these files, and every other file, keep authority. An item that
+/// no longer resolves to exactly one item hashes its whole file (fail closed);
+/// `verifier_rust_boundary_is_pinned` fails on it.
+pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
+    (
+        "zygote/audit.rs",
+        include_str!("audit.rs"),
+        &[
+            "const PINNED_FFI_PACKAGES",
+            "fn hardcoded_pinned_ffi_allow_args",
+            "fn pinned_ffi_allow_args",
+            "fn record_snapshot_modules_in_store",
+            "fn snapshot_module_authority_identity",
+            "fn snapshot_authority_recorder",
+            "const KERNEL_AUDIT_CLEARED_ALLOW_ENVS",
+            "fn check_module_diagnostics",
+            "fn check_replay_diagnostics",
+            "fn parse_module_kernel_audit_reply",
+            "fn parse_audit_modules_reply",
+            "fn replay_and_audit_on_bound_snapshot",
+            "fn compute_module_audit_policy_digest",
+            "fn kernel_replay_modules_exec_pinned",
+            "fn audit_compiled_module_batch_exec_pinned_inner",
+            "fn kernel_reader_command",
+        ],
+    ),
+    (
+        "zygote/spine.rs",
+        include_str!("spine.rs"),
+        &["const VERDICT_OK", "const VERDICT_REFUSED", "fn classify_spine_output"],
+    ),
+    (
+        "zygote/dispatch.rs",
+        include_str!("dispatch.rs"),
+        &["impl CowAuditPolicy", "fn plan_pool_gate_authority", "fn gate_cow_pool_worktree_sources"],
+    ),
+    (
+        "zygote/worker.rs",
+        include_str!("worker.rs"),
+        &[
+            "fn zygote_compile_env",
+            "fn compile_embedded_zygote_modules",
+            "fn is_runtime_panic_text",
+            "fn mark_runtime_panic",
+        ],
+    ),
+    (
+        "module_builder/freshness.rs",
+        include_str!("../module_builder/freshness.rs"),
+        &[
+            "fn compute_replayed_olean_ilean_digest",
+            "fn replayed_olean_ilean_specs",
+            "fn compose_replayed_olean_ilean_digest",
+            "fn transitive_env_digest",
+            "fn compute_env_digest_with_binds_policy",
+            "fn is_replayed_in_store_with_binds_policy",
+            "fn is_audited_in_store_with_binds_policy",
+        ],
+    ),
+    ("db.rs", include_str!("../db.rs"), &["fn has_authority_row_with_key", "fn has_verified_import_cone"]),
+];
+
+/// The text of the one item of `src` whose header is `header` (followed by `(`, `<`, `:`, ` ` or
+/// `{`, never by an identifier character or a quote), through the `}` that closes its body or a
+/// `;` at nesting depth 0. Comments, string, raw string and char literals are skipped. `None`
+/// when the header occurs other than exactly once or the item does not end.
+pub(crate) fn rust_item_text<'a>(src: &'a str, header: &str) -> Option<&'a str> {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut starts = src.match_indices(header).map(|(i, _)| i).filter(|&i| {
+        (i == 0 || !ident(b[i - 1]))
+            && b.get(i + header.len()).is_some_and(|c| b"(<: {".contains(c))
+    });
+    let (start, None) = (starts.next()?, starts.next()) else {
+        return None;
+    };
+    let (mut i, mut depth, mut braced) = (start, 0usize, false);
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = src[i..].find('\n').map_or(b.len(), |n| i + n);
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut nest = 0usize;
+                while i < b.len() {
+                    if b[i..].starts_with(b"/*") {
+                        nest += 1;
+                        i += 2;
+                    } else if b[i..].starts_with(b"*/") {
+                        nest -= 1;
+                        i += 2;
+                        if nest == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            b'r' if !(i > 0 && ident(b[i - 1]) && !(b[i - 1] == b'b' && (i < 2 || !ident(b[i - 2])))) => {
+                let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                if b.get(i + 1 + hashes) == Some(&b'"') {
+                    let close = format!("\"{}", "#".repeat(hashes));
+                    i = src[i + 2 + hashes..].find(&close).map(|n| i + 2 + hashes + n + close.len())?;
+                    continue;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'\'' => {
+                if b.get(i + 1) == Some(&b'\\') {
+                    i = src.get(i + 3..)?.find('\'').map(|n| i + 3 + n)?;
+                } else if let Some(c) = src[i + 1..].chars().next() {
+                    if b.get(i + 1 + c.len_utf8()) == Some(&b'\'') {
+                        i += 1 + c.len_utf8();
+                    }
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                braced |= depth == 0 && b[i] == b'{';
+                depth += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && braced && b[i] == b'}' {
+                    return Some(&src[start..=i]);
+                }
+            }
+            b';' if depth == 0 => return Some(&src[start..=i]),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Digest of `boundary`: each file path, then each header and its item text (or the whole file
+/// when the header does not resolve), length-prefixed.
+pub(crate) fn verifier_rust_boundary_digest(boundary: &[(&str, &str, &[&str])]) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut field = |bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    field(b"turbo-lean-verifier-rust-boundary-v1");
+    for (path, src, headers) in boundary {
+        field(path.as_bytes());
+        for header in *headers {
+            field(header.as_bytes());
+            field(rust_item_text(src, header).unwrap_or(src).as_bytes());
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// [`verifier_rust_boundary_digest`] of this build's [`VERIFIER_RUST_BOUNDARY`].
+fn this_build_rust_boundary_digest() -> &'static str {
+    static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DIGEST.get_or_init(|| verifier_rust_boundary_digest(VERIFIER_RUST_BOUNDARY))
+}
 
 /// Digest of the verifier: what decides a kernel-replay / audit verdict besides the module bytes,
 /// closure and policy that each authority row binds itself. Length-prefixed, it covers
-/// [`AUTHORITY_SEMANTICS_VERSION`], [`ZYGOTE_REPLAY_VERSION`], [`ZYGOTE_SCANNER_VERSION`], every
-/// `ZYGOTE_EMBEDDED_MODULES` entry the worker binary is compiled from (module, path, `.olean`
+/// [`AUTHORITY_SEMANTICS_VERSION`], [`ZYGOTE_REPLAY_VERSION`], [`ZYGOTE_SCANNER_VERSION`], the
+/// Rust acceptance items of [`VERIFIER_RUST_BOUNDARY`], every `ZYGOTE_EMBEDDED_MODULES` entry the worker binary is compiled from (module, path, `.olean`
 /// emission, C optimization level and source text, in link order) and the Lean toolchain githash.
 /// It replaces the CLI build epoch in replay/audit authority (row MACs, import-cone MACs and
 /// portable bundles): a CLI rebuilt from other Rust sources keeps its authority, and any change
@@ -843,15 +1021,33 @@ fn verifier_sources_digest(
     scanner_version: u32,
     modules: &[EmbeddedZygoteModule],
 ) -> String {
+    verifier_sources_digest_with(
+        semantics_version,
+        replay_version,
+        scanner_version,
+        this_build_rust_boundary_digest(),
+        modules,
+    )
+}
+
+/// [`verifier_sources_digest`] over an explicit Rust boundary digest.
+pub(super) fn verifier_sources_digest_with(
+    semantics_version: u32,
+    replay_version: u32,
+    scanner_version: u32,
+    rust_boundary_digest: &str,
+    modules: &[EmbeddedZygoteModule],
+) -> String {
     let mut h = blake3::Hasher::new();
     let mut field = |bytes: &[u8]| {
         h.update(&(bytes.len() as u64).to_le_bytes());
         h.update(bytes);
     };
-    field(b"turbo-lean-zygote-verifier-sources-v1");
+    field(b"turbo-lean-zygote-verifier-sources-v2");
     for v in [semantics_version, replay_version, scanner_version] {
         field(&v.to_le_bytes());
     }
+    field(rust_boundary_digest.as_bytes());
     field(&(modules.len() as u64).to_le_bytes());
     for m in modules {
         field(m.module.as_bytes());
@@ -5294,6 +5490,66 @@ mod worker_embed_tests {
         reordered.swap(0, 1);
         distinct(zygote_verifier_digest_from(s, r, c, &reordered, "tc"), "module order");
         distinct(zygote_verifier_digest_from(s, r, c, &mods[..mods.len() - 1], "tc"), "a dropped module");
+    }
+
+    /// C04-07: the Rust verifier-acceptance boundary is exactly these files (never `main.rs` or
+    /// any other), each header names exactly one item of the file as it is on disk, and the
+    /// verifier digest follows an edit inside an item but not one outside every item.
+    #[test]
+    fn verifier_rust_boundary_is_pinned() {
+        let files: Vec<&str> = VERIFIER_RUST_BOUNDARY.iter().map(|(p, _, _)| *p).collect();
+        assert_eq!(
+            files,
+            ["zygote/audit.rs", "zygote/spine.rs", "zygote/dispatch.rs", "zygote/worker.rs", "module_builder/freshness.rs", "db.rs"]
+        );
+        assert!(files.iter().all(|p| !p.ends_with("main.rs")), "a `main.rs` edit must keep authority");
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (path, src, headers) in VERIFIER_RUST_BOUNDARY {
+            assert_eq!(*src, fs::read_to_string(src_dir.join(path)).unwrap(), "{path} is embedded as built");
+            for header in *headers {
+                let item = rust_item_text(src, header)
+                    .unwrap_or_else(|| panic!("{path}: `{header}` must name exactly one item"));
+                assert!(item.starts_with(header) && (item.ends_with('}') || item.ends_with(';')), "{path}: {item}");
+                assert!(item.len() < src.len() / 4, "{path}: `{header}` must not run over the file");
+            }
+        }
+        let base = verifier_rust_boundary_digest(VERIFIER_RUST_BOUNDARY);
+        assert_eq!(base, this_build_rust_boundary_digest());
+        let edited = |edit: &dyn Fn(&str) -> String| {
+            let mut b = VERIFIER_RUST_BOUNDARY.to_vec();
+            b[0].1 = Box::leak(edit(b[0].1).into_boxed_str());
+            verifier_rust_boundary_digest(&b)
+        };
+        // Outside every item of `zygote/audit.rs`: authority kept.
+        assert_eq!(edited(&|s| format!("// header edit\n{s}\n// trailer edit\n")), base);
+        // Inside an acceptance item, and the item renamed away: authority lost.
+        let inside = edited(&|s| s.replacen("fn check_module_diagnostics(", "fn check_module_diagnostics(\n// edit\n", 1));
+        let renamed = edited(&|s| s.replacen("fn check_module_diagnostics(", "fn check_module_diagnostics_v2(", 1));
+        assert!(inside != base && renamed != base && inside != renamed);
+        let (s, r, c) = VERIFIER_VERSIONS;
+        let digest = |boundary: &str| verifier_sources_digest_with(s, r, c, boundary, ZYGOTE_EMBEDDED_MODULES);
+        assert_eq!(digest(&base), verifier_sources_digest(s, r, c, ZYGOTE_EMBEDDED_MODULES));
+        assert_ne!(digest(&inside), digest(&base), "the verifier digest covers the Rust boundary");
+    }
+
+    /// `rust_item_text` ends an item at its own closing brace or depth-0 `;`, skipping braces and
+    /// semicolons in comments, strings, raw strings and char literals, and refuses an absent or
+    /// repeated header.
+    #[test]
+    fn verifier_rust_item_text_skips_literals_and_comments() {
+        let src = concat!(
+            "/// doc mentions `fn a` only\n",
+            "fn a<'x>(s: &'x str) -> char { let _ = \"};\\\"}\"; let _ = r#\"}\";\"#; let _ = '}';\n",
+            "  let _ = b'{'; let _ = '\\''; /* } /* { */ ; */ // } ;\n",
+            "  if s.is_empty() { '{' } else { '}' } }\n",
+            "const C: &[&str] = &[\"a;\", \"}\"];\n",
+            "fn b() {}\nfn b() {}\n",
+        );
+        let a = rust_item_text(src, "fn a").unwrap();
+        assert!(a.starts_with("fn a<'x>") && a.ends_with("else { '}' } }"), "{a}");
+        assert_eq!(rust_item_text(src, "const C"), Some("const C: &[&str] = &[\"a;\", \"}\"];"));
+        assert_eq!(rust_item_text(src, "fn b"), None, "repeated header");
+        assert_eq!(rust_item_text(src, "fn missing"), None);
     }
 
     /// The worker cache key is complete: changing any input of the worker binary (recipe

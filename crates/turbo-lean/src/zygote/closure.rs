@@ -147,6 +147,27 @@ impl OleanFileStatSig {
 ///
 /// Everything else re-hashes the bytes and memoizes nothing: coarse or unproven granularity
 /// (FAT, ext3, HFS+, some network/FUSE filesystems), recent `ctime`s, and non-Unix hosts.
+///
+/// Across restarts (the persistent `file_digest_index`, review C04-11) a stat match is still not
+/// a proof of identical bytes. A row is served for a file only on the same canonical path and
+/// opened `(dev, ino)`, the exact `(size, mtime, ctime)` of a fresh `fstat`, rule 1 proven again
+/// in this process, a local filesystem by `fstatfs` of the opened descriptor, a MAC under the
+/// store key, and rule 2 checked again against the wall clock at lookup: a row whose `ctime` is
+/// in the future or within `STAT_TRUST_WINDOW_NS` of now is a miss, whatever it records. A row is
+/// written only when rule 2 held as hashing began, so every honest row's `ctime` is more than the
+/// window older than its write time (`seen_at`). What remains assumed, and is not checked:
+/// - every write to the file updates `ctime` to the kernel clock, and nothing sets an old `ctime`
+///   back: root or raw block-device writes, and restores of a filesystem image or snapshot that
+///   keep inode numbers and timestamps, can change bytes under an equal tuple;
+/// - the wall clock is not stepped back across a recorded `ctime` (a backward step can hand a
+///   later write the same `ctime`), within one process or between restarts;
+/// - a `dev` number is not reused, at the same canonical path, by another filesystem holding an
+///   inode with an equal tuple (a remount on another device normally only causes misses);
+/// - the store's HMAC key is private to the user (the replay-authority rows' assumption).
+///
+/// The in-process `FILE_DIGEST_MEMO` tier relies on rules 1 and 2 at insertion: its hit needs the
+/// exact tuple, so the `ctime` stayed older than the window. It does not repeat the locality check:
+/// "NFS/FUSE always miss" holds for the persistent tier only.
 pub(crate) const STAT_TRUST_WINDOW_NS: i128 = 2_000_000_000;
 
 static TS_SUBSECOND_BY_DEV: std::sync::OnceLock<

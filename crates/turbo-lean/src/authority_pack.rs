@@ -1416,6 +1416,115 @@ mod tests {
         Ok(())
     }
 
+    /// C04-13: the end-to-end authority invariant, through a real pool gate: plan against the
+    /// bound snapshot, then the kernel replay and `--audit-modules` workers record rows through
+    /// the snapshot recorder (as `audit_cow_pool_closure_oleans`). After one dependency's bytes
+    /// change (`In.Mid`, imported by `In.Top`), no row is reused for it or its dependent, locally
+    /// or through a bundle: a bundle exported before the change grants a fresh store exactly the
+    /// unchanged `In.Leaf` and `In.Side`, and the gate then verifies exactly `Mid` and `Top`.
+    #[test]
+    fn authority_invariant_end_to_end_through_a_real_pool_gate() -> Result<()> {
+        use crate::zygote::{
+            materialize_bound_audit_closure, plan_pool_gate_authority, replay_and_audit_on_bound_snapshot,
+            snapshot_authority_recorder, PoolGatePlan,
+        };
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp_dir("invariant");
+        let mods = |mid: &'static str| {
+            [
+                ("Leaf", "def leafVal : Nat := 1\ntheorem leafOk : leafVal = 1 := rfl\n"),
+                ("Mid", mid),
+                ("Side", "import In.Leaf\ntheorem sideOk : leafVal = 1 := leafOk\n"),
+                ("Top", "import In.Mid\ntheorem topOk : midVal = midVal := rfl\n"),
+            ]
+        };
+        let Some((proj, cfg)) = build_lib(&dir, "In", &mods("import In.Leaf\ndef midVal : Nat := leafVal + 1\n")) else {
+            eprintln!("skipped: `lake` (Lean v4.36.0 toolchain) unavailable for the invariant fixture");
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        };
+        let (other, _) = build_lib(&dir.join("other"), "In", &mods("import In.Leaf\ndef midVal : Nat := leafVal + 2\n")).unwrap();
+        let (lp, _) = try_build_lean_search_path(&cfg, false)?;
+        let s = |v: &[&str]| v.iter().map(|m| format!("In.{m}")).collect::<Vec<_>>();
+        let names = s(&["Leaf", "Mid", "Side", "Top"]);
+        // Every module is a root-package module: all are policy-audited.
+        let needs_audit: BTreeSet<String> = names.iter().cloned().collect();
+        let sorted = |mut p: PoolGatePlan| {
+            p.pending.sort();
+            p.pending_audit.sort();
+            p
+        };
+        let plan = |store: &TurboStore| -> Result<PoolGatePlan> {
+            let snap = materialize_bound_audit_closure(&cfg, &names, &lp)?;
+            Ok(sorted(plan_pool_gate_authority(store, &cfg, &snap, &lp, &needs_audit, true, |_, _| false)?))
+        };
+        // One gate run: plan on a fresh snapshot, then replay and audit what it left, recording.
+        let gate = |store: &TurboStore| -> Result<PoolGatePlan> {
+            let snap = materialize_bound_audit_closure(&cfg, &names, &lp)?;
+            let p = plan_pool_gate_authority(store, &cfg, &snap, &lp, &needs_audit, true, |_, _| false)?;
+            let mut record = snapshot_authority_recorder(store, &cfg, &snap, &lp, None)?;
+            replay_and_audit_on_bound_snapshot(&store.root, &cfg, &snap, &p.pending, &p.pending_audit, 32, None, &mut record)?;
+            Ok(sorted(p))
+        };
+        let settled = PoolGatePlan { store_hits: 4, ..Default::default() };
+        let src = TurboStore::open(Some(&dir.join("store_src")))?;
+        assert_eq!(gate(&src)?, PoolGatePlan { pending: names.clone(), pending_audit: names.clone(), ..Default::default() });
+        assert_eq!(row_counts(&src), (4, 4));
+        assert_eq!(plan(&src)?, settled);
+        let bundle = export_bundle(&src, &cfg, "all", SK_A)?;
+        assert_eq!(bundle.entries.len(), 8);
+
+        // `In.Mid` changes bytes; `In.Top` keeps its own bytes but not its closure.
+        let top_before = fs::read(olean_in(&proj, "In", "Top"))?;
+        for ext in ["olean", "ilean"] {
+            fs::copy(
+                other.join(format!(".lake/build/lib/lean/In/Mid.{ext}")),
+                proj.join(format!(".lake/build/lib/lean/In/Mid.{ext}")),
+            )?;
+        }
+        assert_eq!(fs::read(olean_in(&proj, "In", "Top"))?, top_before);
+        let changed = PoolGatePlan {
+            store_hits: 2,
+            pending: s(&["Mid", "Top"]),
+            pending_audit: s(&["Mid", "Top"]),
+            ..Default::default()
+        };
+        let granted = |store: &TurboStore| -> Vec<(&str, (bool, bool))> {
+            ["Leaf", "Mid", "Side", "Top"]
+                .into_iter()
+                .map(|m| (m, hits_as(store, &cfg, &olean_in(&proj, "In", m), &format!("In.{m}"))))
+                .collect()
+        };
+        let exactly_unchanged =
+            vec![("Leaf", (true, true)), ("Mid", (false, false)), ("Side", (true, true)), ("Top", (false, false))];
+        assert_eq!(plan(&src)?, changed, "no local row is reused for the changed module or its dependent");
+        assert_eq!(granted(&src), exactly_unchanged);
+
+        // The pre-change bundle in a fresh store grants exactly the unchanged modules.
+        let mut dst = TurboStore::open(Some(&dir.join("store_dst")))?;
+        let report = import_bundle(&mut dst, &cfg, &bundle, &pubkey(SK_A))?;
+        assert_eq!(
+            report,
+            ImportReport {
+                entries: 8,
+                verified_inserted: 2,
+                audit_verified_inserted: 2,
+                digest_mismatch: 2,
+                env_mismatch: 2,
+                ..Default::default()
+            }
+        );
+        assert_eq!(row_counts(&dst), (2, 2));
+        assert_eq!(granted(&dst), exactly_unchanged);
+        assert_eq!(plan(&dst)?, changed);
+        // The gate verifies exactly the changed module and its dependent, then settles.
+        assert_eq!(gate(&dst)?, changed);
+        assert_eq!(plan(&dst)?, settled);
+        assert_eq!(row_counts(&dst), (4, 4));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// C04-01 / review 3.1: the resumed (replay-row-reused) policy-audited module still runs the
     /// real `--audit-modules --skip-child-replay` worker on the snapshot: a disallowed axiom fails
     /// the gate and gains no audit row, while a clean module in the same position passes.

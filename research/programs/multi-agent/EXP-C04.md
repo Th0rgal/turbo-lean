@@ -16,7 +16,7 @@
 - the same canonical path and `(dev, ino)`;
 - the exact same stat tuple, on a regular file;
 - proven sub-second timestamps, and ctime outside `STAT_TRUST_WINDOW_NS`;
-- a local filesystem (NFS/FUSE always miss);
+- a local filesystem (NFS/FUSE always miss in this persistent tier; the in-process memo does not repeat the locality check);
 - a valid MAC.
 
 It is written only where the in-process memo is filled. Any DB error counts as a miss, and `TURBO_LEAN_PERSISTENT_DIGEST_INDEX=0` turns it off. It serves snapshot take, the worktree scan and `authority import`.
@@ -155,3 +155,33 @@ Details behind phases 2 and 3:
   - Fix: accept byte-identical duplicates of realizable auxiliary declarations (same name, type and value), and resolve references through the module's own declared copy (module data), not the environment's first-owner map. Keep rejecting any non-identical collision.
 - **D04-04 (MEDIUM):** the `file_digest_index` row MAC must not bind the build epoch. Content digests do not depend on the turbo-lean build, so bind the store HMAC key plus an index schema version instead.
 - **D04-05 (MEDIUM, to confirm):** in the main checkout the gate audited 0 policy modules, because the 819 root modules are classified as delta (source mtime newer than the cache-restored `.olean`). Their compile-on-import path stays gated, but the root-module audit coverage of a fresh attach needs confirming.
+
+## 8. Pre-merge hardening (D04-05, C04-07, C04-11, C04-13)
+
+**D04-05 (confirmed, fixed).** Attach classed a module as delta when its `.lean` mtime was newer than its `.olean`. `lake exe cache get` restores `.olean`s with cache-time mtimes below the checkout's, so all 819 root modules were deferred and the base gate policy-audited none of them.
+- (a) No unaudited import was possible. A delta module with a source is recompiled into a private, content-addressed overlay. The overlay is kernel-replayed and policy-audited (every module, since the overlay is outside the packages) before its `.verified` marker is written or any worker gets its path. A failed audit returns before any worker request. The CoW fork path runs only when there are no delta imports, and the base is closed under imports.
+- One narrow gap was found and closed. An `.olean`-only delta import (outside a Lake project; inside one, such an `.olean` already fails the source gate) was audited on its own snapshot but then imported from the live search path. The worker now imports that audited snapshot.
+- (b) The `.olean` of a module whose source is newer by mtime is now current when its Lake `.trace` binds it to the current source (`attach_stale_source_modules`, reusing `verify_module_lake_sidecars_inner_opts_ext`). That needs full recorded inputs whose source hash is the source's Lake hash, a `depHash` over them, and `.olean`/`.ilean` outputs equal to the bytes on disk. Without such a trace (absent or synthetic), the mtime order still decides.
+- Tests (`cow_attach_scope_*`):
+  - trace-matching on v4.36 and v4.37: current. Stale when the source is edited, the `.olean` is not the traced one, or the trace is missing;
+  - a cache-restored checkout: both root modules are in the base with an audit row each, and a root axiom fails the attach;
+  - an edited root module is delta, and the check passes through the audited overlay. With a disallowed axiom, the overlay audit rejects it before the target is reached;
+  - the `.olean`-only fallback is audited on the snapshot it imports.
+- The first two tests fail against the mtime-only rule.
+
+**C04-07.** `zygote_verifier_digest` now also hashes `VERIFIER_RUST_BOUNDARY`: the text of the named acceptance items in six files. An edit outside these items keeps authority. `main.rs` and every other file are outside. `AUTHORITY_SEMANTICS_VERSION` stays for changes outside the boundary, and its doc now requires a bump in both directions. The boundary:
+- `zygote/audit.rs`: reply and exit acceptance, worker args and environment, recorder, the replay and audit executors;
+- `zygote/spine.rs`: verdicts;
+- `zygote/dispatch.rs`: `CowAuditPolicy`, gate planning, source gate;
+- `zygote/worker.rs`: compile recipe, panic detection;
+- `module_builder/freshness.rs`: replay and environment digests, store lookups;
+- `db.rs`: row and import-cone checks.
+
+`verifier_rust_boundary_is_pinned` pins this list.
+
+**C04-11.** The assumptions are documented at `STAT_TRUST_WINDOW_NS` (`zygote/closure.rs`), and `digest_index.rs` is unchanged. Two tests, through crate functions, show:
+- the trust window is enforced again at lookup;
+- a MAC-valid row with a future or recent `ctime` never hits;
+- honest rows have `ctime` more than the window older than their write time.
+
+**C04-13.** `authority_invariant_end_to_end_through_a_real_pool_gate` records authority through a real gate (plan, replay and audit workers, snapshot recorder), then changes one dependency's bytes. No row is reused for it or its dependent, and a bundle exported before the change grants a fresh store exactly the 2 unchanged modules.

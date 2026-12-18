@@ -13451,3 +13451,134 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_root);
         Ok(())
     }
+
+    /// C04-11 fixture: a canonical file directory and a private store beside it, with the store's
+    /// digest-index key, for the persistent index through its crate-visible functions only.
+    struct StatIdentityFixture {
+        dir: PathBuf,
+        store: PathBuf,
+        key: [u8; 32],
+    }
+
+    impl StatIdentityFixture {
+        fn new(tag: &str) -> Self {
+            let base = std::env::temp_dir().join(format!("turbo_c04_11_{tag}_{}_{}", std::process::id(), next_tmp_id()));
+            let (dir, store) = (base.join("files"), base.join("store"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(&store).unwrap();
+            let dir = fs::canonicalize(dir).unwrap();
+            let key = TurboStore::open_for_file_digest_index(&store)
+                .unwrap()
+                .file_digest_index_key(std::slice::from_ref(&dir))
+                .expect("a private temp store has a digest index key");
+            Self { dir, store, key }
+        }
+        /// A daemon restart: empty process memo and index state, same store.
+        fn restart(&self) {
+            forget_process_state_for_test(&self.store, &self.dir);
+        }
+        fn session(&self) -> DigestIndexSession {
+            DigestIndexSession::begin_at(&self.store, std::slice::from_ref(&self.dir))
+        }
+        /// Installs, with a valid MAC, a row claiming `sig` and the digest of `claimed` for `path`.
+        fn install(&self, path: &Path, sig: &OleanFileStatSig, claimed: &[u8]) {
+            use std::os::unix::ffi::OsStrExt;
+            let ns = |s: i64, n: i64| s * 1_000_000_000 + n;
+            let row = crate::db::FileDigestIndexRow {
+                path: path.as_os_str().as_bytes().to_vec(),
+                dev: sig.dev,
+                ino: sig.ino,
+                size: sig.size,
+                mtime_ns: ns(sig.mtime_sec, sig.mtime_nsec),
+                ctime_ns: ns(sig.ctime_sec, sig.ctime_nsec),
+                blake3: *blake3::hash(claimed).as_bytes(),
+                imports: None,
+            };
+            let store = TurboStore::open_for_file_digest_index(&self.store).unwrap();
+            assert_eq!(store.install_file_digest_index_rows(&self.key, &[row]).unwrap(), 1);
+        }
+    }
+
+    impl Drop for StatIdentityFixture {
+        fn drop(&mut self) {
+            self.restart();
+            let _ = fs::remove_dir_all(self.dir.parent().unwrap());
+        }
+    }
+
+    /// C04-11: the trust window is required again at lookup, against the clock of the lookup. A
+    /// MAC-valid row whose stat tuple equals the file's (here claiming other bytes) is a miss
+    /// while the file's `ctime` is recent, and is served without reading once the `ctime` aged
+    /// past the window: stat identity, not the bytes, is what a row binds.
+    #[cfg(unix)]
+    #[test]
+    fn digest_index_stat_identity_requires_the_trust_window_at_lookup() {
+        let fx = StatIdentityFixture::new("window");
+        let file = fx.dir.join("a.bin");
+        // Retried: a stall longer than the window between write and read ages the `ctime` and
+        // legitimately makes the row trusted, so only a proven-recent lookup is asserted on.
+        let mut recent = None;
+        for _ in 0..5 {
+            fx.restart();
+            let _ = fs::remove_file(&file);
+            fs::write(&file, b"real-bytes").unwrap();
+            let sig = OleanFileStatSig::from_meta(&fs::metadata(&file).unwrap());
+            fx.install(&file, &sig, b"claimed-bytes");
+            let _s = fx.session();
+            let r = read_file_digest_opts(&file, false).unwrap().unwrap();
+            if wall_clock_ns() - r.sig.ctime_ns() < STAT_TRUST_WINDOW_NS {
+                assert_eq!(r.sig, sig);
+                recent = Some(r.hash);
+                break;
+            }
+        }
+        let hash = recent.expect("host too loaded to observe a recent ctime");
+        assert_eq!(hash, blake3::hash(b"real-bytes").to_hex().to_string(), "a recent ctime must miss the row");
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        fx.restart();
+        let _s = fx.session();
+        let r = read_file_digest_opts(&file, false).unwrap().unwrap();
+        assert_eq!(r.hash, blake3::hash(b"claimed-bytes").to_hex().to_string(), "aged, the stat-identical row is served");
+    }
+
+    /// C04-11: rows are judged against the lookup's clock, whatever their MAC: a row (and fresh
+    /// `fstat`) whose `ctime` is in the future, as after a backward clock step, or inside the
+    /// window misses; the same row with an old `ctime` hits. Honest rows are written only with a
+    /// `ctime` older than their write time.
+    #[cfg(unix)]
+    #[test]
+    fn digest_index_rows_with_future_or_recent_ctime_never_hit_and_are_never_written() {
+        let fx = StatIdentityFixture::new("future");
+        let path = fx.dir.join("b.bin");
+        fs::write(&path, b"bytes").unwrap();
+        let opened = fs::File::open(&path).unwrap();
+        let real = OleanFileStatSig::from_meta(&opened.metadata().unwrap());
+        let now_s = (wall_clock_ns() / 1_000_000_000) as i64;
+        let at = |ctime_sec: i64| OleanFileStatSig { ctime_sec, ctime_nsec: 1, ..real };
+        let key = (path.clone(), real.dev, real.ino);
+        for (what, ctime_sec, hits) in [("future", now_s + 3_600, false), ("recent", now_s, false), ("old", now_s - 3_600, true)] {
+            let sig = at(ctime_sec);
+            fx.install(&path, &sig, what.as_bytes());
+            fx.restart();
+            let _s = fx.session();
+            let hit = persisted_digest_lookup(&key, &sig, false, &opened);
+            assert_eq!(hit.is_some(), hits, "{what} ctime");
+            if let Some(h) = hit {
+                assert_eq!(h.hash, blake3::hash(what.as_bytes()));
+            }
+        }
+        // The record path: an aged observation's row has a `ctime` older than its write time.
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        let db = || rusqlite::Connection::open(fx.store.join("state.db")).unwrap();
+        db().execute("DELETE FROM file_digest_index", []).unwrap();
+        fx.restart();
+        {
+            let _s = fx.session();
+            read_file_digest_opts(&path, false).unwrap().unwrap();
+        }
+        let (ctime_ns, seen_at): (i64, i64) = db()
+            .query_row("SELECT ctime_ns, seen_at FROM file_digest_index", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(i128::from(ctime_ns), real.ctime_ns());
+        assert!(i128::from(ctime_ns) + STAT_TRUST_WINDOW_NS < i128::from(seen_at + 1) * 1_000_000_000);
+    }
