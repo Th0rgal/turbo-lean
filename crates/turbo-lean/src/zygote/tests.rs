@@ -989,7 +989,7 @@ use super::*;
         .unwrap();
         assert!(first.ok, "{:?}", first.errors);
         let old_master_pid = {
-            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             masters
                 .values()
                 .find(|e| {
@@ -1029,7 +1029,7 @@ use super::*;
         .unwrap();
         assert!(second.ok, "{:?}", second.errors);
         let new_master_pid = {
-            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             masters
                 .values()
                 .find(|e| {
@@ -1075,7 +1075,7 @@ use super::*;
         // Clone the entry's Arc out under a short lock; every fallible step
         // runs with the map lock released so this test cannot poison the map.
         let entry = {
-            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             masters
                 .values()
                 .find(|e| {
@@ -1116,14 +1116,14 @@ use super::*;
         .unwrap();
         assert!(second.ok, "{:?}", second.errors);
         {
-            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             assert!(
                 masters.values().all(|e| !std::sync::Arc::ptr_eq(e, &entry)),
                 "poisoned master entry must be retired from the map"
             );
         }
         let new_master_pid = {
-            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             masters
                 .values()
                 .find(|e| {
@@ -1185,7 +1185,7 @@ use super::*;
         .unwrap();
         assert!(first.ok, "{:?}", first.errors);
         let _ = std::thread::spawn(|| {
-            let _guard = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let _guard = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             panic!("intentional test panic while holding the masters map lock");
         })
         .join();
@@ -12195,7 +12195,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let pid = std::rc::Rc::new(std::cell::Cell::new(0));
         let seen = pid.clone();
         digest_test_hooks::set("cloned_worker_request", move || {
-            let mut masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let mut masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             let key = masters.iter().find(|(_, e)| e.worker.lock().unwrap()
                 .warm_imports.contains_key("EvictionSeed")).unwrap().0.clone();
             let entry = masters.remove(&key).unwrap();
@@ -12256,7 +12256,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "import RssSeed\ntheorem rss_ok : rssSeed = 7 := rfl\n",
             &["rss_ok".into()], None, &[]).unwrap();
         assert!(reply.ok, "{:?}", reply.errors);
-        assert!(ZYGOTE_MASTERS.get().unwrap().lock().unwrap().is_empty(), "oversized master must not be pinned");
+        assert!(ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "oversized master must not be pinned");
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(crate::shm_cache::staging_shm_dir()).unwrap()
             .permissions().mode() & 0o777, 0o700);
@@ -12375,14 +12375,14 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         });
         #[cfg(target_os = "linux")]
         {
-            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner());
             assert!(!masters.is_empty(), "test must exercise a live master");
             let mut pids: Vec<_> = masters.values().map(|w| w.pid).collect();
             drop(masters);
             pids.extend(ZYGOTE_POOL.get().unwrap().lock().unwrap().values()
                 .flatten().map(|w| w.pid()));
             clear_zygote_pool();
-            assert!(ZYGOTE_MASTERS.get().unwrap().lock().unwrap().is_empty());
+            assert!(ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).is_empty());
             assert!(ZYGOTE_POOL.get().unwrap().lock().unwrap().is_empty());
             for pid in pids {
                 assert!(!Path::new(&format!("/proc/{pid}")).exists(), "worker {pid} must be killed and reaped");
@@ -12427,14 +12427,14 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             cloned.get()
         };
         assert!(eval("long_sock_warm"), "control: a short staging root must serve the request from a clone");
-        let master = ZYGOTE_MASTERS.get().unwrap().lock().unwrap().values().next().cloned().expect("warm master");
+        let master = ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).values().next().cloned().expect("warm master");
         std::env::set_var("TURBO_LEAN_STAGING_DIR", &long);
         let clone = master.worker.lock().unwrap()
             .fork_clone(std::time::Instant::now() + std::time::Duration::from_secs(30))
             .expect("fork_clone under a long staging root");
         drop(clone);
         assert!(eval("long_sock_request"), "request must execute in a fork clone under a long staging root");
-        assert!(!ZYGOTE_MASTERS.get().unwrap().lock().unwrap().is_empty(), "the master must stay cached");
+        assert!(!ZYGOTE_MASTERS.get().unwrap().lock().unwrap_or_else(|e| e.into_inner()).is_empty(), "the master must stay cached");
         clear_zygote_pool();
         drop(master);
         let _ = fs::remove_dir_all(dir);
