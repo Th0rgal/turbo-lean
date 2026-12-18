@@ -23467,14 +23467,20 @@ end Fixture
             fixture.update(&[0]);
         }
         let hex = fixture.finalize().to_hex();
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::var_os("CARGO_TARGET_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-                    .join("tmp")
-            });
+        // CARGO_TARGET_TMPDIR is a compile-time constant cargo sets for integration tests and
+        // benches only, never in a running test's environment, so it is read with `option_env!`.
+        // A relative CARGO_TARGET_DIR resolves against the cwd cargo was invoked from, which a
+        // test process cannot know (its own cwd would land the template inside the source
+        // tree): take the manifest-relative fallback for any relative value.
+        let manifest_target = || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let base = match option_env!("CARGO_TARGET_TMPDIR") {
+            Some(t) => PathBuf::from(t),
+            None => std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(manifest_target)
+                .join("tmp"),
+        };
         base.join(format!("import_prefetch_template_{}", &hex.as_str()[..16]))
     }
 
@@ -23484,8 +23490,28 @@ end Fixture
         if ok_marker(&stable).is_file() {
             return PrefetchTemplate::Built(stable);
         }
+        // One Lake build per fixture change across processes: hold an exclusive flock around the
+        // build, re-check the marker under it, and sweep the `.build-*` siblings killed builders
+        // left (safe here: while the lock is held, any such sibling is unowned).
+        let lock_path = stable.with_extension("lock");
+        let _lock = match crate::shm_cache::acquire_flock(&lock_path, true, false) {
+            Ok(g) => g,
+            Err(e) => return PrefetchTemplate::Failed(format!("template lock {}: {e}", lock_path.display())),
+        };
+        if ok_marker(&stable).is_file() {
+            return PrefetchTemplate::Built(stable);
+        }
+        if let (Some(parent), Some(name)) = (stable.parent(), stable.file_name().and_then(|n| n.to_str())) {
+            if let Ok(rd) = fs::read_dir(parent) {
+                for p in rd.flatten().map(|e| e.path()) {
+                    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{name}.build-"))) {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
         // Build in a process-private sibling and move it into place, so a concurrent test
-        // process never reads a half-built template; the builder that renames first wins.
+        // process never reads a half-built template.
         let dir = stable.with_extension(format!("build-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let built = (|| -> Result<Option<String>> {
@@ -23519,12 +23545,18 @@ end Fixture
                 if fs::rename(&dir, &stable).is_ok() {
                     PrefetchTemplate::Built(stable)
                 } else if ok_marker(&stable).is_file() {
-                    // A concurrent builder won the rename; use its template.
+                    // A builder on another lock file (an older binary) won the rename.
                     let _ = fs::remove_dir_all(&dir);
                     PrefetchTemplate::Built(stable)
                 } else {
-                    // The stable slot is unusable (a stale half-build): keep the private copy.
-                    PrefetchTemplate::Built(dir)
+                    // The stable slot is unusable (a stale half-build with no marker): clear it
+                    // and move the fresh build into place, so nothing leaks a `.build-*` copy.
+                    let _ = fs::remove_dir_all(&stable);
+                    if fs::rename(&dir, &stable).is_ok() {
+                        PrefetchTemplate::Built(stable)
+                    } else {
+                        PrefetchTemplate::Built(dir)
+                    }
                 }
             }
             Ok(Some(why)) => {
