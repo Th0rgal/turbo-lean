@@ -23575,15 +23575,15 @@ end ParityNs
         );
         assert_eq!(
             crate::module_builder::exe_targets_for_module(&cfg, "DepMain"),
-            vec!["@dep-alias/dep-tool:exe".to_string()]
+            vec!["@dep-alias/«dep-tool»:exe".to_string()]
         );
         assert_eq!(
             crate::module_builder::input_bearing_exes_for_module(&cfg, "DepMain"),
-            vec!["@dep-alias/dep-tool:exe".to_string()]
+            vec!["@dep-alias/«dep-tool»:exe".to_string()]
         );
         assert_eq!(
             crate::module_builder::exe_targets_for_module(&cfg, "ZygoteMain"),
-            vec!["@my-proofs/turbo-zygote:exe".to_string()]
+            vec!["@my-proofs/«turbo-zygote»:exe".to_string()]
         );
         crate::module_builder::build_module_dag_with_trust(
             &cfg,
