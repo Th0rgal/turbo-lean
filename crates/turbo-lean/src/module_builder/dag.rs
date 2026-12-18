@@ -15427,6 +15427,59 @@ mod tests {
         Ok(())
     }
 
+    /// A package with no `defaultTargets` selects every target (`finalize_package_config`
+    /// reads an empty list the same way), so `@dup` written WITHOUT `@[default_target]` errors
+    /// on a refused executable like the attributed form, instead of reporting success without
+    /// the ambiguous binary. The complements stay pinned: a refused executable that a
+    /// non-empty `defaultTargets` leaves unselected is no part of the request, and a bare
+    /// no-target build seeds the root package only, so neither starts erroring.
+    #[test]
+    fn packages_without_default_targets_error_on_refused_exes() -> Result<()> {
+        let dir = prescan_fixture()?;
+        let write_proj = |root: &Path, dep_lakefile: &str| -> Result<()> {
+            let dep_dir = root.join(".lake/packages/dup");
+            fs::create_dir_all(&dep_dir)?;
+            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dup\"\npath = \".lake/packages/dup\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(root.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dup", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dup", "configFile": "lakefile.lean"}]}"#)?;
+            fs::write(dep_dir.join("lakefile.lean"), dep_lakefile)?;
+            fs::write(dep_dir.join("Lib.lean"), "def l := 1\n")?;
+            fs::write(dep_dir.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+            fs::write(dep_dir.join("Tool.lean"), "def main : IO Unit := pure ()\n")?;
+            fs::write(root.join("App.lean"), "import Lib\n")?;
+            Ok(())
+        };
+        // No `defaultTargets` and an ambiguous pair: `@dup` covers every executable, so it
+        // errors with the reader's reason instead of linking `tool` alone.
+        let no_defaults = dir.0.join("proj_nd");
+        write_proj(
+            &no_defaults,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\nlean_exe first where\n  root := `Main\nlean_exe second where\n  root := `Main\nlean_exe tool where\n  root := `Tool\n",
+        )?;
+        let cfg = crate::module_builder::resolve_project_config(&no_defaults)?;
+        let err = resolve_requested_exe_link_targets(&cfg, &["@dup".to_string()]).unwrap_err().to_string();
+        assert!(
+            err.contains("declares no default targets") && err.contains("Duplicate Lake executable root"),
+            "an all-targets selection must error on a refused executable: {err}"
+        );
+        // A bare no-target build seeds the root package only (the root's one default target is
+        // the `App` library), so the dependency's refusal stays out of it.
+        let (exes, _) = resolve_requested_exe_link_targets(&cfg, &[])?;
+        assert!(exes.is_empty(), "{exes:?}");
+        // With a clean executable as the one default target, the refused pair is unselected:
+        // `@dup` still links `tool` alone.
+        let clean_default = dir.0.join("proj_cd");
+        write_proj(
+            &clean_default,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\nlean_exe first where\n  root := `Main\nlean_exe second where\n  root := `Main\n@[default_target] lean_exe tool where\n  root := `Tool\n",
+        )?;
+        let cfg = crate::module_builder::resolve_project_config(&clean_default)?;
+        let (exes, _) = resolve_requested_exe_link_targets(&cfg, &["@dup".to_string()])?;
+        assert_eq!(exes.len(), 1, "a refused executable outside the default targets is no part of the request: {exes:?}");
+        assert!(exes[0].lake_spec.contains("tool"), "{:?}", exes[0].lake_spec);
+        Ok(())
+    }
+
     #[test]
     fn prescan_claims_match_expansion() -> Result<()> {
         let dir = prescan_fixture()?;
