@@ -4388,6 +4388,58 @@ pub(super) fn scan_worktree_modules_and_sources(
     Ok((modules, lean_sources, watched_stats))
 }
 
+/// Project modules whose `.olean` is missing or out of date with their `.lean` source: attach
+/// defers them (delta), so they are compiled from source and gated before any import.
+///
+/// An `.olean` at least as new as its source is current. An older one is current only when its
+/// Lake `.trace` binds it to the source as it is now (D04-05): a fresh checkout restored by
+/// `lake exe cache get` keeps cache-time `.olean` mtimes below checkout-time source mtimes, and
+/// classing those modules as delta kept every root module out of the base gate's policy audit.
+/// The check is `module_builder`'s Lake freshness check (`verify_module_lake_sidecars_*`): full
+/// recorded inputs whose source hash is the source's Lake hash, a `depHash` that hashes them, and
+/// `.olean`/`.ilean` outputs equal to the bytes on disk. A synthetic (artifact-cache) trace
+/// records no source hash, so it proves nothing here. Imports need no check: a module importing
+/// a delta module is delta itself. Base modules are kernel-replayed and policy-audited either way.
+fn attach_stale_source_modules(
+    lean_sources: &std::collections::BTreeMap<String, (PathBuf, FastFileStatKey)>,
+    all_modules: &std::collections::BTreeMap<String, ScannedOleanModule>,
+) -> Vec<String> {
+    let current = |mod_name: &str, src: &Path, scanned: &ScannedOleanModule| -> bool {
+        let Ok(src_raw) = fs::read_to_string(src) else {
+            return false;
+        };
+        let records_outputs = || {
+            fs::read(scanned.olean_path.with_extension("trace"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .is_some_and(|tv| tv.pointer("/outputs/o/0").is_some_and(|o| o.is_string()))
+        };
+        crate::module_builder::verify_module_lake_sidecars_inner_opts_ext(
+            &scanned.olean_path,
+            None,
+            &crate::module_builder::module_name_to_rel_slash(mod_name),
+            &src_raw,
+            scanned.is_module,
+            false,
+            true,
+            true,
+            true,
+        )
+        .is_ok()
+            && records_outputs()
+    };
+    lean_sources
+        .iter()
+        .filter(|(mod_name, (src, lean_stat))| match all_modules.get(*mod_name) {
+            None => true,
+            Some(scanned) => {
+                lean_stat.mtime_ns > scanned.olean_mtime_ns && !current(mod_name, src, scanned)
+            }
+        })
+        .map(|(mod_name, _)| mod_name.clone())
+        .collect()
+}
+
 /// Executable-only scope of a workspace: `lean_exe` roots that no `lean_lib` of the same package
 /// selects (Lake builds them only as executables: Mathlib `runLinter`, a root `scripts.Cache`),
 /// plus every module a `lean_lib` selects by root or glob (always importable).
@@ -5653,19 +5705,9 @@ fn attach_worktree_internal(
         .iter()
         .filter_map(|p| lean_path_to_module_name(p, &src_roots))
         .collect();
-    // Attach-timing-independent classification: any module whose `.lean` source is newer than its
-    // `.olean` (or lacks an `.olean`) is classified as delta even outside git!
-    for (mod_name, (_, lean_stat)) in &lean_sources {
-        match all_modules.get(mod_name) {
-            Some(scanned) if lean_stat.mtime_ns > scanned.olean_mtime_ns => {
-                dirty_module_names.insert(mod_name.clone());
-            }
-            None => {
-                dirty_module_names.insert(mod_name.clone());
-            }
-            _ => {}
-        }
-    }
+    // Attach-timing-independent classification: a module whose `.olean` is missing or out of date
+    // with its `.lean` source is classified as delta even outside git (D04-05: by Lake trace).
+    dirty_module_names.extend(attach_stale_source_modules(&lean_sources, &all_modules));
     for ex in exclude_modules {
         dirty_module_names.insert(ex.clone());
     }
@@ -6831,26 +6873,43 @@ fn cow_pool_check_impl(
         // Delta `.olean` overlay (compiled & kernel-replayed with zero scope leakage), `prelude`,
         // or non-Linux fallback: audit any uncompiled fallback `.olean`s first, then run under the
         // scoped effective policy and resolved Lake `lean_args`.
+        // An uncompiled (`.olean`-only) delta import is audited on one bound snapshot of the
+        // request's closure, and the worker imports that snapshot, never the live search path:
+        // bytes swapped in after the gate are never imported unaudited (D04-05 (a)).
+        let mut _fallback_snapshot = None;
         let fallback_lp = match &delta_overlay_dir {
             Some(ov) => format!("{}:{}", ov.display(), base_search_for_overlay),
-            None => {
-                if !delta_imports.is_empty() {
-                    let fb_label = format!("fallback:{base_label}:{effective_delta_label}");
-                    audit_cow_pool_closure_oleans(
-                        get_store!(),
-                        &canon_wt,
-                        &toolchain,
-                        &lean_bin,
-                        &lean_path,
-                        &req_imports,
-                        &fb_label,
-                        &eff_policy,
-                        &src_roots,
-                        None,
-                    )?;
-                }
-                lean_path.clone()
+            None if !delta_imports.is_empty() => {
+                let fb_label = format!("fallback:{base_label}:{effective_delta_label}");
+                let tc_lib = toolchain_lib_dir(&lean_bin);
+                let roots: Vec<String> = req_imports
+                    .iter()
+                    .filter(|m| !is_toolchain_module_name(m))
+                    .cloned()
+                    .collect();
+                let snap = bind_audit_closure(|| {
+                    let mut c = ClosureSnapshot::take(&roots.join(","), &lean_path, tc_lib.as_deref());
+                    c.materialize(tc_lib.as_deref());
+                    c
+                })
+                .context("Uncompiled delta imports failed to bind one immutable audit snapshot")?;
+                audit_cow_pool_closure_oleans(
+                    get_store!(),
+                    &canon_wt,
+                    &toolchain,
+                    &lean_bin,
+                    &lean_path,
+                    &roots,
+                    &fb_label,
+                    &eff_policy,
+                    &src_roots,
+                    Some(&snap),
+                )?;
+                let lp = snap.worker_lean_path();
+                _fallback_snapshot = Some(snap);
+                lp
             }
+            None => lean_path.clone(),
         };
         let _policy_guard = ScopedCowInboundPolicyGuard::enter(eff_policy.policy_map.clone());
         let rep = if target_shard_opt.is_some() {
@@ -7503,6 +7562,228 @@ mod cow_attach_scope_tests {
         let d = std::env::temp_dir().join(format!("tl_cow_{tag}_{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&d).unwrap();
         fs::canonicalize(&d).unwrap()
+    }
+
+    const DZ_A_CLEAN: &str = "def dzVal : Nat := 1\ntheorem dzA : dzVal = 1 := rfl\n";
+    const DZ_A_AXIOM: &str = "def dzVal : Nat := 1\naxiom dzAx : dzVal = 1\ntheorem dzA : dzVal = 1 := dzAx\n";
+    const DZ_B_CLEAN: &str = "import Dz.A\ntheorem dzB : dzVal = 1 := dzA\n";
+    const DZ_B_AXIOM: &str = "import Dz.A\naxiom dzBx : True\ntheorem dzB : dzVal = 1 := dzA\n";
+
+    /// D04-05 fixture: Lake project `Dz` (`Dz.A`, and `Dz.B` importing it) built by `lake` with
+    /// `toolchain`, then every `.olean` set an hour older than its source, as a fresh
+    /// `git clone` + `lake exe cache get` leaves them. `None` when `lake` is unavailable.
+    fn cache_restored_checkout(tag: &str, toolchain: &str, a_src: &str, b_src: &str) -> Option<PathBuf> {
+        let wt = tmp_wt(tag);
+        fs::create_dir_all(wt.join("Dz")).unwrap();
+        fs::write(wt.join("lean-toolchain"), format!("leanprover/lean4:{toolchain}\n")).unwrap();
+        fs::write(
+            wt.join("lakefile.toml"),
+            "name = \"dz\"\ndefaultTargets = [\"Dz\"]\n[[lean_lib]]\nname = \"Dz\"\nroots = [\"Dz.A\", \"Dz.B\"]\n",
+        )
+        .unwrap();
+        fs::write(wt.join("Dz/A.lean"), a_src).unwrap();
+        fs::write(wt.join("Dz/B.lean"), b_src).unwrap();
+        let lake = |args: &[&str]| {
+            Command::new("lake").args(args).env("LEAN_NUM_THREADS", "2").current_dir(&wt).output()
+        };
+        if !lake(&["--version"]).is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: `lake` ({toolchain}) unavailable for the D04-05 fixture");
+            let _ = fs::remove_dir_all(&wt);
+            return None;
+        }
+        let out = lake(&["build"]).unwrap();
+        assert!(out.status.success(), "lake build failed: {}", String::from_utf8_lossy(&out.stdout));
+        for m in ["A", "B"] {
+            let src_mtime = fs::metadata(wt.join(format!("Dz/{m}.lean"))).unwrap().modified().unwrap();
+            fs::File::open(wt.join(format!(".lake/build/lib/lean/Dz/{m}.olean")))
+                .unwrap()
+                .set_modified(src_mtime - std::time::Duration::from_secs(3600))
+                .unwrap();
+        }
+        Some(wt)
+    }
+
+    /// The modules attach classifies as stale against their sources, as `attach_worktree_internal`
+    /// scans them.
+    fn stale_by_source(wt: &Path) -> Vec<String> {
+        let toolchain = crate::lake_build::detect_toolchain(wt);
+        let tools = crate::module_builder::ToolchainExecutables::resolve(wt, &toolchain).unwrap();
+        let lp = cow_pool_effective_lean_path(wt, None, &tools.lean).unwrap();
+        let roots = resolve_worktree_src_roots(wt).unwrap();
+        let tc_lib = toolchain_lib_dir(&tools.lean);
+        let (all, srcs, _) = scan_worktree_modules_and_sources(wt, &lp, tc_lib.as_deref(), &roots).unwrap();
+        assert!(all.contains_key("Dz.A") && all.contains_key("Dz.B"));
+        attach_stale_source_modules(&srcs, &all)
+    }
+
+    /// D04-05 (1): sources newer than their `.olean`s by mtime but matching the Lake trace are
+    /// current; only the bytes decide: an edited source, an `.olean` other than the traced one,
+    /// or no trace at all make the module stale again (on the v4.36 and v4.37 trace formats).
+    #[test]
+    fn cow_attach_scope_trace_matching_source_is_current_despite_older_olean_mtime() {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for toolchain in ["v4.36.0", "v4.37.0"] {
+            let Some(wt) = cache_restored_checkout(&format!("d0405_cls_{toolchain}"), toolchain, DZ_A_CLEAN, DZ_B_CLEAN) else {
+                continue;
+            };
+            let (src, olean) = (wt.join("Dz/A.lean"), wt.join(".lake/build/lib/lean/Dz/A.olean"));
+            assert!(fs::metadata(&src).unwrap().modified().unwrap() > fs::metadata(&olean).unwrap().modified().unwrap());
+            assert_eq!(stale_by_source(&wt), Vec::<String>::new(), "{toolchain}: cache-restored checkout");
+            fs::write(&src, format!("{DZ_A_CLEAN}theorem dzA2 : True := trivial\n")).unwrap();
+            assert_eq!(stale_by_source(&wt), vec!["Dz.A"], "{toolchain}: edited source");
+            fs::write(&src, DZ_A_CLEAN).unwrap();
+            assert_eq!(stale_by_source(&wt), Vec::<String>::new(), "{toolchain}: same bytes, newer mtime");
+            let orig = fs::read(&olean).unwrap();
+            let mut other = orig.clone();
+            other.push(0);
+            fs::write(&olean, &other).unwrap();
+            let past = fs::metadata(&src).unwrap().modified().unwrap() - std::time::Duration::from_secs(3600);
+            fs::File::open(&olean).unwrap().set_modified(past).unwrap();
+            assert_eq!(stale_by_source(&wt), vec!["Dz.A"], "{toolchain}: `.olean` not the traced output");
+            fs::write(&olean, &orig).unwrap();
+            fs::File::open(&olean).unwrap().set_modified(past).unwrap();
+            fs::remove_file(olean.with_extension("trace")).unwrap();
+            assert_eq!(stale_by_source(&wt), vec!["Dz.A"], "{toolchain}: no trace, older `.olean`");
+            let _ = fs::remove_dir_all(&wt);
+        }
+    }
+
+    /// D04-05 (1): on a cache-restored checkout the root modules are in the CoW base and pass the
+    /// base gate's policy audit (an audit row each); a root module with a disallowed axiom fails
+    /// the attach (before the fix both were deferred as delta: 0 policy-audited, attach ok).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cow_attach_scope_cache_restored_root_modules_are_base_and_policy_audited() {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(wt) = cache_restored_checkout("d0405_base", "v4.36.0", DZ_A_CLEAN, DZ_B_CLEAN) else { return };
+        let store_dir = tmp_wt("d0405_base_store");
+        let store = TurboStore::open(Some(&store_dir)).unwrap();
+        let env = std::collections::HashMap::new();
+        let att = cow_pool_attach(&store, &wt, None, &env).unwrap();
+        let listed = |k: &str| -> Vec<String> {
+            att[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+        };
+        assert!(["Dz.A", "Dz.B"].iter().all(|m| listed("base_modules").iter().any(|b| b == m)), "{att}");
+        assert!(listed("delta_modules").iter().all(|m| !m.starts_with("Dz.")), "{att}");
+        let audit_rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM kernel_audited_oleans_auth WHERE module_name IN ('Dz.A', 'Dz.B')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_rows, 2, "both root modules are policy-audited by the base gate");
+        let _ = cow_pool_evict(&base_label_of(&att));
+
+        let Some(bad) = cache_restored_checkout("d0405_base_ax", "v4.36.0", DZ_A_AXIOM, DZ_B_CLEAN) else { return };
+        let err = cow_pool_attach(&store, &bad, None, &env).expect_err("a disallowed axiom in a root module");
+        assert!(format!("{err:#}").contains("policy axiom audit"), "{err:#}");
+        for d in [wt, bad, store_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    fn base_label_of(att: &serde_json::Value) -> String {
+        att["base_label"].as_str().unwrap().to_string()
+    }
+
+    /// D04-05 (2), (3): an actually edited root module (and its importer) is delta; a check that
+    /// imports it compiles and audits the overlay before use; once the edit adds a disallowed
+    /// axiom, the overlay's policy audit rejects the check before any worker imports it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cow_attach_scope_edited_root_module_is_delta_and_audited_before_import() {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(wt) = cache_restored_checkout("d0405_delta", "v4.36.0", DZ_A_CLEAN, DZ_B_CLEAN) else { return };
+        let src = wt.join("Dz/A.lean");
+        fs::write(&src, format!("{DZ_A_CLEAN}theorem dzA2 : True := trivial\n")).unwrap();
+        let target = wt.join("Use.lean");
+        fs::write(&target, "import Dz.B\ntheorem dzUse : dzVal = 1 := dzB\n").unwrap();
+        let store_dir = tmp_wt("d0405_delta_store");
+        let store = TurboStore::open(Some(&store_dir)).unwrap();
+        let env = std::collections::HashMap::new();
+        let att = cow_pool_attach(&store, &wt, None, &env).unwrap();
+        let delta: Vec<&str> = att["delta_modules"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(delta.contains(&"Dz.A") && delta.contains(&"Dz.B"), "{att}");
+        let check = || cow_pool_check(&store, &wt, &target, Some("dzUse"), &env, Some(180_000)).unwrap();
+        let ok = check();
+        assert_eq!((ok["ok"].as_bool(), ok["verified"].as_bool()), (Some(true), Some(true)), "{ok}");
+        assert_eq!(ok["used_cow_fork"], false, "{ok}");
+
+        fs::write(&src, DZ_A_AXIOM).unwrap();
+        for _ in 0..2 {
+            let rejected = check();
+            let errors = rejected["errors"].to_string();
+            assert_eq!(rejected["verified"], false, "{rejected}");
+            assert_eq!(rejected["used_cow_fork"], false, "{rejected}");
+            assert!(errors.contains("policy axiom audit") && errors.contains("dzAx"), "the overlay audit rejects it: {rejected}");
+            assert!(!errors.contains("dzUse"), "no worker reached the target: {rejected}");
+        }
+        let _ = cow_pool_evict(&base_label_of(&att));
+        for d in [wt, store_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// D04-05 (a): an uncompiled delta import (an `.olean` whose source is gone, delta because
+    /// it imports an edited module; outside a Lake project, which refuses such an `.olean`
+    /// outright) is audited on one bound snapshot, which the worker then imports instead of the
+    /// live search path: a clean one verifies, one declaring a disallowed axiom is rejected by
+    /// that audit before any worker reaches the target.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cow_attach_scope_olean_only_delta_import_is_audited_on_the_imported_snapshot() {
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for (tag, b_src, clean) in [("d0405_olo", DZ_B_CLEAN, true), ("d0405_olo_ax", DZ_B_AXIOM, false)] {
+            let wt = tmp_wt(tag);
+            let lib = wt.join(".lake/build/lib/lean");
+            fs::create_dir_all(lib.join("Dz")).unwrap();
+            fs::write(wt.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+            let toolchain = crate::lake_build::detect_toolchain(&wt);
+            let Ok(tools) = crate::module_builder::ToolchainExecutables::resolve(&wt, &toolchain) else {
+                eprintln!("skipped: Lean v4.36.0 unavailable for the D04-05 (a) fixture");
+                return;
+            };
+            fs::create_dir_all(wt.join("Dz")).unwrap();
+            for (m, src) in [("A", DZ_A_CLEAN), ("B", b_src)] {
+                let lean_src = wt.join(format!("Dz/{m}.lean"));
+                fs::write(&lean_src, src).unwrap();
+                let out = Command::new(&tools.lean)
+                    .current_dir(&wt)
+                    .env("LEAN_PATH", &lib)
+                    .arg("-o")
+                    .arg(lib.join(format!("Dz/{m}.olean")))
+                    .arg(&lean_src)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+            }
+            fs::remove_file(wt.join("Dz/B.lean")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::write(wt.join("Dz/A.lean"), format!("{DZ_A_CLEAN}theorem dzA2 : True := trivial\n")).unwrap();
+            let target = wt.join("Use.lean");
+            fs::write(&target, "import Dz.B\ntheorem dzUse : dzVal = 1 := dzB\n").unwrap();
+            let store_dir = tmp_wt(&format!("{tag}_store"));
+            let store = TurboStore::open(Some(&store_dir)).unwrap();
+            let env = std::collections::HashMap::new();
+            let att = cow_pool_attach(&store, &wt, None, &env).unwrap();
+            assert!(att["delta_modules"].as_array().unwrap().iter().any(|m| m == "Dz.B"), "{att}");
+            let res = cow_pool_check(&store, &wt, &target, Some("dzUse"), &env, Some(180_000));
+            if clean {
+                let res = res.unwrap();
+                assert_eq!((res["ok"].as_bool(), res["verified"].as_bool()), (Some(true), Some(true)), "{res}");
+                assert_eq!(res["used_cow_fork"], false, "{res}");
+            } else {
+                let err = format!("{:#}", res.expect_err("the fallback audit must reject `dzBx`"));
+                assert!(err.contains("policy axiom audit") && err.contains("dzBx"), "{err}");
+                assert!(!err.contains("dzUse"), "no worker reached the target: {err}");
+            }
+            let _ = cow_pool_evict(&base_label_of(&att));
+            for d in [wt, store_dir] {
+                let _ = fs::remove_dir_all(d);
+            }
+        }
     }
 
     #[test]
