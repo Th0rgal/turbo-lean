@@ -8878,9 +8878,10 @@ impl SourceImports {
     /// prebuilt `.olean` at an imported path under the package's default build tree, which Lake
     /// puts on `LEAN_PATH`) is a hit: verso's `Verso/Parser/Lean.lean` is `Verso.Parser.Lean`,
     /// never `Lean`. Otherwise every path suffix counts (`may_name_module_under`). A source whose
-    /// header does not parse leaves only import head pieces, which an exact head compare cannot
-    /// cover (no prebuilt probe, and a `«Verso-Doc»` import splits into pieces no claim head
-    /// equals), so any such head also falls back to the package's own tree.
+    /// header does not parse leaves only import head pieces; those get two targeted reads the
+    /// exact head compare misses (a prebuilt first component under the default build tree, and
+    /// a guillemet claim's identifier pieces), never the whole-tree fallback, which would
+    /// reintroduce the #819 false positive the claims rule out.
     pub(super) fn may_import_package(&self, dir: &Path, config_file: Option<&str>) -> bool {
         if !self.read_all { return true; }
         let claims = package_config_path(dir, config_file).ok().flatten()
@@ -8896,10 +8897,23 @@ impl SourceImports {
         };
         self.rels.iter().any(|r| claimed(r) || prebuilt(r))
             || self.heads.iter().any(|h| claims.iter().any(|c| c.head() == Some(h.as_str())))
-            // Heads come from headers that did not parse, so the exact compare above misses a
-            // prebuilt `.olean` the import names and a guillemet name split into pieces: let
-            // the package's own tree decide, as it does when claims cannot be enumerated.
-            || (!self.heads.is_empty() && self.may_name_module_under(dir))
+            // Heads come from headers that did not parse, and the exact compare above misses
+            // two reads. A whole-tree fallback is not one of them: matching heads against
+            // every path component would reintroduce #819's false positive (any `Lean`-headed
+            // import meeting verso's `Verso/Parser/Lean.lean`), which the claims exist to
+            // rule out. First targeted read: a prebuilt module under the default build tree
+            // whose first component is a head (present, or not provably absent, B02-02).
+            || self.heads.iter().any(|h| {
+                let p = dir.join(".lake/build/lib/lean").join(h);
+                let probe = |p: &Path| match fs::symlink_metadata(p) {
+                    Ok(_) => true,
+                    Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+                };
+                probe(&p.with_extension("olean")) || probe(&p)
+            })
+            // Second: a guillemet claim («Dep-Extra») whose identifier pieces meet a head,
+            // which no exact head compare can.
+            || claims.iter().any(|c| c.head().is_some_and(|ch| names_meet_import_heads(&[ch.to_string()], &self.heads)))
     }
 }
 
@@ -16213,9 +16227,10 @@ mod tests {
         Ok(())
     }
 
-    /// B02-07: a source whose header does not parse leaves only import heads; an exact head
-    /// compare against the claims misses a prebuilt `.olean` under the dependency's build tree
-    /// and a guillemet name split into pieces, so heads fall back to the package's own tree.
+    /// B02-07: a source whose header does not parse leaves only import heads; the exact head
+    /// compare misses a prebuilt module under the dependency's build tree and a guillemet
+    /// claim split into pieces, but a head must never walk the whole package tree (#819: any
+    /// `Lean`-headed import would meet a `Parser/Lean.lean` source stem).
     #[test]
     fn unparseable_header_heads_fall_back_to_the_package_tree() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("tl-srcimp-heads-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
@@ -16227,19 +16242,25 @@ mod tests {
         fs::write(dep.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage dep\nlean_lib «Dep-Extra»\n")?;
         let si = SourceImports::of_packages([src.as_path()]);
         assert!(si.rels.is_empty() && !si.heads.is_empty(), "the header must not parse");
-        assert!(!si.may_import_package(&dep, None), "no claim, no source, no prebuilt: not imported");
-        // A prebuilt `.olean` at a path the heads name sits on `LEAN_PATH` and counts.
+        assert!(!si.may_import_package(&dep, None), "no claim, no prebuilt: not imported");
+        // A prebuilt module whose first component a head names sits on `LEAN_PATH` and counts.
         fs::create_dir_all(dep.join(".lake/build/lib/lean/Foo"))?;
         fs::write(dep.join(".lake/build/lib/lean/Foo/Bar.olean"), b"")?;
         assert!(si.may_import_package(&dep, None), "a prebuilt module the heads name counts");
-        fs::remove_file(dep.join(".lake/build/lib/lean/Foo/Bar.olean"))?;
-        // A guillemet import's pieces equal no claim head, but the package's own sources can
-        // meet them piece by piece.
+        fs::remove_dir_all(dep.join(".lake"))?;
+        // A guillemet claim's pieces equal no head verbatim, but meet them piece by piece.
         fs::write(src.join("B.lean"), "import all «Dep-Extra».X\n")?;
-        fs::create_dir_all(dep.join("Dep-Extra"))?;
-        fs::write(dep.join("Dep-Extra/X.lean"), "def x := 1\n")?;
         let si2 = SourceImports::of_packages([src.as_path()]);
-        assert!(si2.may_import_package(&dep, None), "a piece-named source under the package counts");
+        assert!(si2.may_import_package(&dep, None), "a claim the heads name piece by piece counts");
+        // #819 regression: a head meeting only a source file's stem deep in the tree is no
+        // import of the package; the whole-tree fallback that read it as one is out.
+        let src2 = dir.join("src2");
+        fs::create_dir_all(&src2)?;
+        fs::write(src2.join("C.lean"), "import all Lean.Elab\n")?;
+        fs::create_dir_all(dep.join("Zed/Parser"))?;
+        fs::write(dep.join("Zed/Parser/Lean.lean"), "import Lean\ndef p := 1\n")?;
+        let si3 = SourceImports::of_packages([src2.as_path()]);
+        assert!(!si3.heads.is_empty() && !si3.may_import_package(&dep, None), "a stem hit is not an import");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
