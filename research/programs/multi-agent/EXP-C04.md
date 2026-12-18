@@ -74,3 +74,46 @@ The spine path enforces the per-module check (b). **Recommendation:** add check 
   - killing a timed-out fork by PID has a small PID-reuse race;
   - check (b) can refuse a duplicate theorem first recorded outside the module's import chain, which only costs a classic fallback;
   - a turbo-lean upgrade re-hashes once, because `file_digest_index` rows are build-epoch bound.
+
+## 5. Pre-VM hardening (cross-family review `fbafc4ad`)
+
+| Commit | Items | Change |
+| --- | --- | --- |
+| `2e80072` | C04-01 (BLOCKER), C04-05, C04-12 | `plan_pool_gate_authority` looks up replay and audit authority only against the bound snapshot's own `.olean` files and pinned search path. It shares the identity helper `snapshot_module_authority_identity` with the recorder. A module the snapshot cannot resolve fails the gate. The digest index decides locality with `fstatfs` on the opened descriptor, and rows a session writes are added to the in-memory view. |
+| `3bc27f9` | C04-02 (BLOCKER), C04-03, C04-08 | One per-module validator, `replayValidatedModules`, for `--kernel-replay-module`, `--kernel-replay-closure` **and** spine children. This closes the §3 classic closure-integrity gap, and classic fallback can no longer accept a slice the spine rejected. Contract below. `ZYGOTE_REPLAY_VERSION` 4 → 5, and the verifier digest changes, so pre-fix authority is invalidated. |
+| `a67f183` | C04-04, C04-06, C04-09, C04-10 | Spine fork lifecycle and admission. Details below. |
+
+**Validator contract (`3bc27f9`).** Each module is checked on its own, regardless of the rest of the batch:
+1. Its name is unique and not in the base environment.
+2. `constNames.size == constants.size`, and the names are aligned and unique, checked before any ownership is computed.
+3. Every transitive import is a batch member or a present base module, and the module does not import itself.
+4. Every referenced name is owned by the module itself or by a module in its own import closure. The walk covers types, values, recursor rules, projection struct names and operands, literal types, and every mutual-block `all` list, `ctors` and `induct`.
+5. A constant that collides with the base comes from a base module in the module's closure.
+6. Kernel replay.
+
+**Spine fork lifecycle (`a67f183`).**
+- **C04-04:** a slice passes only on an exact `spine-replay ok`, both channels read to the end without error, **and** a `waitpid` exit status of 0 reported by the server.
+- **C04-06:** one deadline covers each whole request (non-blocking write, `poll` reads). The server kills only children it has not yet reaped. Any failed exchange stops the server.
+- **C04-09:** a true cap of `TURBO_LEAN_REPLAY_SPINE_JOBS` live forks, held from fork request until reap.
+- **C04-10:** the resident spine is held as a reservation in admission. Every slice, including one running alone, must fit beside it, otherwise the spine is stopped first.
+- **Lean protocol:** the server gains `status` and `kill` commands answering `running`, `exited <status>` or `unknown`, plus a non-blocking `waitpid` primitive.
+
+**Verification on the merged head:**
+
+| Check | Result |
+|---|---|
+| Spine, replay, admission, digest-index, pool-gate, scope, authority, verifier, daemon, `server::`, transport, `zygote::tests` | 280/281 |
+| `daemon_lifecycle` | 18/18 |
+| `p5_cow_zygote_pool` | 15/15 |
+| `ZygoteWorkerSplitPin` | passes |
+
+The one failure in the first row, `test_eval_mode_prefix_checkpoint_preserves_exact_line_numbers_and_accelerates_warm_eval`, is a known intermittent; it passes 2/2 alone.
+
+Each new test was confirmed to fail against the pre-fix code:
+- the snapshot-binding and directory-swap tests failed against the old pathname-based code;
+- the old worker accepted `Extra+Leak`, `Extra+ProjLeak` and both forged module-data files.
+
+**Deferred to pre-merge (review §9):**
+- C04-07: compile-recipe and Rust acceptance semantics still rely on the manual `AUTHORITY_SEMANTICS_VERSION`.
+- C04-11: the stat-identity assumption across restarts.
+- C04-13: end-to-end authority-invariant tests.
