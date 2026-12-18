@@ -1663,6 +1663,9 @@ pub(super) fn plan_replay_slices_with(
 /// ended is replayed again later, alone ([`ReplayPreempted`], [`attempt_outcome`]).
 pub(super) struct MemoryAdmission {
     budget_mb: u64,
+    /// Measured headroom for a start with nothing of ours running (`None` from the probe:
+    /// capacity unknown), and the bounded wait before such a start is declared exhausted.
+    idle_headroom: Option<(IdleHeadroomProbe, std::time::Duration)>,
     /// Running children above this total (charges plus reserved plus resident) preempt the
     /// youngest; 0 disables preemption.
     preempt_mb: u64,
@@ -1741,16 +1744,38 @@ impl Drop for AdmissionSlot<'_> {
     }
 }
 
+/// Probe of [`MemoryAdmission`]'s idle headroom (MiB).
+pub(super) type IdleHeadroomProbe = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+/// The outcome of [`MemoryAdmission::acquire_bounded`].
+pub(super) enum Acquired<'a> {
+    Slot(AdmissionSlot<'a>),
+    /// `cancelled()` (another slice failed).
+    Cancelled,
+    /// Nothing of ours runs, the start's prediction is known, and the measured headroom stayed
+    /// below it for the whole bounded wait. The child is never started into it.
+    Exhausted { headroom_mb: u64, est_mb: u64 },
+}
+
 impl MemoryAdmission {
     pub(super) fn new(budget_mb: u64) -> Self {
         Self {
             budget_mb,
+            idle_headroom: None,
             preempt_mb: 0,
             state: std::sync::Mutex::new(AdmissionState::default()),
             cv: std::sync::Condvar::new(),
             reserved_mb: std::sync::atomic::AtomicU64::new(0),
             resident_mb: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Check a start with nothing of ours running against `probe` (Director: unknown capacity is
+    /// not measured zero headroom). With headroom known and below the prediction, wait up to
+    /// `wait` (rechecking), then report [`Acquired::Exhausted`].
+    pub(super) fn with_idle_headroom(mut self, probe: IdleHeadroomProbe, wait: std::time::Duration) -> Self {
+        self.idle_headroom = Some((probe, wait));
+        self
     }
 
     /// Preempt above `preempt_mb` (0: never; ignored under a zero budget).
@@ -1870,22 +1895,56 @@ impl MemoryAdmission {
         cancelled: &dyn Fn() -> bool,
         retire_resident: &dyn Fn(),
     ) -> Option<AdmissionSlot<'_>> {
+        match self.acquire_bounded(est_mb, cancelled, retire_resident) {
+            Acquired::Slot(s) => Some(s),
+            Acquired::Cancelled | Acquired::Exhausted { .. } => None,
+        }
+    }
+
+    /// [`Self::acquire_with`], reporting a start into known exhausted capacity
+    /// ([`Acquired::Exhausted`]) instead of admitting it. When nothing of ours runs, the
+    /// prediction is known (not the unknown-cost sentinel) and the probe measures less headroom
+    /// than the prediction, the request waits on the condition variable and rechecks until the
+    /// bounded wait expires. It stays cancellable throughout and never holds a slot while
+    /// waiting, so no deadlock.
+    pub(super) fn acquire_bounded(
+        &self,
+        est_mb: u64,
+        cancelled: &dyn Fn() -> bool,
+        retire_resident: &dyn Fn(),
+    ) -> Acquired<'_> {
         let est = if self.budget_mb == 0 { 0 } else { est_mb };
+        let mut exhausted_since: Option<std::time::Instant> = None;
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = false;
         loop {
             // Checked before every grant, also after a wake-up that found room (#D3-01).
             if cancelled() {
-                return None;
+                return Acquired::Cancelled;
             }
             let reserved = self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst);
             let resident = self.resident_mb.load(std::sync::atomic::Ordering::SeqCst);
             let idle = g.slots.is_empty();
             let alone = idle && (resident == 0 || est.saturating_add(resident) <= self.budget_mb);
-            if self.budget_mb == 0
+            let fits = self.budget_mb == 0
                 || alone
-                || g.in_use_mb.saturating_add(est).saturating_add(reserved).saturating_add(resident) <= self.budget_mb
-            {
+                || g.in_use_mb.saturating_add(est).saturating_add(reserved).saturating_add(resident) <= self.budget_mb;
+            // A start with nothing of ours running: unknown capacity starts alone; known exhausted
+            // headroom waits (bounded), then is reported, never started into.
+            let idle_exhausted = match &self.idle_headroom {
+                Some((probe, wait)) if fits && idle && est_mb < UNKNOWN_SLICE_ESTIMATE_MB => match probe() {
+                    Some(h) if est_mb > h => {
+                        let since = *exhausted_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= *wait {
+                            return Acquired::Exhausted { headroom_mb: h, est_mb };
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if fits && !idle_exhausted {
                 break;
             }
             if idle && resident > 0 && !retired {
@@ -1905,7 +1964,7 @@ impl MemoryAdmission {
         g.next_id += 1;
         g.slots.insert(id, SlotCharge { est_mb: est, ..SlotCharge::default() });
         g.recompute();
-        Some(AdmissionSlot { admission: self, id })
+        Acquired::Slot(AdmissionSlot { admission: self, id })
     }
 }
 
@@ -2079,8 +2138,15 @@ fn drive_replay_pass<'a>(
                     break;
                 }
                 let idx = order[pos];
-                let Some(slot) = admission.acquire_with(est(idx), &failed, retire) else {
-                    break;
+                let slot = match admission.acquire_bounded(est(idx), &failed, retire) {
+                    Acquired::Slot(slot) => slot,
+                    Acquired::Cancelled => break,
+                    Acquired::Exhausted { headroom_mb, est_mb } => {
+                        set_err(anyhow::anyhow!(
+                            "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: replay slice {idx} is predicted at {est_mb} MiB, but the measured headroom (limit − committed memory over the cgroup ancestry) stayed at {headroom_mb} MiB with nothing of ours running; stopping without starting it"
+                        ));
+                        break;
+                    }
                 };
                 match run(idx, Some(slot), &failed) {
                     Ok(()) => {
@@ -2523,7 +2589,16 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     // D05-01: children are charged their observed RSS, and above the whole replay budget the
     // youngest of several running children is preempted and replayed again alone.
     let preempt_mb = if replay_preemption_enabled() { mem_budget_mb.unwrap_or(0) } else { 0 };
-    let admission = MemoryAdmission::new(spine_anon_mb).with_preemption_mb(preempt_mb);
+    let start_wait = std::time::Duration::from_secs(
+        std::env::var("TURBO_LEAN_REPLAY_START_WAIT_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(60),
+    );
+    let mut admission = MemoryAdmission::new(spine_anon_mb).with_preemption_mb(preempt_mb);
+    if !is_untrusted {
+        admission = admission.with_idle_headroom(Box::new(super::stall::ancestor_idle_headroom_mb), start_wait);
+    }
     if let Some(sp) = &spine {
         admission.set_resident(sp.spine_est_mb);
     }
@@ -5446,6 +5521,99 @@ mod memory_admission_tests {
         assert_eq!(attempts.lock().unwrap()[1], 2, "replayed once alone, never a third time");
         assert!(observed_in_solo.load(std::sync::atomic::Ordering::SeqCst) >= 25_000, "the solo attempt was observed");
         assert_eq!(recorded, vec![0], "nothing recorded for the stalled slice");
+        assert_eq!(adm.slot_count(), 0);
+    }
+
+    /// Director: unknown capacity is not measured zero headroom, in the executor. With nothing
+    /// of ours running:
+    /// - known headroom below the prediction waits (bounded, rechecked), then reports `Exhausted`
+    ///   instead of admitting;
+    /// - an unknown probe, a fitting headroom, or an unknown-cost estimate admits as before;
+    /// - headroom released during the wait admits;
+    /// - cancellation ends the wait.
+    ///
+    /// Beside a running child, the probe is not consulted.
+    #[test]
+    fn idle_start_into_known_exhausted_capacity_waits_then_reports() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        let wait = std::time::Duration::from_millis(50);
+        let probe_value = std::sync::Arc::new(AtomicU64::new(0));
+        let pv = probe_value.clone();
+        let adm = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(move || Some(pv.load(SeqCst))), wait);
+        // high = current: measured 0 MiB headroom.
+        let t0 = std::time::Instant::now();
+        match adm.acquire_bounded(800, &|| false, &|| {}) {
+            Acquired::Exhausted { headroom_mb, est_mb } => assert_eq!((headroom_mb, est_mb), (0, 800)),
+            _ => panic!("admitted into measured zero headroom"),
+        }
+        assert!(t0.elapsed() >= wait, "waited first");
+        assert_eq!(adm.slot_count(), 0);
+        // Fits; unknown-cost estimate; released during the wait.
+        probe_value.store(1_000, SeqCst);
+        assert!(matches!(adm.acquire_bounded(800, &|| false, &|| {}), Acquired::Slot(_)));
+        probe_value.store(0, SeqCst);
+        assert!(matches!(adm.acquire_bounded(UNKNOWN_SLICE_ESTIMATE_MB, &|| false, &|| {}), Acquired::Slot(_)), "unknown estimate starts alone");
+        let slow = MemoryAdmission::new(17_359).with_idle_headroom(Box::new({
+            let start = std::time::Instant::now();
+            move || Some(if start.elapsed() > std::time::Duration::from_millis(300) { 5_000 } else { 0 })
+        }), std::time::Duration::from_secs(5));
+        assert!(matches!(slow.acquire_bounded(800, &|| false, &|| {}), Acquired::Slot(_)), "released while waiting");
+        // Unknown capacity starts alone.
+        let unknown = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| None), wait);
+        assert!(matches!(unknown.acquire_bounded(800, &|| false, &|| {}), Acquired::Slot(_)));
+        // Cancellation ends the wait.
+        let long = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(0)), std::time::Duration::from_secs(30));
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        assert!(matches!(long.acquire_bounded(800, &|| asked.swap(true, SeqCst), &|| {}), Acquired::Cancelled));
+        // Beside a running child the probe is not consulted (the budget rules apply).
+        let busy = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(0)), wait);
+        let _running = busy.acquire_bounded(1_000, &|| false, &|| {});
+        let _ = _running;
+    }
+
+    /// Two workers waiting on known exhausted capacity both get `Exhausted` within the bound: no
+    /// deadlock, no slot left.
+    #[test]
+    fn concurrent_idle_starts_into_exhausted_capacity_never_deadlock() {
+        let adm = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(0)), std::time::Duration::from_millis(100));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let (adm, tx) = (&adm, tx.clone());
+                s.spawn(move || {
+                    let r = matches!(adm.acquire_bounded(800, &|| false, &|| {}), Acquired::Exhausted { .. });
+                    let _ = tx.send(r);
+                });
+            }
+        });
+        drop(tx);
+        let results: Vec<bool> = rx.iter().collect();
+        assert_eq!(results, vec![true, true]);
+        assert_eq!(adm.slot_count(), 0);
+    }
+
+    /// The driver stops a run whose first start meets known exhausted capacity: no child is
+    /// started, nothing is recorded, every slot is released, and the error says why.
+    #[test]
+    fn driver_stops_instead_of_starting_into_exhausted_capacity() {
+        let adm = MemoryAdmission::new(17_359).with_idle_headroom(Box::new(|| Some(0)), std::time::Duration::from_millis(20));
+        let t = FakeTelemetry::new(None);
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let run = |_i: usize, _s: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let mut recorded = Vec::new();
+        let err = with_monitor(&t, Some(120), |m| {
+            drive_replay_slices(&[0, 1], 2, &adm, &|_| 800, &|| {}, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("infeasible at this capacity"), "{err:#}");
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(recorded.is_empty());
         assert_eq!(adm.slot_count(), 0);
     }
 

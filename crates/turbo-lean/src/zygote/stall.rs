@@ -219,6 +219,45 @@ pub(crate) fn ancestor_pressure_at(root: &Path, rel: &str) -> Pressure {
     out
 }
 
+/// [`ancestor_idle_headroom_at`] for this process's cgroup (v2); `None` without one.
+pub(crate) fn ancestor_idle_headroom_mb() -> Option<u64> {
+    let rel = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("0::").map(str::to_owned)))?;
+    ancestor_idle_headroom_at(Path::new("/sys/fs/cgroup"), &rel)
+}
+
+/// Headroom (MiB) for a start with nothing of ours running. At every level from `rel` up to
+/// `root` with a limit, compute min(`memory.high`, `memory.max`) − committed, where committed is
+/// `memory.current` minus `memory.stat` `inactive_file`. That LRU is a disjoint, cheaply
+/// reclaimable subset of `memory.current`; shmem sits on the anon LRU, and every kernel charge
+/// stays counted. The smallest headroom binds. `None` when no level has a readable limit
+/// (capacity unknown).
+pub(crate) fn ancestor_idle_headroom_at(root: &Path, rel: &str) -> Option<u64> {
+    let read_u64 = |p: std::path::PathBuf| -> Option<u64> { std::fs::read_to_string(p).ok()?.trim().parse().ok() };
+    let mut best: Option<u64> = None;
+    let mut path = root.join(rel.trim_start_matches('/'));
+    loop {
+        let limit = [read_u64(path.join("memory.high")), read_u64(path.join("memory.max"))].into_iter().flatten().min();
+        if let (Some(limit), Some(current)) = (limit, read_u64(path.join("memory.current"))) {
+            let inactive = std::fs::read_to_string(path.join("memory.stat"))
+                .ok()
+                .and_then(|t| events_field(&t, "inactive_file"))
+                .unwrap_or(0);
+            let h = limit.saturating_sub(current.saturating_sub(inactive)) / (1024 * 1024);
+            best = Some(best.map_or(h, |b| b.min(h)));
+        }
+        if path == root || !path.starts_with(root) {
+            break;
+        }
+        match path.parent() {
+            Some(p) => path = p.to_path_buf(),
+            None => break,
+        }
+    }
+    best
+}
+
 /// `key value` field of a `memory.events`-style file.
 fn events_field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| {
@@ -447,6 +486,39 @@ mod tests {
             x.running = 0;
             assert_eq!(d.assess(x), Health::SlowHealthy);
         }
+    }
+
+    /// Idle headroom over the ancestors: limits from `memory.high`/`memory.max` ("max" means
+    /// none), committed = `memory.current` − `inactive_file`, the smallest binds; no limit
+    /// anywhere means unknown.
+    #[test]
+    fn ancestor_idle_headroom_uses_limits_current_and_reclaimable_cache() {
+        let mib = 1024 * 1024u64;
+        let root = std::env::temp_dir().join(format!("tl_idle_head_{}", crate::pack::next_tmp_id()));
+        let job = root.join("slice/job");
+        std::fs::create_dir_all(&job).unwrap();
+        let w = |p: &std::path::Path, f: &str, v: String| std::fs::write(p.join(f), v).unwrap();
+        w(&job, "memory.high", format!("{}\n", 1_000 * mib));
+        w(&job, "memory.max", "max\n".into());
+        w(&job, "memory.current", format!("{}\n", 1_000 * mib));
+        w(&job, "memory.stat", format!("anon {}\ninactive_file {}\n", 100 * mib, 900 * mib));
+        assert_eq!(ancestor_idle_headroom_at(&root, "/slice/job"), Some(900), "reclaimable cache is not committed");
+        w(&job, "memory.stat", format!("anon {}\ninactive_file 0\n", 1_000 * mib));
+        assert_eq!(ancestor_idle_headroom_at(&root, "/slice/job"), Some(0), "measured zero headroom");
+        // A tighter parent binds.
+        let parent = root.join("slice");
+        w(&parent, "memory.max", format!("{}\n", 500 * mib));
+        w(&parent, "memory.current", format!("{}\n", 450 * mib));
+        w(&job, "memory.stat", "inactive_file 0\n".into());
+        w(&job, "memory.current", format!("{}\n", 10 * mib));
+        assert_eq!(ancestor_idle_headroom_at(&root, "/slice/job"), Some(50));
+        // No limits anywhere: unknown.
+        let bare = root.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        w(&bare, "memory.current", "1\n".into());
+        w(&bare, "memory.max", "max\n".into());
+        assert_eq!(ancestor_idle_headroom_at(&bare, "/"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

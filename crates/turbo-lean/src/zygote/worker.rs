@@ -5772,10 +5772,10 @@ mod worker_embed_tests {
     /// re-verified against on use, policy values bound per row). `?::name` marks a name the crate
     /// defines more than once (methods such as `new`, `from`); it is pinned by name only.
     const REVIEWED_DIRECT_CALLEES: &[&str] = &[
-        "zygote/spine.rs::abort", "?::acquire", "zygote/audit.rs::acquire_with",
-        "zygote/budget.rs::append_memory_kill_note", "zygote/budget.rs::apply_worker_rlimit",
-        "module_builder/freshness.rs::artifact_hash_shm_allowed", "?::as_ref", "?::as_str",
-        "zygote/stall.rs::assess", "zygote/budget.rs::audit_timeout_ms",
+        "zygote/spine.rs::abort", "?::acquire", "zygote/audit.rs::acquire_bounded",
+        "zygote/audit.rs::acquire_with", "zygote/budget.rs::append_memory_kill_note",
+        "zygote/budget.rs::apply_worker_rlimit", "module_builder/freshness.rs::artifact_hash_shm_allowed",
+        "?::as_ref", "?::as_str", "zygote/stall.rs::assess", "zygote/budget.rs::audit_timeout_ms",
         "splitter.rs::audited_pinned_modules_policy", "db.rs::authority_row_mac", "?::begin",
         "zygote/audit.rs::bind_audit_closure", "zygote/closure.rs::bind_failure_detail", "?::binding",
         "db.rs::bytes", "zygote/audit.rs::cancel_all", "zygote/audit.rs::cancel_token",
@@ -5826,14 +5826,14 @@ mod worker_embed_tests {
         "splitter.rs::split_lean_source_fast_no_cone", "?::start", "zygote/spine.rs::submit",
         "zygote/closure.rs::take", "module_builder/host_effects.rs::try_build_lean_search_path",
         "c_abi.rs::turbo_spec_verify_hygiene_item_admitted", "module_builder/freshness.rs::update_lp",
-        "db.rs::upsert", "zygote/spine.rs::wait_exit", "zygote/audit.rs::with_preemption_mb",
-        "zygote/spine.rs::with_server", "?::write", "db.rs::write_tx",
+        "db.rs::upsert", "zygote/spine.rs::wait_exit", "zygote/audit.rs::with_idle_headroom",
+        "zygote/audit.rs::with_preemption_mb", "zygote/spine.rs::with_server", "?::write", "db.rs::write_tx",
         "zygote/worker.rs::zygote_scratch_lean_path", "zygote/worker.rs::zygote_scratch_olean_path",
         "zygote/worker.rs::zygote_verifier_digest",
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "09a782b12ed4db117a0f107e9613bc6bfdf941151eccffada938ad2322e2c736";
+        "f07eabcf6ba7091842ad43432fac281cb8913d9e333507f4cdd41c26eea83a0f";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.

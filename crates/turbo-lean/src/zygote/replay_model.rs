@@ -23,6 +23,9 @@ pub(crate) struct CgroupLevel {
     /// `memory.current`: every page charged to the level, counted once by the kernel, kernel
     /// memory included.
     pub current_mb: u64,
+    /// `memory.stat` `inactive_file`: the cheaply reclaimable file LRU, a disjoint subset of
+    /// `memory.current` (shmem lives on the anon LRU). `None` when unreadable.
+    pub inactive_file_mb: Option<u64>,
 }
 
 impl CgroupLevel {
@@ -41,6 +44,14 @@ impl CgroupLevel {
     /// cache counts as well: stricter admission, never an overcommit.
     pub fn consumed_mb(&self) -> u64 {
         self.current_mb
+    }
+
+    /// Committed memory, for deciding whether a start with nothing of ours running is known to be
+    /// exhausted: `memory.current` minus the reclaimable `inactive_file` LRU. That is a disjoint
+    /// subset, so nothing is double counted, and every kernel charge stays. Without `memory.stat`,
+    /// all of `memory.current`.
+    pub fn committed_mb(&self) -> u64 {
+        self.current_mb.saturating_sub(self.inactive_file_mb.unwrap_or(0))
     }
 }
 
@@ -64,6 +75,9 @@ pub(crate) struct Capacity {
     /// children (the job scope or an ancestor). Only then may admission take their realized
     /// memory as already consumed.
     pub includes_children: bool,
+    /// Headroom for a start with nothing of ours running: the smallest (limit − committed) over
+    /// the limited levels; the operator limit; or `MemAvailable`. `None`: capacity unknown.
+    pub idle_headroom_mb: Option<u64>,
 }
 
 /// Effective capacity.
@@ -92,6 +106,20 @@ pub(crate) fn effective_capacity(
         }
     };
     let job = levels.and_then(|l| l.first());
+    let mut idle: Option<u64> = None;
+    let mut idle_min = |h: u64| idle = Some(idle.map_or(h, |x: u64| x.min(h)));
+    for level in levels.unwrap_or(&[]) {
+        if let Some(limit) = level.limit_mb() {
+            idle_min(limit.saturating_sub(level.committed_mb()));
+        }
+    }
+    if let Some(op) = operator_mb {
+        // An explicit operator limit is known even without counters: a start must fit it.
+        idle_min(op.saturating_sub(job.map_or(0, CgroupLevel::committed_mb)));
+    }
+    if idle.is_none() {
+        idle = mem_available_mb;
+    }
     for level in levels.unwrap_or(&[]) {
         if let Some(limit) = level.limit_mb() {
             consider(Capacity {
@@ -100,6 +128,7 @@ pub(crate) fn effective_capacity(
                 binding: level.path.clone(),
                 source: CapacitySource::Cgroup,
                 includes_children: true,
+                idle_headroom_mb: None,
             });
         }
     }
@@ -110,9 +139,11 @@ pub(crate) fn effective_capacity(
             binding: "operator budget".into(),
             source: CapacitySource::Operator,
             includes_children: job.is_some(),
+            idle_headroom_mb: None,
         });
     }
-    if let Some(b) = best {
+    if let Some(mut b) = best {
+        b.idle_headroom_mb = idle;
         return b;
     }
     match mem_available_mb {
@@ -122,6 +153,7 @@ pub(crate) fn effective_capacity(
             binding: "MemAvailable".into(),
             source: CapacitySource::MemAvailable,
             includes_children: false,
+            idle_headroom_mb: Some(avail),
         },
         None => Capacity {
             limit_mb: 0,
@@ -129,6 +161,7 @@ pub(crate) fn effective_capacity(
             binding: "unknown".into(),
             source: CapacitySource::Unknown,
             includes_children: false,
+            idle_headroom_mb: None,
         },
     }
 }
@@ -176,7 +209,7 @@ pub(crate) const COUNT_ONLY_HEAVY_MB: u64 = 4_096;
 /// - **Unknown capacity:** admitted unless heavy and something else runs.
 pub(crate) fn admit(cap: &Capacity, running: &[Running], outside: Outside, predicted_mb: u64) -> bool {
     if running.is_empty() {
-        return true;
+        return start_alone(cap, predicted_mb) == StartAlone::Start;
     }
     if cap.source == CapacitySource::Unknown {
         return predicted_mb < COUNT_ONLY_HEAVY_MB && running.iter().all(|r| r.predicted_mb < COUNT_ONLY_HEAVY_MB);
@@ -193,6 +226,27 @@ pub(crate) fn admit(cap: &Capacity, running: &[Running], outside: Outside, predi
             .fold(outside.reserved_mb.saturating_add(outside.resident_mb), u64::saturating_add)
     };
     charged.saturating_add(predicted_mb) <= cap.headroom_mb
+}
+
+/// A start with nothing of ours running.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StartAlone {
+    /// Capacity unknown (bounded by the cgroup, `RLIMIT_DATA` and the stall stop), or the
+    /// prediction fits the known headroom.
+    Start,
+    /// Known headroom (measured, an operator limit, or `MemAvailable`) is below the prediction.
+    /// The scheduler waits a bounded time and rechecks, then splits the unit; a singleton that
+    /// still does not fit stops the run as infeasible at this capacity. It never starts the child
+    /// into a measured-exhausted limit.
+    Exhausted { headroom_mb: u64 },
+}
+
+/// See [`StartAlone`]. Unknown capacity is not zero capacity, and zero headroom is not unknown.
+pub(crate) fn start_alone(cap: &Capacity, predicted_mb: u64) -> StartAlone {
+    match cap.idle_headroom_mb {
+        Some(h) if predicted_mb > h => StartAlone::Exhausted { headroom_mb: h },
+        _ => StartAlone::Start,
+    }
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -295,6 +349,24 @@ impl Ladder {
         self.runs += 1;
     }
 
+    /// Split the next unit into halves before running it (known exhausted capacity). `false` for a
+    /// singleton (nothing left to split).
+    pub fn split_front_for_capacity(&mut self) -> bool {
+        match self.units.pop_front() {
+            Some(u) if u.len() > 1 => {
+                let mid = u.len() / 2;
+                self.units.push_front(u[mid..].to_vec());
+                self.units.push_front(u[..mid].to_vec());
+                true
+            }
+            Some(u) => {
+                self.units.push_front(u);
+                false
+            }
+            None => false,
+        }
+    }
+
     pub fn on_success(&mut self) {
         self.units.pop_front();
     }
@@ -372,6 +444,12 @@ pub(crate) struct SimConfig {
     pub per_child_cpu: bool,
     /// Every attempt runs in its own cgroup with a private `oom_kill` counter (production: no).
     pub per_attempt_cgroups: bool,
+    /// Memory of other consumers in the job's cgroup (not ours, not reclaimable).
+    pub external_mb: u64,
+    /// When the other consumers release their memory, if ever.
+    pub external_release_at_s: Option<u64>,
+    /// Bounded wait (s) before splitting or stopping a start into known exhausted capacity.
+    pub max_start_wait_s: u64,
     pub window_s: u64,
 }
 
@@ -382,6 +460,8 @@ pub(crate) enum Event {
     Reap { child: u64, class: Option<FailureClass> },
     Release { child: u64 },
     Record { slice: usize },
+    /// A unit was split before starting (known exhausted capacity).
+    Split { slice: usize },
     Stop(String),
 }
 
@@ -442,9 +522,14 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
         }
         Err(why)
     };
+    let mut waiting_since: Option<u64> = None;
     for t in 0..cfg.horizon_s {
+        let external = match cfg.external_release_at_s {
+            Some(r) if t >= r => 0,
+            _ => cfg.external_mb,
+        };
         // 1. Kernel.
-        let used: u64 = running.iter().map(Child::anon_mb).sum::<u64>() + cfg.file_mapped_mb;
+        let used: u64 = running.iter().map(Child::anon_mb).sum::<u64>() + cfg.file_mapped_mb + external;
         if used > cfg.max_mb {
             if let Some(c) = running.iter_mut().filter(|c| c.end.is_none()).max_by_key(|c| c.anon_mb()) {
                 c.end = Some(ChildEnd::Signaled(9));
@@ -547,7 +632,45 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                 }
             }
         }
-        // 5. Admission.
+        // 5. Admission. A unit's prediction is its share of the slice's prediction.
+        let level_of = |running: &Vec<Child>| CgroupLevel {
+            path: "job".into(),
+            high_mb: Some(cfg.high_mb),
+            max_mb: Some(cfg.max_mb),
+            current_mb: running.iter().map(Child::anon_mb).sum::<u64>() + cfg.file_mapped_mb + external,
+            inactive_file_mb: Some(0),
+        };
+        let unit_pred = |slice: usize, unit: &[String]| {
+            (u128::from(slices[slice].predicted_mb) * unit.len() as u128).div_ceil(slices[slice].modules.len().max(1) as u128) as u64
+        };
+        // A start with nothing of ours running into known exhausted capacity: wait (bounded,
+        // rechecked every tick), then split the unit, then stop at a singleton.
+        enum Gate {
+            Go,
+            Wait,
+            Split,
+            Infeasible(String),
+        }
+        let mut gate = |slice: usize, unit: &[String], cap: &Capacity, ladder: &mut Ladder| -> Gate {
+            let pred = unit_pred(slice, unit);
+            let StartAlone::Exhausted { headroom_mb } = start_alone(cap, pred) else {
+                waiting_since = None;
+                return Gate::Go;
+            };
+            let since = *waiting_since.get_or_insert(t);
+            if t - since < cfg.max_start_wait_s {
+                return Gate::Wait;
+            }
+            waiting_since = None;
+            if ladder.split_front_for_capacity() {
+                Gate::Split
+            } else {
+                Gate::Infeasible(format!(
+                    "infeasible at this capacity: `{}` predicted {pred} MiB, known headroom {headroom_mb} MiB after waiting {} s",
+                    unit[0], cfg.max_start_wait_s
+                ))
+            }
+        };
         let solo_running = running.iter().any(|c| ladders[c.slice].rung() != Rung::Parallel);
         while !solo_running && running.len() < cfg.workers {
             let Some(&slice) = queue.front() else { break };
@@ -555,28 +678,43 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
                 queue.pop_front();
                 continue;
             };
-            let level = CgroupLevel {
-                path: "job".into(),
-                high_mb: Some(cfg.high_mb),
-                max_mb: Some(cfg.max_mb),
-                current_mb: running.iter().map(Child::anon_mb).sum::<u64>() + cfg.file_mapped_mb,
-            };
-            let cap = effective_capacity(Some(std::slice::from_ref(&level)), None, None);
-            let views: Vec<Running> = running
-                .iter()
-                .map(|c| Running { predicted_mb: c.predicted_mb, own_mb: cfg.per_child_rss.then(|| c.anon_mb()) })
-                .collect();
-            if !admit(&cap, &views, Outside::default(), slices[slice].predicted_mb) {
-                break;
+            let cap = effective_capacity(Some(std::slice::from_ref(&level_of(&running))), None, None);
+            if running.is_empty() {
+                match gate(slice, &unit, &cap, &mut ladders[slice]) {
+                    Gate::Go => {}
+                    Gate::Wait => break,
+                    Gate::Split => {
+                        events.push((t, Event::Split { slice }));
+                        continue;
+                    }
+                    Gate::Infeasible(why) => return finish(stop_all(&mut running, &mut events, t, why), events, max_concurrent, &ladders),
+                }
+            } else {
+                let views: Vec<Running> = running
+                    .iter()
+                    .map(|c| Running { predicted_mb: c.predicted_mb, own_mb: cfg.per_child_rss.then(|| c.anon_mb()) })
+                    .collect();
+                if !admit(&cap, &views, Outside::default(), unit_pred(slice, &unit)) {
+                    break;
+                }
             }
             queue.pop_front();
             running.push(start(slice, unit, false, &slices[slice], &mut next_id, &mut ladders[slice], &mut events, t));
         }
         if running.is_empty() && queue.is_empty() {
-            if let Some(slice) = solo_queue.pop_front() {
+            if let Some(&slice) = solo_queue.front() {
                 if let Step::Run { unit, .. } = ladders[slice].next() {
-                    // Re-queued by the reap step when its next unit is due.
-                    running.push(start(slice, unit, true, &slices[slice], &mut next_id, &mut ladders[slice], &mut events, t));
+                    let cap = effective_capacity(Some(std::slice::from_ref(&level_of(&running))), None, None);
+                    match gate(slice, &unit, &cap, &mut ladders[slice]) {
+                        Gate::Go => {
+                            solo_queue.pop_front();
+                            // Re-queued by the reap step when its next unit is due.
+                            running.push(start(slice, unit, true, &slices[slice], &mut next_id, &mut ladders[slice], &mut events, t));
+                        }
+                        Gate::Wait => {}
+                        Gate::Split => events.push((t, Event::Split { slice })),
+                        Gate::Infeasible(why) => return finish(stop_all(&mut running, &mut events, t, why), events, max_concurrent, &ladders),
+                    }
                 }
             }
         }
@@ -646,6 +784,9 @@ mod tests {
             per_child_rss: true,
             per_child_cpu: true,
             per_attempt_cgroups: false,
+            external_mb: 0,
+            external_release_at_s: None,
+            max_start_wait_s: 60,
             window_s: 120,
         }
     }
@@ -686,7 +827,7 @@ mod tests {
     }
 
     fn level(path: &str, high: Option<u64>, max: Option<u64>, current: u64) -> CgroupLevel {
-        CgroupLevel { path: path.into(), high_mb: high, max_mb: max, current_mb: current }
+        CgroupLevel { path: path.into(), high_mb: high, max_mb: max, current_mb: current, inactive_file_mb: None }
     }
 
     /// Capacity comes from `memory.current` at every ancestor; the smallest headroom binds. The
@@ -716,6 +857,83 @@ mod tests {
         let avail = effective_capacity(Some(&[root.clone()]), None, Some(60_000));
         assert_eq!((avail.source, avail.includes_children), (CapacitySource::MemAvailable, false));
         assert_eq!(effective_capacity(None, None, None).source, CapacitySource::Unknown);
+    }
+
+    /// Director: unknown capacity is not measured zero headroom. With `high` = `current` = 1000
+    /// (the cgroup full of other consumers) a first 800 MiB start is *not* admitted; with nothing
+    /// known it is. Reclaimable `inactive_file` page cache does not block a start, an explicit
+    /// operator limit is known even without counters, and `MemAvailable` is known too.
+    #[test]
+    fn a_start_alone_distinguishes_unknown_capacity_from_exhausted_headroom() {
+        let full = effective_capacity(Some(&[level("job", Some(1_000), None, 1_000)]), None, None);
+        assert_eq!(start_alone(&full, 800), StartAlone::Exhausted { headroom_mb: 0 });
+        assert!(!admit(&full, &[], Outside::default(), 800), "no unconditional first start");
+        let unknown = effective_capacity(None, None, None);
+        assert_eq!(start_alone(&unknown, 800), StartAlone::Start);
+        let mut cached = level("job", Some(1_000), None, 1_000);
+        cached.inactive_file_mb = Some(900);
+        let cached = effective_capacity(Some(&[cached]), None, None);
+        assert_eq!(start_alone(&cached, 800), StartAlone::Start, "reclaimable cache is not committed");
+        assert_eq!(start_alone(&cached, 901), StartAlone::Exhausted { headroom_mb: 900 });
+        let op = effective_capacity(None, Some(1_000), None);
+        assert_eq!(start_alone(&op, 800), StartAlone::Start);
+        assert_eq!(start_alone(&op, 1_200), StartAlone::Exhausted { headroom_mb: 1_000 }, "operator limit respected");
+        let avail = effective_capacity(None, None, Some(500));
+        assert_eq!(start_alone(&avail, 800), StartAlone::Exhausted { headroom_mb: 500 });
+        // The smallest idle headroom over the levels binds.
+        let tight_parent = effective_capacity(Some(&[level("job", Some(10_000), None, 1_000), level("parent", Some(5_000), None, 4_900)]), None, None);
+        assert_eq!(start_alone(&tight_parent, 800), StartAlone::Exhausted { headroom_mb: 100 });
+    }
+
+    fn external_cfg(external: u64, release: Option<u64>) -> SimConfig {
+        let mut cfg = stage1_cfg(true);
+        cfg.external_mb = external;
+        cfg.external_release_at_s = release;
+        cfg.horizon_s = 5_000;
+        cfg
+    }
+
+    fn small_slice(n: usize, predicted: u64) -> SliceSpec {
+        SliceSpec { modules: mods("E", n), predicted_mb: predicted, base_mb: 100, module_mb: vec![50; n], work_s_per_module: 5, reject: None }
+    }
+
+    /// Known exhausted capacity, released while we wait: the start waits (bounded, rechecked
+    /// every tick), then runs once the other consumers leave. Nothing is split.
+    #[test]
+    fn model_waits_for_exhausted_capacity_then_starts() {
+        let r = simulate(&[small_slice(4, 4_000)], &external_cfg(46_000, Some(30)));
+        assert_eq!(r.outcome, Ok(()), "{:?}", r.events);
+        let first_start = r.events.iter().find(|(_, e)| matches!(e, Event::Start { .. })).unwrap().0;
+        assert!(first_start >= 30, "not started into exhausted capacity: {first_start}");
+        assert!(kinds(&r, |e| matches!(e, Event::Split { .. })).is_empty());
+    }
+
+    /// Never released, but halves fit: after the bounded wait the unit is split, the halves run
+    /// serially, and the slice commits once (atomic).
+    #[test]
+    fn model_splits_into_exhausted_capacity_when_halves_fit() {
+        // Headroom 46,293 - 1,000 mapped - 42,000 external = 3,293 MiB: 6,000 does not fit, 3,000 does.
+        let r = simulate(&[small_slice(8, 6_000)], &external_cfg(42_000, None));
+        assert_eq!(r.outcome, Ok(()), "{:?}", r.events);
+        assert_eq!(kinds(&r, |e| matches!(e, Event::Split { .. })).len(), 1);
+        assert_eq!(kinds(&r, |e| matches!(e, Event::Record { .. })), vec![kinds(&r, |e| matches!(e, Event::Record { .. }))[0].clone()]);
+        let first_start = r.events.iter().find(|(_, e)| matches!(e, Event::Start { .. })).unwrap().0;
+        assert!(first_start >= 60, "the bounded wait came first: {first_start}");
+    }
+
+    /// Never released and nothing fits: split down to singletons, then stop as infeasible at this
+    /// capacity, naming the module. No child ever starts into the exhausted limit, nothing is
+    /// recorded, and the run ends long before the horizon (no scheduler deadlock).
+    #[test]
+    fn model_stops_when_even_a_singleton_cannot_fit_exhausted_capacity() {
+        // Headroom 293 MiB; 8 modules predicted 8,000 MiB (1,000 each).
+        let r = simulate(&[small_slice(8, 8_000)], &external_cfg(45_000, None));
+        let why = r.outcome.clone().unwrap_err();
+        assert!(why.contains("infeasible at this capacity") && why.contains("E.M0"), "{why}");
+        assert_eq!(kinds(&r, |e| matches!(e, Event::Split { .. })).len(), 3, "8 -> 4 -> 2 -> 1");
+        assert!(kinds(&r, |e| matches!(e, Event::Start { .. })).is_empty());
+        assert!(kinds(&r, |e| matches!(e, Event::Record { .. })).is_empty());
+        assert!(r.events.last().unwrap().0 < 1_000, "bounded: ended at {}", r.events.last().unwrap().0);
     }
 
     /// Admission holds reservations for starts apart from consumption. Realized memory is taken as

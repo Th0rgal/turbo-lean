@@ -445,6 +445,32 @@ A child predicted at *p* starts only if everything already charged, plus *p*, fi
 - The Director's second probe: `effective_capacity(None, Some(1000), None)` with a running child {prediction 800, observed 800} admitted 800 more, because realized bytes were subtracted though no base contained them. Now 200 fits and 201 does not.
 - Production `MemoryAdmission` already charges each slot max(estimate, observed) and never subtracts.
 
+### 7.3a A start with nothing of ours running: unknown capacity versus measured zero headroom (Director)
+
+The model admitted a first start unconditionally, so with `high` = `current` = 1000 MiB a first 800 MiB start was admitted. Unknown capacity is not zero headroom, and zero headroom is not unknown.
+
+- **Committed memory** for this decision is `memory.current` − `memory.stat` `inactive_file`. That is the cheaply reclaimable file LRU, a disjoint subset (shmem sits on the anon LRU); every kernel charge stays counted. Page cache from reading the closure therefore never blocks a start. Admission beside running children keeps the conservative `memory.current`.
+- **Idle headroom** is the smallest (limit − committed) over the limited ancestors. An explicit operator limit is known even without counters, so a prediction above it is exhausted. `MemAvailable` also counts as known. No readable limit at all means `None`, capacity unknown, and then the start goes ahead alone, bounded by the cgroup, `RLIMIT_DATA` and the stall stop, as before.
+- **Known headroom below the prediction:**
+  - **model:** wait (bounded, rechecked every tick, `max_start_wait_s`), then split the unit into halves, then stop at a singleton as *infeasible at this capacity*, naming the module;
+  - **executor:** `MemoryAdmission::acquire_bounded` waits on the condition variable, rechecking until `TURBO_LEAN_REPLAY_START_WAIT_SECS` (default 60) expires, then reports `Exhausted`. The driver stops the run with that error and no child started. A production split arrives with the §7.8 ladder port.
+  - **both:** cancellable, never holding a slot while waiting, so no scheduler deadlock. An unknown-cost estimate still starts alone.
+
+Tests:
+
+| Test | What it shows |
+| --- | --- |
+| `a_start_alone_distinguishes_unknown_capacity_from_exhausted_headroom` (model) | `high` = `current` = 1000 refuses 800; unknown capacity starts; reclaimable cache does not block; operator limit; `MemAvailable`; a tighter parent binds |
+| `model_waits_for_exhausted_capacity_then_starts` | release during the wait → start, with no split |
+| `model_splits_into_exhausted_capacity_when_halves_fit` | one split; halves serial; atomic commit |
+| `model_stops_when_even_a_singleton_cannot_fit_exhausted_capacity` | 8 → 4 → 2 → 1, infeasible stop, no start, no record, bounded |
+| `stall::tests::ancestor_idle_headroom_uses_limits_current_and_reclaimable_cache` | the production probe on a fake cgroup tree |
+| `idle_start_into_known_exhausted_capacity_waits_then_reports` (executor) | exhausted after the bounded wait; fits; unknown estimate; released while waiting; unknown probe; cancellation |
+| `concurrent_idle_starts_into_exhausted_capacity_never_deadlock` | two waiters, both `Exhausted`, no slot left |
+| `driver_stops_instead_of_starting_into_exhausted_capacity` | no child started, nothing recorded, the error says why |
+
+Results: full `zygote::` tree 314/316 (only the Git ≥ 2.46 environment tests fail), `p5_cow_zygote_pool` 15/15 (on this host's real cgroup the probe never blocks a genuine start). Tripwire re-pinned at 142 names (119 + 23).
+
 ### 7.4 Missing telemetry
 
 | Missing | Fallback |
