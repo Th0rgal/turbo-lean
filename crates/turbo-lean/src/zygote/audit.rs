@@ -1705,6 +1705,7 @@ impl MemoryAdmission {
         self.cv.notify_all();
     }
 
+    #[cfg(test)]
     pub(super) fn set_reserved(&self, mb: u64) {
         let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
         self.reserved_mb.store(mb, std::sync::atomic::Ordering::SeqCst);
