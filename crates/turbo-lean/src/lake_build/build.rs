@@ -1661,25 +1661,7 @@ pub(super) fn executable_link_cache_key(
     }
     let tools = crate::module_builder::ToolchainExecutables::resolve(project, toolchain)?;
     let tc_root = tools.lean.parent().and_then(Path::parent).context("missing toolchain prefix")?;
-    // Compiler, linker, headers, sysroot and runtime libraries: every file under `bin/`, `include/`
-    // and `lib/` (only the top level of `lib/lean`, whose subtrees are `.olean` modules) by inode,
-    // size, mtime and ctime, so an in-place replacement at the same path changes the key.
-    let mut stamps = Vec::new();
-    for top in ["bin", "include", "lib"] {
-        for entry in WalkDir::new(tc_root.join(top)).sort_by_file_name().into_iter()
-            .filter_entry(|e| e.depth() <= 2 || !e.path().starts_with(tc_root.join("lib/lean")))
-        {
-            let entry = entry?;
-            if entry.file_type().is_dir() { continue; }
-            let meta = entry.path().symlink_metadata()?;
-            #[cfg(unix)]
-            let ids = { use std::os::unix::fs::MetadataExt; format!("{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.mtime_nsec() + meta.mtime() * 1_000_000_000, meta.ctime_nsec() + meta.ctime() * 1_000_000_000, meta.mode()) };
-            #[cfg(not(unix))]
-            let ids = format!("{:?}", meta.modified()?);
-            let link = if entry.file_type().is_symlink() { fs::read_link(entry.path())?.to_string_lossy().into_owned() } else { String::new() };
-            stamps.push(format!("{}\0{}\0{ids}\0{link}", entry.path().strip_prefix(tc_root).unwrap_or(entry.path()).display(), meta.len()));
-        }
-    }
+    let Some(stamps) = toolchain_native_stamps(tc_root)? else { return Ok(None) };
     put(tc_root.to_string_lossy().as_bytes());
     for st in stamps { put(st.as_bytes()); }
     for (object, c_file) in &closure {
@@ -1689,6 +1671,56 @@ pub(super) fn executable_link_cache_key(
         put(blake3::hash(&c).as_bytes());
     }
     Ok(Some(h.finalize().to_hex().to_string()))
+}
+
+/// Identity of the native tools a Lake link of this toolchain uses (review B03 §5.3), or `None` when
+/// that set is not provably confined to the toolchain: the bundled `bin/clang` and `bin/ld.lld` must
+/// exist inside it, and every symlink under `bin/`, `include/` and `lib/` must resolve inside it. Every
+/// file (only the top level of `lib/lean`, whose subtrees are `.olean` modules) is stamped by its
+/// resolved dev, inode, size, mtime, ctime and mode plus any link spelling, so an in-place replacement
+/// at the same path or behind an in-tree symlink changes the key.
+pub(super) fn toolchain_native_stamps(tc_root: &Path) -> Result<Option<Vec<String>>> {
+    let Ok(canon_root) = tc_root.canonicalize() else { return Ok(None) };
+    let inside = |p: &Path| p.canonicalize().ok().filter(|c| c.starts_with(&canon_root));
+    for tool in ["bin/clang", "bin/ld.lld"] {
+        if !inside(&tc_root.join(tool)).is_some_and(|c| c.is_file()) { return Ok(None); }
+    }
+    let mut stamps = Vec::new();
+    for top in ["bin", "include", "lib"] {
+        for entry in WalkDir::new(tc_root.join(top)).sort_by_file_name().into_iter()
+            .filter_entry(|e| e.depth() <= 2 || !e.path().starts_with(tc_root.join("lib/lean")))
+        {
+            let entry = entry?;
+            if entry.file_type().is_dir() { continue; }
+            let link = if entry.file_type().is_symlink() {
+                // A broken or escaping link delegates to something outside the stamped set.
+                if inside(entry.path()).is_none() { return Ok(None); }
+                fs::read_link(entry.path())?.to_string_lossy().into_owned()
+            } else { String::new() };
+            let meta = fs::metadata(entry.path())?;
+            #[cfg(unix)]
+            let ids = { use std::os::unix::fs::MetadataExt; format!("{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.mtime_nsec() + meta.mtime() * 1_000_000_000, meta.ctime_nsec() + meta.ctime() * 1_000_000_000, meta.mode()) };
+            #[cfg(not(unix))]
+            let ids = format!("{:?}", meta.modified()?);
+            stamps.push(format!("{}\0{}\0{ids}\0{link}", entry.path().strip_prefix(tc_root).unwrap_or(entry.path()).display(), meta.len()));
+        }
+    }
+    Ok(Some(stamps))
+}
+
+/// Whether every absolute path a Lake link response-file argument names (bare, after `-L`/`--sysroot`,
+/// or inside `,`/`=`-separated flag values) lies in the toolchain or the project, and the linker is the
+/// bundled `lld` (review B03 §5.3: the link may not reach an untracked system tool or library).
+pub(super) fn link_args_confined(args: &[String], tc_root: &Path, project: &Path) -> bool {
+    let roots: Vec<PathBuf> = [tc_root, project].iter().flat_map(|r| [clean_path(r), r.canonicalize().unwrap_or_else(|_| r.to_path_buf())]).collect();
+    args.iter().all(|arg| {
+        if let Some(ld) = arg.strip_prefix("-fuse-ld=") { return ld == "lld"; }
+        if arg.starts_with("--ld-path") || arg.starts_with("-B") || arg.starts_with("--gcc-toolchain") { return false; }
+        arg.split([',', '=']).map(|t| t.strip_prefix("-L").unwrap_or(t)).filter(|t| t.starts_with('/')).all(|t| {
+            let p = clean_path(Path::new(t));
+            roots.iter().any(|r| p.starts_with(r))
+        })
+    })
 }
 
 /// Every file of `target`'s Lake link, as [`linked_executable_paths`] publishes it.
@@ -1719,18 +1751,80 @@ pub(super) fn restore_cached_executable(
     validate_cached_outputs(canon_dir, Some(cfg), None, false, &outputs)?;
     let binary = clean_path(&target.binary_path);
     anyhow::ensure!(outputs.iter().any(|o| canon_dir.join(&o.rel_path) == binary && o.kind == "exe"), "cached executable `{}` has no executable output", target.lake_spec);
-    let accepted = store.materialize_into_worktree(canon_dir, project_name, &outputs).map(|_| {
+    // Transactional (review B03 §5.5): existing outputs are set aside, the candidate is materialized
+    // and validated against the full link contract, then either committed or rolled back to exactly
+    // the previous files. Every filesystem error propagates.
+    let txn = OutputTxn::begin(canon_dir, restored.iter())?;
+    let verdict = (|| -> Result<bool> {
+        store.materialize_into_worktree(canon_dir, project_name, &outputs)?;
         #[cfg(unix)]
-        let runnable = { use std::os::unix::fs::PermissionsExt; binary.symlink_metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) };
+        let runnable = { use std::os::unix::fs::PermissionsExt; binary.symlink_metadata()?.permissions().mode() & 0o111 != 0 && binary.symlink_metadata()?.is_file() };
         #[cfg(not(unix))]
-        let runnable = true;
-        runnable && executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target))
-    });
-    if !matches!(accepted, Ok(true)) {
-        // A rejected restore leaves no residue: Lake relinks every one of these outputs.
-        for path in &restored { let _ = fs::remove_file(path); }
+        let runnable = binary.symlink_metadata()?.is_file();
+        if !runnable || !executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target)) { return Ok(false); }
+        // The same response-file and link-trace validation as publication.
+        let Some(paths) = linked_executable_paths(cfg, target)? else { return Ok(false) };
+        Ok(paths.iter().cloned().collect::<std::collections::BTreeSet<_>>() == expected)
+    })();
+    match verdict {
+        Ok(true) => { txn.commit()?; Ok(true) }
+        other => {
+            let wt_id = blake3::hash(canon_dir.to_string_lossy().as_bytes()).to_hex().to_string();
+            for path in &restored {
+                if let Some(rp) = clean_worktree_rel_path(path, canon_dir, canon_dir) {
+                    store.conn.execute("DELETE FROM worktree_installations WHERE worktree_id = ?1 AND rel_path = ?2", rusqlite::params![wt_id, rp])?;
+                }
+            }
+            txn.rollback().with_context(|| format!("rolling back rejected executable restore of `{}`", target.lake_spec))?;
+            other
+        }
     }
-    accepted
+}
+
+/// Existing files set aside beside themselves (same directory, so a rename) for a restore that may be
+/// rolled back. `.turbo_tmp_` names are never classified as build outputs.
+struct OutputTxn { paths: Vec<PathBuf>, moved: Vec<(PathBuf, PathBuf)> }
+
+impl OutputTxn {
+    fn begin<'a>(root: &Path, paths: impl Iterator<Item = &'a PathBuf>) -> Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut txn = OutputTxn { paths: Vec::new(), moved: Vec::new() };
+        for path in paths {
+            anyhow::ensure!(path.starts_with(root), "executable output {} outside the worktree", path.display());
+            txn.paths.push(path.clone());
+            let res = (|| -> Result<()> {
+                match fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                    Ok(m) => anyhow::ensure!(!m.is_dir(), "executable output {} is a directory", path.display()),
+                }
+                let name = path.file_name().context("missing output name")?.to_string_lossy();
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let backup = path.with_file_name(format!(".turbo_tmp_exe_txn_{}_{n}_{name}", std::process::id()));
+                fs::rename(path, &backup)?;
+                txn.moved.push((path.clone(), backup));
+                Ok(())
+            })();
+            if let Err(e) = res { txn.rollback()?; return Err(e); }
+        }
+        Ok(txn)
+    }
+
+    fn commit(self) -> Result<()> {
+        for (_, backup) in &self.moved { fs::remove_file(backup)?; }
+        Ok(())
+    }
+
+    fn rollback(self) -> Result<()> {
+        for path in &self.paths {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+        for (path, backup) in &self.moved { fs::rename(backup, path)?; }
+        Ok(())
+    }
 }
 
 /// Publishes `target`'s Lake link under `key` when its inputs did not change while Lake linked it.
@@ -1786,15 +1880,23 @@ pub(super) fn linked_executable_paths(
     }
     anyhow::ensure!(info[0][0] == "Module.moreLinkObjs", "unsupported Lake link trace");
     let objects = info[0][1].as_array().context("missing Lake link objects")?;
-    let (mut args, mut dynamic) = (BTreeSet::new(), 0);
+    let (mut ordered, mut dynamic, mut all_args) = (Vec::new(), 0, Vec::new());
     for line in fs::read_to_string(&rsp)?.lines() {
         let arg: String = serde_json::from_str(line)?;
         if arg == "-rdynamic" { dynamic += 1; }
         if (arg.starts_with("-L") && arg != "-L") || (!arg.starts_with('-') && (arg.ends_with(".o") || arg.ends_with(".a") || arg.ends_with(".so"))) { return Ok(None); }
-        if arg.ends_with(".o.export") || arg.ends_with(".o.noexport") { args.insert(clean_path(Path::new(&arg))); }
+        if arg.ends_with(".o.export") || arg.ends_with(".o.noexport") { ordered.push(clean_path(Path::new(&arg))); }
+        all_args.push(arg);
     }
     if !cfg!(windows) && dynamic != i32::from(exe.support_interpreter) { return Ok(None); }
-    anyhow::ensure!(args == expected && objects.len() == expected.len(), "unsupported executable object set for {}", target.lake_spec);
+    // The link reaches only the toolchain and the project (review B03 §5.3).
+    let tc_root = cfg.toolchain_lib.parent().context("missing toolchain prefix")?;
+    if !link_args_confined(&all_args, tc_root, project) { return Ok(None); }
+    // Exact ordered object arguments: no duplicates, the closure's set, and Lake's traced order.
+    let traced: Vec<PathBuf> = info[0][1].as_array().context("missing Lake link objects")?.iter()
+        .map(|e| e[0].as_str().map(|p| clean_path(Path::new(p)))).collect::<Option<_>>().context("missing link object path")?;
+    let args: BTreeSet<PathBuf> = ordered.iter().cloned().collect();
+    anyhow::ensure!(args.len() == ordered.len() && args == expected && ordered == traced && traced.len() == expected.len(), "unsupported executable object set for {}", target.lake_spec);
     let (file, hash) = (checked(&binary, "")?, checked(&binary, ".hash")?);
     let digest = format!("{:016x}", lake_hash_bytes(&fs::read(&file)?));
     anyhow::ensure!(link["outputs"] == format!("{digest}{}", std::env::consts::EXE_SUFFIX) && fs::read_to_string(&hash)?.trim() == digest, "inconsistent executable {}", file.display());

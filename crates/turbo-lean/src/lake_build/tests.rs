@@ -6640,10 +6640,71 @@ lean_lib «PrintAxioms» where
         meta["inputs"][0][1][1][1] = serde_json::json!([["libextra.so", "abc"]]);
         fs::write(&trace, serde_json::to_vec(&meta)?)?; assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
         fs::write(&trace, orig)?;
+        // Exact order (review B03 §5.3): the response file's object order must equal Lake's traced order.
+        let rsp_orig = fs::read_to_string(&rsp)?;
+        let mut lines: Vec<&str> = rsp_orig.lines().collect();
+        let objs: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| l.contains(".c.o.export")).map(|(i, _)| i).collect();
+        assert!(objs.len() == 2);
+        lines.swap(objs[0], objs[1]);
+        fs::write(&rsp, format!("{}\n", lines.join("\n")))?;
+        assert!(collect("alpha").is_err(), "reordered link objects are refused");
+        // An absolute library path outside the toolchain and project is refused (local only).
+        fs::write(&rsp, rsp_orig.replace("\"-fuse-ld=lld\"", "\"-Wl,-rpath,/opt/elsewhere/lib\""))?;
+        assert_eq!(collect("alpha").unwrap_err().to_string(), "local only");
+        fs::write(&rsp, &rsp_orig)?;
         fs::write(&rsp, fs::read_to_string(&rsp)?.replace("App/Main.c.o.export", "MainB.c.o.export"))?;
         assert!(collect("alpha").is_err());
         fs::remove_dir_all(tmp)?;
         Ok(())
+    }
+
+    /// H-B4' (review B03 §5.3): the native tool identity is defined only for a toolchain whose bundled
+    /// compiler and linker exist inside it and whose symlinks resolve inside it; an in-tree symlink
+    /// target's replacement changes the stamps; link arguments may not reach outside it.
+    #[cfg(unix)]
+    #[test]
+    fn exe_link_native_identity_is_confined_to_the_toolchain_hb4() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!("exe-tc-{}-{}", std::process::id(), pack::next_tmp_id()));
+        let tc = tmp.join("tc");
+        for d in ["bin", "include", "lib/lean/Init", "lib/glibc"] { fs::create_dir_all(tc.join(d))?; }
+        for (f, b) in [("bin/clang", "c"), ("bin/ld.lld", "l"), ("lib/libc++.so.1.0", "x"), ("lib/lean/libLean.a", "a"), ("lib/lean/Init/Core.olean", "o")] { fs::write(tc.join(f), b)?; }
+        symlink("libc++.so.1.0", tc.join("lib/libc++.so"))?;
+        let res = (|| -> Result<()> {
+            let stamps = toolchain_native_stamps(&tc)?.context("in-tree toolchain")?;
+            assert!(stamps.iter().any(|s| s.starts_with("lib/lean/libLean.a")) && !stamps.iter().any(|s| s.contains("Core.olean")), "{stamps:?}");
+            // Replacing the target behind an in-tree symlink changes its stamp.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            fs::remove_file(tc.join("lib/libc++.so.1.0"))?;
+            fs::write(tc.join("lib/libc++.so.1.0"), "y2")?;
+            assert_ne!(toolchain_native_stamps(&tc)?.context("still in-tree")?, stamps);
+            // An escaping or broken symlink, or a missing bundled tool, leaves the identity undefined.
+            fs::write(tmp.join("outside.so"), "z")?;
+            symlink(tmp.join("outside.so"), tc.join("lib/libext.so"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            fs::remove_file(tc.join("lib/libext.so"))?;
+            symlink(tc.join("lib/gone.so"), tc.join("lib/libbroken.so"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            fs::remove_file(tc.join("lib/libbroken.so"))?;
+            fs::remove_file(tc.join("bin/ld.lld"))?;
+            symlink("/usr/bin/ld", tc.join("bin/ld.lld"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            fs::remove_file(tc.join("bin/ld.lld"))?;
+            assert_eq!(toolchain_native_stamps(&tc)?, None);
+            // Link arguments: toolchain/project paths only, bundled lld only.
+            let proj = tmp.join("proj");
+            fs::create_dir_all(&proj)?;
+            let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let t = tc.to_string_lossy().into_owned();
+            let o = proj.join("x.c.o.export").to_string_lossy().into_owned();
+            assert!(link_args_confined(&a(&[&o, "-L", &format!("{t}/lib"), "--sysroot", &t, "-fuse-ld=lld", "-lc"]), &tc, &proj));
+            for bad in ["-fuse-ld=bfd", "-Wl,-rpath,/usr/lib", "-L/usr/lib", "/usr/lib/libfoo.a", "-B/usr/bin", "--ld-path=/usr/bin/ld"] {
+                assert!(!link_args_confined(&a(&[&o, bad]), &tc, &proj), "{bad}");
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&tmp);
+        res
     }
 
     /// H-B4': a clean-worktree rebuild restores the whole Lake link of an executable from CAS (Lake then
@@ -6695,15 +6756,40 @@ lean_lib «PrintAxioms» where
             // A foreign file set under the key is refused.
             let err = restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &other).unwrap_err();
             assert!(err.to_string().contains("does not match its link closure"), "{err:#}");
+            // A forged output kind (an object recorded as an `.olean`) is refused before anything is
+            // materialized (validate_cached_outputs), leaving the worktree untouched.
+            let obj_rel = ".lake/build/ir/App/A.c.o.export";
+            let obj_blob = entry.iter().find(|o| o.rel_path == obj_rel).context("object blob")?.blob_hash.clone();
+            let obj_kind = entry.iter().find(|o| o.rel_path == obj_rel).context("object blob")?.kind.clone();
+            store.conn.execute("UPDATE blobs SET kind = 'olean' WHERE blob_hash = ?1", rusqlite::params![obj_blob])?;
+            fs::remove_file(&bin)?;
+            let forged = restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool);
+            assert!(forged.is_err() && !bin.exists(), "forged output kind must be refused: {forged:?}");
+            store.conn.execute("UPDATE blobs SET kind = ?2 WHERE blob_hash = ?1", rusqlite::params![obj_blob, obj_kind])?;
+            // The restored response file must pass publication's link-contract checks: under a
+            // configuration whose toolchain is elsewhere, the Lake-trace-fresh candidate links outside
+            // it and is rolled back.
+            let mut elsewhere = cfg.clone();
+            elsewhere.toolchain_lib = tmp.join("other-toolchain/lib");
+            assert!(!restore_cached_executable(&mut store, &root, "app", &elsewhere, &key, "local_unaudited", &tool)?);
+            assert!(!bin.exists(), "rolled back to the pre-restore state (binary was absent)");
+            assert!(restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
             // Inputs: a linked `.c`, a Lake configuration and the compiler environment all select new keys.
             let c = root.join(".lake/build/ir/App/A.c");
             let c_orig = fs::read(&c)?;
             fs::write(&c, [c_orig.as_slice(), b"\n/* changed */\n"].concat())?;
             assert_ne!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
-            // The stale entry materializes, but its object traces name the old `.c`: not fresh, and
-            // the rejected restore leaves none of its outputs behind.
+            // The stale entry materializes, but its object traces name the old `.c`: not fresh. The
+            // rejected restore is rolled back: every pre-existing output is back byte for byte (review
+            // B03 §5.5), and no transaction backup is left behind.
+            let snapshot = |paths: &[PathBuf]| -> Vec<Option<Vec<u8>>> { paths.iter().map(|p| fs::read(p).ok()).collect() };
+            let watched: Vec<PathBuf> = ["bin/tool", "bin/tool.trace", "bin/tool.rsp", "ir/App/A.c.o.export", "ir/App/A.c.o.export.trace", "ir/Main.c.o.export"].iter().map(|r| root.join(".lake/build").join(r)).collect();
+            fs::write(&watched[0], b"pre-existing binary")?;
+            let before = snapshot(&watched);
             assert!(!restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
-            assert!(!bin.exists() && !root.join(".lake/build/ir/App/A.c.o.export").exists(), "no residue");
+            assert_eq!(snapshot(&watched), before, "a rejected restore preserves the previous outputs");
+            let leftovers = WalkDir::new(root.join(".lake/build")).into_iter().flatten().filter(|e| e.file_name().to_string_lossy().contains(".turbo_tmp_exe_txn")).count();
+            assert_eq!(leftovers, 0, "no transaction residue");
             fs::write(&c, &c_orig)?;
             assert_eq!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
             let lakefile = fs::read_to_string(root.join("lakefile.toml"))?;
