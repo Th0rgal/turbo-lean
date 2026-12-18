@@ -23352,6 +23352,11 @@ lean_lib «Analysis» where
             "export Mathlib.Linter (isInLibraryRoot)", "def w := Batteries.Linter.lintCore",
             // Review B04-2B-03: deprecated compatibility aliases and the other public helpers.
             "def w := Batteries.Tactic.Lint.lintCore", "open Batteries.Tactic.Lint in\ndef w := mapOnWorkers",
+            // Chief Architect counterexamples on 0b37ae17 (the in-module deprecated aliases).
+            "def x := Batteries.Tactic.Lint.lintCore #[] #[]",
+            "open Batteries.Tactic.Lint in\nrun_cmd do let _ ← groupedByFilename {} true",
+            "open Batteries.Tactic.Lint in\nrun_cmd do let _ ← lintCore #[] #[]",
+            "open Batteries.Tactic.Lint in\ndef f := formatLinterResults",
             "def t := Batteries.Linter.traceLintCore", "def d := Batteries.Linter.lintDecl"] {
             assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
             assert!(crate::splitter::source_may_read_host_state(src), "{src}");
