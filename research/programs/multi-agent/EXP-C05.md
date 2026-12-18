@@ -301,7 +301,24 @@ Regression: the unit suites pass 197/197 (verifier, mutation, closure, scope, sp
 | `preemption_keeps_the_largest_child_and_requests_one_younger_cancellation_at_a_time` | Requests only; never the anchor; one at a time; never a lone child; off by default (environment). |
 | `ancestor_pressure_sums_events_and_takes_the_largest_psi` | The ancestor walk on a fake cgroup tree; a tree without files gives no telemetry. |
 
-**Regression.** Unit suites 216/216; `p5_cow_zygote_pool` 15/15 (real replay children through the repaired driver). One unrelated test, `test_dep_cone_publish_install_and_untrusted_build`, fails on this host's fail-closed sandbox gate because `bwrap` is not installed.
+**Second review (on `85b0d53`), also repaired.**
+
+| Finding | Repair |
+| --- | --- |
+| The RSS sampler was gated on `preempts()`, so turning preemption off also stopped admission charges and calibration. The deferred serial retries ran unsampled. (`f8df332` still gated the monitor on preemption **or** the stall stop.) | The monitor thread now **always** runs, in both the parallel and the solo (serial retry) pass. Observation, meaning admission charges and calibration, is unconditional. Preemption and the stall stop are gated separately. |
+| `preemption_victim` chose the anchor over all slots, reservations included. A larger slot without a live child could become the anchor and select the **sole** running child. | The victim rule now needs **≥ 2 live owned attempts** (slots whose child is running, with a pid set by the owning spawn hook). The anchor and the victim are chosen among those only. Reservations (admitted slots with no live child, before spawn or between children) still count toward the total but are never the anchor or the victim. A lone live attempt is never preempted, whatever reservations stand beside it. |
+
+Tests:
+
+| Test | What it shows |
+| --- | --- |
+| `preemption_ignores_reservations_without_a_live_child` | One live attempt beside a larger reservation is never selected. With two live attempts, the anchor is chosen among them. A between-children slot is not a candidate. |
+| `observation_runs_without_preemption_or_stall_stop` | Observation-only growth: a child grown to 30,000 MiB keeps the next slice out until it ends, and its slot records the peak. |
+| `serial_retry_is_observed_and_stall_monitored` | The solo retry is charged its RSS, and a stall during it stops the run: no third attempt, nothing recorded. |
+
+The first two **fail on the old logic** (checked by temporarily restoring it: the sole live attempt was selected, and observation stopped); the third guards the monitored solo pass that replaced `85b0d53`'s unsampled loop. The admission, stall and model tests (34) passed 6 of 6 repeats. The tripwire's names are unchanged; only its digest moved (the victim body), now re-pinned.
+
+**Regression.** Unit suites 219/219 after the second review (216/216 after the first); `p5_cow_zygote_pool` 15/15 (real replay children through the repaired driver). One unrelated test, `test_dep_cone_publish_install_and_untrusted_build`, fails on this host's fail-closed sandbox gate because `bwrap` is not installed.
 
 **Verifier boundary** (101 entries) now hashes `attempt_outcome`, `drive_replay_pass`, `impl ChildCancel` and the owning wait loop (`run_command_with_timeout_pinned_fd_observed`). The tripwire pins 135 names: 114 with body digest and 21 name-only. `StallDetector::observe` was renamed `assess` so that `MemoryAdmission::observe` keeps its body digest.
 
