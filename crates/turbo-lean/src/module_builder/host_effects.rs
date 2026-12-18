@@ -3536,6 +3536,56 @@ impl std::fmt::Display for ChunkChildCrash {
     }
 }
 
+/// Marks an audit failure that is not a resource failure (EXP-C05, Director review of
+/// `77bd468`): a structured verdict of any shape, a rejection, an unexplained signal, a timeout,
+/// a spawn error. It is the verdict of the unit that produced it. No layer bisects it, retries it
+/// at half size or per module, or forgives its child's exit status, and the whole chunk it
+/// surfaces in fails, so no module of that chunk is granted authority.
+///
+/// Transparent: it displays as the error it wraps and forwards its sources, so `{}` and `{:#}`
+/// read exactly as before and a single's own message stays outermost.
+#[derive(Debug)]
+pub(super) struct AuditChunkTerminal(anyhow::Error);
+
+impl std::fmt::Display for AuditChunkTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for AuditChunkTerminal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Marks `e` terminal. A typed [`CommandTimedOut`] is left as it is (terminal by its type), so
+/// callers that downcast it (the native build's timeout fail-fast) still see it.
+fn terminal_audit_failure(e: anyhow::Error) -> anyhow::Error {
+    if e.downcast_ref::<CommandTimedOut>().is_some() {
+        return e;
+    }
+    anyhow::Error::new(AuditChunkTerminal(e))
+}
+
+/// Whether `e` is a terminal audit failure: an [`AuditChunkTerminal`] anywhere in its chain, or
+/// a timeout (never retried).
+pub(super) fn is_terminal_audit_failure(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<AuditChunkTerminal>()) || e.downcast_ref::<CommandTimedOut>().is_some()
+}
+
+/// Every module of `mods` fails with the terminal `err` (the first keeps the typed error, the
+/// rest its text), replacing any pass recorded for them: a terminal failure anywhere in a chunk
+/// leaves no authority for any of its modules.
+fn record_terminal_chunk(per_mod: &mut AuditBatchWorkerOutcome, mods: &[String], err: anyhow::Error) {
+    let text = format!("{err:#}");
+    let mut first = Some(err);
+    for m in mods {
+        let e = first.take().unwrap_or_else(|| terminal_audit_failure(anyhow::anyhow!("{text}")));
+        per_mod.insert(m.clone(), (Err(e), None));
+    }
+}
+
 /// Push a failing child's exit status onto the error's [`ChunkChildCrash`] carrier,
 /// attaching one when the error does not carry one yet. A clean exit is never carried:
 /// the crash ledger never recorded it, and the carrier's message must not displace the
@@ -3660,19 +3710,29 @@ fn run_audit_chunk_subprocess_inner(
     let chunk_status = out.as_ref().ok().map(|o| o.status);
     // An allocation failure under the worker cap names the knob inside the error
     // message itself, so `error_names_memory_cap` can classify it and a `{}` display
-    // keeps the exit status, module list and stderr beside the attribution.
-    let attempt = out.and_then(|o| {
-        parse_worker_audit_reply_with_csimp(&o, mod_names).map_err(|e| {
-            crate::zygote::append_memory_kill_note(
-                e,
-                &o.status,
-                &String::from_utf8_lossy(&o.stderr),
-                applied_rlimit_mb,
-            )
-        })
-    });
+    // keeps the exit status, module list and stderr beside the attribution. Only a
+    // resource failure (`zygote::audit_child_failure_is_resource`: no structured verdict,
+    // the child's own allocation evidence, no rejection) may be bisected or retried.
+    let (attempt, resource) = match out {
+        Err(e) => (Err(e), false),
+        Ok(o) => match parse_worker_audit_reply_with_csimp(&o, mod_names) {
+            Ok(csimp) => (Ok(csimp), false),
+            Err(e) => (
+                Err(crate::zygote::append_memory_kill_note(
+                    e,
+                    &o.status,
+                    &String::from_utf8_lossy(&o.stderr),
+                    applied_rlimit_mb,
+                )),
+                crate::zygote::audit_child_failure_is_resource(&o),
+            ),
+        },
+    };
     match attempt {
         Ok(csimp) => Ok(csimp),
+        // Any other failure is this unit's verdict: never bisected, never retried by an
+        // outer layer, and its child's exit status stays in the ledger.
+        Err(e) if !resource => Err(terminal_audit_failure(e)),
         // The top-level chunk itself provably died under the cap: its whole closure
         // union was over the share, so bisecting here would redo full-closure loads
         // under the same cap level by level. Hand the error back marked; the scheduler
@@ -3796,6 +3856,12 @@ pub(super) fn recover_capped_chunk(
                     record_pass(per_mod, m);
                 }
             }
+            // A terminal failure of a half is the chunk's verdict: no per-module retry, no
+            // pass for any module of the chunk, nothing forgiven.
+            Err(half_err) if is_terminal_audit_failure(&half_err) => {
+                record_terminal_chunk(per_mod, chunk, half_err);
+                return false;
+            }
             Err(half_err) if half.len() == 1 => {
                 // One module: its error is already per-module.
                 recovered = false;
@@ -3819,11 +3885,22 @@ pub(super) fn recover_capped_chunk(
                     }
                 } else {
                     recovered = false;
+                    if let Some(err) = take_terminal_single(per_mod, half) {
+                        record_terminal_chunk(per_mod, chunk, err);
+                        return false;
+                    }
                 }
             }
         }
     }
     recovered
+}
+
+/// The first terminal error among `mods`' recorded outcomes (a single that failed for a reason
+/// other than resources), taken out of `per_mod`.
+fn take_terminal_single(per_mod: &mut AuditBatchWorkerOutcome, mods: &[String]) -> Option<anyhow::Error> {
+    let m = mods.iter().find(|m| per_mod.get(*m).is_some_and(|(r, _)| r.as_ref().is_err_and(is_terminal_audit_failure)))?;
+    per_mod.remove(m).and_then(|(r, _)| r.err())
 }
 
 /// The recorded child exit statuses a failed chunk or half error carries, whichever
@@ -3856,6 +3933,10 @@ pub(super) fn recover_failed_chunk(
 ) {
     if chunk.len() == 1 {
         per_mod.insert(chunk[0].clone(), (Err(chunk_err), None));
+    } else if is_terminal_audit_failure(&chunk_err) {
+        // The chunk's own verdict, or a terminal failure its resource bisection reached: every
+        // module fails, nothing is retried or forgiven.
+        record_terminal_chunk(per_mod, chunk, chunk_err);
     } else if let Some(cap_hit) = chunk_err.downcast_ref::<WholeChunkMemoryCapHit>().copied() {
         // The chunk's own run provably died under the per-worker memory cap (the
         // marker is attached only then, never for a cap note that bubbled up from a
@@ -3881,6 +3962,8 @@ pub(super) fn recover_failed_chunk(
             for st in &chunk_statuses {
                 crate::shm_cache::forgive_child_exit_status(st);
             }
+        } else if let Some(err) = take_terminal_single(per_mod, chunk) {
+            record_terminal_chunk(per_mod, chunk, err);
         }
     }
 }
@@ -3893,6 +3976,9 @@ pub(super) fn recover_failed_chunk(
 /// outermost, so a `{}` consumer sees the rejection with its exit code and stderr,
 /// never timeout or memory advice (the rule `append_memory_kill_note` was written to
 /// keep). `.context` keeps the typed chain (`CommandTimedOut`).
+// Its production caller went with the union replay fall-through (EXP-C05): a failed union
+// replay now fails the batch. Kept for its unit test until the helper is retired.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn attach_union_replay_diag(
     e: anyhow::Error,
     union_replay_diag: Option<&str>,
@@ -4019,10 +4105,6 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
         .cloned()
         .collect();
     let mut pre_replayed = need_replay_audit.is_empty() && !is_untrusted;
-    // A union replay that timed out or died under the per-worker memory cap names the
-    // knob to raise; the diagnostic rides along so a module that still fails after the
-    // smaller-unit retries below names the union-level cause beside its own error.
-    let mut union_replay_diag: Option<String> = None;
     if is_untrusted && audit.len() > 1 {
         crate::zygote::kernel_replay_modules_exec_pinned(
             store_root,
@@ -4072,28 +4154,16 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 }
                 replay_sorted.clear();
             }
-            // The union replay never covers a single module here (the audit and
-            // dependency sets are disjoint and sum to more than one), so a timeout or a
-            // cap hit at the union's share is not final: the audit chunks and the
-            // per-dependency fallback below retry smaller units, and either can absorb
-            // the failure. Fall through — like any other union failure — and keep ONE
-            // short knob-naming line (never the whole child payload) for the
-            // per-dependency replay errors below; the audit chunks re-run their replay
-            // capped and carry their own diagnostics.
+            // The union replay runs the §7.6 retry ladder itself (whole slice alone, halves,
+            // singletons), so an error here is terminal: a rejection, a timeout, an
+            // unexplained kill, or a singleton infeasible at this capacity. Falling through to
+            // the per-dependency singles below would replay the members apart and bypass that
+            // verdict (Director review of `77bd468`), so the batch fails with it.
             Err(e) => {
-                if e.downcast_ref::<CommandTimedOut>().is_some()
-                    || crate::zygote::ReplayWorkerBudget::error_names_memory_cap(&e)
-                {
-                    let full = format!("{e:#}");
-                    let line = full
-                        .lines()
-                        .find(|l| l.contains("exceeded its") || l.contains("per-worker"))
-                        .or_else(|| full.lines().next())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
-                    union_replay_diag = Some(line);
-                }
+                return Err(e.context(format!(
+                    "union kernel replay of {} module(s) failed; not retried in smaller units",
+                    union_replay.len()
+                )));
             }
         }
     } else if !is_untrusted && need_replay_dep.is_empty() && !replay_sorted.is_empty() {
@@ -4399,7 +4469,6 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 );
             }
             Err(e) => {
-                let e = attach_union_replay_diag(e, union_replay_diag.as_deref());
                 per_mod.insert(m.clone(), (Err(e), None));
             }
         }

@@ -36,33 +36,49 @@ impl ChildEnd {
 /// stays unexplained and terminal.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum OomEvidence {
-    /// The attempt-private `oom_kill` counter rose between spawn and reap.
-    Attributable,
+    /// The attempt-private `oom_kill` counter rose between spawn and reap. Only
+    /// [`OomEvidence::for_attempt`] builds it: [`AttemptPrivate`] has no constructor elsewhere.
+    Attributable(AttemptPrivate),
     /// The counter was read at both ends and did not rise.
     NotSeen,
     /// No `memory.events` at one end or both: missing evidence explains nothing.
     Unknown,
 }
 
-impl OomEvidence {
-    /// Evidence for one attempt from its **private** `oom_kill` counter, read at spawn and at reap.
-    /// `None`: there is no private counter (shared levels never qualify), so the evidence is
-    /// `Unknown`.
-    pub(crate) fn for_attempt(private_counter: Option<(u64, u64)>) -> Self {
-        match private_counter {
-            Some((at_spawn, at_reap)) => Self::from_private_counters(Some(at_spawn), Some(at_reap)),
-            None => OomEvidence::Unknown,
-        }
-    }
+/// Witness inside [`OomEvidence::Attributable`]: its private field means no code outside this
+/// module can build an `Attributable` value directly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AttemptPrivate(());
 
-    /// From an attempt-private `oom_kill` counter read at spawn and at reap. Private: only
-    /// [`Self::for_attempt`] reaches it, so summed or shared-level counters (pressure, such as
-    /// `stall::Pressure::oom_kill_pressure`) can never be turned into `Attributable`.
-    fn from_private_counters(at_spawn: Option<u64>, at_reap: Option<u64>) -> Self {
-        match (at_spawn, at_reap) {
-            (Some(a), Some(b)) if b > a => OomEvidence::Attributable,
-            (Some(_), Some(_)) => OomEvidence::NotSeen,
-            _ => OomEvidence::Unknown,
+/// Provenance of an `oom_kill` counter pair: read at spawn and at reap from the attempt's **own**
+/// cgroup. There is no production constructor, because replay never runs an attempt in a private
+/// cgroup. A shared or summed counter (`stall::Pressure::oom_kill_pressure`, a parent slice, the
+/// job scope) therefore cannot be passed as one (Director review of `4ec8a96`). A future executor
+/// that creates per-attempt cgroups adds the one constructor that reads them, inside this boundary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AttemptPrivateOomCounter {
+    at_spawn: u64,
+    at_reap: u64,
+}
+
+impl AttemptPrivateOomCounter {
+    /// Test and model fixtures only: the counters of a simulated attempt-private cgroup.
+    #[cfg(test)]
+    pub(crate) fn for_test(at_spawn: u64, at_reap: u64) -> Self {
+        Self { at_spawn, at_reap }
+    }
+}
+
+impl OomEvidence {
+    /// Evidence for one attempt from its **private** `oom_kill` counter. `None` (production: no
+    /// private counter exists, and shared levels never qualify) is `Unknown`.
+    pub(crate) fn for_attempt(private_counter: Option<AttemptPrivateOomCounter>) -> Self {
+        match private_counter {
+            Some(AttemptPrivateOomCounter { at_spawn, at_reap }) if at_reap > at_spawn => {
+                OomEvidence::Attributable(AttemptPrivate(()))
+            }
+            Some(_) => OomEvidence::NotSeen,
+            None => OomEvidence::Unknown,
         }
     }
 }
@@ -104,7 +120,7 @@ pub(crate) const ALLOCATION_MARKERS: &[&str] =
 /// | non-zero exit with only an allocation marker | `Resource` (the child's own evidence) |
 /// | any other non-zero exit | `Correctness` |
 /// | `SIGKILL` delivered by the owning wait loop (`owned_cancel_delivered`) | `Resource` |
-/// | `SIGKILL` with [`OomEvidence::Attributable`] | `Resource` |
+/// | `SIGKILL` with [`OomEvidence::Attributable`] (attempt-private provenance) | `Resource` |
 /// | any other `SIGKILL` (including missing `memory.events`) | `Unexplained` |
 /// | other signals | `Unexplained` |
 pub(crate) fn classify(
@@ -127,7 +143,7 @@ pub(crate) fn classify(
         ChildEnd::Exited(0) => Some(FailureClass::Correctness),
         ChildEnd::Exited(_) if has(ALLOCATION_MARKERS) => Some(FailureClass::Resource),
         ChildEnd::Exited(_) => Some(FailureClass::Correctness),
-        ChildEnd::Signaled(9) if owned_cancel_delivered || oom == OomEvidence::Attributable => Some(FailureClass::Resource),
+        ChildEnd::Signaled(9) if owned_cancel_delivered || matches!(oom, OomEvidence::Attributable(_)) => Some(FailureClass::Resource),
         ChildEnd::Signaled(_) => Some(FailureClass::Unexplained),
     }
 }
@@ -254,6 +270,8 @@ mod tests {
     use ChildEnd::*;
     use FailureClass::*;
     use OomEvidence::*;
+    /// `Attributable` as only this module can build it (the witness field is private).
+    const ATTR: OomEvidence = OomEvidence::Attributable(AttemptPrivate(()));
 
     /// The race table. `requested` is listed to show that it never matters: the classifier does
     /// not even take it. Delivery counts only together with an observed `SIGKILL`.
@@ -268,22 +286,22 @@ mod tests {
             (true, true, Exited(1), NotSeen, true, "(kernel) declaration type mismatch", Some(Correctness), "rejection raced a delivered cancel"),
             (true, false, Exited(1), NotSeen, true, "[TurboLean.ReplayValidator] refers outside", Some(Correctness), "rejection, failed delivery"),
             (false, false, Exited(1), NotSeen, true, "(kernel) bad\nstd::bad_alloc", Some(Correctness), "mixed rejection + allocation marker"),
-            (true, true, Exited(1), Attributable, true, "uncaught exception: std::bad_alloc", Some(Correctness), "mixed, even with OOM evidence and delivery"),
+            (true, true, Exited(1), ATTR, true, "uncaught exception: std::bad_alloc", Some(Correctness), "mixed, even with OOM evidence and delivery"),
             (false, false, Exited(134), NotSeen, true, "terminate called after throwing an instance of 'std::bad_alloc'", Some(Resource), "allocation marker only"),
             (false, false, Exited(1), NotSeen, true, "something else", Some(Correctness), "unmarked non-zero exit"),
             (true, true, Signaled(9), NotSeen, true, "", Some(Resource), "confirmed owned cancellation + SIGKILL"),
             (true, false, Signaled(9), NotSeen, true, "", Some(Unexplained), "requested, delivery failed, someone else's SIGKILL"),
             (true, false, Signaled(9), Unknown, true, "", Some(Unexplained), "requested, not delivered, no events"),
-            (false, false, Signaled(9), Attributable, true, "", Some(Resource), "attributable OOM kill"),
+            (false, false, Signaled(9), ATTR, true, "", Some(Resource), "attributable OOM kill"),
             (false, false, Signaled(9), Unknown, true, "", Some(Unexplained), "SIGKILL, memory.events missing"),
             (false, false, Signaled(9), NotSeen, true, "", Some(Unexplained), "SIGKILL, no OOM kill counted"),
-            (true, true, Signaled(11), Attributable, true, "", Some(Unexplained), "SIGSEGV is never memory"),
-            (true, true, TimedOut, Attributable, true, "", Some(Timeout), "timeout wins over request and evidence"),
+            (true, true, Signaled(11), ATTR, true, "", Some(Unexplained), "SIGSEGV is never memory"),
+            (true, true, TimedOut, ATTR, true, "", Some(Timeout), "timeout wins over request and evidence"),
             (false, false, TimedOut, Unknown, true, "std::bad_alloc", Some(Timeout), "timeout with an allocation marker"),
             // Explicit rejections stand before cancellation, OOM evidence and timeouts (Director probe).
             (true, true, Signaled(9), NotSeen, false, "kernel exception: declaration type mismatch", Some(Correctness), "rejection diagnostic + delivered SIGKILL"),
             (true, true, Signaled(9), NotSeen, true, "(kernel) declaration type mismatch", Some(Correctness), "rejection marker + delivered SIGKILL"),
-            (false, false, Signaled(9), Attributable, true, "[TurboLean.ReplayValidator] refers outside", Some(Correctness), "rejection + attributable OOM"),
+            (false, false, Signaled(9), ATTR, true, "[TurboLean.ReplayValidator] refers outside", Some(Correctness), "rejection + attributable OOM"),
             (true, true, TimedOut, Unknown, true, "(kernel) bad", Some(Correctness), "rejection + timeout"),
             (true, true, Signaled(9), NotSeen, false, "", Some(Correctness), "failing diagnostics + delivered SIGKILL"),
         ];
@@ -312,18 +330,29 @@ mod tests {
         assert_eq!(evidence, Unknown);
         assert_eq!(classify(Signaled(9), false, evidence, true, ""), Some(Unexplained));
         // Only an attempt-private counter attributes.
-        assert_eq!(OomEvidence::for_attempt(Some((0, 1))), Attributable);
-        assert_eq!(OomEvidence::for_attempt(Some((2, 2))), NotSeen);
+        assert_eq!(OomEvidence::for_attempt(Some(AttemptPrivateOomCounter::for_test(0, 1))), ATTR);
+        assert_eq!(OomEvidence::for_attempt(Some(AttemptPrivateOomCounter::for_test(2, 2))), NotSeen);
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Provenance (Director review of `4ec8a96`): `Attributable` is reachable only through an
+    /// attempt-private counter pair, which has no production constructor (`for_test` is
+    /// `cfg(test)`), and `OomEvidence::Attributable` cannot be built outside this module (private
+    /// witness). A rise attributes; equal or falling counters are `NotSeen`; no private counter is
+    /// `Unknown`, so a foreign `SIGKILL` stays `Unexplained` in production.
     #[test]
-    fn oom_evidence_needs_both_counters_and_a_rise() {
-        assert_eq!(OomEvidence::from_private_counters(Some(3), Some(4)), Attributable);
-        assert_eq!(OomEvidence::from_private_counters(Some(3), Some(3)), NotSeen);
-        assert_eq!(OomEvidence::from_private_counters(None, Some(4)), Unknown);
-        assert_eq!(OomEvidence::from_private_counters(Some(3), None), Unknown);
-        assert_eq!(OomEvidence::from_private_counters(None, None), Unknown);
+    fn oom_evidence_needs_an_attempt_private_counter_and_a_rise() {
+        let private = |a, b| OomEvidence::for_attempt(Some(AttemptPrivateOomCounter::for_test(a, b)));
+        assert_eq!(private(3, 4), ATTR);
+        assert_eq!(private(3, 3), NotSeen);
+        assert_eq!(private(4, 3), NotSeen);
+        assert_eq!(OomEvidence::for_attempt(None), Unknown);
+        assert_eq!(classify(ChildEnd::Signaled(9), false, OomEvidence::for_attempt(None), true, ""), Some(Unexplained));
+        // The provenance types are constructed only in this file, in production code.
+        let src = include_str!("recovery.rs");
+        let production = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(production.matches("Attributable(AttemptPrivate(()))").count(), 1, "one Attributable constructor");
+        assert!(production.contains("#[cfg(test)]\n    pub(crate) fn for_test("), "the counter constructor is test-only");
     }
 
     #[cfg(unix)]

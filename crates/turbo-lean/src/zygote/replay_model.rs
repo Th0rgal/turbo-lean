@@ -458,7 +458,7 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
             // kill is attributable only with attempt-private cgroups; shared-level `memory.events`
             // is pressure, not victim attribution (production: none, so unknown).
             let oom = match (c.oom, cfg.per_attempt_cgroups) {
-                (true, true) => OomEvidence::Attributable,
+                (true, true) => OomEvidence::for_attempt(Some(super::recovery::AttemptPrivateOomCounter::for_test(0, 1))),
                 (false, true) => OomEvidence::NotSeen,
                 (_, false) => OomEvidence::Unknown,
             };
@@ -948,8 +948,9 @@ mod tests {
         assert_eq!(classify(Exited(1), false, NotSeen, true, "(kernel) mismatch\nstd::bad_alloc"), Some(Correctness), "mixed: never retried");
         assert_eq!(classify(Signaled(9), false, Unknown, true, ""), Some(Unexplained), "missing events explain nothing");
         assert_eq!(classify(Signaled(9), true, Unknown, true, ""), Some(Resource), "confirmed owned cancellation");
-        assert_eq!(classify(Signaled(9), false, Attributable, true, ""), Some(Resource), "attributable OOM kill");
-        assert_eq!(classify(TimedOut, true, Attributable, true, ""), Some(Timeout));
+        let attributable = OomEvidence::for_attempt(Some(super::super::recovery::AttemptPrivateOomCounter::for_test(0, 1)));
+        assert_eq!(classify(Signaled(9), false, attributable, true, ""), Some(Resource), "attributable OOM kill");
+        assert_eq!(classify(TimedOut, true, attributable, true, ""), Some(Timeout));
     }
 
     /// In the simulator, a kernel OOM kill is attributable only with attempt-private cgroups

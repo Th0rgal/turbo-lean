@@ -15898,6 +15898,169 @@ root = "Main"
     /// remain the backstop until the ledger takes an injected handle.
     #[test]
     #[cfg(unix)]
+    fn director_terminal_chunk_must_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = make_temp_test_dir("sched_cap_ledger");
+        let bin_dir = tmp_dir.join("tc/bin");
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
+        fs::create_dir_all(tmp_dir.join("tc/lib/lean")).unwrap();
+        for name in ["lean", "lake", "leanc", "leantar"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lean_bin = bin_dir.join("lean");
+        let root_pkg = PackageConfig { recipes_deferred: None,
+            name: "stub_pkg".to_string(),
+            base_name: String::new(),
+            pkg_root: tmp_dir.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        let cfg = ProjectConfig {
+            toolchain: "stub-toolchain".to_string(),
+            lean_bin: lean_bin.clone(),
+            lean_githash: "stubgithash".to_string(),
+            toolchain_lib_lean: tmp_dir.join("tc/lib/lean"),
+            toolchain_lib: tmp_dir.join("tc/lib"),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        let canon_lean = lean_bin.canonicalize().unwrap();
+        let bin_name = crate::zygote::compute_zygote_bin_name(
+            &canon_lean,
+            Some(cfg.toolchain.as_str()),
+            crate::zygote::ZYGOTE_EMBEDDED_MODULES,
+        );
+        let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
+        let singles_seen = tmp_dir.join("singles.txt");
+
+        let chunk: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let run = |mods: &[String]| -> Result<()> {
+            super::host_effects::run_audit_chunk_subprocess(
+                &store_root,
+                &cfg,
+                mods,
+                "",
+                &[],
+                false,
+                false,
+                None,
+                Some(512),
+            )
+        };
+        let drive = |per_mod: &mut super::host_effects::AuditBatchWorkerOutcome| {
+            let chunk_err = match run(&chunk) {
+                Err(e) => e,
+                Ok(()) => {
+                    for m in &chunk { per_mod.insert(m.clone(), (Ok(()), None)); }
+                    return;
+                }
+            };
+            let mut run_half = |half: &[String]| run(half);
+            let mut record_pass =
+                |pm: &mut super::host_effects::AuditBatchWorkerOutcome, m: &String| {
+                    pm.insert(m.clone(), (Ok(()), None));
+                };
+            let mut retry_singles =
+                |pm: &mut super::host_effects::AuditBatchWorkerOutcome, mods: &[String]| -> bool {
+                    let mut all_ok = true;
+                    for m in mods {
+                        match run(std::slice::from_ref(m)) {
+                            Ok(()) => {
+                                pm.insert(m.clone(), (Ok(()), None));
+                            }
+                            Err(e) => {
+                                all_ok = false;
+                                pm.insert(m.clone(), (Err(e), None));
+                            }
+                        }
+                    }
+                    all_ok
+                };
+            super::host_effects::recover_failed_chunk(
+                per_mod,
+                &chunk,
+                chunk_err,
+                &mut run_half,
+                &mut record_pass,
+                &mut retry_singles,
+            );
+        };
+
+        let mut accepted = Vec::new();
+        for (case, fail) in [
+            ("structured", r#"echo '{"ok":false,"audited":[],"violations":["reject"]}'; exit 1"#),
+            ("kernel", "echo 'kernel exception: declaration type mismatch' >&2; exit 1"),
+            ("foreign", "kill -9 $$"),
+        ] {
+            let stub = format!(r#"#!/bin/sh
+seen=0
+mods=0
+for a in "$@"; do
+  if [ "$a" = "--audit-modules" ]; then seen=1; continue; fi
+  [ "$seen" = 1 ] || continue
+  case "$a" in --*) ;; *) mods=$((mods+1)); last="$a" ;; esac
+done
+if [ "$mods" = 1 ]; then
+  echo "$last" >> "{log}"
+  printf '{{"ok":true,"audited":["%s"],"violations":[]}}\n' "$last"
+  exit 0
+fi
+{fail}
+"#,log=singles_seen.display());
+            crate::zygote::install_test_worker(&stub_path, &stub);
+            crate::shm_cache::reset_recorded_child_exit_status();
+            let _=fs::remove_file(&singles_seen);
+            let mut pm = HashMap::new();
+            run(&chunk[..1]).expect("single control passes");
+            fs::remove_file(&singles_seen).unwrap();
+            drive(&mut pm);
+            let singles=fs::read_to_string(&singles_seen).unwrap_or_default();
+            let ok=pm.values().filter(|v|v.0.is_ok()).count();
+            eprintln!("{case} singles={singles:?} accepted={ok} ledger={:?}",crate::shm_cache::take_recorded_child_exit_status());
+            if !singles.is_empty() || ok>0 {accepted.push(case);}
+        }
+        assert!(accepted.is_empty(),"terminal chunk retried {accepted:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn recover_failed_chunk_withdraws_recovered_child_crashes_from_ledger() {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::ExitStatusExt;
@@ -16039,61 +16202,67 @@ root = "Main"
              and both halves' capped exits must all be withdrawn"
         );
 
-        // Scenario 2: the chunk child AND the nested half child die with a plain
-        // SIGKILL (no allocation signature, so no definite-cap marker), the
-        // bisection's first single fails transiently with exit 1, and the scheduler's
-        // per-module retry then proves every module. Every crash the ladder left
-        // unforgiven rides the chunk's error — the chunk's SIGKILL, the nested half's
-        // SIGKILL and the transient single's exit 1 — so the full recovery withdraws
-        // them all and a later unrelated failure's receipt can never read a recovered
-        // SIGKILL as its own. The transient-single counter compares numerically
-        // (`-eq`): BSD `wc -l` left-pads its count, so a string compare would never
-        // match on macOS and the transient failure would never fire.
-        let transient = format!(
-            "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo s >> '{singles}'\n  n=$(wc -l < '{singles}')\n  if [ \"$n\" -eq 1 ]; then\n    echo \"scheduler stub: transient single crash\" >&2\n    exit 1\n  fi\n  printf '{{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}}\\n' \"$last\"\n  exit 0\nfi\nif [ \"$mods\" = 2 ]; then\n  echo \"scheduler stub: half crash\" >&2\n  kill -KILL $$\n  exit 1\nfi\necho \"scheduler stub: chunk crash\" >&2\nkill -KILL $$\nexit 1\n",
+        // Scenario 2 (EXP-C05, Director review of `77bd468`): every multi-module run dies by
+        // a SIGKILL with no evidence (no owned cancellation, no attempt-private OOM counter, no
+        // allocation report). That is unexplained, hence terminal: no half and no single runs,
+        // every module of the chunk fails, and the SIGKILL stays in the ledger.
+        let unexplained = format!(
+            "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo s >> '{singles}'\n  printf '{{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}}\\n' \"$last\"\n  exit 0\nfi\necho \"scheduler stub: chunk crash\" >&2\nkill -KILL $$\nexit 1\n",
             singles = singles_seen.display(),
         );
-        crate::zygote::install_test_worker(&stub_path, &transient);
+        crate::zygote::install_test_worker(&stub_path, &unexplained);
         crate::shm_cache::reset_recorded_child_exit_status();
+        let _ = fs::remove_file(&singles_seen);
         let mut per_mod2: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod2);
         assert_eq!(per_mod2.len(), 4);
-        assert!(
-            chunk.iter().all(|m| per_mod2.get(m).unwrap().0.is_ok()),
-            "every module must recover through the per-module retry"
-        );
-        assert!(
-            crate::shm_cache::take_recorded_child_exit_status().is_none(),
-            "a fully recovered chunk leaves no outstanding child crash: the chunk's \
-             SIGKILL, the nested half's SIGKILL and the transient single's exit 1 \
-             must all be withdrawn"
+        assert!(chunk.iter().all(|m| per_mod2.get(m).unwrap().0.is_err()), "an unexplained chunk kill fails every module");
+        assert!(!singles_seen.exists(), "an unexplained kill is never retried module by module");
+        assert_eq!(
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
+            Some(libc::SIGKILL),
+            "the unexplained SIGKILL stays in the ledger"
         );
 
-        // Scenario 3: the chunk and both halves die by SIGKILL and one module fails
-        // every run, singles included, so neither the bisection nor the per-module
-        // retry recovers the chunk. Nothing carried may be forgiven: the unrecovered
-        // chunk's SIGKILL stays the highest outstanding severity. (The first half's
-        // own SIGKILL is withdrawn by its own in-ladder recovery — its singles
-        // passed — which is a per-level recovery, not the scheduler's.)
-        let persistent = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  if [ \"$last\" = \"Stub.D\" ]; then\n    echo \"scheduler stub: persistent single failure\" >&2\n    exit 1\n  fi\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"scheduler stub: multi-module crash\" >&2\nkill -KILL $$\nexit 1\n";
-        crate::zygote::install_test_worker(&stub_path, persistent);
+        // Scenario 3: the chunk and its halves fail an allocation (resource: recovered at
+        // half size, then per module), and `Stub.D` then fails alone with a plain non-resource
+        // error. That single's verdict is terminal and fails the whole chunk: no module of it
+        // keeps a pass, and nothing is forgiven.
+        let rejecting = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  if [ \"$last\" = \"Stub.D\" ]; then\n    echo \"scheduler stub: persistent single failure\" >&2\n    exit 1\n  fi\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
+        crate::zygote::install_test_worker(&stub_path, rejecting);
         crate::shm_cache::reset_recorded_child_exit_status();
         let mut per_mod3: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
         drive(&mut per_mod3);
         assert_eq!(per_mod3.len(), 4);
-        assert!(per_mod3.get("Stub.D").unwrap().0.is_err());
         assert!(
-            ["Stub.A", "Stub.B", "Stub.C"]
-                .iter()
-                .all(|m| per_mod3.get(*m).unwrap().0.is_ok()),
-            "modules that pass alone must pass though the chunk did not recover"
+            chunk.iter().all(|m| per_mod3.get(m).unwrap().0.is_err()),
+            "a terminal single fails its whole chunk: no partial authority"
+        );
+        assert!(
+            format!("{:#}", per_mod3.values().find_map(|(r, _)| r.as_ref().err()).unwrap()).contains("persistent single failure"),
+            "the terminal verdict is reported"
         );
         assert_eq!(
-            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
-            Some(libc::SIGKILL),
-            "an unrecovered chunk keeps its carried crashes recorded: the chunk's \
-             SIGKILL must stay the highest outstanding severity"
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.code()),
+            Some(1),
+            "an unrecovered chunk forgives nothing"
         );
+
+        // Scenario 3b: the same, but `Stub.D` fails alone for resources too. Resource-only
+        // failures keep per-module attribution: the modules that passed alone pass, `Stub.D`
+        // fails, and the chunk's unrecovered failures stay recorded.
+        let resource_single = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  if [ \"$last\" = \"Stub.D\" ]; then\n    echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\n    exit 1\n  fi\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
+        crate::zygote::install_test_worker(&stub_path, resource_single);
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let mut per_mod3b: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        drive(&mut per_mod3b);
+        assert_eq!(per_mod3b.len(), 4);
+        assert!(per_mod3b.get("Stub.D").unwrap().0.is_err());
+        assert!(
+            ["Stub.A", "Stub.B", "Stub.C"].iter().all(|m| per_mod3b.get(*m).unwrap().0.is_ok()),
+            "modules that pass alone pass when the only failures were resource failures"
+        );
+        assert!(crate::shm_cache::take_recorded_child_exit_status().is_some(), "an unrecovered chunk forgives nothing");
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -16739,9 +16908,11 @@ globs = ["Down.+"]
         Ok(())
     }
 
-    /// Speed-2 (6): When a `WarmAdopted` on-disk candidate fails Zygote audit (even inside a
-    /// mixed batch with a valid `WarmAdopted` peer), only the rejected candidate is wiped and
-    /// recompiled from clean source before any of its dependents is accepted or compiled.
+    /// Speed-2 (6): When a `WarmAdopted` on-disk candidate fails Zygote audit inside a mixed batch
+    /// with a valid `WarmAdopted` peer, the audit chunk's verdict is terminal (EXP-C05, Director
+    /// review of `77bd468`): a policy rejection is never bisected away, and no module of a
+    /// rejected chunk keeps authority. Both candidates are wiped and recompiled from clean source,
+    /// and no dependent is accepted or compiled before the rejected candidate passed again.
     #[test]
     fn test_speed2_warm_adopted_audit_failure_falls_back_before_dependent_starts() -> Result<()> {
         let _env_guard = native_build_env_guard();
@@ -16809,13 +16980,15 @@ globs = ["Down.+"]
         )?;
         let events = trace.take_events();
         assert_eq!(
-            rep.modules_up_to_date_reused, 1,
-            "WarmFb.Good must still be WarmAdopted without recompiling"
+            rep.modules_up_to_date_reused, 0,
+            "a chunk rejected terminally keeps no warm adoption, not even its valid peer's"
         );
+        let mut compiled = rep.compiled_modules.clone();
+        compiled.sort();
         assert_eq!(
-            rep.compiled_modules,
-            vec!["WarmFb.Bad".to_string(), "WarmFb.Child".to_string()],
-            "WarmFb.Bad must fall back to source compilation and then unlock WarmFb.Child"
+            compiled,
+            ["WarmFb.Bad", "WarmFb.Child", "WarmFb.Good"],
+            "both candidates of the rejected chunk recompile from source, then WarmFb.Child"
         );
         let fb_idx = events
             .iter()

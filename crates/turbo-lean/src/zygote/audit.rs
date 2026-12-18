@@ -3396,17 +3396,18 @@ pub(super) fn replay_slice_incompatibility(out: &std::process::Output, slice: &[
     if super::recovery::REJECTION_MARKERS.iter().any(|m| stderr.contains(m)) {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let [line] = lines[..] else { return None };
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    let obj = v.as_object()?;
-    if obj.len() != 1 {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reason { first: String, second: String, constant: String }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply { slice_incompatible: Reason }
+    let stdout = std::str::from_utf8(&out.stdout).ok()?;
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Reason { first, second, constant } = serde_json::from_str::<Reply>(lines.next()?).ok()?.slice_incompatible;
+    if lines.next().is_some() {
         return None;
     }
-    let inc = obj.get("slice_incompatible")?.as_object()?;
-    let field = |k: &str| inc.get(k).and_then(|x| x.as_str()).map(str::to_owned);
-    let (first, second, constant) = (field("first")?, field("second")?, field("constant")?);
     (first != second && slice.contains(&first) && slice.contains(&second) && !constant.is_empty())
         .then_some((first, second, constant))
 }
@@ -3423,15 +3424,30 @@ pub(super) enum AuditAttempt {
     Terminal(anyhow::Error),
 }
 
+/// Whether a failed audit child (its reply did not pass) failed for resources, the only failure
+/// any audit path may retry: blank stdout (no structured verdict of any shape) and a
+/// `recovery::classify` of `Resource` on its own end and report (no owned cancellation, no
+/// attempt-private OOM evidence; rejection markers win over allocation markers). One rule for the
+/// zygote audit executor and the native scheduler's audit chunks (`module_builder::host_effects`).
+pub(crate) fn audit_child_failure_is_resource(o: &std::process::Output) -> bool {
+    o.stdout.iter().all(u8::is_ascii_whitespace)
+        && super::recovery::classify(
+            super::recovery::ChildEnd::of(&o.status),
+            false,
+            super::recovery::OomEvidence::for_attempt(None),
+            true,
+            &String::from_utf8_lossy(&o.stderr),
+        ) == Some(super::recovery::FailureClass::Resource)
+}
+
 /// Classify one audit child.
 ///
 /// - A spawn, transport or timeout error is terminal.
 /// - A reply carrying a structured JSON verdict is never a resource failure, whatever stderr
 ///   says: it passes only by `parse_audit_modules_reply`'s strict rules, otherwise it is
 ///   terminal.
-/// - Without a structured reply, the child's end decides, through `recovery::classify` (no owned
-///   cancellation, no attempt-private OOM evidence). Only `Resource` is retryable. Rejection
-///   markers win over allocation markers.
+/// - Only blank stdout permits resource recovery: the child's end is then classified by
+///   [`audit_child_failure_is_resource`]. Only `Resource` is retryable.
 ///
 /// The error text keeps the memory-cap note (attribution only; it never drives classification).
 pub(super) fn classify_audit_attempt(
@@ -3444,23 +3460,10 @@ pub(super) fn classify_audit_attempt(
         Err(e) => return AuditAttempt::Terminal(e),
     };
     let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
-    let structured = String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| l.starts_with('{') && l.ends_with('}'))
-        .is_some_and(|l| serde_json::from_str::<ZygoteAuditModulesReply>(l).is_ok());
     match parse_audit_modules_reply(&o, mod_names) {
         Ok(_) => AuditAttempt::Pass,
         Err(e) => {
-            let resource = !structured
-                && super::recovery::classify(
-                    super::recovery::ChildEnd::of(&o.status),
-                    false,
-                    super::recovery::OomEvidence::for_attempt(None),
-                    true,
-                    &stderr,
-                ) == Some(super::recovery::FailureClass::Resource);
+            let resource = audit_child_failure_is_resource(&o);
             let e = super::append_memory_kill_note(e, &o.status, &stderr, applied_rlimit_mb);
             if resource {
                 AuditAttempt::Resource(e)
@@ -6317,6 +6320,40 @@ mod memory_admission_tests {
             }
         }
         assert_eq!(stood + killed, 30);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn director_invalid_reply_with_allocation() {
+        use std::os::unix::process::ExitStatusExt;
+        let mods = ["A".to_string(), "B".to_string()];
+        let mut bad = Vec::new();
+        for line in ["garbage", r#"{"ok":false,"violations":["reject"]"#, r#"{"ok":"bad","violations":["reject"]}"#] {
+            let out = std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: line.as_bytes().to_vec(),
+                stderr: b"std::bad_alloc".to_vec(),
+            };
+            if !matches!(classify_audit_attempt(Ok(out), &mods, None), AuditAttempt::Terminal(_)) {
+                bad.push(line);
+            }
+        }
+        assert!(bad.is_empty(), "invalid replies retried: {bad:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn director_strict_incompatible() {
+        use std::os::unix::process::ExitStatusExt;
+        let mods = ["A".to_string(), "B".to_string()];
+        let mut bad = Vec::new();
+        for field in [r#""constant":"x","extra":0"#, r#""constant":"x","constant":"y""#, r#""constant":"X""#] {
+            let mut stdout = format!(r#"{{"slice_incompatible":{{"first":"A","second":"B",{field}}}}}"#).into_bytes();
+            for byte in &mut stdout { if *byte == b'X' { *byte = 255; } }
+            let out = std::process::Output { status: std::process::ExitStatus::from_raw(3 << 8), stdout, stderr: vec![] };
+            if replay_slice_incompatibility(&out, &mods).is_some() { bad.push(field); }
+        }
+        assert!(bad.is_empty(), "invalid isolation reasons accepted: {bad:?}");
     }
 
     /// The typed batch-only incompatibility is accepted only in its exact form.

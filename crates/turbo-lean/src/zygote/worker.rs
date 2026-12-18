@@ -858,6 +858,7 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn kernel_replay_modules_exec_pinned",
             "fn audit_compiled_module_batch_exec_pinned_inner",
             "fn classify_audit_attempt",
+            "fn audit_child_failure_is_resource",
             "fn replay_slice_incompatibility",
             "fn kernel_reader_command",
             "fn project_ffi_allow_args",
@@ -956,6 +957,16 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn run_command_with_timeout_pinned_fd_observed",
             // C05 selection extraction: whether a pool-gate module needs a policy audit.
             "fn imported_module_needs_policy_audit",
+            // C05 (Director review of `77bd468`): the native scheduler's audit chunks. Which
+            // failures may be bisected or retried, and which modules of a chunk pass.
+            "fn run_audit_chunk_subprocess_inner",
+            "fn parse_worker_audit_reply_with_csimp",
+            "fn terminal_audit_failure",
+            "fn is_terminal_audit_failure",
+            "fn record_terminal_chunk",
+            "fn take_terminal_single",
+            "fn recover_capped_chunk",
+            "fn recover_failed_chunk",
         ],
     ),
     (
@@ -5819,12 +5830,14 @@ mod worker_embed_tests {
         "module_builder/host_effects.rs::cancelled",
         "module_builder/freshness.rs::canonicalize_dir_cached",
         "module_builder/host_effects.rs::canonicalize_path_with_missing_tail",
+        "module_builder/host_effects.rs::carry_failed_chunk_child_status",
         "authority_pack.rs::check_bundle_bounds", "zygote/budget.rs::child_rlimit_mb",
-        "zygote/spine.rs::child_status", "zygote/closure.rs::clear",
-        "module_builder/freshness.rs::clone", "zygote/closure.rs::closure_cache_base",
-        "zygote/worker.rs::code", "zygote/spine.rs::collect", "?::command",
-        "lake_build/build.rs::commit", "zygote/worker.rs::compiler_failure",
-        "db.rs::compute_import_cone_mac", "db.rs::compute_kernel_authority_mac",
+        "zygote/spine.rs::child_status", "module_builder/host_effects.rs::chunk_child_statuses",
+        "zygote/closure.rs::clear", "module_builder/freshness.rs::clone",
+        "zygote/closure.rs::closure_cache_base", "zygote/worker.rs::code",
+        "zygote/spine.rs::collect", "?::command", "lake_build/build.rs::commit",
+        "zygote/worker.rs::compiler_failure", "db.rs::compute_import_cone_mac",
+        "db.rs::compute_kernel_authority_mac",
         "module_builder/freshness.rs::compute_module_artifact_tier_digests_with_policy",
         "pack/manifest.rs::compute_pack_attestation_digest_with_version",
         "zygote/spine.rs::confirm", "zygote/closure.rs::ctime_ns",
@@ -5834,13 +5847,13 @@ mod worker_embed_tests {
         "module_builder/dag.rs::discover_host_installed_lean_githashes", "?::drop",
         "phase_timing.rs::elapsed", "db.rs::emit_replay_skip_note",
         "zygote/worker.rs::ensure_zygote_binary_at", "?::enter",
+        "zygote/budget.rs::error_names_definite_memory_cap",
         "zygote/budget.rs::error_names_memory_cap",
         "zygote/dispatch.rs::evict_idle_singleflight_locks",
-        "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple", "?::field",
+        "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple",
         "zygote/spine.rs::finish_one", "zygote/recovery.rs::for_attempt",
         "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
-        "zygote/recovery.rs::from_private_counters", "kernel.rs::from_str", "?::get",
-        "db.rs::get_or_create_verified_replay_hmac_key_checked",
+        "kernel.rs::from_str", "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
         "zygote/budget.rs::inbound_setting", "trusted_tools.rs::invalidate_git_filter_memo",
         "?::is_empty", "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
         "db.rs::is_store_outside_disallowed_roots", "zygote/closure.rs::is_toolchain_dir_match",
@@ -5863,6 +5876,7 @@ mod worker_embed_tests {
         "module_builder/dag.rs::read_olean_header_prefix",
         "zygote/budget.rs::reader_timeout_context", "zygote/closure.rs::rebind",
         "zygote/audit.rs::record", "shm_cache.rs::record_child_exit_status",
+        "module_builder/publish.rs::record_scheduler_test_event",
         "splitter.rs::reject_checking_weakening_for_module", "zygote/audit.rs::release",
         "check/identity.rs::remove", "?::replay", "zygote/audit.rs::replay_batch_byte_budget",
         "zygote/audit.rs::replay_closure_batch_size", "zygote/budget.rs::replay_jobs_env",
@@ -5895,7 +5909,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "4eed61d5ac60511d78d72df56cc179127c6b66b43fafab29244619e3865a8390";
+        "5816ab59b5ac271a256b4be8806d8a00dcdaa28b601049234e187a5255e5d2b5";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.
