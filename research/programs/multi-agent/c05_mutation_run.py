@@ -79,6 +79,9 @@ M = [
      "serde_json::from_slice::<Reply>(lines.next()?)",
      "serde_json::from_str::<Reply>(&String::from_utf8_lossy(lines.next()?))",
      ["slice_incompatible_reply_is_exact_on_raw_bytes", "director_strict_incompatible"]),
+    ("incompatible.objects_only", "zygote/audit.rs",
+     "    serde_json::from_slice::<BTreeMap<String, BTreeMap<String, String>>>(line).ok()?;\n", "",
+     ["director_incompatible_requires_objects"]),
     ("oom.attribution_needs_rise", "zygote/recovery.rs", "if at_reap > at_spawn =>", "if at_reap >= at_spawn =>",
      ["oom_evidence"]),
 ]
@@ -120,6 +123,10 @@ for name, rel, old, new, filters in M:
 # Rebuild from the restored tree: otherwise the test binary left on disk is the last mutant's.
 rebuilt = run(["cargo", "test", "-p", "turbo-lean", "--bin", "turbo-lean", "--no-run"], cwd=REPO, timeout=900).returncode == 0
 print("test binary rebuilt from the clean tree:", rebuilt, flush=True)
+if not rebuilt:
+    # A stale (mutant) test binary must never be mistaken for the restored tree's.
+    print("ERROR: rebuild from the restored tree failed", flush=True)
+    sys.exit(2)
 st = run(["git", "status", "--porcelain"], cwd=REPO).stdout
 json.dump({"results": results, "tree_clean_after": st.strip() == ""}, open(os.environ.get("TL_MUTATION_OUT", "/tmp/c05_mutation_results.json"), "w"), indent=1)
 print("tree clean after:", st.strip() == "", flush=True)

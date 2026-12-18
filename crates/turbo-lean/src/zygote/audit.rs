@@ -3419,7 +3419,12 @@ pub(super) fn replay_slice_incompatibility(out: &std::process::Output, slice: &[
     // Parsed from the raw bytes (never a lossy repair): exactly one non-blank line, typed with
     // no unknown field at either level and no duplicate field; invalid UTF-8 fails the parse.
     let mut lines = out.stdout.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).filter(|l| !l.is_empty());
-    let Reason { first, second, constant } = serde_json::from_slice::<Reply>(lines.next()?).ok()?.slice_incompatible;
+    let line = lines.next()?;
+    // Serde accepts positional arrays for derived structs. Require objects at both levels,
+    // then decode the original bytes with the typed schema to reject duplicate fields.
+    use std::collections::BTreeMap;
+    serde_json::from_slice::<BTreeMap<String, BTreeMap<String, String>>>(line).ok()?;
+    let Reason { first, second, constant } = serde_json::from_slice::<Reply>(line).ok()?.slice_incompatible;
     if lines.next().is_some() {
         return None;
     }
@@ -6567,6 +6572,25 @@ mod memory_admission_tests {
             assert_eq!(replay_slice_incompatibility(&out(code, stdout, stderr), &slice), None, "{why}");
         }
     }
+
+    /// Director review of `d5c68c3`: serde accepts positional arrays for derived structs, so the
+    /// reply must be a JSON object at both levels (`c05-d5c6-object.patch`).
+    #[cfg(unix)]
+    #[test]
+    fn director_incompatible_requires_objects() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut accepted = Vec::new();
+        for reply in [
+            r#"[{"first":"A","second":"B","constant":"c"}]"#,
+            r#"{"slice_incompatible":["A","B","c"]}"#,
+            r#"[["A","B","c"]]"#,
+        ] {
+            let out = std::process::Output { status: std::process::ExitStatus::from_raw(3 << 8), stdout: reply.as_bytes().to_vec(), stderr: Vec::new() };
+            if replay_slice_incompatibility(&out, &["A".into(),"B".into()]).is_some() { accepted.push(reply); }
+        }
+        assert!(accepted.is_empty(), "unexpected accepted arrays: {accepted:?}");
+    }
+
 
     /// Director pre-review: the typed `slice_incompatible` reply is exact on the raw stdout bytes.
     /// Unknown fields at either level (scalar or nested), duplicate fields at either level,
