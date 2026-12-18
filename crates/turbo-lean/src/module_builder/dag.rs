@@ -3205,14 +3205,6 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
     }
     Ok(out)
 }
-/// A lakefile or manifest directory field, which must stay relative to its package: an absolute
-/// path or `..` would point builds (and their writes) outside it.
-///
-/// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
-/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.36.0
-/// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
-/// artifacts under the expanding package. A dependency checked out below the package directory
-/// (`.lake/packages/<dep>`) needs no `..` and passes this check.
 /// `lake_rel_path`'s containment refusal (a `\`, a `..`, an absolute or prefixed path): the one
 /// error class `target_src_dir` may record as `src_dir_refused` instead of propagating. A typed
 /// error keeps that discrimination off the message text.
@@ -3227,12 +3219,31 @@ impl std::fmt::Display for LakePathRefusal {
     }
 }
 impl std::error::Error for LakePathRefusal {}
+/// Whether `raw` escapes its package directory: a `\`, a `..`, an absolute or prefixed path.
+/// The one containment predicate, side-effect-free, shared by [`lake_rel_path`] (whose refusal
+/// arm runs the static-gate call and returns the typed error) and [`set_checked_lib_name`]
+/// (which tolerates such a `libName`: Lake accepts it, and `lib_name = None` already fails the
+/// link side closed). Sharing the predicate instead of probing `lake_rel_path` keeps a
+/// tolerated value from registering as a gate refusal, and keeps the two readings of
+/// containment from drifting apart.
+pub(super) fn lake_rel_path_refused(raw: &str) -> bool {
+    raw.contains('\\')
+        || Path::new(raw).components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))
+}
+/// A lakefile or manifest directory field, which must stay relative to its package: an absolute
+/// path or `..` would point builds (and their writes) outside it.
+///
+/// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
+/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.36.0
+/// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
+/// artifacts under the expanding package. A dependency checked out below the package directory
+/// (`.lake/packages/<dep>`) needs no `..` and passes this check.
 pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
-    let p = PathBuf::from(raw);
-    if raw.contains('\\') || p.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+    if lake_rel_path_refused(raw) {
         let _ = c_abi::verify_static_lake_config(true, true, false, false);
         return Err(anyhow::Error::new(LakePathRefusal { field: field.to_string(), raw: raw.to_string() }));
     }
+    let p = PathBuf::from(raw);
     // Empty and dot buildDir both mean the package root. Git needs a nonempty pathspec.
     if field == "buildDir" && (raw.is_empty() || p == Path::new(".")) {
         return Ok(PathBuf::from("."));
@@ -3269,12 +3280,11 @@ pub(super) fn target_src_dir(r: Result<PathBuf>, slot: &mut Option<String>, is_r
 /// library's modules still resolve. The pre-existing single-stem gate (upstream #869's) keeps
 /// its hard error for the ROOT package through `unsupported_lake_field`, which records it on a
 /// dependency instead: one dependency's `libName` must not fail the whole workspace resolve.
-/// Both checks are side-effect-free. Probing `lake_rel_path` would run the static-gate call on
-/// its refusal arm, so a value this setter tolerates would register as a gate refusal.
+/// Both checks are side-effect-free: the containment reading is [`lake_rel_path_refused`], the
+/// same predicate `lake_rel_path` gates on, taken without the static-gate call its refusal arm
+/// runs, so a value this setter tolerates never registers as a gate refusal.
 pub(super) fn set_checked_lib_name(lib: &mut LeanLibConfig, raw: &str, expr: &str, is_root_pkg: bool, loc: &dyn Fn() -> String) -> Result<()> {
-    let rel_refused = raw.contains('\\')
-        || Path::new(raw).components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir));
-    if raw.is_empty() || rel_refused {
+    if raw.is_empty() || lake_rel_path_refused(raw) {
         lib.link_unsupported.get_or_insert_with(|| format!("Custom `libName` (`{expr}`) for native precompilation in {}", loc()));
         lib.lib_name = None;
         return Ok(());
