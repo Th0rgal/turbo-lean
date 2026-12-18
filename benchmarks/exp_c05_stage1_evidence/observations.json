@@ -1,0 +1,143 @@
+[
+  {
+    "sequence": 17,
+    "timestamp": "2026-12-18T10:40:44Z",
+    "lines": [
+      "  memory.max=53934419968 ",
+      "  memory.high=48540975104 ",
+      "  memory.max=53934419968 ",
+      "  memory.high=48540975104 ",
+      "  memory.max=max ",
+      "  memory.high=max ",
+      "  memory.max=max ",
+      "  memory.high=max ",
+      "  memory.max=max ",
+      "  memory.high=max "
+    ]
+  },
+  {
+    "sequence": 31,
+    "timestamp": "2026-12-18T10:40:50Z",
+    "lines": [
+      "R = \"$W/results.json\"",
+      "export TL_DAEMON_LOG=$W/logs/daemon_stderr_$tag.log LD_PRELOAD=$W/tlbin/libdlog.so",
+      "rc=$?"
+    ]
+  },
+  {
+    "sequence": 115,
+    "timestamp": "2026-12-18T10:42:27Z",
+    "lines": []
+  },
+  {
+    "sequence": 222,
+    "timestamp": "2026-12-18T10:44:45Z",
+    "lines": [
+      "-rwxr-xr-x  1 vmuser vmuser 15896 Dec 18 10:44 libdlog.so",
+      "yes"
+    ]
+  },
+  {
+    "sequence": 234,
+    "timestamp": "2026-12-18T10:44:55Z",
+    "lines": [
+      "EXIT 0",
+      "d37cec850a4f541f718c7cf254fe7e14b409349311df0963665204ef5350c3a5  $W/tl/target/release/turbo-lean"
+    ]
+  },
+  {
+    "sequence": 254,
+    "timestamp": "2026-12-18T10:45:38Z",
+    "lines": []
+  },
+  {
+    "sequence": 299,
+    "timestamp": "2026-12-18T10:49:40Z",
+    "lines": [
+      "Fetching grh build cache 6825a87285a4e3f7504c68d78a5963a2c93ed67c for current build inputs: 819 modules...",
+      "CACHE_GET_EXIT 0 wall 239",
+      "test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 1224 filtered out; finished in 69.82s",
+      "UNIT_EXIT 0 wall 145",
+      "test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.77s",
+      "P5_EXIT 0 wall 83"
+    ]
+  },
+  {
+    "sequence": 337,
+    "timestamp": "2026-12-18T10:50:12Z",
+    "lines": [
+      "rc=0"
+    ]
+  },
+  {
+    "sequence": 364,
+    "timestamp": "2026-12-18T10:51:35Z",
+    "lines": [
+      "LAKE_BUILD_EXIT 0 wall 5",
+      "Build completed successfully (31853 jobs)."
+    ]
+  },
+  {
+    "sequence": 383,
+    "timestamp": "2026-12-18T10:54:00Z",
+    "lines": [
+      "All targets up-to-date (31853 jobs).",
+      "rc=0"
+    ]
+  },
+  {
+    "sequence": 412,
+    "timestamp": "2026-12-18T10:55:56Z",
+    "lines": [
+      "[turbo-lean] pool gate `f20768f233d37bb342613dbe416e24ad4b11b015ed52535b4657ed4a56eda5d5`: source/package hygiene over 15930 module(s) 12.1s",
+      "[turbo-lean] pool gate `f20768f233d37bb342613dbe416e24ad4b11b015ed52535b4657ed4a56eda5d5`: source/package hygiene over 15930 module(s) 12.1s"
+    ]
+  },
+  {
+    "sequence": 428,
+    "timestamp": "2026-12-18T10:56:21Z",
+    "lines": [
+      "[turbo-lean] pool gate `f20768f233d37bb342613dbe416e24ad4b11b015ed52535b4657ed4a56eda5d5`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority) + 0 replay row(s) of policy-audited modules; replaying 15930, auditing 819",
+      "[turbo-lean] kernel replay plan: 498 slice(s) of 15930 module(s), budget 34719 MiB (children admitted within 17359 MiB), heaviest estimates [4799, 4145, 4049] MiB"
+    ]
+  },
+  {
+    "sequence": 486,
+    "timestamp": "2026-12-18T11:00:15Z",
+    "lines": [
+      "[{\"min\": 5.0, \"kernel_replayed_oleans_auth\": 1338, \"kernel_audited_oleans_auth\": 0, \"kernel_replayed_oleans\": 0, \"verified_import_cones\": 0}] {\"hwm\": 8039403520, \"hwm_gib\": 7.49, \"pid\": 174386, \"argv\": \"$W/home/fastcheck_bins/turbo_zygote_e0f3c798c53ffba7 --kernel-replay-closure TauCeti.LinearAlgebra.SesquilinearForm.Dual.Submodule TauCeti.LinearAlgebra.Matrix.UnitaryGroup.Map TauCeti.RingTheory.DedekindDomain.F",
+      "[turbo-lean] pool gate `f20768f233d37bb342613dbe416e24ad4b11b015ed52535b4657ed4a56eda5d5`: source/package hygiene over 15930 module(s) 12.1s",
+      "[turbo-lean] pool gate `f20768f233d37bb342613dbe416e24ad4b11b015ed52535b4657ed4a56eda5d5`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority) + 0 replay row(s) of policy-audited modules; replaying 15930, auditing 819",
+      "[turbo-lean] kernel replay plan: 498 slice(s) of 15930 module(s), budget 34719 MiB (children admitted within 17359 MiB), heaviest estimates [4799, 4145, 4049] MiB"
+    ]
+  },
+  {
+    "sequence": 542,
+    "timestamp": "2026-12-18T11:10:51Z",
+    "lines": [
+      "[{\"min\": 16.0, \"kernel_replayed_oleans_auth\": 15866, \"kernel_audited_oleans_auth\": 0, \"kernel_replayed_oleans\": 0, \"verified_import_cones\": 0}] {\"hwm\": 33615880192, \"hwm_gib\": 31.31, \"pid\": 177111, \"argv\": \"$W/home/fastcheck_bins/turbo_zygote_e0f3c798c53ffba7 --kernel-replay-closure Mathlib.MeasureTheory.Measure.TotalVariation.Defs Mathlib.Probability.Kernel.WithDensity Mathlib.Probability.Kernel.RadonNikodym Math",
+      "[turbo-lean] pool gate `f20768f233d37bb342613dbe416e24ad4b11b015ed52535b4657ed4a56eda5d5`: 15930 module(s), 819 policy-audited; reused 0 (memo) + 0 (store authority) + 0 replay row(s) of policy-audited modules; replaying 15930, auditing 819",
+      "[turbo-lean] kernel replay plan: 498 slice(s) of 15930 module(s), budget 34719 MiB (children admitted within 17359 MiB), heaviest estimates [4799, 4145, 4049] MiB"
+    ]
+  },
+  {
+    "sequence": 559,
+    "timestamp": "2026-12-18T11:12:33Z",
+    "lines": [
+      "11:12:13 cur=46060MiB high 0 max 0 oom_kill 0 ",
+      "   177111 rss=34076MiB hwm=34081MiB Mathlib.MeasureTheory.Measure.TotalV",
+      "[turbo-lean] kernel replay plan: 498 slice(s) of 15930 module(s), budget 34719 MiB (children admitted within 17359 MiB), heaviest estimates [4799, 4145, 4049] MiB"
+    ]
+  },
+  {
+    "sequence": 620,
+    "timestamp": "2026-12-18T11:20:29Z",
+    "lines": [
+      "1797592586 15866 0 44.48 52.17",
+      "1797592647 15866 0 44.48 53.85",
+      "1797592708 15866 0 44.48 55.12",
+      "1797592768 15866 0 44.48 56.03",
+      "{\"t\": 1797592828.3, \"kernel_replayed_oleans_auth\": 15866, \"kernel_audited_oleans_auth\": 0, \"kernel_replayed_oleans\": 0, \"verified_import_cones\": 0}"
+    ]
+  }
+]

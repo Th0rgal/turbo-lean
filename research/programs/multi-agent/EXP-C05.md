@@ -174,6 +174,14 @@ Moved logic that no item can name, such as a closure, is bound by bumping `AUTHO
 
 ## 5. Stage 1 results (frozen `7fc24dd`, lean.ci `xlarge`, `$0.54`)
 
+**Settlement.**
+- The provider state is `reaped`; the VM is destroyed and the ledger closed at `$0.54`. There will be no paid retry before review.
+- Settled Phase 2 figures: through 11:20:28Z, **15,866/15,930 replay rows and 0 audit rows**. The 819 is the gate's selection only.
+- Sanitized partial evidence: `benchmarks/exp_c05_stage1_evidence/` (see `PROVENANCE.md` there). It holds the Director's reconstruction from persisted events: `partial.json` (from the phase0/phase1/stall `rj.py` inputs), `observations.json` (including the seq 299 72/72 and 15/15), `dlog.c` and `compile.txt` (seq 221), and `gtime.py` (seq 336).
+- The Director's original hashes are recorded alongside the sanitized ones. `dlog.c` and `gtime.py` match an independent recovery byte for byte.
+- The original `results.json`, `libdlog.so` and `logs.tar.gz` are unverified.
+- Results path: the seq 30 harness rewrite and the seq 31 `R = "$W/results.json"` show that every result write went to progc5.
+
 **Custody.** Provider harvest failed for every path (`harvest_provider_output_missing`), and lean.ci reaped the VM at about 11:25Z, 3 h 14 min before its TTL. Every number below comes from the worker's persisted mission events. `benchmarks/exp_c05_stage1_receipt.json` is the compact reconstruction (sha256 `38e288ca…b012`) and lists the event sequence numbers.
 
 | Phase | Result |

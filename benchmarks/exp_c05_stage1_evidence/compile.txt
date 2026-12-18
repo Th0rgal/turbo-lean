@@ -1,0 +1,2 @@
+W=$W
+gcc -O2 -shared -fPIC -o $W/tlbin/libdlog.so $W/src_shim/dlog.c

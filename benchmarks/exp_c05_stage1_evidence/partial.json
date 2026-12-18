@@ -1,0 +1,116 @@
+{
+  "status": "partial reconstruction from persisted events, not original results.json",
+  "worker": "5cbce1b4-990c-4133-92fc-32b5f00f6174",
+  "vm": "784437f5-f627-4a2d-8680-5ea669bb59c1",
+  "frozen_commit": "7fc24dd8d72fed3a8161cb0c26ae3c0a226c1922",
+  "provider_state": "reaped",
+  "ledger_closed": true,
+  "spent_cents": 54,
+  "writer_path": "$W/results.json",
+  "reported_fields": {
+    "phase0.capacity": {
+      "nproc": 16,
+      "MemTotal_kB": 65837916,
+      "swap_kB": 0,
+      "job_scope": {
+        "memory.max": 53934419968,
+        "memory.high": 48540975104,
+        "memory.swap.max": 0,
+        "pids.max": 77137
+      },
+      "parent_slice": {
+        "memory.max": 53934419968,
+        "memory.high": 48540975104
+      },
+      "ancestors_above": "max",
+      "effective_memory_max_GiB": 50.23,
+      "effective_memory_high_GiB": 45.21,
+      "below_40GiB": false,
+      "disk_free_GiB": 131
+    },
+    "phase1": {
+      "unit": {
+        "cmd": "cargo test --release -p turbo-lean --bin turbo-lean -- replay_validator verifier digest_index pool_gate authority cow_attach_scope memory_admission --test-threads=6",
+        "passed": 72,
+        "failed": 0,
+        "filtered_out": 1224,
+        "exit": 0,
+        "wall_s": 145
+      },
+      "p5_cow_zygote_pool": {
+        "passed": 15,
+        "failed": 0,
+        "exit": 0,
+        "wall_s": 83
+      },
+      "ok": true
+    },
+    "phase0.cache_get": {
+      "exit": 0,
+      "wall_s": 239,
+      "grh_modules_fetched": 819,
+      "sha_failures": 0,
+      "cg_peak_bytes": 22496657408
+    },
+    "phase0.lake_build": {
+      "exit": 0,
+      "wall_s": 5,
+      "jobs": 31853,
+      "note": "all modules replayed from cache (Mathlib + TauCeti + grh 819)",
+      "cg_peak_bytes": 347815936,
+      "oom_kill": 0
+    },
+    "phase0.worktrees": {
+      "n": 32,
+      "method": "git worktree add --detach HEAD + cp -al W/rh/.lake (hardlinks; 16 GiB .lake shared)",
+      "wall_s": 120,
+      "check": "wt_07 lake build --no-build: All targets up-to-date (31853 jobs)"
+    },
+    "phase0.build": {
+      "exit": 0,
+      "wall_s": 70,
+      "version": "turbo-lean 0.1.0 (7fc24dd8)",
+      "binary_sha256": "d37cec850a4f541f718c7cf254fe7e14b409349311df0963665204ef5350c3a5",
+      "cgroup_layout": "job scope -> /main leaf, subtree_control +memory +pids"
+    },
+    "phase0.ok": true,
+    "phase2.memory_stall": {
+      "status": "stalled at scope memory.high since ~11:10Z",
+      "observed_utc": "11:20:28Z",
+      "rows_frozen_at": {
+        "kernel_replayed_oleans_auth": 15866,
+        "kernel_audited_oleans_auth": 0
+      },
+      "cgroup_current_MiB": 46062,
+      "anon_GiB": 44.48,
+      "scope_memory_high_GiB": 45.21,
+      "scope_high_events": 1063111,
+      "psi_full_avg60": 56.03,
+      "children": [
+        {
+          "pid": 177111,
+          "rss_MiB": 34078,
+          "modules_head": "Mathlib.MeasureTheory.Measure.TotalVariation.Defs Mathlib.Probability.Kernel.WithDensity Mathlib.Probability.Kernel.RadonNikodym ..."
+        },
+        {
+          "pid": 176524,
+          "rss_MiB": 10990,
+          "modules_head": "TauCeti.NumberTheory.ClassFieldTheor..."
+        }
+      ],
+      "admission": "plan: budget 34719 MiB, children admitted within 17359 MiB, heaviest estimates [4799,4145,4049] MiB; actual largest child 34078 MiB (7.1x the heaviest estimate)",
+      "oom_kill": 0,
+      "bad_alloc": false
+    }
+  },
+  "source_sequences": {
+    "phase0.capacity": 253,
+    "phase1": 336,
+    "phase0.cache_get": 336,
+    "phase0.lake_build": 401,
+    "phase0.worktrees": 401,
+    "phase0.build": 401,
+    "phase0.ok": 401,
+    "phase2.memory_stall": 646
+  }
+}
