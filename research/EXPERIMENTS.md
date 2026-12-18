@@ -132,3 +132,22 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
   - **`K` (`TURBO_LEAN_CP_SCHED=1`)**: Falsified as a general scheduler (`Batteries 16j` **`+37.59%`**, `Cedar 4j` **`+19.14%`**, `Cedar 16j` `-0.74%` -> `R-15`).
   - **`H` (`TURBO_LEAN_JOIN_AUDIT=1`)**: Mixed (`B16 +0.61%`, `C16 -9.47%`; `2` and `15` join plans with `0` retries).
 - **Outcome**: **`PARTIAL` (durable receipts integrated; switches kept opt-in; `K` retired as `R-15`)** -> seeds **`EXP-A08`** (`H-A16` crash-safe multi-module group-commit CAS durability eliminating `95%+` of serial per-blob/per-directory `fsync` barriers + `H-A17` nonblocking path-referenced CAS handoff).
+
+### `EXP-C03` — Portable signed replay authority, memory-weighted replay, single daemon identity (Stage 1)
+- **Program / Epoch**: Program C (Epoch 3), branch `exp/multi-agent/epoch3-portable-authority-and-32agent-ladder` @ `bcba6e70` (base `50348b7`; H-B11 excluded).
+- **Corpus / Host**: unmodified `riemann-hypothesis` `6825a872` (15,930 modules), boat `xlarge` 16 vCPU / 32 GiB, Ubuntu Git 2.43.
+- **Measured Result**:
+  - **Authority bundles (H-C3a) work.** 5,938/5,938 rows granted in a fresh store, reused identically to the origin store. All tamper, untrusted-key and missing-trust-root cases refused. A flipped `.olean` byte gave 1 `digest_mismatch` and 563 dependents `env_mismatch`.
+  - **D3 v1 livelocked.** Three heavy children were admitted under a 22.6 GiB `memory.high`: PSI 20–32%, 865 GiB read, stalled at ~6k rows.
+  - **D3 v2 is stable but slow.** With children admitted within 50% of the budget, PSI stayed ≤ 4.9% but replay ran at only ~82 rows/min, because estimates are ~2× low.
+  - **No `pool.attach` completed**, so the `turbo_pool` ladder and the `< 60 s` / `< 5 s` attach targets were not measurable.
+  - **Hygiene phase** now takes 6–42 s.
+  - **`stock_lake` ladder** N=1/4/16/32: 6.1/14.2/32.5/29.1 checks/min, all correct.
+  - **`turbo_mcp`** ran in process but every check was refused by D9 (16 root causes) or D10 (TauCeti `downloadCacheService` ownership). It accepted nothing wrongly.
+  - **D11**: authority rows are bound to the exact turbo-lean build.
+  - Receipt: [`benchmarks/exp_c03_stage1_receipt.json`](../benchmarks/exp_c03_stage1_receipt.json).
+- **Outcome**: **`PARTIAL`**.
+  - Confirmed: the H-C3a mechanism and its soundness negatives, D3 v2 livelock prevention, D6/D8 (unit tests), fast hygiene.
+  - Not achieved: full cold attach, attach latency targets, the 3-arm ladder, D9.
+  - New: D10, D11, D3 estimate miscalibration.
+  - Details: [`programs/multi-agent/EXP-C03.md`](programs/multi-agent/EXP-C03.md).
