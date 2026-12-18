@@ -17114,12 +17114,18 @@ mod tests {
         fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = 42\n")?;
         assert!(parse_lakefile_toml(&dir.0, &toml, true).is_err(), "`srcDir = 42` must fail the root parse");
         // Containment control: Lake loads this lakefile; the confined build is what refuses it.
-        fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = \"../x\"\n")?;
+        fs::write(&toml, "name = \"demo\"\n[[lean_lib]]\nname = \"Foo\"\nsrcDir = \"../x\"\n[[lean_exe]]\nname = \"tool\"\nsrcDir = \"../t\"\n")?;
         let pkg = parse_lakefile_toml(&dir.0, &toml, true)?;
         let foo = pkg.libs.iter().find(|l| l.name == "Foo").unwrap();
         assert!(foo.src_dir_refused && foo.src_dir.is_none());
         let why = foo.unsupported.as_deref().unwrap_or_default();
         assert!(why.contains("must be relative and free of `..`"), "{why}");
+        // The refusal keeps the raw the gate refused (upstream's recording, the control row),
+        // and the executable records it the same way the library does.
+        assert_eq!(foo.refused_src_dir.as_deref(), Some(Path::new("../x")), "{:?}", foo.refused_src_dir);
+        let tool = pkg.exes.iter().find(|e| e.name == "tool").unwrap();
+        assert!(tool.src_dir_refused && tool.src_dir.is_none());
+        assert_eq!(tool.refused_src_dir.as_deref(), Some(Path::new("../t")), "{:?}", tool.refused_src_dir);
         let lf = dir.0.join("lakefile.lean");
         fs::write(&lf, "import Lake\nopen Lake DSL\npackage demo\nlean_lib Foo where\n  srcDir := myDir\n")?;
         assert!(parse_lakefile_lean(&dir.0, &lf, true).is_err(), "an UNBOUND `srcDir` name must fail the root parse: Lake refuses to load that lakefile");
@@ -17129,7 +17135,7 @@ mod tests {
         // containment gate refuses still records instead of failing the parse.
         fs::write(
             &lf,
-            "import Lake\nopen Lake DSL\ndef srcRoot : FilePath := \"src\"\ndef dotsUp : FilePath := \"..\"\npackage demo\nlean_lib Foo where\n  srcDir := srcRoot\nlean_lib Joined where\n  srcDir := \"src\" / \"lib\"\nlean_lib Esc where\n  srcDir := dotsUp\nlean_exe app where\n  srcDir := srcRoot / \"cli\"\n",
+            "import Lake\nopen Lake DSL\ndef srcRoot : FilePath := \"src\"\ndef dotsUp : FilePath := \"..\"\npackage demo\nlean_lib Foo where\n  srcDir := srcRoot\nlean_lib Joined where\n  srcDir := \"src\" / \"lib\"\nlean_lib Esc where\n  srcDir := dotsUp\nlean_lib PEsc where\n  srcDir := \"..\"\nlean_lib JEsc where\n  srcDir := \"../x\" / \"y\"\nlean_exe app where\n  srcDir := srcRoot / \"cli\"\nlean_exe escApp where\n  srcDir := dotsUp\n",
         )?;
         let pkg = parse_lakefile_lean(&dir.0, &lf, true)?;
         let foo = pkg.libs.iter().find(|l| l.name == "Foo").unwrap();
@@ -17145,6 +17151,19 @@ mod tests {
         assert!(esc.src_dir_refused && esc.src_dir.is_none());
         let why = esc.unsupported.as_deref().unwrap_or_default();
         assert!(why.contains("must be relative and free of `..`"), "a bound value takes the same containment tolerance as a literal: {why}");
+        // Every refused form records the resolved-and-joined raw the gate saw — the bound
+        // name, the plain literal (upstream's original class, the parity control), the
+        // literal-led join, and the executable arms — not only plain literals.
+        assert_eq!(esc.refused_src_dir.as_deref(), Some(Path::new("..")), "bound-name refusal records what Lake would see: {:?}", esc.refused_src_dir);
+        let pesc = pkg.libs.iter().find(|l| l.name == "PEsc").unwrap();
+        assert!(pesc.src_dir_refused);
+        assert_eq!(pesc.refused_src_dir.as_deref(), Some(Path::new("..")), "{:?}", pesc.refused_src_dir);
+        let jesc = pkg.libs.iter().find(|l| l.name == "JEsc").unwrap();
+        assert!(jesc.src_dir_refused && jesc.src_dir.is_none());
+        assert_eq!(jesc.refused_src_dir.as_deref(), Some(Path::new("../x/y")), "a refused literal-led join records the joined text: {:?}", jesc.refused_src_dir);
+        let esc_app = pkg.exes.iter().find(|e| e.name == "escApp").unwrap();
+        assert!(esc_app.src_dir_refused && esc_app.src_dir.is_none());
+        assert_eq!(esc_app.refused_src_dir.as_deref(), Some(Path::new("..")), "{:?}", esc_app.refused_src_dir);
         // A NON-plain lakefile (an `open` beyond the exact `open Lake DSL` form) resolves no
         // bindings, so the bound name keeps failing the parse there.
         fs::write(

@@ -233,9 +233,12 @@ mod output_ownership {
             anyhow::bail!("the strict closure must keep failing while a configured root is missing");
         };
         let chain = format!("{err:#}");
+        // The missing-root refusal fires before the consumers gate, so the chain names the
+        // module and the not-found phrase; the library name belongs to the ownership-gate
+        // path, which this shape never reaches.
         assert!(
-            chain.contains("`Missing`") && chain.contains("Consumers"),
-            "the failure names the missing root and its library, not just any chain word: {chain}"
+            chain.contains("Root module `Missing` not found"),
+            "the failure names the missing root with the not-found phrase: {chain}"
         );
         Ok(())
     }) }
@@ -1789,9 +1792,13 @@ mod check_ownership {
             "name = \"app\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\n[[require]]\nname = \"dep\"\npath = \"vendor/dep\"\n",
         )?;
         fs::write(proj.join("App.lean"), "def a : Nat := 1\n")?;
+        // The executables' root modules are owned by a library of the dependency: the replay
+        // walk identifies a dependency module only through a registered library's names, so a
+        // lib-less executable root reads as an unidentified prebuilt once Lake has built its
+        // `.olean` (that lib-less shape is an upstream-packet row, not this test's subject).
         fs::write(
             proj.join("vendor/dep/lakefile.lean"),
-            "import Lake\nopen Lake DSL\npackage dep\ninput_file hand where\n  path := \"data.txt\"\nlean_exe dupa where\n  root := `DupRoot\n  needs := #[hand]\nlean_exe dupb where\n  root := `OtherRoot\n  needs := #[hand]\n",
+            "import Lake\nopen Lake DSL\npackage dep\ninput_file hand where\n  path := \"data.txt\"\nlean_lib Dup where\n  roots := #[`DupRoot, `OtherRoot]\nlean_exe dupa where\n  root := `DupRoot\n  needs := #[hand]\nlean_exe dupb where\n  root := `OtherRoot\n  needs := #[hand]\n",
         )?;
         fs::write(proj.join("vendor/dep/lean-toolchain"), include_str!("../../../../lean/lean-toolchain"))?;
         fs::write(proj.join("vendor/dep/data.txt"), "x\n")?;

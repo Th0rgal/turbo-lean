@@ -2663,15 +2663,15 @@ lean_lib Later where
         for (block, expect_unread) in [
             (format!("lean_lib test where\n{needs}{extra}"), Some("extraDepTargets")),
             (format!("lean_lib test where\n{extra}{needs}"), Some("extraDepTargets")),
-            (format!("lean_lib test where\n{needs}{facet}"), Some("defaultFacets")),
+            (format!("lean_lib test where\n{needs}{facet}"), Some("defaultFacet `odd")),
             (format!("lean_exe tool where\n{needs}{extra}"), Some("extraDepTargets")),
             (format!("lean_lib test where\n{needs}"), None),
         ] {
             fs::write(&lf, format!("{head}{block}")).unwrap();
             let pkg = resolve_as_dependency(&dir).unwrap();
             // The target is unsupported whichever field came first; the unread field is the
-            // typed record (and must name WHICH field went unread), and `unsupported` keeps
-            // its first reason.
+            // typed record (its reason text names the unread field, or the facet it was
+            // refused for), and `unsupported` keeps its first reason.
             let (why, unread_field) = match pkg.libs.get(1) {
                 Some(lib) => (lib.unsupported.clone(), lib.unread_field.clone()),
                 None => (
@@ -2693,12 +2693,12 @@ lean_lib Later where
 
     /// Every line of a `needs` value is matched against the lines where the lexical guard admitted
     /// a `«»` reference, so no such line may hold another statement. A `;` in a target's fields,
-    /// on a continuation line of a `needs` value included, fails the plainness check (the root
-    /// reading refuses it outright), and a lakefile that fails the check while it has a `needs`
-    /// token fails closed in every reading. A field
-    /// whose value is not read, with `;` on a continuation line, still reads in a dependency
-    /// whose lakefile has no `needs`, as it did before, and fails closed once another target has
-    /// one. (A dotted helper definition does not fail the check: see
+    /// on a continuation line of a `needs` value included, fails the plainness check, and a
+    /// lakefile that fails the check while it has a `needs` token fails closed in every reading.
+    /// A `;` on a value's continuation line also fails closed inside a declaration block in a
+    /// dependency with no `needs` at all, and the root's lexical gate refuses every `;` outside
+    /// a recipe body by itself, naming its line; the same passive multi-line value with no `;`
+    /// still reads everywhere. (A dotted helper definition does not fail the check: see
     /// `test_dependency_needs_may_name_package_qualified_targets`.)
     #[test]
     fn test_a_semicolon_fails_closed_in_any_lakefile_with_needs() {
@@ -2708,27 +2708,30 @@ lean_lib Later where
         let needs = "  needs := #[Base,\n    Base]; srcDir := \".\"\n";
         let passive = "  libName := (\"a\"\n    ++ \"b\"); srcDir := \".\"\n";
         let other = "lean_lib other where\n  needs := #[Base]\n";
-        for (text, accepted) in [
-            (format!("{head}{needs}"), false),
-            (format!("{head}{passive}"), true),
-            (format!("{head}{passive}{other}"), false),
+        for (text, dep_why) in [
+            (format!("{head}{needs}"), "is not plain"),
+            // With no `needs` token the plainness bail does not fire, but the `;` on the
+            // value's continuation line fails closed inside the declaration block.
+            (format!("{head}{passive}"), "`;` inside declaration block"),
+            (format!("{head}{passive}{other}"), "is not plain"),
         ] {
             fs::write(&lf, &text).unwrap();
             let refused = |read: Result<PackageConfig>, why: &str| {
                 let err = format!("{:#}", read.unwrap_err());
                 assert!(err.contains(why), "{text}: {err}");
             };
-            let read = parse_lakefile_lean(&dir, &lf, false);
-            if accepted {
-                assert!(read.is_ok(), "{text}");
-                assert!(resolve_as_dependency(&dir).is_ok(), "{text}");
-            } else {
-                refused(read, "is not plain");
-                refused(resolve_as_dependency(&dir), "is not plain");
-            }
-            // The root reading refuses every `;` outside a recipe body by itself.
-            refused(parse_lakefile_lean(&dir, &lf, true), "`;`: fail-closed");
+            refused(parse_lakefile_lean(&dir, &lf, false), dep_why);
+            refused(resolve_as_dependency(&dir), dep_why);
+            // The root's lexical gate refuses every `;` outside a recipe body by itself,
+            // naming its line (each fixture's `;` sits on line 7).
+            refused(parse_lakefile_lean(&dir, &lf, true), "`;` (line 7): fail-closed");
         }
+        // The accepted complement: the same passive multi-line value with no `;` reads in
+        // every role (the continuation lines are fine; the `;` is what fails closed).
+        fs::write(&lf, format!("{head}  libName := (\"a\"\n    ++ \"b\")\n")).unwrap();
+        assert!(parse_lakefile_lean(&dir, &lf, false).is_ok());
+        assert!(resolve_as_dependency(&dir).is_ok());
+        assert!(parse_lakefile_lean(&dir, &lf, true).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3040,8 +3043,9 @@ lean_lib Later where
                 "{entry}\n=> {err}"
             );
         }
-        // The control: the declared sibling itself is recorded. A sibling declared and named in
-        // `«»` is not: a bare `«»` entry still fails closed.
+        // The control: a declared sibling is recorded on the needing target, the `«»`-declared
+        // one exactly like the plain one (the dependency reading records sibling targets, it
+        // does not fail the parse on them).
         let src = |decl: &str| {
             format!(
                 "import Lake\nopen Lake DSL\npackage demo\nlean_lib {decl}\n\
@@ -3053,8 +3057,11 @@ lean_lib Later where
         let slides = pkg.libs.iter().find(|l| l.name == "Slides").unwrap();
         assert_eq!(slides.target_needs, vec!["Base".to_string()]);
         fs::write(&lf, src("«my-base»")).unwrap();
-        let err = format!("{:#}", resolve_as_dependency(&dir).unwrap_err());
-        assert!(err.contains("fail-closed"), "{err}");
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        let slides = pkg.libs.iter().find(|l| l.name == "Slides").unwrap();
+        assert_eq!(slides.target_needs, vec!["«my-base»".to_string()]);
+        let why = slides.unsupported.as_deref().unwrap_or_default();
+        assert!(why.contains("Unsupported `needs` sibling target `«my-base»`"), "{why}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4141,8 +4148,9 @@ lean_lib Later where
     /// A package-qualified name written without `«»` is plain Lean, so the lexical guard does not
     /// track it as a reference, and in a helper's value (``def tool : Lean.Name := `@helper/tool``)
     /// it is never read as a `needs` entry: the root refuses the helper as a top-level
-    /// declaration, a `needs` that names the helper is refused as no declared input, and a
-    /// package whose `needs` names only its input reads that input and records no target.
+    /// declaration when the lakefile references it, a `needs` that names the helper is refused
+    /// as no declared input, and a package whose `needs` names only its input reads that input
+    /// and records no target (the unreferenced helper is inert on the root).
     #[test]
     fn test_plain_package_qualified_name_in_a_helper_is_never_recorded() {
         let dir = make_temp_test_dir("needs_plain_reference_in_def");
@@ -4157,11 +4165,16 @@ lean_lib Later where
                  lean_lib A where\n  needs := #[{needs}]\n"
             )
         };
-        for needs in ["tool", "webAssets"] {
-            fs::write(&lf, src(needs)).unwrap();
-            let err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
-            assert!(err.contains("top-level declaration `def tool"), "{err}");
-        }
+        fs::write(&lf, src("tool")).unwrap();
+        let err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(err.contains("top-level declaration `def tool"), "{err}");
+        // With nothing referencing the helper, the root reads the lakefile and the helper is
+        // nowhere recorded: the input is read, and no needs/target/custom list names `tool`.
+        fs::write(&lf, src("webAssets")).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.libs[0].needs, vec!["webAssets"]);
+        assert!(pkg.libs[0].target_needs.is_empty() && pkg.libs[0].unsupported.is_none());
+        assert!(pkg.custom_targets.is_empty() && pkg.exes.is_empty());
         fs::write(&lf, src("tool")).unwrap();
         for read in [
             parse_lakefile_lean(&dir, &lf, false),
@@ -7426,13 +7439,21 @@ lean_lib Smoke where
                 }
             }
         }
-        for expr_ln in ["helper", "\"a\" ++ \"b\""] {
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := {expr_ln}\n"))?;
-            for is_root in [true, false] {
-                let mut pkg = parse_lakefile_lean(&dir, &lf, is_root)?;
-                let lib_a = pkg.libs.remove(0);
-                assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "{expr_ln}");
-            }
+        // The expression class is Passive (`lib_name` unset, `link_unsupported` records) in
+        // every reading that tolerates the lakefile. The bound-name form rides a top-level
+        // helper `def`, which the root's stricter gate refuses outright once the lakefile
+        // references it, so only the dependency reading carries the record there.
+        fs::write(&lf, "import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := helper\n")?;
+        let helper_err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(helper_err.contains("Unsupported top-level declaration `def helper"), "{helper_err}");
+        let mut pkg = parse_lakefile_lean(&dir, &lf, false)?;
+        let lib_a = pkg.libs.remove(0);
+        assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "helper");
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"a\" ++ \"b\"\n")?;
+        for is_root in [true, false] {
+            let mut pkg = parse_lakefile_lean(&dir, &lf, is_root)?;
+            let lib_a = pkg.libs.remove(0);
+            assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "expr");
         }
         fs::write(&tf, "name = \"d\"\n[[lean_lib]]\nname = \"A\"\n")?; fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A\n")?;
         assert!(!dag::parse_lakefile_toml_without_disk_inputs(&dir, &tf, true)?.output_ownership_known && !dag::parse_lakefile_lean_without_disk_inputs(&dir, &lf, true)?.output_ownership_known);
