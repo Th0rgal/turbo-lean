@@ -2554,7 +2554,7 @@ impl TurboStore {
         pin_level: i64,
         ingest: Option<(&File, &mut SingleflightLease)>,
     ) -> Result<Vec<BlobEntry>> {
-        self.stage_batch_inner(items, trust_domain, pin_level, ingest, &[], &[])
+        self.stage_batch_inner(items, trust_domain, pin_level, ingest, &[], &[], None)
     }
 
     #[cfg(test)]
@@ -2562,7 +2562,7 @@ impl TurboStore {
         &mut self, jobs: Vec<(String, i64, Vec<(String, Vec<u8>, String, String, u64)>)>,
         toolchain: &str, domain: &str, pin: i64,
     ) -> Result<()> {
-        self.publish_verified_group(jobs, Default::default(), &[], toolchain, domain, pin)
+        self.publish_verified_group(jobs, Default::default(), &[], toolchain, domain, pin, None)
     }
 
     /// Sort both kinds of lease before taking publication, ingest and DB locks.
@@ -2574,6 +2574,7 @@ impl TurboStore {
         &mut self, jobs: Vec<(String, i64, Vec<(String, Vec<u8>, String, String, u64)>)>,
         observations: std::collections::BTreeMap<String, Vec<u8>>,
         rows: &[crate::zygote::VerifiedAuthorityRow], toolchain: &str, domain: &str, pin: i64,
+        budget: Option<&SyncBudget<'_>>,
     ) -> Result<()> {
         anyhow::ensure!(jobs.len() <= 32 && observations.len() <= 32, "oversized CAS group");
         anyhow::ensure!(domain == "trusted" || (observations.is_empty() && rows.is_empty()), "Untrusted authority group");
@@ -2606,7 +2607,7 @@ impl TurboStore {
         crate::module_builder::timeline!("ingest_wait", actions.len());
         let _ingest = (domain == "trusted").then(|| self.native_ingest_guard()).transpose()?;
         crate::module_builder::timeline!("ingest_ready", actions.len());
-        let result = self.stage_batch_inner(&items, domain, pin, None, &actions, rows);
+        let result = self.stage_batch_inner(&items, domain, pin, None, &actions, rows, budget);
         if !rows.is_empty() { self.reset_authority_snapshot(); }
         let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
         if result.is_err() {
@@ -2627,6 +2628,7 @@ impl TurboStore {
         pin_level: i64, ingest: Option<(&File, &mut SingleflightLease)>,
         actions: &[(SingleflightLease, i64, std::ops::Range<usize>)],
         rows: &[crate::zygote::VerifiedAuthorityRow],
+        budget: Option<&SyncBudget<'_>>,
     ) -> Result<Vec<BlobEntry>> {
         if items.is_empty() { return Ok(Vec::new()); }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
@@ -2683,7 +2685,7 @@ impl TurboStore {
 
         if grouped {
             crate::module_builder::timeline!("group_sync_files", files.len());
-            sync_stages(files)?;
+            sync_stages(files, budget)?;
             for (_, _, range) in actions {
                 entries[range.clone()].sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
             }
@@ -6290,8 +6292,8 @@ impl Drop for SyncPool {
     }
 }
 impl SyncPool {
-    fn sync(&mut self, files: Vec<File>) -> Result<()> {
-        let count = files.len().min(4);
+    fn sync(&mut self, files: Vec<File>, count: usize) -> Result<()> {
+        debug_assert!((2..=4).contains(&count) && count <= files.len());
         while self.0.len() < count {
             let (send, input) = std::sync::mpsc::channel::<Vec<File>>();
             let (output, done) = std::sync::mpsc::channel();
@@ -6323,13 +6325,27 @@ impl SyncPool {
         result
     }
 }
-fn sync_stages(files: Vec<File>) -> Result<()> {
-    if files.len() < 2 || DURABILITY_HOOK.with(|h| h.borrow().is_some()) {
+/// A sampled limit on *extra* file-sync workers, never a wait for admission.
+/// The caller blocks for the wave, so lanes replace it during file sync.
+pub(crate) struct SyncBudget<'a> {
+    pub cores: usize,
+    pub compiles: &'a std::sync::atomic::AtomicUsize,
+}
+
+thread_local! { static SYNC_LANES: std::cell::RefCell<SyncPool> = Default::default(); }
+
+fn sync_stages(files: Vec<File>, budget: Option<&SyncBudget<'_>>) -> Result<()> {
+    let mut count = files.len().min(4);
+    if let Some(b) = budget {
+        let busy = b.compiles.load(std::sync::atomic::Ordering::Relaxed);
+        count = count.min(b.cores.saturating_sub(busy));
+        crate::module_builder::timeline!("sync_budget", (b.cores, busy, files.len(), if count < 2 { 0 } else { count }));
+    }
+    if count < 2 || DURABILITY_HOOK.with(|h| h.borrow().is_some()) {
         for f in &files { durability_barrier(f)?; }
         return Ok(());
     }
-    thread_local! { static LANES: std::cell::RefCell<SyncPool> = Default::default(); }
-    LANES.with(|pool| pool.borrow_mut().sync(files))
+    SYNC_LANES.with(|pool| pool.borrow_mut().sync(files, count))
 }
 impl Drop for PrivateStagedCasBlob {
     fn drop(&mut self) {
@@ -10343,6 +10359,29 @@ mod tests {
     }
 
     #[test]
+    fn sync_budget_drains_saturated_wave_and_expands_at_tail() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (dir, store) = tmp_store("sync_budget")?;
+        let busy = AtomicUsize::new(16);
+        let budget = SyncBudget { cores: 16, compiles: &busy };
+        let wave = || (0..6).map(|i| File::create(dir.join(format!("stage{i}")))).collect::<std::io::Result<Vec<_>>>();
+        let lanes = || SYNC_LANES.with(|pool| pool.borrow().0.len());
+        for (load, expected) in [(16, 0), (15, 0), (14, 2), (0, 4)] {
+            busy.store(load, Ordering::Relaxed);
+            sync_stages(wave()?, Some(&budget))?;
+            assert_eq!(lanes(), expected);
+        }
+        busy.store(16, Ordering::Relaxed);
+        let mut files = wave()?;
+        let (socket, _) = std::os::unix::net::UnixStream::pair()?;
+        files[5] = File::from(std::os::fd::OwnedFd::from(socket));
+        assert!(sync_stages(files, Some(&budget)).is_err());
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn grouped_sync_failure_drains_all_lanes_before_reuse() -> Result<()> {
         let (dir, store) = tmp_store("sync_lanes")?;
         let wave = || (0..6).map(|i| File::create(dir.join(format!("stage{i}")))).collect::<std::io::Result<Vec<_>>>();
@@ -10354,11 +10393,12 @@ mod tests {
             files[i] = File::from(std::os::fd::OwnedFd::from(reader));
         }
         let mut pool = SyncPool::default();
-        assert!(pool.sync(files).is_err());
+        assert!(pool.sync(files, 4).is_err());
         let ids = |pool: &SyncPool| pool.0.iter().map(|lane| lane.worker.thread().id()).collect::<Vec<_>>();
         let workers = ids(&pool);
         assert_eq!(workers.len(), 4);
-        pool.sync(wave()?)?;
+        pool.sync(wave()?, 2)?;
+        pool.sync(wave()?, 4)?;
         assert_eq!(ids(&pool), workers);
         drop(pool);
         drop(store);

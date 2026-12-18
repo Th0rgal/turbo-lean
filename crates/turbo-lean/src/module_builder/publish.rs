@@ -6705,6 +6705,17 @@ fn build_project_modules_native_inner(
     let compile_load = &std::sync::atomic::AtomicUsize::new(0);
     let async_cas = !is_untrusted && (!kernel_audit || trust_domain == "trusted")
         && std::env::var("TURBO_LEAN_ASYNC_CAS").as_deref() == Ok("1");
+    // EXP-A10: reuse the checked group path for one fast-local module on
+    // the scheduler. No snapshot handoff, collection delay or second DB.
+    let inline_wave = !async_cas && !kernel_audit && !is_untrusted && trust_domain == "local_unaudited"
+        && std::env::var("TURBO_LEAN_INLINE_CAS_WAVE").as_deref() == Ok("1");
+    let sync_budget = ((inline_wave || async_cas)
+        && std::env::var("TURBO_LEAN_CAS_SYNC_BUDGET").as_deref() == Ok("1"))
+        .then(|| crate::db::SyncBudget {
+            cores: std::thread::available_parallelism().map_or(1, usize::from),
+            compiles: compile_load,
+        });
+    let sync_budget = sync_budget.as_ref();
     // Fail before launching any workers waiting for scheduler shutdown.
     let mut writer = async_cas.then(|| TurboStore::open(Some(&store.root))).transpose()?;
     let scheduler_res: Result<()> = std::thread::scope(|s| {
@@ -7060,9 +7071,11 @@ fn build_project_modules_native_inner(
                                 } else { observations.insert(key, bytes); }
                             }
                             if *skip { continue; }
+                            timeline!("cas_hash_begin", job.mod_key);
                             for item in &mut job.raw_items {
                                 if item.0.is_empty() { item.0 = blake3::hash(&item.1).to_hex().to_string(); }
                             }
+                            timeline!("cas_hash_end", job.mod_key);
                             record_scheduler_test_event("cas_hash_end", std::slice::from_ref(&job.mod_name));
                             if async_cas { group.push((job.mod_key.clone(), job.dur_ms, std::mem::take(&mut job.raw_items))); }
                         }
@@ -7076,7 +7089,7 @@ fn build_project_modules_native_inner(
                             timeline!("cas_group", (group.len(), size));
                             histogram[group.len()] += 1;
                             timeline!("cas_metadata", (observations.len(), rows.len(), files));
-                            writer.publish_verified_group(group, observations, &rows, toolchain, trust_domain, pin_level)?;
+                            writer.publish_verified_group(group, observations, &rows, toolchain, trust_domain, pin_level, sync_budget)?;
                         }
                         Ok(())
                     })).unwrap_or_else(|_| Err(anyhow::anyhow!("CAS worker panicked")));
@@ -9077,15 +9090,20 @@ fn build_project_modules_native_inner(
                     match res {
                         Ok(None) => continue, // Changed snapshot: no action and no remote push.
                         Ok(Some(hashed_items)) => {
-                            let committed = if async_cas { Ok(Vec::new()) } else { commit_staged_module_cas_entry(
-                                store,
-                                &mod_key,
-                                &cfg.toolchain,
-                                trust_domain,
-                                pin_level,
-                                dur_ms,
-                                hashed_items,
-                            ) };
+                            let committed = if async_cas {
+                                Ok(())
+                            } else if inline_wave && hashed_items.len() <= 128 {
+                                timeline!("cas_inline_wave", (&mod_key, hashed_items.len()));
+                                record_scheduler_test_event("cas_inline_wave", std::slice::from_ref(&mod_name));
+                                store.publish_verified_group(
+                                    vec![(mod_key.clone(), dur_ms, hashed_items)], Default::default(), &[],
+                                    &cfg.toolchain, trust_domain, pin_level, sync_budget,
+                                )
+                            } else {
+                                commit_staged_module_cas_entry(
+                                    store, &mod_key, &cfg.toolchain, trust_domain, pin_level, dur_ms, hashed_items,
+                                ).map(|_| ())
+                            };
                             timeline!("cas_done", mod_key);
                             if let Err(e) = committed {
                                 fatal_err = Some(e);

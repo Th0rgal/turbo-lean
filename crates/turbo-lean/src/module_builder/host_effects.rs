@@ -1742,6 +1742,7 @@ pub(super) fn build_module_compile_command_with_priority(
         is_untrusted,
     );
     let lean_threads_str = lean_threads.to_string();
+    crate::module_builder::timeline!("lean_thread_share", (&node.module_name, host_cores, active_workers, lean_threads));
     let mut plugin_boot_env = HashMap::new();
     plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
     plugin_boot_env.insert("LD_LIBRARY_PATH".to_string(), ld_library_path_env.to_string());
@@ -2073,12 +2074,15 @@ pub(super) fn compile_single_module_staged_with_priority(
         is_critical_path,
     )?;
     let timeout_secs = module_compile_timeout_secs(is_untrusted);
+    crate::module_builder::timeline!("lean_run_start", (&node.module_name, active_workers, cmd.get_args().len()));
     let output = run_command_with_timeout(
         &mut cmd,
         std::time::Duration::from_secs(timeout_secs),
         is_untrusted,
     )
-    .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
+    .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs));
+    crate::module_builder::timeline!("lean_run_end", (&node.module_name, output.as_ref().is_ok_and(|o| o.status.success())));
+    let output = output?;
     record_scheduler_test_event(
         "compile_subprocess_end",
         std::slice::from_ref(&node.module_name),

@@ -18252,6 +18252,18 @@ globs = ["Down.+"]
     #[test]
     fn test_fast_local_build_soundness_isolation_and_audit_upgrade() -> Result<()> {
         let _guard = native_build_env_guard();
+        check_fast_local_upgrade(false)
+    }
+
+    #[test]
+    fn test_fast_local_inline_wave_restore_and_audit_upgrade() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let _sync = ScopedEnvVar::unset("TURBO_LEAN_ASYNC_CAS");
+        let _wave = ScopedEnvVar::set("TURBO_LEAN_INLINE_CAS_WAVE", "1");
+        check_fast_local_upgrade(true)
+    }
+
+    fn check_fast_local_upgrade(expect_wave: bool) -> Result<()> {
         let dir = make_temp_test_dir("fast_local_soundness");
         let proj_dir = dir.join("proj");
         fs::create_dir_all(proj_dir.join("FastLoc"))?;
@@ -18297,7 +18309,9 @@ globs = ["Down.+"]
         //    HMAC stamps, and writes ZERO `"trusted"` CAS actions.
         let t1 = ScopedSchedulerTrace::start(None);
         run_b(&mut store, false, false)?;
-        assert!(!t1.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        let events = t1.take_events();
+        assert!(!events.iter().any(|e| e.kind == "audit_subprocess_start"));
+        if expect_wave { assert!(events.iter().any(|e| e.kind == "cas_inline_wave")); }
         assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_replayed_oleans_auth"), 0);
         assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth"), 0);
         assert_eq!(count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'"), 0);
@@ -18316,7 +18330,9 @@ globs = ["Down.+"]
         //    full `--audit-modules` kernel replay and mint HMAC stamps + trusted CAS.
         let t3 = ScopedSchedulerTrace::start(None);
         run_b(&mut store, false, true)?;
-        assert!(t3.take_events().iter().any(|e| e.kind == "audit_subprocess_start"));
+        let events = t3.take_events();
+        assert!(events.iter().any(|e| e.kind == "audit_subprocess_start"));
+        assert!(!events.iter().any(|e| e.kind == "cas_inline_wave"));
         assert!(count_sql(&store, "SELECT COUNT(*) FROM kernel_audited_oleans_auth") > 0);
         let trusted_rows =
             count_sql(&store, "SELECT COUNT(*) FROM actions WHERE trust_domain = 'trusted'");
