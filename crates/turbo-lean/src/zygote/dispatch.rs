@@ -3603,11 +3603,11 @@ pub fn try_local_zygote_eval_with_args(
             .and_then(|(_, exe_mtime_sec, exe_mtime_nsec, _, state_file)| {
                 check_store_daemon_json_ok(&store.root).ok()?;
                 #[cfg(test)]
-                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false) {
+                if let Some(injected) = check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec) {
                     return Some(injected);
                 }
-                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec, false)
-                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec, false))
+                check_existing_daemon_state_anchored(Some(&store.root), &state_file, exe_mtime_sec, exe_mtime_nsec)
+                    .or_else(|| check_existing_daemon_state_anchored(Some(&store.root), &store.root.join("zygote_daemon.json"), exe_mtime_sec, exe_mtime_nsec))
             })
             .or_else(|| ensure_local_zygote_daemon_with_token(store, env_vars))
     };
@@ -3718,7 +3718,7 @@ pub fn try_local_zygote_eval_with_args(
                 return Err(extract_http_error_detail(e));
             }
             if let Some((_, _, _, _, state_file)) = current_exe_daemon_paths(store) {
-                terminate_and_remove_daemon_state_file(Some(&store.root), &state_file);
+                retire_dead_daemon_record(&store.root, &state_file, &auth_token);
             }
             let Some((retry_url, retry_token)) =
                 ensure_local_zygote_daemon_with_token(store, env_vars)
@@ -4230,26 +4230,26 @@ fn detect_worktree_dirty_lean_paths(canon_wt: &Path) -> std::collections::BTreeS
     dirty
 }
 
-struct ScannedOleanModule {
-    olean_path: PathBuf,
-    olean_hash: String,
-    olean_mtime_ns: i128,
-    deps: Vec<String>,
-    import_specs: Vec<crate::module_builder::ParsedImport>,
-    is_module: bool,
-    lean_source_path: Option<PathBuf>,
+pub(super) struct ScannedOleanModule {
+    pub(super) olean_path: PathBuf,
+    pub(super) olean_hash: String,
+    pub(super) olean_mtime_ns: i128,
+    pub(super) deps: Vec<String>,
+    pub(super) import_specs: Vec<crate::module_builder::ParsedImport>,
+    pub(super) is_module: bool,
+    pub(super) lean_source_path: Option<PathBuf>,
 }
 
-fn scan_worktree_modules_and_sources(
+pub(super) fn scan_worktree_modules_and_sources(
     canon_wt: &Path,
     effective_lean_path: &str,
     tc_lib: Option<&Path>,
     src_roots: &[PathBuf],
-) -> (
+) -> Result<(
     std::collections::BTreeMap<String, ScannedOleanModule>,
     std::collections::BTreeMap<String, (PathBuf, FastFileStatKey)>,
     Vec<FastFileStatKey>,
-) {
+)> {
     let mut modules = std::collections::BTreeMap::new();
     let mut watched_stats = Vec::new();
     let mut seen_watched = std::collections::HashSet::new();
@@ -4282,16 +4282,35 @@ fn scan_worktree_modules_and_sources(
             if modules.contains_key(&mod_name) {
                 continue;
             }
-            let olean_entry = digest_olean_path_entry(path);
-            let olean_hash = fs::read(path)
-                .map(|bytes| blake3::hash(&bytes).to_hex().to_string())
-                .unwrap_or_else(|_| blake3::hash(&olean_entry.bytes).to_hex().to_string());
-            let olean_stat = fast_file_stat_key(path);
-            let olean_mtime_ns = olean_stat.as_ref().map(|s| s.mtime_ns).unwrap_or(0);
-            if let Some(sk) = olean_stat {
-                if seen_watched.insert(sk.path.clone()) {
-                    watched_stats.push(sk);
+            // D7: ONE stable observation per artifact (#D7-01): the hash, the imports and the
+            // watched stat all come from the same `digest_olean_path_entry` read (which goes
+            // through the stat-trusted process digest memo). An unstable or unparseable artifact
+            // (e.g. a concurrent rebuild) is retried, then fails the attach closed (#D7-02).
+            let mut observed = None;
+            for _ in 0..3 {
+                let e = digest_olean_path_entry(path);
+                if let (Some(h), Some(sig), true) = (e.hashes[0].clone(), e.stats[0], e.deps.is_some()) {
+                    observed = Some((e, h, sig));
+                    break;
                 }
+            }
+            let Some((olean_entry, olean_hash, sig)) = observed else {
+                anyhow::bail!(
+                    "`.olean` `{}` of `{mod_name}` could not be read as one stable, parseable observation (concurrent rebuild?): pool.attach fails closed; retry once the build settles",
+                    path.display()
+                );
+            };
+            let olean_mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
+            let sk = FastFileStatKey {
+                path: path.to_path_buf(),
+                dev: sig.dev,
+                ino: sig.ino,
+                size: sig.size,
+                mtime_ns: olean_mtime_ns,
+                ctime_ns: sig.ctime_ns(),
+            };
+            if seen_watched.insert(sk.path.clone()) {
+                watched_stats.push(sk);
             }
             let lean_source_path = module_name_to_lean_path(&mod_name, src_roots);
             let (import_specs, is_module) = olean_entry
@@ -4303,7 +4322,7 @@ fn scan_worktree_modules_and_sources(
                     olean_path: path.to_path_buf(),
                     olean_hash,
                     olean_mtime_ns,
-                    deps: olean_entry.deps.unwrap_or_default(),
+                    deps: olean_entry.deps.unwrap_or_default(), // `Some` checked above
                     import_specs,
                     is_module,
                     lean_source_path,
@@ -4364,7 +4383,7 @@ fn scan_worktree_modules_and_sources(
         }
     }
 
-    (modules, lean_sources, watched_stats)
+    Ok((modules, lean_sources, watched_stats))
 }
 
 /// Executable-only scope of a workspace: `lean_exe` roots that no `lean_lib` of the same package
@@ -4925,6 +4944,7 @@ fn audit_cow_pool_closure_oleans(
         None => build_synthetic_project_config(canon_wt, toolchain, lean_bin, src_roots),
     };
     let policy = CowAuditPolicy::resolve(&cfg, eff_policy);
+    let gate_t0 = std::time::Instant::now();
 
     let owned_snap;
     let snap: &ClosureSnapshot = match bound_closure {
@@ -4986,6 +5006,11 @@ fn audit_cow_pool_closure_oleans(
         _ => needs_audit.extend(mods.iter().map(|(m, _)| m.clone())),
     }
 
+    eprintln!(
+        "[turbo-lean] pool gate `{closure_label}`: source/package hygiene over {} module(s) {:.1}s",
+        mods.len(),
+        gate_t0.elapsed().as_secs_f64()
+    );
     let memo = COW_POOL_AUDITED_CLOSURES.get_or_init(Default::default);
     let memo_key = {
         let mut h = blake3::Hasher::new();
@@ -5033,7 +5058,7 @@ fn audit_cow_pool_closure_oleans(
                 policy.matches_ambient
                     && lookup.is_audited_in_store(store, &cfg, effective_lean_path, m, path)
             } else {
-                lookup.is_replayed_in_store(store, &cfg, effective_lean_path, path)
+                lookup.is_replayed_in_store(store, &cfg, effective_lean_path, m, path)
             };
         memo_hits += usize::from(memo_hit);
         store_hits += usize::from(store_hit);
@@ -5529,6 +5554,7 @@ fn attach_worktree_internal(
     env_vars: &std::collections::HashMap<String, String>,
     exclude_modules: &[String],
 ) -> Result<std::sync::Arc<std::sync::Mutex<AttachedWorktree>>> {
+    let attach_t0 = std::time::Instant::now();
     let canon_wt = fs::canonicalize(worktree)
         .with_context(|| format!("Worktree path does not exist: {}", worktree.display()))?;
     anyhow::ensure!(
@@ -5551,7 +5577,8 @@ fn attach_worktree_internal(
         &effective_lean_path,
         tc_lib.as_deref(),
         &src_roots,
-    );
+    )?;
+    let scan_s = attach_t0.elapsed().as_secs_f64();
     let dirty_lean_paths = detect_worktree_dirty_lean_paths(&canon_wt);
     let mut dirty_module_names: std::collections::HashSet<String> = dirty_lean_paths
         .iter()
@@ -5685,6 +5712,7 @@ fn attach_worktree_internal(
         .export_view_label(&base_imports_csv, tc_lib.as_deref())
         .unwrap_or_else(|| full_base_label.clone());
 
+    let snapshot_s = attach_t0.elapsed().as_secs_f64();
     // Fail-closed kernel replay & source-hygiene audit on ALL non-toolchain `.olean`s admitted
     // into `base_closure_prefix` BEFORE spawning or warming any Zygote master. Keyed by
     // `full_base_label` so private proof edits in `.olean.private` are always kernel-replayed.
@@ -5701,6 +5729,11 @@ fn attach_worktree_internal(
         Some(&base_closure),
     )?;
 
+    eprintln!(
+        "[turbo-lean] pool.attach timing `{}`: scan {scan_s:.1}s, snapshot {snapshot_s:.1}s, gate {:.1}s",
+        canon_wt.display(),
+        attach_t0.elapsed().as_secs_f64()
+    );
     let (delta_modules_digest, attach_delta_label) =
         compute_delta_hashes(&canon_wt, &delta_modules, &dirty_lean_paths);
 

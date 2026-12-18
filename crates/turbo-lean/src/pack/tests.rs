@@ -2637,6 +2637,7 @@ fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hma
         "mismatched toolchain_hash or replay_version must never install local replay HMAC rows"
     );
     assert!(!dst.has_kernel_replayed_olean(
+        "Dep.ForeignTc",
         &"33".repeat(32),
         &"44".repeat(32),
         crate::zygote::ZYGOTE_REPLAY_VERSION,
@@ -2644,6 +2645,7 @@ fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hma
         &[]
     ));
     assert!(!dst.has_kernel_replayed_olean(
+        "Dep.WrongVer",
         &"55".repeat(32),
         &"66".repeat(32),
         crate::zygote::ZYGOTE_REPLAY_VERSION + 99,
@@ -2891,7 +2893,7 @@ fn test_uver7_migration_purges_locks_sidecars_and_pending_deferred_spools() -> R
     let uv: i64 = migrated
         .conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-    assert_eq!(uv, 8);
+    assert_eq!(uv, crate::db::STATE_DB_SCHEMA_VERSION);
     assert!(
         !migrated.has_cached_action_readonly("pre-epoch-v7-action", "trusted")?,
         "pre-v8 pending deferred-pack spools must be purged before replay_pending_deferred_packs"

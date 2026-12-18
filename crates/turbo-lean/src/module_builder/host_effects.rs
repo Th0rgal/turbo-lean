@@ -2933,7 +2933,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
             if !replay_batch.is_audited_in_store(store, &cfg, &replay_lp, m, path) {
                 pending_audit.push(m.clone());
             }
-        } else if !replay_batch.is_replayed_in_store(store, &cfg, &replay_lp, path) {
+        } else if !replay_batch.is_replayed_in_store(store, &cfg, &replay_lp, m, path) {
             pending_replay.push(m.clone());
         }
     }
@@ -3835,6 +3835,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
                 if snap_batch.is_replayed_in_store_with_binds_policy(
                     &worker_store,
                     cfg,
+                    m,
                     &snap_olean,
                     binds_policy,
                 ) {

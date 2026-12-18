@@ -392,6 +392,20 @@ pub(crate) fn ensure_bound_audit_closure(
     Ok((mat.search_path.clone(), mat.dir.clone()))
 }
 
+/// Fails if any module of `snap` no longer resolves along the live search path to the same
+/// `.olean` and companions it was scanned from (`ClosureSnapshot::rebind` observed a change), so
+/// authority computed from the snapshot is only published while the live closure still matches.
+pub(crate) fn ensure_live_closure_unchanged(snap: &ClosureSnapshot, phase: &'static str) -> Result<()> {
+    let binding = snap.rebind();
+    anyhow::ensure!(
+        binding != ClosureBinding::Changed,
+        "Live `.olean` closure changed before `{}` ({}): fail-closed",
+        phase,
+        snap.bind_failure_detail(binding)
+    );
+    Ok(())
+}
+
 pub(crate) fn snapshot_parent_search_path(snap: &ClosureSnapshot) -> Option<String> {
     let mat = snap.materialized.as_ref()?;
     #[cfg(target_os = "linux")]
@@ -540,7 +554,9 @@ pub(crate) fn snapshot_authority_recorder<'a>(
 ) -> Result<impl FnMut(&[String], &[String]) -> Result<()> + 'a> {
     let mut prepare = snapshot_authority_preparer(store, cfg, snap, live_lean_path_env, extra_root_lib)?;
     Ok(move |replayed: &[String], audited: &[String]| {
-        for row in prepare(replayed, audited)? { row.record(store)?; }
+        for row in prepare(replayed, audited)? {
+            store.install_authority_rows(&[row.as_row()], &row.roots)?;
+        }
         Ok(())
     })
 }
@@ -553,16 +569,15 @@ pub(crate) struct VerifiedAuthorityRow {
     environment: String,
     policy: Option<String>,
     toolchain: String,
-    roots: std::sync::Arc<[PathBuf]>,
+    pub(crate) roots: std::sync::Arc<[PathBuf]>,
 }
 
 impl VerifiedAuthorityRow {
-    pub(crate) fn record(&self, store: &TurboStore) -> Result<()> {
-        match &self.policy {
-            Some(policy) => store.record_kernel_audited_olean(&self.artifact, &self.environment,
-                ZYGOTE_REPLAY_VERSION, &self.toolchain, policy, &self.module, &self.roots),
-            None => store.record_kernel_replayed_olean(&self.artifact, &self.environment,
-                ZYGOTE_REPLAY_VERSION, &self.toolchain, &self.module, &self.roots),
+    pub(crate) fn as_row(&self) -> crate::db::AuthorityRow<'_> {
+        crate::db::AuthorityRow {
+            module_name: &self.module, artifact_digest: &self.artifact,
+            environment_digest: &self.environment, replay_version: ZYGOTE_REPLAY_VERSION,
+            toolchain_hash: &self.toolchain, policy_digest: self.policy.as_deref(),
         }
     }
 }
@@ -1305,13 +1320,35 @@ pub(crate) fn replay_and_audit_on_bound_snapshot(
     let _ = ensure_bound_audit_closure(snap, "replay_and_audit_after_replay")?;
     if !sorted_audit.is_empty() {
         let chunks: Vec<&[String]> = sorted_audit.chunks(audit_batch.max(1)).collect();
+        // D3: audit children load their chunk's import closure too; weigh and admit them the
+        // same way as replay slices (heaviest first, estimates within the memory budget).
+        let audit_mem_budget_mb = replay_memory_budget_mb();
+        // A budget no slice reaches a quarter of: estimates only, never split (audit chunks
+        // are already sized by `audit_batch`).
+        let chunk_est_mb: Vec<u64> = match audit_mem_budget_mb {
+            Some(_) => {
+                plan_memory_weighted_replay_slices(
+                    cfg,
+                    &parent_snap_lp,
+                    chunks.iter().map(|c| c.to_vec()).collect(),
+                    u64::MAX / 8,
+                )
+                .1
+            }
+            None => vec![0; chunks.len()],
+        };
+        let audit_admission =
+            MemoryAdmission::new(audit_mem_budget_mb.map_or(0, replay_anon_budget_mb));
+        let mut audit_order: Vec<usize> = (0..chunks.len()).collect();
+        audit_order.sort_by_key(|&i| std::cmp::Reverse(chunk_est_mb[i]));
         // One budget-derived cap for this fan-out, sized at the same worker count the
         // fan-out reads (`replay_jobs_env`); the worker count below is clamped by the
         // budget's parallelism too. This path audits trusted artifacts only.
         let audit_budget = super::replay_worker_budget_with_jobs(super::replay_jobs_env(), false);
         let audit_rlimit_mb = audit_budget
             .per_worker_memory_mb
-            .map(super::rlimit_mb_for_worker_share);
+            .map(super::rlimit_mb_for_worker_share)
+            .or(audit_mem_budget_mb);
         let parallelism = super::replay_jobs_env()
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
@@ -1351,14 +1388,21 @@ pub(crate) fn replay_and_audit_on_bound_snapshot(
                 for _ in 0..parallelism {
                     let (done_tx, next_idx, first_err) = (done_tx.clone(), &next_idx, &first_err);
                     let chunks = &chunks;
+                    let (audit_order, chunk_est_mb, audit_admission) =
+                        (&audit_order, &chunk_est_mb, &audit_admission);
                     s.spawn(move || loop {
-                        if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                        let failed = || first_err.lock().map(|g| g.is_some()).unwrap_or(true);
+                        if failed() {
                             break;
                         }
-                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= chunks.len() {
+                        let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if pos >= audit_order.len() {
                             break;
                         }
+                        let idx = audit_order[pos];
+                        let Some(_slot) = audit_admission.acquire(chunk_est_mb[idx], &failed) else {
+                            break;
+                        };
                         if let Err(e) =
                             ensure_bound_audit_closure(snap, "replay_and_audit_before_chunk")
                                 .and_then(|(chunk_lp, _)| {
@@ -1466,6 +1510,206 @@ pub(crate) fn verify_proof_irrelevant_olean_update_exec(
 /// reachable from `mod_names`, then partition `mod_names` into topological closure slices of at
 /// most `batch_size` such that no module outside a slice transitively bridges two modules in that
 /// slice (so `importModulesCore` on the slice's frontier never imports any target in the slice).
+/// The memory budget kernel replay plans against: an operator `TURBO_LEAN_MAX_MEMORY_MB`, else
+/// the detected cgroup budget (D1). `None` (no budget known) keeps count-only scheduling.
+pub(super) fn replay_memory_budget_mb() -> Option<u64> {
+    let explicit = std::env::var("TURBO_LEAN_MAX_MEMORY_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0);
+    combine_replay_budgets(explicit, crate::shm_cache::cgroup_capped_budget_mb())
+}
+
+/// An operator budget never plans past the detected cgroup budget (#D3-02).
+pub(super) fn combine_replay_budgets(explicit: Option<u64>, cgroup: Option<u64>) -> Option<u64> {
+    match (explicit, cgroup) {
+        (Some(e), Some(c)) => Some(e.min(c)),
+        (e, c) => e.or(c),
+    }
+}
+
+/// Share of the memory budget the admitted children's estimated private (anonymous) RSS may
+/// use: the rest stays page cache for the shared, mmapped `.olean` closure they all read
+/// (EXP-C03: admitting ~100% of `memory.high` to children left no page cache and livelocked in
+/// reclaim). `TURBO_LEAN_REPLAY_ANON_BUDGET_PCT`, default 50.
+pub(super) fn replay_anon_budget_mb(budget_mb: u64) -> u64 {
+    let pct = std::env::var("TURBO_LEAN_REPLAY_ANON_BUDGET_PCT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&p| (1..=100).contains(&p))
+        .unwrap_or(50);
+    (budget_mb.saturating_mul(pct) / 100).max(1)
+}
+
+/// Modules per slice once a slice's estimate exceeds a quarter of the budget: such a child loads
+/// most of the closure anyway, so fewer modules per child bound the work lost to a failure and
+/// let bisection reach single modules quickly.
+const HEAVY_REPLAY_SLICE_MODULES: usize = 4;
+
+/// Estimated peak RSS (MiB) of a replay child for `closure_bytes` of imported `.olean`s:
+/// `TURBO_LEAN_REPLAY_CLOSURE_RSS_PCT` percent (default 150) of the closure plus 512 MiB.
+pub(super) fn replay_slice_rss_estimate_mb(closure_bytes: u64) -> u64 {
+    let pct = std::env::var("TURBO_LEAN_REPLAY_CLOSURE_RSS_PCT")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(150);
+    512u64.saturating_add((closure_bytes / (1024 * 1024)).saturating_mul(pct) / 100)
+}
+
+/// D3: split slices whose estimated child RSS exceeds a quarter of `budget_mb` into contiguous
+/// runs of at most [`HEAVY_REPLAY_SLICE_MODULES`] (slices list their modules in global
+/// topological order, so a contiguous run keeps the "no outside module bridges two members"
+/// invariant), and return each slice's RSS estimate from the `.olean` bytes of the union of
+/// its members' transitive (non-toolchain) import closures.
+pub(super) fn plan_memory_weighted_replay_slices(
+    cfg: &crate::module_builder::ProjectConfig,
+    lean_path_env: &str,
+    batches: Vec<Vec<String>>,
+    budget_mb: u64,
+) -> (Vec<Vec<String>>, Vec<u64>) {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(lean_path_env).collect();
+    if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
+        dirs.push(cfg.toolchain_lib_lean.clone());
+    }
+    let tc_gh = (!cfg.lean_githash.is_empty()).then_some(cfg.lean_githash.as_str());
+    plan_replay_slices_with(batches, budget_mb, |m| {
+        let Some(p) = crate::module_builder::resolve_olean_along_search_dirs(&dirs, m) else {
+            return ModuleCost::Unknown;
+        };
+        if !cfg.toolchain_lib_lean.as_os_str().is_empty()
+            && crate::module_builder::is_verified_toolchain_olean_file(&cfg.toolchain_lib_lean, tc_gh, &p)
+        {
+            return ModuleCost::Toolchain;
+        }
+        match (
+            crate::module_builder::read_olean_binary_imports_cached(&p),
+            fs::metadata(&p),
+        ) {
+            (Ok((imps, _)), Ok(md)) => {
+                ModuleCost::Known(imps.into_iter().map(|i| i.module).collect(), md.len())
+            }
+            _ => ModuleCost::Unknown,
+        }
+    })
+}
+
+/// Estimate input for one module of a replay slice's import closure.
+#[derive(Clone)]
+pub(super) enum ModuleCost {
+    /// Non-toolchain module: its direct imports and its own `.olean` bytes.
+    Known(Vec<String>, u64),
+    /// A verified toolchain artifact: zero estimated cost, imports not followed.
+    Toolchain,
+    /// Unresolved, unreadable header or missing metadata (#D3-02): the slice's cost is unknown.
+    Unknown,
+}
+
+/// Estimate of a slice whose closure cost is unknown: admitted only when nothing else runs.
+pub(super) const UNKNOWN_SLICE_ESTIMATE_MB: u64 = u64::MAX / 4;
+
+/// D3 planner over an injectable cost lookup: split slices whose estimate exceeds a quarter of
+/// `budget_mb` into contiguous runs of at most [`HEAVY_REPLAY_SLICE_MODULES`] (slices list their
+/// modules in global topological order, so a contiguous run keeps the "no outside module bridges
+/// two members" invariant), and estimate each slice from the `.olean` bytes of the union of its
+/// members' transitive import closures (shared dependencies counted once per slice). A slice
+/// touching any [`ModuleCost::Unknown`] module gets [`UNKNOWN_SLICE_ESTIMATE_MB`].
+pub(super) fn plan_replay_slices_with(
+    batches: Vec<Vec<String>>,
+    budget_mb: u64,
+    lookup: impl Fn(&str) -> ModuleCost,
+) -> (Vec<Vec<String>>, Vec<u64>) {
+    let mut memo: std::collections::HashMap<String, ModuleCost> = std::collections::HashMap::new();
+    let mut cost = |m: &str| -> ModuleCost {
+        memo.entry(m.to_string()).or_insert_with(|| lookup(m)).clone()
+    };
+    let mut estimate = |members: &[String]| -> u64 {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut work: Vec<String> = members.to_vec();
+        let mut total = 0u64;
+        while let Some(m) = work.pop() {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            match cost(&m) {
+                ModuleCost::Known(imps, bytes) => {
+                    total = total.saturating_add(bytes);
+                    work.extend(imps.into_iter().filter(|i| !seen.contains(i)));
+                }
+                ModuleCost::Toolchain => {}
+                ModuleCost::Unknown => return UNKNOWN_SLICE_ESTIMATE_MB,
+            }
+        }
+        replay_slice_rss_estimate_mb(total)
+    };
+    let mut out_batches = Vec::with_capacity(batches.len());
+    let mut out_est = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let est = estimate(&batch);
+        if est.saturating_mul(4) > budget_mb && batch.len() > HEAVY_REPLAY_SLICE_MODULES {
+            for chunk in batch.chunks(HEAVY_REPLAY_SLICE_MODULES) {
+                out_est.push(estimate(chunk));
+                out_batches.push(chunk.to_vec());
+            }
+        } else {
+            out_est.push(est);
+            out_batches.push(batch);
+        }
+    }
+    (out_batches, out_est)
+}
+
+/// Admission of replay children by estimated RSS (D3): a child starts only when the running
+/// estimates plus its own fit the budget, or when nothing else runs (an over-budget slice runs
+/// alone, bounded by its `RLIMIT_DATA`). A zero budget admits everything (count-only scheduling).
+pub(super) struct MemoryAdmission {
+    budget_mb: u64,
+    in_use_mb: std::sync::Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+pub(super) struct AdmissionSlot<'a> {
+    admission: &'a MemoryAdmission,
+    mb: u64,
+}
+
+impl Drop for AdmissionSlot<'_> {
+    fn drop(&mut self) {
+        let mut g = self.admission.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        *g = g.saturating_sub(self.mb);
+        drop(g);
+        self.admission.cv.notify_all();
+    }
+}
+
+impl MemoryAdmission {
+    pub(super) fn new(budget_mb: u64) -> Self {
+        Self { budget_mb, in_use_mb: std::sync::Mutex::new(0), cv: std::sync::Condvar::new() }
+    }
+
+    /// Wait for room for `est_mb`; `None` once `cancelled()` (another slice failed).
+    pub(super) fn acquire(&self, est_mb: u64, cancelled: &dyn Fn() -> bool) -> Option<AdmissionSlot<'_>> {
+        let est = if self.budget_mb == 0 { 0 } else { est_mb };
+        let mut g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            // Checked before every grant, also after a wake-up that found room (#D3-01).
+            if cancelled() {
+                return None;
+            }
+            if self.budget_mb == 0 || *g == 0 || g.saturating_add(est) <= self.budget_mb {
+                break;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, std::time::Duration::from_millis(500))
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+        *g = g.saturating_add(est);
+        Some(AdmissionSlot { admission: self, mb: est })
+    }
+}
+
 pub(super) fn build_replay_closure_batches(
     cfg: &crate::module_builder::ProjectConfig,
     mod_names: &[String],
@@ -1699,6 +1943,16 @@ pub(crate) fn replay_with_slot_limit(
     };
     let batches = build_replay_closure_batches(cfg, mod_names, lean_path_env, slice_cap)
         .unwrap_or_else(|_| mod_names.iter().map(|s| vec![s.clone()]).collect());
+    // D3: weigh every slice by the `.olean` bytes of the import closure its child loads, split
+    // heavy slices, and admit slices so their estimates fit the memory budget (heaviest first).
+    let mem_budget_mb = (!is_untrusted).then(replay_memory_budget_mb).flatten();
+    let (batches, slice_est_mb) = match mem_budget_mb {
+        Some(budget_mb) => plan_memory_weighted_replay_slices(cfg, lean_path_env, batches, budget_mb),
+        None => {
+            let n = batches.len();
+            (batches, vec![0; n])
+        }
+    };
     // One replay budget for this fan-out, sized at the same worker count the fan-out
     // reads (`replay_jobs_env`, so a pre-clamped `TURBO_LEAN_REPLAY_JOBS` drives both):
     // the worker count is clamped by the budget's own parallelism (how many estimated
@@ -1723,10 +1977,26 @@ pub(crate) fn replay_with_slot_limit(
     let per_worker_rlimit_mb = if is_untrusted {
         None
     } else {
+        // Without an operator budget, a detected (cgroup) budget still bounds any one child:
+        // a slice that cannot fit fails (and bisects) instead of evicting the page cache.
         replay_budget
             .per_worker_memory_mb
             .map(super::rlimit_mb_for_worker_share)
+            .or(mem_budget_mb)
     };
+    let admission = MemoryAdmission::new(mem_budget_mb.map_or(0, replay_anon_budget_mb));
+    let mut order: Vec<usize> = (0..batches.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(slice_est_mb[i]));
+    if let Some(b) = mem_budget_mb {
+        let top: Vec<String> = order.iter().take(3).map(|&i| slice_est_mb[i].to_string()).collect();
+        eprintln!(
+            "[turbo-lean] kernel replay plan: {} slice(s) of {} module(s), budget {b} MiB (children admitted within {} MiB), heaviest estimates [{}] MiB",
+            batches.len(),
+            mod_names.len(),
+            replay_anon_budget_mb(b),
+            top.join(", ")
+        );
+    }
     crate::module_builder::timeline!("partition", (mod_names.len(), batches.len(), parallelism));
     let replay = |slice: &[String], statuses: &mut Vec<std::process::ExitStatus>| -> Result<()> {
         #[cfg(all(test, unix))]
@@ -1868,14 +2138,20 @@ pub(crate) fn replay_with_slot_limit(
             let (done_tx, run_replay_slice, batches) =
                 (done_tx.clone(), &run_replay_slice, &batches);
             let (next_idx, first_err, set_err) = (&next_idx, &first_err, &set_err);
+            let (order, slice_est_mb, admission) = (&order, &slice_est_mb, &admission);
             s.spawn(move || loop {
-                if first_err.lock().map(|g| g.is_some()).unwrap_or(true) {
+                let failed = || first_err.lock().map(|g| g.is_some()).unwrap_or(true);
+                if failed() {
                     break;
                 }
-                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if idx >= batches.len() {
+                let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pos >= order.len() {
                     break;
                 }
+                let idx = order[pos];
+                let Some(_slot) = admission.acquire(slice_est_mb[idx], &failed) else {
+                    break;
+                };
                 if let Err(e) = run_replay_slice(&batches[idx]) {
                     set_err(e);
                     break;
@@ -3183,7 +3459,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
                     &node.olean_path,
                 )
             } else {
-                replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, &node.olean_path)
+                replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, mod_name, &node.olean_path)
             };
             if is_ver {
                 if let Ok(td) =
@@ -3205,6 +3481,7 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
                             store,
                             &cfg,
                             &lean_path_env,
+                            mod_name,
                             &node.olean_path,
                         )
                     };
@@ -3223,14 +3500,14 @@ pub(crate) fn compute_project_transitive_csimp_posture_digest(
             all_cached_verified = false;
         }
         for (ext_mod, ext_path) in &ext_oleans {
-            let is_ver = replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path);
+            let is_ver = replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path);
             if is_ver {
                 if let Ok(td) =
                     crate::module_builder::compute_module_artifact_tier_digests_with_policy(
                         ext_path, true,
                     )
                 {
-                    if replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path) {
+                    if replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path) {
                         verified_in_store.insert(ext_mod.clone(), td.full.clone());
                         let ck = csimp_observation_cache_action_key(&td.full);
                         if let Ok(Some(outs)) = store.get_cached_action(&ck, "trusted") {
@@ -4260,5 +4537,141 @@ mod module_kernel_audit_reply_tests {
                 "expected fail-closed Err for `{label}`, got {res:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_admission_tests {
+    use super::*;
+
+    #[test]
+    fn admission_fits_estimates_in_budget_and_runs_oversized_alone() {
+        let adm = MemoryAdmission::new(10_000);
+        let never = || false;
+        let a = adm.acquire(6_000, &never).unwrap();
+        // A second 6 GB child must wait until the first finishes.
+        let started = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _b = adm.acquire(6_000, &never).unwrap();
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!started.load(std::sync::atomic::Ordering::SeqCst), "over budget: must wait");
+            drop(a);
+        });
+        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+        // A slice estimated above the whole budget still runs, alone.
+        let big = adm.acquire(50_000, &never).unwrap();
+        assert!(adm.acquire(1, &|| true).is_none(), "cancelled while waiting behind it");
+        drop(big);
+        // Zero budget: count-only scheduling, never waits.
+        let free = MemoryAdmission::new(0);
+        let _x = free.acquire(u64::MAX / 2, &never).unwrap();
+        let _y = free.acquire(u64::MAX / 2, &never).unwrap();
+    }
+
+    #[test]
+    fn rss_estimate_scales_with_closure_bytes() {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("TURBO_LEAN_REPLAY_CLOSURE_RSS_PCT");
+        assert_eq!(replay_slice_rss_estimate_mb(0), 512);
+        assert_eq!(replay_slice_rss_estimate_mb(10 * 1024 * 1024 * 1024), 512 + 15_360);
+        assert!(replay_slice_rss_estimate_mb(u64::MAX) >= 512, "saturating");
+    }
+
+    #[test]
+    fn cancellation_is_checked_before_every_grant() {
+        // Already cancelled with zero usage: no grant.
+        let adm = MemoryAdmission::new(10);
+        assert!(adm.acquire(1, &|| true).is_none());
+        // Cancelled while waiting, then the blocking slot is released: the waiter is not admitted.
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let held = adm.acquire(8, &|| false).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                barrier.wait();
+                adm.acquire(8, &|| cancelled.load(std::sync::atomic::Ordering::SeqCst)).is_some()
+            });
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(held);
+            assert!(!h.join().unwrap(), "a cancelled waiter must not be admitted after release");
+        });
+    }
+
+    fn graph_cost(
+        g: &'static [(&'static str, &'static [&'static str], u64)],
+        unknown: &'static [&'static str],
+    ) -> impl Fn(&str) -> ModuleCost {
+        move |m: &str| {
+            if unknown.contains(&m) {
+                return ModuleCost::Unknown;
+            }
+            match g.iter().find(|(n, _, _)| *n == m) {
+                Some((_, imps, mb)) => ModuleCost::Known(
+                    imps.iter().map(|s| s.to_string()).collect(),
+                    mb * 1024 * 1024,
+                ),
+                None => ModuleCost::Toolchain,
+            }
+        }
+    }
+
+    #[test]
+    fn heavy_slice_splits_into_contiguous_4_4_3_and_counts_shared_deps_once() {
+        let _g = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("TURBO_LEAN_REPLAY_CLOSURE_RSS_PCT");
+        static G: &[(&str, &[&str], u64)] = &[
+            ("Base", &["Init"], 4000),
+            ("T0", &["Base"], 1), ("T1", &["Base"], 1), ("T2", &["Base"], 1), ("T3", &["Base"], 1),
+            ("T4", &["Base"], 1), ("T5", &["Base"], 1), ("T6", &["Base"], 1), ("T7", &["Base"], 1),
+            ("T8", &["Base"], 1), ("T9", &["Base"], 1), ("T10", &["Base"], 1),
+        ];
+        let targets: Vec<String> = (0..11).map(|i| format!("T{i}")).collect();
+        let (batches, est) = plan_replay_slices_with(vec![targets.clone()], 8_000, graph_cost(G, &[]));
+        assert_eq!(batches.iter().map(Vec::len).collect::<Vec<_>>(), vec![4, 4, 3]);
+        assert_eq!(batches.concat(), targets, "exact target set, original order, no duplicates");
+        // Shared `Base` (4000 MiB) counted once per slice: 512 + 1.5 * (4000 + 4) MiB.
+        assert_eq!(est[0], 512 + (4004 * 150) / 100);
+        // A light slice is not split.
+        let (b2, _) = plan_replay_slices_with(vec![targets.clone()], 1_000_000, graph_cost(G, &[]));
+        assert_eq!(b2.len(), 1);
+    }
+
+    #[test]
+    fn unknown_closure_costs_are_admitted_alone() {
+        static G: &[(&str, &[&str], u64)] = &[("A", &["Hdr"], 1), ("B", &["Gone"], 1), ("Hdr", &[], 1)];
+        let (_, est) = plan_replay_slices_with(
+            vec![vec!["A".into()], vec!["B".into()]],
+            10_000,
+            graph_cost(G, &["Hdr", "Gone"]),
+        );
+        assert_eq!(est, vec![UNKNOWN_SLICE_ESTIMATE_MB, UNKNOWN_SLICE_ESTIMATE_MB]);
+        // Two unknown-cost slices never run together under a known budget.
+        let adm = MemoryAdmission::new(10_000);
+        let first = adm.acquire(est[0], &|| false).unwrap();
+        let second_started = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _b = adm.acquire(est[1], &|| false).unwrap();
+                second_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!second_started.load(std::sync::atomic::Ordering::SeqCst));
+            drop(first);
+        });
+        assert!(second_started.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn operator_budget_never_exceeds_the_cgroup_budget() {
+        assert_eq!(combine_replay_budgets(Some(64_000), Some(20_000)), Some(20_000));
+        assert_eq!(combine_replay_budgets(Some(8_000), Some(20_000)), Some(8_000));
+        assert_eq!(combine_replay_budgets(None, Some(20_000)), Some(20_000));
+        assert_eq!(combine_replay_budgets(Some(8_000), None), Some(8_000));
+        assert_eq!(combine_replay_budgets(None, None), None);
     }
 }

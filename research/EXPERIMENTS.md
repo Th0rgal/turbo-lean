@@ -137,5 +137,25 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 - **PARTIAL**: `5ba7a076` → `5417bd5e`. [Receipt](programs/cold-build/EXP-A08.md), [78 runs](programs/cold-build/EXP-A08.csv), [pairs and traces](programs/cold-build/EXP-A08.json). G won 10/12 fast pairs but Cedar 16j regressed 13.53% wall and 18.24% CPU. Keep opt-in. One VM destroyed, $0.50 closed.
 
 ### `EXP-A09` — Writer-side authority commits and reusable sync lanes
+- Integrated `a5050728` (#893) before review. Use the same module-bound authority installer inside the group transaction, without publishing uncommitted MACs to the connection memo. Retain memory-weighted replay admission.
 - **PROTOTYPE** on `db80f594`. Same opt-in controls as A08. Keep live, ancestry, snapshot and policy validation on the accepting thread; enqueue the resulting rows and CSimp actions for the same transaction as the module. Metadata-only hits still drain through the writer. A failed group fails the build. Admission no longer waits for those writes, but artifact locks, snapshot preparation and remote operations can still take time.
 - **Hypothesis**: reusing up to six sync lanes removes repeated thread startup for singleton groups (275/288 in C16G). Limit groups to 128 file items, drain every barrier reply and join workers at writer exit. Measure `cas_prepare`→`cas_prepared`→`cas_enqueue`, `authority_prepare`→`authority_prepared`, `ingest_wait`→`ingest_ready`, `cas_metadata` and transaction overlap on separate fast and audit traces. Require wins without CPU regressions across both widths and both corpora before promotion. No default change.
+
+### `EXP-C03` — Portable signed replay authority, memory-weighted replay, single daemon identity (Stage 1)
+- **Program / Epoch**: Program C (Epoch 3), branch `exp/multi-agent/epoch3-portable-authority-and-32agent-ladder` @ `bcba6e70` (base `50348b7`; H-B11 excluded).
+- **Corpus / Host**: unmodified `riemann-hypothesis` `6825a872` (15,930 modules), boat `xlarge` 16 vCPU / 32 GiB, Ubuntu Git 2.43.
+- **Measured Result**:
+  - **Authority bundles (H-C3a) work.** 5,938/5,938 rows granted in a fresh store, reused identically to the origin store. All tamper, untrusted-key and missing-trust-root cases refused. A flipped `.olean` byte gave 1 `digest_mismatch` and 563 dependents `env_mismatch`.
+  - **D3 v1 livelocked (`R-16`).** Three heavy children were admitted under a 22.6 GiB `memory.high`: PSI 20–32%, 865 GiB read, stalled at ~6k rows.
+  - **D3 v2 is stable but slow.** With children admitted within 50% of the budget, PSI stayed ≤ 4.9% but replay ran at only ~82 rows/min, because estimates are ~2× low.
+  - **No `pool.attach` completed**, so the `turbo_pool` ladder and the `< 60 s` / `< 5 s` attach targets were not measurable.
+  - **Hygiene phase** now takes 6–42 s.
+  - **`stock_lake` ladder** N=1/4/16/32: 6.1/14.2/32.5/29.1 checks/min, all correct.
+  - **`turbo_mcp`** ran in process but every check was refused by D9 (16 root causes) or D10 (TauCeti `downloadCacheService` ownership). It accepted nothing wrongly.
+  - **D11**: authority rows are bound to the exact turbo-lean build.
+  - Receipt: [`benchmarks/exp_c03_stage1_receipt.json`](../benchmarks/exp_c03_stage1_receipt.json).
+- **Outcome**: **`PARTIAL`**.
+  - Confirmed: the H-C3a mechanism and its soundness negatives, D3 v2 livelock prevention, D6/D8 (unit tests), fast hygiene.
+  - Not achieved: full cold attach, attach latency targets, the 3-arm ladder, D9.
+  - New: D10, D11, D3 estimate miscalibration.
+  - Details: [`programs/multi-agent/EXP-C03.md`](programs/multi-agent/EXP-C03.md).

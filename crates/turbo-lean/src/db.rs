@@ -455,10 +455,10 @@ const KERNEL_REPLAYED_OLEANS_AUTH_DDL: &str = "
         environment_digest TEXT NOT NULL,
         replay_version INTEGER NOT NULL,
         toolchain_hash TEXT NOT NULL,
-        module_name TEXT NOT NULL DEFAULT '',
+        module_name TEXT NOT NULL,
         replay_mac TEXT NOT NULL,
         verified_at INTEGER NOT NULL,
-        PRIMARY KEY (artifact_digest, environment_digest, replay_version, toolchain_hash)
+        PRIMARY KEY (module_name, artifact_digest, environment_digest, replay_version, toolchain_hash)
     );
 ";
 
@@ -469,10 +469,10 @@ const KERNEL_AUDITED_OLEANS_AUTH_DDL: &str = "
         replay_version INTEGER NOT NULL,
         toolchain_hash TEXT NOT NULL,
         policy_digest TEXT NOT NULL,
-        module_name TEXT NOT NULL DEFAULT '',
+        module_name TEXT NOT NULL,
         audit_mac TEXT NOT NULL,
         verified_at INTEGER NOT NULL,
-        PRIMARY KEY (artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest)
+        PRIMARY KEY (module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest)
     );
 ";
 
@@ -497,6 +497,9 @@ const REPLAY_AUTHORITY_TABLES: [&str; 4] = [
     "kernel_audited_oleans_auth",
     "verified_import_cones",
 ];
+
+/// `PRAGMA user_version` of `state.db`; v9 binds module names into authority rows (H-C3a-01).
+pub(crate) const STATE_DB_SCHEMA_VERSION: i64 = 9;
 
 const VERIFIER_REPLAY_HMAC_KEY_FILENAME: &str = ".verifier_replay_hmac_key";
 
@@ -569,30 +572,6 @@ fn mac_eq(stored: &str, expected: &str) -> bool {
             == 0
 }
 
-fn compute_kernel_replay_mac(
-    key: &[u8; 32],
-    artifact_digest: &str,
-    environment_digest: &str,
-    replay_version: u32,
-    toolchain_hash: &str,
-) -> String {
-    let epoch = crate::TURBO_LEAN_BUILD_EPOCH;
-    let mut msg = Vec::with_capacity(
-        80 + epoch.len() + artifact_digest.len() + environment_digest.len() + toolchain_hash.len(),
-    );
-    msg.extend_from_slice(b"turbo-lean-verifier-replay-mac-v2\n");
-    msg.extend_from_slice(&(epoch.len() as u64).to_le_bytes());
-    msg.extend_from_slice(epoch.as_bytes());
-    msg.extend_from_slice(&(artifact_digest.len() as u64).to_le_bytes());
-    msg.extend_from_slice(artifact_digest.as_bytes());
-    msg.extend_from_slice(&(environment_digest.len() as u64).to_le_bytes());
-    msg.extend_from_slice(environment_digest.as_bytes());
-    msg.extend_from_slice(&replay_version.to_le_bytes());
-    msg.extend_from_slice(&(toolchain_hash.len() as u64).to_le_bytes());
-    msg.extend_from_slice(toolchain_hash.as_bytes());
-    blake3::keyed_hash(key, &msg).to_hex().to_string()
-}
-
 fn compute_import_cone_mac(key: &[u8; 32], cone_digest: &str, toolchain_hash: &str) -> String {
     let mut h = blake3::Hasher::new_keyed(key);
     h.update(b"turbo-lean-verified-import-cone-mac-v1\n");
@@ -604,35 +583,59 @@ fn compute_import_cone_mac(key: &[u8; 32], cone_digest: &str, toolchain_hash: &s
     h.finalize().to_hex().to_string()
 }
 
-fn compute_kernel_audit_mac(
-    key: &[u8; 32],
-    artifact_digest: &str,
-    environment_digest: &str,
-    replay_version: u32,
-    toolchain_hash: &str,
-    policy_digest: &str,
-) -> String {
-    let epoch = crate::TURBO_LEAN_BUILD_EPOCH;
-    let mut msg = Vec::with_capacity(
-        96 + epoch.len()
-            + artifact_digest.len()
-            + environment_digest.len()
-            + toolchain_hash.len()
-            + policy_digest.len(),
-    );
-    msg.extend_from_slice(b"turbo-lean-verifier-audit-mac-v2\n");
-    msg.extend_from_slice(&(epoch.len() as u64).to_le_bytes());
-    msg.extend_from_slice(epoch.as_bytes());
-    msg.extend_from_slice(&(artifact_digest.len() as u64).to_le_bytes());
-    msg.extend_from_slice(artifact_digest.as_bytes());
-    msg.extend_from_slice(&(environment_digest.len() as u64).to_le_bytes());
-    msg.extend_from_slice(environment_digest.as_bytes());
-    msg.extend_from_slice(&replay_version.to_le_bytes());
-    msg.extend_from_slice(&(toolchain_hash.len() as u64).to_le_bytes());
-    msg.extend_from_slice(toolchain_hash.as_bytes());
-    msg.extend_from_slice(&(policy_digest.len() as u64).to_le_bytes());
-    msg.extend_from_slice(policy_digest.as_bytes());
-    blake3::keyed_hash(key, &msg).to_hex().to_string()
+/// Keyed MAC of a replay row (`policy_digest = None`) or an audit row. The v3 domains bind the
+/// canonical module name (H-C3a-01): a row recorded under one name never authenticates another
+/// name with the same digest tuple, and v2 rows (digest tuple only) never verify.
+fn compute_kernel_authority_mac(key: &[u8; 32], row: &AuthorityRow<'_>) -> String {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(match row.policy_digest {
+        None => b"turbo-lean-verifier-replay-mac-v3\n".as_slice(),
+        Some(_) => b"turbo-lean-verifier-audit-mac-v3\n".as_slice(),
+    });
+    let parts = [crate::TURBO_LEAN_BUILD_EPOCH, row.module_name, row.artifact_digest, row.environment_digest, row.toolchain_hash];
+    for part in parts.into_iter().chain(row.policy_digest) {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    h.update(&row.replay_version.to_le_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+/// One kernel-replay (`policy_digest = None`) or audit (`Some(policy)`) authority row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthorityRow<'a> {
+    pub(crate) module_name: &'a str,
+    pub(crate) artifact_digest: &'a str,
+    pub(crate) environment_digest: &'a str,
+    pub(crate) replay_version: u32,
+    pub(crate) toolchain_hash: &'a str,
+    pub(crate) policy_digest: Option<&'a str>,
+}
+
+impl AuthorityRow<'_> {
+    fn is_well_formed(&self) -> bool {
+        !self.module_name.is_empty()
+            && !self.artifact_digest.is_empty()
+            && !self.environment_digest.is_empty()
+            && self.replay_version > 0
+            && !self.toolchain_hash.is_empty()
+    }
+}
+
+/// Test-only fault injection for `TurboStore::install_authority_rows`.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthorityInstallFault {
+    /// The store declines the batch as if it had lost replay-authority eligibility.
+    Decline,
+    /// The batch fails after writing this many rows (inside its transaction).
+    FailAfter(usize),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AUTHORITY_INSTALL_FAULT: std::cell::Cell<Option<AuthorityInstallFault>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn fill_os_csprng_bytes(buf: &mut [u8]) -> Result<()> {
@@ -849,7 +852,7 @@ fn template_shm_path() -> (PathBuf, u32) {
     let uid = unsafe { libc::geteuid() };
     (
         shm_base.join(format!(
-            "turbo_lean_template_state_v10_{}_{}.db",
+            "turbo_lean_template_state_v11_{}_{}.db",
             crate::build_epoch_short(),
             uid
         )),
@@ -936,8 +939,21 @@ struct AuthoritySnapshot {
     lookups: u32,
     sql_queries: u64,
     loaded: Option<(String, u32)>,
-    replayed: std::collections::HashMap<(String, String), String>,
-    audited: std::collections::HashMap<(String, String, String), String>,
+    rows: std::collections::HashMap<AuthoritySnapshotKey, String>,
+}
+
+/// `(module_name, artifact_digest, environment_digest, policy_digest)`: `None` for replay rows.
+type AuthoritySnapshotKey = (String, String, String, Option<String>);
+
+impl AuthoritySnapshot {
+    fn key(row: &AuthorityRow<'_>) -> AuthoritySnapshotKey {
+        (
+            row.module_name.to_string(),
+            row.artifact_digest.to_string(),
+            row.environment_digest.to_string(),
+            row.policy_digest.map(str::to_string),
+        )
+    }
 }
 
 const AUTHORITY_SNAPSHOT_THRESHOLD: u32 = 8;
@@ -1094,10 +1110,10 @@ impl TurboStore {
         conn.execute_batch(sqlite_tuning_pragmas(remote_fs_kind(root).is_some()))?;
         verify_sqlite_files_in_dir_nofollow(&root_fd)?;
         let version = || conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0));
-        if version()? < 8 {
+        if version()? < STATE_DB_SCHEMA_VERSION {
             if guard.is_none() { guard = Some(lock_init()?); }
             let uver = version()?;
-            if uver < 8 { Self::initialize_schema(&conn, root, uver)?; }
+            if uver < STATE_DB_SCHEMA_VERSION { Self::initialize_schema(&conn, root, uver)?; }
             verify_sqlite_files_in_dir_nofollow(&root_fd)?;
         }
         drop(guard);
@@ -1166,13 +1182,14 @@ impl TurboStore {
                      path_key TEXT PRIMARY KEY, mtime_sec INTEGER NOT NULL, mtime_nsec INTEGER NOT NULL,
                      size_bytes INTEGER NOT NULL, split_key TEXT NOT NULL, updated_at INTEGER NOT NULL
                  );
-                 PRAGMA user_version = 8;
+                 PRAGMA user_version = {};
                  COMMIT;",
                 WORKTREE_LEASES_DDL,
                 KERNEL_REPLAYED_OLEANS_DDL,
                 KERNEL_REPLAYED_OLEANS_AUTH_DDL,
                 KERNEL_AUDITED_OLEANS_AUTH_DDL,
-                VERIFIED_IMPORT_CONES_DDL
+                VERIFIED_IMPORT_CONES_DDL,
+                STATE_DB_SCHEMA_VERSION
             );
             conn.execute_batch(&schema)?;
             if !template_path.exists() {
@@ -1190,36 +1207,41 @@ impl TurboStore {
                 let _ = fs::remove_file(tmp);
             }
         } else {
-            crate::pack::purge_pre_epoch_locks_sidecars_durable(root)?;
+            if uver < 8 {
+                crate::pack::purge_pre_epoch_locks_sidecars_durable(root)?;
+            }
             let tx = write_tx(conn)?;
+            // v9 keys both authority tables by module name (H-C3a-01): rows of older shapes are
+            // dropped, never reinterpreted (their v2 MACs authenticate no name either).
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS kernel_replayed_oleans_auth;
+                 DROP TABLE IF EXISTS kernel_audited_oleans_auth;",
+            )?;
             for (since, ddl) in [
                 (2, WORKTREE_LEASES_DDL),
                 (3, KERNEL_REPLAYED_OLEANS_DDL),
-                (4, KERNEL_REPLAYED_OLEANS_AUTH_DDL),
-                (7, KERNEL_AUDITED_OLEANS_AUTH_DDL),
+                (9, KERNEL_REPLAYED_OLEANS_AUTH_DDL),
+                (9, KERNEL_AUDITED_OLEANS_AUTH_DDL),
             ] {
                 if uver < since {
                     tx.execute_batch(ddl)?;
                 }
             }
-            for table in [
-                "file_stat_cache",
-                "file_split_cache",
-                "lake_env_cache",
-                "inflight_leases",
-                "attestations",
-                "action_outputs",
-                "actions",
-            ]
-            .into_iter()
-            .chain(REPLAY_AUTHORITY_TABLES)
-            {
+            // Before v8 every cache table is stale; v8 -> v9 only changes authority identity.
+            let stale_caches: &[&str] = if uver < 8 {
+                &["file_stat_cache", "file_split_cache", "lake_env_cache", "inflight_leases", "attestations", "action_outputs", "actions"]
+            } else {
+                &[]
+            };
+            for &table in stale_caches.iter().chain(REPLAY_AUTHORITY_TABLES.iter()) {
                 if has_table(table)? {
                     tx.execute(&format!("DELETE FROM {table}"), [])?;
                 }
             }
-            let _ = unlink_store_nofollow(root, &root.join("file_splits.sst"));
-            tx.execute_batch("PRAGMA user_version = 8;")?;
+            if uver < 8 {
+                let _ = unlink_store_nofollow(root, &root.join("file_splits.sst"));
+            }
+            tx.execute_batch(&format!("PRAGMA user_version = {STATE_DB_SCHEMA_VERSION};"))?;
             tx.commit()?;
         }
         Ok(())
@@ -2569,10 +2591,7 @@ impl TurboStore {
         anyhow::ensure!(items.len() <= 128, "CAS group exceeds file limit");
         ensure_checked_integrity_pragmas(&self.conn)?;
         if actions.is_empty() {
-            let tx = write_tx(&self.conn)?;
-            let result = rows.iter().try_for_each(|row| row.record(self)).and_then(|_| tx.commit().map_err(Into::into));
-            self.reset_authority_snapshot();
-            return result;
+            return self.install_verified_group_rows(rows, None);
         }
         let _guard = acquire_cas_publication_guard(&self.root)?;
         crate::module_builder::timeline!("ingest_wait", actions.len());
@@ -2722,7 +2741,7 @@ impl TurboStore {
             }
             drop(ins_blob);
             stage.borrowed = borrowed;
-            for row in rows { row.record(self)?; }
+            self.install_verified_group_rows(rows, Some(&tx))?;
             for ((lease, duration, range), count) in actions.iter().zip(waiters) {
                 let outputs = &entries[range.clone()];
                 let manifest = self.validate_manifest(lease, outputs)?;
@@ -3547,6 +3566,9 @@ impl TurboStore {
             && !path_is_inside_any_disallowed_root(&key_path, disallowed_roots)
     }
 
+    /// Records one replay authority row through `install_authority_rows`. `Ok(false)`: the store
+    /// declined it (checkout-local / project-writable stores never hold replay authority; the
+    /// verification still succeeded and later runs simply re-run kernel replay).
     pub(crate) fn record_kernel_replayed_olean(
         &self,
         artifact_digest: &str,
@@ -3555,55 +3577,111 @@ impl TurboStore {
         toolchain_hash: &str,
         module_name: &str,
         disallowed_roots: &[PathBuf],
-    ) -> Result<()> {
-        anyhow::ensure!(
-            !artifact_digest.is_empty()
-                && !environment_digest.is_empty()
-                && replay_version > 0
-                && !toolchain_hash.is_empty(),
-            "Refusing to record empty kernel-replay authority row (fail-closed)"
-        );
-        if !self.is_store_outside_disallowed_roots(disallowed_roots) {
-            // Checkout-local / project-writable stores are never granted replay authority;
-            // verification still succeeds, and subsequent runs will always re-run kernel replay.
-            return Ok(());
-        }
-        let Some(key) = get_or_create_verified_replay_hmac_key_checked(&self.root, disallowed_roots)? else {
-            return Ok(());
-        };
-        let replay_mac = compute_kernel_replay_mac(
-            &key,
+    ) -> Result<bool> {
+        let row = AuthorityRow {
+            module_name,
             artifact_digest,
             environment_digest,
             replay_version,
             toolchain_hash,
-        );
-        let now = now_unix();
-        self.upsert(
-            "INSERT INTO kernel_replayed_oleans_auth (
-                artifact_digest, environment_digest, replay_version, toolchain_hash, module_name, replay_mac, verified_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(artifact_digest, environment_digest, replay_version, toolchain_hash) DO UPDATE SET
-                module_name = excluded.module_name,
-                replay_mac = excluded.replay_mac,
-                verified_at = excluded.verified_at",
-            params![
-                artifact_digest,
-                environment_digest,
-                i64::from(replay_version),
-                toolchain_hash,
-                module_name,
-                replay_mac,
-                now
-            ],
-        )?;
-        self.note_authority_row(
-            (artifact_digest, environment_digest, replay_version, toolchain_hash),
-            None,
-            replay_mac,
-        );
+            policy_digest: None,
+        };
+        Ok(self.install_authority_rows(&[row], disallowed_roots)?.is_some())
+    }
+
+    /// Publishes `rows` in one transaction: all of them or none (H-C3a-06). `Ok(None)` when this
+    /// store declines replay authority (inside a disallowed root, or no verifiable HMAC key);
+    /// otherwise the `(replay, audit)` rows actually written. A malformed row (empty module name,
+    /// digest or toolchain, replay version 0) fails the whole batch closed.
+    pub(crate) fn install_authority_rows(
+        &self,
+        rows: &[AuthorityRow<'_>],
+        disallowed_roots: &[PathBuf],
+    ) -> Result<Option<(usize, usize)>> {
+        self.install_authority_rows_inner(rows, disallowed_roots, None)
+    }
+
+    fn install_verified_group_rows(&self, rows: &[crate::zygote::VerifiedAuthorityRow], outer: Option<&rusqlite::Transaction<'_>>) -> Result<()> {
+        let Some(first) = rows.first() else { return Ok(()); };
+        anyhow::ensure!(rows.iter().all(|row| row.roots == first.roots), "Mixed authority roots");
+        let borrowed: Vec<_> = rows.iter().map(|row| row.as_row()).collect();
+        self.install_authority_rows_inner(&borrowed, &first.roots, outer)?;
         Ok(())
+    }
+
+    fn install_authority_rows_inner(
+        &self, rows: &[AuthorityRow<'_>], disallowed_roots: &[PathBuf],
+        outer: Option<&rusqlite::Transaction<'_>>,
+    ) -> Result<Option<(usize, usize)>> {
+        anyhow::ensure!(
+            rows.iter().all(AuthorityRow::is_well_formed),
+            "Refusing to record an empty or unnamed kernel-replay/audit authority row (fail-closed)"
+        );
+        #[cfg(test)]
+        let fault = AUTHORITY_INSTALL_FAULT.with(std::cell::Cell::get);
+        #[cfg(test)]
+        if fault == Some(AuthorityInstallFault::Decline) {
+            return Ok(None);
+        }
+        if !self.is_store_outside_disallowed_roots(disallowed_roots) {
+            return Ok(None);
+        }
+        if rows.is_empty() {
+            return Ok(Some((0, 0)));
+        }
+        let Some(key) = get_or_create_verified_replay_hmac_key_checked(&self.root, disallowed_roots)? else {
+            return Ok(None);
+        };
+        let macs: Vec<String> = rows.iter().map(|r| compute_kernel_authority_mac(&key, r)).collect();
+        let now = now_unix();
+        let owned = outer.is_none().then(|| write_tx(&self.conn)).transpose()?;
+        let tx = outer.or(owned.as_ref()).context("Missing authority transaction")?;
+        let (mut replay, mut audit) = (0usize, 0usize);
+        {
+            let mut ins_replay = tx.prepare_cached(
+                "INSERT INTO kernel_replayed_oleans_auth (
+                    module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, replay_mac, verified_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(module_name, artifact_digest, environment_digest, replay_version, toolchain_hash) DO UPDATE SET
+                    replay_mac = excluded.replay_mac,
+                    verified_at = excluded.verified_at",
+            )?;
+            let mut ins_audit = tx.prepare_cached(
+                "INSERT INTO kernel_audited_oleans_auth (
+                    module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest, audit_mac, verified_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest) DO UPDATE SET
+                    audit_mac = excluded.audit_mac,
+                    verified_at = excluded.verified_at",
+            )?;
+            for (r, mac) in rows.iter().zip(&macs) {
+                #[cfg(test)]
+                if fault == Some(AuthorityInstallFault::FailAfter(replay + audit)) {
+                    anyhow::bail!("Injected authority install failure after {} rows", replay + audit);
+                }
+                let (m, a, e, v, tc) = (
+                    r.module_name,
+                    r.artifact_digest,
+                    r.environment_digest,
+                    i64::from(r.replay_version),
+                    r.toolchain_hash,
+                );
+                match r.policy_digest {
+                    None => replay += ins_replay.execute(params![m, a, e, v, tc, mac, now])?,
+                    Some(p) => audit += ins_audit.execute(params![m, a, e, v, tc, p, mac, now])?,
+                }
+            }
+        }
+        // The group owner resets the memo after commit or rollback. Never
+        // expose a provisional authority MAC through the connection cache.
+        let Some(owned) = owned else { return Ok(Some((replay, audit))); };
+        owned.commit()?;
+        for (r, mac) in rows.iter().zip(macs) {
+            self.note_authority_row(r, mac);
+        }
+        Ok(Some((replay, audit)))
     }
 
     pub(crate) fn load_verified_replay_hmac_key(
@@ -3689,43 +3767,38 @@ impl TurboStore {
         Ok(())
     }
 
+    /// Whether this store holds `row` under a MAC that verifies with `key`.
+    pub(crate) fn has_authority_row_with_key(&self, key: &[u8; 32], row: &AuthorityRow<'_>) -> bool {
+        row.is_well_formed()
+            && self
+                .authority_row_mac(row)
+                .is_some_and(|stored| mac_eq(&stored, &compute_kernel_authority_mac(key, row)))
+    }
+
     pub(crate) fn has_kernel_replayed_olean_with_key(
         &self,
         key: &[u8; 32],
+        module_name: &str,
         artifact_digest: &str,
         environment_digest: &str,
         replay_version: u32,
         toolchain_hash: &str,
     ) -> bool {
-        if artifact_digest.is_empty()
-            || environment_digest.is_empty()
-            || replay_version == 0
-            || toolchain_hash.is_empty()
-        {
-            return false;
-        }
-        let Some(stored_mac) = self.authority_row_mac(
+        let row = AuthorityRow {
+            module_name,
             artifact_digest,
             environment_digest,
             replay_version,
             toolchain_hash,
-            None,
-        ) else {
-            return false;
+            policy_digest: None,
         };
-        let expected_mac = compute_kernel_replay_mac(
-            key,
-            artifact_digest,
-            environment_digest,
-            replay_version,
-            toolchain_hash,
-        );
-        mac_eq(&stored_mac, &expected_mac)
+        self.has_authority_row_with_key(key, &row)
     }
 
     #[cfg(test)]
     pub(crate) fn has_kernel_replayed_olean(
         &self,
+        module_name: &str,
         artifact_digest: &str,
         environment_digest: &str,
         replay_version: u32,
@@ -3737,6 +3810,7 @@ impl TurboStore {
         };
         self.has_kernel_replayed_olean_with_key(
             &key,
+            module_name,
             artifact_digest,
             environment_digest,
             replay_version,
@@ -3744,7 +3818,9 @@ impl TurboStore {
         )
     }
 
+    /// Records one audit authority row through `install_authority_rows` (`Ok(false)`: declined).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn record_kernel_audited_olean(
         &self,
         artifact_digest: &str,
@@ -3754,91 +3830,38 @@ impl TurboStore {
         policy_digest: &str,
         module_name: &str,
         disallowed_roots: &[PathBuf],
-    ) -> Result<()> {
-        anyhow::ensure!(
-            !artifact_digest.is_empty()
-                && !environment_digest.is_empty()
-                && replay_version > 0
-                && !toolchain_hash.is_empty(),
-            "Refusing to record empty kernel-audit authority row (fail-closed)"
-        );
-        if !self.is_store_outside_disallowed_roots(disallowed_roots) {
-            return Ok(());
-        }
-        let Some(key) = get_or_create_verified_replay_hmac_key_checked(&self.root, disallowed_roots)? else {
-            return Ok(());
-        };
-        let audit_mac = compute_kernel_audit_mac(
-            &key,
+    ) -> Result<bool> {
+        let row = AuthorityRow {
+            module_name,
             artifact_digest,
             environment_digest,
             replay_version,
             toolchain_hash,
-            policy_digest,
-        );
-        let now = now_unix();
-        self.upsert(
-            "INSERT INTO kernel_audited_oleans_auth (
-                artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest, module_name, audit_mac, verified_at
-             )
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest) DO UPDATE SET
-                module_name = excluded.module_name,
-                audit_mac = excluded.audit_mac,
-                verified_at = excluded.verified_at",
-            params![
-                artifact_digest,
-                environment_digest,
-                i64::from(replay_version),
-                toolchain_hash,
-                policy_digest,
-                module_name,
-                audit_mac,
-                now
-            ],
-        )?;
-        self.note_authority_row(
-            (artifact_digest, environment_digest, replay_version, toolchain_hash),
-            Some(policy_digest),
-            audit_mac,
-        );
-        Ok(())
+            policy_digest: Some(policy_digest),
+        };
+        Ok(self.install_authority_rows(&[row], disallowed_roots)?.is_some())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn has_kernel_audited_olean_with_key(
         &self,
         key: &[u8; 32],
+        module_name: &str,
         artifact_digest: &str,
         environment_digest: &str,
         replay_version: u32,
         toolchain_hash: &str,
         policy_digest: &str,
     ) -> bool {
-        if artifact_digest.is_empty()
-            || environment_digest.is_empty()
-            || replay_version == 0
-            || toolchain_hash.is_empty()
-        {
-            return false;
-        }
-        let Some(stored_mac) = self.authority_row_mac(
+        let row = AuthorityRow {
+            module_name,
             artifact_digest,
             environment_digest,
             replay_version,
             toolchain_hash,
-            Some(policy_digest),
-        ) else {
-            return false;
+            policy_digest: Some(policy_digest),
         };
-        let expected_mac = compute_kernel_audit_mac(
-            key,
-            artifact_digest,
-            environment_digest,
-            replay_version,
-            toolchain_hash,
-            policy_digest,
-        );
-        mac_eq(&stored_mac, &expected_mac)
+        self.has_authority_row_with_key(key, &row)
     }
 
     /// Starts a new authority-lookup batch (see `AuthoritySnapshot`).
@@ -3852,168 +3875,174 @@ impl TurboStore {
         self.authority_snapshot.borrow().sql_queries
     }
 
-    /// Stored MAC of the replay row (`policy_digest = None`) or audit row: from the batch
-    /// snapshot once it is loaded, else from one single-row `SELECT`.
-    fn authority_row_mac(
-        &self,
-        artifact_digest: &str,
-        environment_digest: &str,
-        replay_version: u32,
-        toolchain_hash: &str,
-        policy_digest: Option<&str>,
-    ) -> Option<String> {
+    /// Stored MAC of `row` (keyed by module name, digests, version, toolchain and policy): from
+    /// the batch snapshot once it is loaded, else from one single-row `SELECT`.
+    fn authority_row_mac(&self, row: &AuthorityRow<'_>) -> Option<String> {
         let mut snap = self.authority_snapshot.borrow_mut();
         let is_loaded = |snap: &AuthoritySnapshot| {
             snap.loaded
                 .as_ref()
-                .is_some_and(|(tc, v)| tc == toolchain_hash && *v == replay_version)
+                .is_some_and(|(tc, v)| tc == row.toolchain_hash && *v == row.replay_version)
         };
         if !is_loaded(&snap) {
             snap.lookups += 1;
             if snap.lookups > AUTHORITY_SNAPSHOT_THRESHOLD {
                 snap.sql_queries += 2;
-                if let Ok((replayed, audited)) = self.load_authority_rows(toolchain_hash, replay_version) {
-                    snap.replayed = replayed;
-                    snap.audited = audited;
-                    snap.loaded = Some((toolchain_hash.to_string(), replay_version));
+                if let Ok(rows) = self.load_authority_rows(row.toolchain_hash, row.replay_version) {
+                    snap.rows = rows;
+                    snap.loaded = Some((row.toolchain_hash.to_string(), row.replay_version));
                 }
             }
         }
         if is_loaded(&snap) {
-            let (a, e) = (artifact_digest.to_string(), environment_digest.to_string());
-            return match policy_digest {
-                None => snap.replayed.get(&(a, e)).cloned(),
-                Some(p) => snap.audited.get(&(a, e, p.to_string())).cloned(),
-            };
+            return snap.rows.get(&AuthoritySnapshot::key(row)).cloned();
         }
         snap.sql_queries += 1;
         drop(snap);
-        let v = i64::from(replay_version);
-        let row = match policy_digest {
+        let (m, a, e, v, tc) = (
+            row.module_name,
+            row.artifact_digest,
+            row.environment_digest,
+            i64::from(row.replay_version),
+            row.toolchain_hash,
+        );
+        let res = match row.policy_digest {
             None => self.conn.prepare_cached(
                 "SELECT replay_mac FROM kernel_replayed_oleans_auth
-                 WHERE artifact_digest = ?1 AND environment_digest = ?2 AND replay_version = ?3 AND toolchain_hash = ?4
+                 WHERE module_name = ?1 AND artifact_digest = ?2 AND environment_digest = ?3 AND replay_version = ?4 AND toolchain_hash = ?5
                  LIMIT 1",
-            ).and_then(|mut st| {
-                st.query_row(params![artifact_digest, environment_digest, v, toolchain_hash], |r| r.get(0))
-            }),
+            ).and_then(|mut st| st.query_row(params![m, a, e, v, tc], |r| r.get(0))),
             Some(p) => self.conn.prepare_cached(
                 "SELECT audit_mac FROM kernel_audited_oleans_auth
-                 WHERE artifact_digest = ?1 AND environment_digest = ?2 AND replay_version = ?3 AND toolchain_hash = ?4 AND policy_digest = ?5
+                 WHERE module_name = ?1 AND artifact_digest = ?2 AND environment_digest = ?3 AND replay_version = ?4 AND toolchain_hash = ?5 AND policy_digest = ?6
                  LIMIT 1",
-            ).and_then(|mut st| {
-                st.query_row(params![artifact_digest, environment_digest, v, toolchain_hash, p], |r| r.get(0))
-            }),
+            ).and_then(|mut st| st.query_row(params![m, a, e, v, tc, p], |r| r.get(0))),
         };
-        row.ok()
+        res.ok()
     }
 
-    #[allow(clippy::type_complexity)]
     fn load_authority_rows(
         &self,
         toolchain_hash: &str,
         replay_version: u32,
-    ) -> rusqlite::Result<(
-        std::collections::HashMap<(String, String), String>,
-        std::collections::HashMap<(String, String, String), String>,
-    )> {
+    ) -> rusqlite::Result<std::collections::HashMap<AuthoritySnapshotKey, String>> {
         let v = i64::from(replay_version);
-        let replayed = self
-            .conn
-            .prepare(
-                "SELECT artifact_digest, environment_digest, replay_mac FROM kernel_replayed_oleans_auth
-                 WHERE toolchain_hash = ?1 AND replay_version = ?2",
-            )?
-            .query_map(params![toolchain_hash, v], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        let audited = self
-            .conn
-            .prepare(
-                "SELECT artifact_digest, environment_digest, policy_digest, audit_mac FROM kernel_audited_oleans_auth
-                 WHERE toolchain_hash = ?1 AND replay_version = ?2",
-            )?
-            .query_map(params![toolchain_hash, v], |r| {
-                Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok((replayed, audited))
+        let mut rows = std::collections::HashMap::new();
+        for sql in [
+            "SELECT module_name, artifact_digest, environment_digest, NULL, replay_mac FROM kernel_replayed_oleans_auth
+             WHERE toolchain_hash = ?1 AND replay_version = ?2",
+            "SELECT module_name, artifact_digest, environment_digest, policy_digest, audit_mac FROM kernel_audited_oleans_auth
+             WHERE toolchain_hash = ?1 AND replay_version = ?2",
+        ] {
+            for r in self.conn.prepare(sql)?.query_map(params![toolchain_hash, v], |r| {
+                Ok(((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?), r.get(4)?))
+            })? {
+                let (k, mac) = r?;
+                rows.insert(k, mac);
+            }
+        }
+        Ok(rows)
     }
 
     /// Keeps a loaded snapshot in step with a row this process just wrote.
-    fn note_authority_row(
-        &self,
-        key: (&str, &str, u32, &str),
-        policy_digest: Option<&str>,
-        mac: String,
-    ) {
-        let (a, e, v, tc) = key;
+    fn note_authority_row(&self, row: &AuthorityRow<'_>, mac: String) {
         let mut snap = self.authority_snapshot.borrow_mut();
-        if snap.loaded.as_ref().is_some_and(|(t, ver)| t == tc && *ver == v) {
-            match policy_digest {
-                None => snap.replayed.insert((a.to_string(), e.to_string()), mac),
-                Some(p) => snap.audited.insert((a.to_string(), e.to_string(), p.to_string()), mac),
-            };
+        if snap.loaded.as_ref().is_some_and(|(t, v)| t == row.toolchain_hash && *v == row.replay_version) {
+            snap.rows.insert(AuthoritySnapshot::key(row), mac);
         }
+    }
+
+    /// Every row of the replay (`audit = false`) or audit table whose module-name-bound MAC
+    /// verifies under this store's replay HMAC key, optionally filtered by toolchain and replay
+    /// version. Rows with an empty module name or a legacy MAC domain are never exported.
+    fn export_verified_authority_rows(
+        &self,
+        audit: bool,
+        filter: Option<(&str, u32)>,
+        disallowed_roots: &[PathBuf],
+    ) -> Result<Vec<(String, String, String, u32, String, Option<String>)>> {
+        let Some(key) = self.load_verified_replay_hmac_key(disallowed_roots) else {
+            return Ok(Vec::new());
+        };
+        let sql = if audit {
+            "SELECT module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest, audit_mac
+             FROM kernel_audited_oleans_auth
+             ORDER BY module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest"
+        } else {
+            "SELECT module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, NULL, replay_mac
+             FROM kernel_replayed_oleans_auth
+             ORDER BY module_name, artifact_digest, environment_digest, replay_version, toolchain_hash"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (m, a, e, v, tc, p, stored_mac) = row?;
+            let Ok(v) = u32::try_from(v) else { continue };
+            if filter.is_some_and(|(ftc, fv)| ftc != tc || fv != v) {
+                continue;
+            }
+            let r = AuthorityRow {
+                module_name: &m,
+                artifact_digest: &a,
+                environment_digest: &e,
+                replay_version: v,
+                toolchain_hash: &tc,
+                policy_digest: p.as_deref(),
+            };
+            if r.is_well_formed() && mac_eq(&stored_mac, &compute_kernel_authority_mac(&key, &r)) {
+                out.push((m, a, e, v, tc, p));
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn export_verified_kernel_replayed_oleans(
         &self,
         disallowed_roots: &[PathBuf],
     ) -> Result<Vec<crate::pack::AttestedOleanReplay>> {
-        if !self.is_store_outside_disallowed_roots(disallowed_roots) {
-            return Ok(Vec::new());
-        }
-        let key_path = self.root.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME);
-        let Some(key) = read_verified_replay_hmac_key_file(&key_path, disallowed_roots) else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT artifact_digest, environment_digest, replay_version, toolchain_hash, module_name, replay_mac
-             FROM kernel_replayed_oleans_auth
-             ORDER BY artifact_digest ASC, environment_digest ASC, replay_version ASC, toolchain_hash ASC, module_name ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (art_dig, env_dig, rv_i64, tc_hash, mod_name, stored_mac) = row?;
-            let Ok(replay_version) = u32::try_from(rv_i64) else {
-                continue;
-            };
-            if art_dig.is_empty() || env_dig.is_empty() || replay_version == 0 || tc_hash.is_empty()
-            {
-                continue;
-            }
-            let expected_mac =
-                compute_kernel_replay_mac(&key, &art_dig, &env_dig, replay_version, &tc_hash);
-            let mac_ok = stored_mac.len() == expected_mac.len()
-                && stored_mac
-                    .as_bytes()
-                    .iter()
-                    .zip(expected_mac.as_bytes().iter())
-                    .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
-                    == 0;
-            if mac_ok {
-                out.push(crate::pack::AttestedOleanReplay {
-                    artifact_digest: art_dig,
-                    environment_digest: env_dig,
+        Ok(self
+            .export_verified_authority_rows(false, None, disallowed_roots)?
+            .into_iter()
+            .map(|(module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, _)| {
+                crate::pack::AttestedOleanReplay {
+                    artifact_digest,
+                    environment_digest,
                     replay_version,
-                    toolchain_hash: tc_hash,
-                    module_name: mod_name,
-                });
-            }
-        }
-        Ok(out)
+                    toolchain_hash,
+                    module_name,
+                }
+            })
+            .collect())
     }
 
+    /// `(module_name, artifact_digest, environment_digest, policy_digest)` of every audit row for
+    /// `(toolchain_hash, replay_version)` whose MAC verifies under this store's replay HMAC key.
+    pub(crate) fn export_verified_kernel_audited_oleans(
+        &self,
+        toolchain_hash: &str,
+        replay_version: u32,
+        disallowed_roots: &[PathBuf],
+    ) -> Result<Vec<(String, String, String, String)>> {
+        Ok(self
+            .export_verified_authority_rows(true, Some((toolchain_hash, replay_version)), disallowed_roots)?
+            .into_iter()
+            .map(|(m, a, e, _, _, p)| (m, a, e, p.unwrap_or_default()))
+            .collect())
+    }
+
+    /// Installs the eligible attested replay rows of a trusted pack in one transaction and
+    /// returns how many were written (0 when the store declines replay authority).
     pub(crate) fn import_attested_replayed_oleans(
         &mut self,
         replayed_oleans: &[crate::pack::AttestedOleanReplay],
@@ -4027,14 +4056,20 @@ impl TurboStore {
         {
             return Ok(0);
         }
-        let eligible: Vec<&crate::pack::AttestedOleanReplay> = replayed_oleans
+        let eligible: Vec<AuthorityRow<'_>> = replayed_oleans
             .iter()
+            .map(|r| AuthorityRow {
+                module_name: &r.module_name,
+                artifact_digest: &r.artifact_digest,
+                environment_digest: &r.environment_digest,
+                replay_version: r.replay_version,
+                toolchain_hash: &r.toolchain_hash,
+                policy_digest: None,
+            })
             .filter(|r| {
-                !r.artifact_digest.is_empty()
-                    && !r.environment_digest.is_empty()
+                r.is_well_formed()
                     && r.replay_version == crate::zygote::ZYGOTE_REPLAY_VERSION
-                    && !r.toolchain_hash.is_empty()
-                    && allowed_toolchain_hashes.contains(&r.toolchain_hash)
+                    && allowed_toolchain_hashes.contains(r.toolchain_hash)
             })
             .collect();
         // An empty allowlist (no Lean toolchain on this host) rejects every entry in the filter
@@ -4047,46 +4082,9 @@ impl TurboStore {
         if eligible.is_empty() {
             return Ok(0);
         }
-        let Some(key) = get_or_create_verified_replay_hmac_key_checked(&self.root, disallowed_roots)? else {
-            return Ok(0);
-        };
-        let now = now_unix();
-        let tx = write_tx(&self.conn)?;
-        let mut installed = 0usize;
-        {
-            let mut ins = tx.prepare_cached(
-                "INSERT INTO kernel_replayed_oleans_auth (
-                    artifact_digest, environment_digest, replay_version, toolchain_hash, module_name, replay_mac, verified_at
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(artifact_digest, environment_digest, replay_version, toolchain_hash) DO UPDATE SET
-                    module_name = excluded.module_name,
-                    replay_mac = excluded.replay_mac,
-                    verified_at = excluded.verified_at",
-            )?;
-            for r in eligible {
-                let replay_mac = compute_kernel_replay_mac(
-                    &key,
-                    &r.artifact_digest,
-                    &r.environment_digest,
-                    r.replay_version,
-                    &r.toolchain_hash,
-                );
-                ins.execute(params![
-                    r.artifact_digest,
-                    r.environment_digest,
-                    i64::from(r.replay_version),
-                    r.toolchain_hash,
-                    r.module_name,
-                    replay_mac,
-                    now
-                ])?;
-                installed += 1;
-            }
-        }
-        tx.commit()?;
-        self.reset_authority_snapshot();
-        Ok(installed)
+        Ok(self
+            .install_authority_rows(&eligible, disallowed_roots)?
+            .map_or(0, |(replay, _)| replay))
     }
 
     fn check_cas_trace_companions(&self, outputs: &[BlobEntry]) -> Result<()> {
@@ -6032,7 +6030,7 @@ fn next_staging_nanos() -> u128 {
 
 #[cfg(test)]
 thread_local! {
-    static STAGING_NANOS_HOOK: std::cell::RefCell<Option<u128>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static STAGING_NANOS_HOOK: std::cell::RefCell<Option<u128>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> { durability_barrier(&open_dir_fd(dir, false)?)?; Ok(()) }
@@ -11927,8 +11925,8 @@ mod tests {
         let uv: i64 = store
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        assert_eq!(uv, 8);
-        assert!(!store.has_kernel_replayed_olean("dig1", "env1", 2, "tc1", &[]));
+        assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
+        assert!(!store.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 2, "tc1", &[]));
         assert!(store
             .record_kernel_replayed_olean("", "env1", 2, "tc1", "M", &[])
             .is_err());
@@ -11943,12 +11941,12 @@ mod tests {
             .is_err());
 
         store.record_kernel_replayed_olean("dig1", "env1", 2, "tc1", "Dep.Good", &[])?;
-        assert!(store.has_kernel_replayed_olean("dig1", "env1", 2, "tc1", &[]));
-        assert!(!store.has_kernel_replayed_olean("dig2", "env1", 2, "tc1", &[]));
-        assert!(!store.has_kernel_replayed_olean("dig1", "env2", 2, "tc1", &[]));
-        assert!(!store.has_kernel_replayed_olean("dig1", "env1", 1, "tc1", &[]));
-        assert!(!store.has_kernel_replayed_olean("dig1", "env1", 3, "tc1", &[]));
-        assert!(!store.has_kernel_replayed_olean("dig1", "env1", 2, "tc2", &[]));
+        assert!(store.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 2, "tc1", &[]));
+        assert!(!store.has_kernel_replayed_olean("Dep.Good", "dig2", "env1", 2, "tc1", &[]));
+        assert!(!store.has_kernel_replayed_olean("Dep.Good", "dig1", "env2", 2, "tc1", &[]));
+        assert!(!store.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 1, "tc1", &[]));
+        assert!(!store.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 3, "tc1", &[]));
+        assert!(!store.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 2, "tc2", &[]));
 
         // Raw SQLite row insertion into `kernel_replayed_oleans` OR `kernel_replayed_oleans_auth`
         // without the secret `.verifier_replay_hmac_key` MAC is never accepted.
@@ -11957,16 +11955,17 @@ mod tests {
              VALUES ('raw_legacy_dig', 2, 'tc1', 'Forged', 1)",
             [],
         )?;
-        assert!(!store.has_kernel_replayed_olean("raw_legacy_dig", "env1", 2, "tc1", &[]));
+        assert!(!store.has_kernel_replayed_olean("Forged", "raw_legacy_dig", "env1", 2, "tc1", &[]));
         store.conn.execute(
             "INSERT INTO kernel_replayed_oleans_auth (artifact_digest, environment_digest, replay_version, toolchain_hash, module_name, replay_mac, verified_at)
              VALUES ('raw_forged_dig', 'env1', 2, 'tc1', 'Forged', '0000000000000000000000000000000000000000000000000000000000000000', 1)",
             [],
         )?;
-        assert!(!store.has_kernel_replayed_olean("raw_forged_dig", "env1", 2, "tc1", &[]));
+        assert!(!store.has_kernel_replayed_olean("Forged", "raw_forged_dig", "env1", 2, "tc1", &[]));
 
         // Checkout-local / disallowed store root is never granted replay authority even with a valid MAC.
         assert!(!store.has_kernel_replayed_olean(
+            "Dep.Good",
             "dig1",
             "env1",
             2,
@@ -11975,7 +11974,7 @@ mod tests {
         ));
 
         let ro = TurboStore::open(Some(&cache_dir))?;
-        assert!(ro.has_kernel_replayed_olean("dig1", "env1", 2, "tc1", &[]));
+        assert!(ro.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 2, "tc1", &[]));
 
         // Permissive key mode (`0644`) or missing key invalidates MAC verification and forces replay.
         #[cfg(unix)]
@@ -11983,16 +11982,16 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let key_path = cache_dir.join(VERIFIER_REPLAY_HMAC_KEY_FILENAME);
             fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))?;
-            assert!(!ro.has_kernel_replayed_olean("dig1", "env1", 2, "tc1", &[]));
+            assert!(!ro.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 2, "tc1", &[]));
             fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
-            assert!(ro.has_kernel_replayed_olean("dig1", "env1", 2, "tc1", &[]));
+            assert!(ro.has_kernel_replayed_olean("Dep.Good", "dig1", "env1", 2, "tc1", &[]));
         }
 
         let key = store.load_verified_replay_hmac_key(&[]).expect("hmac key");
-        assert!(!store.has_kernel_audited_olean_with_key(&key, "dig1", "env1", 2, "tc1", "pol1"));
+        assert!(!store.has_kernel_audited_olean_with_key(&key, "Root.Good", "dig1", "env1", 2, "tc1", "pol1"));
         store.record_kernel_audited_olean("dig1", "env1", 2, "tc1", "pol1", "Root.Good", &[])?;
-        assert!(store.has_kernel_audited_olean_with_key(&key, "dig1", "env1", 2, "tc1", "pol1"));
-        assert!(!store.has_kernel_audited_olean_with_key(&key, "dig1", "env1", 2, "tc1", "pol2"));
+        assert!(store.has_kernel_audited_olean_with_key(&key, "Root.Good", "dig1", "env1", 2, "tc1", "pol1"));
+        assert!(!store.has_kernel_audited_olean_with_key(&key, "Root.Good", "dig1", "env1", 2, "tc1", "pol2"));
         store.conn.execute(
             "INSERT INTO kernel_audited_oleans_auth (artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest, module_name, audit_mac, verified_at)
              VALUES ('forged_aud', 'env1', 2, 'tc1', 'pol1', 'Forged', '0000000000000000000000000000000000000000000000000000000000000000', 1)",
@@ -12000,6 +11999,7 @@ mod tests {
         )?;
         assert!(!store.has_kernel_audited_olean_with_key(
             &key,
+            "Forged",
             "forged_aud",
             "env1",
             2,
@@ -12035,23 +12035,23 @@ mod tests {
         let q0 = store.authority_sql_queries();
         for i in 0..N {
             let d = format!("d{i}");
-            assert!(store.has_kernel_replayed_olean_with_key(&key, &d, "env", 2, "tc"));
-            assert!(!store.has_kernel_replayed_olean_with_key(&key, &d, "env2", 2, "tc"));
-            assert_eq!(store.has_kernel_audited_olean_with_key(&key, &d, "env", 2, "tc", "pol"), i % 2 == 0);
-            assert!(!store.has_kernel_audited_olean_with_key(&key, &d, "env", 2, "tc", "pol2"));
+            assert!(store.has_kernel_replayed_olean_with_key(&key, &format!("M{i}"), &d, "env", 2, "tc"));
+            assert!(!store.has_kernel_replayed_olean_with_key(&key, &format!("M{i}"), &d, "env2", 2, "tc"));
+            assert_eq!(store.has_kernel_audited_olean_with_key(&key, "M", &d, "env", 2, "tc", "pol"), i % 2 == 0);
+            assert!(!store.has_kernel_audited_olean_with_key(&key, "M", &d, "env", 2, "tc", "pol2"));
         }
         // N = 500 modules, 4 lookups each: the threshold's single-row SELECTs plus one bulk load.
         let bulk = u64::from(AUTHORITY_SNAPSHOT_THRESHOLD) + 2;
         assert_eq!(store.authority_sql_queries() - q0, bulk);
         // Rows are filtered by version and toolchain, and a wrong key matches no MAC.
-        assert!(!store.has_kernel_replayed_olean_with_key(&key, "d1", "env", 3, "tc"));
-        assert!(!store.has_kernel_replayed_olean_with_key(&[7u8; 32], "d1", "env", 2, "tc"));
+        assert!(!store.has_kernel_replayed_olean_with_key(&key, "M1", "d1", "env", 3, "tc"));
+        assert!(!store.has_kernel_replayed_olean_with_key(&[7u8; 32], "M1", "d1", "env", 2, "tc"));
         // A row this process records in the batch is seen without another query.
         let q1 = store.authority_sql_queries();
         store.record_kernel_replayed_olean("new", "env", 2, "tc", "New", &[])?;
         store.record_kernel_audited_olean("new", "env", 2, "tc", "pol", "New", &[])?;
-        assert!(store.has_kernel_replayed_olean_with_key(&key, "new", "env", 2, "tc"));
-        assert!(store.has_kernel_audited_olean_with_key(&key, "new", "env", 2, "tc", "pol"));
+        assert!(store.has_kernel_replayed_olean_with_key(&key, "New", "new", "env", 2, "tc"));
+        assert!(store.has_kernel_audited_olean_with_key(&key, "New", "new", "env", 2, "tc", "pol"));
         assert_eq!(store.authority_sql_queries(), q1);
         // A forged row is loaded by the next batch but its MAC is refused.
         store.conn.execute(
@@ -12061,11 +12061,176 @@ mod tests {
         )?;
         store.reset_authority_snapshot();
         for i in 0..=AUTHORITY_SNAPSHOT_THRESHOLD as usize {
-            assert!(store.has_kernel_replayed_olean_with_key(&key, &format!("d{i}"), "env", 2, "tc"));
+            assert!(store.has_kernel_replayed_olean_with_key(&key, &format!("M{i}"), &format!("d{i}"), "env", 2, "tc"));
         }
-        assert!(!store.has_kernel_replayed_olean_with_key(&key, "forged", "env", 2, "tc"));
+        assert!(!store.has_kernel_replayed_olean_with_key(&key, "F", "forged", "env", 2, "tc"));
         assert_eq!(store.authority_sql_queries() - q1, bulk);
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    /// H-C3a-01: authority rows are keyed and MAC-bound by module name.
+    #[test]
+    fn authority_rows_bind_module_name() -> Result<()> {
+        let (dir, store) = tmp_store("authority_name_binding")?;
+        let (a, e, v, tc) = ("11".repeat(32), "22".repeat(32), 2u32, "tc");
+        assert!(store.record_kernel_replayed_olean(&a, &e, v, tc, "A.M", &[])?);
+        assert!(store.record_kernel_audited_olean(&a, &e, v, tc, "pol", "A.M", &[])?);
+        let key = store.load_verified_replay_hmac_key(&[]).expect("hmac key");
+        let replayed = |s: &TurboStore, m: &str| s.has_kernel_replayed_olean_with_key(&key, m, &a, &e, v, tc);
+        let audited = |s: &TurboStore, m: &str| s.has_kernel_audited_olean_with_key(&key, m, &a, &e, v, tc, "pol");
+        // Identical digest tuple, different name: no authority, through single-row SELECTs and
+        // through the bulk-loaded batch snapshot alike.
+        for _ in 0..=AUTHORITY_SNAPSHOT_THRESHOLD {
+            assert!(replayed(&store, "A.M") && audited(&store, "A.M"));
+            assert!(!replayed(&store, "B.M") && !audited(&store, "B.M"));
+        }
+        // Recording the second name adds a row instead of overwriting the first name's.
+        assert!(store.record_kernel_replayed_olean(&a, &e, v, tc, "B.M", &[])?);
+        assert!(store.record_kernel_audited_olean(&a, &e, v, tc, "pol", "B.M", &[])?);
+        store.reset_authority_snapshot();
+        assert!(replayed(&store, "A.M") && audited(&store, "A.M"));
+        assert!(replayed(&store, "B.M") && audited(&store, "B.M"));
+        let count = |t: &str| -> i64 {
+            store.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((count("kernel_replayed_oleans_auth"), count("kernel_audited_oleans_auth")), (2, 2));
+        // Changing only the stored name invalidates the row under both names.
+        for t in ["kernel_replayed_oleans_auth", "kernel_audited_oleans_auth"] {
+            store.conn.execute(&format!("UPDATE {t} SET module_name = 'C.M' WHERE module_name = 'A.M'"), [])?;
+        }
+        store.reset_authority_snapshot();
+        assert!(!replayed(&store, "A.M") && !audited(&store, "A.M"));
+        assert!(!replayed(&store, "C.M") && !audited(&store, "C.M"));
+        assert!(replayed(&store, "B.M") && audited(&store, "B.M"));
+        // A legacy (v2, digest-tuple-only) MAC made with the real key is not trusted either.
+        let mut msg = b"turbo-lean-verifier-replay-mac-v2\n".to_vec();
+        for part in [crate::TURBO_LEAN_BUILD_EPOCH, &a, &e] {
+            msg.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            msg.extend_from_slice(part.as_bytes());
+        }
+        msg.extend_from_slice(&v.to_le_bytes());
+        msg.extend_from_slice(&(tc.len() as u64).to_le_bytes());
+        msg.extend_from_slice(tc.as_bytes());
+        let legacy_mac = blake3::keyed_hash(&key, &msg).to_hex().to_string();
+        store.conn.execute(
+            "INSERT INTO kernel_replayed_oleans_auth (module_name, artifact_digest, environment_digest, replay_version, toolchain_hash, replay_mac, verified_at)
+             VALUES ('L.M', ?1, ?2, ?3, ?4, ?5, 1)",
+            params![a, e, i64::from(v), tc, legacy_mac],
+        )?;
+        store.reset_authority_snapshot();
+        assert!(!replayed(&store, "L.M"));
+        // Export carries exactly the rows whose name-bound MAC verifies.
+        let names = |rows: Vec<crate::pack::AttestedOleanReplay>| -> Vec<String> {
+            rows.into_iter().map(|r| r.module_name).collect()
+        };
+        assert_eq!(names(store.export_verified_kernel_replayed_oleans(&[])?), ["B.M"]);
+        let audit_rows = store.export_verified_kernel_audited_oleans(tc, v, &[])?;
+        assert_eq!(audit_rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["B.M"]);
+        // An attested import binds the attested name only.
+        let (dst_dir, mut dst) = tmp_store("authority_name_binding_dst")?;
+        let att = crate::pack::AttestedOleanReplay {
+            artifact_digest: "33".repeat(32),
+            environment_digest: "44".repeat(32),
+            replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
+            toolchain_hash: "tc_ok".into(),
+            module_name: "Dep.X".into(),
+        };
+        let unnamed = crate::pack::AttestedOleanReplay { module_name: String::new(), ..att.clone() };
+        let allowed = std::collections::HashSet::from(["tc_ok".to_string()]);
+        assert_eq!(dst.import_attested_replayed_oleans(&[att.clone(), unnamed], "trusted", &allowed, &[])?, 1);
+        let has = |m: &str| dst.has_kernel_replayed_olean(m, &att.artifact_digest, &att.environment_digest, att.replay_version, "tc_ok", &[]);
+        assert!(has("Dep.X") && !has("Dep.Y") && !has(""));
+        drop((store, dst));
+        fs::remove_dir_all(dir)?;
+        fs::remove_dir_all(dst_dir)?;
+        Ok(())
+    }
+
+    /// H-C3a-06: a batch is published whole or not at all, and a declining store reports it.
+    #[test]
+    fn install_authority_rows_is_all_or_nothing() -> Result<()> {
+        let (dir, store) = tmp_store("authority_install_atomic")?;
+        let row = |m: &'static str, p: Option<&'static str>| AuthorityRow {
+            module_name: m,
+            artifact_digest: "aa",
+            environment_digest: "ee",
+            replay_version: 2,
+            toolchain_hash: "tc",
+            policy_digest: p,
+        };
+        let rows = [row("M.A", None), row("M.A", Some("pol")), row("M.B", None), row("M.B", Some(""))];
+        let count = |t: &str| -> i64 {
+            store.conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap()
+        };
+        let counts = || (count("kernel_replayed_oleans_auth"), count("kernel_audited_oleans_auth"));
+        // A malformed (unnamed) row fails the whole batch before anything is written.
+        let mut bad = rows;
+        bad[3].module_name = "";
+        assert!(store.install_authority_rows(&bad, &[]).is_err());
+        assert_eq!(counts(), (0, 0));
+        // A store inside a disallowed root declines: nothing written, `None` reported.
+        let inside = std::slice::from_ref(&dir);
+        assert_eq!(store.install_authority_rows(&rows, inside)?, None);
+        assert!(!store.record_kernel_replayed_olean("aa", "ee", 2, "tc", "M.A", inside)?);
+        assert!(!store.record_kernel_audited_olean("aa", "ee", 2, "tc", "pol", "M.A", inside)?);
+        assert_eq!(counts(), (0, 0));
+        // Interrupted after a replay row and before the audit rows: rolled back entirely.
+        for after in [1, 3] {
+            AUTHORITY_INSTALL_FAULT.with(|f| f.set(Some(AuthorityInstallFault::FailAfter(after))));
+            let res = store.install_authority_rows(&rows, &[]);
+            AUTHORITY_INSTALL_FAULT.with(|f| f.set(None));
+            assert!(res.is_err());
+            assert_eq!(counts(), (0, 0), "fault after {after} rows");
+        }
+        // Success counts the rows actually written; a repeat refreshes the same rows.
+        assert_eq!(store.install_authority_rows(&rows, &[])?, Some((2, 2)));
+        assert_eq!(store.install_authority_rows(&rows, &[])?, Some((2, 2)));
+        assert_eq!(counts(), (2, 2));
+        let key = store.load_verified_replay_hmac_key(&[]).unwrap();
+        assert!(rows.iter().all(|r| store.has_authority_row_with_key(&key, r)));
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// H-C3a-01 migration: v8 authority tables (no name in key or MAC) are dropped and recreated;
+    /// the rest of the store is kept.
+    #[test]
+    fn sqlite_v8_to_v9_migration_drops_unnamed_authority_rows_only() -> Result<()> {
+        let (dir, store) = tmp_store("authority_v8_v9")?;
+        store.put_lake_env("proj_v8", &HashMap::from([("LEAN_PATH".to_string(), "kept".to_string())]))?;
+        store.record_kernel_replayed_olean("aa", "ee", 2, "tc", "Old.M", &[])?;
+        store.conn.execute_batch(
+            "DROP TABLE kernel_replayed_oleans_auth;
+             DROP TABLE kernel_audited_oleans_auth;
+             CREATE TABLE kernel_replayed_oleans_auth (
+                 artifact_digest TEXT NOT NULL, environment_digest TEXT NOT NULL, replay_version INTEGER NOT NULL,
+                 toolchain_hash TEXT NOT NULL, module_name TEXT NOT NULL DEFAULT '', replay_mac TEXT NOT NULL,
+                 verified_at INTEGER NOT NULL, PRIMARY KEY (artifact_digest, environment_digest, replay_version, toolchain_hash));
+             CREATE TABLE kernel_audited_oleans_auth (
+                 artifact_digest TEXT NOT NULL, environment_digest TEXT NOT NULL, replay_version INTEGER NOT NULL,
+                 toolchain_hash TEXT NOT NULL, policy_digest TEXT NOT NULL, module_name TEXT NOT NULL DEFAULT '',
+                 audit_mac TEXT NOT NULL, verified_at INTEGER NOT NULL,
+                 PRIMARY KEY (artifact_digest, environment_digest, replay_version, toolchain_hash, policy_digest));
+             INSERT INTO kernel_replayed_oleans_auth VALUES ('aa', 'ee', 2, 'tc', 'Old.M', 'mac', 1);
+             PRAGMA user_version = 8;",
+        )?;
+        drop(store);
+        let migrated = TurboStore::open(Some(&dir))?;
+        let uv: i64 = migrated.conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
+        assert!(migrated.get_lake_env("proj_v8")?.is_some(), "v8 -> v9 keeps non-authority caches");
+        let n: i64 = migrated.conn.query_row("SELECT COUNT(*) FROM kernel_replayed_oleans_auth", [], |r| r.get(0))?;
+        assert_eq!(n, 0);
+        assert!(!migrated.has_kernel_replayed_olean("Old.M", "aa", "ee", 2, "tc", &[]));
+        // The new key admits one digest tuple under two names.
+        assert!(migrated.record_kernel_replayed_olean("aa", "ee", 2, "tc", "One.M", &[])?);
+        assert!(migrated.record_kernel_replayed_olean("aa", "ee", 2, "tc", "Two.M", &[])?);
+        assert!(migrated.has_kernel_replayed_olean("One.M", "aa", "ee", 2, "tc", &[]));
+        assert!(migrated.has_kernel_replayed_olean("Two.M", "aa", "ee", 2, "tc", &[]));
+        drop(migrated);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -12126,17 +12291,17 @@ mod tests {
         let uv: i64 = migrated
             .conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        assert_eq!(uv, 8);
+        assert_eq!(uv, STATE_DB_SCHEMA_VERSION);
         assert!(migrated.get_lake_env("proj_v7")?.is_none());
         assert!(migrated
             .batch_get_file_splits(&["split_v7".to_string()])?
             .is_empty());
-        assert!(!migrated.has_kernel_replayed_olean("dig_v7", "env_v7", 2, "tc_v7", &[]));
+        assert!(!migrated.has_kernel_replayed_olean("Stale.Mod", "dig_v7", "env_v7", 2, "tc_v7", &[]));
         let key = migrated
             .load_verified_replay_hmac_key(&[])
             .expect("hmac key");
         assert!(!migrated
-            .has_kernel_audited_olean_with_key(&key, "dig_v7", "env_v7", 2, "tc_v7", "pol_v7"));
+            .has_kernel_audited_olean_with_key(&key, "Stale.Mod", "dig_v7", "env_v7", 2, "tc_v7", "pol_v7"));
         assert!(!cache_dir.join("file_splits.sst").exists());
         assert!(cache_dir.join("staging").is_dir());
         assert!(template_shm_path()
@@ -12190,33 +12355,34 @@ mod tests {
         let allowed = std::collections::HashSet::from([tc.clone()]);
         let record = |version| -> Result<()> {
             src.record_kernel_replayed_olean(&art, &env, version, &tc, "Dep.M", &[])?;
-            src.record_kernel_audited_olean(&art, &env, version, &tc, "policy", "Dep.M", &[])
+            src.record_kernel_audited_olean(&art, &env, version, &tc, "policy", "Dep.M", &[])?;
+            Ok(())
         };
         // Genuine v3 MACs over identical inputs must confer no current authority.
         record(3)?;
         let key = src.load_verified_replay_hmac_key(&[]).unwrap();
         let audited = |version| {
-            src.has_kernel_audited_olean_with_key(&key, &art, &env, version, &tc, "policy")
+            src.has_kernel_audited_olean_with_key(&key, "Dep.M", &art, &env, version, &tc, "policy")
         };
         assert!(audited(3));
-        assert!(src.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        assert!(src.has_kernel_replayed_olean("Dep.M", &art, &env, 3, &tc, &[]));
         let old = src.export_verified_kernel_replayed_oleans(&[])?;
         assert_eq!(old.len(), 1);
         assert_eq!(old[0].replay_version, 3);
         assert_eq!(dst.import_attested_replayed_oleans(&old, "trusted", &allowed, &[])?, 0);
-        assert!(!dst.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
-        assert!(!dst.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        assert!(!dst.has_kernel_replayed_olean("Dep.M", &art, &env, 3, &tc, &[]));
+        assert!(!dst.has_kernel_replayed_olean("Dep.M", &art, &env, CURRENT, &tc, &[]));
         assert!(!audited(CURRENT));
-        assert!(!src.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        assert!(!src.has_kernel_replayed_olean("Dep.M", &art, &env, CURRENT, &tc, &[]));
 
         record(CURRENT)?;
         assert!(audited(CURRENT));
-        assert!(src.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
+        assert!(src.has_kernel_replayed_olean("Dep.M", &art, &env, CURRENT, &tc, &[]));
         let mixed = src.export_verified_kernel_replayed_oleans(&[])?;
         assert_eq!(mixed.len(), 2);
         assert_eq!(dst.import_attested_replayed_oleans(&mixed, "trusted", &allowed, &[])?, 1);
-        assert!(dst.has_kernel_replayed_olean(&art, &env, CURRENT, &tc, &[]));
-        assert!(!dst.has_kernel_replayed_olean(&art, &env, 3, &tc, &[]));
+        assert!(dst.has_kernel_replayed_olean("Dep.M", &art, &env, CURRENT, &tc, &[]));
+        assert!(!dst.has_kernel_replayed_olean("Dep.M", &art, &env, 3, &tc, &[]));
         drop((src, dst));
         fs::remove_dir_all(src_dir)?;
         fs::remove_dir_all(dst_dir)?;
@@ -12259,7 +12425,7 @@ mod tests {
             )?,
             1
         );
-        assert!(store.has_kernel_replayed_olean("good", "env", current, "tc_ok", &[]));
+        assert!(store.has_kernel_replayed_olean("Dep.good", "good", "env", current, "tc_ok", &[]));
         assert!(take_replay_skip_notes_for_test().is_empty());
 
         // A mixed list: the eligible entry still installs, every other entry is named by reason.
@@ -12287,7 +12453,7 @@ mod tests {
             ("", current, "tc_ok"),
         ] {
             assert!(
-                !store.has_kernel_replayed_olean(digest, "env", version, toolchain, &[]),
+                !store.has_kernel_replayed_olean(&format!("Dep.{digest}"), digest, "env", version, toolchain, &[]),
                 "`{digest}` must not be installed"
             );
         }
@@ -14135,10 +14301,10 @@ mod sealpolicy {
 
         let sl_pre = TurboStore::open(Some(&scratch.join("b1_prekey")))?;
         sl_pre.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod", &[])?;
-        assert!(sl_pre.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]));
+        assert!(sl_pre.has_kernel_replayed_olean("Mod", &a64, &b64, 1, "tc", &[]));
         fs::remove_dir_all(sl_pre.root.join("locks"))?;
         symlink(outside.join("locks"), sl_pre.root.join("locks"))?;
-        assert!(!sl_pre.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]) && sl_pre.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod2", &[]).is_err());
+        assert!(!sl_pre.has_kernel_replayed_olean("Mod", &a64, &b64, 1, "tc", &[]) && sl_pre.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod2", &[]).is_err());
 
         let sl_lf = TurboStore::open(Some(&scratch.join("b1_lf")))?;
         symlink(outside.join("locks/verifier_replay_hmac_key.lock"), sl_lf.root.join("locks/verifier_replay_hmac_key.lock"))?;
@@ -14215,13 +14381,13 @@ mod sealpolicy {
                 let mut st = TurboStore::open(Some(sr))?;
                 sync_dir(sr)?;
                 st.record_kernel_replayed_olean(&a64, &b64, 1, "tc", "Mod", &[])?;
-                assert!(st.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]));
+                assert!(st.has_kernel_replayed_olean("Mod", &a64, &b64, 1, "tc", &[]));
                 publish_unit_one(&mut st, &e)?;
                 full(&mut st, &e)?;
                 let _ = st.run_gc(u64::MAX, 3600, true)?;
             }
             let reopened = TurboStore::open(Some(sr))?;
-            assert!(reopened.has_kernel_replayed_olean(&a64, &b64, 1, "tc", &[]) && reopened.read_blob_verified(&e.blob_hash)? == DATA);
+            assert!(reopened.has_kernel_replayed_olean("Mod", &a64, &b64, 1, "tc", &[]) && reopened.read_blob_verified(&e.blob_hash)? == DATA);
         }
         let proj_art = scratch.join("proj/.lake/build/lib/lean/blobs/sub/Foo.olean");
         fs::create_dir_all(proj_art.parent().unwrap())?;

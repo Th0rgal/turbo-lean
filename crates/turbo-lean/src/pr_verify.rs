@@ -10364,6 +10364,7 @@ fn certify_head_statement_modules_and_replay(
                         } else if !snap_batch.is_replayed_in_store_with_binds_policy(
                             store,
                             cfg,
+                            m,
                             &snap_olean,
                             binds_policy,
                         ) {
