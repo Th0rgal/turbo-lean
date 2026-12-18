@@ -2651,7 +2651,7 @@ fn hydrate_missing_lake_traces_for_verified_modules(
     }
 
     let allowed_axioms = crate::splitter::allowed_axioms();
-    let kernel_policy_digest = crate::splitter::current_kernel_policy_digest();
+    let kernel_policy_digest = crate::splitter::current_policy_identity();
     let mut verified_manifests: std::collections::HashMap<PathBuf, serde_json::Value> =
         std::collections::HashMap::new();
     for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {

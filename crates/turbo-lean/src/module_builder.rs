@@ -267,7 +267,7 @@ mod tests {
         fs::write(&root_olean, b"olean")?;
         let purge =
             || purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")]);
-        let default_digest = crate::splitter::current_kernel_policy_digest();
+        let default_digest = crate::splitter::current_policy_identity();
 
         // Untrusted: the env read in the `elab` body taints the module, and the closure is refused.
         assert!(spec_source_has_disallowed_elab_host_effects(
@@ -282,7 +282,7 @@ mod tests {
             assert!(!spec_source_has_disallowed_elab_host_effects(&cfg, &spec, search));
             assert!(!purge()?, "{trust}: a trusted closure needs no purge");
             assert!(ext_olean.exists() && root_olean.exists());
-            assert_ne!(crate::splitter::current_kernel_policy_digest(), default_digest);
+            assert_ne!(crate::splitter::current_policy_identity(), default_digest);
         }
 
         // An untrusted module of the same dependency is still refused beside a trusted one.
@@ -305,7 +305,7 @@ mod tests {
         assert!(ext_olean.exists(), "external `.olean`s stay untouched");
 
         set_trust("");
-        assert_eq!(crate::splitter::current_kernel_policy_digest(), default_digest);
+        assert_eq!(crate::splitter::current_policy_identity(), default_digest);
         unmark_trusted_snapshot_root(&dir);
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);
@@ -8210,7 +8210,7 @@ lean_lib Smoke where
         .unwrap();
         assert_eq!(
             hydrated_manifest.kernel_policy_digest,
-            crate::splitter::current_kernel_policy_digest()
+            crate::splitter::current_policy_identity()
         );
         assert!(
             !hydrated_manifest.modules["App/U.lean"].kernel_audited,
@@ -8878,7 +8878,7 @@ lean_lib Smoke where
         forge_build(&dep_olean)?;
         let dep_olean_digest = compute_olean_artifact_set_digest(&dep_olean)?;
         let ws_inputs = workspace_lake_inputs_digest(&cfg)?;
-        let policy_dig = crate::splitter::current_kernel_policy_digest();
+        let policy_dig = crate::splitter::current_policy_identity();
         let forged_dep_manifest = serde_json::json!({
             "pkg_name": node.pkg_name,
             "toolchain": cfg.toolchain,
@@ -14278,7 +14278,7 @@ root = "Main"
             "lake_inputs_digest": &ws_inputs,
             "workspace_config_digest": cfg.canonical_config_digest,
             "allowed_axioms": crate::splitter::allowed_axioms(),
-            "kernel_policy_digest": crate::splitter::current_kernel_policy_digest(),
+            "kernel_policy_digest": crate::splitter::current_policy_identity(),
             "modules": {
                 "Dep/Bad.lean": {
                     "src_blake3": blake3::hash(bad_src.as_bytes()).to_hex().to_string(),
@@ -23346,7 +23346,10 @@ lean_lib «Analysis» where
         // Importers keep the taint: invoking syntax or a helper call anywhere.
         for src in ["#lint", "#list_linters in\ndef a := 1", "open Mathlib.Linter in\ndef f : IO Bool := isInLibraryRoot \"x\" `A",
             "namespace Mathlib\nrun_cmd do let _ ← Linter.isInLibraryRoot \"Mathlib.lean\" `A\nend Mathlib",
-            "export Mathlib.Linter (isInLibraryRoot)", "def w := Batteries.Linter.lintCore"] {
+            "export Mathlib.Linter (isInLibraryRoot)", "def w := Batteries.Linter.lintCore",
+            // Review B04-2B-03: deprecated compatibility aliases and the other public helpers.
+            "def w := Batteries.Tactic.Lint.lintCore", "open Batteries.Tactic.Lint in\ndef w := mapOnWorkers",
+            "def t := Batteries.Linter.traceLintCore", "def d := Batteries.Linter.lintDecl"] {
             assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
             assert!(crate::splitter::source_may_read_host_state(src), "{src}");
         }
@@ -23358,7 +23361,9 @@ lean_lib «Analysis» where
         let dep = dir.join(".lake/packages/mathlib");
         let rel = "Mathlib/Tactic/Linter/Header.lean";
         fs::create_dir_all(dep.join("Mathlib/Tactic/Linter"))?;
-        fs::write(dep.join("lakefile.toml"), "name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n")?;
+        fs::write(dep.join("lakefile.toml"), "name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n[[lean_lib]]\nname = \"Batteries\"\nglobs = [\"Batteries.+\"]\n")?;
+        fs::create_dir_all(dep.join("Batteries/Linter"))?;
+        fs::write(dep.join("Batteries/Linter/Frontend.lean"), &frontend)?;
         fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dep.join(".gitignore"), "/.lake/\n")?;
         fs::write(dep.join(rel), &header)?;
@@ -23378,31 +23383,68 @@ lean_lib «Analysis» where
             fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
             fs::write(dir.join("App.lean"), "import Mathlib.Tactic.Linter.Header\n")?;
             let pin = |rev: &str| fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "mathlib", "rev": "{rev}", "url": "https://example.invalid/mathlib", "inherited": false, "configFile": "lakefile.toml"}}]}}"#));
-            let verdict = |cfg: &ProjectConfig| -> Result<bool> {
+            let verdict_of = |cfg: &ProjectConfig, module: &str, file: &str| -> Result<bool> {
                 crate::module_builder::clear_clean_git_pin_memo();
                 crate::module_builder::reset_lake_inputs_tag_memo();
-                let src = dep.join(rel);
+                let src = dep.join(file);
                 let raw = fs::read_to_string(&src)?;
                 let an = load_source_analysis_cached(&src)?;
-                let cached = source_ineligible_for_stamp_reuse_from_analysis(cfg, &dep, "Mathlib.Tactic.Linter.Header", &src, &an);
-                let uncached = source_ineligible_for_stamp_reuse(cfg, &dep, "Mathlib.Tactic.Linter.Header", &src, &raw);
-                anyhow::ensure!(cached == uncached, "cached/raw verdicts diverge: {cached} vs {uncached}");
+                let cached = source_ineligible_for_stamp_reuse_from_analysis(cfg, &dep, module, &src, &an);
+                let uncached = source_ineligible_for_stamp_reuse(cfg, &dep, module, &src, &raw);
+                anyhow::ensure!(cached == uncached, "{module}: cached/raw verdicts diverge: {cached} vs {uncached}");
                 Ok(!cached)
             };
+            let verdict = |cfg: &ProjectConfig| verdict_of(cfg, "Mathlib.Tactic.Linter.Header", rel);
+            let frontend_rel = "Batteries/Linter/Frontend.lean";
             pin(&commit("reviewed")?)?;
             let cfg = resolve_project_config(&dir)?;
             assert!(verdict(&cfg)?, "the reviewed source at its digest is reused");
+            assert!(verdict_of(&cfg, "Batteries.Linter.Frontend", frontend_rel)?, "both reviewed fixtures are reused");
+            assert!(!crate::splitter::pinned_dep_source_may_read_host_state(&frontend) || !verdict_of(&cfg, "Batteries.Linter.Other", frontend_rel)?, "an entry is per module name");
             let mut untrusted = cfg.clone();
             untrusted.is_untrusted = true;
             assert!(!verdict(&untrusted)?, "never in untrusted mode");
+            assert!(!verdict_of(&untrusted, "Batteries.Linter.Frontend", frontend_rel)?);
             fs::write(dep.join(rel), format!("{header}\n-- one more line\n"))?;
+            fs::write(dep.join(frontend_rel), format!("{frontend}\n-- one more line\n"))?;
             pin(&commit("not the reviewed bytes")?)?;
             let cfg2 = resolve_project_config(&dir)?;
             assert!(!verdict(&cfg2)?, "any other source is judged by the detectors (still reads host state)");
+            assert!(!verdict_of(&cfg2, "Batteries.Linter.Frontend", frontend_rel)?);
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    /// Review B04-2B-01/04: the audited-module table is part of the policy identity every persistent
+    /// host-effect-dependent record binds (and of the stored module audit policy), so changing the table
+    /// invalidates them; the user-facing kernel policy digest keeps its empty default; the table's
+    /// canonical encoding separates `invoked_by` from `host_helpers`.
+    #[test]
+    fn audited_table_change_changes_every_policy_identity_hb11a() {
+        use crate::splitter::{audited_pinned_modules_policy, current_kernel_policy_digest, current_policy_identity, with_audited_pinned_modules, AuditedPinnedModule};
+        let _guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("hb11a_policy");
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"M\"\n").unwrap();
+        fs::write(dir.join("M.lean"), "def m := 1\n").unwrap();
+        let cfg = resolve_project_config(&dir).expect("config");
+        let (identity, kernel, table, audit) = (current_policy_identity(), current_kernel_policy_digest(), audited_pinned_modules_policy(), crate::zygote::compute_module_audit_policy_digest(&cfg, "M"));
+        static OTHER: &[AuditedPinnedModule] = &[AuditedPinnedModule { module: "X.Y", source_blake3: "00", invoked_by: &["#x"], host_helpers: &[], review: "r" }];
+        with_audited_pinned_modules(OTHER, || {
+            assert_ne!(current_policy_identity(), identity, "a table change invalidates policy-dependent records");
+            assert_ne!(crate::zygote::compute_module_audit_policy_digest(&cfg, "M"), audit, "and stored audit authority");
+            assert_ne!(audited_pinned_modules_policy(), table);
+            assert_eq!(current_kernel_policy_digest(), kernel, "the user-facing kernel policy digest is unchanged");
+        });
+        static SHIFT_A: &[AuditedPinnedModule] = &[AuditedPinnedModule { module: "M", source_blake3: "00", invoked_by: &["a", "b"], host_helpers: &[], review: "" }];
+        static SHIFT_B: &[AuditedPinnedModule] = &[AuditedPinnedModule { module: "M", source_blake3: "00", invoked_by: &["a"], host_helpers: &[("b", "")], review: "" }];
+        let a = with_audited_pinned_modules(SHIFT_A, audited_pinned_modules_policy);
+        let b = with_audited_pinned_modules(SHIFT_B, audited_pinned_modules_policy);
+        assert_ne!(a, b, "collection boundaries are encoded");
+        assert!(!identity.is_empty(), "the policy identity is never empty");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// H-B11a' diagnostic (`TL_DIAG_INCLUDES=<file,..>`): the strict include scan and literal decoding.

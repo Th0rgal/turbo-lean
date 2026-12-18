@@ -6418,7 +6418,7 @@ mod tests {
                     lake_inputs_digest: String::new(),
                     workspace_config_digest: cfg.canonical_config_digest.clone(),
                     allowed_axioms: crate::splitter::allowed_axioms(),
-                    kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                    kernel_policy_digest: crate::splitter::current_policy_identity(),
                     modules,
                     cfg: None,
                     dep_import_memo: crate::module_builder::DepImportMemo::default(),

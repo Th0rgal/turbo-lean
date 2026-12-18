@@ -1443,7 +1443,7 @@ pub(crate) fn compute_module_audit_policy_digest(
     cfg: &crate::module_builder::ProjectConfig,
     mod_name: &str,
 ) -> String {
-    let base_policy = crate::splitter::current_kernel_policy_digest();
+    let base_policy = crate::splitter::current_policy_identity();
     let ffi_args = pinned_ffi_allow_args(cfg, &[mod_name.to_string()]);
     if base_policy.is_empty() && ffi_args.is_empty() {
         return String::new();

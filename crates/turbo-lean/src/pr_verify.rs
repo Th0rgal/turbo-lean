@@ -5428,7 +5428,7 @@ pub fn run_ci_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
-    let ci_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+    let ci_kernel_policy_digest = crate::splitter::current_policy_identity_with_posture(
         ver_receipt.transitive_csimp_posture_digest.as_deref(),
     );
 
@@ -9042,7 +9042,7 @@ fn standalone_statement_olean_action_key(
         dep_digests.insert(m, art_dig);
         worklist.extend(imps.into_iter().map(|i| i.module));
     }
-    let policy_digest = splitter::current_kernel_policy_digest();
+    let policy_digest = splitter::current_policy_identity();
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean:standalone-stmt-olean:v7\0");
     h.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
@@ -11216,7 +11216,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     update_lp_bytes(
         &mut h,
         b"kernel_policy",
-        crate::splitter::current_kernel_policy_digest().as_bytes(),
+        crate::splitter::current_policy_identity().as_bytes(),
     );
     Ok(h.finalize().to_hex().to_string())
 }
@@ -11245,7 +11245,7 @@ fn head_statement_report_cache_action_key(
         h.update(sc.to_string_lossy().as_bytes());
     }
     h.update(b"\0");
-    h.update(crate::splitter::current_kernel_policy_digest().as_bytes());
+    h.update(crate::splitter::current_policy_identity().as_bytes());
     h.update(b"\x01");
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (module, (source, _)) in &mods {
@@ -15612,7 +15612,7 @@ pub fn run_pr_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
-    let pr_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+    let pr_kernel_policy_digest = crate::splitter::current_policy_identity_with_posture(
         ver_receipt.transitive_csimp_posture_digest.as_deref(),
     );
 
@@ -18023,7 +18023,7 @@ allow = [
                 lake_inputs_digest: ws_inputs_digest.clone(),
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: BTreeMap::new(),
                 ..Default::default()
             });
@@ -27896,7 +27896,7 @@ end ParityNs
     }
 
     /// K1: toggling `[host_effects] trust` changes `standalone_statement_olean_action_key` (v7 +
-    /// `current_kernel_policy_digest()`), and unlisted modules remain fail-closed (`None`).
+    /// `current_policy_identity()`), and unlisted modules remain fail-closed (`None`).
     #[test]
     fn test_standalone_cas_k1_host_effects_trust_changes_key_v7() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
