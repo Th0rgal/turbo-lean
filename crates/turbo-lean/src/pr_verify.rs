@@ -4834,9 +4834,11 @@ pub fn run_ci_verify_command(
     } else {
         "trusted".to_string()
     };
-    // ci-verify always kernel-audits; only the `trusted` domain may publish or restore the
-    // `.turbo_verified_sources.json` manifest (never `local_unaudited` or a custom domain).
-    crate::module_builder::validate_audit_domain(&trust_domain, true)?;
+    // ci-verify always kernel-audits, so the domain must not be `local_unaudited` (it passes
+    // through the resolver unchanged); whether the `.turbo_verified_sources.json` manifest may
+    // publish or restore is scoped separately by `trusted_manifest` below (only the `trusted`
+    // domain, never `untrusted:ci` or a custom one).
+    let trust_domain = crate::module_builder::resolve_build_trust_domain(&trust_domain, true)?;
     let trusted_manifest = trust_domain == "trusted";
     let toolchain = detect_toolchain(&canon_dir);
     let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(
@@ -8676,7 +8678,26 @@ pub(crate) fn statement_source_modules_with_trust(
 
 #[cfg(test)]
 fn stock_statement_build(project: &Path) -> Result<()> {
-    stock_statement_build_with_trust(project, None, false, false)
+    stock_statement_build_with_trust(project, None, Trust::Trusted, StockTargets::WithDefaults)
+}
+
+/// Whether the project's lakefile and build products are trusted to run on this host, or came
+/// from an untrusted base whose Lake invocations stay inside the sandbox. A dedicated type so a
+/// call site cannot swap it with [`StockTargets`]: swapped `bool`s here would run an untrusted
+/// base lakefile outside `bwrap`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Trust {
+    Trusted,
+    Untrusted,
+}
+
+/// Which Lake targets a stock statement build schedules: the package's default targets beside
+/// the statement modules' explicit targets, or the explicit targets alone (#711, the trusted
+/// native-build fallback).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StockTargets {
+    WithDefaults,
+    ExplicitOnly,
 }
 
 /// Compute the ordered Lake targets for a single `lake build` invocation in
@@ -8691,17 +8712,19 @@ fn stock_statement_build(project: &Path) -> Result<()> {
 ///    `+<Mod>:olean`, so Lake memoizes every module under its input-bearing `extraDep`.
 /// 3. `+<Mod>:olean` targets for every owned statement module follow last.
 ///
-/// `with_defaults == false` (#711, the trusted native-build fallback) skips step 1: never the
+/// `StockTargets::ExplicitOnly` (#711, the trusted native-build fallback) skips step 1: never the
 /// package's default libraries/executables (every `.c.o` and binary).
 pub(crate) fn compute_stock_statement_lake_targets(
     project: &Path,
     pkg: &crate::module_builder::PackageConfig,
     modules: BTreeMap<String, (PathBuf, PathBuf)>,
     scope: Option<&Path>,
-    is_untrusted: bool,
+    trust: Trust,
     assurance_libs: &std::collections::HashSet<String>,
-    with_defaults: bool,
+    targets: StockTargets,
 ) -> (Vec<String>, BTreeMap<String, (PathBuf, PathBuf)>) {
+    let is_untrusted = trust == Trust::Untrusted;
+    let with_defaults = targets == StockTargets::WithDefaults;
     let mut input_targets: Vec<String> = Vec::new();
     let push_unique = |v: &mut Vec<String>, item: String| {
         if !item.is_empty() && !v.contains(&item) {
@@ -8808,14 +8831,16 @@ fn native_build_timeout_fail_fast_message(err: &anyhow::Error, phase: &str) -> O
     ))
 }
 
-/// `explicit_only` (#711, the trusted native-build fallback): build only the statement modules'
-/// explicit targets, never the default target set or a bare `lake build`.
+/// `StockTargets::ExplicitOnly` (#711, the trusted native-build fallback): build only the
+/// statement modules' explicit targets, never the default target set or a bare `lake build`.
 fn stock_statement_build_with_trust(
     project: &Path,
     scope: Option<&Path>,
-    is_untrusted: bool,
-    explicit_only: bool,
+    trust: Trust,
+    targets: StockTargets,
 ) -> Result<()> {
+    let is_untrusted = trust == Trust::Untrusted;
+    let explicit_only = targets == StockTargets::ExplicitOnly;
     let pkg = crate::module_builder::resolve_package_config(project, true)?;
     let assurance_surface = if !is_untrusted && scope.is_none() {
         let allowed = splitter::allowed_axioms();
@@ -8869,9 +8894,9 @@ fn stock_statement_build_with_trust(
         &pkg,
         modules,
         scope,
-        is_untrusted,
+        trust,
         &assurance_libs,
-        !explicit_only,
+        targets,
     );
     // Single `lake build` invocation: default & input-bearing targets come strictly before
     // `+<Mod>:olean`, preserving Lake's first-target memoization without running two separate
@@ -13133,7 +13158,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 );
             }
             // #711: never the full default target set (every `.c.o` and executable).
-            let stock_res = stock_statement_build_with_trust(proj, statement_scope, false, true);
+            let stock_res = stock_statement_build_with_trust(
+                proj,
+                statement_scope,
+                Trust::Trusted,
+                StockTargets::ExplicitOnly,
+            );
             eprintln!(
                 "[turbo-lean] {phase_prefix}_done: elapsed_s={:.1}, native_ok={}, fallback=true",
                 build_t0.elapsed().as_secs_f64(),
@@ -13209,7 +13239,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
         if let Some(cfg) = untrusted_cfg {
             clear_untrusted_statement_build_products(&base_project)?;
             seed_base_statement_dependencies(&base_project, project, cfg, true)?;
-            stock_statement_build_with_trust(&base_project, statement_scope, true, false)?;
+            stock_statement_build_with_trust(
+                &base_project,
+                statement_scope,
+                Trust::Untrusted,
+                StockTargets::WithDefaults,
+            )?;
         } else {
             if let Some(ref cfg) = trusted_cfg {
                 if let Some(dir) = prepared_base {
@@ -13796,7 +13831,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
             let _snap_head_exclude_root_guard = ExcludeRootEnvGuard::enter(&head_project);
             if is_untrusted {
                 drop(baseline_snapshot);
-                stock_statement_build_with_trust(&head_project, statement_scope, true, false)?;
+                stock_statement_build_with_trust(
+                    &head_project,
+                    statement_scope,
+                    Trust::Untrusted,
+                    StockTargets::WithDefaults,
+                )?;
             } else {
                 let baseline_seed_proj = baseline_snapshot
                     .as_ref()
@@ -19403,19 +19443,19 @@ lean_lib SolidityImportSmoke where
             (canon.join("Demo/Core.lean"), canon.clone()),
         )]);
         let none = std::collections::HashSet::new();
-        let run = |with_defaults| {
+        let run = |targets| {
             compute_stock_statement_lake_targets(
                 &canon,
                 &pkg,
                 modules.clone(),
                 None,
-                false,
+                Trust::Trusted,
                 &none,
-                with_defaults,
+                targets,
             )
             .0
         };
-        let (full, explicit) = (run(true), run(false));
+        let (full, explicit) = (run(StockTargets::WithDefaults), run(StockTargets::ExplicitOnly));
         if let Some(v) = prev_cli {
             std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v);
         }
@@ -19490,9 +19530,9 @@ lean_exe «audit-controls» where
                 &pkg,
                 modules.clone(),
                 None,
-                true,
+                Trust::Untrusted,
                 &empty_assurance,
-                true,
+                StockTargets::WithDefaults,
             );
             assert!(targets_cli.contains(&"Verity".to_string()));
             assert!(targets_cli.contains(&"+Verity.Core:olean".to_string()));
@@ -19514,9 +19554,9 @@ lean_exe «audit-controls» where
                 &pkg,
                 modules,
                 None,
-                true,
+                Trust::Untrusted,
                 &empty_assurance,
-                true,
+                StockTargets::WithDefaults,
             );
             assert!(
                 targets_cfg.contains(&"Assurance".to_string()),
@@ -19576,9 +19616,9 @@ lean_lib «Assurance» where
                 &pkg_mod,
                 mod_map.clone(),
                 None,
-                true,
+                Trust::Untrusted,
                 &empty_assurance,
-                true,
+                StockTargets::WithDefaults,
             );
             assert!(mod_lake_targets.contains(&"Verity".to_string()));
             assert!(mod_lake_targets.contains(&"+Verity.Core:olean".to_string()));
@@ -19626,9 +19666,9 @@ lean_lib «Assurance» where
                 &pkg_mod,
                 mod_map,
                 None,
-                true,
+                Trust::Untrusted,
                 &empty_assurance,
-                true,
+                StockTargets::WithDefaults,
             );
             assert!(mod_lake_cfg.contains(&"Evil".to_string()));
 
@@ -22411,8 +22451,9 @@ lean_exe «sub-exe» where
                 "downstream lean_exe binary sub-exe must be relinked after nonlocal edit in Smoke/A.lean"
             );
 
-            // Case 3: Broken compilation inside `DriverMain.lean` after `Data/a.sol` edit causes
-            // `turbo-lean check Other.lean` to fail closed!
+            // Case 3: Broken compilation inside `DriverMain.lean` after a `Data/a.sol` edit:
+            // `turbo-lean check Other.lean` still succeeds by deferring `DriverMain` (#813);
+            // the stale inputs then make `pr-verify --base HEAD` fail closed below.
             run_git(&["checkout", "--", "Smoke/A.lean"])?;
             fs::write(
                 canon_repo.join("DriverMain.lean"),
@@ -23471,15 +23512,15 @@ end ParityNs
         );
         assert_eq!(
             crate::module_builder::exe_targets_for_module(&cfg, "DepMain"),
-            vec!["@dep-alias/dep-tool:exe".to_string()]
+            vec!["@dep-alias/«dep-tool»:exe".to_string()]
         );
         assert_eq!(
             crate::module_builder::input_bearing_exes_for_module(&cfg, "DepMain"),
-            vec!["@dep-alias/dep-tool:exe".to_string()]
+            vec!["@dep-alias/«dep-tool»:exe".to_string()]
         );
         assert_eq!(
             crate::module_builder::exe_targets_for_module(&cfg, "ZygoteMain"),
-            vec!["@my-proofs/turbo-zygote:exe".to_string()]
+            vec!["@my-proofs/«turbo-zygote»:exe".to_string()]
         );
         crate::module_builder::build_module_dag_with_trust(
             &cfg,
@@ -25411,7 +25452,7 @@ end ParityNs
         fs::rename(original, project.join(".lake"))?;
         register()?;
         assert_eq!(fs::read(&path)?, saved);
-        stock_statement_build_with_trust(&project, None, false, false)?;
+        stock_statement_build_with_trust(&project, None, Trust::Trusted, StockTargets::WithDefaults)?;
         assert!(project.join(".lake/build/lib/lean/App.olean").is_file());
         assert_eq!(fs::read_to_string(private.join("Dep.lean"))?, source);
         assert_eq!(fs::read_to_string(project.join("lake-manifest.json"))?, manifest);
@@ -30420,9 +30461,9 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 &pkg,
                 mods,
                 None,
-                false,
+                Trust::Trusted,
                 &empty_assurance,
-                true,
+                StockTargets::WithDefaults,
             );
             assert!(standalone.is_empty());
             let default_idx = lake_targets
@@ -30440,7 +30481,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             // Actually execute the single `lake build` via `stock_statement_build_with_trust` and
             // confirm BOTH `DefaultLib.olean` (with its `myData` input) and `StmtLib/Main.olean`
             // are built!
-            stock_statement_build_with_trust(&proj, None, false, false)?;
+            stock_statement_build_with_trust(&proj, None, Trust::Trusted, StockTargets::WithDefaults)?;
             assert!(
                 proj.join(".lake/build/lib/lean/DefaultLib.olean").is_file(),
                 "C5: single lake build must build default target DefaultLib"

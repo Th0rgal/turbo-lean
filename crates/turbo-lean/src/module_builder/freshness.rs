@@ -4178,7 +4178,9 @@ pub(crate) fn verify_project_native_and_c_sidecars_up_to_date(
         }
     }
     if !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root) {
-        let (exe_targets, _) = resolve_requested_exe_link_targets(cfg, targets);
+        // An explicit request the resolver refuses (an `unsupported` executable) is not fresh;
+        // the build path surfaces the reason.
+        let Ok((exe_targets, _)) = resolve_requested_exe_link_targets(cfg, targets) else { return false };
         for exe_t in &exe_targets {
             if !is_regular_nonempty_file(&exe_t.binary_path) {
                 return false;
@@ -4829,6 +4831,10 @@ pub(super) struct DepClosureMemo {
     pub(super) dep_cone_closure: HashMap<String, Option<Vec<(String, PathBuf)>>>,
     /// The search path Lean resolves cone modules along in this build's trust mode.
     pub(super) dep_cone_search_dirs: Option<Vec<PathBuf>>,
+    /// Per-import memo of the step-3 unowned-`.olean` probe over every workspace package.
+    pub(super) unowned_pkg_olean_memo: HashMap<String, bool>,
+    /// Per-import memo of `earlier_pkg_lib_shadows(cfg, None, imp).is_none()`.
+    pub(super) shadow_clear_memo: HashMap<String, bool>,
 }
 
 impl DepClosureMemo {
@@ -4851,7 +4857,35 @@ impl DepClosureMemo {
             prebuilt_unit_memo: HashMap::new(),
             dep_cone_closure: HashMap::new(),
             dep_cone_search_dirs: None,
+            unowned_pkg_olean_memo: HashMap::new(),
+            shadow_clear_memo: HashMap::new(),
         }
+    }
+
+    /// Whether some workspace package's build lib dir holds `imp` as a prebuilt `.olean` it does
+    /// not own (the step-3 shadow probe), memoized per import: most toolchain imports repeat
+    /// across the whole module set, and every miss costs one `is_file` probe per package.
+    pub(super) fn unowned_pkg_olean(&mut self, cfg: &ProjectConfig, imp: &str) -> bool {
+        if let Some(&v) = self.unowned_pkg_olean_memo.get(imp) {
+            return v;
+        }
+        let rel_slash = module_name_to_rel_slash(imp);
+        let v = std::iter::once(&cfg.root_pkg)
+            .chain(cfg.dep_pkgs.iter())
+            .any(|p| pkg_lean_lib_dir(p).join(format!("{rel_slash}.olean")).is_file());
+        self.unowned_pkg_olean_memo.insert(imp.to_string(), v);
+        v
+    }
+
+    /// Whether no earlier workspace package shadows `imp`
+    /// (`earlier_pkg_lib_shadows(cfg, None, imp)` is `None`), memoized per import.
+    pub(super) fn shadow_clear(&mut self, cfg: &ProjectConfig, imp: &str) -> bool {
+        if let Some(&v) = self.shadow_clear_memo.get(imp) {
+            return v;
+        }
+        let v = earlier_pkg_lib_shadows(cfg, None, imp).is_none();
+        self.shadow_clear_memo.insert(imp.to_string(), v);
+        v
     }
 
     pub(super) fn resolve_dep_pkg_matches(
