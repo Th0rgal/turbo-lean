@@ -423,6 +423,12 @@ impl SpineServer {
     /// `control_timeout` from now). Fails once the server has panicked.
     fn command(&mut self, line: &str, deadline: Instant) -> Result<String> {
         use std::os::fd::AsRawFd;
+        // D04-02: an exchange never starts after its request's deadline.
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "replay spine request deadline expired before `{}`",
+            line.split('\t').next().unwrap_or(line)
+        );
         let deadline = deadline.min(Instant::now() + self.control_timeout);
         let stdin = self.stdin.as_mut().ok_or_else(|| anyhow::anyhow!("replay spine server stopped"))?;
         let mut buf = format!("{line}\n").into_bytes();
@@ -646,8 +652,9 @@ impl SpineForks {
 
     /// Replay one slice in a fork of the spine, everything bounded by `timeout`.
     pub(super) fn replay(&self, slice: &[String], timeout: Duration) -> SpineOutcome {
-        let _permit = self.permits.acquire();
+        // D04-02: the request deadline starts before the permit wait, so waiting counts too.
         let deadline = Instant::now() + timeout;
+        let _permit = self.permits.acquire();
         let req = match self.with_server(|s| s.submit(slice, deadline)) {
             Ok(req) => req,
             Err(e) => return SpineOutcome::Failed(format!("replay spine server failed: {e:#}")),
