@@ -4753,6 +4753,10 @@ impl CowAuditPolicy {
         h.update(b"\n");
         h.update(eff_policy.toolchain_policy.as_bytes());
         h.update(if strict_standard { b"\nstrict" } else { b"\nlax.." });
+        // Built-in audited clean-pinned modules (H-B11a' Mechanism B) admit Lake `.olean`s like the
+        // trust list does, so verdicts reached under the table are keyed by it (like pinned FFI below).
+        h.update(b"\naudits:");
+        h.update(crate::splitter::audited_pinned_modules_policy().as_bytes());
         for (k, v) in &eff_policy.policy_map {
             h.update(format!("\n{k}={}", normalized_policy_csv(Some(v)).join(",")).as_bytes());
         }
