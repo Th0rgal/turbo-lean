@@ -1,6 +1,26 @@
 # EXP-A10 — Inline file waves and load-sensitive sync lanes
 
-**Pre-VM prototype on `bf0cde02`.** Evidence below is exclusively [A09](EXP-A09.md), archive SHA-256 `c866fcb8071fb621a62251b92a18789f05cdcbe99c2fd2c5c3b28790dd722e83`. No A10 timing claim. Largest directly timed synchronous scheduler component in the C16 fast trace: **22.416 s staging module blobs**, including 13.174 s in blob preparation and 8.603 s between stripe acquisition and installation. This is a target, not a causal allocation of the 31.183 s round-three Lake gap.
+**Stopped during baseline validation on `e231d511`.** Both experimental switches remain off by default. No paired speed result or diagnostic traces were obtained.
+
+## Clean VM receipt
+
+The archived run has SHA-256 `c806500c41e8b3996901f9ca26830236b53c433d7721df6a830e349e7f432ff0` (177,297 bytes). The Boat xlarge was destroyed at a ledger cost of $0.59. All four commands in `raw.csv` exited zero. The harness rejected the fourth result, synchronous fast `B16p16F1`, because it expected 188 local publications. The executor summary counts only three accepted commands.
+
+For Batteries `66e469188fe07963e5cf666c7d4433f45b8131c5`, the 189 unique compiler output paths for .olean files match Lake. Reuse was zero. The 186 unique completed local unaudited publications equal the Lake set minus exactly these three modules.
+
+| Module | Reason |
+|---|---|
+| `Batteries.Lean.IO.Process` | Direct host-state exclusion under both policies |
+| `Batteries.Tactic.Lint.Frontend` | Newly detected host helpers under #894, including `lintCore` and `formatLinterResults` |
+| `Batteries.Tactic.Lint` | Public import of the excluded frontend at line 7 |
+
+A local Rust probe evaluated the `5b39eb4b` and `bf0cde02` versions of `source_may_read_host_state` side by side in the latter crate on all 189 pinned source files. Only the frontend changed from false to true. The splitter is unchanged between `bf0cde02` and `e231d511`. The importer follows the dependency rule in `compute_cache_exclusions`. This accounts for the difference before either experimental arm ran.
+
+For a repeat, independently enumerate expected exclusions per corpus, pin and trust mode. Compare exact paths, unique completed rows and authority classes for every arm. Reject any unexplained difference. Preserve existing replay, audit, integrity and drain checks.
+
+## Prior evidence
+
+The following analysis uses [A09](EXP-A09.md), archive SHA-256 `c866fcb8071fb621a62251b92a18789f05cdcbe99c2fd2c5c3b28790dd722e83`. No A10 timing claim. Largest directly timed synchronous scheduler component in the C16 fast trace: **22.416 s staging module blobs**, including 13.174 s in blob preparation and 8.603 s between stripe acquisition and installation. This is a target, not a causal allocation of the 31.183 s round-three Lake gap.
 
 ## Paired primary deltas
 
