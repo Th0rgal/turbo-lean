@@ -23237,6 +23237,10 @@ lean_lib «Analysis» where
                 Ok(!cached)
             };
             assert!(verdict(&cfg)?, "a fresh embed of a tracked, confined asset is reusable");
+            // Review B04-p2a item 6: such reuse relies on Mechanism A, so it is never flattened into a
+            // trusted publication.
+            crate::module_builder::clear_clean_git_pin_memo();
+            assert!(reuse_relies_on_host_effect_audits(&cfg, &dep, "Dep.Asset", &dep.join("Dep/Asset.lean"), &fs::read_to_string(dep.join("Dep/Asset.lean"))?));
             // Asset-only revision update with Lake's stale `.olean` kept (Lake's trace misses it).
             fs::write(dep.join("widget/a.js"), "export const a = 2;\n")?;
             let rev2 = commit("asset only")?;
@@ -23261,6 +23265,7 @@ lean_lib «Analysis» where
                 ("asset under .lake", ".lake/x.js", ".lake/x.js"),
                 ("symlinked asset", "widget/link.js", "widget/link.js"),
                 ("escaping the package", "", "../../outside.js"),
+                ("`..` after a name", "widget/b.js", "widget/../widget/b.js"),
             ] {
                 if case == "symlinked asset" { std::os::unix::fs::symlink("a.js", dep.join(setup))?; }
                 else if !setup.is_empty() { fs::write(dep.join(setup), "export const a = 2;\n")?; }
@@ -23272,9 +23277,37 @@ lean_lib «Analysis» where
                 let _ = compile();
                 assert!(!verdict(&cfg_v)?, "{case} must be refused");
             }
-            for src in ["def b : ByteArray := include_bin \"x\"\n", "def s : Option String := include_str? \"x\"\n", "def s : String := include_str (\"x\" ++ \"y\")\n"] {
+            // Exactly one site: two embedded files could have swapped contents. And the module's own
+            // text may not hold the asset (its string object could come from that literal).
+            for (case, src) in [
+                ("two sites", "def js := include_str \"..\" / \"widget\" / \"a.js\"\ndef js2 := include_str \"..\" / \"widget\" / \"b.js\"\n".to_string()),
+                ("asset text in the source", format!("def js := include_str \"..\" / \"widget\" / \"a.js\"\ndef dup := {:?}\n", fs::read_to_string(dep.join("widget/a.js"))?)),
+            ] {
+                fs::write(dep.join("Dep/Asset.lean"), src)?;
+                let rev = commit(case)?;
+                pin(&rev)?;
+                let cfg_v = resolve_project_config(&dir)?;
+                compile()?;
+                assert!(!verdict(&cfg_v)?, "{case} must be refused");
+            }
+            for src in [
+                "def b : ByteArray := include_bin \"x\"\n",
+                "def s : Option String := include_str? \"x\"\n",
+                "def s : String := include_str (\"x\" ++ \"y\")\n",
+                // Review B04-p2a item 1 counterexamples.
+                "def s : String := include_str \"x\" ++ \"y\"\n",
+                "def a := include_str \"first\"\ndef b := include_str«p»\n",
+                "def a := Lean.include_str \"x\"\n",
+                "def a := include_str \"x\"\n  ++ \"y\"\n",
+                "def a := include_str \"x\" /\n  \"y\"\n",
+                "def a := include_str \"x\" <| \"y\"\n",
+                "def a := \"include_str\"\n",
+                "def a := include_str \"x/y\"\n",
+            ] {
                 assert!(crate::splitter::extract_include_str_paths_strict(src).is_none(), "{src}");
             }
+            assert_eq!(crate::splitter::extract_include_str_paths_strict("structure W where js : String\ndef w : W where\n  js := include_str \"..\" / \"widget\" / \"a.js\"\n\ndef next := 1\n"), Some(vec![PathBuf::from("../widget/a.js")]));
+            assert_eq!(crate::splitter::extract_include_str_paths_strict("def p := (include_str \"a\", include_str \"b\")\n").map(|v| v.len()), Some(2));
             assert!(!olean_embeds_lean_string(b"abc", b"abc"), "a bare substring is not a string object");
             let obj = |rc: [u8; 4], tag: u8| -> Vec<u8> {
                 let mut v = rc.to_vec();
@@ -23286,6 +23319,12 @@ lean_lib «Analysis» where
             assert!(olean_embeds_lean_string(&obj([0; 4], 249), b"abc"));
             assert!(!olean_embeds_lean_string(&obj([0; 4], 248), b"abc"), "another object kind");
             assert!(!olean_embeds_lean_string(&obj([1, 0, 0, 0], 249), b"abc"), "not a persistent object");
+            let mut zero_cs = obj([0; 4], 249);
+            zero_cs[4] = 0;
+            assert!(!olean_embeds_lean_string(&zero_cs, b"abc"), "m_cs_sz must be 1");
+            let mut misaligned = vec![0u8];
+            misaligned.extend(obj([0; 4], 249));
+            assert!(!olean_embeds_lean_string(&misaligned, b"abc"), "objects are 8-byte aligned");
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);
@@ -23364,6 +23403,18 @@ lean_lib «Analysis» where
         })();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_INCLUDES=<file,..>`): the strict include scan and literal decoding.
+    #[test]
+    #[ignore]
+    fn diag_strict_includes_hb11a() -> Result<()> {
+        let Ok(files) = std::env::var("TL_DIAG_INCLUDES") else { return Ok(()) };
+        for f in files.split(',') {
+            let src = fs::read_to_string(f)?;
+            eprintln!("INC {:?} literals_ok={} {f}", crate::splitter::extract_include_str_paths_strict(&src), decoded_lean_string_literals(&crate::splitter::strip_lean_comments(&src)).is_some());
+        }
+        Ok(())
     }
 
     /// H-B11a' diagnostic (`TL_DIAG_B3=<file,file,..>`): BLAKE3 of source files for audit entries.

@@ -5398,16 +5398,64 @@ pub(crate) fn extract_include_relative_paths(src_raw: &str) -> Option<Vec<std::p
     Some(out)
 }
 
-/// The paths of a source's `include_str` sites when every embedding site is a plain `include_str`
-/// with literal segments (H-B11a' Mechanism A). `None` for any `include_bin`, `include_str?` or
-/// `include_bin?`, or a non-literal / absolute argument.
+/// The path of every `include_str` site of a source, by one strict scan of the comment-free text
+/// (H-B11a' Mechanism A; review B04-p2a item 1). Every occurrence of `include_str` anywhere (inside an
+/// identifier, guillemets, a string, after `.`) must be a standalone `include_str`, followed by
+/// `"seg" (/ "seg")*` on one line (each segment one plain path component: no `/`, `\`, `{`), then a
+/// proven end of its argument: `,` `)` `}` `]` on the same line, or the end of the line with the next
+/// non-blank line starting an identifier, `@`, `#`, `,` `)` `}` `]` (never an operator such as `++`,
+/// `/`, `<|`, `|>`, `$`, which would continue the argument). Any other occurrence, and any
+/// `include_bin`, rejects the whole source (`None`).
 pub(crate) fn extract_include_str_paths_strict(src_raw: &str) -> Option<Vec<std::path::PathBuf>> {
-    let comment_free = strip_lean_comments(src_raw);
-    let unquoted = strip_string_literals_inner(&comment_free, true).replace(['«', '»'], "");
-    if ["include_bin", "include_str?", "include_bin?"].iter().any(|kw| contains_lean_ident_segment(&unquoted, kw)) {
+    let code = strip_lean_comments(src_raw);
+    if code.contains("include_bin") {
         return None;
     }
-    extract_include_relative_paths(src_raw)
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(rel) = code[from..].find("include_str") {
+        let at = from + rel;
+        let after = at + "include_str".len();
+        from = after;
+        if code[..at].chars().next_back().is_some_and(|c| is_lean_id_rest(c) || matches!(c, '.' | '«' | '»' | '`' | '"' | '\'' | '\\')) {
+            return None;
+        }
+        let mut rest = &code[after..];
+        if !rest.starts_with([' ', '\t']) {
+            return None; // `include_str?`, `include_str«p»`, `include_str(`, `include_str\n...`
+        }
+        let mut path = std::path::PathBuf::new();
+        loop {
+            rest = rest.trim_start_matches([' ', '\t']);
+            let body = rest.strip_prefix('"')?;
+            let end = body.find('"')?;
+            let seg = &body[..end];
+            if seg.is_empty() || seg == "." || seg.contains(['/', '\\', '{', '}', '\n', ':']) {
+                return None;
+            }
+            path.push(seg);
+            rest = body[end + 1..].trim_start_matches([' ', '\t']);
+            if let Some(next) = rest.strip_prefix('/') {
+                rest = next;
+                continue;
+            }
+            break;
+        }
+        let same_line_end = rest.starts_with([',', ')', '}', ']']);
+        let line_end = rest.is_empty() || rest.starts_with(['\n', '\r']);
+        if !same_line_end {
+            if !line_end {
+                return None;
+            }
+            match rest.split('\n').skip(1).map(str::trim_start).find(|l| !l.is_empty()) {
+                None => {}
+                Some(next) if next.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '@' | '#' | ',' | ')' | '}' | ']' | '«')) => {}
+                Some(_) => return None,
+            }
+        }
+        out.push(path);
+    }
+    Some(out)
 }
 
 fn parse_include_literal_segments(tail: &str) -> Option<Vec<String>> {
