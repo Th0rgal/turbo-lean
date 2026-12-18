@@ -184,7 +184,37 @@ That test is on this branch now with the current sink, `install_authority_rows`.
 - `authority_pack.rs::import_bundle`;
 - `db.rs::import_attested_replayed_oleans` (signed-bundle import, which selects the rows a bundle grants).
 
-The test is line-based. Callers are attributed to the nearest preceding `fn` header, so a sink called from a closure counts against its enclosing function.
+**Guard by position (Director review of `47682c5`; separate from the D05-01 HOLD).** The first version matched callers to hashed items **by name**, line by line. The Director reproduced two escapes with a scanner-only `.rs` file:
+- `fn new_writer` calling `store.install_authority_rows(&[], &[])?` failed the test, as intended; but renamed to `import_bundle` in a different file, it passed;
+- a space or a line break between `install_authority_rows` and `(` also passed.
+
+The test now works by position:
+- Comments and string, raw-string, byte-string and char literals are blanked with offsets kept.
+- A call is `name`, then optional whitespace or newlines, an optional turbofish, then `(`. Definitions and longer identifiers do not count.
+- Every call site of `AUTHORITY_ROW_CALLS` must lie inside the **byte span of a hashed boundary item of the same file**. Whole `impl` blocks cover their methods; a qualified `impl T / fn m` header covers only that method.
+
+`authority_row_writer_guard_mutations` covers each case:
+- the reproduced `new_writer`, and its renames to `writer` and `import_bundle` in another file;
+- whitespace, a split line and turbofish forms;
+- comments, strings, a definition and a longer identifier, which are not calls;
+- whole versus qualified `impl` coverage;
+- the #896 pattern.
+
+Against the real guard, the Director's probes, re-run with a temporary scanner-only file (`new_writer`, `import_bundle` in another file, a space before `(`, a newline before `(`), all fail now. A comment-only control passes.
+
+**At the #896 integration**, `AUTHORITY_ROW_CALLS` grows by:
+- the grouped sinks, `install_authority_rows_inner` and `install_verified_group_rows`;
+- explicitly, the selection and dispatch calls that an inner-sink check cannot see: `snapshot_authority_preparer` (`publish.rs:9024`) and `publish_verified_group` (`publish.rs:7079`).
+
+Both sites sit in the unhashed `build_project_modules_native_inner`, so the guard fails until they are extracted into named, hashed functions. The mutation test shows both states.
+
+**Open finding (not changed here).** Hashed row *writers* have unhashed production callers that decide which rows get written:
+- `module_builder/dep_cone.rs::install_dep_cones` → `record_kernel_replayed_olean`;
+- `pack/archive.rs` (`finish_import_from_prestaged_shared_cas_inner`, `import_pack_bytes_with_policy`) → `import_attested_replayed_oleans`;
+- `publish.rs::build_project_modules_native_inner` (line 8696) → `record_snapshot_modules_in_store`;
+- `audit_cow_pool_closure_oleans` (`dispatch.rs`), `replay_and_audit_modules_with_zygote_snapshot` and `kernel_replay_modules_with_zygote` (`audit.rs`) → `snapshot_authority_recorder`.
+
+Adding these writers to `AUTHORITY_ROW_CALLS` would make the guard fail on all of them. Several sit in very large functions, so the fix is to extract their selection steps into named hashed functions, as for #896. That is proposed for the integration and awaits a decision.
 
 **Mutation tests (on this branch):**
 - `verifier_boundary_extracted_helper_is_flagged_then_bound` reproduces the #896 pattern on a synthetic crate:

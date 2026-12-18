@@ -5869,53 +5869,249 @@ mod worker_embed_tests {
         files
     }
 
-    /// The functions that write authority rows: every row reaches the store through one of these.
-    /// At the #896 integration its grouped sinks join (`install_authority_rows_inner`,
-    /// `install_verified_group_rows`), which makes its publication path (`publish_verified_group`
-    /// → `stage_batch_inner` → `install_verified_group_rows`) and the publish-side selection site
-    /// that prepares the rows (`snapshot_authority_preparer` from
-    /// `build_project_modules_native_inner`, to be extracted into a named function) boundary
-    /// items too.
-    const AUTHORITY_ROW_SINKS: &[&str] = &["install_authority_rows"];
+    /// Calls that write authority rows. Every call site in production code must lie **inside the
+    /// byte span of a hashed boundary item of the same file** (by position, not by name).
+    ///
+    /// At the #896 integration this list grows with its grouped sinks
+    /// (`install_authority_rows_inner`, `install_verified_group_rows`), **and** with the selection
+    /// and dispatch calls an inner sink check cannot see: `snapshot_authority_preparer` (selection,
+    /// `publish.rs:9024`) and `publish_verified_group` (dispatch, `publish.rs:7079`). That forces
+    /// those two sites out of `build_project_modules_native_inner` into named, hashed functions.
+    const AUTHORITY_ROW_CALLS: &[&str] = &["install_authority_rows"];
 
-    /// Row-writer rule, by construction: every function that calls an authority-row sink (and
-    /// every sink) is a hashed boundary item, so rows a permissive build granted never survive a
-    /// stricter one. Unlike the direct-callee tripwire this follows the sinks back to their
-    /// callers, so a path that reaches a sink from outside the boundary (the #896 publication
-    /// path) fails here.
-    #[test]
-    fn verifier_boundary_covers_every_authority_row_writer() {
-        use std::collections::BTreeSet;
-        let hashed: BTreeSet<&str> = VERIFIER_RUST_BOUNDARY
-            .iter()
-            .flat_map(|(_, _, headers)| headers.iter().filter_map(|h| h.rsplit(" / ").next().unwrap().strip_prefix("fn ")))
-            .collect();
+    /// `src` with comments, string, raw-string, byte-string and char literals blanked by spaces
+    /// (newlines kept), so byte offsets and lines are unchanged and only code remains.
+    fn mask_rust_non_code(src: &str) -> String {
+        let b = src.as_bytes();
+        let mut out = b.to_vec();
         let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-        let mut writers: BTreeSet<(String, String)> = BTreeSet::new();
-        for (path, text) in production_sources() {
-            let mut current: Option<String> = None;
-            for line in text.lines() {
-                let t = line.trim_start();
-                let t = t.strip_prefix("pub(crate) ").or_else(|| t.strip_prefix("pub(super) ")).or_else(|| t.strip_prefix("pub ")).unwrap_or(t);
-                if let Some(rest) = t.strip_prefix("fn ") {
-                    current = Some(rest.bytes().take_while(|&c| ident(c)).map(char::from).collect());
+        let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+            for x in &mut out[from..to.min(b.len())] {
+                if *x != b'\n' {
+                    *x = b' ';
+                }
+            }
+        };
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                b'/' if b.get(i + 1) == Some(&b'/') => {
+                    let end = src[i..].find('\n').map_or(b.len(), |n| i + n);
+                    blank(&mut out, i, end);
+                    i = end;
                     continue;
                 }
-                for sink in AUTHORITY_ROW_SINKS {
-                    let call = format!("{sink}(");
-                    let hit = line.match_indices(&call).any(|(i, _)| i == 0 || !ident(line.as_bytes()[i - 1]));
-                    if hit && !line.trim_start().starts_with("//") {
-                        writers.insert((path.clone(), current.clone().unwrap_or_default()));
+                b'/' if b.get(i + 1) == Some(&b'*') => {
+                    let (start, mut nest) = (i, 0usize);
+                    while i < b.len() {
+                        if b[i..].starts_with(b"/*") {
+                            nest += 1;
+                            i += 2;
+                        } else if b[i..].starts_with(b"*/") {
+                            nest -= 1;
+                            i += 2;
+                            if nest == 0 {
+                                break;
+                            }
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    blank(&mut out, start, i);
+                    continue;
+                }
+                b'r' if !(i > 0 && ident(b[i - 1]) && !(b[i - 1] == b'b' && (i < 2 || !ident(b[i - 2])))) => {
+                    let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+                    if b.get(i + 1 + hashes) == Some(&b'"') {
+                        let close = format!("\"{}", "#".repeat(hashes));
+                        let end = src[i + 2 + hashes..].find(&close).map_or(b.len(), |n| i + 2 + hashes + n + close.len());
+                        blank(&mut out, i, end);
+                        i = end;
+                        continue;
+                    }
+                }
+                b'"' => {
+                    let start = i;
+                    i += 1;
+                    while i < b.len() && b[i] != b'"' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    blank(&mut out, start, i + 1);
+                }
+                b'\'' => {
+                    if b.get(i + 1) == Some(&b'\\') {
+                        if let Some(n) = src.get(i + 3..).and_then(|r| r.find('\'')) {
+                            blank(&mut out, i, i + 3 + n + 1);
+                            i += 3 + n;
+                        }
+                    } else if let Some(c) = src[i + 1..].chars().next() {
+                        if b.get(i + 1 + c.len_utf8()) == Some(&b'\'') {
+                            blank(&mut out, i, i + 2 + c.len_utf8());
+                            i += 1 + c.len_utf8();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        String::from_utf8(out).expect("only ASCII bytes are written")
+    }
+
+    /// Byte offsets of calls of `name` in masked code: `name`, then optional whitespace (newlines
+    /// included), an optional turbofish `::<…>`, optional whitespace, then `(`. Not a definition
+    /// (`fn name`), not part of a longer identifier.
+    fn call_sites(masked: &str, name: &str) -> Vec<usize> {
+        let b = masked.as_bytes();
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let skip_ws = |mut j: usize| {
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            j
+        };
+        masked
+            .match_indices(name)
+            .map(|(i, _)| i)
+            .filter(|&i| {
+                if i > 0 && ident(b[i - 1]) {
+                    return false;
+                }
+                let before = masked[..i].trim_end();
+                if before.ends_with("fn") && before[..before.len() - 2].ends_with(|c: char| !c.is_alphanumeric() && c != '_') {
+                    return false;
+                }
+                let mut j = i + name.len();
+                if b.get(j).is_some_and(|&c| ident(c)) {
+                    return false;
+                }
+                j = skip_ws(j);
+                if masked[j..].starts_with("::") {
+                    j = skip_ws(j + 2);
+                    if b.get(j) == Some(&b'<') {
+                        let mut depth = 0usize;
+                        while j < b.len() {
+                            match b[j] {
+                                b'<' => depth += 1,
+                                b'>' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        j += 1;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        j = skip_ws(j);
+                    }
+                }
+                b.get(j) == Some(&b'(')
+            })
+            .collect()
+    }
+
+    /// Byte spans `(path, start, end)` of every Rust item `boundary` hashes, in its own file
+    /// (`impl` blocks and qualified `impl T / fn m` headers included).
+    fn hashed_spans(boundary: &[(&str, &str, &[&str])]) -> Vec<(String, usize, usize)> {
+        let mut spans = Vec::new();
+        for (path, src, headers) in boundary {
+            for header in headers.iter().filter(|h| **h != VERIFIER_BOUNDARY_WHOLE_FILE) {
+                if let Some(item) = boundary_item_text(src, header) {
+                    let start = item.as_ptr() as usize - src.as_ptr() as usize;
+                    spans.push((path.to_string(), start, start + item.len()));
+                }
+            }
+        }
+        spans
+    }
+
+    /// Call sites of `calls` in `files` (production text) that lie outside every hashed span of
+    /// the same file, as `path:line name`.
+    fn unhashed_row_calls(boundary: &[(&str, &str, &[&str])], files: &[(String, String)], calls: &[&str]) -> Vec<String> {
+        let spans = hashed_spans(boundary);
+        let mut out = Vec::new();
+        for (path, text) in files {
+            let masked = mask_rust_non_code(text);
+            for name in calls {
+                for at in call_sites(&masked, name) {
+                    let inside = spans.iter().any(|(p, s, e)| p == path && *s <= at && at < *e);
+                    if !inside {
+                        out.push(format!("{path}:{} {name}", text[..at].matches('\n').count() + 1));
                     }
                 }
             }
         }
-        let unhashed: Vec<_> = writers.iter().filter(|(_, f)| !hashed.contains(f.as_str())).collect();
-        assert!(unhashed.is_empty(), "authority-row writers outside the verifier boundary: {unhashed:?}");
-        assert!(AUTHORITY_ROW_SINKS.iter().all(|s| hashed.contains(s)), "every sink is hashed");
-        for expected in ["record_kernel_replayed_olean", "record_kernel_audited_olean", "import_attested_replayed_oleans", "import_bundle"] {
-            assert!(writers.iter().any(|(_, f)| f == expected), "{expected} writes rows: {writers:?}");
+        out.sort();
+        out
+    }
+
+    /// Row-writer rule, by construction and by position. Every production call that writes
+    /// authority rows (see [`AUTHORITY_ROW_CALLS`]) lies inside a hashed boundary item of its own
+    /// file, so rows a permissive build granted never survive a stricter one. A same-named
+    /// function elsewhere, a space or line break before `(`, or a turbofish does not hide a call.
+    #[test]
+    fn verifier_boundary_covers_every_authority_row_writer() {
+        let files = production_sources();
+        let outside = unhashed_row_calls(VERIFIER_RUST_BOUNDARY, &files, AUTHORITY_ROW_CALLS);
+        assert!(outside.is_empty(), "authority-row writes outside the verifier boundary: {outside:#?}");
+        // The scan sees the real writers.
+        let all: Vec<String> = unhashed_row_calls(&[], &files, AUTHORITY_ROW_CALLS);
+        for expected in ["authority_pack.rs:", "db.rs:"] {
+            assert!(all.iter().any(|c| c.starts_with(expected)), "{expected} writes rows: {all:#?}");
         }
+        assert!(all.len() >= 4, "{all:#?}");
+    }
+
+    /// Mutation tests of the row-writer guard, on synthetic files:
+    /// - a writer outside the boundary is caught;
+    /// - one named like a hashed item but in another file is caught (position, not name);
+    /// - whitespace, line breaks and a turbofish before `(` hide nothing;
+    /// - comments, strings and definitions are not calls;
+    /// - a whole hashed `impl` covers its methods, a qualified header only its own method;
+    /// - the #896 selection and dispatch calls are caught until extracted into hashed functions.
+    #[test]
+    fn authority_row_writer_guard_mutations() {
+        let f = |p: &str, t: &str| (p.to_string(), t.to_string());
+        let hashed_a = "fn writer(store: &S) -> R { store.install_authority_rows(&[], &[])?; Ok(()) }\n";
+        let base: &[(&str, &str, &[&str])] = &[("a.rs", hashed_a, &["fn writer"])];
+        let check = |files: Vec<(String, String)>| unhashed_row_calls(base, &files, AUTHORITY_ROW_CALLS);
+        assert!(check(vec![f("a.rs", hashed_a)]).is_empty(), "inside the hashed item");
+        // The reproduced gap: a new writer in a scanner-only file …
+        let new_writer = "fn new_writer(store: &S) -> R { store.install_authority_rows(&[], &[])?; Ok(()) }\n";
+        assert_eq!(check(vec![f("a.rs", hashed_a), f("z.rs", new_writer)]), ["z.rs:1 install_authority_rows"]);
+        // … renamed to a hashed item's name, in a different file: still caught.
+        let renamed = new_writer.replace("new_writer", "writer");
+        assert_eq!(check(vec![f("a.rs", hashed_a), f("z.rs", &renamed)]), ["z.rs:1 install_authority_rows"]);
+        let renamed = new_writer.replace("new_writer", "import_bundle");
+        assert_eq!(check(vec![f("a.rs", hashed_a), f("z.rs", &renamed)]), ["z.rs:1 install_authority_rows"]);
+        // Whitespace, a split line, a turbofish.
+        for call in ["install_authority_rows (&[], &[])", "install_authority_rows\n    (&[], &[])", "install_authority_rows::<X>(&[])", "install_authority_rows :: < X > (&[])"] {
+            let text = format!("fn w(store: &S) {{\n    store.{call};\n}}\n");
+            assert_eq!(check(vec![f("a.rs", hashed_a), f("z.rs", &text)]).len(), 1, "{call:?}");
+        }
+        // Not calls: comments, strings, char-adjacent text, a definition, a longer identifier.
+        let not_calls = "fn quiet() {\n    // store.install_authority_rows(&[], &[])\n    /* install_authority_rows( */\n    let _ = \"install_authority_rows(\";\n    let _ = r#\"install_authority_rows(\"#;\n    install_authority_rows_count(1);\n}\nfn install_authority_rows(rows: &[R]) {}\n";
+        assert!(check(vec![f("a.rs", hashed_a), f("z.rs", not_calls)]).is_empty());
+        // Hashed `impl` blocks and qualified headers.
+        let imp = "impl Store {\n    fn w1(&self) { self.install_authority_rows(&[], &[]); }\n    fn w2(&self) { self.install_authority_rows(&[], &[]); }\n}\n";
+        let whole: &[(&str, &str, &[&str])] = &[("s.rs", imp, &["impl Store"])];
+        assert!(unhashed_row_calls(whole, &[f("s.rs", imp)], AUTHORITY_ROW_CALLS).is_empty());
+        let one: &[(&str, &str, &[&str])] = &[("s.rs", imp, &["impl Store / fn w1"])];
+        assert_eq!(unhashed_row_calls(one, &[f("s.rs", imp)], AUTHORITY_ROW_CALLS), ["s.rs:3 install_authority_rows"]);
+        // #896: selection (`publish.rs:9024`) and dispatch (`publish.rs:7079`) inside the big
+        // build function are caught once their calls are guarded, and pass once extracted into
+        // hashed functions.
+        let calls_896 = ["install_authority_rows", "install_authority_rows_inner", "install_verified_group_rows", "snapshot_authority_preparer", "publish_verified_group"];
+        let inline = "fn build_project_modules_native_inner() {\n    let prepared = crate::zygote::snapshot_authority_preparer(store, &cfg, &snap, &lp, None);\n    writer.publish_verified_group(group, observations, &rows, toolchain, domain, pin)?;\n}\n";
+        assert_eq!(
+            unhashed_row_calls(&[], &[f("module_builder/publish.rs", inline)], &calls_896),
+            ["module_builder/publish.rs:2 snapshot_authority_preparer", "module_builder/publish.rs:3 publish_verified_group"]
+        );
+        let extracted = "fn build_project_modules_native_inner() {\n    let rows = prepare_publish_authority(store, &snap)?;\n    publish_authority_group(writer, rows)?;\n}\nfn prepare_publish_authority(store: &S, snap: &C) -> R {\n    crate::zygote::snapshot_authority_preparer(store, &cfg, snap, &lp, None)\n}\nfn publish_authority_group(writer: &mut W, rows: Vec<R>) -> R {\n    writer.publish_verified_group(group, observations, &rows, toolchain, domain, pin)\n}\n";
+        let b896: &[(&str, &str, &[&str])] = &[("module_builder/publish.rs", extracted, &["fn prepare_publish_authority", "fn publish_authority_group"])];
+        assert!(unhashed_row_calls(b896, &[f("module_builder/publish.rs", extracted)], &calls_896).is_empty());
     }
 
     /// The crate functions that the Rust items of `boundary` call directly (`name(`, `.name(`,
