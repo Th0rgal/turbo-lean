@@ -5,8 +5,236 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::splitter::{self, split_lean_source};
+pub use crate::splitter::{build_decl_cone_index, DeclConeEntry, DeclConeIndex};
 
 use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclConeDiff {
+    pub local_edited_decls: Vec<String>,
+    /// Declarations whose downstream constant signature or computational body changed
+    /// (`(sig_blake3, body_blake3)` differs; empty for `Prop` tactic-only proof edits!).
+    pub exported_changed_decls: Vec<String>,
+    pub deleted_decls: Vec<String>,
+    pub global_effects_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclConeImpactSummary {
+    pub local_edited_decls: Vec<String>,
+    pub exported_changed_decls: Vec<String>,
+    pub invalidated_decls_by_module: std::collections::BTreeMap<String, Vec<String>>,
+    pub fallback_full_cone: bool,
+}
+
+pub fn diff_decl_cone_index(base: &DeclConeIndex, cur: &DeclConeIndex) -> DeclConeDiff {
+    let mut local_edited = std::collections::BTreeSet::new();
+    let mut exported_changed = std::collections::BTreeSet::new();
+    let mut deleted = Vec::new();
+
+    for (name, b_ent) in &base.decls {
+        if !cur.decls.contains_key(name) {
+            deleted.push(name.clone());
+            local_edited.insert(name.clone());
+            exported_changed.insert(name.clone());
+        } else {
+            let _ = b_ent;
+        }
+    }
+    for (name, c_ent) in &cur.decls {
+        match base.decls.get(name) {
+            None => {
+                local_edited.insert(name.clone());
+                exported_changed.insert(name.clone());
+            }
+            Some(b_ent) => {
+                let sig_diff = b_ent.sig_blake3 != c_ent.sig_blake3 || b_ent.kind != c_ent.kind;
+                let body_diff = b_ent.body_blake3 != c_ent.body_blake3;
+                let prop_proof_diff = b_ent.prop_proof_blake3 != c_ent.prop_proof_blake3;
+                if sig_diff || body_diff || prop_proof_diff {
+                    local_edited.insert(name.clone());
+                }
+                // `Prop` theorems (`body_blake3 == None`) whose `sig_blake3` is unchanged emit 0
+                // downstream constant invalidation even when `prop_proof_blake3` changed!
+                if sig_diff || body_diff {
+                    exported_changed.insert(name.clone());
+                }
+            }
+        }
+    }
+    let global_effects_changed =
+        base.global_effects_blake3 != cur.global_effects_blake3 || !deleted.is_empty();
+    DeclConeDiff {
+        local_edited_decls: local_edited.into_iter().collect(),
+        exported_changed_decls: exported_changed.into_iter().collect(),
+        deleted_decls: deleted,
+        global_effects_changed,
+    }
+}
+
+pub fn decl_ref_matches_const(ref_tok: &str, const_name: &str) -> bool {
+    if ref_tok == const_name {
+        return true;
+    }
+    if const_name.len() > ref_tok.len()
+        && const_name.ends_with(ref_tok)
+        && const_name.as_bytes()[const_name.len() - ref_tok.len() - 1] == b'.'
+    {
+        return true;
+    }
+    if ref_tok.len() > const_name.len()
+        && ref_tok.starts_with(const_name)
+        && ref_tok.as_bytes()[const_name.len()] == b'.'
+    {
+        return true;
+    }
+    false
+}
+
+/// Propagate fine-grained constant-level invalidation from `root_module` across `module_indices`
+/// (`module -> DeclConeIndex`) and `module_direct_imports` (`module -> imported modules`).
+pub fn propagate_decl_cone_across_modules(
+    module_indices: &std::collections::BTreeMap<String, DeclConeIndex>,
+    module_direct_imports: &std::collections::BTreeMap<String, Vec<String>>,
+    root_module: &str,
+    diff: &DeclConeDiff,
+) -> (
+    std::collections::BTreeMap<String, Vec<String>>,
+    std::collections::BTreeSet<String>,
+    bool,
+) {
+    // Compute all transitive dependents of `root_module`.
+    let mut dependents: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (m, imps) in module_direct_imports {
+            if m == root_module || dependents.contains(m) {
+                continue;
+            }
+            if imps.iter().any(|d| d == root_module || dependents.contains(d)) {
+                dependents.insert(m.clone());
+                changed = true;
+            }
+        }
+    }
+
+    if diff.global_effects_changed {
+        let mut all_aff = dependents;
+        all_aff.insert(root_module.to_string());
+        let mut by_mod = std::collections::BTreeMap::new();
+        for m in &all_aff {
+            let names: Vec<String> = module_indices
+                .get(m)
+                .map(|idx| idx.decls.keys().cloned().collect())
+                .unwrap_or_default();
+            by_mod.insert(m.clone(), names);
+        }
+        return (by_mod, all_aff, true);
+    }
+
+    // Per-module sets of (all invalidated decls, exported-fingerprint-invalidated decls).
+    let mut mod_local_dirty: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    let mut mod_exported_dirty: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<String>,
+    > = std::collections::BTreeMap::new();
+
+    if !diff.local_edited_decls.is_empty() || !diff.exported_changed_decls.is_empty() {
+        mod_local_dirty.insert(
+            root_module.to_string(),
+            diff.local_edited_decls.iter().cloned().collect(),
+        );
+        mod_exported_dirty.insert(
+            root_module.to_string(),
+            diff.exported_changed_decls.iter().cloned().collect(),
+        );
+    }
+
+    // Transitive import closure helper per module so transitive constant uses (`C` imports `B`
+    // imports `A`, `C` uses `A.def`) are always visible!
+    let mut trans_imports: std::collections::HashMap<String, std::collections::BTreeSet<String>> =
+        std::collections::HashMap::new();
+    for m in module_indices.keys() {
+        let mut vis = std::collections::BTreeSet::new();
+        let mut stack: Vec<String> = module_direct_imports.get(m).cloned().unwrap_or_default();
+        while let Some(dep) = stack.pop() {
+            if vis.insert(dep.clone()) {
+                if let Some(sub) = module_direct_imports.get(&dep) {
+                    stack.extend(sub.iter().cloned());
+                }
+            }
+        }
+        trans_imports.insert(m.clone(), vis);
+    }
+
+    // Monotone fixed-point across modules and intra-module declaration DAGs.
+    let mut progressed = true;
+    while progressed {
+        progressed = false;
+        for (m, idx) in module_indices {
+            if m != root_module && !dependents.contains(m) {
+                continue;
+            }
+            let mut visible_exported: Vec<String> = mod_exported_dirty
+                .get(m)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            if let Some(imps) = trans_imports.get(m) {
+                for imp in imps {
+                    if let Some(exp) = mod_exported_dirty.get(imp) {
+                        visible_exported.extend(exp.iter().cloned());
+                    }
+                }
+            }
+            if visible_exported.is_empty() {
+                continue;
+            }
+            for (d_name, entry) in &idx.decls {
+                let refs_dirty = entry.refs.iter().any(|r| {
+                    visible_exported
+                        .iter()
+                        .any(|dirty_c| decl_ref_matches_const(r, dirty_c))
+                });
+                if refs_dirty {
+                    if mod_local_dirty
+                        .entry(m.clone())
+                        .or_default()
+                        .insert(d_name.clone())
+                    {
+                        progressed = true;
+                    }
+                    // Computational definitions (`body_blake3.is_some()`) propagate downstream;
+                    // `Prop` theorems (`body_blake3.is_none()`) only propagate if an upstream
+                    // constant changed (conservatively propagate if their signature could depend on
+                    // a changed type/def, while proof-only edits on `Prop` theorems never entered
+                    // `visible_exported` in the first place!).
+                    if entry.body_blake3.is_some()
+                        && mod_exported_dirty
+                            .entry(m.clone())
+                            .or_default()
+                            .insert(d_name.clone())
+                    {
+                        progressed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut affected_modules = std::collections::BTreeSet::new();
+    let mut by_mod = std::collections::BTreeMap::new();
+    for (m, ds) in mod_local_dirty {
+        if !ds.is_empty() {
+            affected_modules.insert(m.clone());
+            by_mod.insert(m, ds.into_iter().collect());
+        }
+    }
+    (by_mod, affected_modules, false)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImpactReport {
@@ -30,12 +258,31 @@ pub struct ImpactReport {
     pub affected_files: Vec<String>,
     pub estimated_declarations: usize,
     pub total_downstream_declarations: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decl_cone: Option<DeclConeImpactSummary>,
 }
 
 pub fn compute_impact_report(
     file: PathBuf,
     project_dir: Option<PathBuf>,
     rev: Option<String>,
+) -> Result<ImpactReport> {
+    compute_impact_report_with_options(file, project_dir, rev, false)
+}
+
+pub fn compute_impact_report_decl_cone(
+    file: PathBuf,
+    project_dir: Option<PathBuf>,
+    rev: Option<String>,
+) -> Result<ImpactReport> {
+    compute_impact_report_with_options(file, project_dir, rev, true)
+}
+
+pub fn compute_impact_report_with_options(
+    file: PathBuf,
+    project_dir: Option<PathBuf>,
+    rev: Option<String>,
+    decl_cone: bool,
 ) -> Result<ImpactReport> {
     let target_canon = file
         .canonicalize()
@@ -427,6 +674,115 @@ pub fn compute_impact_report(
         affected_files.dedup();
     }
 
+    let mut decl_cone_summary: Option<DeclConeImpactSummary> = None;
+    if decl_cone {
+        let cur_idx = build_decl_cone_index(&cur_src, module_name.as_deref());
+        if let Some(ref b_src) = baseline_src {
+            let base_idx = build_decl_cone_index(b_src, module_name.as_deref());
+            let diff = diff_decl_cone_index(&base_idx, &cur_idx);
+            if let Some(ref root_mod) = module_name {
+                let mut indices = std::collections::BTreeMap::new();
+                let mut imports = std::collections::BTreeMap::new();
+                indices.insert(root_mod.clone(), cur_idx);
+                imports.insert(root_mod.clone(), Vec::new());
+                let mut unindexed_dep = false;
+                for m in &full_dependents {
+                    if let Some(p) = mod_to_path.get(m) {
+                        if let Ok(src) = fs::read_to_string(p) {
+                            let hdr = crate::module_builder::parse_header_info(&src);
+                            let imps: Vec<String> =
+                                hdr.import_specs.into_iter().map(|s| s.module).collect();
+                            let m_idx = build_decl_cone_index(&src, Some(m.as_str()));
+                            // Fail closed for modules with top-level `#eval`/`example`/anonymous
+                            // instances when upstream exported constants changed.
+                            let empty_global = build_decl_cone_index("", Some(m.as_str()))
+                                .global_effects_blake3;
+                            if !diff.exported_changed_decls.is_empty()
+                                && (m_idx.decls.is_empty()
+                                    || m_idx.global_effects_blake3 != empty_global)
+                            {
+                                // Check whether raw source mentions any changed constant; if empty
+                                // aggregator (`import`s only), keep unaffected unless global cmd!
+                                if m_idx.global_effects_blake3 != empty_global {
+                                    unindexed_dep = true;
+                                }
+                            }
+                            imports.insert(m.clone(), imps);
+                            indices.insert(m.clone(), m_idx);
+                        } else {
+                            unindexed_dep = true;
+                        }
+                    }
+                }
+                if !unindexed_dep && !diff.global_effects_changed {
+                    let (by_mod, cone_affected, fallback) = propagate_decl_cone_across_modules(
+                        &indices, &imports, root_mod, &diff,
+                    );
+                    if !fallback {
+                        let base_affected_set: std::collections::BTreeSet<String> =
+                            affected_modules.iter().cloned().collect();
+                        let refined: Vec<String> = cone_affected
+                            .intersection(&base_affected_set)
+                            .cloned()
+                            .collect();
+                        affected_modules = refined;
+                        active_dependents = affected_modules
+                            .iter()
+                            .filter(|m| Some(m.as_str()) != module_name.as_deref())
+                            .cloned()
+                            .collect();
+                        let active_set: std::collections::BTreeSet<String> =
+                            active_dependents.iter().cloned().collect();
+                        pruned_dependents = full_dependents
+                            .iter()
+                            .filter(|m| !active_set.contains(*m))
+                            .cloned()
+                            .collect();
+                        affected_files.clear();
+                        for m in &affected_modules {
+                            if let Some(p) = mod_to_path
+                                .get(m)
+                                .filter(|p| crate::module_builder::path_in_project(&canon_dir, p))
+                            {
+                                let rel = p
+                                    .strip_prefix(&canon_dir)
+                                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                    .unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/"));
+                                affected_files.push(rel);
+                            }
+                        }
+                        affected_files.sort();
+                        affected_files.dedup();
+                    }
+                    decl_cone_summary = Some(DeclConeImpactSummary {
+                        local_edited_decls: diff.local_edited_decls,
+                        exported_changed_decls: diff.exported_changed_decls,
+                        invalidated_decls_by_module: by_mod,
+                        fallback_full_cone: fallback,
+                    });
+                } else {
+                    decl_cone_summary = Some(DeclConeImpactSummary {
+                        local_edited_decls: diff.local_edited_decls,
+                        exported_changed_decls: diff.exported_changed_decls,
+                        invalidated_decls_by_module: std::collections::BTreeMap::new(),
+                        fallback_full_cone: true,
+                    });
+                }
+            } else {
+                let mut by_mod = std::collections::BTreeMap::new();
+                if !diff.local_edited_decls.is_empty() {
+                    by_mod.insert(rel_file.clone(), diff.local_edited_decls.clone());
+                }
+                decl_cone_summary = Some(DeclConeImpactSummary {
+                    local_edited_decls: diff.local_edited_decls,
+                    exported_changed_decls: diff.exported_changed_decls,
+                    invalidated_decls_by_module: by_mod,
+                    fallback_full_cone: diff.global_effects_changed,
+                });
+            }
+        }
+    }
+
     let count_decls_in_path = |p: &Path| -> usize {
         fs::read_to_string(p)
             .ok()
@@ -439,7 +795,12 @@ pub fn compute_impact_report(
             total_downstream_declarations += count_decls_in_path(p);
         }
     }
-    let estimated_declarations = if edit_class == "unchanged" {
+    let estimated_declarations = if let Some(dc) = decl_cone_summary.as_ref().filter(|d| !d.fallback_full_cone) {
+        dc.invalidated_decls_by_module
+            .values()
+            .map(Vec::len)
+            .sum()
+    } else if edit_class == "unchanged" {
         0
     } else if edit_class == "proof_body_only" {
         if let Some(ref b_src) = baseline_src {
@@ -482,6 +843,7 @@ pub fn compute_impact_report(
         affected_files,
         estimated_declarations,
         total_downstream_declarations,
+        decl_cone: decl_cone_summary,
     })
 }
 
@@ -493,7 +855,17 @@ pub fn run_impact_command(
     project_dir: Option<PathBuf>,
     rev: Option<String>,
 ) -> Result<()> {
-    let report = compute_impact_report(file, project_dir, rev)?;
+    run_impact_command_with_options(json, file, project_dir, rev, false)
+}
+
+pub fn run_impact_command_with_options(
+    json: bool,
+    file: PathBuf,
+    project_dir: Option<PathBuf>,
+    rev: Option<String>,
+    decl_cone: bool,
+) -> Result<()> {
+    let report = compute_impact_report_with_options(file, project_dir, rev, decl_cone)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -743,7 +1115,7 @@ fn collect_changed_project_files_since_rev(
                 .filter_map(|root| {
                     abs.strip_prefix(root)
                         .ok()
-                        .map(|r| r.with_extension("").to_string_lossy().replace('/', "."))
+                        .map(|r| crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy()))
                         .filter(|m| !m.is_empty())
                 })
                 .collect();
@@ -776,6 +1148,21 @@ fn collect_changed_project_files_since_rev(
 pub fn compute_changed_from_impact_report(
     changed_from: String,
     project_dir: Option<PathBuf>,
+) -> Result<DiffImpactReport> {
+    compute_changed_from_impact_report_with_options(changed_from, project_dir, false)
+}
+
+pub fn compute_changed_from_impact_report_decl_cone(
+    changed_from: String,
+    project_dir: Option<PathBuf>,
+) -> Result<DiffImpactReport> {
+    compute_changed_from_impact_report_with_options(changed_from, project_dir, true)
+}
+
+pub fn compute_changed_from_impact_report_with_options(
+    changed_from: String,
+    project_dir: Option<PathBuf>,
+    decl_cone: bool,
 ) -> Result<DiffImpactReport> {
     let root_guess = match project_dir {
         Some(p) => p,
@@ -967,7 +1354,7 @@ pub fn compute_changed_from_impact_report(
                 affected_files_set.insert(rel_s);
                 for root in &fallback_roots {
                     if let Ok(r) = cp.strip_prefix(root) {
-                        let m = r.with_extension("").to_string_lossy().replace('/', ".");
+                        let m = crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy());
                         if !m.is_empty() {
                             affected_modules_set.insert(m);
                             break;
@@ -983,7 +1370,7 @@ pub fn compute_changed_from_impact_report(
             }
             for root in &fallback_roots {
                 if let Ok(r) = abs.strip_prefix(root) {
-                    let m = r.with_extension("").to_string_lossy().replace('/', ".");
+                    let m = crate::module_builder::rel_slash_to_module_name(&r.with_extension("").to_string_lossy());
                     if !m.is_empty() {
                         affected_modules_set.insert(m);
                         break;
@@ -996,10 +1383,11 @@ pub fn compute_changed_from_impact_report(
         for rel in &changed_lean_files {
             let abs = canon_dir.join(rel);
             if abs.is_file() {
-                let rep = compute_impact_report(
+                let rep = compute_impact_report_with_options(
                     abs,
                     Some(canon_dir.clone()),
                     Some(changed_from.clone()),
+                    decl_cone,
                 )?;
                 for m in &rep.affected_modules {
                     affected_modules_set.insert(m.clone());
@@ -1124,7 +1512,17 @@ pub fn run_impact_changed_from_command(
     changed_from: String,
     project_dir: Option<PathBuf>,
 ) -> Result<()> {
-    let report = compute_changed_from_impact_report(changed_from, project_dir)?;
+    run_impact_changed_from_command_with_options(json, changed_from, project_dir, false)
+}
+
+pub fn run_impact_changed_from_command_with_options(
+    json: bool,
+    changed_from: String,
+    project_dir: Option<PathBuf>,
+    decl_cone: bool,
+) -> Result<()> {
+    let report =
+        compute_changed_from_impact_report_with_options(changed_from, project_dir, decl_cone)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

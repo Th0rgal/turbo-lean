@@ -13,7 +13,6 @@ use crate::pack::{
     CheckShardsBatchResponse, ExportDeltaRequest, FastCheckHttpRequest,
     FASTCHECK_NO_MAIN_SUFFIX, FASTCHECK_PRELUDE_HARNESS,
 };
-use crate::zygote::LocalZygoteDaemonInfo;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
@@ -705,38 +704,49 @@ pub fn serve_cas_http_with_auth(
             let _ = libc::syscall(libc::SYS_close_range, 3usize, !0u32 as usize, 0usize);
         }
     }
+    // One daemon per discovery record: a second one exits before touching the leader's socket
+    // or records, and the spawning client adopts the leader. A lock that cannot be established
+    // is an error: a daemon never serves (or unlinks a socket) unlocked (H-C3c-01).
+    let mut leadership = match crate::zygote::claim_daemon_leadership(is_daemon)
+        .context("Refusing to serve: daemon leadership cannot be established")?
+    {
+        crate::zygote::LeaderClaim::Acquired(guard) => Some(guard),
+        crate::zygote::LeaderClaim::Contended => {
+            eprintln!("turbo-lean: another daemon already serves this store; exiting");
+            return Ok(());
+        }
+        crate::zygote::LeaderClaim::NotApplicable => None,
+    };
+    // Identity before any socket is touched: a binary other than the one the spawner selected
+    // must not unlink or publish anything.
+    let mut publication = is_daemon
+        .then(|| crate::zygote::DaemonPublication::from_env(listen_addr, store_root))
+        .transpose()?;
     let startup_lifecycle = crate::zygote::lifecycle_lock(false)?;
     crate::zygote::ensure_staging_namespace_dir(true)?;
     let listener = TcpListener::bind(listen_addr)
         .with_context(|| format!("Failed to bind turbo-lean server on {}", listen_addr))?;
     let socket_path = is_daemon.then(|| std::env::var_os("TURBO_LEAN_DAEMON_SOCKET")).flatten().map(std::path::PathBuf::from);
+    if let Some(sr) = store_root { crate::shm_cache::register_store_root(sr); }
     let unix_listener = socket_path.as_ref().map(|path| -> Result<_> {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::remove_file(path);
+        let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root, path);
         let (bind_path, _directory) = crate::zygote::unix_socket_path(path)?;
         let listener = std::os::unix::net::UnixListener::bind(bind_path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
         Ok(listener)
     }).transpose()?;
-    if let Ok(state_path) = std::env::var("TURBO_LEAN_DAEMON_STATE_FILE") {
-        if let Ok(current_exe) = std::env::current_exe() {
-            let (exe_mtime_sec, exe_mtime_nsec) =
-                crate::zygote::current_exe_identity_stamp(&current_exe).unwrap_or((0, 0));
-            let info = LocalZygoteDaemonInfo {
-                addr: listen_addr.to_string(),
-                pid: std::process::id(),
-                exe_mtime_sec,
-                exe_mtime_nsec,
-                auth_token: std::env::var("TURBO_LEAN_DAEMON_TOKEN").unwrap_or_default(),
-                policy: crate::zygote::daemon_policy(),
-                build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
-            };
-            if let Ok(json_bytes) = serde_json::to_vec(&info) {
-                let _ = fs::write(&state_path, &json_bytes);
+    // The leader is the only publisher of its records, once it listens (H-C3c-03).
+    if let Some(publication) = &publication {
+        if let Err(error) = publication.publish() {
+            if let Some(path) = &socket_path {
+                let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root, path);
             }
+            return Err(error);
         }
     }
+    let health_identity = publication.as_ref().map(|p| serde_json::json!(p.identity));
     let store = TurboStore::open(store_root)?;
 
     // Automatic daemons warm workers on demand. A detached prewarm could still spawn
@@ -851,10 +861,14 @@ pub fn serve_cas_http_with_auth(
     listener.set_nonblocking(true)?;
     let mut listener = Some(listener);
     let mut unix_listener = unix_listener;
+    // Set by an authenticated `/shutdown` naming this generation: admit nothing more and shut
+    // down as on idle expiry once in-flight requests finish.
+    let retire = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         // Admission and expiry have one owner and one lock. No accepted connection can
         // be waiting for this lock when we decide to close the listening socket.
         let mut state = activity.lock().unwrap();
+        let retiring = retire.load(std::sync::atomic::Ordering::Acquire);
         let accepted = unix_listener.as_ref().map(|l| l.accept().map(|(s, _)| LocalOrTcpStream::Unix(s)))
             .filter(|r| !matches!(r, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock))
             .unwrap_or_else(|| {
@@ -867,29 +881,33 @@ pub fn serve_cas_http_with_auth(
         let mut stream = match accepted {
             Ok(stream) => stream,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if state.expired(std::time::Instant::now(), idle_timeout) {
+                if state.expired(std::time::Instant::now(), idle_timeout) || (retiring && state.active == 0) {
                     // Closing refuses any connections queued after accept returned WouldBlock.
                     // Withdraw every discovery file before committing to shutdown.
                     drop(listener.take());
                     drop(unix_listener.take());
-                    if let Some(path) = &socket_path { let _ = fs::remove_file(path); }
+                    if let Some(path) = &socket_path {
+                        let _ = crate::zygote::unlink_daemon_socket_nofollow(store_root_buf.as_deref(), path);
+                    }
+                    // Only records still naming this generation: an overlapping successor's
+                    // publication survives this shutdown (H-C3c-04).
+                    if let Some(publication) = &publication {
+                        let extra: Vec<_> = store_root_buf.iter().map(|root| root.join("zygote_daemon.json")).collect();
+                        publication.withdraw(&extra);
+                    }
+                    // Withdrawn and no longer serving: a successor may lead (and publish its own
+                    // records, which this shutdown must not unlink) from here on. Released before
+                    // the exclusive lifecycle lock, which a client waiting on leadership shares.
+                    drop(leadership.take());
                     let lifecycle = crate::zygote::lifecycle_exclusive_lock()?;
-                    for key in [
-                        "TURBO_LEAN_DAEMON_STATE_FILE",
-                        "TURBO_LEAN_DAEMON_PARENT_STATE_FILE",
-                    ] {
-                        if let Some(path) = std::env::var_os(key) {
-                            let _ = fs::remove_file(path);
-                        }
-                    }
-                    if let Some(root) = &store_root_buf {
-                        let _ = fs::remove_file(root.join("zygote_daemon.json"));
-                    }
                     drop(state);
                     crate::zygote::shutdown_local_daemon(&lifecycle);
                     break;
                 }
                 drop(state);
+                if let Some(publication) = publication.as_mut() {
+                    publication.refresh();
+                }
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 continue;
             }
@@ -909,7 +927,7 @@ pub fn serve_cas_http_with_auth(
                 let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(30)));
             }
         }
-        if !state.admit() {
+        if retiring || !state.admit() {
             drop(state);
             let _ = write_http_response(
                 &mut stream,
@@ -923,6 +941,8 @@ pub fn serve_cas_http_with_auth(
         let activity_guard = activity.clone();
         let store_root_clone = store_root_buf.clone();
         let expected_token_clone = expected_token.clone();
+        let health_identity_clone = health_identity.clone();
+        let retire_clone = retire.clone();
 
         std::thread::spawn(move || {
             // New request, new Lake-input memo window: a daemon must never answer from the input
@@ -1113,9 +1133,30 @@ pub fn serve_cas_http_with_auth(
                                     "schema_version": crate::shm_cache::SHM_CACHE_SCHEMA_VERSION,
                                     "arch": std::env::consts::ARCH,
                                     "gpu_enabled": gpu_enable,
-                                    "storage": st
+                                    "storage": st,
+                                    // Generation proof, for the token holder only (H-C3c-03).
+                                    "daemon": health_identity_clone.as_ref().filter(|_| token_verified),
                                 }),
                             );
+                        }
+                    }
+                }
+                // Authenticated replacement (another binary or epoch takes this record over): only
+                // a holder of this daemon's token, on its private socket, naming its own
+                // generation, retires it; the reply proves who stopped (H-C3c-02/03).
+                ("POST", "/shutdown") if local_transport && token_verified => {
+                    let named = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("generation")?.as_str().map(str::to_owned));
+                    match health_identity_clone.as_ref().filter(|id| {
+                        named.is_some() && id.get("generation").and_then(|g| g.as_str()) == named.as_deref()
+                    }) {
+                        Some(identity) => {
+                            retire_clone.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = write_json_response(&mut stream, 200, &serde_json::json!({"ok": true, "daemon": identity}));
+                        }
+                        None => {
+                            let _ = write_json_response(&mut stream, 409, &serde_json::json!({"ok": false, "error": "not_this_generation"}));
                         }
                     }
                 }
@@ -1248,18 +1289,21 @@ pub fn serve_cas_http_with_auth(
                         );
                         return;
                     }
-                    let Ok(req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     match execute_fastcheck_payload_deferred(&req_store, &req) {
                         Ok((val, deferred_pop)) => {
                             let _ = write_json_response(&mut stream, 200, &val);
                             drop(stream);
-                            if let Some((staging, cgen_src, cached_bin)) = deferred_pop {
+                            if let Some((staging, cgen_src, pop_root, bin_key)) = deferred_pop {
                                 let _ = try_populate_cached_bin_from_shared(
                                     &staging,
                                     &cgen_src,
-                                    &cached_bin,
+                                    &pop_root,
+                                    &bin_key,
                                 );
                             }
                         }
@@ -1290,7 +1334,9 @@ pub fn serve_cas_http_with_auth(
                         .map_err(|e| write_json_response(&mut stream, 400, &serde_json::json!({"status": "error", "error": format!("{e:#}")})))
                     else { return; };
                     req.lean_path = anchored;
-                    let Ok(mut req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(mut req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     let shard_domain = if caller_authorized_trusted {
@@ -1350,7 +1396,9 @@ pub fn serve_cas_http_with_auth(
                     if !caller_authorized_trusted {
                         req.trust_domain = "untrusted".to_string();
                     }
-                    let Ok(mut req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(mut req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     match execute_check_shards_batch_payload_deferred(
@@ -1451,7 +1499,9 @@ pub fn serve_cas_http_with_auth(
                                 return;
                             }
                         };
-                    let Ok(req_store) = TurboStore::open(store_root_clone.as_deref()) else {
+                    let Some(req_store) =
+                        open_request_store(&mut stream, store_root_clone.as_deref())
+                    else {
                         return;
                     };
                     let src = if !req.source.is_empty() {
@@ -2962,8 +3012,8 @@ pub(crate) fn execute_fastcheck_payload(
     req: &FastCheckHttpRequest,
 ) -> Result<serde_json::Value> {
     let (metrics, deferred) = execute_fastcheck_payload_deferred(store, req)?;
-    if let Some((staging, cgen_src, cached_bin)) = deferred {
-        let _ = try_populate_cached_bin_from_shared(&staging, &cgen_src, &cached_bin);
+    if let Some((staging, cgen_src, pop_root, bin_key)) = deferred {
+        try_populate_cached_bin_from_shared(&staging, &cgen_src, &pop_root, &bin_key)?;
     }
     Ok(metrics)
 }
@@ -2974,7 +3024,7 @@ fn execute_fastcheck_payload_deferred(
     req: &FastCheckHttpRequest,
 ) -> Result<(
     serde_json::Value,
-    Option<(std::path::PathBuf, String, std::path::PathBuf)>,
+    Option<(std::path::PathBuf, String, std::path::PathBuf, String)>,
 )> {
     let t0 = std::time::Instant::now();
     if !req.local_path.is_empty() {
@@ -2992,31 +3042,19 @@ fn execute_fastcheck_payload_deferred(
     }
     let is_cu = req.gpu || req.filename.ends_with(".cu");
     let staging = store.fast_staging_dir();
-    let bin_dir = store.root.join("fastcheck_bins");
-    fs::create_dir_all(&bin_dir)?;
-    let canon_root = fs::canonicalize(&store.root).unwrap_or_else(|_| store.root.clone());
-    let canon_bin_dir = fs::canonicalize(&bin_dir).unwrap_or_else(|_| bin_dir.clone());
-    if !canon_bin_dir.starts_with(&canon_root) {
-        anyhow::bail!("fastcheck_bins directory escaped store root");
-    }
+    let _ = crate::db::open_store_subdir_fd(&store.root, "fastcheck_bins", true)?;
     let pid = std::process::id();
     let ts = next_tmp_id();
 
     if is_cu {
-        fs::create_dir_all(&staging)?;
+        crate::shm_cache::ensure_private_dir_all(&staging)?;
         let expected_bin_key = compute_fastcheck_binary_key(true, &req.source);
         if !req.precomputed_bin_key.is_empty() && req.precomputed_bin_key != expected_bin_key {
             anyhow::bail!("precomputed_bin_key mismatch against server-computed CUDA source key");
         }
         let bin_key = expected_bin_key;
         validate_precomputed_bin_key(&bin_key)?;
-        let cached_bin = canon_bin_dir.join(&bin_key);
-        if cached_bin.parent() != Some(canon_bin_dir.as_path()) {
-            anyhow::bail!("cached_bin path escaped fastcheck_bins");
-        }
-        let compile_cache_hit = fs::symlink_metadata(&cached_bin)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false);
+        let compile_cache_hit = crate::pack::probe_store_fastcheck_bin_hit(&store.root, &bin_key)?;
 
         if !compile_cache_hit {
             let nvcc_bin = if Path::new("/usr/local/cuda/bin/nvcc").exists() {
@@ -3049,16 +3087,12 @@ fn execute_fastcheck_payload_deferred(
                 let stdout = String::from_utf8_lossy(&compile_out.stdout);
                 anyhow::bail!("`nvcc -O3` failed:\n{}\n{}", stdout, stderr);
             }
-            if fs::rename(&tmp_bin, &cached_bin).is_err() {
-                let tmp_dest = crate::shm_cache::StagedTempFile::reserve(
-                    canon_bin_dir.join(format!("http_fc_{}_{}.dest.tmp", pid, ts)),
-                )?;
-                fs::copy(&tmp_bin, &tmp_dest)?;
-                fs::rename(&tmp_dest, &cached_bin)?;
-            }
+            crate::pack::install_store_fastcheck_bin(&store.root, &bin_key, &tmp_bin)?;
             drop(tmp_bin);
         }
 
+        let cached_bin = store.root.join("fastcheck_bins").join(&bin_key);
+        crate::db::open_store_regular_nofollow(&store.root, &cached_bin)?;
         let run_t0 = std::time::Instant::now();
         let mut run_cmd = Command::new(&cached_bin);
         crate::module_builder::scrub_untrusted_env(&mut run_cmd);
@@ -3098,53 +3132,54 @@ fn execute_fastcheck_payload_deferred(
         }
         let bin_key = expected_bin_key;
         validate_precomputed_bin_key(&bin_key)?;
-        let cached_bin = canon_bin_dir.join(&bin_key);
-        if cached_bin.parent() != Some(canon_bin_dir.as_path()) {
-            anyhow::bail!("cached_bin path escaped fastcheck_bins");
-        }
-        let compile_cache_hit = fs::symlink_metadata(&cached_bin)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false);
+        let compile_cache_hit = crate::pack::probe_store_fastcheck_bin_hit(&store.root, &bin_key)?;
         let mut deferred_pop = None;
 
         if !compile_cache_hit {
             if !has_main {
+                use std::os::unix::io::AsRawFd;
                 let shared_bin = shared_fastcheck_cgen_path(&staging, FASTCHECK_PRELUDE_HARNESS);
-                if shared_bin.exists() {
-                    ensure_shared_fastcheck_out(&shared_bin);
-                }
                 let shared_out = shared_bin.with_extension("out");
-                if shared_bin.exists() && shared_out.exists() {
-                    let run_t0 = std::time::Instant::now();
-                    if let Ok(cached_text) = fs::read_to_string(&shared_out) {
-                        if let Some((status_ok, body)) =
-                            is_valid_cached_fastcheck_out(&cached_text, true)
-                        {
-                            let exec_us = run_t0.elapsed().as_micros().max(1);
-                            deferred_pop =
-                                Some((staging, FASTCHECK_PRELUDE_HARNESS.to_string(), cached_bin));
-                            return Ok((
-                                serde_json::json!({
-                                    "status": if status_ok { "ok" } else { "execution_failed" },
-                                    "ok": status_ok,
-                                    "mode": "http_remote_cpu_perceus",
-                                    "server_arch": std::env::consts::ARCH,
-                                    "compile_cache_hit": false,
-                                    "binary_cache_key": bin_key,
-                                    "exec_us": exec_us,
-                                    "total_ms": t0.elapsed().as_millis(),
-                                    "lean_native_certified": false,
-                                    "certification": "unavailable",
-                                    "output": body.trim()
-                                }),
-                                deferred_pop,
-                            ));
+                if let (Ok(sfd), Some(bl), Some(ol)) = (
+                    crate::pack::open_shared_bins_fd(&staging, false),
+                    shared_bin.file_name().and_then(|s| s.to_str()),
+                    shared_out.file_name().and_then(|s| s.to_str()),
+                ) {
+                    if crate::db::c_store_leaf(bl).and_then(|c| crate::db::open_regular_at_nofollow(sfd.as_raw_fd(), &c)).is_ok() {
+                        ensure_shared_fastcheck_out(&shared_bin);
+                    }
+                    if crate::db::c_store_leaf(bl).and_then(|c| crate::db::open_regular_at_nofollow(sfd.as_raw_fd(), &c)).is_ok() {
+                        let run_t0 = std::time::Instant::now();
+                        if let Ok((mut of, _)) = crate::db::c_store_leaf(ol).and_then(|c| crate::db::open_regular_at_nofollow(sfd.as_raw_fd(), &c)) {
+                            let mut cached_text = String::new();
+                            if std::io::Read::read_to_string(&mut of, &mut cached_text).is_ok() {
+                                if let Some((status_ok, body)) = is_valid_cached_fastcheck_out(&cached_text, true) {
+                                    let exec_us = run_t0.elapsed().as_micros().max(1);
+                                    deferred_pop = Some((staging, FASTCHECK_PRELUDE_HARNESS.to_string(), store.root.clone(), bin_key.clone()));
+                                    return Ok((
+                                        serde_json::json!({
+                                            "status": if status_ok { "ok" } else { "execution_failed" },
+                                            "ok": status_ok,
+                                            "mode": "http_remote_cpu_perceus",
+                                            "server_arch": std::env::consts::ARCH,
+                                            "compile_cache_hit": false,
+                                            "binary_cache_key": bin_key,
+                                            "exec_us": exec_us,
+                                            "total_ms": t0.elapsed().as_millis(),
+                                            "lean_native_certified": false,
+                                            "certification": "unavailable",
+                                            "output": body.trim()
+                                        }),
+                                        deferred_pop,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            fs::create_dir_all(&staging)?;
+            crate::shm_cache::ensure_private_dir_all(&staging)?;
             let raw_source = req.source.clone();
             let src_text = if has_main {
                 raw_source.clone()
@@ -3159,11 +3194,10 @@ fn execute_fastcheck_payload_deferred(
                 None
             };
 
-            let shared_populated = cgen_fast_src
-                .as_deref()
-                .map(|s| try_populate_cached_bin_from_shared(&staging, s, &cached_bin))
-                .unwrap_or(false)
-                || try_populate_cached_bin_from_shared(&staging, &src_text, &cached_bin);
+            let shared_populated = match cgen_fast_src.as_deref() {
+                Some(s) => try_populate_cached_bin_from_shared(&staging, s, &store.root, &bin_key)?,
+                None => false,
+            } || try_populate_cached_bin_from_shared(&staging, &src_text, &store.root, &bin_key)?;
 
             if !shared_populated {
                 let tmp_lean = crate::shm_cache::StagedTempFile::reserve(
@@ -3237,16 +3271,12 @@ fn execute_fastcheck_payload_deferred(
                 } else {
                     save_compiled_bin_to_shared(&staging, &src_text, &tmp_bin);
                 }
-                if fs::rename(&tmp_bin, &cached_bin).is_err() {
-                    let tmp_dest = bin_dir.join(format!("http_fc_{}_{}.dest.tmp", pid, ts));
-                    fs::copy(&tmp_bin, &tmp_dest)?;
-                    let _ = fs::rename(&tmp_dest, &cached_bin);
-                }
+                crate::pack::install_store_fastcheck_bin(&store.root, &bin_key, &tmp_bin)?;
                 drop(tmp_bin);
             }
         }
 
-        let (status_ok, stdout, exec_us) = run_or_read_cached_fastcheck_bin(&cached_bin)?;
+        let (status_ok, stdout, exec_us) = run_or_read_cached_fastcheck_bin(&store.root, &bin_key)?;
 
         Ok((
             serde_json::json!({
@@ -3272,6 +3302,28 @@ fn write_pack_response(stream: &mut impl Write, status: u16, body: &[u8]) -> Res
     let sha_hex = encode_hex_bytes(&Sha256::digest(body));
     let extra = format!("X-Turbo-Pack-Sha256: {}\r\n", sha_hex);
     write_http_response_with_headers(stream, status, "application/octet-stream", &extra, body)
+}
+
+/// C2-e: open the daemon's store for one request with the bounded busy retry. On failure,
+/// answer `503` with `code: STORE_UNAVAILABLE_CODE` instead of dropping the connection, which
+/// clients would take for an expired daemon and SIGTERM, killing it for every agent.
+pub(crate) fn open_request_store(
+    stream: &mut impl Write,
+    store_root: Option<&Path>,
+) -> Option<TurboStore> {
+    match crate::zygote::open_store_with_retry(store_root) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            let body = serde_json::json!({
+                "ok": false,
+                "status": "error",
+                "code": crate::zygote::STORE_UNAVAILABLE_CODE,
+                "error": format!("daemon store unavailable: {error:#}"),
+            });
+            let _ = write_json_response(stream, 503, &body);
+            None
+        }
+    }
 }
 
 fn write_json_response(
@@ -3362,6 +3414,32 @@ fn write_http_response_with_headers(
 #[cfg(test)]
 mod bind_auth_tests {
     use super::*;
+
+    #[test]
+    fn unopenable_store_answers_structured_503_instead_of_dropping_the_connection() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_store_503_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        let mut out = Vec::new();
+        assert!(open_request_store(&mut out, Some(&blocker.join("store"))).is_none());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
+        let body: serde_json::Value =
+            serde_json::from_str(text.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], crate::zygote::STORE_UNAVAILABLE_CODE);
+        assert!(body["error"].as_str().unwrap().contains("daemon store unavailable"));
+        // A good store root still opens (through the busy retry) and writes nothing.
+        let mut out = Vec::new();
+        assert!(open_request_store(&mut out, Some(&dir.join("store"))).is_some());
+        assert!(out.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn eval_identity_mismatch_body_includes_both_identities() {

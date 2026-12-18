@@ -5,6 +5,7 @@ use std::time::Instant;
 use walkdir::WalkDir;
 
 use crate::db::{BlobEntry, SingleflightOutcome, TurboStore};
+use crate::module_builder::{DiscoveredModuleSpec, ModuleDag, OutputPass, ProjectConfig};
 use crate::pack;
 use crate::splitter;
 
@@ -243,7 +244,7 @@ pub(super) fn executable_closure_is_fresh(
         }
     }
     let read_lake_hex = |p: &Path| -> Option<String> {
-        let d = format!("{:016x}", crate::module_builder::lake_hash_bytes(&fs::read(p).ok()?));
+        let d = lake_hex_of(p).ok()?;
         (fs::read_to_string(format!("{}.hash", p.display())).ok()?.trim() == d).then_some(d)
     };
     for exe_t in exe_targets {
@@ -305,11 +306,13 @@ pub(crate) fn has_out_of_tree_dep_build_dir(project_dir: &Path) -> bool {
     })
 }
 
-pub(super) fn classify_lake_build_artifact(
-    path: &Path,
-    build_dir: &Path,
-    extra_bin_dirs: &[PathBuf],
-) -> Option<&'static str> {
+pub(crate) fn filter_verified_sources(outputs: &mut Vec<BlobEntry>, trusted_audit: bool) {
+    if !trusted_audit {
+        outputs.retain(|entry| !Path::new(&entry.rel_path).ends_with(".turbo_verified_sources.json"));
+    }
+}
+
+pub(super) fn classify_lake_build_artifact(path: &Path, executable: bool, trusted_audit: bool) -> Option<&'static str> {
     let file_name = path.file_name().and_then(|s| s.to_str())?;
     if file_name.starts_with(".turbo_tmp_")
         || file_name.starts_with(".turbo_stage_")
@@ -318,29 +321,19 @@ pub(super) fn classify_lake_build_artifact(
     {
         return None;
     }
+    if executable {
+        return Some("exe");
+    }
     if file_name == ".turbo_verified_sources.json" {
-        return Some("manifest");
+        return trusted_audit.then_some("manifest");
     }
-    if file_name.ends_with(".olean.server") {
-        return Some("olean_server");
-    }
-    if file_name.ends_with(".olean.private") {
-        return Some("olean_private");
-    }
-    if file_name.ends_with(".ir.sig") {
-        return Some("ir_sig");
-    }
-    if file_name.ends_with(".c.o.export") {
-        return Some("co_export");
-    }
-    if file_name.ends_with(".c.o.noexport") {
-        return Some("co_noexport");
-    }
-    if file_name.ends_with(".c.o") {
-        return Some("co");
-    }
-    if file_name.ends_with(".setup.json") {
-        return Some("setup_json");
+    for (suffix, kind) in [
+        (".olean.server", "olean_server"), (".olean.private", "olean_private"), (".ir.sig", "ir_sig"),
+        (".c.o.export", "co_export"), (".c.o.noexport", "co_noexport"), (".c.o", "co"), (".setup.json", "setup_json"),
+    ] {
+        if file_name.ends_with(suffix) {
+            return Some(kind);
+        }
     }
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     match ext {
@@ -356,113 +349,481 @@ pub(super) fn classify_lake_build_artifact(
         "ltar" => Some("ltar"),
         "bc" => Some("bc"),
         "o" => Some("obj"),
-        "export" | "noexport"
-            if path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.ends_with(".c.o")) =>
-        {
-            Some("obj")
-        }
-        "exe" => Some("exe"),
-        "" if path
-            .strip_prefix(build_dir)
-            .ok()
-            .and_then(|r| r.components().next())
-            .is_some_and(|c| c.as_os_str() == "bin")
-            || extra_bin_dirs.iter().any(|bd| path.starts_with(bd)) =>
-        {
-            Some("exe")
-        }
         _ => None,
     }
 }
 
-pub(super) fn collect_workspace_bin_dirs(canon_proj: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_proj) {
-        for pkg in std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs) {
-            let b = clean_path(&pkg.pkg_root.join(&pkg.build_dir).join(&pkg.bin_dir));
-            if b.starts_with(canon_proj) && !dirs.contains(&b) {
-                dirs.push(b);
+/// Validate the declared output layout before recipes run or an action is reused.
+/// A broad build root can support selected files, never an unrestricted walk.
+pub(crate) fn validate_output_layout(cfg: &ProjectConfig, targets: &[String]) -> Result<()> {
+    let selection = if targets.is_empty() { Selection::Walk } else { Selection::Selected(&[]) };
+    visit_workspace_outputs(&cfg.root_pkg.pkg_root, Some(cfg), selection, None, |_, _| Ok(()))
+}
+
+/// Check every output a module build may write or remove, before any write.
+pub(crate) fn validate_module_outputs(cfg: &ProjectConfig, dag: &ModuleDag) -> Result<()> {
+    visit_workspace_outputs(&cfg.root_pkg.pkg_root, Some(cfg), Selection::Selected(&[]), Some(dag), |_, _| Ok(()))
+}
+
+/// Check every artifact an import refresh or purge of `specs` may remove, plus each
+/// declared root namespace and the `.lake/build` fallback directories.
+pub(crate) fn validate_refresh_outputs(cfg: &ProjectConfig, specs: &[DiscoveredModuleSpec]) -> Result<()> {
+    visit_workspace_outputs(&cfg.root_pkg.pkg_root, Some(cfg), Selection::Refresh(specs), None, |_, _| Ok(()))
+}
+
+/// Visit the `lib` and `ir` artifacts a refresh of module `rel` removes. The
+/// ownership check and the purge use exactly this list.
+pub(crate) fn visit_refresh_artifacts(lib: &Path, ir: &Path, rel: &str, mut visit: impl FnMut(PathBuf) -> Result<()>) -> Result<()> {
+    for suffix in crate::module_builder::LEAN_OUTPUTS {
+        visit(lib.join(format!("{rel}.{suffix}")))?;
+    }
+    for suffix in ["c", "c.hash", "ltar", "ltar.hash", "bc", "bc.hash", "setup.json", "ilean", "ilean.hash", "trace"] {
+        visit(ir.join(format!("{rel}.{suffix}")))?;
+    }
+    Ok(())
+}
+
+enum Selection<'a> {
+    /// Every file below an owned build root (staging a full build).
+    Walk,
+    /// Cached files of a full build; they may be absent from this checkout.
+    RestoreWalk(&'a [PathBuf]),
+    /// Only these files, each owned by a build root, binary, or planned module output.
+    Selected(&'a [PathBuf]),
+    /// Artifacts a refresh or purge of these modules removes.
+    Refresh(&'a [DiscoveredModuleSpec]),
+}
+
+fn visit_workspace_outputs(
+    project: &Path,
+    config: Option<&ProjectConfig>,
+    selection: Selection,
+    dag: Option<&ModuleDag>,
+    mut visit: impl FnMut(&Path, bool) -> Result<()>,
+) -> Result<()> {
+    use crate::module_builder::{module_name_to_rel_slash, package_config_path, GlobSpec};
+    use std::collections::BTreeSet;
+
+    // H-B11: one preflight resolves each directory prefix once (see the memo's doc).
+    let resolved = std::cell::RefCell::new(std::collections::HashMap::new());
+    let resolve = |p: &Path| crate::module_builder::canonicalize_path_with_missing_tail_memo(p, &mut resolved.borrow_mut());
+
+    let present = |path: &Path| -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            other => other.map(|_| true).map_err(Into::into),
+        }
+    };
+    let unknown = |path: &Path| anyhow::anyhow!("cannot resolve Lake output ownership for {}", path.display());
+    let metadata_names = ["lakefile.lean", "lakefile.toml", "lake-manifest.json"];
+    let check_metadata = |root: &Path, configured: bool| -> Result<()> {
+        for path in metadata_names.map(|name| root.join(name)) {
+            anyhow::ensure!(!present(&path)? || (configured && path.is_file()), unknown(&path));
+        }
+        Ok(())
+    };
+    check_metadata(project, config.is_some())?;
+    let mut packages = BTreeSet::from([project.to_owned()]);
+    let mut containers = BTreeSet::from([project.join(".lake/packages")]);
+    let manifest = project.join("lake-manifest.json");
+    if let Some(cfg) = config {
+        anyhow::ensure!(cfg.root_pkg.pkg_root == project && package_config_path(project, None)?.is_some(), unknown(project));
+        containers.insert(project.join(&cfg.root_pkg.packages_dir));
+        if manifest.is_file() {
+            // The import parser tolerates incomplete entries. Ownership must not
+            // silently substitute a default checkout or config for one of them.
+            let raw = fs::read_to_string(&manifest)?;
+            let (dir, entries, _) = crate::module_builder::parse_lake_manifest_str(project, &manifest, &raw, cfg.is_untrusted)?;
+            let json: serde_json::Value = serde_json::from_str(&raw)?;
+            let active = json["packages"].as_array().context("missing Lake output ownership list")?;
+            anyhow::ensure!(entries == cfg.manifest_packages && active.len() == entries.len()
+                && json.get("packagesDir").is_none_or(|v| v.is_string())
+                && active.iter().all(|e| {
+                    e.get("configFile").is_none_or(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                        && e.get("subDir").is_none_or(|v| v.is_null() || v.is_string())
+                        && match e.get("type").and_then(|v| v.as_str()) {
+                            Some("git") => true,
+                            Some("path") => e["dir"].as_str().is_some_and(|s| !s.is_empty()),
+                            _ => false,
+                        }
+                }), "invalid or changed Lake output ownership manifest");
+            containers.insert(project.join(dir));
+            for entry in entries {
+                // Lake accepts a manifest entry it has not cloned yet (#819). It owns nothing while
+                // missing, and a path inside a package container is never a root output either.
+                if !present(&entry.dir)? {
+                    let missing = resolve(&entry.dir)?;
+                    anyhow::ensure!(containers.iter().any(|c| resolve(c).is_ok_and(|c| missing.starts_with(&c) && missing != c)),
+                        "cannot resolve Lake output ownership for unmaterialized package {}", entry.dir.display());
+                    continue;
+                }
+                let root = entry.dir.canonicalize()?;
+                anyhow::ensure!(packages.insert(root.clone())
+                    && package_config_path(&root, entry.config_file.as_deref())?.is_some(), unknown(&root));
             }
         }
     }
-    dirs
+    // Without a manifest, mirror Lake's static discovery of checked-out packages.
+    if !manifest.is_file() {
+        for dir in &containers {
+            if !present(dir)? { continue; }
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if !path.metadata()?.is_dir() { continue; }
+                if config.is_none() { check_metadata(&path, false)?; continue; }
+                anyhow::ensure!(package_config_path(&path, None)?.is_some(), unknown(&path));
+                packages.insert(path.canonicalize()?);
+            }
+        }
+    }
+    // Reserve the real container too, including when the active inventory is empty.
+    for path in containers.clone() {
+        if present(&path)? {
+            let dir = path.canonicalize()?;
+            anyhow::ensure!(dir.is_dir() && !project.starts_with(&dir), "cannot infer Lake output ownership under {}", dir.display());
+            containers.insert(dir);
+        }
+    }
+    // The deepest package owns a path. An unlisted package marker between an
+    // owner and its output also ends ownership, even for a missing directory.
+    let owner = |path: &Path| packages.iter().filter(|p| path.starts_with(p)).max_by_key(|p| p.components().count())
+        .context("missing Lake output owner");
+    // Directories already shown to hold no package metadata during this preflight (H-B11).
+    let unconfigured = std::cell::RefCell::new(std::collections::HashSet::<PathBuf>::new());
+    let check_dir = |root: &Path, dir: &Path| -> Result<()> {
+        anyhow::ensure!(owner(dir)? == root && resolve(dir)? == dir
+            && containers.iter().all(|c| !dir.starts_with(c) || root.starts_with(c)),
+            "cannot infer Lake output ownership under {}", dir.display());
+        dir.ancestors().take_while(|p| *p != root).try_for_each(|p| {
+            if unconfigured.borrow().contains(p) { return Ok(()); }
+            check_metadata(p, false)?;
+            unconfigured.borrow_mut().insert(p.to_owned());
+            Ok(())
+        })
+    };
+    let (mut builds, mut destinations, mut binaries, mut binary_files) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut protected, mut refresh) = (std::collections::HashSet::new(), BTreeSet::new());
+    if let Some(cfg) = config {
+        let all = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+        // Every configured package must be active. Another active package is one configuration
+        // resolution left out (a refused config nothing imports, H-B9/H-B10): it owns its subtree only
+        // when its output directories are known the way Lake reads them, and each must stay inside it
+        // like a dependency's (H-B10b; #819's unknown-output cases still refuse).
+        let configured: BTreeSet<PathBuf> = all().map(|p| p.pkg_root.clone()).collect();
+        anyhow::ensure!(configured.is_subset(&packages), "cannot resolve Lake output ownership for all active packages");
+        for extra in packages.difference(&configured) {
+            let entry = cfg.manifest_packages.iter().find(|m| m.dir.canonicalize().ok().as_ref() == Some(extra));
+            let dirs = entry.and_then(|m| crate::module_builder::left_out_package_output_dirs(extra, m.config_file.as_deref()));
+            let Some(dirs) = dirs.filter(|_| extra != project) else { anyhow::bail!("cannot resolve Lake output ownership for all active packages") };
+            for dir in &dirs { check_dir(extra, dir)?; }
+        }
+        for pkg in all().filter(|p| p.pkg_root.starts_with(project)) {
+            let root = pkg.pkg_root.as_path();
+            check_metadata(root, true)?;
+            // Without a complete static reading, outputs could land anywhere. A dependency only needs
+            // its output directories read like Lake (a recipe body it could not read sets none of
+            // them); `check_dir` below still confines its build root to the package (R-04, #819).
+            anyhow::ensure!(pkg.output_ownership_known || (root != project && pkg.output_dirs_known), unknown(root));
+            let build = pkg.build_root();
+            for dir in [root.join(".lake/build"), build.clone()] {
+                check_dir(root, &dir)?;
+                builds.insert(dir);
+            }
+            for sub in [&pkg.ir_dir, &pkg.lean_lib_dir, &pkg.native_lib_dir, &pkg.bin_dir] {
+                check_dir(root, &build.join(sub))?;
+                destinations.insert(build.join(sub));
+            }
+            for exe in &pkg.exes {
+                let binary = pkg.exe_binary_path(exe);
+                anyhow::ensure!(binary.starts_with(&build) && resolve(&binary)? == binary && owner(&binary)? == root,
+                    "ambiguous Lake output ownership for {}", binary.display());
+                check_dir(root, binary.parent().context("missing binary parent")?)?;
+                for suffix in ["", ".hash", ".trace", ".rsp"] {
+                    binary_files.insert(PathBuf::from(format!("{}{suffix}", binary.display())));
+                }
+                binaries.insert(binary);
+            }
+            protected.extend(pkg.inputs.iter().filter(|i| !i.materialized_output).map(|i| root.join(&i.path)));
+            // The default source base is the package itself: protect its module
+            // namespaces, not every build beneath the package.
+            let mut source = |dir: PathBuf, name: &str| {
+                // `«A.B.C»` is one path segment, `A.B.C` three.
+                let rel = module_name_to_rel_slash(name);
+                if let Some(first) = Path::new(&rel).components().next() {
+                    protected.insert(dir.join(first));
+                    if root == project {
+                        refresh.insert(rel);
+                    }
+                }
+                if dir != root {
+                    protected.insert(dir);
+                }
+            };
+            for lib in &pkg.libs {
+                source(pkg.lib_src_dir(lib), "");
+                for glob in &lib.globs {
+                    let (GlobSpec::One(name) | GlobSpec::Submodules(name) | GlobSpec::AndSubmodules(name)) = glob;
+                    source(pkg.lib_src_dir(lib), name);
+                }
+                lib.roots.iter().for_each(|name| source(pkg.lib_src_dir(lib), name));
+            }
+            for exe in &pkg.exes {
+                source(pkg.exe_src_dir(exe), &exe.root);
+            }
+            source(pkg.pkg_src_dir(), "");
+        }
+    } else {
+        builds.insert(project.join(".lake/build"));
+    }
+    let is_binary = |path: &Path| binaries.contains(path)
+        || (config.is_none() && path.parent() == Some(&project.join(".lake/build/bin")) && path.extension().is_none_or(|e| e == "exe"));
+    // A missing module directory still reserves a single-file module's prefix.
+    if let Some(dag) = dag {
+        protected.extend(dag.nodes.values().filter(|n| n.pkg_root.starts_with(project)).map(|n| n.src_path.with_extension("")));
+    }
+    if let Selection::Refresh(specs) = selection {
+        protected.extend(specs.iter().map(|s| s.src_path.with_extension("")));
+    }
+    for path in protected.clone() {
+        protected.insert(resolve(&path)?);
+    }
+    // `Helper.Sub.c` belongs to source stem `Helper` and to quoted `«Helper.Sub»`.
+    let protected_stem = |path: &Path| {
+        path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            name.match_indices('.').any(|(i, _)| i > 0 && protected.contains(&path.with_file_name(&name[..i])))
+        })
+    };
+    let protected_prefix = |path: &Path| path.ancestors().any(|p| protected.contains(p));
+    let check_source = |path: &Path| -> Result<()> {
+        anyhow::ensure!(!protected_stem(path) && !protected_prefix(path), "cannot infer Lake output ownership for {}", path.display());
+        Ok(())
+    };
+    let overlaps = |dir: &Path| packages.iter().chain(&containers).any(|p| p.starts_with(dir))
+        || protected.iter().any(|p| p.starts_with(dir) || dir.starts_with(p));
+    // Sorry cleanup and stale non-target purges remove `.lake/build` files for any buildDir.
+    let fallback = [project.join(".lake/build/lib/lean"), project.join(".lake/build/ir")];
+    if config.is_some() {
+        for dir in &fallback {
+            check_dir(project, dir)?;
+            anyhow::ensure!(!overlaps(dir), "cannot infer Lake output ownership under {}", dir.display());
+        }
+    }
+    destinations.iter().try_for_each(|d| check_source(d))?;
+    let mut checked: std::collections::HashMap<PathBuf, Vec<PathBuf>> = std::collections::HashMap::new();
+    // H-B11: each candidate artifact's presence and (non-following) type come from one listing of
+    // its parent directory instead of an `lstat` per candidate (a refresh preflight probes ~92
+    // paths per module, 1.2M on verity's 13k-module workspace). Same decisions: a missing
+    // directory is "absent", any other listing error propagates, a non-file entry is refused, and
+    // a name the listing lacks but matches case-insensitively (casefolded or case-insensitive
+    // filesystems) is decided by `lstat` as before.
+    // (entry types, lowercased names, whether every entry name is ASCII)
+    type Listing = Option<(std::collections::HashMap<std::ffi::OsString, fs::FileType>, std::collections::HashSet<String>, bool)>;
+    let mut listings: std::collections::HashMap<PathBuf, std::rc::Rc<Listing>> = std::collections::HashMap::new();
+    let mut last_listing: Option<(PathBuf, std::rc::Rc<Listing>)> = None;
+    let mut leaf_is_absent_or_file = |path: &Path| -> Result<bool> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(!present(path)? || fs::symlink_metadata(path)?.is_file());
+        };
+        if !last_listing.as_ref().is_some_and(|(p, _)| p.as_path() == parent) && !listings.contains_key(parent) {
+            let listing = match fs::read_dir(parent) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+                Ok(rd) => {
+                    let (mut types, mut lower, mut ascii) = (std::collections::HashMap::new(), std::collections::HashSet::new(), true);
+                    for entry in rd {
+                        let entry = entry?;
+                        ascii &= entry.file_name().to_str().is_some_and(|n| n.is_ascii());
+                        lower.insert(entry.file_name().to_string_lossy().to_lowercase());
+                        types.insert(entry.file_name(), entry.file_type()?);
+                    }
+                    Some((types, lower, ascii))
+                }
+            };
+            listings.insert(parent.to_owned(), std::rc::Rc::new(listing));
+        }
+        if !last_listing.as_ref().is_some_and(|(p, _)| p.as_path() == parent) {
+            last_listing = Some((parent.to_owned(), listings[parent].clone()));
+        }
+        let listing = last_listing.as_ref().map(|(_, l)| l.clone()).context("missing output listing")?;
+        Ok(match listing.as_ref() {
+            None => true,
+            Some((types, _, _)) if types.contains_key(name) => types[name].is_file(),
+            // A miss is only trusted for byte-exact ASCII names: a case- or Unicode-normalization-
+            // insensitive filesystem can resolve a differently spelled entry (review B03 H-B11b).
+            Some((_, lower, ascii)) if !*ascii || !name.to_str().is_some_and(|n| n.is_ascii()) || lower.contains(&name.to_string_lossy().to_lowercase()) => {
+                !present(path)? || fs::symlink_metadata(path)?.is_file()
+            }
+            Some(_) => true,
+        })
+    };
+    // Per parent directory, computed once (H-B11): its owner (a file's owner is the file itself
+    // when it is a package root, else its parent's), and whether any `protected` entry is a direct
+    // child (the only entries a leaf's own or dotted-stem sibling lookup can hit).
+    let protected_parents: std::collections::HashSet<&Path> = protected.iter().filter_map(|p| p.parent()).collect();
+    let mut parents: std::collections::HashMap<PathBuf, (PathBuf, bool)> = std::collections::HashMap::new();
+    // A leaf can only be a package root if its file name is one (cheap prefilter of `packages`).
+    let package_names: std::collections::HashSet<&std::ffi::OsStr> = packages.iter().filter_map(|p| p.file_name()).collect();
+    // Consecutive leaves share a parent (a module's artifacts): reuse its decided state.
+    let mut last: Option<(PathBuf, PathBuf, PathBuf, bool)> = None;
+    let mut check_file = |root: &Path, path: PathBuf| -> Result<()> {
+        let parent = path.parent().context("missing output parent")?;
+        let hit = last.as_ref().is_some_and(|(p, r, _, _)| p.as_path() == parent && r.as_path() == root);
+        if !hit {
+            // Only the immutable namespace lookup is shared. Each leaf still has its own
+            // dotted-stem, package ownership and non-following type checks.
+            if !checked.get(parent).is_some_and(|roots| roots.iter().any(|r| r == root)) {
+                anyhow::ensure!(!protected_prefix(parent), "cannot infer Lake output ownership for {}", path.display());
+                check_dir(root, parent)?;
+                checked.entry(parent.to_owned()).or_default().push(root.to_owned());
+            }
+            if !parents.contains_key(parent) {
+                let child = protected_parents.contains(parent);
+                parents.insert(parent.to_owned(), (owner(parent)?.clone(), child));
+            }
+            let (parent_owner, protected_child) = &parents[parent];
+            last = Some((parent.to_owned(), root.to_owned(), parent_owner.clone(), *protected_child));
+        }
+        let (_, _, parent_owner, protected_child) = last.as_ref().context("missing output parent state")?;
+        anyhow::ensure!(!(*protected_child && (protected.contains(&path) || protected_stem(&path))), "cannot infer Lake output ownership for {}", path.display());
+        let is_package = path.file_name().is_some_and(|n| package_names.contains(n)) && packages.contains(&path);
+        let owner_ok = if is_package { path == root } else { parent_owner.as_path() == root };
+        anyhow::ensure!(owner_ok && leaf_is_absent_or_file(&path)?,
+            "ambiguous Lake output ownership for {}", path.display());
+        Ok(())
+    };
+    for path in &binary_files { check_file(owner(path)?, path.clone())?; }
+    if let Selection::Refresh(specs) = selection {
+        let pkg = &config.context("missing refresh configuration")?.root_pkg;
+        let build = pkg.build_root();
+        for rel in &refresh {
+            visit_refresh_artifacts(&build.join(&pkg.lean_lib_dir), &build.join(&pkg.ir_dir), rel, |p| check_file(project, p))?;
+        }
+        for spec in specs {
+            let rel = module_name_to_rel_slash(&spec.module_name);
+            visit_refresh_artifacts(&spec.build_lib_lean_dir, &spec.build_ir_dir, &rel, |p| check_file(&spec.pkg_root, p))?;
+            visit_refresh_artifacts(&fallback[0], &fallback[1], &rel, |p| check_file(project, p))?;
+        }
+    }
+    let mut planned = BTreeSet::new();
+    if let Some(dag) = dag {
+        crate::module_builder::visit_module_outputs(dag, project, OutputPass::Preflight, &mut check_file)?;
+        if matches!(selection, Selection::Selected(paths) if !paths.is_empty()) {
+            crate::module_builder::visit_module_outputs(dag, project, OutputPass::Restore, |_, file| {
+                planned.insert(file);
+                Ok(())
+            })?;
+        }
+    }
+    if matches!(selection, Selection::Walk | Selection::RestoreWalk(_)) {
+        for dir in &builds {
+            check_dir(owner(dir)?, dir)?;
+            anyhow::ensure!(!overlaps(dir), "cannot infer Lake output ownership under {}", dir.display());
+            if !matches!(selection, Selection::Walk) || !dir.try_exists()? { continue; }
+            for entry in WalkDir::new(dir) {
+                let entry = entry?;
+                anyhow::ensure!(!metadata_names.iter().any(|name| entry.file_name() == *name),
+                    "nested Lake output ownership under {}", entry.path().display());
+                if entry.file_type().is_file() {
+                    check_source(entry.path())?;
+                    visit(entry.path(), is_binary(entry.path()))?;
+                }
+            }
+        }
+    }
+    if let Selection::Selected(paths) | Selection::RestoreWalk(paths) = selection {
+        for path in paths {
+            anyhow::ensure!(path.starts_with(project) && resolve(path)? == *path
+                && (!present(path)? || fs::symlink_metadata(path)?.is_file()),
+                "ambiguous Lake output ownership for {}", path.display());
+            check_source(path)?;
+            // With a broad buildDir the deepest package owns the path. Do not
+            // inherit an ancestor build root across a package container.
+            let owner = owner(path)?;
+            if containers.iter().any(|c| path.starts_with(c) && !owner.starts_with(c)) { continue; }
+            check_dir(owner, path.parent().context("missing output parent")?)?;
+            // A package root by itself grants no ownership of arbitrary files.
+            let owned = |d: &PathBuf| d != owner && d.starts_with(owner) && path.starts_with(d);
+            let accepted = if matches!(selection, Selection::RestoreWalk(_)) {
+                builds.iter().any(owned)
+            } else {
+                path.starts_with(owner.join(".lake/build")) || binary_files.contains(path) || planned.contains(path)
+                    || destinations.iter().any(owned)
+            };
+            if accepted { visit(path, is_binary(path))?; }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a cache hit before materializing it. A previously staged file may now
+/// sit beneath an inactive package even when neither manifest nor source key changed.
+/// `full` restores a full-build walk; otherwise outputs must match the planned files of `dag`.
+pub(crate) fn validate_cached_outputs(
+    project: &Path, config: Option<&ProjectConfig>, dag: Option<&ModuleDag>, full: bool, outputs: &[BlobEntry],
+) -> Result<()> {
+    let files = outputs.iter().filter(|o| !o.rel_path.starts_with("thm:"));
+    let paths: Vec<_> = files.clone().map(|o| project.join(&o.rel_path)).collect();
+    let mut selected = std::collections::BTreeMap::new();
+    let selection = if full { Selection::RestoreWalk(&paths) } else { Selection::Selected(&paths) };
+    visit_workspace_outputs(project, config, selection, dag, |path, executable| {
+        if let Some(kind) = classify_lake_build_artifact(path, executable, true) {
+            selected.insert(path.to_owned(), kind);
+        }
+        Ok(())
+    })?;
+    for (out, path) in files.zip(paths) {
+        anyhow::ensure!(crate::materialize_plan::is_safe_rel_path(&out.rel_path) && selected.get(&path) == Some(&out.kind.as_str()),
+            "cannot infer cached Lake output ownership for {}", path.display());
+    }
+    Ok(())
 }
 
 /// Stage compiled `.olean`, `.ilean`, `.c`, native `.c.o*`/`.so`/`.dylib`/`.dll`/`.rsp`, and Lake sidecars
-/// from workspace `.lake/build` directories into the immutable CAS blobs directory without opening a SQLite
-/// transaction, returning `(outputs, reg_blobs)`.
+/// from owned workspace build roots (or only `explicit` files) into the immutable CAS blobs directory
+/// without opening a SQLite transaction, returning `(outputs, reg_blobs)`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn stage_lake_build_outputs(
     store: &TurboStore,
     project_dir: &Path,
+    config: Option<&ProjectConfig>,
+    dag: Option<&ModuleDag>,
+    explicit: Option<&[PathBuf]>,
+    trusted_audit: bool,
+    prepared: Option<&mut crate::db::PreparedNativeBatch>,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
-    let canon_proj = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
-    let mut build_dirs: Vec<PathBuf> = Vec::new();
-    let mut push_build_dir = |bdir: PathBuf| {
-        if bdir.is_dir() {
-            let canon_b = bdir.canonicalize().unwrap_or_else(|_| bdir.clone());
-            if canon_b.starts_with(&canon_proj)
-                && !build_dirs
-                    .iter()
-                    .any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == canon_b)
-            {
-                build_dirs.push(bdir);
-            }
-        }
-    };
-    if let Ok(cfg) = crate::module_builder::resolve_project_config(&canon_proj) {
-        push_build_dir(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.build_dir));
-        for dp in &cfg.dep_pkgs {
-            push_build_dir(dp.pkg_root.join(&dp.build_dir));
-        }
-    }
-    push_build_dir(project_dir.join(".lake").join("build"));
-    if let Ok(entries) = fs::read_dir(project_dir.join(".lake").join("packages")) {
-        let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        pkg_dirs.sort();
-        for pd in pkg_dirs {
-            push_build_dir(pd.join(".lake").join("build"));
-        }
-    }
-    if build_dirs.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-
     #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let extra_bin_dirs = collect_workspace_bin_dirs(&canon_proj);
-    let mut candidates: Vec<(PathBuf, &'static str, String, i64, i64, u64, u32, i64)> = Vec::new();
-    for build_dir in &build_dirs {
-        for entry in WalkDir::new(build_dir).into_iter().filter_entry(|e| e.depth() == 0 || e.file_name() != ".git").flatten() {
-            if !entry.file_type().is_file() { continue; }
-            let path = entry.path();
-            let (Some(kind), Ok(meta)) = (classify_lake_build_artifact(path, build_dir, &extra_bin_dirs), entry.metadata()) else { continue };
-            let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&meta);
-            #[cfg(unix)]
-            let (mode, cand_ino) = (meta.permissions().mode(), meta.ino() as i64);
-            #[cfg(not(unix))]
-            let (mode, cand_ino) = (0o444u32, 0i64);
-            let Some(rel_path) = clean_worktree_rel_path(path, project_dir, &canon_proj) else { continue };
-            candidates.push((
-                path.to_path_buf(),
-                kind,
-                rel_path,
-                ms,
-                mn,
-                sz as u64,
-                mode,
-                cand_ino,
-            ));
-        }
+    use std::os::unix::fs::MetadataExt;
+    let project = project_dir.canonicalize()?;
+    // Accept an alias of the project, never a redirected output below it.
+    let mut files = Vec::new();
+    for path in explicit.into_iter().flatten() {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        anyhow::ensure!(!meta.is_symlink(), "ambiguous Lake output path {}", path.display());
+        if !meta.is_file() { continue; }
+        let rel = path.strip_prefix(project_dir).or_else(|_| path.strip_prefix(&project))?;
+        let absolute = project.join(rel.components().collect::<PathBuf>());
+        anyhow::ensure!(absolute == path.canonicalize()?, "ambiguous Lake output path {}", path.display());
+        files.push(absolute);
     }
-
-    stage_build_candidates(store, project_dir, candidates)
+    let selection = explicit.map_or(Selection::Walk, |_| Selection::Selected(&files));
+    let mut candidates = Vec::new();
+    visit_workspace_outputs(&project, config, selection, dag, |path, executable| {
+        let Some(kind) = classify_lake_build_artifact(path, executable, trusted_audit) else { return Ok(()) };
+        let meta = fs::symlink_metadata(path)?;
+        anyhow::ensure!(meta.is_file(), "ambiguous Lake output path {}", path.display());
+        let (ms, mn, size) = TurboStore::extract_file_stat_tuple(&meta);
+        let rel = path.strip_prefix(&project)?.components().collect::<PathBuf>().to_string_lossy().replace('\\', "/");
+        #[cfg(unix)]
+        let (mode, ino) = (meta.mode(), meta.ino() as i64);
+        #[cfg(not(unix))]
+        let (mode, ino) = (0o444u32, 0i64);
+        candidates.push((path.to_owned(), kind, rel, ms, mn, size as u64, mode, ino));
+        Ok(())
+    })?;
+    stage_build_candidates(store, project_dir, candidates, prepared)
 }
 
 #[allow(clippy::type_complexity)]
@@ -470,6 +831,7 @@ pub(super) fn stage_build_candidates(
     store: &TurboStore,
     project_dir: &Path,
     mut candidates: Vec<(PathBuf, &'static str, String, i64, i64, u64, u32, i64)>,
+    mut prepared: Option<&mut crate::db::PreparedNativeBatch>,
 ) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
     let preserve_lake = worktree_auto_link_disabled(project_dir);
     #[cfg(unix)]
@@ -502,11 +864,19 @@ pub(super) fn stage_build_candidates(
         &sh.finalize().to_hex()[..24]
     ));
 
-    let mut entries: Vec<BlobEntry> = fs::read(&ingest_cache_path)
-        .ok()
+    let mut entries: Vec<BlobEntry> = crate::shm_cache::read_staging_nofollow(&ingest_cache_path)
         .and_then(|b| serde_json::from_slice::<Vec<BlobEntry>>(&b).ok())
         .filter(|v| v.len() == candidates.len())
         .unwrap_or_default();
+
+    if prepared.is_some() && !entries.is_empty() {
+        for (memo, (_, kind, rel, ..)) in entries.iter().zip(&candidates) {
+            anyhow::ensure!(
+                memo.rel_path == *rel && memo.kind == *kind,
+                "Native ingest memo identity mismatch"
+            );
+        }
+    }
 
     let entries = if entries.len() == candidates.len() {
         // Revalidate mutable sidecars directly from bytes rather than trusting stat metadata.
@@ -564,7 +934,16 @@ pub(super) fn stage_build_candidates(
     let has_distinct_fallback = fallback_shm_blobs != shared_blobs;
     let mut seen_prefix = [false; 256];
     let mut created_parents: Vec<PathBuf> = Vec::new();
+    let sync_created_parents = |dirs: &mut Vec<PathBuf>| -> Result<()> {
+        dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        dirs.dedup();
+        for dir in dirs.drain(..) {
+            crate::db::sync_store_dir(&store.root, &dir)?;
+        }
+        Ok(())
+    };
     let mut seen_shared_prefix = [false; 256];
+    let mut prepared_kinds = std::collections::HashMap::new();
     let mut seen_blobs = std::collections::HashSet::with_capacity(entries.len());
     let mut reg_blobs = Vec::with_capacity(entries.len());
 
@@ -582,6 +961,22 @@ pub(super) fn stage_build_candidates(
                 anyhow::ensure!(fs::metadata(path)?.nlink() == 1, "Failed to detach `.lake/build` artifact `{}` from CAS hard-link", path.display());
             }
         }
+        if let Some(batch) = prepared.as_deref_mut() {
+            // Validate every path before digest deduplication, including memo hits.
+            let (bytes, _) = crate::db::read_regular_nofollow(path)
+                .context("Cannot read native CI output")?;
+            anyhow::ensure!(
+                bytes.len() as u64 == entry.size_bytes
+                    && blake3::hash(&bytes).to_hex().as_str() == entry.blob_hash,
+                "Native CI output changed before staging: {}", entry.rel_path
+            );
+            if let Some(first) = prepared_kinds.insert(&entry.blob_hash, &entry.kind) {
+                anyhow::ensure!(first == &entry.kind, "Ambiguous native output kind");
+            } else {
+                batch.prepare(store, entry, &bytes)?;
+            }
+            continue;
+        }
         if !seen_blobs.insert(entry.blob_hash.clone()) {
             continue;
         }
@@ -598,229 +993,73 @@ pub(super) fn stage_build_candidates(
                 created_parents.extend(crate::db::ensure_dir_tracking(parent, &store.root)?);
             }
         }
-        let shared_dir = shared_blobs.join(prefix);
+        let (shared_dir, fallback_p) = (shared_blobs.join(prefix), fallback_shm_blobs.join(prefix).join(&entry.blob_hash));
         let shared_p = shared_dir.join(&entry.blob_hash);
-        let fallback_p = fallback_shm_blobs.join(prefix).join(&entry.blob_hash);
+        let (shared_stop, fallback_stop) = (shared_blobs.parent().unwrap_or(&shared_blobs), fallback_shm_blobs.parent().unwrap_or(&fallback_shm_blobs));
         let mut sync_shared = |dest_p: &Path| {
-            let shared_stop = shared_blobs.parent().unwrap_or(&shared_blobs);
-            let shared_created = if !seen_shared_prefix[p_idx] {
-                let Ok(dirs) = crate::db::ensure_dir_tracking(&shared_dir, shared_stop) else {
-                    return;
-                };
-                seen_shared_prefix[p_idx] = true;
+            let shared_created = if !std::mem::replace(&mut seen_shared_prefix[p_idx], true) {
+                let Ok(dirs) = crate::db::ensure_dir_tracking(&shared_dir, shared_stop) else { return };
                 dirs
             } else {
                 Vec::new()
             };
-            let shared_intact = crate::db::open_regular_nofollow(&shared_p)
-                .ok()
-                .is_some_and(|(mut sf, sm)| {
-                    use std::io::Read;
-                    #[cfg(unix)]
-                    let owned = crate::db::is_exclusively_created_immutable_cas_inode(
-                        &sm,
-                        &entry.blob_hash,
-                    );
-                    #[cfg(not(unix))]
-                    let owned = true;
-                    if !owned {
-                        return false;
-                    }
-                    let mut b = Vec::with_capacity(sm.len().min(64 * 1024 * 1024) as usize);
-                    sf.read_to_end(&mut b).is_ok()
-                        && b.len() as u64 == entry.size_bytes
-                        && blake3::hash(&b).to_hex().as_str() == entry.blob_hash
-                });
+            let shared_intact = crate::db::open_store_regular_nofollow(shared_stop, &shared_p).ok().is_some_and(|(mut sf, sm)| {
+                use std::io::Read;
+                #[cfg(unix)]
+                if !crate::db::is_exclusively_created_immutable_cas_inode(&sm, &entry.blob_hash) { return false; }
+                let mut b = Vec::with_capacity(sm.len().min(64 * 1024 * 1024) as usize);
+                sf.read_to_end(&mut b).is_ok() && b.len() as u64 == entry.size_bytes && blake3::hash(&b).to_hex().as_str() == entry.blob_hash
+            });
             if !shared_intact {
-                let _ = crate::db::publish_verified_durable_blob(
-                    dest_p,
-                    &shared_p,
-                    &entry.blob_hash,
-                    entry.size_bytes,
-                    &shared_created,
-                );
+                let _ = crate::db::publish_verified_durable_blob_anchored(Some(&store.root), Some(shared_stop), dest_p, &shared_p, &entry.blob_hash, entry.size_bytes, &shared_created);
             } else {
-                for dir in &shared_created {
-                    let _ = crate::db::sync_dir(dir);
-                }
+                for dir in &shared_created { let _ = crate::db::sync_store_dir(shared_stop, dir); }
             }
         };
-        let existing_dest_ino =
-            crate::db::open_regular_nofollow(&dest)
-                .ok()
-                .and_then(|(mut f, m)| {
-                    use std::io::Read;
-                    #[cfg(unix)]
-                    if !crate::db::is_exclusively_created_immutable_cas_inode(&m, &entry.blob_hash)
-                    {
-                        return None;
-                    }
-                    let mut buf = Vec::with_capacity(m.len().min(64 * 1024 * 1024) as usize);
-                    if f.read_to_end(&mut buf).is_ok()
-                        && buf.len() as u64 == entry.size_bytes
-                        && blake3::hash(&buf).to_hex().as_str() == entry.blob_hash
-                    {
-                        crate::db::durability_barrier(&f).ok()?;
-                        Some(m.ino() as i64)
-                    } else {
-                        None
-                    }
-                });
+        let existing_dest_ino = match crate::db::open_store_regular_nofollow(&store.root, &dest) {
+            Ok((mut f, m)) => (|| -> Option<i64> {
+                use std::io::Read;
+                #[cfg(unix)]
+                if !crate::db::is_exclusively_created_immutable_cas_inode(&m, &entry.blob_hash) { return None; }
+                let mut buf = Vec::with_capacity(m.len().min(64 * 1024 * 1024) as usize);
+                (f.read_to_end(&mut buf).is_ok() && buf.len() as u64 == entry.size_bytes && blake3::hash(&buf).to_hex().as_str() == entry.blob_hash)
+                    .then(|| crate::db::durability_barrier(&f).ok().map(|_| m.ino() as i64)).flatten()
+            })(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => { let _ = sync_created_parents(&mut created_parents); return Err(e.into()); }
+        };
         let ino = if let Some(d_ino) = existing_dest_ino {
-            if let Some(parent) = dest.parent() {
-                crate::db::sync_dir(parent)?;
-            }
+            if let Some(parent) = dest.parent() { crate::db::sync_store_dir(&store.root, parent)?; }
             sync_shared(&dest);
             d_ino
-        } else if let Ok(published_ino) = crate::db::publish_verified_durable_blob(
-            &shared_p,
-            &dest,
-            &entry.blob_hash,
-            entry.size_bytes,
-            &[],
-        )
-        .or_else(|e| {
-            if has_distinct_fallback {
-                crate::db::publish_verified_durable_blob(
-                    &fallback_p,
-                    &dest,
-                    &entry.blob_hash,
-                    entry.size_bytes,
-                    &[],
-                )
-            } else {
-                Err(e)
-            }
-        }) {
+        } else if let Ok(published_ino) = crate::db::publish_verified_durable_blob_anchored(Some(shared_stop), Some(&store.root), &shared_p, &dest, &entry.blob_hash, entry.size_bytes, &[])
+            .or_else(|e| if has_distinct_fallback {
+                crate::db::publish_verified_durable_blob_anchored(Some(fallback_stop), Some(&store.root), &fallback_p, &dest, &entry.blob_hash, entry.size_bytes, &[])
+            } else { Err(e) })
+        {
             sync_shared(&dest);
             published_ino
         } else {
             let bytes = match fs::read(path) {
                 Ok(b) => b,
-                Err(e) => {
-                    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                    created_parents.dedup();
-                    for dir in &created_parents {
-                        let _ = crate::db::sync_dir(dir);
-                    }
-                    return Err(e.into());
-                }
+                Err(e) => { let _ = sync_created_parents(&mut created_parents); return Err(e.into()); }
             };
             if blake3::hash(&bytes).to_hex().as_str() != entry.blob_hash {
-                created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                created_parents.dedup();
-                for dir in &created_parents {
-                    let _ = crate::db::sync_dir(dir);
-                }
-                anyhow::bail!(
-                    "Concurrent mutation detected while staging `{}` into CAS",
-                    path.display()
-                );
+                let _ = sync_created_parents(&mut created_parents);
+                anyhow::bail!("Concurrent mutation detected while staging `{}` into CAS", path.display());
             }
-            let (ino, _) = match crate::db::ensure_blob_file(
-                &store.root,
-                &dest,
-                &entry.blob_hash,
-                &bytes,
-                false,
-            ) {
+            let (ino, _) = match crate::db::ensure_blob_file(&store.root, &dest, &entry.blob_hash, &bytes, false) {
                 Ok(v) => v,
-                Err(e) => {
-                    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-                    created_parents.dedup();
-                    for dir in &created_parents {
-                        let _ = crate::db::sync_dir(dir);
-                    }
-                    return Err(e);
-                }
+                Err(e) => { let _ = sync_created_parents(&mut created_parents); return Err(e); }
             };
             sync_shared(&dest);
             ino
         };
-        reg_blobs.push((
-            entry.blob_hash.clone(),
-            entry.kind.clone(),
-            entry.size_bytes as i64,
-            ino,
-        ));
+        reg_blobs.push((entry.blob_hash.clone(), entry.kind.clone(), entry.size_bytes as i64, ino));
     }
-    created_parents.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    created_parents.dedup();
-    for dir in created_parents {
-        crate::db::sync_dir(&dir)?;
-    }
+    sync_created_parents(&mut created_parents)?;
 
     Ok((entries, reg_blobs))
-}
-
-#[allow(clippy::type_complexity)]
-pub(crate) fn stage_lake_build_outputs_for_paths(
-    store: &TurboStore,
-    project_dir: &Path,
-    paths: &[PathBuf],
-) -> Result<(Vec<BlobEntry>, Vec<(String, String, i64, i64)>)> {
-    #[cfg(unix)]
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let canon_proj = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
-    let mut build_dirs: Vec<PathBuf> = Vec::new();
-    let mut push_build_dir = |bdir: PathBuf| {
-        if bdir.is_dir() {
-            let canon_b = bdir.canonicalize().unwrap_or_else(|_| bdir.clone());
-            if canon_b.starts_with(&canon_proj)
-                && !build_dirs
-                    .iter()
-                    .any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == canon_b)
-            {
-                build_dirs.push(bdir);
-            }
-        }
-    };
-    if let Ok(cfg) = crate::module_builder::resolve_project_config(&canon_proj) {
-        push_build_dir(cfg.root_pkg.pkg_root.join(&cfg.root_pkg.build_dir));
-        for dp in &cfg.dep_pkgs {
-            push_build_dir(dp.pkg_root.join(&dp.build_dir));
-        }
-    }
-    push_build_dir(project_dir.join(".lake").join("build"));
-    if let Ok(entries) = fs::read_dir(project_dir.join(".lake").join("packages")) {
-        let mut pkg_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        pkg_dirs.sort();
-        for pd in pkg_dirs {
-            push_build_dir(pd.join(".lake").join("build"));
-        }
-    }
-
-    let extra_bin_dirs = collect_workspace_bin_dirs(&canon_proj);
-    let mut candidates = Vec::new();
-    for p in paths {
-        let Ok(meta) = fs::symlink_metadata(p) else {
-            continue;
-        };
-        if !meta.file_type().is_file() {
-            continue;
-        }
-        let default_bdir = project_dir.join(".lake").join("build");
-        let bdir = build_dirs
-            .iter()
-            .find(|bd| p.starts_with(bd))
-            .unwrap_or(&default_bdir);
-        let Some(kind) = classify_lake_build_artifact(p, bdir, &extra_bin_dirs) else {
-            continue;
-        };
-        let (ms, mn, sz) = TurboStore::extract_file_stat_tuple(&meta);
-        #[cfg(unix)]
-        let (mode, cand_ino) = (meta.permissions().mode(), meta.ino() as i64);
-        #[cfg(not(unix))]
-        let (mode, cand_ino) = (0o444u32, 0i64);
-        let Some(rel_path) = clean_worktree_rel_path(p, project_dir, &canon_proj) else {
-            continue;
-        };
-        candidates.push((clean_path(p), kind, rel_path, ms, mn, sz as u64, mode, cand_ino));
-    }
-    stage_build_candidates(store, project_dir, candidates)
 }
 
 fn dir_regular_bytes_and_pack_count(root: &Path) -> (u64, u64) {
@@ -1168,21 +1407,24 @@ pub fn dedup_worktree_packages(
 
                     if cas_ready {
                         #[cfg(unix)]
-                        let already_same_cas_inode = crate::db::open_regular_nofollow(&cas_file)
-                            .ok()
-                            .is_some_and(|(_cf, cm)| {
-                                cm.dev() == meta.dev()
-                                    && cm.ino() == meta.ino()
-                                    && crate::db::is_exclusively_created_immutable_cas_inode(
-                                        &cm, &hash_hex,
-                                    )
-                            });
+                        let already_same_cas_inode =
+                            crate::db::open_store_regular_nofollow(&store.root, &cas_file)
+                                .ok()
+                                .is_some_and(|(_cf, cm)| {
+                                    cm.dev() == meta.dev()
+                                        && cm.ino() == meta.ino()
+                                        && crate::db::is_exclusively_created_immutable_cas_inode(
+                                            &cm, &hash_hex,
+                                        )
+                                });
                         #[cfg(not(unix))]
                         let already_same_cas_inode = false;
 
                         if !already_same_cas_inode
-                            && crate::db::install_verified_blob_to_path(&cas_file, &path, &hash_hex, sz)
-                                .is_ok_and(|m| m == "hardlink")
+                            && crate::db::install_verified_store_blob_to_path(
+                                &store.root, &cas_file, &path, &hash_hex, sz,
+                            )
+                            .is_ok_and(|m| m == "hardlink")
                         {
                             hardlinked_files += 1;
                             deduped_bytes += sz;
@@ -1345,27 +1587,31 @@ pub fn run_build_command_with_diagnostics_and_audit(
         .with_context(|| format!("Failed to write diagnostics report `{}`", out.display()))
 }
 
-pub(super) fn linked_executable_paths(
-    cfg: &crate::module_builder::ProjectConfig, target: &crate::module_builder::ResolvedExeLinkTarget,
-) -> Result<Option<Vec<PathBuf>>> {
-    use crate::module_builder::{lake_hash_bytes, load_source_analysis_cached, module_name_to_rel_slash, resolve_importable_module_in_package};
-    use std::collections::BTreeSet;
+/// Objects Lake links into `target`, each mapped to the `.c` file it is compiled from, plus the object
+/// facet. `Ok(None)` when the closure imports a prebuilt module that has no workspace source.
+#[allow(clippy::type_complexity)]
+fn executable_link_closure<'a>(
+    cfg: &'a crate::module_builder::ProjectConfig, target: &crate::module_builder::ResolvedExeLinkTarget,
+) -> Result<Option<(&'a crate::module_builder::LeanExeConfig, &'static str, Vec<(PathBuf, PathBuf)>)>> {
+    use crate::module_builder::{load_source_analysis_cached, module_name_to_rel_slash, resolve_importable_module_in_package};
     let project = &cfg.root_pkg.pkg_root;
     let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
     let (pkg, exe) = find_resolved_exe_cfg(cfg, target).context("missing executable package")?;
     let (rel, src, ir) = (module_name_to_rel_slash(&exe.root), clean_path(&pkg.pkg_root.join(&pkg.src_dir).join(exe.src_dir.as_deref().unwrap_or(Path::new("")))), clean_path(&pkg.pkg_root.join(&pkg.build_dir).join(&pkg.ir_dir)));
     let facet = if cfg!(windows) && !exe.support_interpreter { "c.o.noexport" } else { "c.o.export" };
-    let (mut pending, mut expected) = (vec![(src.join(format!("{rel}.lean")), ir.join(format!("{rel}.{facet}")))], BTreeSet::new());
-    while let Some((source, object)) = pending.pop() {
-        if !expected.insert(object) { continue; }
+    // Discovery order (a function of the sources) is kept: the key binds an ordered closure.
+    let (mut pending, mut closure, mut seen) = (vec![(src.join(format!("{rel}.lean")), ir.clone(), rel)], Vec::new(), std::collections::BTreeSet::new());
+    while let Some((source, ir_dir, rel)) = pending.pop() {
+        let object = ir_dir.join(format!("{rel}.{facet}"));
+        if !seen.insert(object.clone()) { continue; }
+        closure.push((object, ir_dir.join(format!("{rel}.c"))));
         let analysis = load_source_analysis_cached(&source)?;
         anyhow::ensure!(analysis.header.header_error.is_none(), "invalid header in {}", source.display());
         for name in &analysis.header.imports {
             let mut owners = packages().filter_map(|p| resolve_importable_module_in_package(p, p.pkg_root == *project, name));
             if let Some(dep) = owners.next() {
                 anyhow::ensure!(owners.next().is_none() && crate::module_builder::earlier_pkg_lib_shadows(cfg, Some(&dep.build_lib_lean_dir), name).is_none(), "ambiguous link import {name}");
-                let r = module_name_to_rel_slash(name);
-                pending.push((clean_path(&dep.src_path), clean_path(&dep.build_ir_dir.join(format!("{r}.{facet}")))));
+                pending.push((clean_path(&dep.src_path), clean_path(&dep.build_ir_dir), module_name_to_rel_slash(name)));
             } else {
                 match crate::module_builder::resolve_import_site(cfg, name) {
                     crate::module_builder::ImportSite::Prebuilt(_) => return Ok(None),
@@ -1375,6 +1621,288 @@ pub(super) fn linked_executable_paths(
             }
         }
     }
+    Ok(Some((exe, facet, closure)))
+}
+
+/// H-B4': action key of a Lake-linked executable (binary, `.hash`, `.trace`, `.rsp`, and every linked
+/// object with its `.hash`/`.trace`). It binds each input Lake folds into those traces: every linked
+/// object's path and the Lake hash of the `.c` it is compiled from, the executable declaration, the
+/// package set and each package's raw Lake configuration (compile and link arguments; the manifest only
+/// selects package sources, which the `.c` digests already bind, and Lake may create it), the compiler
+/// environment, and the selected toolchain's compiler, linker and runtime libraries. `None` when an input
+/// is absent or the link uses anything beyond Lake's plain object link (extern or unsupported libraries).
+pub(super) fn executable_link_cache_key(
+    cfg: &crate::module_builder::ProjectConfig, toolchain: &str, target: &crate::module_builder::ResolvedExeLinkTarget,
+) -> Result<Option<String>> {
+    let project = &cfg.root_pkg.pkg_root;
+    let packages = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
+    // Only a hermetic subset: no extern or unsupported link libraries, no compile setting turbo-lean
+    // does not mirror, and only the toolchain's own compiler, archiver and sysroot (review B03).
+    if packages().any(|p| !p.extern_libs.is_empty() || p.link_unsupported.is_some() || p.native_unsupported.is_some() || p.unsupported.is_some()
+        || p.libs.iter().any(|l| l.link_unsupported.is_some() || l.native_unsupported.is_some())
+        || p.exes.iter().any(|e| e.native_unsupported.is_some()))
+        || ["LEAN_CC", "LEAN_AR", "LEAN_SYSROOT", "LEAN_GITHASH"].iter().any(|v| std::env::var_os(v).is_some())
+    {
+        return Ok(None);
+    }
+    let Some((exe, facet, closure)) = executable_link_closure(cfg, target)? else { return Ok(None) };
+    let Ok(binary) = clean_path(&target.binary_path).strip_prefix(project).map(Path::to_path_buf) else { return Ok(None) };
+    if exe.link_unsupported.is_some() || exe.native_unsupported.is_some() { return Ok(None); }
+    let mut h = blake3::Hasher::new();
+    let mut put = |b: &[u8]| { h.update(&(b.len() as u64).to_le_bytes()); h.update(b); };
+    for part in ["turbo-lean/exe_link/v2", toolchain, std::env::consts::OS, std::env::consts::ARCH, facet, &target.lake_spec, &exe.name, &exe.root] { put(part.as_bytes()); }
+    put(&[u8::from(exe.support_interpreter)]);
+    put(binary.to_string_lossy().as_bytes());
+    let regular = |p: &Path| -> Result<Option<Vec<u8>>> {
+        match fs::symlink_metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(m) if m.is_file() => Ok(Some(fs::read(p)?)),
+            Ok(_) => anyhow::bail!("ambiguous executable link input {}", p.display()),
+        }
+    };
+    for p in packages() {
+        let Ok(rel) = clean_path(&p.pkg_root).strip_prefix(project).map(Path::to_path_buf) else { return Ok(None) };
+        put(rel.to_string_lossy().as_bytes());
+        put(p.config_digest.as_bytes());
+        for name in ["lakefile.lean", "lakefile.toml"] {
+            put(name.as_bytes());
+            put(regular(&p.pkg_root.join(name))?.map_or_else(|| "absent".to_owned(), |b| blake3::hash(&b).to_hex().to_string()).as_bytes());
+        }
+    }
+    let tools = crate::module_builder::ToolchainExecutables::resolve(project, toolchain)?;
+    let tc_root = tools.lean.parent().and_then(Path::parent).context("missing toolchain prefix")?;
+    let Some(stamps) = toolchain_native_stamps(tc_root)? else { return Ok(None) };
+    put(tc_root.to_string_lossy().as_bytes());
+    for st in stamps { put(st.as_bytes()); }
+    for (object, c_file) in &closure {
+        let Ok(rel) = object.strip_prefix(project) else { return Ok(None) };
+        match fs::symlink_metadata(c_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(m) => anyhow::ensure!(m.is_file(), "ambiguous executable link input {}", c_file.display()),
+        }
+        put(rel.to_string_lossy().as_bytes());
+        put(&crate::module_builder::hash_single_artifact_file_cached(c_file, false, true)?.blake3);
+    }
+    Ok(Some(h.finalize().to_hex().to_string()))
+}
+
+/// Identity of the native tools a Lake link of this toolchain uses (review B03 §5.3), or `None` when
+/// that set is not provably confined to the toolchain: the bundled `bin/clang` and `bin/ld.lld` must
+/// exist inside it, and every symlink under `bin/`, `include/` and `lib/` must resolve inside it. Every
+/// file (only the top level of `lib/lean`, whose subtrees are `.olean` modules) is stamped by its
+/// resolved dev, inode, size, mtime, ctime and mode plus any link spelling, so an in-place replacement
+/// at the same path or behind an in-tree symlink changes the key.
+pub(super) fn toolchain_native_stamps(tc_root: &Path) -> Result<Option<Vec<String>>> {
+    let Ok(canon_root) = tc_root.canonicalize() else { return Ok(None) };
+    let inside = |p: &Path| p.canonicalize().ok().filter(|c| c.starts_with(&canon_root));
+    for tool in ["bin/clang", "bin/ld.lld"] {
+        if !inside(&tc_root.join(tool)).is_some_and(|c| c.is_file()) { return Ok(None); }
+    }
+    let mut stamps = Vec::new();
+    for top in ["bin", "include", "lib"] {
+        for entry in WalkDir::new(tc_root.join(top)).sort_by_file_name().into_iter()
+            .filter_entry(|e| e.depth() <= 2 || !e.path().starts_with(tc_root.join("lib/lean")))
+        {
+            let entry = entry?;
+            if entry.file_type().is_dir() { continue; }
+            let link = if entry.file_type().is_symlink() {
+                // A broken or escaping link delegates to something outside the stamped set.
+                if inside(entry.path()).is_none() { return Ok(None); }
+                fs::read_link(entry.path())?.to_string_lossy().into_owned()
+            } else { String::new() };
+            let meta = fs::metadata(entry.path())?;
+            #[cfg(unix)]
+            let ids = { use std::os::unix::fs::MetadataExt; format!("{}:{}:{}:{}:{}", meta.dev(), meta.ino(), meta.mtime_nsec() + meta.mtime() * 1_000_000_000, meta.ctime_nsec() + meta.ctime() * 1_000_000_000, meta.mode()) };
+            #[cfg(not(unix))]
+            let ids = format!("{:?}", meta.modified()?);
+            stamps.push(format!("{}\0{}\0{ids}\0{link}", entry.path().strip_prefix(tc_root).unwrap_or(entry.path()).display(), meta.len()));
+        }
+    }
+    Ok(Some(stamps))
+}
+
+/// Whether every absolute path a Lake link response-file argument names (bare, after `-L`/`--sysroot`,
+/// or inside `,`/`=`-separated flag values) lies in the toolchain or the project, and the linker is the
+/// bundled `lld` (review B03 §5.3: the link may not reach an untracked system tool or library).
+pub(super) fn link_args_confined(args: &[String], tc_root: &Path, project: &Path) -> bool {
+    let roots: Vec<PathBuf> = [tc_root, project].iter().flat_map(|r| [clean_path(r), r.canonicalize().unwrap_or_else(|_| r.to_path_buf())]).collect();
+    args.iter().all(|arg| {
+        if let Some(ld) = arg.strip_prefix("-fuse-ld=") { return ld == "lld"; }
+        if arg.starts_with("--ld-path") || arg.starts_with("-B") || arg.starts_with("--gcc-toolchain") { return false; }
+        arg.split([',', '=']).map(|t| t.strip_prefix("-L").unwrap_or(t)).filter(|t| t.starts_with('/')).all(|t| {
+            let p = clean_path(Path::new(t));
+            roots.iter().any(|r| p.starts_with(r))
+        })
+    })
+}
+
+/// Lake's 64-bit content hash of a regular file, through the stat-validated artifact hash cache, so the
+/// executable freshness check, the link-contract check and a later build reuse one read (H-B4'').
+fn lake_hex_of(path: &Path) -> Result<String> {
+    // At a transactional acceptance boundary (restore validation, publication) every digest comes
+    // from one fresh read of the file being judged, memoized only within that check, never from the
+    // cross-process stat cache (review B04-p1 §3).
+    if let Some(hit) = EXE_TXN_HASHES.with(|m| m.borrow().as_ref().map(|m| m.get(path).cloned())) {
+        if let Some(d) = hit { return Ok(d); }
+        let d = format!("{:016x}", crate::module_builder::lake_hash_bytes(&fs::read(path)?));
+        EXE_TXN_HASHES.with(|m| { if let Some(m) = m.borrow_mut().as_mut() { m.insert(path.to_owned(), d.clone()); } });
+        return Ok(d);
+    }
+    Ok(format!("{:016x}", crate::module_builder::hash_single_artifact_file_cached(path, false, true)?.lake_hash))
+}
+
+thread_local! {
+    /// Transaction-local Lake hashes (`Some` inside an [`ExeTxnHashScope`]).
+    static EXE_TXN_HASHES: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, [`lake_hex_of`] reads each file fresh once instead of consulting the stat cache.
+struct ExeTxnHashScope;
+
+impl ExeTxnHashScope {
+    fn enter() -> Self {
+        EXE_TXN_HASHES.with(|m| *m.borrow_mut() = Some(std::collections::HashMap::new()));
+        ExeTxnHashScope
+    }
+}
+
+impl Drop for ExeTxnHashScope {
+    fn drop(&mut self) { EXE_TXN_HASHES.with(|m| *m.borrow_mut() = None); }
+}
+
+/// Every file of `target`'s Lake link, as [`linked_executable_paths`] publishes it.
+fn executable_link_output_set(
+    cfg: &crate::module_builder::ProjectConfig, target: &crate::module_builder::ResolvedExeLinkTarget,
+) -> Result<Option<std::collections::BTreeSet<PathBuf>>> {
+    let Some((_, _, closure)) = executable_link_closure(cfg, target)? else { return Ok(None) };
+    let closure: std::collections::BTreeMap<PathBuf, PathBuf> = closure.into_iter().collect();
+    let with = |p: &Path, sfx: &str| { let mut s = p.as_os_str().to_owned(); s.push(sfx); PathBuf::from(s) };
+    let binary = clean_path(&target.binary_path);
+    let mut out: std::collections::BTreeSet<PathBuf> = ["", ".hash", ".trace", ".rsp"].iter().map(|s| with(&binary, s)).collect();
+    for object in closure.keys() { out.extend(["", ".hash", ".trace"].iter().map(|s| with(object, s))); }
+    Ok(Some(out))
+}
+
+/// Restores `target`'s cached link into the worktree; `true` only when the restored binary and objects
+/// pass the same Lake-trace freshness check as a locally linked executable.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn restore_cached_executable(
+    store: &mut TurboStore, canon_dir: &Path, project_name: &str, cfg: &crate::module_builder::ProjectConfig,
+    key: &str, domain: &str, target: &crate::module_builder::ResolvedExeLinkTarget,
+) -> Result<bool> {
+    let Some(outputs) = store.get_cached_action(key, domain)? else { return Ok(false) };
+    let Some(expected) = executable_link_output_set(cfg, target)? else { return Ok(false) };
+    let restored: std::collections::BTreeSet<PathBuf> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
+    anyhow::ensure!(restored.len() == outputs.len() && restored == expected, "cached executable `{}` does not match its link closure", target.lake_spec);
+    // The same ownership, safe-path and output-kind validation as a `module_full` restore.
+    validate_cached_outputs(canon_dir, Some(cfg), None, false, &outputs)?;
+    let binary = clean_path(&target.binary_path);
+    anyhow::ensure!(outputs.iter().any(|o| canon_dir.join(&o.rel_path) == binary && o.kind == "exe"), "cached executable `{}` has no executable output", target.lake_spec);
+    // Transactional (review B03 §5.5): existing outputs are set aside, the candidate is materialized
+    // and validated against the full link contract, then either committed or rolled back to exactly
+    // the previous files. Every filesystem error propagates.
+    let txn = OutputTxn::begin(canon_dir, restored.iter())?;
+    let verdict = (|| -> Result<bool> {
+        let _fresh = ExeTxnHashScope::enter();
+        store.materialize_into_worktree(canon_dir, project_name, &outputs)?;
+        #[cfg(unix)]
+        let runnable = { use std::os::unix::fs::PermissionsExt; binary.symlink_metadata()?.permissions().mode() & 0o111 != 0 && binary.symlink_metadata()?.is_file() };
+        #[cfg(not(unix))]
+        let runnable = binary.symlink_metadata()?.is_file();
+        if !runnable || !executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target)) { return Ok(false); }
+        // The same response-file and link-trace validation as publication.
+        let Some(paths) = linked_executable_paths(cfg, target)? else { return Ok(false) };
+        Ok(paths.iter().cloned().collect::<std::collections::BTreeSet<_>>() == expected)
+    })();
+    match verdict {
+        Ok(true) => { txn.commit()?; Ok(true) }
+        other => {
+            let wt_id = blake3::hash(canon_dir.to_string_lossy().as_bytes()).to_hex().to_string();
+            for path in &restored {
+                if let Some(rp) = clean_worktree_rel_path(path, canon_dir, canon_dir) {
+                    store.conn.execute("DELETE FROM worktree_installations WHERE worktree_id = ?1 AND rel_path = ?2", rusqlite::params![wt_id, rp])?;
+                }
+            }
+            txn.rollback().with_context(|| format!("rolling back rejected executable restore of `{}`", target.lake_spec))?;
+            other
+        }
+    }
+}
+
+/// Existing files set aside beside themselves (same directory, so a rename) for a restore that may be
+/// rolled back. `.turbo_tmp_` names are never classified as build outputs.
+struct OutputTxn { paths: Vec<PathBuf>, moved: Vec<(PathBuf, PathBuf)> }
+
+impl OutputTxn {
+    fn begin<'a>(root: &Path, paths: impl Iterator<Item = &'a PathBuf>) -> Result<Self> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut txn = OutputTxn { paths: Vec::new(), moved: Vec::new() };
+        for path in paths {
+            anyhow::ensure!(path.starts_with(root), "executable output {} outside the worktree", path.display());
+            txn.paths.push(path.clone());
+            let res = (|| -> Result<()> {
+                match fs::symlink_metadata(path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                    Ok(m) => anyhow::ensure!(!m.is_dir(), "executable output {} is a directory", path.display()),
+                }
+                let name = path.file_name().context("missing output name")?.to_string_lossy();
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let backup = path.with_file_name(format!(".turbo_tmp_exe_txn_{}_{n}_{name}", std::process::id()));
+                fs::rename(path, &backup)?;
+                txn.moved.push((path.clone(), backup));
+                Ok(())
+            })();
+            if let Err(e) = res { txn.rollback()?; return Err(e); }
+        }
+        Ok(txn)
+    }
+
+    fn commit(self) -> Result<()> {
+        for (_, backup) in &self.moved { fs::remove_file(backup)?; }
+        Ok(())
+    }
+
+    fn rollback(self) -> Result<()> {
+        for path in &self.paths {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+        for (path, backup) in &self.moved { fs::rename(backup, path)?; }
+        Ok(())
+    }
+}
+
+/// Publishes `target`'s Lake link under `key` when its inputs did not change while Lake linked it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn publish_linked_executable(
+    store: &mut TurboStore, canon_dir: &Path, project_name: &str, cfg: &crate::module_builder::ProjectConfig, toolchain: &str,
+    key: &str, target: &crate::module_builder::ResolvedExeLinkTarget, domain: &str, pin_level: i64, trusted_audit: bool,
+) -> Result<bool> {
+    anyhow::ensure!(executable_link_cache_key(cfg, toolchain, target)?.as_deref() == Some(key), "executable link inputs changed while linking `{}`", target.lake_spec);
+    let _fresh = ExeTxnHashScope::enter();
+    let Some(paths) = linked_executable_paths(cfg, target)? else { return Ok(false) };
+    if !executable_closure_is_fresh(canon_dir, cfg, std::slice::from_ref(target)) { return Ok(false); }
+    let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+    let (outputs, reg_blobs) = stage_lake_build_outputs(store, canon_dir, Some(cfg), None, Some(&paths), trusted_audit, None)?;
+    let staged: std::collections::BTreeSet<PathBuf> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
+    anyhow::ensure!(outputs.len() == paths.len() && paths.iter().all(|p| staged.contains(p)), "incomplete executable staging for `{}`", target.lake_spec);
+    store.publish_ingested_worktree_action(None, key, toolchain, "exe_link", canon_dir, project_name, &reg_blobs, &outputs, 0, domain, pin_level, None, None)?;
+    Ok(true)
+}
+
+pub(super) fn linked_executable_paths(
+    cfg: &crate::module_builder::ProjectConfig, target: &crate::module_builder::ResolvedExeLinkTarget,
+) -> Result<Option<Vec<PathBuf>>> {
+    use crate::module_builder::lake_hash_bytes;
+    use std::collections::BTreeSet;
+    let project = &cfg.root_pkg.pkg_root;
+    let Some((exe, _, closure)) = executable_link_closure(cfg, target)? else { return Ok(None) };
+    let mut expected: BTreeSet<PathBuf> = closure.into_iter().map(|(o, _)| o).collect();
     let checked = |base: &Path, suffix: &str| -> Result<PathBuf> {
         let mut name = base.as_os_str().to_owned();
         name.push(suffix);
@@ -1403,17 +1931,25 @@ pub(super) fn linked_executable_paths(
     }
     anyhow::ensure!(info[0][0] == "Module.moreLinkObjs", "unsupported Lake link trace");
     let objects = info[0][1].as_array().context("missing Lake link objects")?;
-    let (mut args, mut dynamic) = (BTreeSet::new(), 0);
+    let (mut ordered, mut dynamic, mut all_args) = (Vec::new(), 0, Vec::new());
     for line in fs::read_to_string(&rsp)?.lines() {
         let arg: String = serde_json::from_str(line)?;
         if arg == "-rdynamic" { dynamic += 1; }
         if (arg.starts_with("-L") && arg != "-L") || (!arg.starts_with('-') && (arg.ends_with(".o") || arg.ends_with(".a") || arg.ends_with(".so"))) { return Ok(None); }
-        if arg.ends_with(".o.export") || arg.ends_with(".o.noexport") { args.insert(clean_path(Path::new(&arg))); }
+        if arg.ends_with(".o.export") || arg.ends_with(".o.noexport") { ordered.push(clean_path(Path::new(&arg))); }
+        all_args.push(arg);
     }
     if !cfg!(windows) && dynamic != i32::from(exe.support_interpreter) { return Ok(None); }
-    anyhow::ensure!(args == expected && objects.len() == expected.len(), "unsupported executable object set for {}", target.lake_spec);
+    // The link reaches only the toolchain and the project (review B03 §5.3).
+    let tc_root = cfg.toolchain_lib.parent().context("missing toolchain prefix")?;
+    if !link_args_confined(&all_args, tc_root, project) { return Ok(None); }
+    // Exact ordered object arguments: no duplicates, the closure's set, and Lake's traced order.
+    let traced: Vec<PathBuf> = info[0][1].as_array().context("missing Lake link objects")?.iter()
+        .map(|e| e[0].as_str().map(|p| clean_path(Path::new(p)))).collect::<Option<_>>().context("missing link object path")?;
+    let args: BTreeSet<PathBuf> = ordered.iter().cloned().collect();
+    anyhow::ensure!(args.len() == ordered.len() && args == expected && ordered == traced && traced.len() == expected.len(), "unsupported executable object set for {}", target.lake_spec);
     let (file, hash) = (checked(&binary, "")?, checked(&binary, ".hash")?);
-    let digest = format!("{:016x}", lake_hash_bytes(&fs::read(&file)?));
+    let digest = lake_hex_of(&file)?;
     anyhow::ensure!(link["outputs"] == format!("{digest}{}", std::env::consts::EXE_SUFFIX) && fs::read_to_string(&hash)?.trim() == digest, "inconsistent executable {}", file.display());
     let mut paths = vec![file, hash, trace, rsp];
     for entry in objects {
@@ -1441,7 +1977,7 @@ pub(super) fn linked_executable_paths(
             return Ok(None);
         }
         let (file, hash) = (checked(&object, "")?, checked(&object, ".hash")?);
-        let d = format!("{:016x}", lake_hash_bytes(&fs::read(&file)?));
+        let d = lake_hex_of(&file)?;
         anyhow::ensure!(entry[1] == d && fs::read_to_string(&hash)?.trim() == d && meta["outputs"] == format!("{d}.o"), "inconsistent link object {}", file.display());
         if meta["synthetic"] != false { return Ok(None); }
         paths.extend([file, hash, trace]);
@@ -1458,9 +1994,12 @@ struct BuildCoverage {
 }
 
 impl BuildCoverage {
-    fn plan(cfg: &crate::module_builder::ProjectConfig, targets: &[String]) -> Result<Self> {
+    /// `audit` selects the cache-exclusion policy; host-effect tainted modules (and importers)
+    /// make the whole build local-only. Only trusted audits publish `.turbo_verified_sources.json`.
+    fn plan(cfg: &crate::module_builder::ProjectConfig, targets: &[String], audit: bool, trusted_audit: bool) -> Result<Self> {
         use crate::module_builder::{build_module_dag_with_trust, module_name_to_rel_slash, resolve_importable_module_in_package, spec_olean_path};
         let (mut plan, dag, mut by_name) = (Self { prefixes: Self::relative_prefixes(cfg)?, ..Self::default() }, build_module_dag_with_trust(cfg, targets, cfg.is_untrusted)?, std::collections::BTreeMap::new());
+        plan.unsupported = !crate::module_builder::compute_cache_exclusions(cfg, &dag, audit).is_empty();
         for n in dag.nodes.values() {
             plan.node_sources.push(n.src_path.clone());
             plan.sources.push(n.src_path.clone());
@@ -1478,7 +2017,13 @@ impl BuildCoverage {
                 anyhow::ensure!(owners.next().is_none() && spec_olean_path(&spec) == *path && crate::module_builder::earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), name).is_none(), "ambiguous flattened module {name}");
                 plan.sources.push(spec.src_path.clone());
                 if spec.precompile_modules { plan.unsupported = true; continue; }
-                let (rel, header) = (module_name_to_rel_slash(name), crate::module_builder::parse_header_info(&fs::read_to_string(&spec.src_path)?));
+                let src_text = fs::read_to_string(&spec.src_path)?;
+                // A Lake `.olean` reused only because of H-B11a' Mechanism A/B is local evidence, never
+                // flattened into a trusted publication (review B04-p2a): keep the build local-only.
+                if trusted_audit && crate::module_builder::reuse_relies_on_host_effect_audits(cfg, &spec.pkg_root, name, &spec.src_path, &src_text) {
+                    plan.unsupported = true;
+                }
+                let (rel, header) = (module_name_to_rel_slash(name), crate::module_builder::parse_header_info(&src_text));
                 anyhow::ensure!(header.header_error.is_none(), "invalid header for {name}");
                 let mut members = vec![clean_path(path), clean_path(&path.with_extension("ilean"))];
                 if header.is_module { for ext in ["olean.server", "olean.private", "ir"] { members.push(clean_path(&path.with_extension(ext))); } }
@@ -1487,7 +2032,8 @@ impl BuildCoverage {
                 plan.optional_pairs.push(Self::with_hash(clean_path(&path.with_extension("ir.sig"))));
                 for member in members { let (p, hash) = Self::with_hash(member); plan.flattened.extend([p, hash]); }
                 plan.flattened.push(clean_path(&path.with_extension("trace")));
-                for opt_p in [clean_path(&spec.build_ir_dir.join(format!("{rel}.setup.json"))), clean_path(&spec.pkg_root.join(".lake/build/.turbo_verified_sources.json"))] {
+                let manifest = trusted_audit.then(|| clean_path(&spec.pkg_root.join(".lake/build/.turbo_verified_sources.json")));
+                for opt_p in std::iter::once(clean_path(&spec.build_ir_dir.join(format!("{rel}.setup.json")))).chain(manifest) {
                     if !plan.optional_setup.contains(&opt_p) { plan.optional_setup.push(opt_p); }
                 }
             }
@@ -1685,6 +2231,7 @@ fn run_build(
     };
     let (is_untrusted, preserve) = (trust_domain.starts_with("untrusted"), worktree_auto_link_disabled(&canon_dir));
     let effective_audit = audit || is_untrusted;
+    crate::module_builder::validate_audit_domain(&trust_domain, effective_audit)?;
     anyhow::ensure!(!is_untrusted || has_lake_config(&canon_dir), "untrusted builds require a Lake configuration");
     let audit_mode = if effective_audit { "kernel_replay" } else { "fast_local" };
     let effective_trust_domain = if !effective_audit {
@@ -1695,10 +2242,11 @@ fn run_build(
     } else {
         trust_domain.clone()
     };
+    let trusted_audit = effective_audit && effective_trust_domain == "trusted";
     let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
-    let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt) = (Vec::new(), targets.clone(), None);
+    let (mut resolved_exe_targets, mut module_prep_targets, mut workspace_cfg_opt, mut explicit_dag) = (Vec::new(), targets.clone(), None, None);
     if has_lake_config(&canon_dir) {
-        let cfg = crate::module_builder::resolve_project_config_with_trust(&canon_dir, is_untrusted)
+        let cfg = crate::module_builder::resolve_output_config(&canon_dir, is_untrusted, &targets)
             .with_context(|| format!("Static Lake config validation failed for {}", canon_dir.display()))?;
         let _ = crate::module_builder::workspace_lake_inputs_digest(&cfg)?;
         if is_untrusted && seed_shards {
@@ -1708,7 +2256,7 @@ fn run_build(
         let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets) };
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
-            let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets)).transpose()?;
+            let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets, effective_audit, trusted_audit)).transpose()?;
             ensure_clean_pkg_build_dirs(&canon_dir, &cfg, is_untrusted);
             let build_report = crate::module_builder::build_project_modules_native_with_audit(
                 store, &canon_dir, &targets, &effective_trust_domain, pin_level, is_untrusted, json_output, None, effective_audit,
@@ -1742,14 +2290,19 @@ fn run_build(
                 "shards_seeded": seeded_shards, "elapsed_ms": dur_ms,
             }));
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                let mut obj = serde_json::json!({
                     "status": if cache_hit { "cache_hit" } else { "built" }, "audited": audited, "audit_mode": audit_mode,
                     "build_engine": "native_module_dag", "target_cone_scoped": true, "targets": targets,
                     "modules_total": build_report.modules_total, "modules_up_to_date_reused": build_report.modules_up_to_date_reused,
                     "modules_compiled": build_report.modules_compiled, "modules_cached": build_report.modules_cached,
                     "shards_seeded": seeded_shards, "config_digest": build_report.config_digest,
                     "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest, "elapsed_ms": dur_ms
-                }))?);
+                });
+                if build_report.rbe_remote_hits > 0 || build_report.rbe_local_fallbacks > 0 {
+                    obj["rbe_remote_hits"] = serde_json::json!(build_report.rbe_remote_hits);
+                    obj["rbe_local_fallbacks"] = serde_json::json!(build_report.rbe_local_fallbacks);
+                }
+                println!("{}", serde_json::to_string_pretty(&obj)?);
             } else {
                 println!("[turbo-lean] BUILT TARGET CONE {} ({} modules: {} reused, {} cached, {} compiled in {} ms)",
                     project_name, build_report.modules_total, build_report.modules_up_to_date_reused,
@@ -1757,12 +2310,17 @@ fn run_build(
             }
             return Ok(Some(build_report));
         }
+        if !targets.is_empty() {
+            let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &prep_t, is_untrusted)?;
+            validate_module_outputs(&cfg, &dag)?;
+            explicit_dag = Some(dag);
+        }
         resolved_exe_targets = exe_t;
         module_prep_targets = prep_t;
         workspace_cfg_opt = Some(cfg);
     }
     let cfg = workspace_cfg_opt.as_ref().context("missing Lake configuration for full build")?;
-    let mut coverage = BuildCoverage::plan(cfg, &module_prep_targets)?;
+    let mut coverage = BuildCoverage::plan(cfg, &module_prep_targets, effective_audit, trusted_audit)?;
     let (base_key, interface_hash, file_hashes) = compute_project_interface_key_fast_summary(store, &canon_dir, &toolchain, &targets, &effective_trust_domain)?;
     let scoped = coverage.scoped_key(&canon_dir, &base_key, &file_hashes)?;
     let unbound = scoped.is_none();
@@ -1804,8 +2362,49 @@ fn run_build(
         }
         Ok(())
     };
+    // H-B4': restore each executable's whole Lake link from CAS by its exact input digests, linking
+    // (and publishing) only the misses. Independent of `module_full`, so builds with cache-excluded
+    // modules still skip the link.
+    // Only fast-local builds (`local_unaudited`): an executable link is never published to, or
+    // restored into, an audited build before that build's cone is verified (review B03).
+    let exe_cache_enabled = !effective_audit && effective_trust_domain == "local_unaudited" && !is_untrusted && !preserve
+        && !has_external_dep_build && std::env::var_os("TURBO_LEAN_NO_EXE_CACHE").is_none();
+    let restore_or_link_executables = |store: &mut TurboStore, exe_targets: &[crate::module_builder::ResolvedExeLinkTarget]| -> Result<usize> {
+        if exe_targets.is_empty() || is_untrusted || (targets.is_empty() && worktree_auto_link_disabled(&canon_dir)) { return Ok(0); }
+        let (mut misses, mut restored) = (Vec::new(), 0usize);
+        for t in exe_targets {
+            let t_key = std::time::Instant::now();
+            let key = if exe_cache_enabled {
+                executable_link_cache_key(cfg, &toolchain, t).unwrap_or_else(|e| { eprintln!("[turbo-lean] executable cache key for `{}` unavailable: {e:#}", t.lake_spec); None })
+            } else { None };
+            if let Some(k) = &key {
+                let t_restore = std::time::Instant::now();
+                let restored_now = restore_cached_executable(store, &canon_dir, &project_name, cfg, k, &effective_trust_domain, t);
+                if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+                    eprintln!("[turbo-lean][profile] exe_link {}: key={}ms restore={}ms ({:?})", t.lake_spec, t_key.elapsed().saturating_sub(t_restore.elapsed()).as_millis(), t_restore.elapsed().as_millis(), restored_now.as_ref().map_err(|e| e.to_string()));
+                }
+                match restored_now {
+                    Ok(true) => { restored += 1; continue; }
+                    Ok(false) => {}
+                    Err(e) => eprintln!("[turbo-lean] executable cache restore of `{}` failed; relinking with Lake: {e:#}", t.lake_spec),
+                }
+            }
+            misses.push((t.clone(), key));
+        }
+        if misses.is_empty() { return Ok(restored); }
+        let link: Vec<_> = misses.iter().map(|(t, _)| t.clone()).collect();
+        link_resolved_executables(&link)?;
+        for (t, key) in misses.iter().filter_map(|(t, k)| Some((t, k.as_ref()?))) {
+            if let Err(e) = publish_linked_executable(store, &canon_dir, &project_name, cfg, &toolchain, key, t, &effective_trust_domain, pin_level, trusted_audit) {
+                eprintln!("[turbo-lean] executable `{}` linked but not cached: {e:#}", t.lake_spec);
+            }
+        }
+        Ok(restored)
+    };
     match outcome {
-        Some(SingleflightOutcome::CacheHit { outputs, coalesced }) => {
+        Some(SingleflightOutcome::CacheHit { mut outputs, coalesced }) => {
+            filter_verified_sources(&mut outputs, trusted_audit);
+            validate_cached_outputs(&canon_dir, Some(cfg), explicit_dag.as_ref(), targets.is_empty(), &outputs)?;
             anyhow::ensure!(coverage.matches(&canon_dir, &outputs), "full cache entry does not cover selected modules");
             let linked = store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
             if !preserve {
@@ -1834,7 +2433,7 @@ fn run_build(
                     store, &canon_dir, &module_prep_targets, &effective_trust_domain,
                     pin_level, false, json_output, Some(&file_hashes), effective_audit,
                 )?;
-                link_resolved_executables(&resolved_exe_targets)?;
+                restore_or_link_executables(store, &resolved_exe_targets)?;
             }
             let missing_exe = !auto_link_off && resolved_exe_targets.iter().any(|t| {
                 !t.binary_path.starts_with(&canon_dir) || !t.binary_path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
@@ -1871,9 +2470,7 @@ fn run_build(
             )?;
             let native_ms = t_native.elapsed().as_millis();
             let t_link = std::time::Instant::now();
-            if !resolved_exe_targets.is_empty() {
-                link_resolved_executables(&resolved_exe_targets)?;
-            }
+            let exes_restored = restore_or_link_executables(store, &resolved_exe_targets)?;
             let link_ms = t_link.elapsed().as_millis();
             let has_cone = coverage.prepared(&build_report);
             local_only |= !has_cone;
@@ -1920,11 +2517,8 @@ fn run_build(
                     break 'stage (Vec::new(), String::new(), 0usize);
                 }
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) = if targets.is_empty() {
-                    stage_lake_build_outputs(store, &canon_dir)?
-                } else {
-                    stage_lake_build_outputs_for_paths(store, &canon_dir, &build_report.staged_target_paths)?
-                };
+                let selected = (!targets.is_empty()).then_some(build_report.staged_target_paths.as_slice());
+                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir, Some(cfg), explicit_dag.as_ref(), selected, trusted_audit, None)?;
                 let required = &build_report.staged_target_paths[link_start..];
                 if !required.is_empty() {
                     let staged: std::collections::HashSet<_> = outputs.iter().map(|o| canon_dir.join(&o.rel_path)).collect();
@@ -1953,8 +2547,8 @@ fn run_build(
             let seeded_shards = coverage.seed(store, cfg, &toolchain, &effective_trust_domain, seed_shards, audited)?;
             let shards_ms = t_shards.elapsed().as_millis();
             if profile_phases {
-                eprintln!("[turbo-lean][profile] lake_build: native={}ms link_exe={}ms env={}ms stage_publish={}ms seed_shards={}ms (outputs={} shards={})",
-                    native_ms, link_ms, env_ms, stage_ms, shards_ms, outputs.len(), seeded_shards);
+                eprintln!("[turbo-lean][profile] lake_build: native={}ms link_exe={}ms env={}ms stage_publish={}ms seed_shards={}ms (outputs={} shards={} exes_restored={})",
+                    native_ms, link_ms, env_ms, stage_ms, shards_ms, outputs.len(), seeded_shards, exes_restored);
             }
             emit_build_telemetry(serde_json::json!({
                 "schema": "turbo-lean.telemetry.v1", "tool_name": "build", "command": "build", "decl_name": project_name,
@@ -1964,16 +2558,22 @@ fn run_build(
                 "shards_seeded": seeded_shards, "elapsed_ms": dur_ms,
             }));
             if json_output {
-                println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+                let mut obj = serde_json::json!({
                     "status": "built", "audited": audited, "audit_mode": audit_mode, "build_engine": "native_module_dag",
                     "action_key": action_key, "interface_hash": interface_hash, "module_full_published": !manifest_hash.is_empty(),
                     "manifest_hash": manifest_hash, "artifacts_stored": outputs.len(), "materialized_files": linked,
-                    "shards_seeded": seeded_shards, "modules_total": build_report.modules_total,
+                    "shards_seeded": seeded_shards, "executables_restored": exes_restored, "modules_total": build_report.modules_total,
                     "modules_up_to_date_reused": build_report.modules_up_to_date_reused,
                     "modules_compiled": build_report.modules_compiled, "modules_cached": build_report.modules_cached,
                     "config_digest": build_report.config_digest,
-                    "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest, "elapsed_ms": dur_ms
-                }))?);
+                    "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest,
+                    "elapsed_ms": dur_ms
+                });
+                if build_report.rbe_remote_hits > 0 || build_report.rbe_local_fallbacks > 0 {
+                    obj["rbe_remote_hits"] = serde_json::json!(build_report.rbe_remote_hits);
+                    obj["rbe_local_fallbacks"] = serde_json::json!(build_report.rbe_local_fallbacks);
+                }
+                println!("{}", serde_json::to_string_pretty(&obj)?);
             } else if manifest_hash.is_empty() {
                 println!("[turbo-lean] BUILT {} (full action not cached)", project_name);
             } else {
@@ -2062,7 +2662,7 @@ fn hydrate_missing_lake_traces_for_verified_modules(
     }
 
     let allowed_axioms = crate::splitter::allowed_axioms();
-    let kernel_policy_digest = crate::splitter::current_kernel_policy_digest();
+    let kernel_policy_digest = crate::splitter::current_policy_identity();
     let mut verified_manifests: std::collections::HashMap<PathBuf, serde_json::Value> =
         std::collections::HashMap::new();
     for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
@@ -2377,10 +2977,10 @@ pub fn run_hydrate_traces_command_with_cache_root(
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::shm_cache::cache_root);
     let has_pending_deferred =
-        crate::pack::list_pending_deferred_pack_files(&resolved_root.join("locks"))
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-    let store_opt = if resolved_root.join("state.db").is_file() || has_pending_deferred {
+        !crate::pack::list_pending_deferred_pack_files(&resolved_root.join("locks"))?.is_empty();
+    let store_opt = if crate::db::check_store_sqlite_files_nofollow(&resolved_root)?.is_some()
+        || has_pending_deferred
+    {
         TurboStore::open(Some(&resolved_root)).ok()
     } else {
         None
@@ -2521,7 +3121,7 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
                 assert_eq!(anchor_lean_path_entry_with_base(PathBuf::from(bad), Some(&base))?, base.join(bad));
             }
             let _sc = crate::module_builder::ScopedCallerEnvGuard::new(Some("missing/../rogue:app/App.lean/../rogue:sym_file/../rogue".into()), Some(base.clone()));
-            assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && BuildCoverage::plan(&cfg, &[]).is_ok());
+            assert!(try_trusted_lean_path_dirs(&cfg)?.is_empty() && matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
             drop(_sc);
         }
         std::env::set_var("LEAN_PATH", format!(" {} ", shadow.display()));
@@ -2536,7 +3136,7 @@ fn lean_path_whitespace_is_never_trimmed_across_planners_and_search_paths() -> R
         std::env::set_var("LEAN_PATH", &lit);
         assert_eq!(try_trusted_lean_path_dirs(&cfg)?, vec![lit.clone()]);
         assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Prebuilt(p) if p == lit.join("Std.olean")));
-        assert!(BuildCoverage::plan(&cfg, &[]).is_err());
+        assert!(BuildCoverage::plan(&cfg, &[], true, true).is_err());
         Ok(())
     })();
     match prev { Some(v) => std::env::set_var("LEAN_PATH", v), None => std::env::remove_var("LEAN_PATH") }
@@ -2566,12 +3166,17 @@ fn sourceless_root_lib_lean_oleans_fail_closed_for_toolchain_and_dep_pkgs() -> R
     fs::create_dir_all(&root_lib)?;
     let res = (|| -> Result<()> {
         let (cfg, ucfg) = (resolve_project_config(&root)?, resolve_project_config_with_trust(&root, true)?);
-        assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && matches!(resolve_import_site(&cfg, "Depd"), ImportSite::Module(_)) && BuildCoverage::plan(&cfg, &[]).is_ok());
+        assert!(matches!(resolve_import_site(&cfg, "Std"), ImportSite::Toolchain) && matches!(resolve_import_site(&cfg, "Depd"), ImportSite::Module(_)) && BuildCoverage::plan(&cfg, &[], true, true).is_ok());
+        // #769/#775: an imported host-reader wrapper keeps the whole build out of the CAS in both modes.
+        assert!(!BuildCoverage::plan(&cfg, &[], false, false)?.unsupported && !BuildCoverage::plan(&cfg, &[], true, true)?.unsupported);
+        fs::write(root.join("vendor/d/Depd.lean"), "def depVal : Nat := 7\ndef readKey (k : String) := IO.getEnv k\n")?;
+        assert!(BuildCoverage::plan(&cfg, &[], false, false)?.unsupported && BuildCoverage::plan(&cfg, &[], true, true)?.unsupported);
+        fs::write(root.join("vendor/d/Depd.lean"), "def depVal : Nat := 7\n")?;
         for (m, bytes) in [("Std", &b"rogue-std"[..]), ("Depd", &b"rogue-dep"[..])] {
             let rogue = root_lib.join(format!("{m}.olean"));
             fs::write(&rogue, bytes)?;
             assert!(matches!(resolve_import_site(&cfg, m), ImportSite::Unresolved) && !import_pin_current(&cfg, &DepImportMemo::default(), m, None));
-            assert!(BuildCoverage::plan(&cfg, &[]).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err());
+            assert!(BuildCoverage::plan(&cfg, &[], true, true).is_err() && build_module_dag_with_trust(&ucfg, &[], true).is_err() && verify_imported_package_module_source_hygiene(&cfg, m, &rogue, &[]).is_err());
             fs::remove_file(&rogue)?;
         }
         Ok(())

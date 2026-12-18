@@ -1,0 +1,518 @@
+{
+  "traces_us": {
+    "C16Gt": {
+      "actions": 306,
+      "joins": 0,
+      "retries": 0,
+      "drain": 0,
+      "markers": 11076,
+      "prepare_enqueue": 240797,
+      "median_prepare_us": 405.0,
+      "p95_prepare_us": 2266,
+      "under_200": 17,
+      "pickup_read": 440224,
+      "start_committed": 5209330,
+      "enqueue_pickup": 848014,
+      "blob_write_start_blob_write_end": 447262,
+      "stage_tx_wait_stage_tx_begin": 17235,
+      "stage_tx_begin_stage_tx_end": 1498784,
+      "coverage_start_coverage_dag": 968067,
+      "transactions": 288,
+      "group_total": 4807709,
+      "sizes": {
+        "1": 275,
+        "2": 10,
+        "5": 1,
+        "3": 2
+      },
+      "peak_bytes": 13037291,
+      "files": 1862,
+      "dirs": 2407,
+      "file_wave_to_tx_wait": 2747986,
+      "dir_wave_to_installed": 890238,
+      "dispatch": [
+        149,
+        81110728,
+        1227259,
+        4087454
+      ],
+      "cas_prepare": [
+        169,
+        68934008,
+        884432,
+        3169033
+      ]
+    },
+    "B16Gt": {
+      "actions": 188,
+      "joins": 0,
+      "retries": 0,
+      "drain": 0,
+      "markers": 6366,
+      "prepare_enqueue": 134779,
+      "median_prepare_us": 398.5,
+      "p95_prepare_us": 2831,
+      "under_200": 18,
+      "pickup_read": 2366137,
+      "start_committed": 16325402,
+      "enqueue_pickup": 11341103,
+      "blob_write_start_blob_write_end": 422141,
+      "stage_tx_wait_stage_tx_begin": 8534,
+      "stage_tx_begin_stage_tx_end": 3577790,
+      "coverage_start_coverage_dag": 298462,
+      "transactions": 112,
+      "group_total": 7478825,
+      "sizes": {
+        "1": 78,
+        "2": 21,
+        "10": 1,
+        "3": 5,
+        "8": 1,
+        "5": 2,
+        "7": 1,
+        "6": 3
+      },
+      "peak_bytes": 7240188,
+      "files": 1316,
+      "dirs": 1479,
+      "file_wave_to_tx_wait": 3401995,
+      "dir_wave_to_installed": 3023798,
+      "dispatch": [
+        42,
+        9422326,
+        2498613,
+        4959167
+      ],
+      "cas_prepare": [
+        54,
+        12168070,
+        3015829,
+        5906358
+      ]
+    },
+    "C16Ft": {
+      "actions": 306,
+      "joins": 0,
+      "retries": 0,
+      "drain": 0,
+      "markers": 11220,
+      "prepare_enqueue": 139520,
+      "median_prepare_us": 201.5,
+      "p95_prepare_us": 1270,
+      "under_200": 151,
+      "start_committed": 13281762,
+      "enqueue_pickup": 58033,
+      "blob_write_start_blob_write_end": 7999354,
+      "stage_tx_wait_stage_tx_begin": 13877,
+      "stage_tx_begin_stage_tx_end": 4772221,
+      "coverage_start_coverage_dag": 1064594,
+      "transactions": 306,
+      "dispatch": [
+        154,
+        82304077,
+        4534319,
+        0
+      ],
+      "cas_prepare": [
+        179,
+        67526397,
+        4109949,
+        0
+      ]
+    },
+    "B16Ft": {
+      "actions": 188,
+      "joins": 0,
+      "retries": 0,
+      "drain": 0,
+      "markers": 6974,
+      "prepare_enqueue": 76106,
+      "median_prepare_us": 153.5,
+      "p95_prepare_us": 1682,
+      "under_200": 117,
+      "start_committed": 6579437,
+      "enqueue_pickup": 40045,
+      "blob_write_start_blob_write_end": 3745988,
+      "stage_tx_wait_stage_tx_begin": 8519,
+      "stage_tx_begin_stage_tx_end": 2552150,
+      "coverage_start_coverage_dag": 299325,
+      "transactions": 188,
+      "dispatch": [
+        26,
+        9151119,
+        2077834,
+        0
+      ],
+      "cas_prepare": [
+        40,
+        9570844,
+        2022582,
+        0
+      ]
+    },
+    "C4Gt": {
+      "actions": 306,
+      "joins": 0,
+      "retries": 0,
+      "drain": 0,
+      "markers": 11196,
+      "prepare_enqueue": 395057,
+      "median_prepare_us": 400.5,
+      "p95_prepare_us": 6280,
+      "under_200": 33,
+      "pickup_read": 230299,
+      "start_committed": 3731756,
+      "enqueue_pickup": 440503,
+      "blob_write_start_blob_write_end": 548385,
+      "stage_tx_wait_stage_tx_begin": 15424,
+      "stage_tx_begin_stage_tx_end": 881078,
+      "coverage_start_coverage_dag": 1143948,
+      "transactions": 303,
+      "group_total": 3698494,
+      "sizes": {
+        "1": 300,
+        "2": 3
+      },
+      "peak_bytes": 13037291,
+      "files": 1862,
+      "dirs": 2437,
+      "file_wave_to_tx_wait": 2151800,
+      "dir_wave_to_installed": 420217,
+      "dispatch": [
+        257,
+        115627650,
+        712460,
+        2957051
+      ],
+      "cas_prepare": [
+        225,
+        112675136,
+        690676,
+        2868027
+      ]
+    },
+    "B4Gt": {
+      "actions": 188,
+      "joins": 0,
+      "retries": 0,
+      "drain": 0,
+      "markers": 6942,
+      "prepare_enqueue": 107682,
+      "median_prepare_us": 271.5,
+      "p95_prepare_us": 2299,
+      "under_200": 51,
+      "pickup_read": 95313,
+      "start_committed": 1511013,
+      "enqueue_pickup": 257122,
+      "blob_write_start_blob_write_end": 175071,
+      "stage_tx_wait_stage_tx_begin": 6526,
+      "stage_tx_begin_stage_tx_end": 415114,
+      "coverage_start_coverage_dag": 273872,
+      "transactions": 184,
+      "group_total": 1456912,
+      "sizes": {
+        "1": 180,
+        "2": 4
+      },
+      "peak_bytes": 6604625,
+      "files": 1316,
+      "dirs": 1660,
+      "file_wave_to_tx_wait": 810645,
+      "dir_wave_to_installed": 163933,
+      "dispatch": [
+        74,
+        20531755,
+        177293,
+        653756
+      ],
+      "cas_prepare": [
+        74,
+        20549452,
+        178155,
+        653537
+      ]
+    }
+  },
+  "pairs_seconds": {
+    "B16 F-L": {
+      "wall": [
+        10.64756,
+        2.00088,
+        3.45287
+      ],
+      "wall_pct": 27.39,
+      "cpu": [
+        2.675023,
+        9.764516,
+        38.352462
+      ],
+      "cpu_pct": 13.53
+    },
+    "B16 G-F": {
+      "wall": [
+        -11.080937,
+        -1.152163,
+        -1.626239
+      ],
+      "wall_pct": -19.33,
+      "cpu": [
+        -15.416423,
+        -5.930154,
+        -20.819445
+      ],
+      "cpu_pct": -14.35
+    },
+    "B16 GA-A": {
+      "wall": [
+        4.967605,
+        0.422296,
+        0.337035
+      ],
+      "wall_pct": 13.01,
+      "cpu": [
+        46.018736,
+        -6.484224,
+        8.519138
+      ],
+      "cpu_pct": 20.67
+    },
+    "B16 GH-A": {
+      "wall": [
+        1.902522,
+        0.892674,
+        1.808762
+      ],
+      "wall_pct": 11.58,
+      "cpu": [
+        28.062072,
+        8.744887,
+        23.65484
+      ],
+      "cpu_pct": 18.52
+    },
+    "B16 GH-GA": {
+      "wall": [
+        -3.065083,
+        0.470378,
+        1.471727
+      ],
+      "wall_pct": -1.26,
+      "cpu": [
+        -17.956664,
+        15.229111,
+        15.135702
+      ],
+      "cpu_pct": -1.78
+    },
+    "C16 F-L": {
+      "wall": [
+        0.627528,
+        16.696481,
+        -29.244022
+      ],
+      "wall_pct": -2.97,
+      "cpu": [
+        7.121791,
+        114.588544,
+        -234.691295
+      ],
+      "cpu_pct": -5.53
+    },
+    "C16 G-F": {
+      "wall": [
+        21.660563,
+        -14.018606,
+        15.180013
+      ],
+      "wall_pct": 13.53,
+      "cpu": [
+        158.227099,
+        -112.849737,
+        130.259165
+      ],
+      "cpu_pct": 18.24
+    },
+    "C16 GA-A": {
+      "wall": [
+        31.301388,
+        16.978828,
+        -5.018707
+      ],
+      "wall_pct": 8.79,
+      "cpu": [
+        240.006673,
+        121.280669,
+        -115.59149
+      ],
+      "cpu_pct": 4.47
+    },
+    "C16 GH-A": {
+      "wall": [
+        1.121059,
+        20.288899,
+        -24.36181
+      ],
+      "wall_pct": 1.27,
+      "cpu": [
+        -0.008408,
+        163.721054,
+        -217.397834
+      ],
+      "cpu_pct": -0.0
+    },
+    "C16 GH-GA": {
+      "wall": [
+        -30.180329,
+        3.310071,
+        -19.343103
+      ],
+      "wall_pct": -6.91,
+      "cpu": [
+        -240.015081,
+        42.440385,
+        -101.806344
+      ],
+      "cpu_pct": -4.28
+    },
+    "B4 F-L": {
+      "wall": [
+        -0.594871,
+        9.170833,
+        0.508177
+      ],
+      "wall_pct": 11.91,
+      "cpu": [
+        -5.852341,
+        12.135541,
+        2.441872
+      ],
+      "cpu_pct": 9.0
+    },
+    "B4 G-F": {
+      "wall": [
+        -0.1205,
+        -9.602095,
+        -1.18167
+      ],
+      "wall_pct": -12.01,
+      "cpu": [
+        1.96079,
+        -14.63537,
+        -4.032693
+      ],
+      "cpu_pct": -10.36
+    },
+    "B4 GA-A": {
+      "wall": [
+        0.360698,
+        0.981936,
+        -7.636344
+      ],
+      "wall_pct": -10.37,
+      "cpu": [
+        -0.329495,
+        3.929485,
+        -29.775515
+      ],
+      "cpu_pct": -10.17
+    },
+    "B4 GH-A": {
+      "wall": [
+        0.740354,
+        4.054689,
+        -8.811072
+      ],
+      "wall_pct": -12.92,
+      "cpu": [
+        2.418445,
+        17.666488,
+        -35.958692
+      ],
+      "cpu_pct": -13.7
+    },
+    "B4 GH-GA": {
+      "wall": [
+        0.379656,
+        3.072753,
+        -1.174728
+      ],
+      "wall_pct": -2.85,
+      "cpu": [
+        2.74794,
+        13.737003,
+        -6.183177
+      ],
+      "cpu_pct": -3.93
+    },
+    "C4 F-L": {
+      "wall": [
+        -28.42804,
+        -11.005386,
+        18.542522
+      ],
+      "wall_pct": -7.41,
+      "cpu": [
+        -85.006352,
+        -9.770087,
+        99.245305
+      ],
+      "cpu_pct": -1.79
+    },
+    "C4 G-F": {
+      "wall": [
+        -13.408507,
+        -6.776733,
+        -19.018947
+      ],
+      "wall_pct": -11.4,
+      "cpu": [
+        -49.495243,
+        -25.25011,
+        -72.715095
+      ],
+      "cpu_pct": -11.41
+    },
+    "C4 GA-A": {
+      "wall": [
+        5.404788,
+        -6.026577,
+        -4.148061
+      ],
+      "wall_pct": -3.19,
+      "cpu": [
+        35.240341,
+        -30.900581,
+        -21.305748
+      ],
+      "cpu_pct": -4.24
+    },
+    "C4 GH-A": {
+      "wall": [
+        17.492288,
+        -4.909304,
+        -17.460598
+      ],
+      "wall_pct": -2.66,
+      "cpu": [
+        84.190139,
+        -18.450638,
+        -66.172868
+      ],
+      "cpu_pct": -2.53
+    },
+    "C4 GH-GA": {
+      "wall": [
+        12.0875,
+        1.117273,
+        -13.312537
+      ],
+      "wall_pct": 0.55,
+      "cpu": [
+        48.949798,
+        12.449943,
+        -44.86712
+      ],
+      "cpu_pct": 1.78
+    }
+  }
+}

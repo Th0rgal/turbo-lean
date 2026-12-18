@@ -13,6 +13,7 @@
 //! - [`splitter`]: Stateful AST Command Splitter, Scope Tracker, and Axiom Hygiene Scanner
 //! - [`zygote`]: Persistent Lean 4 Zygote daemon and Prefix-Tree `fork()` Copy-on-Write cache
 
+mod authority_pack;
 pub mod c_abi;
 pub mod cache_sync;
 mod check;
@@ -29,6 +30,7 @@ mod onboarding;
 mod pack;
 pub mod phase_timing;
 mod pr_verify;
+pub mod rbe;
 pub mod receipt;
 pub mod remote_prebuild;
 pub mod server;
@@ -42,6 +44,7 @@ pub mod zygote;
 pub use fast_check::*;
 pub use lake_build::*;
 pub use pr_verify::*;
+pub use rbe::*;
 
 /// Deterministic BLAKE3 digest of all Rust sources, Lean specs/workers, and compiled C-ABI inputs
 /// baked at build time by `crates/turbo-lean/build.rs`.
@@ -54,6 +57,7 @@ pub fn build_epoch_short() -> &'static str {
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+#[cfg_attr(not(test), allow(unused_imports))]
 use db::TurboStore;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -145,6 +149,11 @@ enum Commands {
         /// severity, file, line, column, message
         #[arg(long)]
         diagnostics_out: Option<PathBuf>,
+        /// Stateless remote elaboration pool endpoint (`http://...`, `https://...`, or
+        /// `vsock://<cid>:<port>`; falls back to `TURBO_LEAN_RBE_URL`, with instant local fallback
+        /// on `503`/timeout/error)
+        #[arg(long, env = "TURBO_LEAN_RBE_URL")]
+        remote: Option<String>,
     },
     /// Hydrate `.turbo_verified_sources.json` content-addressed manifests from existing `.olean` + Lake `.trace` artifacts (mtime-immune after git checkout/rebase)
     HydrateTraces {
@@ -195,6 +204,10 @@ enum Commands {
         /// Exclude project-relative file/directory globs (e.g. `experiments/**`; repeatable)
         #[arg(long = "exclude")]
         exclude: Vec<String>,
+        /// Fail at once if the file's statements (interface) differ from `HEAD`, before any Lean
+        /// run, instead of re-checking every dependent with Lake (for proof-only edits)
+        #[arg(long, default_value_t = false)]
+        disallow_statement_changes: bool,
     },
     /// Read-only public-signature & dependent blast-radius analyzer (`turbo-lean impact <file>` or `turbo-lean impact --changed-from <git-rev>`)
     Impact {
@@ -209,6 +222,10 @@ enum Commands {
         /// Compute the exact union of affected modules across all `.lean` and Lake input files changed since `<git-rev>`
         #[arg(long)]
         changed_from: Option<String>,
+        /// Refine dependent impact using the declaration-level constant-cone index (`DeclConeIndex`,
+        /// respecting `Prop` proof irrelevance vs `def` body propagation)
+        #[arg(long, default_value_t = false)]
+        decl_cone: bool,
     },
     /// Run local multi-core CPU fast counterexample search with Lean-kernel witness certification
     FastCheck {
@@ -635,6 +652,10 @@ enum Commands {
     Cache {
         #[command(subcommand)]
         command: cache_sync::CacheCommands,
+    },    /// Portable Ed25519-signed kernel-replay authority bundles (`authority export` / `authority import`)
+    Authority {
+        #[command(subcommand)]
+        command: authority_pack::AuthorityCommands,
     },
 }
 
@@ -645,6 +666,13 @@ enum DaemonCommands {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(zygote::LANDLOCK_EXEC)) {
+            return zygote::landlock_exec(args);
+        }
+    }
     let process_t0 = std::time::Instant::now();
     let cli = Cli::parse();
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
@@ -1163,6 +1191,8 @@ fn run(cli: Cli) -> Result<()> {
         | Commands::SeedShards { project_dir, .. }
         | Commands::SeedOleans { project_dir, .. }
         | Commands::HydrateTraces { project_dir } => (Some(project_dir.clone()), None),
+        // Root modules' environment digests bind the kernel policy, read like `build`.
+        Commands::Authority { command } => (Some(command.project_dir().to_path_buf()), None),
         Commands::Impact {
             file,
             project_dir,
@@ -1570,6 +1600,7 @@ fn run(cli: Cli) -> Result<()> {
         project_dir,
         rev,
         changed_from,
+        decl_cone,
     } = cli.command
     {
         if rev.is_some() && changed_from.is_some() {
@@ -1590,10 +1621,19 @@ fn run(cli: Cli) -> Result<()> {
             (None, None) => {
                 anyhow::bail!("Either `<file>` or `--changed-from <git-rev>` must be provided")
             }
-            (None, Some(base_rev)) => {
-                lake_build::run_impact_changed_from_command(cli.json, base_rev, project_dir)
-            }
-            (Some(path), None) => lake_build::run_impact_command(cli.json, path, project_dir, rev),
+            (None, Some(base_rev)) => lake_build::run_impact_changed_from_command_with_options(
+                cli.json,
+                base_rev,
+                project_dir,
+                decl_cone,
+            ),
+            (Some(path), None) => lake_build::run_impact_command_with_options(
+                cli.json,
+                path,
+                project_dir,
+                rev,
+                decl_cone,
+            ),
         };
     }
     if let Commands::Mcp { ref project_dir } = cli.command {
@@ -1727,9 +1767,11 @@ fn run(cli: Cli) -> Result<()> {
             Some(&resolved_cache_root),
         );
     }
-    let db_warm_on_open = fs::metadata(resolved_cache_root.join("state.db"))
-        .map(|m| m.len() >= 4096)
-        .unwrap_or(false);
+    let db_warm_on_open = db::open_store_regular_nofollow(
+        &resolved_cache_root,
+        &resolved_cache_root.join("state.db"),
+    )
+    .is_ok_and(|(_, m)| m.len() >= 4096);
 
     if let Commands::AgentStep {
         ref file,
@@ -2105,7 +2147,7 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
 
-    let mut store = TurboStore::open(cli.cache_dir.as_deref())?;
+    let mut store = zygote::open_store_with_retry(cli.cache_dir.as_deref())?;
     // Dependency cones installed in this store are consulted unless explicitly disabled.
     if shm_cache::parse_relaxed_bool(&std::env::var("TURBO_LEAN_NO_DEP_CONES").unwrap_or_default())
         != Some(true)
@@ -2134,6 +2176,9 @@ fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::Cache { command } => cache_sync::run_cache_command(&mut store, cli.json, command),
+        Commands::Authority { command } => {
+            authority_pack::run_authority_command(&mut store, cli.json, &command)
+        }
 
         Commands::Build {
             targets,
@@ -2143,18 +2188,24 @@ fn run(cli: Cli) -> Result<()> {
             seed_shards,
             audit,
             diagnostics_out,
+            remote,
             ..
-        } => lake_build::run_build_command_with_diagnostics_and_audit(
-            &mut store,
-            cli.json,
-            targets,
-            project_dir,
-            trust_domain,
-            pin_level,
-            seed_shards,
-            diagnostics_out.as_deref(),
-            audit,
-        ),
+        } => {
+            if let Some(rem_url) = remote.as_ref().filter(|s| !s.trim().is_empty()) {
+                std::env::set_var(rbe::RBE_URL_ENV, rem_url.trim());
+            }
+            lake_build::run_build_command_with_diagnostics_and_audit(
+                &mut store,
+                cli.json,
+                targets,
+                project_dir,
+                trust_domain,
+                pin_level,
+                seed_shards,
+                diagnostics_out.as_deref(),
+                audit,
+            )
+        }
 
         Commands::HydrateTraces { project_dir } => {
             lake_build::run_hydrate_traces_command(cli.json, project_dir)
@@ -2173,6 +2224,7 @@ fn run(cli: Cli) -> Result<()> {
             allow_sorry,
             mode,
             untrusted,
+            disallow_statement_changes,
             ..
         } => {
             let env_trust_untrusted = std::env::var("TURBO_LEAN_TRUST_DOMAIN")
@@ -2209,6 +2261,9 @@ fn run(cli: Cli) -> Result<()> {
                 let sel = kernel::KernelEngineSelection::parse_selection(k)?;
                 std::env::set_var(kernel::KERNEL_ENGINE_ENV, sel.as_str());
                 std::env::remove_var(kernel::KERNEL_ENGINE_FROM_CONFIG_ENV);
+            }
+            if disallow_statement_changes {
+                std::env::set_var(lake_build::DISALLOW_STATEMENT_CHANGES_ENV, "1");
             }
             // Build the proof worker (and the `--allow-macro-cmd` plugins) before `--timeout`
             // or any request budget starts: the check's clock runs from process start, so it
@@ -2260,15 +2315,13 @@ fn run(cli: Cli) -> Result<()> {
                             break;
                         }
                         let elapsed_s = t_start.elapsed().as_secs();
-                        match decl_disp {
-                            Some(ref d) => eprintln!(
-                                "[turbo-lean] still checking `{}` in {} ({}s elapsed)...",
-                                d, file_disp, elapsed_s
-                            ),
-                            None => eprintln!(
-                                "[turbo-lean] still checking {} ({}s elapsed)...",
-                                file_disp, elapsed_s
-                            ),
+                        let what = match decl_disp {
+                            Some(ref d) => format!("`{d}` in {file_disp}"),
+                            None => file_disp.clone(),
+                        };
+                        match phase_timing::check_activity() {
+                            "" => eprintln!("[turbo-lean] still checking {what} ({elapsed_s}s elapsed)..."),
+                            phase => eprintln!("[turbo-lean] {phase} for {what} ({elapsed_s}s elapsed)..."),
                         }
                     }
                 });

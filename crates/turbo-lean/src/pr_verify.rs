@@ -9,7 +9,7 @@ use crate::lake_build::{
     load_and_split_files_with_hashes_cached, load_project_stat_summary_cached, resolve_lake_env,
     resolve_lean_bin, resolve_or_share_lake_env, resolve_remote_lean_path,
     resolve_replayed_prebuilt_module_import, resolve_replayed_proof_only_module_import,
-    seed_project_theorem_shards, seed_project_theorem_shards_from_splits, stage_lake_build_outputs,
+    seed_project_theorem_shards, seed_project_theorem_shards_from_splits,
     FileSplitsWithCacheHits, SourceFileSplit,
 };
 use crate::pack;
@@ -346,7 +346,7 @@ fn git_head_tree_cache_paths(
     if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
         h.update(b":wscfg:");
         h.update(cfg.canonical_config_digest.as_bytes());
-    } else if let Ok(pkg) = crate::module_builder::resolve_package_config(canon_dir, false) {
+    } else if let Ok(pkg) = crate::module_builder::resolve_package_config(canon_dir, true) {
         if !pkg.config_digest.is_empty() {
             h.update(b":cfg:");
             h.update(pkg.config_digest.as_bytes());
@@ -833,7 +833,7 @@ fn load_cached_head_entry(
     let repo_root = resolve_git_toplevel(canon_dir).ok()?;
     let sha = resolve_git_head_sha(&repo_root, "HEAD")?;
     let (cache_file, _) = git_head_tree_cache_paths(store, &repo_root, canon_dir, &sha, toolchain)?;
-    let bytes = fs::read(&cache_file).ok()?;
+    let bytes = crate::shm_cache::read_staging_nofollow(&cache_file)?;
     let mut cached_map =
         serde_json::from_slice::<std::collections::HashMap<String, CachedHeadFileEntry>>(&bytes)
             .ok()?;
@@ -981,8 +981,8 @@ pub(crate) fn warm_git_head_tree_cache(
     else {
         return;
     };
-    if cache_file.exists() {
-        if let Ok(stat_bytes) = fs::read(&stats_file) {
+    if crate::shm_cache::staging_exists_nofollow(&cache_file) {
+        if let Some(stat_bytes) = crate::shm_cache::read_staging_nofollow(&stats_file) {
             if let Ok(stat_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, (i64, i64, i64)>,
             >(&stat_bytes)
@@ -1002,7 +1002,7 @@ pub(crate) fn warm_git_head_tree_cache(
                 }
             }
         }
-        if let Ok(bytes) = fs::read(&cache_file) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
             >(&bytes)
@@ -2063,6 +2063,7 @@ fn parse_staged_base_package_config(
 fn pkg_matches_manifest_name(pkg: &crate::module_builder::PackageConfig, mp_name: &str) -> bool {
     let clean_mp = crate::module_builder::clean_lake_ident(mp_name);
     pkg.name == mp_name
+        || pkg.base_name == mp_name
         || (!clean_mp.is_empty()
             && (pkg.base_name == clean_mp
                 || crate::module_builder::clean_lake_ident(&pkg.name) == clean_mp))
@@ -2073,8 +2074,11 @@ fn find_cur_dep_for_manifest_name<'a>(
     mp_name: &str,
 ) -> Option<&'a crate::module_builder::PackageConfig> {
     let clean_mp = crate::module_builder::clean_lake_ident(mp_name);
-    if !clean_mp.is_empty() {
-        if let Some(exact) = cur_dep_pkgs.iter().find(|d| d.base_name == clean_mp) {
+    if !mp_name.is_empty() {
+        if let Some(exact) = cur_dep_pkgs
+            .iter()
+            .find(|d| d.base_name == mp_name || (!clean_mp.is_empty() && d.base_name == clean_mp))
+        {
             return Some(exact);
         }
     }
@@ -3473,12 +3477,12 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
         let stats_file_opt = head_tree_cache_paths_opt.as_ref().map(|(_, sf)| sf.clone());
         let prechecked_stats = stats_file_opt
             .as_ref()
-            .and_then(|sf| fs::read(sf).ok())
+            .and_then(|sf| crate::shm_cache::read_staging_nofollow(sf))
             .and_then(|sb| {
                 serde_json::from_slice::<std::collections::HashMap<String, (i64, i64, i64)>>(&sb)
                     .ok()
             });
-        if let Ok(bytes) = fs::read(cache_file) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(cache_file) {
             if let Ok(mut head_tree_map) = serde_json::from_slice::<
                 std::collections::HashMap<String, CachedHeadFileEntry>,
             >(&bytes)
@@ -4478,7 +4482,7 @@ fn resolve_untrusted_pr_project_config(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "pr-project".to_string());
-    let root_pkg = crate::module_builder::PackageConfig {
+    let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
         base_name: pkg_name.clone(),
         name: pkg_name,
         pkg_root: canon_dir.to_path_buf(),
@@ -4503,6 +4507,8 @@ fn resolve_untrusted_pr_project_config(
         inputs: Vec::new(),
         config_digest: String::new(),
         pre_recipe_config_digest: String::new(),
+        output_ownership_known: false,
+        output_dirs_known: false,
         unsupported: None,
         native_unsupported: None,
         link_unsupported: None,
@@ -4828,6 +4834,10 @@ pub fn run_ci_verify_command(
     } else {
         "trusted".to_string()
     };
+    // ci-verify always kernel-audits; only the `trusted` domain may publish or restore the
+    // `.turbo_verified_sources.json` manifest (never `local_unaudited` or a custom domain).
+    crate::module_builder::validate_audit_domain(&trust_domain, true)?;
+    let trusted_manifest = trust_domain == "trusted";
     let toolchain = detect_toolchain(&canon_dir);
     let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_trust(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
@@ -4843,10 +4853,11 @@ pub fn run_ci_verify_command(
     }
     // Validate every package before any action lookup. The canonical digest binds
     // effective options and lakefile contents, including dependency configuration.
-    let cfg = crate::module_builder::resolve_project_config_with_trust(&canon_dir, is_untrusted)
+    let cfg = crate::module_builder::resolve_output_config(&canon_dir, is_untrusted, &[])
         .context("CI static Lake config validation failed")?;
     let ci_dag = crate::module_builder::build_module_dag_with_trust(&cfg, &[], is_untrusted)
         .context("CI static module DAG validation failed")?;
+    crate::lake_build::validate_module_outputs(&cfg, &ci_dag)?;
     let dag_root_rel_paths: BTreeSet<String> = ci_dag
         .nodes
         .values()
@@ -4889,6 +4900,15 @@ pub fn run_ci_verify_command(
         hasher.update(bytes);
         standard_hasher.update(bytes);
     };
+    let native_sources = if is_untrusted {
+        None
+    } else {
+        crate::module_builder::native_ci_plan(&cfg, &ci_dag)?
+    };
+    if let Some(plan) = &native_sources {
+        update_both(b":native-ci-sources-setups-v2:");
+        update_both(plan.digest.as_bytes());
+    }
     if crate::module_builder::global_emit_c_enabled() {
         update_both(b":emit_c:1\n");
     }
@@ -4919,6 +4939,7 @@ pub fn run_ci_verify_command(
             }
         }
     }
+    update_both(format!(":host_effects_audits:{}\n", crate::splitter::audited_pinned_modules_policy()).as_bytes());
     let active_excludes = crate::splitter::active_exclude_patterns();
     if !active_excludes.is_empty() {
         let s = format!(":exclude:{}\n", active_excludes.join(","));
@@ -5157,7 +5178,12 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(outputs) = cached_outputs {
+    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(mut outputs) = cached_outputs {
+        crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
+        crate::lake_build::validate_cached_outputs(&canon_dir, Some(&cfg), Some(&ci_dag), true, &outputs)?;
+        if let Some(plan) = &native_sources {
+            plan.check_setups(&outputs)?;
+        }
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
@@ -5181,6 +5207,8 @@ pub fn run_ci_verify_command(
         ("cache_hit(coalesced=false)".to_string(), resolved_env, None)
     } else {
         let oleans_up_to_date = !is_untrusted
+            // Receipt-file freshness cannot validate a changed native graph.
+            && native_sources.is_none()
             && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
             && are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes);
         let mut singleflight_hit_status: Option<String> = None;
@@ -5193,7 +5221,12 @@ pub fn run_ci_verify_command(
                 "module_full",
                 &trust_domain,
             )? {
-                SingleflightOutcome::CacheHit { outputs, coalesced } => {
+                SingleflightOutcome::CacheHit { mut outputs, coalesced } => {
+                    crate::lake_build::filter_verified_sources(&mut outputs, trusted_manifest);
+                    crate::lake_build::validate_cached_outputs(&canon_dir, Some(&cfg), Some(&ci_dag), true, &outputs)?;
+                    if let Some(plan) = &native_sources {
+                        plan.check_setups(&outputs)?;
+                    }
                     store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
                     if is_untrusted {
                         audit_untrusted_materialized(store)?;
@@ -5227,6 +5260,11 @@ pub fn run_ci_verify_command(
         if let Some(hit_status) = singleflight_hit_status {
             (hit_status, None, None)
         } else {
+            // Detect an already busy store before module hits install files.
+            // Release before taking any module lease. Publication locks again.
+            if native_sources.is_some() && !has_external_dep_build {
+                drop(store.native_ingest_guard()?);
+            }
             if !oleans_up_to_date {
                 let build_rep = crate::module_builder::build_project_modules_native(
                     store,
@@ -5278,7 +5316,21 @@ pub fn run_ci_verify_command(
             let dur_ms = t0.elapsed().as_millis() as i64;
             if !crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir) {
                 let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-                let (outputs, reg_blobs) = stage_lake_build_outputs(store, &canon_dir)?;
+                let mut prepared = crate::db::PreparedNativeBatch::default();
+                let (outputs, mut reg_blobs) = crate::lake_build::stage_lake_build_outputs(
+                    store, &canon_dir, Some(&cfg), None, None, trusted_manifest,
+                    native_sources.as_ref().map(|_| &mut prepared),
+                )?;
+                if let Some(plan) = &native_sources {
+                    plan.check_setups(&outputs)?;
+                }
+                let ingest = native_sources
+                    .as_ref()
+                    .map(|_| store.native_ingest_guard())
+                    .transpose()?;
+                if let Some(guard) = &ingest {
+                    prepared.publish(store, guard, &mut reg_blobs)?;
+                }
                 store.publish_ingested_worktree_action(
                     lease_opt.as_ref(),
                     &action_key,
@@ -5299,6 +5351,7 @@ pub fn run_ci_verify_command(
                         None,
                     )),
                 )?;
+                drop(ingest);
                 drop(_pub_guard);
             }
             ("built_and_verified".to_string(), resolved_env, ci_transitive_csimp_posture)
@@ -5375,7 +5428,7 @@ pub fn run_ci_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
-    let ci_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+    let ci_kernel_policy_digest = crate::splitter::current_policy_identity_with_posture(
         ver_receipt.transitive_csimp_posture_digest.as_deref(),
     );
 
@@ -6396,6 +6449,10 @@ fn statement_toolchain_command(
         .context("Missing stock toolchain prefix")?
         .join("lib");
     if !is_untrusted {
+        // Lake loads every package: refuse a workspace that left a refused lakefile out.
+        if let (true, Ok(cfg)) = (tool == "lake", crate::module_builder::resolve_project_config(project)) {
+            crate::module_builder::ensure_lake_may_load_workspace(&cfg)?;
+        }
         let mut command = Command::new(executable);
         command
             .current_dir(project)
@@ -6842,7 +6899,10 @@ fn seed_base_statement_dependencies(
             "Base dependency {} requires a pinned Git commit", mp.name
         );
         anyhow::ensure!(
-            *target == base_project.join(&packages_dir).join(&mp.name),
+            *target
+                == base_project.join(&packages_dir).join(
+                    crate::module_builder::module_name_to_rel_slash(&mp.name).replace('/', ".")
+                ),
             "Unsupported base Git dependency subDir for {}", mp.name
         );
         anyhow::ensure!(!target.exists(), "Pre-existing base Git dependency {}", mp.name);
@@ -8549,7 +8609,7 @@ fn seed_trusted_statement_from_cone(
 }
 
 // Share source-root resolution between stock compilation and digest reporting.
-fn statement_source_modules_with_trust(
+pub(crate) fn statement_source_modules_with_trust(
     project: &Path,
     pkg: &crate::module_builder::PackageConfig,
     scope: Option<&Path>,
@@ -8600,11 +8660,7 @@ fn statement_source_modules_with_trust(
             .iter()
             .find(|root| source.starts_with(root))
             .with_context(|| format!("No source root for {}", source.display()))?;
-        let name = source
-            .strip_prefix(root)?
-            .with_extension("")
-            .to_string_lossy()
-            .replace('/', ".");
+        let name = crate::module_builder::rel_slash_to_module_name(&source.strip_prefix(root)?.with_extension("").to_string_lossy());
         if assurance_mods.contains(&name) {
             continue;
         }
@@ -8637,7 +8693,7 @@ fn stock_statement_build(project: &Path) -> Result<()> {
 ///
 /// `with_defaults == false` (#711, the trusted native-build fallback) skips step 1: never the
 /// package's default libraries/executables (every `.c.o` and binary).
-fn compute_stock_statement_lake_targets(
+pub(crate) fn compute_stock_statement_lake_targets(
     project: &Path,
     pkg: &crate::module_builder::PackageConfig,
     modules: BTreeMap<String, (PathBuf, PathBuf)>,
@@ -8661,7 +8717,7 @@ fn compute_stock_statement_lake_targets(
             if crate::module_builder::default_target_entry_excluded_by_cli(pkg, dt) {
                 continue;
             }
-            let dt_clean = crate::module_builder::clean_lake_ident(dt);
+            let dt_clean = dt.as_str();
             if let Some(lib) = pkg.libs.iter().find(|l| l.name == dt_clean) {
                 if !assurance_libs.contains(&lib.name) {
                     push_unique(&mut input_targets, lib.name.clone());
@@ -8986,7 +9042,7 @@ fn standalone_statement_olean_action_key(
         dep_digests.insert(m, art_dig);
         worklist.extend(imps.into_iter().map(|i| i.module));
     }
-    let policy_digest = splitter::current_kernel_policy_digest();
+    let policy_digest = splitter::current_policy_identity();
     let mut h = blake3::Hasher::new();
     h.update(b"turbo-lean:standalone-stmt-olean:v7\0");
     h.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
@@ -10309,6 +10365,7 @@ fn certify_head_statement_modules_and_replay(
                         } else if !snap_batch.is_replayed_in_store_with_binds_policy(
                             store,
                             cfg,
+                            m,
                             &snap_olean,
                             binds_policy,
                         ) {
@@ -10515,7 +10572,7 @@ fn certify_head_statement_modules_and_replay(
     }
 }
 
-fn ensure_statement_lake_project(project: &Path) -> Result<()> {
+pub(crate) fn ensure_statement_lake_project(project: &Path) -> Result<()> {
     if crate::lake_build::has_lake_config(project) {
         return Ok(());
     }
@@ -10523,13 +10580,13 @@ fn ensure_statement_lake_project(project: &Path) -> Result<()> {
         .iter()
         .map(|file| {
             file.strip_prefix(project)
-                .map(|rel| rel.with_extension("").to_string_lossy().replace('/', "."))
+                .map(|rel| crate::module_builder::rel_slash_to_module_name(&rel.with_extension("").to_string_lossy()))
         })
         .collect::<std::result::Result<_, _>>()?;
     let mut config = "name = \"turbo-statement-snapshot\"\n".to_string();
     if !roots.is_empty() {
         let modules = serde_json::to_string(&roots)?;
-        config.push_str(&format!("defaultTargets = [\"TurboStatementSnapshot\"]\n[[lean_lib]]\nname = \"TurboStatementSnapshot\"\nroots = {modules}\nglobs = {modules}\n"));
+        config.push_str(&format!("defaultTargets = [\"TurboStatementSnapshot\"]\n[[lean_lib]]\nname = \"TurboStatementSnapshot\"\nroots = {modules}\n"));
     }
     fs::write(project.join("lakefile.toml"), config)?;
     Ok(())
@@ -11159,7 +11216,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     update_lp_bytes(
         &mut h,
         b"kernel_policy",
-        crate::splitter::current_kernel_policy_digest().as_bytes(),
+        crate::splitter::current_policy_identity().as_bytes(),
     );
     Ok(h.finalize().to_hex().to_string())
 }
@@ -11188,7 +11245,7 @@ fn head_statement_report_cache_action_key(
         h.update(sc.to_string_lossy().as_bytes());
     }
     h.update(b"\0");
-    h.update(crate::splitter::current_kernel_policy_digest().as_bytes());
+    h.update(crate::splitter::current_policy_identity().as_bytes());
     h.update(b"\x01");
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (module, (source, _)) in &mods {
@@ -11750,13 +11807,7 @@ fn derive_module_names_across_roots(path: &Path, roots: &[PathBuf]) -> std::coll
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
             {
-                let mod_name = rel
-                    .with_extension("")
-                    .components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .map(|c| c.as_os_str().to_string_lossy().to_string())
-                    .collect::<Vec<_>>()
-                    .join(".");
+                let mod_name = crate::module_builder::rel_slash_to_module_name(&rel.with_extension("").to_string_lossy());
                 if !mod_name.is_empty() {
                     out.insert(mod_name);
                 }
@@ -11922,11 +11973,7 @@ fn verify_untracked_lean_files_safely_base_excluded(
                 let lib_root_canon = fs::canonicalize(&lib_root).unwrap_or_else(|_| lib_root.clone());
                 for lr in [&lib_root, &lib_root_canon] {
                     if let Ok(rel_m) = abs.strip_prefix(lr).or_else(|_| canon_abs.strip_prefix(lr)) {
-                        let m = rel_m
-                            .with_extension("")
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                            .replace('/', ".");
+                        let m = crate::module_builder::rel_slash_to_module_name(&rel_m.with_extension("").to_string_lossy());
                         if crate::module_builder::lib_can_build_module(lib, &m) {
                             return Err(format!(
                                 "excluded_lean_overlaps_lake_glob(first_offending_file={rel_path})"
@@ -15565,7 +15612,7 @@ pub fn run_pr_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
-    let pr_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+    let pr_kernel_policy_digest = crate::splitter::current_policy_identity_with_posture(
         ver_receipt.transitive_csimp_posture_digest.as_deref(),
     );
 
@@ -16039,11 +16086,22 @@ mod pr_verify_tests {
             hasher.update(axioms.join(",").as_bytes());
             hasher.update(b"\n");
         }
+        hasher.update(format!(":host_effects_audits:{}\n", splitter::audited_pinned_modules_policy()).as_bytes());
         hasher.update(b"P/A.lean:");
         hasher.update(blake3::hash(source.as_bytes()).as_bytes());
         hasher.update(b"\n");
         let key = hasher.finalize().to_hex().to_string();
-        let (outputs, blobs) = crate::lake_build::stage_lake_build_outputs(&store, &tree.project)?;
+        let manifest = tree
+            .project
+            .join(".lake/build/.turbo_verified_sources.json");
+        fs::write(&manifest, b"{}")?;
+        let (untrusted, _) =
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, false, None)?;
+        assert!(untrusted.iter().all(|entry| entry.kind != "manifest"));
+        let (outputs, blobs) =
+            crate::lake_build::stage_lake_build_outputs(&store, &tree.project, Some(&cfg), None, None, true, None)?;
+        assert!(outputs.iter().any(|entry| entry.kind == "manifest"));
+        fs::remove_file(manifest)?;
         store.batch_register_linked_blobs(&blobs, "untrusted:ci", 1)?;
         let lease =
             match store.acquire_singleflight(&key, &toolchain, "lake_build", "untrusted:ci")? {
@@ -17965,7 +18023,7 @@ allow = [
                 lake_inputs_digest: ws_inputs_digest.clone(),
                 workspace_config_digest: cfg.canonical_config_digest.clone(),
                 allowed_axioms: crate::splitter::allowed_axioms(),
-                kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                kernel_policy_digest: crate::splitter::current_policy_identity(),
                 modules: BTreeMap::new(),
                 ..Default::default()
             });
@@ -22268,24 +22326,30 @@ lean_exe «sub-exe» where
                 format!("lib={},shared={}", v1.len(), v1.len())
             );
 
-            // Case 1 & 2a: Edit `Data/a.sol` (`v1` -> `v2`) and run `turbo-lean check Other.lean`.
-            // Even though `Other.lean` does not import `Smoke.A` or `DriverMain`, the workspace
-            // Lake input changed since `.turbo_verified_sources.json`, so
-            // `recheck_dependents_if_nonlocal` must rebuild AND relink both `custom-driver`
-            // (direct `needs` on `lean_exe`) and `sub-exe` (downstream of `Smoke.A` + shared root
-            // with `SharedMainLib` ordered before `@my-pkg/sub-exe:exe`).
+            // Case 1 & 2a: Edit `Data/a.sol` (`v1` -> `v2`). `check Other.lean` (#813) defers the
+            // input-bearing targets outside its import cone: nothing is relinked and the inputs
+            // stay recorded as stale. `check DriverMain.lean` must then relink `custom-driver`
+            // (direct `needs` on its root), and `check Smoke/A.lean` must relink `sub-exe`
+            // (reverse dependent `SubMain`, with `SharedMainLib` ordered before
+            // `@my-pkg/sub-exe:exe`).
             fs::write(canon_repo.join("Data/a.sol"), v2)?;
-            crate::check::run_check_command(
-                &mut store,
-                false,
-                true,
-                canon_repo.join("Other.lean"),
-                None,
-                canon_repo.clone(),
-                None,
-                false,
-                None,
-            )?;
+            for f in ["Other.lean", "DriverMain.lean", "Smoke/A.lean"] {
+                crate::check::run_check_command(
+                    &mut store,
+                    false,
+                    true,
+                    canon_repo.join(f),
+                    None,
+                    canon_repo.clone(),
+                    None,
+                    false,
+                    None,
+                )?;
+                if f == "Other.lean" {
+                    assert_eq!(run_bin(&driver_bin)?, format!("direct={}", v1.len()), "check Other.lean must not relink out-of-cone custom-driver");
+                    assert!(crate::lake_build::lake_inputs_changed_since_manifest(&canon_repo), "deferred targets must stay stale");
+                }
+            }
             assert_eq!(
                 run_bin(&driver_bin)?,
                 format!("direct={}", v2.len()),
@@ -22376,22 +22440,23 @@ lean_exe «sub-exe» where
             )?;
 
             // Mutate `Data/a.sol` back to `v1`, breaking `DriverMain.lean`'s `pinDriverLen`.
-            // Both `check Other.lean` and `pr-verify --base HEAD` must fail closed!
+            // `check Other.lean` defers `DriverMain` (#813) and leaves the inputs stale, so
+            // `pr-verify --base HEAD` must still fail closed!
             fs::write(canon_repo.join("Data/a.sol"), v1)?;
+            crate::check::run_check_command(
+                &mut store,
+                false,
+                true,
+                canon_repo.join("Other.lean"),
+                None,
+                canon_repo.clone(),
+                None,
+                false,
+                None,
+            )?;
             assert!(
-                crate::check::run_check_command(
-                    &mut store,
-                    false,
-                    true,
-                    canon_repo.join("Other.lean"),
-                    None,
-                    canon_repo.clone(),
-                    None,
-                    false,
-                    None,
-                )
-                .is_err(),
-                "check Other.lean must fail closed when input_dir edit breaks direct-needs lean_exe DriverMain"
+                crate::lake_build::lake_inputs_changed_since_manifest(&canon_repo),
+                "check Other.lean must leave the out-of-cone DriverMain stale, not record it fresh"
             );
             assert!(
                 run_pr_verify_command(
@@ -26333,7 +26398,7 @@ end ParityNs
     #[test]
     fn test_strip_materialized_recipe_inputs_restores_pre_recipe_digest_for_non_recipe_pkgs() {
         let root = PathBuf::from("/tmp/fake_root");
-        let mut pkg = crate::module_builder::PackageConfig {
+        let mut pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "sibling".to_string(),
             base_name: "sibling".to_string(),
             pkg_root: root.join(".lake/packages/sibling"),
@@ -26358,6 +26423,8 @@ end ParityNs
             custom_targets: Vec::new(),
             config_digest: "folded_post_recipe_digest".to_string(),
             pre_recipe_config_digest: "pre_recipe_digest".to_string(),
+            output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -27829,7 +27896,7 @@ end ParityNs
     }
 
     /// K1: toggling `[host_effects] trust` changes `standalone_statement_olean_action_key` (v7 +
-    /// `current_kernel_policy_digest()`), and unlisted modules remain fail-closed (`None`).
+    /// `current_policy_identity()`), and unlisted modules remain fail-closed (`None`).
     #[test]
     fn test_standalone_cas_k1_host_effects_trust_changes_key_v7() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
@@ -30940,7 +31007,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
     }
 
     fn v4_lib(name: &str, glob: &str, precompile: Option<bool>) -> crate::module_builder::LeanLibConfig {
-        crate::module_builder::LeanLibConfig {
+        crate::module_builder::LeanLibConfig { src_dir_refused: false,
             name: name.to_string(),
             src_dir: None,
             roots: vec![name.to_string()],
@@ -30956,7 +31023,9 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             custom_target_needs: Vec::new(),
             unsupported: None,
             native_unsupported: None,
+            lib_name: None,
             link_unsupported: None,
+            refused_src_dir: None,
         }
     }
 
@@ -30975,7 +31044,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             // 1. An unimported `lean_exe` (Mathlib's `Cache`) with plugin args and an unimported
             //    `lean_lib` with `precompileModules = true` must NOT collapse dep_a's cone.
             let mut cfg = base_cfg.clone();
-            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig {
+            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig { src_dir_refused: false,
                 name: "cache".to_string(),
                 exe_name: None,
                 src_dir: None,

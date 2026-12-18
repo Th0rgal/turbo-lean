@@ -1821,11 +1821,48 @@ fn normalize_policy_csv(raw: &str) -> String {
     items.join(",")
 }
 
+/// Whether the installed inbound `/mcp` caller policy may run in process (C2-a): every value is
+/// blank (no allowance beyond the strict default), and this process's ambient env holds no
+/// policy setting an in-process reader would consult instead of the inbound map (e.g.
+/// `splitter::allowed_axioms` and the trust lists read the ambient env directly), so in-process
+/// and the `agent-step` child resolve the same strict-default + project-config policy.
+fn inbound_policy_is_inert() -> bool {
+    const TELEMETRY: [&str; 3] = [
+        "TURBO_LEAN_TELEMETRY",
+        "SANDBOXED_TELEMETRY_MODE",
+        "SANDBOXED_TELEMETRY",
+    ];
+    let config_only = [
+        crate::splitter::TRUSTED_HOST_EFFECTS_ENV,
+        crate::splitter::TRUSTED_PURE_ELAB_ENV,
+        "TURBO_LEAN_PURE_ELAB_TRUST",
+        crate::splitter::FFI_CACHE_SOURCES_ENV,
+        crate::splitter::HYGIENE_TEST_MODULES_ENV,
+        crate::splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+    ];
+    crate::zygote::inbound_mcp_policy_is_blank()
+        && crate::zygote::REQUEST_POLICY_KEYS
+            .into_iter()
+            .chain(crate::zygote::MCP_RUNTIME_POLICY_KEYS)
+            .filter(|key| !TELEMETRY.contains(key))
+            .all(|key| {
+                std::env::var_os(key).is_none()
+                    && std::env::var_os(format!("{key}_FROM_CONFIG")).is_none()
+            })
+        && config_only
+            .into_iter()
+            .all(|key| std::env::var(key).map_or(true, |v| v.trim().is_empty()))
+}
+
 /// Decide whether `turbo_agent_step` / `turbo_check_decl` must run in an isolated `agent-step`
 /// child process so the target project's `turbo-lean.toml` policy is applied cleanly without
 /// leaking or bypassing settings from the server process (including in `--no-daemon mcp` mode).
 fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> Result<bool> {
-    if crate::zygote::has_inbound_mcp_policy() {
+    // C2-a: an inbound `/mcp` caller policy forces isolation unless it is inert (see
+    // `inbound_policy_is_inert`); an inert one falls through to the project-config checks below,
+    // which then compare the target `turbo-lean.toml` against the (empty) ambient policy.
+    let inert_inbound = crate::zygote::has_inbound_mcp_policy() && inbound_policy_is_inert();
+    if crate::zygote::has_inbound_mcp_policy() && !inert_inbound {
         return Ok(true);
     }
     if std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV).is_some() {
@@ -1851,6 +1888,24 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
         }
         None => String::new(),
     };
+    // Config-only lists the `agent-step` child derives from the target project while the
+    // in-process path reads this (inert, so empty) ambient env: isolate unless both are empty.
+    if inert_inbound
+        && [
+            ("host_effects", "trust"),
+            ("host_effects", "trust_pure_elab"),
+            ("ffi", "cache_sources"),
+            ("hygiene", "test_modules"),
+            ("hygiene", "negative_control_modules"),
+        ]
+        .into_iter()
+        .any(|(section, key)| {
+            crate::shm_cache::toml_string_array(&config, section, key)
+                .is_some_and(|v| !v.is_empty())
+        })
+    {
+        return Ok(true);
+    }
 
     for (section, env_key, from_cfg_key) in [
         (
@@ -6647,6 +6702,103 @@ theorem target (f : Nat → Nat) (h : ∀ x, f x = x) : ∀ y, f y = y := by
             "production execute_mcp_agent_step must wire proof_src into lean4_error_hints: {e2e_out}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_blank_inbound_mcp_policy_runs_in_process_without_ambient_leak() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("agent_pol_blank");
+        let mut keys: Vec<String> = crate::zygote::REQUEST_POLICY_KEYS
+            .into_iter()
+            .chain(crate::zygote::MCP_RUNTIME_POLICY_KEYS)
+            .flat_map(|k| [k.to_string(), format!("{k}_FROM_CONFIG")])
+            .collect();
+        keys.extend(
+            [
+                crate::splitter::EXCLUDE_ENV,
+                crate::splitter::EXCLUDE_FROM_CONFIG_ENV,
+                crate::splitter::CLI_EXCLUDE_ENV,
+                crate::splitter::EXCLUDE_ROOT_ENV,
+                crate::splitter::TRUSTED_HOST_EFFECTS_ENV,
+                crate::splitter::TRUSTED_PURE_ELAB_ENV,
+                crate::splitter::FFI_CACHE_SOURCES_ENV,
+                crate::splitter::HYGIENE_TEST_MODULES_ENV,
+                crate::splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+                "TURBO_LEAN_PURE_ELAB_TRUST",
+                "TURBO_LEAN_TIMEOUT_MS",
+                "TURBO_LEAN_MODULE_TIMEOUT_SECS",
+            ]
+            .map(String::from),
+        );
+        let saved: Vec<_> = keys.iter().map(|k| (k.clone(), std::env::var_os(k))).collect();
+        for k in &keys {
+            std::env::remove_var(k);
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_pol_blank_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("A.lean");
+        fs::write(&file, "theorem t : 1 = 1 := rfl\n").unwrap();
+        let policy = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let isolated = || agent_step_needs_isolated_policy(&file, Some(&dir)).unwrap();
+
+        // Empty / all-blank inbound maps grant nothing: stay in process (warm caches).
+        crate::zygote::set_inbound_policy(policy(&[]));
+        assert!(!isolated(), "empty inbound policy must not force isolation");
+        crate::zygote::set_inbound_policy(policy(&[
+            ("TURBO_LEAN_ALLOWED_AXIOMS", ""),
+            ("TURBO_LEAN_ALLOW_MACRO_CMD", " "),
+            ("SANDBOXED_TELEMETRY", ""),
+        ]));
+        assert!(!isolated(), "all-blank inbound policy must not force isolation");
+
+        // Any effective inbound allowance keeps strict subprocess isolation.
+        crate::zygote::set_inbound_policy(policy(&[("TURBO_LEAN_ALLOWED_AXIOMS", "sorryAx")]));
+        assert!(isolated(), "non-empty inbound allowlist must isolate");
+        crate::zygote::set_inbound_policy(policy(&[("TURBO_LEAN_ALLOW_MACRO_CMD", "1")]));
+        assert!(isolated(), "non-empty inbound runtime setting must isolate");
+
+        // A blank inbound map still isolates when the target project config sets a policy.
+        crate::zygote::set_inbound_policy(policy(&[]));
+        fs::write(dir.join("turbo-lean.toml"), "[axioms]\nallow = [\"Foo.*\"]\n").unwrap();
+        assert!(isolated(), "target [axioms] allow must isolate");
+        fs::write(dir.join("turbo-lean.toml"), "[host_effects]\ntrust = [\"M\"]\n").unwrap();
+        assert!(isolated(), "target [host_effects] trust must isolate");
+        fs::remove_file(dir.join("turbo-lean.toml")).unwrap();
+        assert!(!isolated());
+
+        // Ambient daemon env is masked for inbound-aware readers, and because some readers
+        // (`splitter::allowed_axioms`) consult it directly, an ambient policy forces isolation.
+        std::env::set_var("TURBO_LEAN_ALLOWED_AXIOMS", "Foo.*");
+        std::env::set_var("TURBO_LEAN_ALLOW_MACRO_CMD", "1");
+        assert_eq!(
+            crate::zygote::request_policy(&Default::default())["TURBO_LEAN_ALLOWED_AXIOMS"],
+            "",
+            "ambient allowlist must not leak through an installed empty inbound map"
+        );
+        assert!(!crate::splitter::allow_macro_cmd_enabled());
+        assert!(isolated(), "ambient policy env must not run in process under /mcp");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_AXIOMS");
+        std::env::remove_var("TURBO_LEAN_ALLOW_MACRO_CMD");
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "M");
+        assert!(isolated(), "ambient host-effects trust must not run in process under /mcp");
+
+        crate::zygote::clear_inbound_policy();
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(&k, v),
+                None => std::env::remove_var(&k),
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

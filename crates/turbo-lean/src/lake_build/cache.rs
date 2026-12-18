@@ -1759,7 +1759,7 @@ pub(super) fn load_project_stat_summary_with_inputs_tag(store: &TurboStore, proj
             "project_stat_summary_v10_{}.json",
             &stat_hash[..24]
         ));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(summary) = serde_json::from_slice::<ShmProjectStatSummary>(&bytes) {
                 if summary.total_files == paths.len() {
                     return Ok(summary);
@@ -1882,6 +1882,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         hasher.update(b"\n");
     }
     let effective_targets: Vec<String>;
+    let mut resolved_cfg = None;
     let targets_for_hash: &[String] = if has_lake_config(project_dir) {
         let cfg = crate::module_builder::resolve_project_config_with_trust(
             project_dir,
@@ -1924,6 +1925,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
                 }
             }
         }
+        resolved_cfg = Some(cfg);
         &effective_targets
     } else {
         targets
@@ -1972,6 +1974,11 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         ("ffi_cache_sources", crate::splitter::FFI_CACHE_SOURCES_ENV),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
         ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
+        ("test_modules", splitter::HYGIENE_TEST_MODULES_ENV),
+        (
+            "negative_control_modules",
+            splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV,
+        ),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
@@ -1980,6 +1987,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
             }
         }
     }
+    hasher.update(format!(":host_effects_audits:{}\n", crate::splitter::audited_pinned_modules_policy()).as_bytes());
     let active_excludes = crate::splitter::active_exclude_patterns();
     if !active_excludes.is_empty() {
         hasher.update(format!(":exclude:{}\n", active_excludes.join(",")).as_bytes());
@@ -2012,22 +2020,11 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         }
     }
 
-    if has_lake_config(project_dir) {
-        let cfg = crate::module_builder::resolve_project_config_with_trust(project_dir, trust_domain.starts_with("untrusted"))?;
+    if let Some(cfg) = resolved_cfg {
         hash_workspace_dep_packages(store, project_dir, &cfg, &mut hasher, &mut interface_hasher)?;
     }
 
     Ok((hasher.finalize().to_hex().to_string(), interface_hasher.finalize().to_hex().to_string(), summary.file_hashes))
-}
-
-impl crate::module_builder::PackageConfig {
-    pub(crate) fn pkg_src_dir(&self) -> PathBuf { self.pkg_root.join(&self.src_dir) }
-    pub(crate) fn lib_src_dir(&self, lib: &crate::module_builder::LeanLibConfig) -> PathBuf {
-        lib.src_dir.as_ref().map_or_else(|| self.pkg_src_dir(), |sd| self.pkg_src_dir().join(sd))
-    }
-    pub(crate) fn exe_src_dir(&self, exe: &crate::module_builder::LeanExeConfig) -> PathBuf {
-        exe.src_dir.as_ref().map_or_else(|| self.pkg_src_dir(), |sd| self.pkg_src_dir().join(sd))
-    }
 }
 
 fn hash_workspace_dep_packages(
@@ -2047,7 +2044,7 @@ fn hash_workspace_dep_packages(
             if !roots.contains(&d) { roots.push(d); }
         }
         let canon_dp = dp.pkg_root.canonicalize().unwrap_or_else(|_| dp.pkg_root.clone());
-        let (dp_build, dp_pkgs) = (dp.pkg_root.join(&dp.build_dir), dp.pkg_root.join(&dp.packages_dir));
+        let (dp_build, dp_pkgs) = (dp.build_root(), dp.pkg_root.join(&dp.packages_dir));
         let (dp_build_c, dp_pkgs_c) = (dp_build.canonicalize().ok(), dp_pkgs.canonicalize().ok());
         let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
         for (r_idx, walk_root) in roots.iter().enumerate() {
@@ -2122,7 +2119,7 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         let p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(cached_entries) = serde_json::from_slice::<Vec<ShmCachedFileSplit>>(&bytes) {
                 if cached_entries.len() == paths.len()
                     && cached_entries.iter().zip(paths.iter()).all(|(c, path)| {
@@ -2156,7 +2153,7 @@ pub(crate) fn load_and_split_files_with_hashes_cached(
         if let Some((ref pk, ms, mn, sz)) = file_stats[idx] {
             let st_hash = compute_single_stat_hash(pk, ms, mn, sz);
             let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-            if let Ok(bytes) = fs::read(&st_path) {
+            if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&st_path) {
                 if let Ok(c) = serde_json::from_slice::<ShmCachedFileSplit>(&bytes) {
                     if !c.src_blake3.is_empty() {
                         let proj_dir = infer_project_dir_from_lean_file(p);
@@ -2302,7 +2299,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             "project_splits_v12_{}.json",
             &ch.finalize().to_hex()[..24]
         ));
-        if let Ok(bytes) = fs::read(&p) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&p) {
             if let Ok(cached_splits) = serde_json::from_slice::<Vec<splitter::SplitResult>>(&bytes)
             {
                 if cached_splits.len() == files.len() {
@@ -2330,7 +2327,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
 
     for (idx, (_sb, fk)) in file_keys.iter().enumerate() {
         let fk_path = splits_dir.join(format!("fk_{}.json", &fk[..24]));
-        if let Ok(bytes) = fs::read(&fk_path) {
+        if let Some(bytes) = crate::shm_cache::read_staging_nofollow(&fk_path) {
             if let Ok(sp) = serde_json::from_slice::<splitter::SplitResult>(&bytes) {
                 hits += 1;
                 results[idx] = Some(sp);
@@ -2399,7 +2396,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
             if let Some(ref sp) = results[idx] {
                 let st_hash = compute_single_stat_hash(&pk, ms, mn, sz);
                 let st_path = splits_dir.join(format!("st_{}.json", &st_hash[..24]));
-                if !st_path.exists() || !new_splits.is_empty() {
+                if !crate::shm_cache::staging_exists_nofollow(&st_path) || !new_splits.is_empty() {
                     let entry = ShmCachedFileSplit {
                         src_blake3: file_keys[idx].0.clone(),
                         split_key: String::new(),
@@ -2427,7 +2424,7 @@ pub(crate) fn split_and_audit_with_hashes_cached(
         let stat_p = store
             .fast_staging_dir()
             .join(format!("project_stat_splits_v11_{}.json", &stat_hash[..24]));
-        if !stat_p.exists() || !new_splits.is_empty() {
+        if !crate::shm_cache::staging_exists_nofollow(&stat_p) || !new_splits.is_empty() {
             let compacts: Vec<ShmCachedFileSplit> = results
                 .iter()
                 .enumerate()

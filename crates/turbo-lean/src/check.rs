@@ -580,6 +580,9 @@ pub(crate) fn run_check_command_inner(
     let _lifecycle = crate::zygote::lifecycle_lock(false)?;
     let t0 = phase_timer.started_at();
     let (canon_dir, mut resolved_file) = resolve_check_project_and_target(&file, &project_dir);
+    // Every mode may refresh imports, purge artifacts or recheck dependents: check all
+    // outputs those can touch before any of them, any elaboration, or any CAS write.
+    crate::lake_build::validate_check_layout(&crate::lake_build::check_lake_root(&canon_dir, &resolved_file))?;
     crate::module_builder::try_project_lake_inputs_tag(&canon_dir)?;
     let toolchain = detect_toolchain(&canon_dir);
     let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
@@ -653,6 +656,9 @@ pub(crate) fn run_check_command_inner(
         .canonicalize()
         .unwrap_or_else(|_| resolved_file.clone());
     phase_timer.record_span_since("setup", setup_started);
+    if canon_resolved_initial.is_file() && !emit_olean {
+        crate::lake_build::ensure_no_statement_changes_for_check(&canon_dir, &resolved_file)?;
+    }
     if canon_resolved_initial.is_file() {
         let hygiene_started = Instant::now();
         if !allow_sorry {
@@ -699,7 +705,9 @@ pub(crate) fn run_check_command_inner(
         }
         phase_timer.record_span_since("split_and_hygiene", hygiene_started);
         let import_started = Instant::now();
+        crate::phase_timing::set_check_activity("refreshing upstream imports");
         prepare_check_imports(store, &canon_dir, &canon_resolved_initial, allow_sorry, jobs)?;
+        crate::phase_timing::set_check_activity("");
         phase_timer.record_span_since("import_refresh", import_started);
     }
     let _lean_phase = crate::zygote::LeanPhaseGuard::start();
@@ -859,9 +867,9 @@ pub(crate) fn run_check_command_inner(
                 crate::lake_build::compute_file_split_key_with_deps(&src_b3, &dep_hashes);
             let fk_path = crate::lake_build::shm_file_splits_dir(store)
                 .join(format!("fk_{}.json", &split_key[..24]));
-            let (sp, hits) = if let Ok(sp) = fs::read(&fk_path).and_then(|b| {
-                serde_json::from_slice::<splitter::SplitResult>(&b).map_err(std::io::Error::other)
-            }) {
+            let (sp, hits) = if let Some(sp) = crate::shm_cache::read_staging_nofollow(&fk_path)
+                .and_then(|b| serde_json::from_slice::<splitter::SplitResult>(&b).ok())
+            {
                 (sp, 1usize)
             } else {
                 let (mut single_parsed, hits) =
@@ -1160,6 +1168,7 @@ pub(crate) fn run_check_command_inner(
             allow_sorry,
             decl_mode,
             decl_with_sorry_siblings,
+            true,
         );
         if recheck_res.is_err() && (allow_sorry || decl_with_sorry_siblings) {
             crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(

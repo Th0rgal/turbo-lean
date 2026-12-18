@@ -14,6 +14,7 @@
 //! pull request controls is trusted for what it claims to be. A cone module is never compiled,
 //! nor taken from Lake's build directory with other bytes.
 use super::*;
+use std::io::Write;
 use std::sync::{Arc, RwLock};
 
 /// Bumped whenever what a key binds, or what a published cone means, changes.
@@ -57,13 +58,52 @@ static DEP_CONE_STORE_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// Enable dependency cones for this process, reading and installing them under `store_root`.
 /// Without a root (library callers, most tests), no cone is ever consulted.
 pub fn set_dep_cone_store_root(store_root: Option<&Path>) {
-    if let Ok(mut g) = DEP_CONE_STORE_ROOT.write() {
-        *g = store_root.map(|r| r.join("dep-cones"));
+    if let Some(sr) = store_root { crate::shm_cache::register_store_root(sr); }
+    if let Ok(mut g) = DEP_CONE_STORE_ROOT.write() { *g = store_root.map(Path::to_path_buf); }
+}
+fn dep_cone_store_root() -> Option<PathBuf> { DEP_CONE_STORE_ROOT.read().ok().and_then(|g| g.clone()) }
+pub(crate) fn dep_cone_dir() -> Option<PathBuf> { dep_cone_store_root().map(|r| r.join("dep-cones")) }
+
+fn cone_store_root_for(path: &Path) -> Option<PathBuf> {
+    for sr in [
+        dep_cone_store_root(),
+        crate::shm_cache::configured_cache_root_env(),
+        crate::shm_cache::persistent_cache_root(),
+        Some(crate::shm_cache::cache_root()),
+    ].into_iter().flatten() {
+        let dc = sr.join("dep-cones");
+        if path == dc || crate::db::rel_inside_store(&dc, path).is_ok() { return Some(sr); }
     }
+    None
 }
 
-pub(crate) fn dep_cone_dir() -> Option<PathBuf> {
-    DEP_CONE_STORE_ROOT.read().ok().and_then(|g| g.clone())
+fn open_dep_cone_dir_fd(store_root: &Path, dir: &Path, create: bool) -> std::io::Result<fs::File> {
+    let rel = crate::db::rel_inside_store(&store_root.join("dep-cones"), dir)?;
+    let mut cur = crate::db::open_store_subdir_fd(store_root, "dep-cones", create)?;
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => cur = crate::db::child_directory(&cur, seg, create)?,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "non-normal cone subdir")),
+        }
+    }
+    Ok(cur)
+}
+
+fn open_dep_cone_or_regular_nofollow(path: &Path) -> std::io::Result<(fs::File, fs::Metadata)> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(sr) = cone_store_root_for(path) {
+        let parent = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
+        let leaf = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid cone leaf"))?;
+        let (dfd, c) = (open_dep_cone_dir_fd(&sr, parent, false)?, crate::db::c_store_leaf(leaf)?);
+        match crate::db::stat_in_dir_nofollow(&dfd, &c) {
+            Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => return Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+            Err(e) => return Err(e),
+            _ => {}
+        }
+        return crate::db::open_regular_at_nofollow(dfd.as_raw_fd(), &c);
+    }
+    crate::db::open_regular_nofollow(path)
 }
 
 /// Where an installed cone came from. An untrusted build uses only [`DepConeSource::Pinned`]
@@ -208,7 +248,9 @@ fn own_manifest_requires(pkg_root: &Path) -> Option<(Vec<String>, Vec<u8>)> {
 /// own manifest lists qualifies too (a package's `.olean`s are only meaningful against the exact
 /// dependencies they were compiled with).
 pub(crate) fn dep_cone_keys(cfg: &ProjectConfig) -> BTreeMap<PathBuf, DepConeKey> {
-    let host_effects = splitter::normalized_policy_env_vec(splitter::TRUSTED_HOST_EFFECTS_ENV);
+    let mut host_effects = splitter::normalized_policy_env_vec(splitter::TRUSTED_HOST_EFFECTS_ENV);
+    // Verdicts reached under the built-in audit table (H-B11a' Mechanism B) are keyed by it too.
+    host_effects.push(format!("audits:{}", splitter::audited_pinned_modules_policy()));
     let by_name: HashMap<&str, &PackageConfig> = cfg
         .dep_pkgs
         .iter()
@@ -321,19 +363,42 @@ pub(crate) fn dep_cone_file_path(lib_dir: &Path, module: &str, suffix: &str) -> 
     lib_dir.join(format!("{}.{suffix}", module_name_to_rel_slash(module)))
 }
 
-fn read_index(root: &Path, key: &str) -> Option<DepConeIndex> {
-    let bytes = fs::read(dep_cone_key_dir(root, key).join("index.json")).ok()?;
-    let idx: DepConeIndex = serde_json::from_slice(&bytes).ok()?;
-    (idx.schema == DEP_CONE_INDEX_SCHEMA
+fn read_index_strict(store_root: &Path, root: &Path, key: &str) -> std::io::Result<Option<DepConeIndex>> {
+    use std::os::unix::io::AsRawFd;
+    if !is_hex64(key) { return Ok(None); }
+    let key_fd = match open_dep_cone_dir_fd(store_root, &dep_cone_key_dir(root, key), false) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let idx_c = crate::db::c_store_leaf("index.json")?;
+    match crate::db::stat_in_dir_nofollow(&key_fd, &idx_c) {
+        Ok((m, _, _)) if (m & libc::S_IFMT) != libc::S_IFREG => return Err(std::io::Error::from_raw_os_error(libc::ELOOP)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        _ => {}
+    }
+    let (mut f, _) = match crate::db::open_regular_at_nofollow(key_fd.as_raw_fd(), &idx_c) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut bytes)?;
+    let Ok(idx) = serde_json::from_slice::<DepConeIndex>(&bytes) else { return Ok(None); };
+    Ok((idx.schema == DEP_CONE_INDEX_SCHEMA
         && idx.key == key
         && idx.modules.keys().all(|m| is_plain_module_name(m))
         && idx.modules.values().all(|files| {
             files.contains_key("olean")
-                && files
-                    .iter()
-                    .all(|(s, f)| DEP_CONE_SUFFIXES.contains(&s.as_str()) && is_hex64(&f.blake3))
+                && files.iter().all(|(s, f)| DEP_CONE_SUFFIXES.contains(&s.as_str()) && is_hex64(&f.blake3))
         }))
-    .then_some(idx)
+    .then_some(idx))
+}
+
+fn read_index(root: &Path, key: &str) -> Option<DepConeIndex> {
+    let sr = cone_store_root_for(root)?;
+    read_index_strict(&sr, root, key).ok().flatten()
 }
 
 /// `(len, mtime_ns, ino)` of a regular, non-symlink file.
@@ -342,7 +407,7 @@ fn read_index(root: &Path, key: &str) -> Option<DepConeIndex> {
 type FileSig = (u64, i128, u64, i128);
 
 fn file_sig(path: &Path) -> Option<FileSig> {
-    let m = fs::symlink_metadata(path).ok()?;
+    let (_, m) = open_dep_cone_or_regular_nofollow(path).ok()?;
     if !m.file_type().is_file() {
         return None;
     }
@@ -362,8 +427,8 @@ fn file_sig(path: &Path) -> Option<FileSig> {
     Some((m.len(), mtime, ino, ctime))
 }
 
-fn blake3_file(path: &Path) -> Result<String> {
-    let mut f = fs::File::open(path)?;
+pub(crate) fn blake3_file(path: &Path) -> Result<String> {
+    let (mut f, _) = open_dep_cone_or_regular_nofollow(path)?;
     let mut h = blake3::Hasher::new();
     std::io::copy(&mut f, &mut h)?;
     Ok(h.finalize().to_hex().to_string())
@@ -489,7 +554,7 @@ pub(crate) fn dep_cone_set_for(cfg: &ProjectConfig, untrusted: bool) -> Arc<DepC
     }
     let roots: Vec<PathBuf> = usable_cone_roots(untrusted || cfg.is_untrusted)
         .into_iter()
-        .filter(|r| r.is_dir())
+        .filter(|r| cone_store_root_for(r).is_some_and(|sr| open_dep_cone_dir_fd(&sr, r, false).is_ok()))
         .collect();
     if roots.is_empty() || cfg.dep_pkgs.is_empty() {
         return Arc::new(DepConeSet::default());
@@ -619,7 +684,7 @@ fn load_dep_cone_set(
 
 /// The build directory a dependency package's `.olean`s live in.
 fn package_lib_dir(cfg: &ProjectConfig, pkg_root: &Path) -> Option<PathBuf> {
-    package_by_root(cfg, pkg_root).map(|p| p.pkg_root.join(&p.build_dir).join(&p.lean_lib_dir))
+    package_by_root(cfg, pkg_root).map(|p| p.build_root().join(&p.lean_lib_dir))
 }
 
 /// Whether turbo-lean may write `rel` under the dependency package `pkg_root`: a package of this
@@ -711,7 +776,7 @@ fn materialize_cone_module(
     // Native outputs Lake compiled from the replaced `.olean` no longer describe it.
     if changed {
         if let Some(pkg) = package_by_root(cfg, &cone.pkg_root) {
-            let ir_dir = pkg.pkg_root.join(&pkg.build_dir).join(&pkg.ir_dir);
+            let ir_dir = pkg.build_root().join(&pkg.ir_dir);
             for suffix in ["c", "c.hash"] {
                 let p = dep_cone_file_path(&ir_dir, module, suffix);
                 if fs::symlink_metadata(&p).is_ok() && may_materialize_into(cfg, &cone.pkg_root, &p)
@@ -886,26 +951,15 @@ pub struct DepConeInstallReport {
 
 fn copy_file_atomically(src: &Path, dest: &Path, mode: u32) -> Result<()> {
     let parent = dest.parent().context("cone file has no parent")?;
-    fs::create_dir_all(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        dest.file_name().and_then(|s| s.to_str()).unwrap_or("f"),
-        std::process::id(),
-        crate::pack::next_tmp_id()
-    ));
-    fs::copy(src, &tmp)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    let leaf = dest.file_name().and_then(|s| s.to_str()).context("invalid cone dest leaf")?;
+    let (mut sf, _) = open_dep_cone_or_regular_nofollow(src)?;
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        fs::create_dir_all(parent)?;
     }
-    if let Ok(m) = fs::symlink_metadata(dest) {
-        if !m.file_type().is_file() {
-            fs::remove_dir_all(dest).or_else(|_| fs::remove_file(dest))?;
-        }
-    }
-    fs::rename(&tmp, dest)?;
-    Ok(())
+    let pfd = crate::db::open_dir_fd(parent, true)?;
+    Ok(crate::db::write_in_dir_fd_nofollow(&pfd, None, leaf, mode, false, |df| {
+        std::io::copy(&mut sf, df).map(|_| ())
+    })?)
 }
 
 /// Install fetched cones for `cfg` into the store, record replay authority for their modules and
@@ -926,9 +980,16 @@ pub(crate) fn install_dep_cones(
         !cfg.is_untrusted || source == DepConeSource::Pinned,
         "An untrusted install takes dependency cones only from a pinned source"
     );
-    let Some(root) = dep_cone_source_dir(source) else {
+    let Some(cone_sr) = dep_cone_store_root() else {
         return Ok(report);
     };
+    let root = cone_sr.join("dep-cones").join(source.dir_name());
+    if let Err(e) = open_dep_cone_dir_fd(&cone_sr, &root, !cones.is_empty()) {
+        if cones.is_empty() && e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(report);
+        }
+        return Err(e.into());
+    }
     let keys = dep_cone_keys(cfg);
     let by_key: HashMap<&str, &DepConeKey> = keys.values().map(|k| (k.key.as_str(), k)).collect();
     // Owner map over what is installed already and what arrives now.
@@ -1018,8 +1079,9 @@ pub(crate) fn install_dep_cones(
         let k = by_key[key.as_str()];
         let key_dir = dep_cone_key_dir(&root, &key);
         let lib_dir = dep_cone_lib_dir(&root, &key);
-        fs::create_dir_all(&lib_dir)?;
-        let mut index = read_index(&root, &key).unwrap_or_else(|| DepConeIndex {
+        let key_fd = open_dep_cone_dir_fd(&cone_sr, &key_dir, true)?;
+        let _ = open_dep_cone_dir_fd(&cone_sr, &lib_dir, true)?;
+        let mut index = read_index_strict(&cone_sr, &root, &key)?.unwrap_or_else(|| DepConeIndex {
             schema: DEP_CONE_INDEX_SCHEMA,
             key: key.clone(),
             package: k.package.clone(),
@@ -1033,39 +1095,43 @@ pub(crate) fn install_dep_cones(
             let mut entry = BTreeMap::new();
             for suffix in DEP_CONE_SUFFIXES {
                 let dest = dep_cone_file_path(&lib_dir, &m.module, suffix);
+                let (dest_parent, dest_leaf) = (dest.parent().context("cone parent")?, dest.file_name().and_then(|s| s.to_str()).context("cone leaf")?);
+                let leaf_c = crate::db::c_store_leaf(dest_leaf)?;
                 match m.files.get(suffix) {
                     Some((f, src)) => {
+                        let pfd = open_dep_cone_dir_fd(&cone_sr, dest_parent, true)?;
+                        match crate::db::stat_in_dir_nofollow(&pfd, &leaf_c) {
+                            Ok((mode, _, _)) if (mode & libc::S_IFMT) != libc::S_IFREG => return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()),
+                            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                            _ => {}
+                        }
                         if !file_matches(&dest, f) {
-                            anyhow::ensure!(
-                                file_matches(src, f),
-                                "Staged file of cone module `{}` changed",
-                                m.module
-                            );
-                            copy_file_atomically(src, &dest, 0o444)?;
+                            anyhow::ensure!(file_matches(src, f), "Staged file of cone module `{}` changed", m.module);
+                            let (mut sf, _) = crate::db::open_regular_nofollow(src)?;
+                            crate::db::write_in_dir_fd_nofollow(&pfd, None, dest_leaf, 0o444, true, |df| std::io::copy(&mut sf, df).map(|_| ()))?;
                             record_verified_file(&dest, &f.blake3);
                             report.files_written += 1;
                         }
                         entry.insert(suffix.to_string(), f.clone());
                     }
-                    None => {
-                        if fs::symlink_metadata(&dest).is_ok() {
-                            fs::remove_file(&dest)?;
-                        }
-                    }
+                    None => match open_dep_cone_dir_fd(&cone_sr, dest_parent, false) {
+                        Ok(pfd) => match crate::db::stat_in_dir_nofollow(&pfd, &leaf_c) {
+                            Ok((mode, _, _)) if (mode & libc::S_IFMT) == libc::S_IFREG => crate::db::unlinkat_in_dir(&pfd, &leaf_c)?,
+                            Ok(_) => return Err(std::io::Error::from_raw_os_error(libc::ELOOP).into()),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    },
                 }
             }
             index.modules.insert(m.module.clone(), entry);
-            installed_modules.push((
-                m.module.clone(),
-                dep_cone_file_path(&lib_dir, &m.module, "olean"),
-                m.csimp_posture.clone(),
-                m.env_digest.clone(),
-            ));
+            installed_modules.push((m.module.clone(), dep_cone_file_path(&lib_dir, &m.module, "olean"), m.csimp_posture.clone(), m.env_digest.clone()));
             report.modules += 1;
         }
-        let tmp = key_dir.join(format!(".index.json.tmp-{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec(&index)?)?;
-        fs::rename(&tmp, key_dir.join("index.json"))?;
+        let idx_bytes = serde_json::to_vec(&index)?;
+        crate::db::write_in_dir_fd_nofollow(&key_fd, None, "index.json", 0o644, true, |df| df.write_all(&idx_bytes))?;
         report.cones += 1;
     }
     // Only a pinned source vouches for authority: a local install's source was chosen by the
@@ -1106,15 +1172,15 @@ pub(crate) fn install_dep_cones(
             continue;
         }
         let dig = compute_replayed_olean_ilean_digest(olean)?;
-        store.record_kernel_replayed_olean(
+        // Count rows actually written: a store without replay authority declines them.
+        report.replay_authority_rows += usize::from(store.record_kernel_replayed_olean(
             &dig,
             &env_dig,
             crate::zygote::ZYGOTE_REPLAY_VERSION,
             &cfg.lean_githash,
             module,
             &disallowed,
-        )?;
-        report.replay_authority_rows += 1;
+        )?);
         if let Some(bytes) = csimp {
             if crate::kernel::parse_compiled_csimp_observation_json(bytes).is_err() {
                 continue;
@@ -1129,7 +1195,7 @@ pub(crate) fn install_dep_cones(
     Ok(report)
 }
 
-fn store_csimp_observation_bytes(
+pub(crate) fn store_csimp_observation_bytes(
     store: &mut TurboStore,
     toolchain: &str,
     olean_digest: &str,
@@ -1151,12 +1217,22 @@ fn store_csimp_observation_bytes(
         "thm:csimp_posture".to_string(),
         bytes.len() as u64,
     )];
-    if let SingleflightOutcome::Leader(lease) =
+    if let SingleflightOutcome::Leader(mut lease) =
         store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
     {
-        let entries = store.batch_store_immutable_blobs(&items, trust_domain, 0)?;
+        let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+        let ingest = (trust_domain == "trusted")
+            .then(|| store.native_ingest_guard())
+            .transpose()?;
+        let entries = store.stage_blob_batch(
+            &items,
+            trust_domain,
+            0,
+            ingest.as_ref().map(|g| (g, &mut lease)),
+        )?;
         if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
             store.remove_singleflight_done(&lease.action_key);
+            drop(lease);
             return Err(e);
         }
     }
@@ -1216,7 +1292,7 @@ pub(crate) fn collect_dep_cone_publications(
         let owner = cfg
             .dep_pkgs
             .iter()
-            .find(|p| olean.starts_with(p.pkg_root.join(&p.build_dir).join(&p.lean_lib_dir)));
+            .find(|p| olean.starts_with(p.build_root().join(&p.lean_lib_dir)));
         let key = match owner {
             Some(p) => {
                 if p.precompile_modules
@@ -1248,7 +1324,7 @@ pub(crate) fn collect_dep_cone_publications(
         if resolve_olean_along_search_dirs(&search_path, m).as_deref() != Some(olean.as_path()) {
             continue;
         }
-        if !replay.is_replayed_in_store(store, cfg, &lean_path, olean)
+        if !replay.is_replayed_in_store(store, cfg, &lean_path, m, olean)
             && !replay.is_audited_in_store(store, cfg, &lean_path, m, olean)
         {
             continue;
@@ -1262,12 +1338,9 @@ pub(crate) fn collect_dep_cone_publications(
             if fs::symlink_metadata(&p).is_err() {
                 continue;
             }
-            anyhow::ensure!(
-                file_sig(&p).is_some(),
-                "Dependency file {} is not a regular file",
-                p.display()
-            );
-            let size = fs::metadata(&p)?.len();
+            let Some((size, _, _, _)) = file_sig(&p) else {
+                anyhow::bail!("Dependency file {} is not a regular file", p.display());
+            };
             files.push((
                 suffix.to_string(),
                 DepConeFile {
@@ -1376,7 +1449,9 @@ pub(crate) fn encode_dep_cone_pack_shards(
         rec.extend_from_slice(&csimp_bytes);
         rec.extend_from_slice(&(sorted_files.len() as u16).to_le_bytes());
         for (suffix, f, path) in sorted_files {
-            let raw = fs::read(path)
+            let mut raw = Vec::new();
+            open_dep_cone_or_regular_nofollow(path)
+                .and_then(|(mut rf, _)| std::io::Read::read_to_end(&mut rf, &mut raw))
                 .with_context(|| format!("Failed to read cone file {}", path.display()))?;
             let b3 = f.blake3.to_ascii_lowercase();
             anyhow::ensure!(
@@ -1529,6 +1604,39 @@ pub(crate) fn decode_dep_cone_pack_shard(
 #[cfg(test)]
 mod pack_tests {
     use super::*;
+
+    #[test]
+    fn package_library_paths_match_search_paths() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("cone-paths-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        let dep = root.join("vendor/dep");
+        fs::create_dir_all(&dep)?;
+        for (r, d, r_out, d_out) in [
+            ("", "././", "", ""), (".", "./out/.", "", "out"), ("out", "", "out", ""),
+        ] {
+            fs::write(root.join("lakefile.toml"), format!("name = \"app\"\nbuildDir = \"{r}\"\n"))?;
+            fs::write(dep.join("lakefile.lean"), format!("import Lake\nopen Lake DSL\npackage dep where\n  buildDir := \"{d}\"\n"))?;
+            let cfg = ProjectConfig {
+                root_pkg: resolve_package_config(&root, true)?,
+                dep_pkgs: vec![resolve_package_config(&dep, false)?],
+                toolchain: String::new(),
+                lean_bin: PathBuf::new(),
+                lean_githash: String::new(),
+                toolchain_lib_lean: PathBuf::new(),
+                toolchain_lib: PathBuf::new(),
+                manifest_packages: vec![],
+                canonical_config_digest: String::new(),
+                is_untrusted: false,
+            };
+            let (search, _) = build_lean_search_path(&cfg, true);
+            for (i, (pkg, out)) in [(&root, r_out), (&dep, d_out)].into_iter().enumerate() {
+                let lib = package_lib_dir(&cfg, pkg).unwrap();
+                assert_eq!(lib.as_os_str(), pkg.join(out).join("lib/lean").as_os_str());
+                assert_eq!(search.split(':').nth(i), lib.to_str());
+            }
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn dep_cone_pack_shards_roundtrip_multi_shard_and_reject_tamper() -> Result<()> {

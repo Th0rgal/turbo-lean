@@ -704,6 +704,7 @@ use super::*;
             "http://127.0.0.1:1",
             "unused",
             &std::env::temp_dir().join(format!("absent-daemon-{}.sock", next_tmp_id())),
+            None,
             Some(&mut child),
         )
         .unwrap_err();
@@ -1972,6 +1973,7 @@ use super::*;
             auth_token: String::new(),
             policy: vec![],
             build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            generation: String::new(),
         };
         fs::write(&state, serde_json::to_vec(&info).unwrap()).unwrap();
         let mut identity = portable_process_identity(child.id())
@@ -2055,6 +2057,1097 @@ use super::*;
         assert!(!is_expired_daemon_transport_error(&anyhow::anyhow!(
             "HTTP 500: proof failed"
         )));
+    }
+
+    #[test]
+    fn test_store_unavailable_reply_is_a_live_daemon_not_an_expired_one() {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_store_unavail_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("not-a-dir"), b"x").unwrap();
+        let bad_root = dir.join("not-a-dir/store");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !seen.ends_with(b"\r\n\r\n{}") {
+                    let n = std::io::Read::read(&mut stream, &mut buf).unwrap();
+                    assert!(n > 0, "client closed early");
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                assert!(crate::server::open_request_store(&mut stream, Some(&bad_root)).is_none());
+            }
+        });
+        let request = |path: &str| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("http://{addr}/{path}"),
+                "application/json",
+                b"{}",
+                Some(5000),
+                None,
+                || {},
+            )
+            .unwrap_err()
+        };
+        // `/check-shard`: never an expired-daemon (SIGTERM) error; falls back locally.
+        let err = request("check-shard");
+        assert!(!is_expired_daemon_transport_error(&err), "{err:#}");
+        assert!(is_daemon_store_unavailable_error(&err), "{err:#}");
+        assert!(finish_check_shard_request(Err(err)).unwrap().is_none());
+        // `/eval`: likewise a local fallback, not an error or a daemon restart.
+        let err = request("eval");
+        assert!(!is_expired_daemon_transport_error(&err), "{err:#}");
+        assert!(finish_eval_http_request(Err(err)).unwrap().is_none());
+        server.join().unwrap();
+        // Other daemon errors are neither.
+        let other = anyhow::anyhow!("HTTP request failed (500): {{\"error\":\"proof failed\"}}");
+        assert!(!is_daemon_store_unavailable_error(&other));
+        assert!(finish_check_shard_request(Err(other)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A staging namespace directory, private (0700) as the product creates it.
+    fn private_dir(dir: &Path) {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).unwrap();
+        for d in [dir, dir.parent().unwrap()] {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn daemon_lock_test_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "turbo_daemon_{tag}_{}_{}",
+            std::process::id(),
+            next_tmp_id()
+        ));
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    /// D6/D8: one leader per store record. A second daemon on the same home cannot take the
+    /// leader lock while the first holds it (and refuses to start), probes see the live leader,
+    /// and leadership passes on only once the first releases it.
+    #[test]
+    fn test_daemon_leader_lock_admits_exactly_one_daemon_per_store() {
+        let home = daemon_lock_test_home("leader");
+        let state = home.join("staging/zygote_daemon_cas_0123456789ab/zygote_daemon.json");
+        let zero = std::time::Duration::ZERO;
+        let first = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        assert!(!first.held(), "no daemon yet");
+        let leader = first.acquire(zero).unwrap().expect("first daemon leads");
+        assert!(first.held());
+        let second = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        assert!(second.held(), "a second attempt sees the live leader");
+        assert!(second.acquire(std::time::Duration::from_millis(50)).unwrap().is_none());
+        // The serving daemon's entry point: refuse (exit) while the leader lives.
+        let claim = |patience| claim_daemon_leadership_for(Some(&home), Some(&state), patience).unwrap();
+        assert!(matches!(claim(zero), LeaderClaim::Contended), "second daemon must refuse to start");
+        // A foreground `serve` (no record) is not a shared daemon and is never refused.
+        assert!(matches!(claim_daemon_leadership_for(Some(&home), None, zero), Ok(LeaderClaim::NotApplicable)));
+        // Another staging namespace is another record with its own leader.
+        let other = home.join("other/zygote_daemon_cas_0123456789ab/zygote_daemon.json");
+        assert!(DaemonLeaderLock::for_record(&home, &other).unwrap().acquire(zero).unwrap().is_some());
+        drop(leader);
+        assert!(!first.held(), "leadership ends with the leader");
+        let LeaderClaim::Acquired(successor) = claim(zero) else { panic!("successor may lead") };
+        assert!(second.held());
+        drop(successor);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// D6: a socket read timeout (EAGAIN) while the leader lock is held is a busy daemon, not a
+    /// dead one: no recovery, no respawn, and the error says the daemon is still working.
+    #[test]
+    fn test_daemon_timeout_with_live_leader_is_busy_not_dead() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = released.recv(); // Accept, then never answer while the client waits.
+        });
+        let url = format!("http://{addr}");
+        let send = |url: &str, token: &str| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("{url}/mcp"),
+                "application/json",
+                b"{}",
+                Some(200),
+                Some(token),
+                || {},
+            )
+        };
+        let err = send(&url, "tok").unwrap_err();
+        let eagain = err.chain().any(|c| {
+            c.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        });
+        assert!(eagain, "expected EAGAIN: {err:#}");
+        assert!(!is_expired_daemon_transport_error(&err));
+        assert_eq!(classify_daemon_transport_error(&err, true), DaemonFault::Busy);
+        assert_eq!(classify_daemon_transport_error(&err, false), DaemonFault::Other);
+        let timed_out = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        assert_eq!(classify_daemon_transport_error(&timed_out, true), DaemonFault::Busy);
+        // The recovery loop never replaces a busy leader.
+        let eagain = |_: &str, _: &str| -> Result<Vec<u8>> {
+            Err(anyhow::Error::from(std::io::Error::from_raw_os_error(libc::EAGAIN)))
+        };
+        let route = ScriptedRoute::new(&eagain, LeaderProbe::Held, || Some((url.clone(), "tok".into())));
+        let result = request_with_daemon_recovery(&route);
+        let err = result.unwrap_err();
+        // Only the initial discovery: no recovery of any kind.
+        assert_eq!(route.counts(), (1, 0, 0));
+        assert!(format!("{err:#}").contains("still working"), "{err:#}");
+        // A long request gets a long read timeout: a tool `timeout_ms` only lengthens it.
+        let floor = daemon_read_timeout_ms(None);
+        assert!(daemon_read_timeout_ms(Some(1)) == floor && floor >= 60_000);
+        assert_eq!(daemon_read_timeout_ms(Some(floor)), floor + 60_000);
+        release.send(()).unwrap();
+        server.join().unwrap();
+        // A refused connection is a dead daemon only without a leader.
+        let refused = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        assert_eq!(classify_daemon_transport_error(&refused, false), DaemonFault::Dead);
+        assert_eq!(classify_daemon_transport_error(&refused, true), DaemonFault::StaleRoute);
+    }
+
+    /// Serve `replies` `/mcp` requests, answering 200 only to `X-Turbo-Token: good`, 404
+    /// `not_found` (the reply a client of another daemon generation gets, D8) otherwise.
+    fn spawn_token_routed_daemon(replies: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut tokens = Vec::new();
+            for _ in 0..replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut len, mut token, mut line) = (0usize, String::new(), String::new());
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap_or((&line, ""));
+                    if key.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    } else if key.eq_ignore_ascii_case("x-turbo-token") {
+                        token = value.trim().to_string();
+                    }
+                }
+                std::io::Read::read_exact(&mut reader, &mut vec![0; len]).unwrap();
+                let (status, body) = if token == "good" {
+                    ("200 OK", "{\"ok\":true}")
+                } else {
+                    ("404 Not Found", "{\"error\":\"not_found\"}")
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                tokens.push(token);
+            }
+            tokens
+        });
+        (url, server)
+    }
+
+    fn write_daemon_record(state: &Path, url: &str, token: &str) {
+        let info = LocalZygoteDaemonInfo {
+            addr: url.trim_start_matches("http://").to_string(),
+            pid: std::process::id(),
+            exe_mtime_sec: 0,
+            exe_mtime_nsec: 0,
+            auth_token: token.to_string(),
+            policy: daemon_policy(),
+            build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            generation: String::new(),
+        };
+        fs::write(state, serde_json::to_vec(&info).unwrap()).unwrap();
+    }
+
+    /// D8: a `/mcp` 404 (stale token/port of another daemon generation) re-reads the record
+    /// and retries once against the current leader instead of failing; a persistent 404 is
+    /// retried exactly once.
+    #[test]
+    fn test_mcp_404_rereads_daemon_record_and_retries_once() {
+        let home = daemon_lock_test_home("reroute");
+        let state = home.join("zygote_daemon.json");
+        let send = |url: &str, token: &str| {
+            http_request_with_timeout_and_token(
+                "POST",
+                &format!("{url}/mcp"),
+                "application/json",
+                b"{\"request\":{}}",
+                Some(5000),
+                Some(token),
+                || {},
+            )
+        };
+        // The client first holds the `stale` route, then re-reads the record.
+        let first_url = std::cell::RefCell::new(String::new());
+        let reread = |first: &std::cell::Cell<bool>| {
+            if first.replace(false) {
+                return Some((first_url.borrow().clone(), "stale".to_string()));
+            }
+            check_existing_daemon_state_anchored(Some(&home), &state, 0, 0)
+        };
+        let (url, server) = spawn_token_routed_daemon(3);
+        let err = send(&url, "stale").unwrap_err();
+        assert_eq!(classify_daemon_transport_error(&err, true), DaemonFault::StaleRoute);
+        assert_eq!(classify_daemon_transport_error(&err, false), DaemonFault::StaleRoute);
+        // The leader re-published its record (current token) since this client read it.
+        write_daemon_record(&state, &url, "good");
+        *first_url.borrow_mut() = url.clone();
+        let first = std::cell::Cell::new(true);
+        let route = ScriptedRoute::new(&send, LeaderProbe::Held, || reread(&first));
+        let bytes = request_with_daemon_recovery(&route)
+            .expect("retry against the current leader succeeds");
+        assert_eq!(bytes, b"{\"ok\":true}");
+        // One re-read after the initial discovery, and nothing spawned or retired.
+        assert_eq!(route.counts(), (2, 0, 0));
+        assert_eq!(server.join().unwrap(), ["stale", "stale", "good"]);
+        // A record that still names a rejected token: one retry, then the 404 is final.
+        let (url, server) = spawn_token_routed_daemon(2);
+        write_daemon_record(&state, &url, "still-stale");
+        *first_url.borrow_mut() = url.clone();
+        let first = std::cell::Cell::new(true);
+        let route = ScriptedRoute::new(&send, LeaderProbe::Held, || reread(&first));
+        let err = request_with_daemon_recovery(&route).unwrap_err();
+        assert_eq!(route.counts(), (2, 0, 0));
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        assert_eq!(server.join().unwrap(), ["stale", "still-stale"]);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A [`DaemonRoute`] with scripted primitives, so the shipped recovery policy
+    /// ([`request_with_daemon_recovery`]) runs unchanged: `start` answers from `started`
+    /// (empty: refused) and every discovery, start and retirement is counted.
+    struct ScriptedRoute<'a> {
+        send: &'a dyn Fn(&str, &str) -> Result<Vec<u8>>,
+        leader: LeaderProbe,
+        discover: Box<dyn Fn() -> Option<(String, String)> + 'a>,
+        started: std::cell::RefCell<std::collections::VecDeque<(String, String)>>,
+        discovers: std::cell::Cell<usize>,
+        starts: std::cell::Cell<usize>,
+        retired: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl<'a> ScriptedRoute<'a> {
+        fn new(
+            send: &'a dyn Fn(&str, &str) -> Result<Vec<u8>>,
+            leader: LeaderProbe,
+            discover: impl Fn() -> Option<(String, String)> + 'a,
+        ) -> Self {
+            Self {
+                send,
+                leader,
+                discover: Box::new(discover),
+                started: Default::default(),
+                discovers: Default::default(),
+                starts: Default::default(),
+                retired: Default::default(),
+            }
+        }
+
+        /// `(discoveries, starts, retirements)`.
+        fn counts(&self) -> (usize, usize, usize) {
+            (self.discovers.get(), self.starts.get(), self.retired.borrow().len())
+        }
+    }
+
+    impl DaemonRoute for ScriptedRoute<'_> {
+        fn send(&self, url: &str, token: &str) -> Result<Vec<u8>> {
+            (self.send)(url, token)
+        }
+        fn leader(&self) -> LeaderProbe {
+            self.leader
+        }
+        fn discover(&self) -> Option<(String, String)> {
+            self.discovers.set(self.discovers.get() + 1);
+            (self.discover)()
+        }
+        fn retire(&self, token: &str) {
+            self.retired.borrow_mut().push(token.to_string());
+        }
+        fn start(&self) -> Result<(String, String)> {
+            self.starts.set(self.starts.get() + 1);
+            self.started.borrow_mut().pop_front().context("start refused")
+        }
+    }
+
+    fn rejecting(code: u16) -> impl Fn(&str, &str) -> Result<Vec<u8>> {
+        move |_, _| anyhow::bail!("HTTP request failed ({code}): {{\"error\":\"not_found\"}}")
+    }
+
+    fn refusing(_: &str, _: &str) -> Result<Vec<u8>> {
+        Err(anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)))
+    }
+
+    /// D6/D8-01: a stale route (401/404, or a failed connection while the leader is live or
+    /// unknown) is recovered through the shipped retry policy by discovery alone. Persistent
+    /// rejection and a vanished record end in an explicit error with zero starts and zero
+    /// retirements; a replaced record reroutes exactly once; only positive evidence of death
+    /// (a free leader lock) retires and restarts, at most twice.
+    #[test]
+    fn test_stale_route_recovery_is_discovery_only_and_never_spawns() {
+        let target = || Some(("http://127.0.0.1:9".to_string(), "t1".to_string()));
+        for code in [401, 404] {
+            for leader in [LeaderProbe::Held, LeaderProbe::Free, LeaderProbe::Unknown] {
+                let sends = std::cell::Cell::new(0);
+                let reject = rejecting(code);
+                let send = |url: &str, token: &str| {
+                    sends.set(sends.get() + 1);
+                    reject(url, token)
+                };
+                // The record keeps naming the rejected generation.
+                let route = ScriptedRoute::new(&send, leader, target);
+                let err = request_with_daemon_recovery(&route).unwrap_err();
+                assert_eq!((route.counts(), sends.get()), ((2, 0, 0), 1), "{code} {leader:?}");
+                let msg = format!("{err:#}");
+                assert!(msg.contains(&code.to_string()) && msg.contains("left untouched"), "{msg}");
+                // The record vanished: still no start, no retirement.
+                let first = std::cell::Cell::new(true);
+                let route = ScriptedRoute::new(&send, leader, || if first.replace(false) { target() } else { None });
+                assert!(request_with_daemon_recovery(&route).is_err());
+                assert_eq!(route.counts(), (2, 0, 0), "{code} {leader:?} missing record");
+            }
+        }
+        // A failed connection is not death while the leader is live or its ownership unknown.
+        for leader in [LeaderProbe::Held, LeaderProbe::Unknown] {
+            let route = ScriptedRoute::new(&refusing, leader, target);
+            let err = request_with_daemon_recovery(&route).unwrap_err();
+            assert_eq!(route.counts(), (2, 0, 0), "{leader:?}");
+            assert!(format!("{err:#}").contains("left untouched"), "{err:#}");
+        }
+        // The leader re-published a working generation: exactly one reroute, no start.
+        let tokens = std::cell::RefCell::new(Vec::new());
+        let send = |_: &str, token: &str| -> Result<Vec<u8>> {
+            tokens.borrow_mut().push(token.to_string());
+            if token == "good" { Ok(b"ok".to_vec()) } else { rejecting(404)("", token) }
+        };
+        let first = std::cell::Cell::new(true);
+        let route = ScriptedRoute::new(&send, LeaderProbe::Held, || {
+            if first.replace(false) { target() } else { Some(("http://127.0.0.1:9".into(), "good".into())) }
+        });
+        assert_eq!(request_with_daemon_recovery(&route).unwrap(), b"ok");
+        assert_eq!((route.counts(), tokens.take()), ((2, 0, 0), vec!["t1".to_string(), "good".into()]));
+        // Positive evidence of death: retire that generation, start a new one, at most twice.
+        let route = ScriptedRoute::new(&refusing, LeaderProbe::Free, target);
+        route.started.borrow_mut().extend([("u2".to_string(), "t2".to_string()), ("u3".into(), "t3".into()), ("u4".into(), "t4".into())]);
+        assert!(request_with_daemon_recovery(&route).is_err());
+        assert_eq!(route.counts(), (1, 2, 2));
+        assert_eq!(*route.retired.borrow(), ["t1", "t2"]);
+        // Nothing published and nobody leads: the one legitimate start.
+        let ok = |_: &str, _: &str| -> Result<Vec<u8>> { Ok(b"ok".to_vec()) };
+        let route = ScriptedRoute::new(&ok, LeaderProbe::Free, || None);
+        route.started.borrow_mut().push_back(("u".into(), "t".into()));
+        assert_eq!(request_with_daemon_recovery(&route).unwrap(), b"ok");
+        assert_eq!(route.counts(), (1, 1, 0));
+    }
+
+    /// An executable that only counts its launches in the returned marker file and exits: a
+    /// spawn-capable path run against it reveals every process it would have started.
+    fn marker_exe(dir: &Path) -> (PathBuf, PathBuf) {
+        let (exe, marker) = (dir.join("fake-turbo-lean"), dir.join("spawns"));
+        // Written by a child process, so no descriptor open for writing leaks into a sibling
+        // test's fork (which would make the exec fail with ETXTBSY).
+        let script = format!("#!/bin/sh\necho spawn >> '{}'\nexit 3\n", marker.display());
+        let status = Command::new("sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh"])
+            .arg(&script)
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        (exe, marker)
+    }
+
+    /// A listening Unix socket at `path`, however long the path.
+    fn bind_socket(path: &Path) -> std::os::unix::net::UnixListener {
+        let (bind_path, _directory) = unix_socket_path(path).unwrap();
+        std::os::unix::net::UnixListener::bind(bind_path).unwrap()
+    }
+
+    fn spawn_count(marker: &Path) -> usize {
+        fs::read_to_string(marker).map_or(0, |s| s.lines().count())
+    }
+
+    fn daemon_record_bytes(addr: &str, token: &str, stamp: i64, epoch: &str, generation: &str) -> Vec<u8> {
+        serde_json::to_vec(&LocalZygoteDaemonInfo {
+            addr: addr.to_string(),
+            pid: std::process::id(),
+            exe_mtime_sec: stamp,
+            exe_mtime_nsec: 0,
+            auth_token: token.to_string(),
+            policy: daemon_policy(),
+            build_epoch: epoch.to_string(),
+            generation: generation.to_string(),
+        })
+        .unwrap()
+    }
+
+    /// Serve `replies` requests: `GET /health` is always healthy, `POST` answers 200 only to
+    /// `X-Turbo-Token: good` and 404 otherwise. `hook(n)` runs before the n-th answer.
+    fn spawn_scripted_daemon(
+        replies: usize,
+        mut hook: impl FnMut(usize) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for n in 0..replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut request, mut len, mut token, mut line) = (String::new(), 0usize, String::new(), String::new());
+                reader.read_line(&mut request).unwrap();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let (key, value) = line.split_once(':').unwrap_or((&line, ""));
+                    if key.eq_ignore_ascii_case("content-length") {
+                        len = value.trim().parse().unwrap();
+                    } else if key.eq_ignore_ascii_case("x-turbo-token") {
+                        token = value.trim().to_string();
+                    }
+                }
+                std::io::Read::read_exact(&mut reader, &mut vec![0; len]).unwrap();
+                hook(n);
+                let health = request.starts_with("GET /health");
+                let (status, body) = if health || token == "good" {
+                    ("200 OK", "{\"ok\":true}")
+                } else {
+                    ("404 Not Found", "{\"error\":\"not_found\"}")
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                seen.push(format!("{} {token}", if health { "health" } else { "mcp" }));
+            }
+            seen
+        });
+        (url, server)
+    }
+
+    /// D6/D8-01 through the production route (`LocalDaemonRoute`: real record, leader lock,
+    /// HTTP transport, guarded retirement and the spawn-capable start, launching a marker
+    /// executable): persistent 404 with or without a leader, a healthy `/health` with an
+    /// unusable `/mcp`, and a record that vanishes all fail with zero spawns and the record
+    /// untouched; a replaced record reroutes once; a dead daemon is retired and replaced.
+    #[test]
+    fn test_production_route_stale_recovery_spawns_nothing() {
+        let home = daemon_lock_test_home("route");
+        // Not a `zygote_daemon_cas_` namespace: requests stay on the scripted TCP daemon.
+        let ns = home.join("staging/route_ns");
+        private_dir(&ns);
+        let state = ns.join("zygote_daemon.json");
+        fs::write(ns.join("daemon.sock"), b"").unwrap(); // discovery requires the socket entry
+        let (exe, spawns) = marker_exe(&home);
+        let body = b"{}".to_vec();
+        let route = LocalDaemonRoute {
+            home: home.clone(),
+            store_dir: Some(home.clone()),
+            paths: (exe, 0, 0, ns.clone(), state.clone()),
+            env: [("TURBO_LEAN_REQUIRE_UNIX_DAEMON".to_string(), "1".to_string())].into(),
+            adopt_wait: std::time::Duration::from_millis(200),
+            body: &body,
+            read_timeout: Some(5000),
+        };
+        let leader = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        let health = |url: &str| {
+            http_request_with_timeout_and_token("GET", &format!("{url}/health"), "application/json", &[], Some(5000), Some("s1"), || {})
+        };
+        // Persistent 404 while a live leader holds the lock, `/health` fine.
+        let held = leader.acquire(std::time::Duration::ZERO).unwrap().unwrap();
+        let (url, server) = spawn_scripted_daemon(2, |_| {});
+        let record = daemon_record_bytes(url.trim_start_matches("http://"), "s1", 0, crate::TURBO_LEAN_BUILD_EPOCH, "g1");
+        fs::write(&state, &record).unwrap();
+        assert!(health(&url).is_ok());
+        let err = request_with_daemon_recovery(&route).unwrap_err();
+        assert!(format!("{err:#}").contains("404"), "{err:#}");
+        assert_eq!(server.join().unwrap(), ["health s1", "mcp s1"]);
+        assert_eq!((fs::read(&state).unwrap(), spawn_count(&spawns)), (record.clone(), 0));
+        // The record vanishes after the 404 while the leader lives: wait, then fail; no spawn.
+        let (url, server) = spawn_scripted_daemon(1, {
+            let state = state.clone();
+            move |_| fs::remove_file(&state).unwrap()
+        });
+        fs::write(&state, daemon_record_bytes(url.trim_start_matches("http://"), "s1", 0, crate::TURBO_LEAN_BUILD_EPOCH, "g1")).unwrap();
+        assert!(request_with_daemon_recovery(&route).is_err());
+        assert_eq!(server.join().unwrap(), ["mcp s1"]);
+        assert_eq!(spawn_count(&spawns), 0);
+        drop(held);
+        // Persistent 404 without a leader is still a stale route: no spawn, record untouched.
+        let (url, server) = spawn_scripted_daemon(1, |_| {});
+        let record = daemon_record_bytes(url.trim_start_matches("http://"), "s1", 0, crate::TURBO_LEAN_BUILD_EPOCH, "g1");
+        fs::write(&state, &record).unwrap();
+        assert!(request_with_daemon_recovery(&route).is_err());
+        assert_eq!(server.join().unwrap(), ["mcp s1"]);
+        assert_eq!((fs::read(&state).unwrap(), spawn_count(&spawns)), (record, 0));
+        // The leader re-published a working token: exactly one reroute.
+        let (url, server) = spawn_scripted_daemon(2, {
+            let state = state.clone();
+            move |n| {
+                if n == 0 {
+                    let raw = fs::read(&state).unwrap();
+                    let mut info: LocalZygoteDaemonInfo = serde_json::from_slice(&raw).unwrap();
+                    info.auth_token = "good".into();
+                    fs::write(&state, serde_json::to_vec(&info).unwrap()).unwrap();
+                }
+            }
+        });
+        fs::write(&state, daemon_record_bytes(url.trim_start_matches("http://"), "s1", 0, crate::TURBO_LEAN_BUILD_EPOCH, "g1")).unwrap();
+        assert_eq!(request_with_daemon_recovery(&route).unwrap(), b"{\"ok\":true}");
+        assert_eq!(server.join().unwrap(), ["mcp s1", "mcp good"]);
+        assert_eq!(spawn_count(&spawns), 0);
+        // Positive evidence of death (refused, no leader): retired, then a bounded replacement.
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        fs::write(&state, daemon_record_bytes(&dead.to_string(), "dead", 0, crate::TURBO_LEAN_BUILD_EPOCH, "g0")).unwrap();
+        assert!(request_with_daemon_recovery(&route).is_err());
+        assert!(!state.exists(), "the dead generation's record is retired");
+        assert!((1..=2).contains(&spawn_count(&spawns)), "{}", spawn_count(&spawns));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// H-C3c-01: when the leader lock cannot be opened or taken (a directory in its place, an
+    /// unusable or unreadable lock directory, an injected `flock` failure) acquisition and
+    /// claims fail, the probe reports unknown ownership (never "no leader"), and neither
+    /// retirement nor the start path spawns anything or touches the leader's socket and record.
+    #[test]
+    fn test_leader_lock_errors_never_admit_or_clean_up() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let zero = std::time::Duration::ZERO;
+        for case in ["lock-is-directory", "locks-is-file", "locks-unreadable", "flock-fails"] {
+            let home = daemon_lock_test_home("lockerr");
+            let ns = home.join("staging/zygote_daemon_cas_lockerr00000");
+            private_dir(&ns);
+            let state = ns.join("zygote_daemon.json");
+            let socket = ns.join("daemon.sock");
+            let _leader_socket = bind_socket(&socket);
+            let record = daemon_record_bytes("127.0.0.1:9", "live", 0, crate::TURBO_LEAN_BUILD_EPOCH, "g");
+            fs::write(&state, &record).unwrap();
+            let lock = DaemonLeaderLock::for_record(&home, &state).unwrap();
+            match case {
+                "lock-is-directory" => fs::create_dir_all(lock.path()).unwrap(),
+                "locks-is-file" => fs::write(home.join("locks"), b"").unwrap(),
+                "locks-unreadable" => {
+                    fs::create_dir_all(home.join("locks")).unwrap();
+                    fs::set_permissions(home.join("locks"), fs::Permissions::from_mode(0)).unwrap();
+                }
+                _ => LEADER_FLOCK_FAULT.with(|f| f.set(Some(libc::ENOLCK))),
+            }
+            assert!(lock.acquire(zero).is_err(), "{case}");
+            assert_eq!(lock.probe(), LeaderProbe::Unknown, "{case}");
+            assert!(!lock.held(), "{case}");
+            assert!(claim_daemon_leadership_for(Some(&home), Some(&state), zero).is_err(), "{case}");
+            let refused = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+            assert_eq!(classify_daemon_transport_error(&refused, lock.probe()), DaemonFault::StaleRoute, "{case}");
+            let raw = String::from_utf8(record.clone()).unwrap();
+            assert!(retire_daemon_record(&home, &state, Some(&raw), true).is_err(), "{case}");
+            assert!(!retire_dead_daemon_record(&home, &state, "live"), "{case}");
+            // A record of another binary (stamp 1) with unknown ownership: no start, no cleanup.
+            let (exe, spawns) = marker_exe(&home);
+            let paths = (exe, 1, 0, ns.clone(), state.clone());
+            assert_eq!(ensure_daemon_for_record(&home, &paths, &Default::default(), zero), None, "{case}");
+            assert_eq!(spawn_count(&spawns), 0, "{case}");
+            assert_eq!(fs::read(&state).unwrap(), record, "{case}");
+            assert!(fs::symlink_metadata(&socket).unwrap().file_type().is_socket(), "{case}");
+            LEADER_FLOCK_FAULT.with(|f| f.set(None));
+            let _ = fs::set_permissions(home.join("locks"), fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&home);
+        }
+        // A daemon record without a store identity is an error, never an unlocked start.
+        let state = Path::new("/nonexistent/zygote_daemon_cas_x/zygote_daemon.json");
+        assert!(claim_daemon_leadership_for(None, Some(state), zero).is_err());
+    }
+
+    /// The `turbo-lean` binary next to this test executable (`cargo build -p turbo-lean --bin
+    /// turbo-lean` first).
+    fn built_turbo_lean() -> PathBuf {
+        std::env::current_exe()
+            .unwrap()
+            .ancestors()
+            .skip(1)
+            .map(|d| d.join("turbo-lean"))
+            .find(|p| p.is_file())
+            .expect("build the daemon binary first: cargo build -p turbo-lean --bin turbo-lean")
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// A managed `serve` for record `<ns>/zygote_daemon.json` of store `home`, as the client
+    /// launches it, with candidate identity `(token, generation)`.
+    fn managed_serve(exe: &Path, home: &Path, ns: &Path, token: &str, generation: &str, port: u16, stderr: &Path) -> Command {
+        let mut cmd = Command::new(exe);
+        cmd.current_dir(ns)
+            .arg("--cache-dir")
+            .arg(ns)
+            .args(["serve", "--listen", &format!("127.0.0.1:{port}")])
+            .env("TURBO_LEAN_HOME", home)
+            .env("TURBO_LEAN_DAEMON", "1")
+            .env("TURBO_LEAN_DAEMON_TOKEN", token)
+            .env("TURBO_LEAN_DAEMON_GENERATION", generation)
+            .env("TURBO_LEAN_DAEMON_SOCKET", ns.join("daemon.sock"))
+            .env("TURBO_LEAN_DAEMON_STATE_FILE", ns.join("zygote_daemon.json"))
+            .env("TURBO_LEAN_DAEMON_PARENT_STATE_FILE", home.join("zygote_daemon.json"))
+            .env("TURBO_LEAN_DAEMON_IDLE_SECS", "60")
+            .env("TURBO_LEAN_STAGING_DIR", crate::shm_cache::staging_shm_dir())
+            .env("TURBO_LEAN_TELEMETRY", "off")
+            .env_remove("TURBO_LEAN_DAEMON_EXE_STAMP")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(stderr).unwrap());
+        cmd
+    }
+
+    fn exit_within(child: &mut std::process::Child, secs: u64) -> std::process::ExitStatus {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("daemon candidate {} did not exit", child.id());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// H-C3c-01, two real processes: daemon candidates whose leadership lock is unusable both
+    /// fail before binding or publishing; the existing leader's socket and record survive.
+    #[test]
+    fn test_failing_leadership_claimants_cannot_bind_or_publish() {
+        use std::os::unix::fs::MetadataExt;
+        let exe = built_turbo_lean();
+        let home = daemon_lock_test_home("claimfail");
+        let ns = home.join("staging/zygote_daemon_cas_claimfail000");
+        private_dir(&ns);
+        let state = ns.join("zygote_daemon.json");
+        let socket = ns.join("daemon.sock");
+        let _leader_socket = bind_socket(&socket);
+        let record = daemon_record_bytes("127.0.0.1:9", "live", 0, crate::TURBO_LEAN_BUILD_EPOCH, "g");
+        fs::write(&state, &record).unwrap();
+        let inode = fs::symlink_metadata(&socket).unwrap().ino();
+        fs::create_dir_all(DaemonLeaderLock::for_record(&home, &state).unwrap().path()).unwrap();
+        let mut candidates: Vec<_> = (0..2)
+            .map(|i| {
+                let log = home.join(format!("candidate{i}.err"));
+                let child = spawn_fixture_exe(|| managed_serve(&exe, &home, &ns, &format!("tok{i}"), &format!("gen{i}"), free_port(), &log)).unwrap();
+                (child, log)
+            })
+            .collect();
+        for (child, log) in &mut candidates {
+            let status = exit_within(child, 60);
+            let stderr = fs::read_to_string(&*log).unwrap();
+            assert!(!status.success() && stderr.contains("leadership"), "{status}: {stderr}");
+        }
+        assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), inode);
+        assert!(std::os::unix::net::UnixStream::connect(unix_socket_path(&socket).unwrap().0).is_ok(), "leader socket still serves");
+        assert_eq!(fs::read(&state).unwrap(), record);
+        assert!(!home.join("zygote_daemon.json").exists(), "nothing published");
+        // With the lock usable again, a managed daemon still refuses before touching the socket
+        // without a store identity, with a store record but no record of its own, or as a
+        // binary other than the generation its spawner selected.
+        fs::remove_dir(DaemonLeaderLock::for_record(&home, &state).unwrap().path()).unwrap();
+        let cases: [(&str, fn(&mut Command), &str); 3] = [
+            ("no home", |c| { c.env("TURBO_LEAN_HOME", ""); }, "leadership"),
+            ("no own record", |c| { c.env_remove("TURBO_LEAN_DAEMON_STATE_FILE").env_remove("TURBO_LEAN_DAEMON_SOCKET"); }, "leadership"),
+            ("other binary", |c| { c.env("TURBO_LEAN_DAEMON_EXE_STAMP", "1:2"); }, "not the generation"),
+        ];
+        for (case, tweak, expect) in cases {
+            let log = home.join("refused.err");
+            let mut child = spawn_fixture_exe(|| {
+                let mut cmd = managed_serve(&exe, &home, &ns, "tok", "gen", free_port(), &log);
+                tweak(&mut cmd);
+                cmd
+            })
+            .unwrap();
+            let status = exit_within(&mut child, 60);
+            let stderr = fs::read_to_string(&log).unwrap();
+            assert!(!status.success() && stderr.contains(expect), "{case}: {status}: {stderr}");
+            assert_eq!(fs::symlink_metadata(&socket).unwrap().ino(), inode, "{case}");
+            assert_eq!(fs::read(&state).unwrap(), record, "{case}");
+            assert!(!home.join("zygote_daemon.json").exists(), "{case}");
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    fn mcp_tools_list(url: &str, token: &str, home: &Path) -> Result<serde_json::Value> {
+        let body = serde_json::json!({
+            "request": {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            "cache_dir": home,
+            "caller_cwd": home,
+        });
+        let bytes = http_request_with_timeout_and_token(
+            "POST",
+            &format!("{url}/mcp"),
+            "application/json",
+            &serde_json::to_vec(&body)?,
+            Some(60_000),
+            Some(token),
+            || {},
+        )?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn read_record(path: &Path) -> LocalZygoteDaemonInfo {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// H-C3c-03, real processes: candidates with distinct identities race for one record.
+    /// Exactly one leads and alone passes its authenticated readiness; both records name it and
+    /// its credentials work for `/mcp`; the loser's do not, and a late candidate against the
+    /// already-responding leader can neither prove readiness through the shared socket nor
+    /// overwrite the record. Concurrent clients of the production start path converge on one
+    /// live generation.
+    #[test]
+    fn test_concurrent_daemon_startup_has_one_authenticated_leader() {
+        let exe = built_turbo_lean();
+        let stamp = binary_digest_stamp(&binary_blake3_digest(&exe).unwrap());
+        let home = daemon_lock_test_home("race");
+        let ns = home.join("staging/zygote_daemon_cas_race00000000");
+        private_dir(&ns);
+        let (state, socket) = (ns.join("zygote_daemon.json"), ns.join("daemon.sock"));
+        let mut pids = Vec::new();
+        let expected = |pid: u32, generation: &str| DaemonIdentity {
+            pid,
+            generation: generation.to_string(),
+            store: canonical_record_path(&home).ok(),
+            exe_stamp: stamp,
+            build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        };
+        let mut candidates: Vec<_> = (0..2)
+            .map(|i| {
+                let port = free_port();
+                let log = home.join(format!("race{i}.err"));
+                let (token, generation) = (format!("tok{i}"), format!("gen{i}"));
+                let child = spawn_fixture_exe(|| managed_serve(&exe, &home, &ns, &token, &generation, port, &log)).unwrap();
+                let url = format!("http://127.0.0.1:{port}");
+                remember_daemon_socket(&url, &state);
+                (url, token, generation, child)
+            })
+            .collect();
+        pids.extend(candidates.iter().map(|c| c.3.id()));
+        let ready: Vec<bool> = candidates
+            .iter_mut()
+            .map(|(url, token, generation, child)| {
+                let identity = expected(child.id(), generation);
+                wait_for_mcp_transport_child(url, token, &socket, Some(&identity), Some(child)).is_ok()
+            })
+            .collect();
+        assert_eq!(
+            ready.iter().filter(|r| **r).count(),
+            1,
+            "exactly one leader: {ready:?} (none: is {} older than this test build? rebuild it)",
+            exe.display()
+        );
+        let (winner, loser) = if ready[0] { (0, 1) } else { (1, 0) };
+        assert!(exit_within(&mut candidates[loser].3, 30).success(), "the loser yields");
+        let (url, token, generation, child) = &candidates[winner];
+        for record in [&state, &home.join("zygote_daemon.json")] {
+            let info = read_record(record);
+            assert_eq!((&info.auth_token, &info.generation, info.pid), (token, generation, child.id()));
+        }
+        let reply = mcp_tools_list(url, token, &home).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        let (loser_url, loser_token, ..) = &candidates[loser];
+        let err = mcp_tools_list(loser_url, loser_token, &home).unwrap_err();
+        assert!(format!("{err:#}").contains("401"), "{err:#}");
+        // A late candidate against the already-responding leader.
+        let record = fs::read(&state).unwrap();
+        let (late_port, late_log) = (free_port(), home.join("late.err"));
+        let mut late = spawn_fixture_exe(|| managed_serve(&exe, &home, &ns, "tok-late", "gen-late", late_port, &late_log)).unwrap();
+        pids.push(late.id());
+        let late_url = format!("http://127.0.0.1:{late_port}");
+        remember_daemon_socket(&late_url, &state);
+        let health = http_request_with_timeout_and_token("GET", &format!("{late_url}/health"), "application/json", &[], Some(5000), Some("tok-late"), || {}).unwrap();
+        let health: serde_json::Value = serde_json::from_slice(&health).unwrap();
+        assert!(health["ok"] == true && health["daemon"].is_null(), "the leader proves nothing to another token: {health}");
+        let late_identity = expected(late.id(), "gen-late");
+        assert!(wait_for_mcp_transport_child(&late_url, "tok-late", &socket, Some(&late_identity), Some(&mut late)).is_err());
+        assert!(exit_within(&mut late, 30).success());
+        assert_eq!(fs::read(&state).unwrap(), record, "the late candidate cannot overwrite the record");
+        // Concurrent clients through the production start path converge on one generation.
+        let ns2 = home.join("staging/zygote_daemon_cas_converge0000");
+        private_dir(&ns2);
+        let paths = (exe.clone(), stamp.0, stamp.1, ns2.clone(), ns2.join("zygote_daemon.json"));
+        let env: std::collections::HashMap<String, String> = [
+            ("TURBO_LEAN_DAEMON_IDLE_SECS".to_string(), "60".to_string()),
+            ("TURBO_LEAN_REQUIRE_UNIX_DAEMON".into(), "1".into()),
+            ("TURBO_LEAN_TELEMETRY".into(), "off".into()),
+        ]
+        .into();
+        let wait = std::time::Duration::from_secs(20);
+        let hits: Vec<_> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4).map(|_| s.spawn(|| ensure_daemon_for_record(&home, &paths, &env, wait))).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let info = read_record(&paths.4);
+        pids.push(info.pid);
+        for hit in &hits {
+            assert_eq!(hit.as_ref(), Some(&(format!("http://{}", info.addr), info.auth_token.clone())), "{hits:?}");
+        }
+        let reply = mcp_tools_list(&format!("http://{}", info.addr), &info.auth_token, &home).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        for pid in pids {
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// H-C3c-02: while a live leader holds the lock, a record with another binary stamp, an old
+    /// epoch, damaged JSON or no regular file is never retired: discovery is read-only, the start
+    /// path adopts or fails without spawning, and guarded retirement refuses; the record, the
+    /// namespace and the leader's socket survive.
+    #[test]
+    fn test_live_leader_is_never_retired_for_stale_or_damaged_metadata() {
+        use std::os::unix::fs::FileTypeExt;
+        let home = daemon_lock_test_home("heldstale");
+        let ns = home.join("staging/zygote_daemon_cas_heldstale000");
+        private_dir(&ns);
+        let (state, socket, marker) = (ns.join("zygote_daemon.json"), ns.join("daemon.sock"), ns.join("old-cas-marker"));
+        let _leader_socket = bind_socket(&socket);
+        fs::write(&marker, b"live namespace").unwrap();
+        let leader = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        let _held = leader.acquire(std::time::Duration::ZERO).unwrap().unwrap();
+        let (exe, spawns) = marker_exe(&home);
+        let paths = (exe, 0, 0, ns.clone(), state.clone());
+        let wait = std::time::Duration::from_millis(50);
+        let survives = |case: &str| {
+            assert!(marker.exists(), "{case}");
+            assert!(fs::symlink_metadata(&socket).unwrap().file_type().is_socket(), "{case}");
+            assert_eq!(spawn_count(&spawns), 0, "{case}");
+        };
+        for (case, bytes) in [
+            ("binary stamp", daemon_record_bytes("127.0.0.1:9", "live", 1, crate::TURBO_LEAN_BUILD_EPOCH, "g")),
+            ("old epoch", daemon_record_bytes("127.0.0.1:9", "live", 0, "epoch-0", "g")),
+            ("damaged", b"{not json".to_vec()),
+        ] {
+            fs::write(&state, &bytes).unwrap();
+            assert_eq!(check_existing_daemon_state_anchored(Some(&home), &state, 0, 0), None, "{case}");
+            assert_eq!(ensure_daemon_for_record(&home, &paths, &Default::default(), wait), None, "{case}");
+            assert!(!retire_dead_daemon_record(&home, &state, "live"), "{case}");
+            let raw = String::from_utf8(bytes.clone()).unwrap();
+            assert!(!retire_daemon_record(&home, &state, Some(&raw), true).unwrap(), "{case}");
+            assert_eq!(fs::read(&state).unwrap(), bytes, "{case}");
+            survives(case);
+        }
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        assert_eq!(ensure_daemon_for_record(&home, &paths, &Default::default(), wait), None);
+        assert!(!retire_dead_daemon_record(&home, &state, "live"));
+        assert!(!retire_daemon_record(&home, &state, None, true).unwrap_or(false));
+        assert!(state.is_dir());
+        survives("unreadable");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// H-C3c-02, real leader: a record of another binary whose credentials the leader does not
+    /// hold (a forged token, or the right token naming another generation), naming the leader's
+    /// or an unrelated process's pid, never gets any process signalled: the start path neither
+    /// spawns nor purges, and the leader and the bystander live on. With the record's own
+    /// credentials the leader stops itself, and only then is it replaced and its namespace purged.
+    #[test]
+    fn test_mismatched_record_replaces_only_an_authenticated_leader() {
+        let exe = built_turbo_lean();
+        let stamp = binary_digest_stamp(&binary_blake3_digest(&exe).unwrap());
+        let home = daemon_lock_test_home("authrepl");
+        let ns = home.join("staging/zygote_daemon_cas_authrepl0000");
+        private_dir(&ns);
+        let (state, socket, marker) = (ns.join("zygote_daemon.json"), ns.join("daemon.sock"), ns.join("old-cas-marker"));
+        let (port, log) = (free_port(), home.join("leader.err"));
+        let mut leader = spawn_fixture_exe(|| managed_serve(&exe, &home, &ns, "tok-live", "gen-live", port, &log)).unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        remember_daemon_socket(&url, &state);
+        let identity = DaemonIdentity {
+            pid: leader.id(),
+            generation: "gen-live".into(),
+            store: canonical_record_path(&home).ok(),
+            exe_stamp: stamp,
+            build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        };
+        wait_for_mcp_transport_child(&url, "tok-live", &socket, Some(&identity), Some(&mut leader)).unwrap();
+        fs::write(&marker, b"old binary cache").unwrap();
+        let mut bystander = Command::new("sleep").arg("120").spawn().unwrap();
+        let mut stale = read_record(&state);
+        stale.exe_mtime_nsec += 1; // another binary's record
+        let (fake, spawns) = marker_exe(&home);
+        let paths = (fake, stamp.0, stamp.1, ns.clone(), state.clone());
+        let wait = std::time::Duration::from_secs(5);
+        // Only this record: the store-wide one still names the leader's genuine identity.
+        let env: std::collections::HashMap<String, String> = [("TURBO_LEAN_REQUIRE_UNIX_DAEMON".to_string(), "1".to_string())].into();
+        for (case, token, generation, pid) in [
+            ("forged token", "forged", "gen-live", leader.id()),
+            ("forged token, bystander pid", "forged", "gen-live", bystander.id()),
+            ("other generation", "tok-live", "gen-other", bystander.id()),
+        ] {
+            let forged = LocalZygoteDaemonInfo { auth_token: token.into(), generation: generation.into(), pid, ..stale.clone() };
+            fs::write(&state, serde_json::to_vec(&forged).unwrap()).unwrap();
+            // Unauthenticated: fail closed, or (once the leader restored its record) adopt it.
+            let hit = ensure_daemon_for_record(&home, &paths, &env, wait);
+            assert!(hit.is_none() || hit == Some((url.clone(), "tok-live".into())), "{case}: {hit:?}");
+            assert_eq!(spawn_count(&spawns), 0, "{case}");
+            assert!(leader.try_wait().unwrap().is_none(), "{case}: the leader was stopped");
+            assert!(bystander.try_wait().unwrap().is_none(), "{case}: the bystander was signalled");
+            assert!(marker.exists(), "{case}: the live namespace was purged");
+            wait_for_mcp_transport_child(&url, "tok-live", &socket, Some(&identity), Some(&mut leader)).unwrap();
+        }
+        // The record's own credentials: the leader stops itself, then a replacement starts in
+        // the purged namespace (the marker executable exits, so nothing is adopted).
+        fs::write(&state, serde_json::to_vec(&stale).unwrap()).unwrap();
+        assert_eq!(ensure_daemon_for_record(&home, &paths, &env, wait), None);
+        assert!(exit_within(&mut leader, 30).success(), "the authenticated leader stops itself");
+        assert_eq!(spawn_count(&spawns), 1);
+        assert!(!marker.exists() && !state.exists());
+        assert!(bystander.try_wait().unwrap().is_none());
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// H-C3c-02: without a leader, retirement still requires the exact generation the client
+    /// observed: a successor's publication (before or during the attempt, under leadership) is
+    /// never retired; an unchanged unled record is reclaimed with its socket, and the start path
+    /// reclaims an unled other-binary namespace before it spawns.
+    #[test]
+    fn test_unled_stale_record_is_retired_only_for_its_own_generation() {
+        let home = daemon_lock_test_home("unled");
+        let ns = home.join("staging/zygote_daemon_cas_unled00000000");
+        private_dir(&ns);
+        let (state, socket) = (ns.join("zygote_daemon.json"), ns.join("daemon.sock"));
+        drop(bind_socket(&socket)); // a dead leader's socket
+        let epoch = crate::TURBO_LEAN_BUILD_EPOCH;
+        let raw1 = String::from_utf8(daemon_record_bytes("127.0.0.1:9", "t1", 0, epoch, "g1")).unwrap();
+        fs::write(&state, &raw1).unwrap();
+        // A successor published after this client observed generation 1.
+        let raw2 = daemon_record_bytes("127.0.0.1:9", "t2", 0, epoch, "g2");
+        fs::write(&state, &raw2).unwrap();
+        assert!(!retire_daemon_record(&home, &state, Some(&raw1), false).unwrap());
+        assert!(!retire_dead_daemon_record(&home, &state, "t1"));
+        assert_eq!(fs::read(&state).unwrap(), raw2);
+        // A successor leading and publishing concurrently with the attempt.
+        let lock = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        let successor = lock.acquire(std::time::Duration::ZERO).unwrap().unwrap();
+        let raw3 = daemon_record_bytes("127.0.0.1:9", "t3", 0, epoch, "g3");
+        std::thread::scope(|s| {
+            s.spawn(|| fs::write(&state, &raw3).unwrap());
+            assert!(!retire_dead_daemon_record(&home, &state, "t2"));
+            assert!(!retire_dead_daemon_record(&home, &state, "t3"));
+        });
+        assert_eq!(fs::read(&state).unwrap(), raw3);
+        assert!(socket.exists());
+        drop(successor);
+        // Unled and unchanged: reclaimed with its socket.
+        assert!(retire_dead_daemon_record(&home, &state, "t3"));
+        assert!(!state.exists() && !socket.exists());
+        // An unled record of another binary: the start path drops its namespace, then spawns.
+        let old = ns.join("old-cas-marker");
+        fs::write(&old, b"old binary cache").unwrap();
+        fs::write(&state, daemon_record_bytes("127.0.0.1:9", "t4", 1, epoch, "g4")).unwrap();
+        let (exe, spawns) = marker_exe(&home);
+        let paths = (exe, 0, 0, ns.clone(), state.clone());
+        assert_eq!(ensure_daemon_for_record(&home, &paths, &Default::default(), std::time::Duration::from_millis(50)), None);
+        assert!(!old.exists() && !state.exists());
+        assert_eq!(spawn_count(&spawns), 1);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// H-C3c-04: relative, `.`/`..` and symlinked spellings of one record and store name one
+    /// leader lock and contend for it; distinct staging namespaces stay independent; an
+    /// unresolvable `..` is refused rather than guessed.
+    #[test]
+    fn test_record_identity_is_canonical_across_path_aliases() {
+        let home = daemon_lock_test_home("alias");
+        let ns = home.join("staging/zygote_daemon_cas_alias0000000");
+        private_dir(&ns);
+        let state = ns.join("zygote_daemon.json");
+        let link = home.with_extension("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let relative = PathBuf::from("../".repeat(cwd.components().count() - 1)).join(state.strip_prefix("/").unwrap());
+        let dotted = home.join("staging/./zygote_daemon_cas_alias0000000/../zygote_daemon_cas_alias0000000/zygote_daemon.json");
+        let linked = link.join(state.strip_prefix(&home).unwrap());
+        let leader = DaemonLeaderLock::for_record(&home, &state).unwrap();
+        let _held = leader.acquire(std::time::Duration::ZERO).unwrap().expect("first leader");
+        for (store, record) in [(&home, &relative), (&home, &dotted), (&link, &linked), (&link, &state)] {
+            let alias = DaemonLeaderLock::for_record(store, record).unwrap();
+            assert_eq!(alias.path(), leader.path(), "{} {}", store.display(), record.display());
+            assert!(alias.acquire(std::time::Duration::ZERO).unwrap().is_none());
+            assert_eq!(alias.probe(), LeaderProbe::Held);
+        }
+        let other = home.join("other/zygote_daemon_cas_alias0000000/zygote_daemon.json");
+        let other_lock = DaemonLeaderLock::for_record(&home, &other).unwrap();
+        assert_ne!(other_lock.path(), leader.path());
+        assert!(other_lock.acquire(std::time::Duration::ZERO).unwrap().is_some());
+        assert!(DaemonLeaderLock::for_record(&home, &home.join("missing/../x/zygote_daemon.json")).is_err());
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// H-C3c-04: an executable replaced with the same size and modification time, by rename or
+    /// in place, is hashed again (the memo keys on the opened file's identity) and selects
+    /// another daemon generation.
+    #[test]
+    fn test_same_size_binary_replacement_is_a_new_daemon_generation() {
+        let dir = daemon_lock_test_home("exe");
+        let exe = dir.join("turbo-lean");
+        let (a, b, c) = (vec![1u8; 8192], vec![2u8; 8192], vec![3u8; 8192]);
+        fs::write(&exe, &a).unwrap();
+        let mtime = fs::metadata(&exe).unwrap().modified().unwrap();
+        let key_a = daemon_paths_key_for_binary_and_cache(&exe, "tc", None).unwrap();
+        assert_eq!(binary_blake3_digest(&exe), Some(*blake3::hash(&a).as_bytes()));
+        let next = dir.join("turbo-lean.new");
+        fs::write(&next, &b).unwrap();
+        fs::File::options().write(true).open(&next).unwrap().set_modified(mtime).unwrap();
+        fs::rename(&next, &exe).unwrap();
+        assert_eq!(fs::metadata(&exe).unwrap().modified().unwrap(), mtime);
+        assert_eq!(binary_blake3_digest(&exe), Some(*blake3::hash(&b).as_bytes()));
+        let key_b = daemon_paths_key_for_binary_and_cache(&exe, "tc", None).unwrap();
+        assert_ne!(key_a, key_b);
+        // In place: only the inode change time moves (past one coarse clock tick).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut file = fs::File::options().write(true).open(&exe).unwrap();
+        file.write_all(&c).unwrap();
+        file.set_modified(mtime).unwrap();
+        drop(file);
+        assert_eq!(fs::metadata(&exe).unwrap().len(), 8192);
+        assert_eq!(binary_blake3_digest(&exe), Some(*blake3::hash(&c).as_bytes()));
+        assert_ne!(daemon_paths_key_for_binary_and_cache(&exe, "tc", None).unwrap(), key_b);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// H-C3c-04: overlapping generations share `<store>/zygote_daemon.json`; an old generation's
+    /// shutdown withdraws only a record that still names it.
+    #[test]
+    fn test_old_generation_shutdown_keeps_newer_generation_record() {
+        let home = daemon_lock_test_home("withdraw");
+        let shared = home.join("zygote_daemon.json");
+        let newer = daemon_record_bytes("127.0.0.1:9", "t-new", 0, crate::TURBO_LEAN_BUILD_EPOCH, "gen-new");
+        fs::write(&shared, &newer).unwrap();
+        assert!(!withdraw_daemon_record(&home, Some(&home), &shared, "gen-old").unwrap());
+        assert_eq!(fs::read(&shared).unwrap(), newer);
+        fs::write(&shared, b"{damaged").unwrap();
+        assert!(!withdraw_daemon_record(&home, Some(&home), &shared, "gen-old").unwrap());
+        assert!(shared.exists());
+        fs::write(&shared, &newer).unwrap();
+        assert!(withdraw_daemon_record(&home, Some(&home), &shared, "gen-new").unwrap());
+        assert!(!shared.exists());
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -3377,6 +4470,107 @@ use super::*;
         let bytes = fs::read(&out).unwrap();
         let _ = fs::remove_file(&out);
         bytes
+    }
+
+    #[test]
+    fn test_worktree_scan_uses_one_stable_observation_and_fails_closed() {
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_scan_{}", next_tmp_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
+        let Ok((_env, lean_bin)) =
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
+        else {
+            return;
+        };
+        if Command::new(&lean_bin).arg("--version").output().is_err() {
+            return;
+        }
+        let wt = fs::canonicalize(&tmp_dir).unwrap();
+        let lib = wt.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib).unwrap();
+        let a = compile_test_olean(&lean_bin, &lib, "ScanA", "def scanA : Nat := 1\n");
+        fs::write(lib.join("ScanA.olean"), &a).unwrap();
+        let lp = lib.to_string_lossy().to_string();
+        let (mods, _, watched) =
+            scan_worktree_modules_and_sources(&wt, &lp, None, &[wt.clone()]).expect("stable scan");
+        let m = &mods["ScanA"];
+        // The module hash is the BLAKE3 of the primary `.olean` bytes (never an entry-description
+        // fallback) and the watched stat is the same object.
+        assert_eq!(m.olean_hash, blake3::hash(&a).to_hex().to_string());
+        let w = watched.iter().find(|w| w.path == lib.join("ScanA.olean")).expect("watched");
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(w.ino, fs::metadata(lib.join("ScanA.olean")).unwrap().ino());
+        // An unparseable artifact is not a module with an empty import list: the scan fails closed.
+        fs::write(lib.join("Broken.olean"), b"not an olean").unwrap();
+        let Err(err) = scan_worktree_modules_and_sources(&wt, &lp, None, &[wt.clone()]) else {
+            panic!("an unparseable `.olean` must fail the scan closed");
+        };
+        assert!(format!("{err:#}").contains("Broken"), "{err:#}");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_cow_cone_digest_binds_transitive_import_bytes() {
+        let tmp_dir = std::env::temp_dir().join(format!("turbo_cone_{}", next_tmp_id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
+        let Ok((_env, lean_bin)) =
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
+        else {
+            return;
+        };
+        if Command::new(&lean_bin).arg("--version").output().is_err() {
+            return;
+        }
+        let lib = tmp_dir.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+        let put = |name: &str, src: &str| {
+            let bytes = compile_test_olean(&lean_bin, &lib, name, src);
+            fs::write(lib.join(format!("{name}.olean")), &bytes).unwrap();
+            bytes
+        };
+        let a1 = put("ConeA", "def coneA : Nat := 1\n");
+        put("ConeB", "import ConeA\ndef coneB : Nat := coneA\n");
+        put(
+            "ConeC",
+            "import ConeB\ntheorem coneC : coneB = coneB := rfl\n",
+        );
+        put("ConeD", "def coneD : Nat := 4\n");
+        let a2 = compile_test_olean(&lean_bin, &lib, "ConeA", "def coneA : Nat := 2\n");
+        assert_ne!(a1, a2);
+        let lp = lib.to_string_lossy().to_string();
+
+        let s1 = ClosureSnapshot::take("ConeC,ConeD", &lp, None);
+        assert!(s1.complete);
+        let d1 = snapshot_cone_digests(&s1);
+        for m in ["ConeA", "ConeB", "ConeC", "ConeD"] {
+            assert!(d1.contains_key(m), "missing cone digest for {m}: {d1:?}");
+        }
+        assert!(!d1.keys().any(|m| m == "Init" || m.starts_with("Init.")));
+        assert_eq!(
+            d1,
+            snapshot_cone_digests(&s1),
+            "cone digests are deterministic"
+        );
+
+        // Swap only `ConeA`'s bytes: `ConeB`/`ConeC` keep identical own bytes (a stale `.olean`
+        // that may no longer typecheck), yet their cone digests must change; `ConeD` must not.
+        fs::write(lib.join("ConeA.olean"), &a2).unwrap();
+        let s2 = ClosureSnapshot::take("ConeC,ConeD", &lp, None);
+        assert!(s2.complete);
+        let d2 = snapshot_cone_digests(&s2);
+        assert_eq!(
+            snapshot_module_artifact_set_digest(&s1, "ConeB"),
+            snapshot_module_artifact_set_digest(&s2, "ConeB"),
+        );
+        for m in ["ConeA", "ConeB", "ConeC"] {
+            assert_ne!(
+                d1[m], d2[m],
+                "{m}'s cone digest must bind its imports' bytes"
+            );
+        }
+        assert_eq!(d1["ConeD"], d2["ConeD"]);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -6768,7 +7962,7 @@ for raw in sys.stdin:
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = crate::module_builder::PackageConfig {
+        let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -6793,6 +7987,8 @@ for raw in sys.stdin:
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -6929,7 +8125,7 @@ for raw in sys.stdin:
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = crate::module_builder::PackageConfig {
+        let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -6954,6 +8150,8 @@ for raw in sys.stdin:
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -7048,7 +8246,7 @@ for raw in sys.stdin:
             fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let lean_bin = bin_dir.join("lean");
-        let root_pkg = crate::module_builder::PackageConfig {
+        let root_pkg = crate::module_builder::PackageConfig { recipes_deferred: None,
             name: "stub_pkg".to_string(),
             base_name: String::new(),
             pkg_root: tmp_dir.clone(),
@@ -7073,6 +8271,8 @@ for raw in sys.stdin:
             inputs: Vec::new(),
             config_digest: "fixture".to_string(),
             pre_recipe_config_digest: String::new(),
+            output_ownership_known: false,
+            output_dirs_known: false,
             unsupported: None,
             native_unsupported: None,
             link_unsupported: None,
@@ -7785,6 +8985,7 @@ for raw in sys.stdin:
             auth_token: tok.to_string(),
             policy: daemon_policy(),
             build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            generation: String::new(),
         };
         fs::write(
             store.root.join("zygote_daemon.json"),
@@ -8658,6 +9859,7 @@ for raw in sys.stdin:
             auth_token: tok.to_string(),
             policy: daemon_policy(),
             build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            generation: String::new(),
         };
         let daemon_json = serde_json::to_vec(&daemon_info).unwrap();
         fs::write(&state_file, &daemon_json).unwrap();
@@ -9415,7 +10617,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 "unified replay_and_audit must NOT record authority for post-replay swapped Leaf.olean"
             );
             assert!(
-                !lookup_bad.is_replayed_in_store(&store2, &cfg, &lean_path_env, &leaf_olean),
+                !lookup_bad.is_replayed_in_store(&store2, &cfg, &lean_path_env, "Sw.Leaf", &leaf_olean),
                 "unified replay_and_audit must NOT record replay authority for post-replay swapped Leaf.olean"
             );
         }));
@@ -9762,7 +10964,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         for m in ["Base", "Leaf"] {
             let olean = olean_dir.join(format!("{m}.olean"));
             assert!(
-                lookup.is_replayed_in_store(&store, &cfg, &lean_path_env, &olean),
+                lookup.is_replayed_in_store(&store, &cfg, &lean_path_env, &format!("Ck.{m}"), &olean),
                 "replayed `Ck.{m}` must be checkpointed despite the later audit failure: {err:#}"
             );
         }
@@ -9945,7 +11147,13 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let store = TurboStore::open(Some(&store_root)).unwrap();
         let replayed = |m: &str| {
             crate::module_builder::ReplayLookupBatchCache::new(&store, &cfg, &lean_path_env)
-                .is_replayed_in_store(&store, &cfg, &lean_path_env, &olean_dir.join(m))
+                .is_replayed_in_store(
+                    &store,
+                    &cfg,
+                    &lean_path_env,
+                    &format!("Rc.{}", m.trim_end_matches(".olean")),
+                    &olean_dir.join(m),
+                )
         };
         for (jobs, modules, kept) in [
             ("1", &["Rc.Base", "Rc.Bad"][..], &["Base.olean"][..]),
