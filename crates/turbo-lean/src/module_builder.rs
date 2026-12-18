@@ -23156,9 +23156,21 @@ lean_lib «Analysis» where
                 ("braced package", verso.replacen("package verso where\n", "package verso := {}\n", 1)),
                 ("parenthesized package", verso.replacen("package verso where\n", "package verso (cfg)\n", 1)),
                 ("no package", verso.replacen("package verso where\n", "\n", 1)),
+                // Review B04-p1 item 1: a bare `package` continued on an indented line.
+                ("where on the next line", verso.replacen("package verso where\n", "package verso\n  where\n  buildDir := \"../../escape\"\n", 1)),
+                ("braces on the next line", verso.replacen("package verso where\n", "package verso\n  { buildDir := \"../../escape\" }\n", 1)),
+                // Item 2: namespace-qualified commands are not field projections.
+                ("_root_.initialize", format!("{verso}\n_root_.initialize x : IO.Ref Nat ← IO.mkRef 0\n")),
+                ("_root_.run_cmd", format!("{verso}\ndef k := 1\n_root_.run_cmd pure ()\n")),
+                ("Lake.DSL.package", format!("{verso}\nLake.DSL.package other\n")),
+                ("projected package", format!("{verso}\ndef q := pkg.package\n")),
             ] {
                 assert!(!check(&src)?, "{case} must fail closed");
             }
+            // A lowercase receiver's field projection named like a command word is not the command.
+            assert!(check(&format!("{verso}\ndef z (pkg : Lake.Package) := pkg.prefix\n"))?);
+            // A bare `package` followed by a column-0 command is fine.
+            assert!(check(&verso.replacen("package verso where\n", "package verso\n\n@[default_target]\nlean_lib Extra\n", 1))?);
             // A `;` inside brackets, a doc comment, a string or an indented command body is not a
             // column-0 separator.
             assert!(check(&format!("{verso}\ndef e : IO Unit := do\n  let x ← pure 1; pure ()\n"))?);
