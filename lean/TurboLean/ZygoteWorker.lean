@@ -2262,18 +2262,46 @@ private def auditSample (phase : String) (n start : Nat) : IO Unit := do
   if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") == some "1" then
     IO.eprintln s!"[audit-cpu] {phase} {n} {(← auditTicks) - start}"
 
-/-- Replay the complete module data `fullModules` onto `base` (shared by the single-module, closure
-    and spine replays, so all three report identical diagnostics). A constant already in `base` must
-    be identical to its module's (or a provable duplicate theorem); `admitImported modName name` runs
-    first and may refuse it. `insertImported` also hands such constants to the kernel replay (the
-    single-module semantics). -/
+/-! ### Per-module replay validator (`--kernel-replay-module`, `--kernel-replay-closure`, spine)
+
+`replayValidatedModules base label mods` is the one entry to kernel replay of complete module data:
+the single-module child, the classic closure child and the forked spine child all call it, so a
+slice the spine rejects is rejected by the classic fallback too. It replays the slice `mods` (name,
+imports, complete module data) onto the imported environment `base` (the module's own imports, the
+closure's frontier imports, or the spine) and accepts only if, for every slice module `m` and
+independently of the other members of the slice:
+
+1. *Names* (refusal): `m` is not anonymous, not named twice and not a `base` module.
+2. *Declaration arrays* (`validatedDeclNames`, before any ownership is computed):
+   `constNames.size = constants.size`, `constNames[i] = constants[i].name` for every `i`, and no
+   name is declared twice. Ownership (`own m`, the slice declarer map) is built only from these
+   validated names, and replay iterates the constants themselves.
+3. *Import closure* (`sliceImportClosure`, refusal): every transitive import of `m` is a slice
+   member or a `base` module whose module data is present, and `m` does not import itself. This
+   defines the closure `C(m)`: the slice members and the `base` module indices `m` reaches.
+4. *References* (`kernelRefsOf`): every name a declaration of `m` refers to is declared by `m`, by
+   a slice member in `C(m)`, or by a `base` module in `C(m)` (`base.getModuleIdxFor?`).
+5. *Collisions*: a constant of `m` already in `base` is owned by a `base` module in `C(m)`, and is
+   then identical or a duplicate theorem whose proof is kernel-checked (`replayFullModulesOnto`).
+6. The kernel replays the union of the slice's constants onto `base`.
+
+Checks 4 and 5 consult only `C(m)`, never the other slice members or the rest of `base`; a
+violation of 1 or 3 is returned as `some reason` before anything is replayed (the spine reports it
+as a refusal, the classic children fail with it), every other violation throws. -/
+
+/-- Replay the complete module data `fullModules` onto `base` (via `replayValidatedModules` only, so
+    every replay reports identical diagnostics). A constant already in `base` must be identical to
+    its module's (or a provable duplicate theorem); `admitImported modName name` runs first and may
+    refuse it. `insertImported` also hands such constants to the kernel replay (the single-module
+    semantics). Each constant is keyed by its own `ConstantInfo.name`. -/
 def replayFullModulesOnto (base : Environment) (fullModules : Array (Name × ModuleData))
     (insertImported : Bool := false) (admitImported : Name → Name → IO Unit := fun _ _ => pure ()) :
     IO Unit := do
   let mut constants : Std.HashMap Name ConstantInfo := {}
   let mut dupProofChecks : Array (Name × TheoremVal) := #[]
   for (modName, full) in fullModules do
-    for name in full.constNames, ci in full.constants do
+    for ci in full.constants do
+      let name := ci.name
       if let some existing := base.find? name then
         admitImported modName name
         if eqConstantInfo ci existing then
@@ -2311,69 +2339,41 @@ def replayFullModulesOnto (base : Environment) (fullModules : Array (Name × Mod
       let msg ← ex.toMessageData {} |>.toString
       throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{modName}` failed kernel check: {msg}"
 
-def replayAuditedModule (moduleName : Name) : IO Unit := do
-  let (mod, full) ← readAuditedModuleParts moduleName
-  let tImport ← auditTicks
-  let (_, imports) ← importModulesCore mod.imports |>.run
-  let base ← finalizeImport imports mod.imports {} 0 false false (isModule := true)
-  auditSample "frontier" 1 tImport
-  if (base.getModuleIdx? moduleName).isSome then
-    throw <| IO.userError s!"`{moduleName}` appears in its own transitive import closure"
-  replayFullModulesOnto base #[(moduleName, full)] (insertImported := true)
+/-- Check 2: the declaration names of `m`'s complete module data `full`, after verifying that
+    `constNames` and `constants` have the same size, agree index by index on the name, and declare
+    no name twice. `importModules` trusts `constNames` without this check, so nothing derives
+    ownership from an unvalidated array. -/
+def validatedDeclNames (m : Name) (full : ModuleData) : Except String NameSet := do
+  if full.constNames.size != full.constants.size then
+    throw s!"`{m}` has malformed module data: {full.constNames.size} constNames but {full.constants.size} constants"
+  let mut own : NameSet := {}
+  for n in full.constNames, ci in full.constants, i in [:full.constants.size] do
+    if n != ci.name then
+      throw s!"`{m}` has malformed module data: constNames[{i}] is `{n}` but constants[{i}] is `{ci.name}`"
+    if own.contains n then
+      throw s!"`{m}` has malformed module data: `{n}` is declared twice"
+    own := own.insert n
+  return own
 
-/-- Recheck a contiguous topological slice of modules against only their frontier imports outside
-    `moduleNames`, verifying fail-closed that none of `moduleNames` was imported into `base`
-    without kernel replay. -/
-def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
-  if moduleNames.isEmpty then
-    return
-  if h : moduleNames.size = 1 then
-    replayAuditedModule moduleNames[0]
-    return
-  let mut targetSet : NameSet := {}
-  for m in moduleNames do
-    if m.isAnonymous then
-      throw <| IO.userError "invalid empty/anonymous module name in replay closure"
-    targetSet := targetSet.insert m
-  let mut frontierImports : Array Import := #[]
-  let mut seenFrontier : NameSet := {}
-  let mut fullModules : Array (Name × ModuleData) := #[]
-  for modName in moduleNames do
-    let (mod, full) ← readAuditedModuleParts modName
-    fullModules := fullModules.push (modName, full)
-    for imp in mod.imports do
-      if !targetSet.contains imp.module && !seenFrontier.contains imp.module then
-        seenFrontier := seenFrontier.insert imp.module
-        frontierImports := frontierImports.push imp
-  let tImport ← auditTicks
-  let (_, imports) ← importModulesCore frontierImports |>.run
-  let base ← finalizeImport imports frontierImports {} 0 false false (isModule := true)
-  auditSample "frontier" moduleNames.size tImport
-  for modName in moduleNames do
-    if (base.getModuleIdx? modName).isSome then
-      throw <| IO.userError s!"replay closure topological invariant violated: `{modName}` imported into base environment"
-  replayFullModulesOnto base fullModules
-
-/-! ### Spine replay (EXP-C04 H-C4c, opt-in `TURBO_LEAN_REPLAY_SPINE=1`)
-
-A `--kernel-replay-spine-server` imports a spine module set once and serves slice replays in CoW
-`fork()` children, so heavy slices stop deserializing their import closure privately. Replaying
-against a superset environment must never accept what the slice's own closure would reject:
-- (a) every import of a slice module is a slice member or a spine module (the spine is import-closed);
-- (b) every name a slice constant's kernel term refers to is declared by that module, by a slice
-  member it transitively imports, or by a spine module in its transitive import closure;
-- (c) no slice module is already in the spine;
-- a constant a slice module shares with the spine must come from its own import closure.
-Refusals (a, c) make the orchestrator use the classic per-slice child; violations of (b) and kernel
-errors fail the child, and the orchestrator then also re-runs the classic child for the diagnostics. -/
-
-/-- Names the kernel resolves while checking `ci`: constants, projected structures, the `Nat` /
-    `String` types of literals, and the inductive-family structure names. -/
+/-- Check 4: the names the kernel resolves while checking `ci`. Contract (pinned v4.36):
+    - every `Expr.const` name and the structure name of every `Expr.proj`, anywhere in `ci.type`,
+      in a definition / theorem / opaque value and in every recursor rule RHS. `Expr.forEachWhere`
+      runs with `stopWhenVisited := false`: it descends into binder domains and bodies, `let`
+      types / values / bodies, application functions and arguments, `mdata` bodies and projection
+      operands, also below a node it reported (a `.proj` operand is therefore visited);
+    - `Nat` / `String` for natural / string literals. Their kernel expansions (`Nat.zero`,
+      `Nat.succ`, `String.ofList`, `Char.ofNat`, `List`) live in `Init.Prelude` with `Nat` and
+      `String`; kernel arithmetic extensions fire only on an explicit `Expr.const`;
+    - all name-valued metadata, per constructor (an explicit match, so a new `ConstantInfo`
+      constructor forces review): the mutual block `all` of definitions, theorems, opaques,
+      inductives and recursors, inductive `ctors`, the constructor's `induct`, and every recursor
+      rule's `ctor`. Axioms and quotients carry no name besides their type (`QuotKind` is an enum).
+    Universe level names, reducibility hints, safety, and numeric fields name no constant. -/
 def kernelRefsOf (ci : ConstantInfo) : IO NameSet := do
   let acc ← IO.mkRef ({} : NameSet)
   let add (n : Name) : IO Unit := acc.modify (·.insert n)
   let visit (e : Expr) : IO Unit :=
-    e.forEachWhere (fun e => e.isConst || e.isProj || e.isLit) fun
+    e.forEachWhere (stopWhenVisited := false) (fun e => e.isConst || e.isProj || e.isLit) fun
       | .const n _ => add n
       | .proj s _ _ => add s
       | .lit (.natVal _) => add `Nat
@@ -2381,9 +2381,11 @@ def kernelRefsOf (ci : ConstantInfo) : IO NameSet := do
       | _ => pure ()
   visit ci.type
   match ci with
-  | .defnInfo v => visit v.value
-  | .thmInfo v => visit v.value
-  | .opaqueInfo v => visit v.value
+  | .axiomInfo _ => pure ()
+  | .quotInfo _ => pure ()
+  | .defnInfo v => v.all.forM add; visit v.value
+  | .thmInfo v => v.all.forM add; visit v.value
+  | .opaqueInfo v => v.all.forM add; visit v.value
   | .inductInfo v => (v.all ++ v.ctors).forM add
   | .ctorInfo v => add v.induct
   | .recInfo v =>
@@ -2391,12 +2393,12 @@ def kernelRefsOf (ci : ConstantInfo) : IO NameSet := do
     for r in v.rules do
       add r.ctor
       visit r.rhs
-  | _ => pure ()
   acc.get
 
-/-- The transitive imports of slice module `m`: spine module indices and slice members. Fails with
-    the refusal reason when an import is neither (check a) or `m` imports itself. -/
-def spineSliceImportClosure (spine : Environment) (sliceImports : Std.HashMap Name (Array Import))
+/-- Check 3: the transitive imports of slice module `m`: `base` module indices and slice members.
+    Fails with the refusal reason when an import is neither, a `base` module has no module data,
+    or `m` imports itself. -/
+def sliceImportClosure (base : Environment) (label : String) (sliceImports : Std.HashMap Name (Array Import))
     (m : Name) : Except String (Std.HashSet Nat × NameSet) := Id.run do
   let mut idxs : Std.HashSet Nat := {}
   let mut members : NameSet := {}
@@ -2410,54 +2412,123 @@ def spineSliceImportClosure (spine : Environment) (sliceImports : Std.HashMap Na
       if !members.contains n then
         members := members.insert n
         work := work ++ imps.map (·.module)
-    else if let some i := spine.getModuleIdx? n then
+    else if let some i := base.getModuleIdx? n then
       if !idxs.contains i.toNat then
+        let some data := base.header.moduleData[i.toNat]?
+          | return .error s!"`{m}` imports `{n}`, whose module data is missing from the {label}"
         idxs := idxs.insert i.toNat
-        work := work ++ ((spine.header.moduleData[i.toNat]?).map (·.imports.map (·.module))).getD #[]
+        work := work ++ data.imports.map (·.module)
     else
-      return .error s!"`{m}` imports `{n}`, which is outside the spine"
+      return .error s!"`{m}` imports `{n}`, which is outside the {label}"
   return .ok (idxs, members)
 
-/-- Replay `moduleNames` against the imported `spine` with checks (a)–(c) (see above); `some reason`
-    refuses the slice without replaying it. -/
-def replaySliceAgainstSpine (spine : Environment) (moduleNames : Array Name) : IO (Option String) := do
-  if moduleNames.isEmpty then
+/-- The per-module replay validator (see above): replay `mods` onto `base` with checks 1–6;
+    `some reason` refuses the slice (checks 1 and 3) without replaying it. `label` names `base` in
+    diagnostics. -/
+def replayValidatedModules (base : Environment) (label : String)
+    (mods : Array (Name × Array Import × ModuleData)) (insertImported : Bool) : IO (Option String) := do
+  if mods.isEmpty then
     return some "empty slice"
   let mut sliceImports : Std.HashMap Name (Array Import) := {}
-  let mut fullModules : Array (Name × ModuleData) := #[]
-  for m in moduleNames do
+  for (m, imports, _) in mods do
     if m.isAnonymous then
       return some "invalid empty/anonymous module name"
     if sliceImports.contains m then
       return some s!"`{m}` is named twice"
-    if (spine.getModuleIdx? m).isSome then
-      return some s!"`{m}` is already in the spine"
-    let (mod, full) ← readAuditedModuleParts m
-    sliceImports := sliceImports.insert m mod.imports
-    fullModules := fullModules.push (m, full)
+    if (base.getModuleIdx? m).isSome then
+      return some s!"`{m}` is already in the {label}"
+    sliceImports := sliceImports.insert m imports
+  let mut owned : Array NameSet := #[]
+  for (m, _, full) in mods do
+    match validatedDeclNames m full with
+    | .ok own => owned := owned.push own
+    | .error e => throw <| IO.userError s!"[TurboLean.ReplayValidator] {e}"
   let mut closures : Std.HashMap Name (Std.HashSet Nat × NameSet) := {}
-  for m in moduleNames do
-    match spineSliceImportClosure spine sliceImports m with
+  for (m, _, _) in mods do
+    match sliceImportClosure base label sliceImports m with
     | .ok c => closures := closures.insert m c
     | .error reason => return some reason
   let mut declarers : Std.HashMap Name (Array Name) := {}
-  for (m, full) in fullModules do
-    for n in full.constNames do
+  for (m, _, _) in mods, own in owned do
+    for n in own do
       declarers := declarers.insert n ((declarers.getD n #[]).push m)
-  for (m, full) in fullModules do
+  for (m, _, full) in mods, own in owned do
     let (idxs, members) := closures.getD m ({}, {})
-    let own : NameSet := full.constNames.foldl (·.insert ·) {}
     for ci in full.constants do
       for r in ← kernelRefsOf ci do
         let inClosure := own.contains r || (declarers.getD r #[]).any members.contains ||
-          (spine.getModuleIdxFor? r).any (idxs.contains ·.toNat)
+          (base.getModuleIdxFor? r).any (idxs.contains ·.toNat)
         if !inClosure then
-          throw <| IO.userError s!"[TurboLean.SpineReplay] `{ci.name}` in `{m}` refers to `{r}`, which is outside the import closure of `{m}`"
-  replayFullModulesOnto spine fullModules (insertImported := moduleNames.size == 1) fun m name => do
+          throw <| IO.userError s!"[TurboLean.ReplayValidator] `{ci.name}` in `{m}` refers to `{r}`, which is outside the import closure of `{m}`"
+  replayFullModulesOnto base (mods.map fun (m, _, full) => (m, full)) insertImported fun m name => do
     let idxs := (closures.getD m ({}, {})).1
-    if !(spine.getModuleIdxFor? name).any (idxs.contains ·.toNat) then
-      throw <| IO.userError s!"[TurboLean.SpineReplay] `{m}` declares `{name}`, which a spine module outside the import closure of `{m}` also declares"
+    if !(base.getModuleIdxFor? name).any (idxs.contains ·.toNat) then
+      throw <| IO.userError s!"[TurboLean.ReplayValidator] `{m}` declares `{name}`, which a {label} module outside the import closure of `{m}` also declares"
   return none
+
+/-- `replayValidatedModules` for the classic children: a refusal is an error. -/
+def replayValidatedModulesOrThrow (base : Environment) (label : String)
+    (mods : Array (Name × Array Import × ModuleData)) (insertImported : Bool) : IO Unit := do
+  if let some reason ← replayValidatedModules base label mods insertImported then
+    throw <| IO.userError s!"[TurboLean.ReplayValidator] {reason}"
+
+def replayAuditedModule (moduleName : Name) : IO Unit := do
+  let (mod, full) ← readAuditedModuleParts moduleName
+  let tImport ← auditTicks
+  let (_, imports) ← importModulesCore mod.imports |>.run
+  let base ← finalizeImport imports mod.imports {} 0 false false (isModule := true)
+  auditSample "frontier" 1 tImport
+  replayValidatedModulesOrThrow base "import closure" #[(moduleName, mod.imports, full)] (insertImported := true)
+
+/-- Recheck a contiguous topological slice of modules against only their frontier imports outside
+    `moduleNames`, each module validated against its own import closure (`replayValidatedModules`),
+    refusing fail-closed any of `moduleNames` imported into `base` without kernel replay. -/
+def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
+  if moduleNames.isEmpty then
+    return
+  if h : moduleNames.size = 1 then
+    replayAuditedModule moduleNames[0]
+    return
+  let mut targetSet : NameSet := {}
+  for m in moduleNames do
+    if m.isAnonymous then
+      throw <| IO.userError "invalid empty/anonymous module name in replay closure"
+    targetSet := targetSet.insert m
+  let mut frontierImports : Array Import := #[]
+  let mut seenFrontier : NameSet := {}
+  let mut mods : Array (Name × Array Import × ModuleData) := #[]
+  for modName in moduleNames do
+    let (mod, full) ← readAuditedModuleParts modName
+    mods := mods.push (modName, mod.imports, full)
+    for imp in mod.imports do
+      if !targetSet.contains imp.module && !seenFrontier.contains imp.module then
+        seenFrontier := seenFrontier.insert imp.module
+        frontierImports := frontierImports.push imp
+  let tImport ← auditTicks
+  let (_, imports) ← importModulesCore frontierImports |>.run
+  let base ← finalizeImport imports frontierImports {} 0 false false (isModule := true)
+  auditSample "frontier" moduleNames.size tImport
+  replayValidatedModulesOrThrow base "frontier" mods (insertImported := false)
+
+/-! ### Spine replay (EXP-C04 H-C4c, opt-in `TURBO_LEAN_REPLAY_SPINE=1`)
+
+A `--kernel-replay-spine-server` imports a spine module set once and serves slice replays in CoW
+`fork()` children, so heavy slices stop deserializing their import closure privately. Replaying
+against a superset environment must never accept what the slice's own closure would reject; the
+children run the same per-module validator as the classic replay (`replayValidatedModules`), with
+the spine as `base`. Its refusals (no import closure inside spine ∪ slice, a slice module already in
+the spine) make the orchestrator use the classic per-slice child; other violations and kernel
+errors fail the child, and the orchestrator then also re-runs the classic child, which rejects
+them the same way, for the diagnostics. -/
+
+/-- Replay `moduleNames` against the imported `spine` (`replayValidatedModules`); `some reason`
+    refuses the slice without replaying it. -/
+def replaySliceAgainstSpine (spine : Environment) (moduleNames : Array Name) : IO (Option String) := do
+  let mut mods : Array (Name × Array Import × ModuleData) := #[]
+  for m in moduleNames do
+    let (mod, full) ← readAuditedModuleParts m
+    mods := mods.push (m, mod.imports, full)
+  replayValidatedModules spine "spine" mods (insertImported := moduleNames.size == 1)
 
 /-- A forked spine child: replay `mods`, print one verdict line on its (socket) stdout, or the
     error on its stderr like an uncaught exception of the classic child. Returns the exit code. -/

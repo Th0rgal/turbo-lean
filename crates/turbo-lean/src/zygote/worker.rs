@@ -763,9 +763,14 @@ pub(crate) const ZYGOTE_SCANNER_VERSION: u32 = 6;
 /// v3: duplicate realized theorems in Lean 4.36 `module` closures are audited for axioms and
 /// kernel-checked under fresh names rather than skipped when already present in `base`.
 /// v4: module audits and direct kernel replays reject runtime panics even on exit 0.
+/// v5: every kernel replay (`--kernel-replay-module`, `--kernel-replay-closure` and the spine)
+/// runs one per-module validator (`replayValidatedModules` in `ZygoteWorker.lean`): consistent
+/// `constNames`/`constants` arrays, and every reference of a module's declarations inside that
+/// module's own import closure, so a closure batch can no longer lend a module constants of
+/// another member it does not import (review C04-02/03/08).
 /// Local audit and replay MACs and portable replay attestations have no scanner
 /// version, so they also need a new replay version to exclude pre-guard evidence.
-pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 4;
+pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 5;
 
 /// Fail-closed provenance gate for every persisted verifier verdict: it must have been vetted
 /// by the current stderr scanner *and* produced under the current kernel replay.
