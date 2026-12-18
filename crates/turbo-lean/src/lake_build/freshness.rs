@@ -4149,12 +4149,16 @@ pub(crate) struct LakeInputSeedPlan {
     /// H-B8), input-bearing dependency libraries and executable `:default` specs.
     pub(crate) dag_seeds: Vec<String>,
     /// Input-bearing executables whose config the reader could not take like Lake
-    /// (`exe.unsupported`: a duplicate root, a refused `srcDir`): `pkg_exe_lake_build_specs`
-    /// yields no spec for them, so nothing refreshes them, and the caller must not record the
-    /// new inputs digest over them (the never-record-over-deferred rule). Root entries are
-    /// live too: a refused ROOT executable fails config resolution only when it is SELECTED
-    /// (a default target, or any target when the package declares none), so a non-default one
-    /// reaches this plan.
+    /// ([`crate::module_builder::exe_refusal_reason`]: a duplicate root, a refused `srcDir`):
+    /// `pkg_exe_lake_build_specs` yields no spec for them, so nothing refreshes them, and the
+    /// caller must not record the new inputs digest over them (the never-record-over-deferred
+    /// rule). Root entries are live too: a refused ROOT executable fails config resolution
+    /// only when it is SELECTED (a default target, or any target when the package declares
+    /// none), so a non-default one reaches this plan. A root deferral can be PERMANENT by
+    /// design: the config may be one Lake accepts (the `srcDir` containment tolerance), and
+    /// the inputs digest - input names and bytes, never target configs - does not move when
+    /// the config is edited, so recording over it once would skip a refresh no later edit
+    /// re-runs.
     pub(crate) unsupported_input_exes: Vec<String>,
     /// Whether the seed lists are live: some package declares Lake file inputs and the project
     /// has a Lake config. When false, `lib_seeds` and `dag_seeds` are empty (the input and
@@ -4217,7 +4221,8 @@ pub(crate) fn lake_input_seed_plan(
     let mut input_libs: Vec<String> = Vec::new();
     let mut input_exes: Vec<String> = Vec::new();
     let mut input_exe_dag_seeds: Vec<String> = Vec::new();
-    let mut unsupported_input_exes_with_reasons: Vec<(String, String)> = Vec::new();
+    // (spec, the reader's reason, whether the executable is the ROOT package's).
+    let mut unsupported_input_exes_with_reasons: Vec<(String, String, bool)> = Vec::new();
     if !cfg.root_pkg.inputs.is_empty() {
         input_libs.extend(
             cfg.root_pkg
@@ -4239,7 +4244,8 @@ pub(crate) fn lake_input_seed_plan(
         for e in refused {
             unsupported_input_exes_with_reasons.push((
                 format!("{}/{}", root_base, e.name),
-                e.unsupported.clone().unwrap_or_default(),
+                crate::module_builder::exe_refusal_reason(e).unwrap_or_default().to_string(),
+                true,
             ));
         }
         for e in kept {
@@ -4272,7 +4278,8 @@ pub(crate) fn lake_input_seed_plan(
             for e in refused {
                 unsupported_input_exes_with_reasons.push((
                     format!("{}/{}", dp_base, e.name),
-                    e.unsupported.clone().unwrap_or_default(),
+                    crate::module_builder::exe_refusal_reason(e).unwrap_or_default().to_string(),
+                    false,
                 ));
             }
             for e in kept {
@@ -4296,21 +4303,40 @@ pub(crate) fn lake_input_seed_plan(
     unsupported_input_exes_with_reasons.sort();
     unsupported_input_exes_with_reasons.dedup();
     if !unsupported_input_exes_with_reasons.is_empty() {
-        // The deferral has no fix inside this run: it clears only when the named package
-        // config changes, so the message carries the reader's reason (the duplicate root and
-        // the config path) rather than an actionless "deferring".
-        let detail: Vec<String> = unsupported_input_exes_with_reasons
-            .iter()
-            .map(|(spec, why)| if why.is_empty() { spec.clone() } else { format!("{spec}: {why}") })
-            .collect();
-        eprintln!(
-            "[turbo-lean] Lake file inputs changed: input-bearing executables with unsupported configs cannot be refreshed, so the inputs digest stays deferred and every later check repeats this refresh until the named package config is fixed ({})",
-            detail.join("; ")
-        );
+        // The deferral has no fix inside this run, and the exits differ by side, so the
+        // message does too. A DEPENDENCY entry clears when the named dependency config is
+        // fixed (a duplicate root, say). A ROOT entry's config can be one Lake accepts
+        // (`srcDir := "../shared"` is the containment tolerance's own case), and fixing it
+        // later cannot refresh what this change skipped: the inputs digest holds input names
+        // and bytes, never target configs, so a config edit does not move it and the catch-up
+        // refresh would never run - which is why the digest stays deferred rather than being
+        // recorded with a warning. The root message names the real choices instead of calling
+        // a valid config broken.
+        let detail = |root: bool| -> Vec<String> {
+            unsupported_input_exes_with_reasons
+                .iter()
+                .filter(|(_, _, r)| *r == root)
+                .map(|(spec, why, _)| if why.is_empty() { spec.clone() } else { format!("{spec}: {why}") })
+                .collect()
+        };
+        let dep_detail = detail(false);
+        if !dep_detail.is_empty() {
+            eprintln!(
+                "[turbo-lean] Lake file inputs changed: input-bearing dependency executables with unsupported configs cannot be refreshed, so the inputs digest stays deferred and every later check repeats this refresh until the named dependency config is fixed ({})",
+                dep_detail.join("; ")
+            );
+        }
+        let root_detail = detail(true);
+        if !root_detail.is_empty() {
+            eprintln!(
+                "[turbo-lean] Lake file inputs changed: input-bearing root executables whose configs the reader refuses cannot be refreshed, so the inputs digest stays deferred and this refresh repeats on every later check; move the executable's sources inside the package, or accept the repeat ({})",
+                root_detail.join("; ")
+            );
+        }
     }
     let unsupported_input_exes: Vec<String> = unsupported_input_exes_with_reasons
         .into_iter()
-        .map(|(spec, _)| spec)
+        .map(|(spec, _, _)| spec)
         .collect();
     let has_pkg_inputs =
         !cfg.root_pkg.inputs.is_empty() || cfg.dep_pkgs.iter().any(|dp| !dp.inputs.is_empty());
