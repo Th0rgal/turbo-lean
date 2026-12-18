@@ -1303,6 +1303,18 @@ impl Drop for ScopedTestBwrapOverride {
     }
 }
 
+pub(crate) fn is_test_bwrap_override_active() -> bool {
+    #[cfg(test)]
+    if TEST_BWRAP_BIN_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some()
+    {
+        return true;
+    }
+    std::env::var_os("TURBO_LEAN_TEST_BWRAP_BIN").is_some()
+}
+
 pub(crate) fn probe_bwrap_sandbox(project: &Path) -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(test_bwrap) = TEST_BWRAP_BIN_OVERRIDE
@@ -1846,6 +1858,57 @@ pub(super) fn build_module_compile_command_with_priority(
         c.arg("--chdir").arg(&node.pkg_root);
         c.arg(&cfg.lean_bin);
         scrub_untrusted_env(&mut c);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::{fs::MetadataExt, process::CommandExt};
+            let explicit_ll = crate::zygote::parse_landlock_mode_from(
+                std::env::var(crate::zygote::SANDBOX_LANDLOCK_ENV)
+                    .ok()
+                    .as_deref(),
+            );
+            let non_setuid = fs::metadata(bwrap_path).is_ok_and(|m| (m.mode() & 0o4000) == 0);
+            let enable_ll = match explicit_ll {
+                Some(false) => false,
+                Some(true) => non_setuid,
+                None => non_setuid && !is_test_bwrap_override_active(),
+            };
+            if enable_ll && crate::zygote::probe_landlock_abi().is_some() {
+                let mut ro_paths: Vec<&Path> = vec![
+                    bwrap_path,
+                    Path::new("/usr"),
+                    Path::new("/bin"),
+                    Path::new("/lib"),
+                    Path::new("/lib64"),
+                    Path::new("/nix"),
+                    Path::new("/run/current-system/sw"),
+                    Path::new("/etc"),
+                    tc_prefix,
+                    cfg.root_pkg.pkg_root.as_path(),
+                ];
+                for dp in &cfg.dep_pkgs {
+                    ro_paths.push(dp.pkg_root.as_path());
+                }
+                if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
+                    ro_paths.push(plugin_dir);
+                }
+                let rw_paths: [&Path; 4] = [
+                    tmp_dir,
+                    Path::new("/tmp"),
+                    Path::new("/proc"),
+                    Path::new("/dev"),
+                ];
+                if let Ok(policy) =
+                    crate::zygote::PreparedLandlockPolicy::build(&ro_paths, &rw_paths, true)
+                {
+                    unsafe {
+                        c.pre_exec(move || {
+                            let _ = policy.apply_in_child()?;
+                            Ok(())
+                        });
+                    }
+                }
+            }
+        }
         c
     } else {
         let mut c = Command::new(&cfg.lean_bin);

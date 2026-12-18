@@ -15375,6 +15375,210 @@ pub fn extract_public_signature(src: &str) -> PublicSignatureSummary {
     }
 }
 
+// --------------------------------------------------------------------------- Declaration-Level Constant-Cone Index (`DeclConeIndex`)
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclConeEntry {
+    pub kind: String,
+    pub sig_blake3: String,
+    /// `None` for `Prop` theorems (`theorem` / `lemma`) so tactic-only proof edits cause zero
+    /// downstream constant invalidation; `Some(blake3)` for computational/type declarations (`def`,
+    /// `abbrev`, `instance`, `inductive`, `structure`, `class`, `opaque`, `axiom`, etc.).
+    pub body_blake3: Option<String>,
+    /// Internal proof digest populated only for `Prop` theorems so intra-module proof edits are
+    /// pinpointed while keeping `body_blake3 == None` for downstream constant-cone propagation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prop_proof_blake3: Option<String>,
+    pub refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclConeIndex {
+    pub module_name: Option<String>,
+    pub decls: std::collections::BTreeMap<String, DeclConeEntry>,
+    /// Digest of non-declaration top-level commands (anonymous instances, attributes, macros,
+    /// syntax, notations, `export`, etc.) whose modification triggers fail-closed module fallback.
+    pub global_effects_blake3: String,
+}
+
+fn extract_decl_cone_ref_tokens(s: &str, self_names: &[&str]) -> Vec<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_lean_interpolated_string_end(s, i).or_else(|| match bytes[i] {
+            b'"' => scan_lean_string_lit_end(s, i),
+            b'\'' => scan_lean_char_lit_end(s, i),
+            b'r' => scan_lean_raw_string_end(s, i),
+            _ => None,
+        }) {
+            i = end;
+            continue;
+        }
+        if let Some((qual_tok, _)) = take_leading_lean_ident(&s[i..]) {
+            let push_if_valid = |cand: &str, set: &mut std::collections::BTreeSet<String>| {
+                if !cand.is_empty()
+                    && !is_lean_keyword_or_builtin(cand)
+                    && !self_names.contains(&cand)
+                {
+                    set.insert(cand.to_string());
+                }
+            };
+            if let Some((first_seg, _)) = qual_tok.split_once('.') {
+                push_if_valid(qual_tok, &mut out);
+                let first_upper = first_seg
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase());
+                if first_upper {
+                    // Preserve parent inductive/structure prefixes (`MyInd.ctor` -> `MyInd`) and
+                    // trailing qualified suffixes (`A.B.fn` -> `B.fn`) without collapsing
+                    // `ModA.foo` onto `ModB.foo`.
+                    let mut prefix_end = 0usize;
+                    for (idx, seg) in qual_tok.split('.').enumerate() {
+                        if idx > 0 {
+                            push_if_valid(&qual_tok[..prefix_end], &mut out);
+                            let suffix = &qual_tok[prefix_end + 1..];
+                            if suffix.contains('.') {
+                                push_if_valid(suffix, &mut out);
+                            }
+                        }
+                        prefix_end += if idx == 0 { seg.len() } else { seg.len() + 1 };
+                    }
+                } else {
+                    // Lowercase receiver (`x.foo`): dot-notation projection can target `<Type>.foo`.
+                    for seg in qual_tok.split('.') {
+                        push_if_valid(seg, &mut out);
+                    }
+                }
+            } else {
+                push_if_valid(qual_tok, &mut out);
+            }
+            i += qual_tok.len();
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap_or('\0');
+        i += ch.len_utf8().max(1);
+    }
+    out.into_iter().collect()
+}
+
+/// Build the per-module [`DeclConeIndex`] from Lean source text.
+pub fn build_decl_cone_index(src: &str, module_name: Option<&str>) -> DeclConeIndex {
+    let clean = strip_lean_comments(src);
+    let mut has_ambiguous_scope = false;
+    let spans = parse_command_spans_tracking_scope(src, &clean, &mut has_ambiguous_scope);
+    let mut scope_stack: Vec<ScopeFrame> = Vec::new();
+    let mut decls = std::collections::BTreeMap::new();
+    let mut global_hasher = blake3::Hasher::new();
+    global_hasher.update(b"turbo-lean-decl-cone-global-v1\n");
+    if has_ambiguous_scope {
+        global_hasher.update(b"ambiguous_scope\n");
+    }
+
+    let mut ingest_decl = |clean_cmd: &str, scopes: &[ScopeFrame]| -> bool {
+        let Some((kind, raw_name)) = classify_any_decl_header(clean_cmd) else {
+            return false;
+        };
+        if raw_name.is_empty() {
+            // Anonymous `instance` or unnamed command: record in `global_effects_blake3`.
+            return false;
+        }
+        let qual_in_file = qualified_decl_name(&raw_name, scopes);
+        let const_name = match module_name {
+            Some(m) if !m.is_empty() && qual_in_file == raw_name && !raw_name.contains('.') => {
+                qual_in_file.clone()
+            }
+            _ => qual_in_file.clone(),
+        };
+        let is_prop_thm = matches!(kind, "theorem" | "lemma");
+        let (sig_part, body_part_opt) = match split_at_top_level_assign(clean_cmd) {
+            Some((sig, body)) => (sig, Some(body)),
+            None => (clean_cmd, None),
+        };
+        let sig_blake3 = hash_normalized_whitespace_hex(sig_part);
+        let (body_blake3, prop_proof_blake3) = if is_prop_thm {
+            let p_hash = body_part_opt.map(hash_normalized_whitespace_hex);
+            (None, p_hash)
+        } else {
+            let b_hash = match body_part_opt {
+                Some(b) => hash_normalized_whitespace_hex(b),
+                None => hash_normalized_whitespace_hex(clean_cmd),
+            };
+            (Some(b_hash), None)
+        };
+        let refs = extract_decl_cone_ref_tokens(clean_cmd, &[raw_name.as_str(), const_name.as_str()]);
+        decls.insert(
+            const_name,
+            DeclConeEntry {
+                kind: kind.to_string(),
+                sig_blake3,
+                body_blake3,
+                prop_proof_blake3,
+                refs,
+            },
+        );
+        true
+    };
+
+    for (span_idx, span) in spans.iter().enumerate() {
+        let trimmed = span.clean_text.trim();
+        if trimmed.is_empty()
+            || trimmed == "module"
+            || trimmed.starts_with("module ")
+            || trimmed == "prelude"
+            || trimmed.starts_with("prelude ")
+            || trimmed.starts_with("import ")
+            || trimmed.starts_with("public import ")
+            || trimmed.starts_with("meta import ")
+            || trimmed.starts_with("public meta import ")
+        {
+            continue;
+        }
+        if let Some((_, inner_spans, _)) = split_mutual_block_subspans(span) {
+            for sub in &inner_spans {
+                if !ingest_decl(sub.clean_text, &scope_stack) {
+                    let norm = normalize_whitespace(sub.clean_text);
+                    if !norm.is_empty() && norm != "mutual" && norm != "end" {
+                        global_hasher.update(norm.as_bytes());
+                        global_hasher.update(b"\n");
+                    }
+                }
+            }
+            update_scope_stack_with_idx(&mut scope_stack, span.orig_text, span_idx);
+            continue;
+        }
+        let is_pure_scope = trimmed.starts_with("namespace ")
+            || trimmed.starts_with("section")
+            || trimmed == "end"
+            || trimmed.starts_with("end ")
+            || trimmed.starts_with("open ")
+            || trimmed.starts_with("variable ")
+            || trimmed.starts_with("variables ")
+            || trimmed.starts_with("universe ")
+            || trimmed.starts_with("universes ");
+        if !ingest_decl(span.clean_text, &scope_stack) && !is_pure_scope {
+            let norm = normalize_whitespace(span.clean_text);
+            if !norm.is_empty() {
+                global_hasher.update(norm.as_bytes());
+                global_hasher.update(b"\n");
+            }
+        }
+        if trimmed.starts_with("export ") {
+            let norm = normalize_whitespace(trimmed);
+            global_hasher.update(norm.as_bytes());
+            global_hasher.update(b"\n");
+        }
+        update_scope_stack_with_idx(&mut scope_stack, span.orig_text, span_idx);
+    }
+
+    DeclConeIndex {
+        module_name: module_name.map(str::to_string),
+        decls,
+        global_effects_blake3: global_hasher.finalize().to_hex().to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -21301,6 +21505,100 @@ opaque rawWrite (fd : UInt32) : IO UInt64
                 "malformed quotation parse-recovery escape must fail closed: {bad_quot}\n{rep_bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn decl_cone_index_prop_proof_irrelevance_vs_def_body_propagation() {
+        let base_v1 = concat!(
+            "namespace Demo.Base\n",
+            "def baseVal (n : Nat) : Nat := n + 1\n",
+            "def untouchedVal : Nat := 42\n",
+            "theorem baseThm (n : Nat) : baseVal n = n + 1 := by rfl\n",
+            "end Demo.Base\n",
+        );
+        let base_prop_edit = concat!(
+            "namespace Demo.Base\n",
+            "def baseVal (n : Nat) : Nat := n + 1\n",
+            "def untouchedVal : Nat := 42\n",
+            "theorem baseThm (n : Nat) : baseVal n = n + 1 := Eq.refl (baseVal n)\n",
+            "end Demo.Base\n",
+        );
+        let base_def_body_edit = concat!(
+            "namespace Demo.Base\n",
+            "def baseVal (n : Nat) : Nat := (n + 1) + 0\n",
+            "def untouchedVal : Nat := 42\n",
+            "theorem baseThm (n : Nat) : baseVal n = n + 1 := by rfl\n",
+            "end Demo.Base\n",
+        );
+        let mid_src = concat!(
+            "import Demo.Base\n",
+            "namespace Demo.Mid\n",
+            "def midVal (n : Nat) : Nat := Demo.Base.baseVal n + 2\n",
+            "theorem midUsesThm (n : Nat) : Demo.Base.baseVal n = n + 1 := Demo.Base.baseThm n\n",
+            "end Demo.Mid\n",
+        );
+        let side_src = concat!(
+            "import Demo.Base\n",
+            "namespace Demo.Side\n",
+            "def sideUntouched : Nat := Demo.Base.untouchedVal + 1\n",
+            "end Demo.Side\n",
+        );
+
+        let idx_v1 = build_decl_cone_index(base_v1, Some("Demo.Base"));
+        let idx_prop = build_decl_cone_index(base_prop_edit, Some("Demo.Base"));
+        let idx_def = build_decl_cone_index(base_def_body_edit, Some("Demo.Base"));
+        let idx_mid = build_decl_cone_index(mid_src, Some("Demo.Mid"));
+        let idx_side = build_decl_cone_index(side_src, Some("Demo.Side"));
+
+        // `Prop` theorem has `body_blake3 == None`, while `def` has `body_blake3 == Some(...)`.
+        assert_eq!(idx_v1.decls["Demo.Base.baseThm"].body_blake3, None);
+        assert!(idx_v1.decls["Demo.Base.baseVal"].body_blake3.is_some());
+
+        // Tactic/proof-only edit on `Prop` theorem: 0 exported constant changes, 0 downstream modules invalidated!
+        let diff_prop = crate::lake_build::diff_decl_cone_index(&idx_v1, &idx_prop);
+        assert_eq!(diff_prop.local_edited_decls, vec!["Demo.Base.baseThm".to_string()]);
+        assert!(diff_prop.exported_changed_decls.is_empty());
+
+        let mut indices_prop = std::collections::BTreeMap::new();
+        indices_prop.insert("Demo.Base".into(), idx_prop);
+        indices_prop.insert("Demo.Mid".into(), idx_mid.clone());
+        indices_prop.insert("Demo.Side".into(), idx_side.clone());
+        let mut imports = std::collections::BTreeMap::new();
+        imports.insert("Demo.Base".into(), vec![]);
+        imports.insert("Demo.Mid".into(), vec!["Demo.Base".into()]);
+        imports.insert("Demo.Side".into(), vec!["Demo.Base".into()]);
+
+        let (_, aff_prop, fallback_prop) = crate::lake_build::propagate_decl_cone_across_modules(
+            &indices_prop,
+            &imports,
+            "Demo.Base",
+            &diff_prop,
+        );
+        assert!(!fallback_prop);
+        assert_eq!(
+            aff_prop,
+            std::collections::BTreeSet::from(["Demo.Base".to_string()]),
+            "Prop proof edit must cause 0 downstream module invalidation"
+        );
+
+        // `def` body edit (even with identical signature): propagates to `Demo.Mid` (`midVal`, `midUsesThm`),
+        // while leaving `Demo.Side` (`sideUntouched`) completely uninvalidated!
+        let diff_def = crate::lake_build::diff_decl_cone_index(&idx_v1, &idx_def);
+        assert_eq!(diff_def.exported_changed_decls, vec!["Demo.Base.baseVal".to_string()]);
+        let mut indices_def = std::collections::BTreeMap::new();
+        indices_def.insert("Demo.Base".into(), idx_def);
+        indices_def.insert("Demo.Mid".into(), idx_mid);
+        indices_def.insert("Demo.Side".into(), idx_side);
+        let (by_mod, aff_def, fallback_def) = crate::lake_build::propagate_decl_cone_across_modules(
+            &indices_def,
+            &imports,
+            "Demo.Base",
+            &diff_def,
+        );
+        assert!(!fallback_def);
+        assert!(aff_def.contains("Demo.Base") && aff_def.contains("Demo.Mid"));
+        assert!(!aff_def.contains("Demo.Side"), "Demo.Side only uses untouchedVal: {by_mod:?}");
+        assert!(by_mod["Demo.Mid"].contains(&"Demo.Mid.midVal".to_string()));
     }
 }
 

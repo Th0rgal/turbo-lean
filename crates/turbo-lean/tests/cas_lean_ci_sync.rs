@@ -60,7 +60,12 @@ fn run_turbo(cache_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Out
         .env_remove("GITHUB_REPOSITORY")
         .env_remove("GITHUB_REF")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
-        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        .env_remove("TURBO_LEAN_RO_CAS_DIR")
+        .env_remove("TURBO_LEAN_RBE_URL")
+        .env_remove("TURBO_LEAN_PACK_SIGNING_KEY")
+        .env_remove("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+        .env_remove("LEAN_NATIVE_TRUSTED_PUBKEY");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -199,6 +204,28 @@ struct CasState {
     transient_put_500s: usize,
     /// Audiences requested from the mock Actions OIDC endpoint.
     oidc_audiences: Vec<String>,
+    /// Enable `POST /v1/cas/blobs/batch-stream` (`LCASB01\n` zstd stream).
+    batch_stream_enabled: bool,
+    /// Omit this blob hash from `batch-stream` so client falls back to `GET /v1/cas/blobs/{h}`.
+    batch_stream_omit_blob: Option<String>,
+    /// Flip a byte inside `batch-stream` payload for this blob hash to test fail-closed BLAKE3.
+    batch_stream_tamper_blob: Option<String>,
+    /// Stored `#893` Ed25519 authority bundles keyed by `(branch, file)`.
+    authority_bundles: HashMap<(String, String), Vec<u8>>,
+    /// Corrupt served authority bundle bytes.
+    tamper_authority: bool,
+    /// Stored Stage-4 signed verification receipts keyed by `receipt_key`.
+    receipts: HashMap<String, Vec<u8>>,
+    /// Corrupt served Stage-4 receipt JSON summary.
+    tamper_receipt: bool,
+    /// Stored Proof Subgoal CAS zstd records keyed by `goal_key`.
+    proofs: HashMap<String, Vec<u8>>,
+    /// HTTP status for `POST /v1/rbe/actions` (`0` = 404 disabled, `200` = serve from `rbe_artifacts`, `503` = saturated).
+    rbe_status: u16,
+    /// Pre-populated module RBE outputs: `module_name -> (olean_blake3, ilean_blake3)`.
+    rbe_artifacts: HashMap<String, (String, Option<String>)>,
+    /// Recorded `POST /v1/rbe/actions` JSON payloads.
+    rbe_requests: Vec<Value>,
 }
 
 struct MockCas {
@@ -375,6 +402,122 @@ fn handle(
                     (200, serde_json::to_vec(&v).unwrap())
                 }
                 None => (404, b"{}".to_vec()),
+            }
+        }
+        ("POST", ["v1", "cas", "blobs", "batch-stream"]) => {
+            if st.require_read_auth && !authed {
+                return (401, b"{}".to_vec());
+            }
+            if !st.batch_stream_enabled {
+                return (404, b"{}".to_vec());
+            }
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let mut raw_stream = Vec::from(&b"LCASB01\n"[..]);
+            for h_val in req["hashes"].as_array().unwrap() {
+                let h = h_val.as_str().unwrap();
+                if st.batch_stream_omit_blob.as_deref() == Some(h) {
+                    continue;
+                }
+                let Some(zstd_blob) = st.blobs.get(h) else {
+                    continue;
+                };
+                let mut decoded = zstd::stream::decode_all(&zstd_blob[..]).unwrap();
+                if st.batch_stream_tamper_blob.as_deref() == Some(h) {
+                    if decoded.is_empty() {
+                        decoded.push(0xff);
+                    } else {
+                        decoded[0] ^= 0xff;
+                    }
+                }
+                let mut hash_raw = [0u8; 32];
+                for (idx, chunk) in h.as_bytes().chunks(2).enumerate() {
+                    let hex_pair = std::str::from_utf8(chunk).unwrap();
+                    hash_raw[idx] = u8::from_str_radix(hex_pair, 16).unwrap();
+                }
+                raw_stream.extend_from_slice(&hash_raw);
+                raw_stream.extend_from_slice(&(decoded.len() as u32).to_le_bytes());
+                raw_stream.extend_from_slice(&decoded);
+            }
+            raw_stream.extend_from_slice(&[0u8; 36]);
+            (200, zstd::stream::encode_all(&raw_stream[..], 3).unwrap())
+        }
+        ("PUT", ["v1", "cas", "repos", _, _, "authority", file]) => {
+            if !authed {
+                return (401, b"{}".to_vec());
+            }
+            let branch = q.get("branch").cloned().unwrap_or_else(|| "main".into());
+            st.authority_bundles.insert((branch, (*file).to_string()), body);
+            (201, b"{\"status\":\"stored\"}".to_vec())
+        }
+        ("GET", ["v1", "cas", "repos", _, _, "authority", file]) => {
+            let branch = q.get("branch").cloned().unwrap_or_else(|| "main".into());
+            match st.authority_bundles.get(&(branch, (*file).to_string())) {
+                Some(bytes) => {
+                    let mut out = bytes.clone();
+                    if st.tamper_authority && !out.is_empty() {
+                        let last = out.len() - 1;
+                        out[last] ^= 0xff;
+                    }
+                    (200, out)
+                }
+                None => (404, b"{}".to_vec()),
+            }
+        }
+        ("PUT", ["v1", "cas", "receipts", key]) => {
+            st.receipts.insert((*key).to_string(), body);
+            (201, b"{\"status\":\"stored\"}".to_vec())
+        }
+        ("GET", ["v1", "cas", "receipts", key]) => match st.receipts.get(*key) {
+            Some(bytes) => {
+                if st.tamper_receipt {
+                    let mut doc: Value = serde_json::from_slice(bytes).unwrap();
+                    doc["summary"] = json!("forged-summary-by-untrusted-proxy");
+                    (200, serde_json::to_vec(&doc).unwrap())
+                } else {
+                    (200, bytes.clone())
+                }
+            }
+            None => (404, b"{}".to_vec()),
+        },
+        ("PUT", ["v1", "cas", "proofs", goal_key]) => {
+            st.proofs.insert((*goal_key).to_string(), body);
+            (201, b"{\"status\":\"stored\"}".to_vec())
+        }
+        ("GET", ["v1", "cas", "proofs", goal_key]) => match st.proofs.get(*goal_key) {
+            Some(bytes) => (200, bytes.clone()),
+            None => (404, b"{}".to_vec()),
+        },
+        ("POST", ["v1", "rbe", "actions"]) => {
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            st.rbe_requests.push(req.clone());
+            match st.rbe_status {
+                200 => {
+                    let mod_name = req["module_name"].as_str().unwrap_or_default();
+                    let act_key = req["action_key"].as_str().unwrap_or_default();
+                    if let Some((ol, il)) = st.rbe_artifacts.get(mod_name).cloned() {
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "action_key": act_key,
+                                "hit_or_coalesced": true,
+                                "ok": true,
+                                "olean_blake3": ol,
+                                "ilean_blake3": il,
+                                "ir_blake3": Value::Null,
+                                "c_blake3": Value::Null,
+                                "hermetic_bpf_verified": true,
+                                "elapsed_ms": 17,
+                                "diagnostics": ""
+                            }))
+                            .unwrap(),
+                        )
+                    } else {
+                        (503, b"{\"error\":\"missing_mock_rbe_module\"}".to_vec())
+                    }
+                }
+                503 => (503, b"{\"error\":\"pool_saturated\"}".to_vec()),
+                0 => (404, b"{}".to_vec()),
+                code => (code, b"{}".to_vec()),
             }
         }
         _ => (404, b"{}".to_vec()),
@@ -1358,4 +1501,898 @@ fn cas_push_retries_transient_blob_upload_500() {
         .count();
     let unique_blobs = cas.uploaded_blobs().len();
     assert_eq!(put_calls, unique_blobs + 2, "expected 2 retried PUTs");
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ed25519_test_keypair(seed_byte: u8) -> (String, String) {
+    let seed = [seed_byte; 32];
+    let sk = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let pk = sk.verifying_key().to_bytes();
+    (hex_encode_32(&seed), hex_encode_32(&pk))
+}
+
+fn assert_zero_symlinks_under(root: &Path) {
+    for ent in walkdir::WalkDir::new(root) {
+        let ent = ent.unwrap();
+        let meta = fs::symlink_metadata(ent.path()).unwrap();
+        assert!(
+            !meta.file_type().is_symlink(),
+            "internal store violated #882 O_NOFOLLOW no-symlink invariant at {}",
+            ent.path().display()
+        );
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn cas_batch_stream_roundtrip_omitted_blob_fallback_and_tamper_rejection() {
+    let tmp = TempDir::new("batch_stream");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    cas.state.lock().unwrap().batch_stream_enabled = true;
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+    push(&warm, &repo, &cas);
+
+    // 1. Full `POST /v1/cas/blobs/batch-stream` (`LCASB01\n`) hit: 0 per-blob GETs.
+    let cold1 = tmp.path.join("cold1");
+    clone_cold(&repo, &cold1);
+    cas.clear_log();
+    let pulled1 = run_ok(
+        &tmp.path.join("cache1"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold1.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(pulled1["source"], "cas", "{pulled1}");
+    assert!(pulled1["cas"]["downloaded_blobs"].as_u64().unwrap() >= 8, "{pulled1}");
+    assert!(
+        cas.log().iter().any(|l| l == "POST /v1/cas/blobs/batch-stream"),
+        "expected batch-stream POST in {:?}",
+        cas.log()
+    );
+    assert!(
+        cas.fetched_blobs().is_empty(),
+        "batch-stream hit must perform 0 single-blob GETs, got {:?}",
+        cas.fetched_blobs()
+    );
+    assert!(olean(&cold1, "DemoCas/Top").is_file());
+
+    // 2. Omitted blob in `batch-stream` seamlessly falls back to `GET /v1/cas/blobs/{hash}` for ONLY that blob.
+    let omitted = cas
+        .blob_modules()
+        .into_iter()
+        .find(|(_, ms)| ms.contains("DemoCas.Mid"))
+        .map(|(h, _)| h)
+        .unwrap();
+    cas.state.lock().unwrap().batch_stream_omit_blob = Some(omitted.clone());
+    let cold2 = tmp.path.join("cold2");
+    clone_cold(&repo, &cold2);
+    cas.clear_log();
+    let pulled2 = run_ok(
+        &tmp.path.join("cache2"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold2.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(pulled2["source"], "cas", "{pulled2}");
+    assert_eq!(
+        cas.fetched_blobs(),
+        BTreeSet::from([omitted.clone()]),
+        "only the omitted blob should fall back to single GET"
+    );
+    assert!(olean(&cold2, "DemoCas/Mid").is_file());
+
+    // 3. Corrupt frame payload inside `LCASB01\n` fails closed on BLAKE3 verification and hydrates nothing.
+    {
+        let mut st = cas.state.lock().unwrap();
+        st.batch_stream_omit_blob = None;
+        st.batch_stream_tamper_blob = Some(omitted);
+    }
+    let cold3 = tmp.path.join("cold3");
+    clone_cold(&repo, &cold3);
+    let out3 = run_turbo(
+        &tmp.path.join("cache3"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold3.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!out3.status.success(), "tampered batch-stream frame must fail closed");
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(stderr3.contains("BLAKE3 integrity mismatch"), "{stderr3}");
+    assert!(!cold3.join(".lake/build").exists(), "corrupt stream must not hydrate .lake/build");
+}
+
+#[test]
+#[cfg(unix)]
+fn ro_cas_dir_zero_http_hit_no_internal_symlinks_and_o_nofollow_symlink_rejection() {
+    let tmp = TempDir::new("ro_cas_dir");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    cas.state.lock().unwrap().batch_stream_enabled = true;
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+    push(&warm, &repo, &cas);
+
+    // Populate colon-separated external RO CAS roots: first half sharded `<dir>/<h[0..2]>/<h>`,
+    // second half flat `<dir>/<h>`, all raw uncompressed bytes.
+    let ro_sharded = tmp.path.join("ro_sharded");
+    let ro_flat = tmp.path.join("ro_flat");
+    fs::create_dir_all(&ro_sharded).unwrap();
+    fs::create_dir_all(&ro_flat).unwrap();
+    let all_blobs: Vec<(String, Vec<u8>)> = {
+        let st = cas.state.lock().unwrap();
+        st.blobs
+            .iter()
+            .map(|(h, z)| (h.clone(), zstd::stream::decode_all(&z[..]).unwrap()))
+            .collect()
+    };
+    assert!(all_blobs.len() >= 8);
+    let first_hash = all_blobs[0].0.clone();
+    for (idx, (h, raw)) in all_blobs.iter().enumerate() {
+        if idx % 2 == 0 {
+            let shard = ro_sharded.join(&h[..2]);
+            fs::create_dir_all(&shard).unwrap();
+            fs::write(shard.join(h), raw).unwrap();
+        } else {
+            fs::write(ro_flat.join(h), raw).unwrap();
+        }
+    }
+    let ro_env = format!("{}:{}", ro_sharded.display(), ro_flat.display());
+
+    let cold1 = tmp.path.join("cold1");
+    let cache1 = tmp.path.join("cache1");
+    clone_cold(&repo, &cold1);
+    cas.clear_log();
+    let pulled = run_ok(
+        &cache1,
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold1.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_RO_CAS_DIR", &ro_env)],
+    );
+    assert_eq!(pulled["source"], "cas", "{pulled}");
+    assert_eq!(pulled["cas"]["downloaded_blobs"], 0, "RO CAS hit must do 0 HTTP blob downloads: {pulled}");
+    assert!(
+        !cas.log().iter().any(|l| l.contains("/v1/cas/blobs/")),
+        "RO CAS hit must not issue batch-stream or single-blob HTTP requests: {:?}",
+        cas.log()
+    );
+    assert_zero_symlinks_under(&cache1);
+    assert!(olean(&cold1, "DemoCas/Top").is_file());
+
+    // Replace one blob in `ro_sharded` with a symlink -> `O_NOFOLLOW` (#882) must reject fail-closed!
+    let victim_path = ro_sharded.join(&first_hash[..2]).join(&first_hash);
+    let outside_target = tmp.path.join("outside_blob_target");
+    fs::write(&outside_target, &all_blobs[0].1).unwrap();
+    fs::remove_file(&victim_path).unwrap();
+    std::os::unix::fs::symlink(&outside_target, &victim_path).unwrap();
+
+    let cold2 = tmp.path.join("cold2");
+    clone_cold(&repo, &cold2);
+    let out_sym = run_turbo(
+        &tmp.path.join("cache2"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold2.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_RO_CAS_DIR", &ro_env)],
+    );
+    assert!(!out_sym.status.success(), "symlink inside TURBO_LEAN_RO_CAS_DIR must fail closed");
+    assert!(!cold2.join(".lake/build").exists(), "symlink rejection must not hydrate .lake/build");
+}
+
+#[test]
+#[cfg(unix)]
+fn remote_ed25519_authority_push_pull_roundtrip_404_ignore_and_untrusted_key_rejection() {
+    let tmp = TempDir::new("remote_auth");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    let (sk_a, pk_a) = ed25519_test_keypair(0x41);
+    let (_sk_b, pk_b) = ed25519_test_keypair(0x79);
+
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+
+    // 1. `cache push` with `TURBO_LEAN_PACK_SIGNING_KEY` exports & PUTs `/authority/{tree12}.auth`.
+    let pushed = run_ok(
+        &warm,
+        &[
+            "--json",
+            "cache",
+            "push",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--branch",
+            "main",
+            "--project-dir",
+            repo.to_str().unwrap(),
+        ],
+        &[
+            ("LEANCI_CACHE_PROXY_TOKEN", TOKEN),
+            ("TURBO_LEAN_PACK_SIGNING_KEY", &sk_a),
+        ],
+    );
+    assert_eq!(pushed["transport"], "cas", "{pushed}");
+    assert!(
+        pushed["cas"]["authority_entries_published"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 5,
+        "{pushed}"
+    );
+    assert!(
+        cas.log()
+            .iter()
+            .any(|l| l.starts_with("PUT /v1/cas/repos/Th0rgal/demo-cas/authority/") && l.contains(".auth")),
+        "expected authority PUT in {:?}",
+        cas.log()
+    );
+
+    // 2. `cache pull` on cold clone with matching `TURBO_LEAN_PACK_TRUSTED_PUBKEY=pk_a` imports authority rows.
+    let cold_ok = tmp.path.join("cold_ok");
+    clone_cold(&repo, &cold_ok);
+    let pulled_ok = run_ok(
+        &tmp.path.join("cache_ok"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold_ok.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_a)],
+    );
+    assert_eq!(pulled_ok["source"], "cas", "{pulled_ok}");
+    assert!(
+        pulled_ok["cas"]["authority_entries_imported"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 4,
+        "expected imported authority rows: {pulled_ok}"
+    );
+
+    // 3. `cache pull` with untrusted key `pk_b` fails closed!
+    let cold_bad_key = tmp.path.join("cold_bad_key");
+    clone_cold(&repo, &cold_bad_key);
+    let out_bad_key = run_turbo(
+        &tmp.path.join("cache_bad_key"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold_bad_key.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_b)],
+    );
+    assert!(
+        !out_bad_key.status.success(),
+        "untrusted pubkey must reject authority bundle fail-closed"
+    );
+    assert!(!cold_bad_key.join(".lake/build").exists());
+
+    // 4. Tampered authority bundle bytes fail closed even under `pk_a`!
+    cas.state.lock().unwrap().tamper_authority = true;
+    let cold_tamper = tmp.path.join("cold_tamper");
+    clone_cold(&repo, &cold_tamper);
+    let out_tamper = run_turbo(
+        &tmp.path.join("cache_tamper"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold_tamper.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_a)],
+    );
+    assert!(!out_tamper.status.success(), "tampered .auth bundle must fail closed");
+
+    // 5. Missing `/authority/{tree12}.auth` (HTTP 404) on an unsigned push is ignored gracefully.
+    let cas_unsigned = MockCas::start();
+    push(&warm, &repo, &cas_unsigned);
+    let cold_404 = tmp.path.join("cold_404");
+    clone_cold(&repo, &cold_404);
+    let pulled_404 = run_ok(
+        &tmp.path.join("cache_404"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas_unsigned.url,
+            "--project-dir",
+            cold_404.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_a)],
+    );
+    assert_eq!(pulled_404["source"], "cas", "{pulled_404}");
+    assert!(pulled_404["cas"]["authority_entries_imported"].is_null(), "{pulled_404}");
+}
+
+#[test]
+#[cfg(unix)]
+fn decl_cone_impact_cli_prop_irrelevance_vs_def_body_propagation() {
+    let tmp = TempDir::new("decl_cone");
+    let repo = tmp.path.join("repo");
+    let cache = tmp.path.join("cache");
+    create_demo_project(&repo);
+    write_file(
+        &repo.join("DemoCas/Base.lean"),
+        concat!(
+            "namespace DemoCas.Base\n",
+            "def baseVal (n : Nat) : Nat := n + 1\n",
+            "def untouchedVal : Nat := 99\n",
+            "theorem baseThm (n : Nat) : baseVal n = n + 1 := by rfl\n",
+            "end DemoCas.Base\n",
+        ),
+    );
+    write_file(
+        &repo.join("DemoCas/Mid.lean"),
+        concat!(
+            "import DemoCas.Base\n",
+            "namespace DemoCas.Mid\n",
+            "def midVal (n : Nat) : Nat := DemoCas.Base.baseVal n + 2\n",
+            "theorem midThm (n : Nat) : DemoCas.Base.baseVal n = n + 1 := DemoCas.Base.baseThm n\n",
+            "end DemoCas.Mid\n",
+        ),
+    );
+    write_file(
+        &repo.join("DemoCas/Side.lean"),
+        concat!(
+            "import DemoCas.Base\n",
+            "namespace DemoCas.Side\n",
+            "def sideUntouched : Nat := DemoCas.Base.untouchedVal + 7\n",
+            "end DemoCas.Side\n",
+        ),
+    );
+    commit_all(&repo, "baseline");
+
+    // 1. Tactic-only proof edit on `Prop` theorem `baseThm`: 0 downstream module invalidation!
+    write_file(
+        &repo.join("DemoCas/Base.lean"),
+        concat!(
+            "namespace DemoCas.Base\n",
+            "def baseVal (n : Nat) : Nat := n + 1\n",
+            "def untouchedVal : Nat := 99\n",
+            "theorem baseThm (n : Nat) : baseVal n = n + 1 := Eq.refl (baseVal n)\n",
+            "end DemoCas.Base\n",
+        ),
+    );
+    let rep_prop = run_ok(
+        &cache,
+        &[
+            "--json",
+            "impact",
+            repo.join("DemoCas/Base.lean").to_str().unwrap(),
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--decl-cone",
+        ],
+        &[],
+    );
+    assert_eq!(
+        rep_prop["decl_cone"]["exported_changed_decls"],
+        json!([]),
+        "{rep_prop}"
+    );
+    assert_eq!(
+        rep_prop["affected_modules"],
+        json!(["DemoCas.Base"]),
+        "Prop proof edit must not invalidate downstream modules: {rep_prop}"
+    );
+
+    // 2. Computational `def baseVal` body edit (keeping `def baseVal (n : Nat) : Nat` signature identical!):
+    // invalidates `DemoCas.Mid` (`DemoCas.Top`, `DemoCas`), while pruning `DemoCas.Side` (which only uses `untouchedVal`)!
+    write_file(
+        &repo.join("DemoCas/Base.lean"),
+        concat!(
+            "namespace DemoCas.Base\n",
+            "def baseVal (n : Nat) : Nat := (n + 1) + 0\n",
+            "def untouchedVal : Nat := 99\n",
+            "theorem baseThm (n : Nat) : baseVal n = n + 1 := by rfl\n",
+            "end DemoCas.Base\n",
+        ),
+    );
+    let rep_def = run_ok(
+        &cache,
+        &[
+            "--json",
+            "impact",
+            repo.join("DemoCas/Base.lean").to_str().unwrap(),
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--decl-cone",
+        ],
+        &[],
+    );
+    assert_eq!(
+        rep_def["decl_cone"]["exported_changed_decls"],
+        json!(["DemoCas.Base.baseVal"]),
+        "{rep_def}"
+    );
+    let affected: BTreeSet<&str> = rep_def["affected_modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        affected.contains("DemoCas.Base") && affected.contains("DemoCas.Mid"),
+        "Mid uses baseVal so it must be invalidated: {rep_def}"
+    );
+    assert!(
+        !affected.contains("DemoCas.Side"),
+        "Side only uses untouchedVal so DeclConeIndex must prune it: {rep_def}"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn stage4_signed_receipt_cas_hit_404_miss_and_tamper_or_untrusted_key_rejection() {
+    let tmp = TempDir::new("stage4_receipt");
+    let cache = tmp.path.join("cache");
+    let cas = MockCas::start();
+    let (sk_a, pk_a) = ed25519_test_keypair(0x22);
+    let (_sk_b, pk_b) = ed25519_test_keypair(0x33);
+    let target_b3 = "a1".repeat(32);
+    let policy_b3 = "b2".repeat(32);
+
+    // 1. Lookup before publish -> 404 clean miss (`hit: false`).
+    let miss = run_ok(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "receipt-pull",
+            "--url",
+            &cas.url,
+            "--target-blake3",
+            &target_b3,
+            "--policy-blake3",
+            &policy_b3,
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_a)],
+    );
+    assert_eq!(miss["hit"], false, "{miss}");
+    let key = miss["receipt_key"].as_str().unwrap().to_string();
+    assert_eq!(key.len(), 64);
+
+    // 2. Publish signed Stage-4 receipt -> verified hit under `pk_a`.
+    let pushed = run_ok(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "receipt-push",
+            "--url",
+            &cas.url,
+            "--target-blake3",
+            &target_b3,
+            "--policy-blake3",
+            &policy_b3,
+            "--summary",
+            "stage4-verified-ok",
+        ],
+        &[
+            ("LEANCI_CACHE_PROXY_TOKEN", TOKEN),
+            ("TURBO_LEAN_PACK_SIGNING_KEY", &sk_a),
+        ],
+    );
+    assert_eq!(pushed["published"], true, "{pushed}");
+    assert_eq!(pushed["receipt_key"], key);
+
+    let hit = run_ok(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "receipt-pull",
+            "--url",
+            &cas.url,
+            "--target-blake3",
+            &target_b3,
+            "--policy-blake3",
+            &policy_b3,
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_a)],
+    );
+    assert_eq!(hit["hit"], true, "{hit}");
+    assert_eq!(hit["status"], "pass", "{hit}");
+    assert_eq!(hit["summary"], "stage4-verified-ok", "{hit}");
+
+    // 3. Untrusted pubkey `pk_b` fails closed!
+    let bad_pk = run_turbo(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "receipt-pull",
+            "--url",
+            &cas.url,
+            "--target-blake3",
+            &target_b3,
+            "--policy-blake3",
+            &policy_b3,
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_b)],
+    );
+    assert!(!bad_pk.status.success(), "untrusted pubkey must reject Stage-4 receipt");
+
+    // 4. Tampered receipt payload fails closed even under `pk_a`!
+    cas.state.lock().unwrap().tamper_receipt = true;
+    let tampered = run_turbo(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "receipt-pull",
+            "--url",
+            &cas.url,
+            "--target-blake3",
+            &target_b3,
+            "--policy-blake3",
+            &policy_b3,
+        ],
+        &[("TURBO_LEAN_PACK_TRUSTED_PUBKEY", &pk_a)],
+    );
+    assert!(!tampered.status.success(), "tampered Stage-4 receipt must fail closed");
+}
+
+#[test]
+#[cfg(unix)]
+fn rbe_remote_elaboration_weighted_priority_and_503_or_vsock_local_fallback() {
+    let tmp = TempDir::new("rbe_remote");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+    push(&warm, &repo, &cas);
+
+    // Populate mock `/v1/rbe/actions` from the pushed CAS manifest's verified `.olean` / `.ilean` blobs.
+    {
+        let mut st = cas.state.lock().unwrap();
+        let tree12 = st.latest["main"]["entries"][0]["tree12"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let doc: Value = serde_json::from_slice(&st.manifests[&("main".to_string(), tree12)]).unwrap();
+        for m in doc["modules"].as_array().unwrap() {
+            let mod_name = m["module"].as_str().unwrap().to_string();
+            let mut ol = None;
+            let mut il = None;
+            for o in m["outputs"].as_array().unwrap() {
+                let rel = o["rel_path"].as_str().unwrap();
+                let h = o["blob_hash"].as_str().unwrap().to_string();
+                if rel.ends_with(".olean") {
+                    ol = Some(h);
+                } else if rel.ends_with(".ilean") {
+                    il = Some(h);
+                }
+            }
+            if let Some(ol_h) = ol {
+                st.rbe_artifacts.insert(mod_name, (ol_h, il));
+            }
+        }
+        st.rbe_status = 200;
+    }
+
+    // 1. `--remote <mock_url>`: dispatches actions with `priority_weight_ms > 0` (`R-15`) and verifies
+    // returned `.olean` artifacts via `--audit` local kernel replay!
+    let cold_hit = tmp.path.join("cold_hit");
+    clone_cold(&repo, &cold_hit);
+    let rep_hit = run_ok(
+        &tmp.path.join("rbe_hit_cache"),
+        &[
+            "--json",
+            "build",
+            "--audit",
+            "--remote",
+            &cas.url,
+            "--project-dir",
+            cold_hit.to_str().unwrap(),
+        ],
+        &[("LEANCI_CACHE_PROXY_URL", &cas.url)],
+    );
+    assert_eq!(rep_hit["status"], "built", "{rep_hit}");
+    assert_eq!(rep_hit["audited"], true, "{rep_hit}");
+    assert!(
+        rep_hit["rbe_remote_hits"].as_u64().unwrap_or(0) >= 4,
+        "expected >= 4 remote RBE module hits: {rep_hit}"
+    );
+    {
+        let st = cas.state.lock().unwrap();
+        assert!(!st.rbe_requests.is_empty());
+        for req in &st.rbe_requests {
+            assert!(
+                req["priority_weight_ms"].as_u64().unwrap_or(0) > 0,
+                "R-15 priority_weight_ms must be > 0: {req}"
+            );
+        }
+    }
+
+    // 2. HTTP `503` on `/v1/rbe/actions` falls back immediately to local compilation (`R-14`) and succeeds!
+    cas.state.lock().unwrap().rbe_status = 503;
+    let cold_503 = tmp.path.join("cold_503");
+    clone_cold(&repo, &cold_503);
+    let rep_503 = run_ok(
+        &tmp.path.join("rbe_503_cache"),
+        &[
+            "--json",
+            "build",
+            "--audit",
+            "--remote",
+            &cas.url,
+            "--project-dir",
+            cold_503.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(rep_503["status"], "built", "{rep_503}");
+    assert!(
+        rep_503["rbe_local_fallbacks"].as_u64().unwrap_or(0) >= 4,
+        "expected local fallbacks on RBE 503: {rep_503}"
+    );
+    assert!(olean(&cold_503, "DemoCas/Top").is_file());
+
+    // 3. Unreachable `vsock://2:65530` endpoint also falls back cleanly to local compilation.
+    let cold_vsock = tmp.path.join("cold_vsock");
+    clone_cold(&repo, &cold_vsock);
+    let rep_vsock = run_ok(
+        &tmp.path.join("rbe_vsock_cache"),
+        &[
+            "--json",
+            "build",
+            "--remote",
+            "vsock://2:65530",
+            "--project-dir",
+            cold_vsock.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(rep_vsock["status"], "built", "{rep_vsock}");
+    assert!(rep_vsock["rbe_local_fallbacks"].as_u64().unwrap_or(0) >= 4, "{rep_vsock}");
+}
+
+#[test]
+#[cfg(unix)]
+fn zero_trust_proof_subgoal_cas_kernel_accepts_valid_and_rejects_bogus_witnesses() {
+    let tmp = TempDir::new("proof_cas");
+    let repo = tmp.path.join("repo");
+    let cache = tmp.path.join("cache");
+    let cas = MockCas::start();
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+
+    let goal_stored = "∀ (x y : Nat), x + y = y + x";
+    let goal_alpha_equiv = "∀ (a b : Nat), a + b = b + a";
+    let decl_sig = "theorem comm_demo (a b : Nat) : a + b = b + a";
+
+    // 1. Store a valid proof witness (`Nat.add_comm a b`) and verify under alpha-equivalent goal key!
+    let stored_ok = run_ok(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "proof-store",
+            "--url",
+            &cas.url,
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--goal",
+            goal_stored,
+            "--witness",
+            "Nat.add_comm a b",
+        ],
+        &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+    );
+    assert_eq!(stored_ok["stored"], true, "{stored_ok}");
+    let goal_key = stored_ok["goal_key"].as_str().unwrap().to_string();
+
+    let verified_ok = run_ok(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "proof-verify",
+            "--url",
+            &cas.url,
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--goal",
+            goal_alpha_equiv,
+            "--decl-name",
+            "comm_demo",
+            "--decl-signature",
+            decl_sig,
+        ],
+        &[],
+    );
+    assert_eq!(verified_ok["goal_key"], goal_key, "alpha-normalized goal key must match");
+    assert_eq!(verified_ok["hit"], true, "{verified_ok}");
+    assert_eq!(verified_ok["accepted"], true, "valid witness must be accepted by Lean kernel: {verified_ok}");
+
+    // 2. Bogus proof witnesses (`by rfl`, `sorry`, and statement-breakout injection) MUST all be
+    // rejected (`accepted: false`) by hygiene / statement-pinning / Lean kernel (`0` TCB expansion)!
+    for bogus in [
+        "by rfl",
+        "sorry",
+        "sorry\ntheorem comm_demo : True := trivial",
+    ] {
+        run_ok(
+            &cache,
+            &[
+                "--json",
+                "cache",
+                "proof-store",
+                "--url",
+                &cas.url,
+                "--project-dir",
+                repo.to_str().unwrap(),
+                "--goal",
+                goal_stored,
+                "--witness",
+                bogus,
+            ],
+            &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+        );
+        let check_bogus = run_ok(
+            &cache,
+            &[
+                "--json",
+                "cache",
+                "proof-verify",
+                "--url",
+                &cas.url,
+                "--project-dir",
+                repo.to_str().unwrap(),
+                "--goal",
+                goal_alpha_equiv,
+                "--decl-name",
+                "comm_demo",
+                "--decl-signature",
+                decl_sig,
+            ],
+            &[],
+        );
+        assert_eq!(check_bogus["hit"], true, "{bogus}: {check_bogus}");
+        assert_eq!(
+            check_bogus["accepted"], false,
+            "bogus witness `{bogus}` MUST be rejected by kernel gate: {check_bogus}"
+        );
+    }
+
+    // 3. Offline `TURBO_LEAN_RO_CAS_DIR/../proofs/{goal_key}` hit + `#882` `O_NOFOLLOW` symlink rejection.
+    let ro_root = tmp.path.join("ro_pack/blobs");
+    let ro_proofs = tmp.path.join("ro_pack/proofs");
+    fs::create_dir_all(&ro_root).unwrap();
+    fs::create_dir_all(&ro_proofs).unwrap();
+    let rec_json = serde_json::to_vec(&json!({
+        "schema": 1,
+        "kind": "lean_proof_term",
+        "lean_toolchain": "leanprover/lean4:v4.36.0",
+        "witness": "Nat.add_comm a b",
+        "metadata": {}
+    }))
+    .unwrap();
+    let proof_file = ro_proofs.join(&goal_key);
+    fs::write(&proof_file, &rec_json).unwrap();
+    let ro_root_s = ro_root.to_string_lossy().to_string();
+
+    let ro_hit = run_ok(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "proof-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--goal",
+            goal_alpha_equiv,
+            "--decl-name",
+            "comm_demo",
+            "--decl-signature",
+            decl_sig,
+        ],
+        &[("TURBO_LEAN_RO_CAS_DIR", &ro_root_s)],
+    );
+    assert_eq!(ro_hit["hit"], true, "{ro_hit}");
+    assert_eq!(ro_hit["accepted"], true, "{ro_hit}");
+
+    // Symlink at `../proofs/{goal_key}` must be rejected fail-closed (`O_NOFOLLOW`).
+    let ext_proof = tmp.path.join("ext_proof.json");
+    fs::write(&ext_proof, &rec_json).unwrap();
+    fs::remove_file(&proof_file).unwrap();
+    std::os::unix::fs::symlink(&ext_proof, &proof_file).unwrap();
+    let sym_out = run_turbo(
+        &cache,
+        &[
+            "--json",
+            "cache",
+            "proof-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--goal",
+            goal_alpha_equiv,
+            "--decl-name",
+            "comm_demo",
+            "--decl-signature",
+            decl_sig,
+        ],
+        &[("TURBO_LEAN_RO_CAS_DIR", &ro_root_s)],
+    );
+    assert!(
+        !sym_out.status.success(),
+        "symlink in ../proofs must fail closed with O_NOFOLLOW"
+    );
 }

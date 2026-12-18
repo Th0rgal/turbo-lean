@@ -4362,6 +4362,9 @@ impl TurboStore {
                 None => Some(if dst_in_lake_build { "copy" } else { "hardlink" }),
                 installed => installed,
             };
+            if out.size_bytes >= OLEAN_HUGEPAGE_COLLAPSE_MIN_BYTES as u64 && out.rel_path.ends_with(".olean") {
+                collapse_olean_file_hugepages(&canon_root.join(&out.rel_path));
+            }
             if let Some(m) = mode {
                 db_updates.push((&out.rel_path, &out.blob_hash, m));
             }
@@ -8489,6 +8492,245 @@ fn install_blob_in_dir_checked(
     let result = install();
     unsafe { libc::unlinkat(parent, dir.as_ptr(), libc::AT_REMOVEDIR); }
     result
+}
+
+/// Environment variable supplying colon-separated external read-only uncompressed CAS roots.
+pub const RO_CAS_DIR_ENV: &str = "TURBO_LEAN_RO_CAS_DIR";
+/// Minimum `.olean` size (`2 MiB`) eligible for best-effort `MADV_COLLAPSE` / `MADV_HUGEPAGE`.
+pub const OLEAN_HUGEPAGE_COLLAPSE_MIN_BYTES: usize = 2 * 1024 * 1024;
+/// Linux `MADV_COLLAPSE` advice constant (`include/uapi/asm-generic/mman-common.h`).
+pub const LINUX_MADV_COLLAPSE: libc::c_int = 25;
+
+/// Parse `TURBO_LEAN_RO_CAS_DIR` (colon-separated read-only external CAS directories).
+pub fn parse_ro_cas_dirs_from(raw: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let Some(raw) = raw else { return Vec::new() };
+    std::env::split_paths(raw)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+pub fn parse_ro_cas_dirs() -> Vec<PathBuf> {
+    parse_ro_cas_dirs_from(std::env::var_os(RO_CAS_DIR_ENV).as_deref())
+}
+
+/// Open and BLAKE3-verify a raw uncompressed CAS blob from external read-only `roots`
+/// (`<dir>/<h[0..2]>/<h>` first, then `<dir>/<h>`), opening every directory and file strictly with
+/// `O_RDONLY | O_NOFOLLOW`. Any symlink or digest mismatch fails closed immediately.
+pub fn try_open_verified_ro_cas_blob_in(
+    roots: &[PathBuf],
+    hash: &str,
+    expected_size: Option<u64>,
+) -> Result<Option<(File, Vec<u8>)>> {
+    anyhow::ensure!(canonical_digest(hash), "Invalid CAS blob digest `{hash}`");
+    validate_cas_digest_gate(hash)?;
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let leaf = c_store_leaf(hash)?;
+    let shard = std::ffi::OsStr::new(&hash[..2]);
+    for root in roots {
+        let dir_fd = match open_dir_fd(root, true) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                anyhow::bail!(
+                    "Refusing symlinked or non-directory TURBO_LEAN_RO_CAS_DIR root `{}` (O_NOFOLLOW): {e}",
+                    root.display()
+                );
+            }
+        };
+        let verify_opened = |mut f: File, meta: fs::Metadata, loc: &Path| -> Result<(File, Vec<u8>)> {
+            if let Some(exp) = expected_size {
+                anyhow::ensure!(
+                    meta.len() == exp,
+                    "Size mismatch in TURBO_LEAN_RO_CAS_DIR blob `{}`: got {} bytes, expected {exp}",
+                    loc.display(),
+                    meta.len()
+                );
+            }
+            let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+            f.read_to_end(&mut buf)?;
+            if let Some(exp) = expected_size {
+                anyhow::ensure!(
+                    buf.len() as u64 == exp,
+                    "Size changed while reading TURBO_LEAN_RO_CAS_DIR blob `{}`",
+                    loc.display()
+                );
+            }
+            let actual = blake3::hash(&buf).to_hex().to_string();
+            anyhow::ensure!(
+                actual == hash,
+                "BLAKE3 integrity mismatch in TURBO_LEAN_RO_CAS_DIR blob `{}`: expected {hash}, got {actual}",
+                loc.display()
+            );
+            Ok((f, buf))
+        };
+        match child_directory(&dir_fd, shard, false) {
+            Ok(shard_fd) => match open_regular_at_nofollow(shard_fd.as_raw_fd(), &leaf) {
+                Ok((f, meta)) => {
+                    return verify_opened(f, meta, &root.join(&hash[..2]).join(hash)).map(Some);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    anyhow::bail!(
+                        "Refusing symlink or non-regular blob in TURBO_LEAN_RO_CAS_DIR `{}` (O_NOFOLLOW): {e}",
+                        root.join(&hash[..2]).join(hash).display()
+                    );
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                anyhow::bail!(
+                    "Refusing symlinked or invalid shard directory in TURBO_LEAN_RO_CAS_DIR `{}` (O_NOFOLLOW): {e}",
+                    root.join(&hash[..2]).display()
+                );
+            }
+        }
+        match open_regular_at_nofollow(dir_fd.as_raw_fd(), &leaf) {
+            Ok((f, meta)) => return verify_opened(f, meta, &root.join(hash)).map(Some),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                anyhow::bail!(
+                    "Refusing symlink or non-regular blob in TURBO_LEAN_RO_CAS_DIR `{}` (O_NOFOLLOW): {e}",
+                    root.join(hash).display()
+                );
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn try_open_verified_ro_cas_blob(
+    hash: &str,
+    expected_size: Option<u64>,
+) -> Result<Option<(File, Vec<u8>)>> {
+    try_open_verified_ro_cas_blob_in(&parse_ro_cas_dirs(), hash, expected_size)
+}
+
+/// Materialize a verified blob from `roots` (`TURBO_LEAN_RO_CAS_DIR`) into `dest` as a fresh
+/// regular file (using `FICLONE` reflink when supported by the filesystem, else direct verified
+/// page-cache bytes — never placing symlinks into staging or `~/.cache/turbo-lean`).
+pub fn try_materialize_ro_cas_blob_to_path_in(
+    roots: &[PathBuf],
+    hash: &str,
+    expected_size: Option<u64>,
+    dest: &Path,
+) -> Result<bool> {
+    let Some((src_file, bytes)) = try_open_verified_ro_cas_blob_in(roots, hash, expected_size)?
+    else {
+        return Ok(false);
+    };
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let leaf_os = dest
+        .file_name()
+        .with_context(|| format!("Destination `{}` has no filename", dest.display()))?;
+    let leaf_c = std::ffi::CString::new(leaf_os.as_encoded_bytes()).context("NUL in dest leaf")?;
+    let dir_fd = open_dir_fd(parent, true).with_context(|| {
+        format!("Refusing symlinked or missing destination parent `{}`", parent.display())
+    })?;
+    let (mut dst_file, tmp_name) = open_unique_staging_file_at(dir_fd.as_raw_fd(), ".rocas", 0o600)?;
+    let res = (|| -> Result<()> {
+        let mut cloned = false;
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Seek;
+            const FICLONE: libc::c_ulong = 0x40049409;
+            if unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) } == 0 {
+                if dst_file.seek(std::io::SeekFrom::Start(0)).is_ok()
+                    && verify_fd_digest(&mut dst_file, Some(hash), Some(bytes.len() as u64)).is_ok()
+                {
+                    cloned = true;
+                } else {
+                    dst_file.set_len(0)?;
+                    dst_file.seek(std::io::SeekFrom::Start(0))?;
+                }
+            }
+        }
+        let _ = &src_file;
+        if !cloned {
+            dst_file.write_all(&bytes)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst_file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        if unsafe {
+            libc::renameat(dir_fd.as_raw_fd(), tmp_name.as_ptr(), dir_fd.as_raw_fd(), leaf_c.as_ptr())
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = unlinkat_in_dir(&dir_fd, &tmp_name);
+    }
+    res?;
+    Ok(true)
+}
+
+#[allow(dead_code)]
+pub fn try_materialize_ro_cas_blob_to_path(
+    hash: &str,
+    expected_size: Option<u64>,
+    dest: &Path,
+) -> Result<bool> {
+    try_materialize_ro_cas_blob_to_path_in(&parse_ro_cas_dirs(), hash, expected_size, dest)
+}
+
+/// Best-effort 2 MiB THP page-cache collapse (`MADV_COLLAPSE` with `MADV_HUGEPAGE` fallback) for
+/// mapped `.olean` regions `>= 2 MiB`. Never called on SQLite DB files (`R-01` `mmap_size=0`).
+pub fn advise_olean_hugepage_collapse(ptr: *mut libc::c_void, len: usize) {
+    if ptr.is_null() || ptr == libc::MAP_FAILED || len < OLEAN_HUGEPAGE_COLLAPSE_MIN_BYTES {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::madvise(ptr, len, LINUX_MADV_COLLAPSE) != 0 {
+            let _ = libc::madvise(ptr, len, libc::MADV_HUGEPAGE);
+        }
+    }
+}
+
+/// Best-effort 2 MiB hugepage collapse on a regular `.olean` file `>= 2 MiB` (strictly refusing
+/// non-`.olean` / SQLite `.db` files so `R-01` `mmap_size=0` is preserved unconditionally).
+pub fn collapse_olean_file_hugepages(path: &Path) -> bool {
+    if path.extension().and_then(|s| s.to_str()) != Some("olean") {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok((f, meta)) = open_regular_nofollow(path) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(meta.len()) else {
+            return false;
+        };
+        if len < OLEAN_HUGEPAGE_COLLAPSE_MIN_BYTES {
+            return false;
+        }
+        unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                f.as_raw_fd(),
+                0,
+            );
+            if ptr == libc::MAP_FAILED || ptr.is_null() {
+                return false;
+            }
+            advise_olean_hugepage_collapse(ptr, len);
+            let _ = libc::munmap(ptr, len);
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -14785,6 +15027,76 @@ mod sealpolicy {
         fs::remove_dir_all(&pdir)?;
         clean_tmp_shared_cas();
         println!("postcommit preserved_ino={ino0} final_sig={prom_ino} final_olean={rec_ino} sync=ok");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ro_cas_dir_materializes_sharded_and_flat_and_rejects_symlinks_with_o_nofollow() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_ro_cas_unit_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ro_a = dir.join("ro_a");
+        let ro_b = dir.join("ro_b");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&ro_a)?;
+        fs::create_dir_all(&ro_b)?;
+        fs::create_dir_all(&out_dir)?;
+
+        let payload_a = b"uncompressed sharded olean payload A";
+        let hash_a = blake3::hash(payload_a).to_hex().to_string();
+        let shard_a = ro_a.join(&hash_a[..2]);
+        fs::create_dir_all(&shard_a)?;
+        fs::write(shard_a.join(&hash_a), payload_a)?;
+
+        let payload_b = b"uncompressed flat olean payload B";
+        let hash_b = blake3::hash(payload_b).to_hex().to_string();
+        fs::write(ro_b.join(&hash_b), payload_b)?;
+
+        let roots = vec![ro_a.clone(), ro_b.clone()];
+        let dst_a = out_dir.join(&hash_a);
+        let dst_b = out_dir.join(&hash_b);
+        assert!(try_materialize_ro_cas_blob_to_path_in(&roots, &hash_a, Some(payload_a.len() as u64), &dst_a)?);
+        assert!(try_materialize_ro_cas_blob_to_path_in(&roots, &hash_b, Some(payload_b.len() as u64), &dst_b)?);
+        assert_eq!(fs::read(&dst_a)?, payload_a);
+        assert_eq!(fs::read(&dst_b)?, payload_b);
+        assert!(!fs::symlink_metadata(&dst_a)?.file_type().is_symlink());
+        assert!(!fs::symlink_metadata(&dst_b)?.file_type().is_symlink());
+
+        // Tampered content in RO CAS must fail closed on BLAKE3 verification.
+        fs::write(ro_b.join(&hash_b), b"corrupted payload bytes!!!!!!!!!!")?;
+        assert!(try_open_verified_ro_cas_blob_in(&roots, &hash_b, Some(payload_b.len() as u64)).is_err());
+
+        // Symlink inside RO CAS must fail closed (`O_NOFOLLOW`, `#882`).
+        let payload_c = b"symlink target payload C";
+        let hash_c = blake3::hash(payload_c).to_hex().to_string();
+        let target_c = dir.join("outside_c");
+        fs::write(&target_c, payload_c)?;
+        std::os::unix::fs::symlink(&target_c, ro_b.join(&hash_c))?;
+        let sym_err = try_materialize_ro_cas_blob_to_path_in(&roots, &hash_c, Some(payload_c.len() as u64), &out_dir.join(&hash_c))
+            .expect_err("symlinked blob in TURBO_LEAN_RO_CAS_DIR must fail closed");
+        assert!(format!("{sym_err:#}").contains("O_NOFOLLOW") || format!("{sym_err:#}").contains("symlink") || format!("{sym_err:#}").contains("ELOOP") || format!("{sym_err:#}").contains("Too many levels of symbolic links"), "{sym_err:#}");
+
+        // `collapse_olean_file_hugepages` strictly refuses SQLite `.db` and small `.olean` files (`R-01`).
+        let db_file = dir.join("state.db");
+        fs::write(&db_file, vec![0u8; OLEAN_HUGEPAGE_COLLAPSE_MIN_BYTES + 4096])?;
+        assert!(!collapse_olean_file_hugepages(&db_file), "must never mmap/collapse SQLite .db files");
+        let small_olean = dir.join("Small.olean");
+        fs::write(&small_olean, b"small")?;
+        assert!(!collapse_olean_file_hugepages(&small_olean));
+        #[cfg(target_os = "linux")]
+        {
+            let big_olean = dir.join("Big.olean");
+            fs::write(&big_olean, vec![0x42u8; OLEAN_HUGEPAGE_COLLAPSE_MIN_BYTES + 4096])?;
+            assert!(collapse_olean_file_hugepages(&big_olean));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

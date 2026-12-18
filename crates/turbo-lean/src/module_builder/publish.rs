@@ -1,5 +1,9 @@
 use super::*;
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NativeBuildReport {
     pub modules_total: usize,
@@ -19,6 +23,10 @@ pub struct NativeBuildReport {
     pub modules_outside_publication_gate: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transitive_csimp_posture_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub rbe_remote_hits: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub rbe_local_fallbacks: usize,
     #[serde(skip)]
     pub staged_target_paths: Vec<PathBuf>,
     /// Root-package modules of the built cone with their `.olean` paths (diagnostics report).
@@ -5976,6 +5984,8 @@ fn build_project_modules_native_inner(
         bwrap_used: false,
         modules_outside_publication_gate: Vec::new(),
         transitive_csimp_posture_digest: None,
+        rbe_remote_hits: 0,
+        rbe_local_fallbacks: 0,
         staged_target_paths: Vec::new(),
         root_modules: dag
             .nodes
@@ -6472,6 +6482,24 @@ fn build_project_modules_native_inner(
     let ld_ref = ld_library_path_env.as_str();
     let bwrap_ref = bwrap_bin.as_deref();
     let store_root_ref = store_root_buf.as_path();
+    let rbe_endpoint_opt = if !is_untrusted {
+        crate::rbe::resolve_rbe_endpoint_from_env()
+    } else {
+        None
+    };
+    let rbe_repo_hint = if rbe_endpoint_opt.is_some() {
+        crate::cache_sync::resolve_canonical_repo(None, &canon_dir, None, true)
+            .unwrap_or_else(|_| "local/workspace".to_string())
+    } else {
+        String::new()
+    };
+    let rbe_endpoint_ref = rbe_endpoint_opt.as_deref();
+    let rbe_repo_ref = rbe_repo_hint.as_str();
+    let tainted_effects_ref = &cache_excluded_mods;
+    let rbe_hits_counter = std::sync::atomic::AtomicUsize::new(0);
+    let rbe_fallbacks_counter = std::sync::atomic::AtomicUsize::new(0);
+    let rbe_hits_ref = &rbe_hits_counter;
+    let rbe_fallbacks_ref = &rbe_fallbacks_counter;
 
     let wipe_node_locked = |node: &ModuleNode, preserve_lake: bool| -> Result<()> {
         if !preserve_lake {
@@ -6532,7 +6560,7 @@ fn build_project_modules_native_inner(
     };
 
     let compile_pool_size = max_jobs.min(dag.nodes.len()).max(1);
-    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool)>> =
+    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool, u64)>> =
         std::sync::Mutex::new(VecDeque::new());
     let compile_work_cv = std::sync::Condvar::new();
     let compile_shutdown = std::sync::atomic::AtomicBool::new(false);
@@ -6596,7 +6624,8 @@ fn build_project_modules_native_inner(
                         guard.pop_front()
                     }
                 };
-                let Some((mod_name, mod_key, epoch, active_workers, is_critical_path)) = job_opt
+                let Some((mod_name, mod_key, epoch, active_workers, is_critical_path, prio_weight_ms)) =
+                    job_opt
                 else {
                     break;
                 };
@@ -6614,19 +6643,77 @@ fn build_project_modules_native_inner(
                 let node = dag_ref.nodes.get(&mod_name).expect("node in dag");
                 let preserve_lake =
                     preserve_project || package_is_read_only(canon_dir_ref, &node.pkg_root);
-                let res = compile_single_module_staged_with_priority(
-                    cfg_ref,
-                    dag_ref,
-                    node,
-                    &node.pkg_root,
-                    lp_ref,
-                    ld_ref,
-                    is_untrusted,
-                    bwrap_ref,
-                    preserve_lake,
-                    active_workers,
-                    is_critical_path,
-                );
+                let mut rbe_res: Option<Result<StagedModuleCompileOutput>> = None;
+                let mut used_rbe_fallback = false;
+                if let Some(rbe_ep) = rbe_endpoint_ref {
+                    if !is_untrusted && !preserve_lake && !tainted_effects_ref.contains(&mod_name) {
+                        match crate::rbe::try_compile_module_via_rbe(
+                            rbe_ep,
+                            store_root_ref,
+                            cfg_ref,
+                            dag_ref,
+                            node,
+                            &mod_key,
+                            prio_weight_ms,
+                            rbe_repo_ref,
+                        ) {
+                            Ok(Some((dur_ms, diag, tmp_dir))) => {
+                                let tmp_guard = TempDirGuard(tmp_dir);
+                                if let Ok(setup_json) =
+                                    build_setup_json(cfg_ref, dag_ref, node, None, None)
+                                {
+                                    if let Ok(setup_bytes) = serde_json::to_vec(&setup_json) {
+                                        let _ = write_ephemeral_sidecar_atomic(
+                                            &module_setup_json_path(node),
+                                            &setup_bytes,
+                                        );
+                                    }
+                                }
+                                rbe_hits_ref.fetch_add(1, Ordering::Relaxed);
+                                rbe_res = Some(Ok((dur_ms, diag, tmp_guard)));
+                            }
+                            Ok(None) => {
+                                rbe_fallbacks_ref.fetch_add(1, Ordering::Relaxed);
+                                used_rbe_fallback = true;
+                            }
+                            Err(e)
+                                if e.downcast_ref::<crate::rbe::RbeBlobTamperError>()
+                                    .is_some() =>
+                            {
+                                rbe_res = Some(Err(e));
+                            }
+                            Err(_) => {
+                                rbe_fallbacks_ref.fetch_add(1, Ordering::Relaxed);
+                                used_rbe_fallback = true;
+                            }
+                        }
+                    }
+                }
+                let res = match rbe_res {
+                    Some(done) => done,
+                    None => {
+                        // `R-14`: force `LEAN_NUM_THREADS=1` (`usize::MAX / 2` active workers)
+                        // whenever `--remote` / `TURBO_LEAN_RBE_URL` falls back locally.
+                        let eff_workers = if used_rbe_fallback || rbe_endpoint_ref.is_some() {
+                            usize::MAX / 2
+                        } else {
+                            active_workers
+                        };
+                        compile_single_module_staged_with_priority(
+                            cfg_ref,
+                            dag_ref,
+                            node,
+                            &node.pkg_root,
+                            lp_ref,
+                            ld_ref,
+                            is_untrusted,
+                            bwrap_ref,
+                            preserve_lake,
+                            eff_workers,
+                            is_critical_path,
+                        )
+                    }
+                };
                 let _ = tx.send(SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
@@ -7425,7 +7512,14 @@ fn build_project_modules_native_inner(
                     {
                         let mut guard =
                             compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.push_back((mod_name, mod_key, epoch, active_workers, is_critical_path));
+                        guard.push_back((
+                            mod_name,
+                            mod_key,
+                            epoch,
+                            active_workers,
+                            is_critical_path,
+                            prio.1,
+                        ));
                     }
                     compile_work_cv.notify_one();
                     in_flight_compiles += 1;
@@ -8879,6 +8973,8 @@ fn build_project_modules_native_inner(
         }
     }
     validate_materialized_artifacts(&cfg)?;
+    report.rbe_remote_hits = rbe_hits_counter.load(Ordering::Relaxed);
+    report.rbe_local_fallbacks = rbe_fallbacks_counter.load(Ordering::Relaxed);
     if profile_phases {
         eprintln!(
             "[turbo-lean][profile] module_builder: cfg={}ms dag={}ms ext_digests={}ms ext_replay={}ms(n={}) scheduler={}ms staged_paths={}ms total={}ms (dag_nodes={} unique_ext={} compiled={} cached={})",
