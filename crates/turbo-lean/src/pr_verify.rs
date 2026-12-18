@@ -7463,38 +7463,37 @@ fn dep_pkg_plugins_or_precompile_in_cone(
     None
 }
 
-/// A `target_needs` entry that names another package's target (`@pkg/...`): the one `needs`
-/// shape whose work no scan of this package can cover. A bare entry (ProofWidgets' standard
-/// `needs := #[widgetJsAll]`) names a target of the same package, which the package's own scan
-/// already reaches.
+/// A `target_needs` entry that names another package's target (`@pkg/...`), as the
+/// untracked-file exemption's Condition 3b counts them (#857's wording; the in-cone check
+/// fails closed on ANY entry, the broader #856 wording).
 fn package_qualified_need(entry: &str) -> bool {
     entry.starts_with('@')
 }
 
-/// Whether one target's configuration reaches work no by-name list shows: an unsupported or
-/// unread configuration, or a `target_needs` entry the `needs_policy` counts. The in-cone check
-/// and the untracked-file exemption's Condition 3b both read this one predicate (with
-/// [`package_qualified_need`] as the policy), so the two triggers cannot drift apart.
+/// Whether one in-cone target's configuration reaches work the cone walk never read: an
+/// unsupported or unread configuration, or ANY non-empty `target_needs`. The two reviews worded
+/// the needs trigger differently (#856: "non-empty target_needs"; #857: "@-qualified"), and
+/// fail-closed takes the broader: Lake's `+Mod` module keys are workspace-wide, so a bare entry
+/// is not proof of same-package work, and a bare need naming a sibling `lean_lib` nothing
+/// imports is elaborated by the stock `lake build` while the per-dep scan reads only the
+/// import-cone map. ProofWidgets' bare `needs := #[widgetJsAll]` rides a `target` RECIPE, so
+/// `dp.unsupported` fires before any needs entry is read and the broad trigger costs it nothing.
 fn target_reaches_unscanned(
     target_needs: &[String],
     unread_field: Option<&String>,
     unsupported: Option<&String>,
-    needs_policy: fn(&str) -> bool,
 ) -> bool {
-    unsupported.is_some()
-        || unread_field.is_some()
-        || target_needs.iter().any(|n| needs_policy(n))
+    unsupported.is_some() || unread_field.is_some() || !target_needs.is_empty()
 }
 
 /// Whether dependency `dp` has an in-cone target whose build can reach more than the cone shows:
-/// a package-qualified `target_needs` entry (`@pkg/...`: Lake builds another package's targets
-/// before this target's own modules), an unread field (`extraDepTargets`, ...: what Lake builds
-/// for it is unknown), a target config the reader could not take like Lake, or such a package
-/// config (`dp.unsupported`). A bare `target_needs` entry names a target of the same package,
-/// which the per-dependency scan already covers, so it does not fail the cones closed. The cone
-/// walk follows `import` headers only, so none of the counted edges is in any cone and no cone
-/// can be proven complete: the caller fails closed to a full scan of every dependency. Returns
-/// the offending target label.
+/// a non-empty `target_needs` (Lake builds the named targets before the target's own modules;
+/// `+Mod` keys are workspace-wide, so even a bare entry can reach work outside the cone), an
+/// unread field (`extraDepTargets`, ...: what Lake builds for it is unknown), a target config
+/// the reader could not take like Lake, or such a package config (`dp.unsupported`). The cone
+/// walk follows `import` headers only, so none of these edges is in any cone and no cone can be
+/// proven complete: the caller fails closed to a full scan of every dependency. Returns the
+/// offending target label.
 ///
 /// `cone_mods` is every module name the walk matched in `dp`, whatever its source's file type.
 /// The per-dep file map records regular-file sources only, so a module whose source is a symlink
@@ -7516,7 +7515,6 @@ fn dep_pkg_unscanned_reach_in_cone(
             &lib.target_needs,
             lib.unread_field.as_ref(),
             lib.unsupported.as_ref(),
-            package_qualified_need,
         );
         // A lib without globs is treated as owning every module (fail closed).
         if reaches_unscanned
@@ -7533,7 +7531,6 @@ fn dep_pkg_unscanned_reach_in_cone(
             &exe.target_needs,
             exe.unread_field.as_ref(),
             exe.unsupported.as_ref(),
-            package_qualified_need,
         );
         if reaches_unscanned && cone_mods.contains(&exe.root) {
             return Some(format!("exe:{}", exe.name));
@@ -7545,8 +7542,9 @@ fn dep_pkg_unscanned_reach_in_cone(
 /// Why `pkg` can make Lake build more than any by-name target list shows, as the untracked-file
 /// exemption's Condition 3b reads it: an unsupported package config, a target with an unread
 /// field or an unsupported config, or a package-qualified `target_needs` entry (`@pkg/...`).
-/// `None` when every target's reach is spelled out by name. Reads the same
-/// [`target_reaches_unscanned`] predicate as the in-cone check.
+/// `None` when every target's reach is spelled out by name. Narrower than the in-cone check by
+/// design (#857's wording): 3b rejects an exemption, where the cone check fails a build closed
+/// and takes the broader #856 wording.
 fn pkg_unscanned_reach(pkg: &crate::module_builder::PackageConfig) -> Option<String> {
     if pkg.unsupported.is_some() {
         return Some(format!("dep_unscanned_reach(pkg:{})", pkg.name));
@@ -7561,12 +7559,10 @@ fn pkg_unscanned_reach(pkg: &crate::module_builder::PackageConfig) -> Option<Str
                 .map(|e| (e.name.as_str(), &e.target_needs, &e.unread_field, &e.unsupported)),
         )
     {
-        if target_reaches_unscanned(
-            needs,
-            unread.as_ref(),
-            unsupported.as_ref(),
-            package_qualified_need,
-        ) {
+        if unsupported.is_some()
+            || unread.is_some()
+            || needs.iter().any(|n| package_qualified_need(n))
+        {
             return Some(format!("dep_unscanned_reach({},{t_name})", pkg.name));
         }
     }
@@ -8139,11 +8135,10 @@ fn compute_dep_import_cone(
         }
     }
 
-    // A package-qualified `needs` edge (`@pkg/...`), an unread target field or an unsupported
-    // package config can make Lake build targets no `import` header names, so once an in-cone
-    // target carries one, no cone (of any dependency) can be proven complete: fail closed to a
-    // full scan everywhere. A bare `needs` entry names a target of its own package, which the
-    // per-dependency scan covers, so it stays scoped.
+    // A `needs` edge (bare or `@pkg/...`: `+Mod` keys are workspace-wide), an unread target
+    // field or an unsupported package config can make Lake build targets no `import` header
+    // names, so once an in-cone target carries one, no cone (of any dependency) can be proven
+    // complete: fail closed to a full scan everywhere.
     for (dp, mods) in cfg.dep_pkgs.iter().zip(per_dep_mods.iter()) {
         if let Some(target) = dep_pkg_unscanned_reach_in_cone(dp, mods) {
             return DepImportCone::full_scan(
@@ -31019,27 +31014,32 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             let mut second = cfg.dep_pkgs[0].clone();
             second.name = "dep_pkg_b".to_string();
             cfg.dep_pkgs.push(second);
-            // ProofWidgets' standard shape: a bare `needs := #[widgetJsAll]` entry names a
-            // target of the same package, which the per-dependency scan covers; it must not trip
-            // the GLOBAL unscanned-reach scan that fails every cone closed.
+            // ANY non-empty `target_needs` fails every cone closed (`+Mod` keys are
+            // workspace-wide, so a bare entry is not proof of same-package work).
             cfg.dep_pkgs[0].libs[0].target_needs = vec!["someTarget".to_string()];
-            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
-            for idx in 0..2 {
-                if let Err(e) = cone.get(idx) {
-                    assert!(
-                        !e.contains("dep_target_needs_or_unread"),
-                        "a bare `target_needs` entry must not fail cone {idx} closed: {e}"
-                    );
-                }
-            }
-            // A package-qualified entry reaches outside its package: every cone fails closed.
-            cfg.dep_pkgs[0].libs[0].target_needs = vec!["@dep_pkg_b/someTarget".to_string()];
             let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
             assert!(cone.get(0).is_err());
             // The sibling must fail on the GLOBAL unscanned-reach scan, not on a symlink error of
             // its own.
             let err = cone.get(1).expect_err("the sibling cone must fail closed too");
             assert!(err.contains("dep_target_needs_or_unread"), "{err}");
+            // A package-qualified entry fails closed the same way.
+            cfg.dep_pkgs[0].libs[0].target_needs = vec!["@dep_pkg_b/someTarget".to_string()];
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let err = cone
+                .get(1)
+                .expect_err("a package-qualified entry must fail the sibling cone closed");
+            assert!(err.contains("dep_target_needs_or_unread"), "{err}");
+            // ProofWidgets' real shape: `needs := #[widgetJsAll]` rides a `target` RECIPE, so the
+            // reader marks the PACKAGE unsupported and that arm (not the needs arm) catches it
+            // before any needs entry is read.
+            cfg.dep_pkgs[0].libs[0].target_needs = vec![];
+            cfg.dep_pkgs[0].unsupported = Some("Unsupported Lake recipe `target`".to_string());
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let err = cone
+                .get(1)
+                .expect_err("an unsupported package config must fail every cone closed");
+            assert!(err.contains("dep_target_needs_or_unread") && err.contains("pkg:"), "{err}");
             Ok(())
         };
         let res = run();
