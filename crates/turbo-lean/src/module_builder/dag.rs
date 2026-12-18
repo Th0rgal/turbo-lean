@@ -8811,7 +8811,7 @@ impl SourceImports {
             if watch.iter().all(|(p, s)| sig(p) == Some(*s)) { return hit; }
         }
         #[cfg(test)]
-        SOURCE_IMPORT_WALKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SOURCE_IMPORT_WALKS.with(|c| c.set(c.get() + 1));
         let (mut out, mut watched) = (SourceImports { read_all: true, ..Default::default() }, Vec::new());
         let started = crate::zygote::wall_clock_ns();
         for root in &roots {
@@ -8901,7 +8901,11 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) static SOURCE_IMPORT_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// How many `of_packages` calls on this thread walked (no memo hit). Per thread, so a
+    /// test's exact-delta assertions never count sibling tests walking on their own threads.
+    pub(super) static SOURCE_IMPORT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// One library name claim of `LeanLib.isLocalModule`, by module path components.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16048,20 +16052,27 @@ mod tests {
     /// source it read keeps its stat signature, and never for inputs inside the stat trust window.
     #[test]
     fn source_imports_memo_is_stat_guarded() -> Result<()> {
-        use std::sync::atomic::Ordering::SeqCst;
         let dir = std::env::temp_dir().join(format!("tl-srcimp-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("Sub"))?;
         fs::write(dir.join("A.lean"), "import Foo\n")?;
         fs::write(dir.join("Sub/B.lean"), "import Baz\n")?;
-        let walks = || SOURCE_IMPORT_WALKS.load(SeqCst);
+        let walks = || SOURCE_IMPORT_WALKS.with(|c| c.get());
         let rels = |si: &SourceImports| { let mut v: Vec<String> = si.rels.iter().filter(|r| *r != "Init").cloned().collect(); v.sort(); v };
-        let age = || std::thread::sleep(std::time::Duration::from_millis(2300));
+        // Just past the trust window, so the waits follow the window instead of a fixed sleep.
+        let age = || std::thread::sleep(std::time::Duration::from_nanos(crate::zygote::STAT_TRUST_WINDOW_NS as u64 + 100_000_000));
         // Fresh inputs (inside the trust window) are never memoized.
         let w0 = walks();
         SourceImports::of_packages([dir.as_path()]);
         SourceImports::of_packages([dir.as_path()]);
         assert_eq!(walks() - w0, 2, "fresh inputs must not be reused");
         age();
+        // A filesystem without subsecond timestamps never trusts a signature, so the memo never
+        // stores there and the reuse half of this test cannot run: skip on the memo's own predicate.
+        let aged = crate::zygote::OleanFileStatSig::from_meta(&fs::metadata(dir.join("A.lean"))?);
+        if !crate::module_builder::olean_stat_sig_trusted_at(&aged, crate::zygote::wall_clock_ns()) {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        }
         let w1 = walks();
         assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "Foo"]);
         assert_eq!(rels(&SourceImports::of_packages([dir.as_path()])), ["Baz", "Foo"]);
@@ -16122,6 +16133,7 @@ mod tests {
     }
 
     /// B02-02: a source walk that cannot inspect part of the tree is incomplete, not empty.
+    #[cfg(unix)]
     #[test]
     fn source_imports_unreadable_subtree_is_incomplete() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
