@@ -4148,11 +4148,13 @@ pub(crate) struct LakeInputSeedPlan {
     /// Module-DAG seeds: kept root libraries (a partly excluded one by its in-scope modules,
     /// H-B8), input-bearing dependency libraries and executable `:default` specs.
     pub(crate) dag_seeds: Vec<String>,
-    /// Input-bearing DEPENDENCY executables whose config the reader could not take like Lake
-    /// (`exe.unsupported`, a duplicate root for instance): `pkg_exe_lake_build_specs` yields no
-    /// spec for them, so nothing refreshes them, and the caller must not record the new inputs
-    /// digest over them (the never-record-over-deferred rule). A root-package case already
-    /// fails at config resolution; only the dependency case is live.
+    /// Input-bearing executables whose config the reader could not take like Lake
+    /// (`exe.unsupported`: a duplicate root, a refused `srcDir`): `pkg_exe_lake_build_specs`
+    /// yields no spec for them, so nothing refreshes them, and the caller must not record the
+    /// new inputs digest over them (the never-record-over-deferred rule). Root entries are
+    /// live too: a refused ROOT executable fails config resolution only when it is SELECTED
+    /// (a default target, or any target when the package declares none), so a non-default one
+    /// reaches this plan.
     pub(crate) unsupported_input_exes: Vec<String>,
     /// Whether the seed lists are live: some package declares Lake file inputs and the project
     /// has a Lake config. When false, `lib_seeds` and `dag_seeds` are empty (the input and
@@ -4224,9 +4226,25 @@ pub(crate) fn lake_input_seed_plan(
                 .filter(|l| !l.needs.is_empty() && keep_root_lib(l))
                 .map(|l| l.name.clone()),
         );
-        for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(&cfg.root_pkg, |e| !e.needs.is_empty() && keep_root_exe(e)) {
-            input_exes.push(exe);
-            input_exe_dag_seeds.push(default);
+        // The same complement as the dependency loop below. A refused root executable fails
+        // config resolution only when it is SELECTED (a default target, or any target when the
+        // package declares none): a non-default one reaches this plan, and recording the new
+        // inputs digest over it would drop its refresh silently.
+        let (kept, refused): (Vec<_>, Vec<_>) = cfg
+            .root_pkg
+            .exes
+            .iter()
+            .filter(|e| !e.needs.is_empty() && keep_root_exe(e))
+            .partition(|e| crate::module_builder::exe_has_lake_build_spec(e));
+        for e in refused {
+            unsupported_input_exes_with_reasons.push((
+                format!("{}/{}", root_base, e.name),
+                e.unsupported.clone().unwrap_or_default(),
+            ));
+        }
+        for e in kept {
+            input_exes.push(crate::module_builder::exe_lake_build_spec(&cfg.root_pkg, e));
+            input_exe_dag_seeds.push(crate::module_builder::exe_lake_default_spec(&cfg.root_pkg, e));
         }
     }
     for dp in &cfg.dep_pkgs {
@@ -4240,26 +4258,26 @@ pub(crate) fn lake_input_seed_plan(
                     input_libs.push(name);
                 }
             }
-            // The spec source is the one predicate: an input-bearing executable it yields no
-            // spec for (an `unsupported` duplicate root today, any future refusal alike) is
-            // named, with the reader's reason, instead of being dropped silently, so the
-            // caller can defer the inputs digest and the user can see which dependency config
-            // to fix. Computed as the complement of the yielded specs, never as a second
-            // hand copy of the filter.
-            let kept: Vec<(String, String)> =
-                crate::module_builder::pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty()).collect();
-            for e in dp.exes.iter().filter(|e| !e.needs.is_empty()) {
-                let spec = crate::module_builder::exe_lake_build_spec(dp, e);
-                if !kept.iter().any(|(k, _)| *k == spec) {
-                    unsupported_input_exes_with_reasons.push((
-                        format!("{}/{}", dp_base, e.name),
-                        e.unsupported.clone().unwrap_or_default(),
-                    ));
-                }
+            // The admission predicate is the complement's: an input-bearing executable
+            // `exe_has_lake_build_spec` refuses (an `unsupported` duplicate root today, any
+            // future refusal alike) is named, with the reader's reason, instead of being
+            // dropped silently, so the caller can defer the inputs digest and the user can
+            // see which package config to fix. One `partition` on the predicate, so the
+            // filter is written once and the kept and refused sets cannot drift apart.
+            let (kept, refused): (Vec<_>, Vec<_>) = dp
+                .exes
+                .iter()
+                .filter(|e| !e.needs.is_empty())
+                .partition(|e| crate::module_builder::exe_has_lake_build_spec(e));
+            for e in refused {
+                unsupported_input_exes_with_reasons.push((
+                    format!("{}/{}", dp_base, e.name),
+                    e.unsupported.clone().unwrap_or_default(),
+                ));
             }
-            for (exe, default) in kept {
-                input_exes.push(exe);
-                input_exe_dag_seeds.push(default);
+            for e in kept {
+                input_exes.push(crate::module_builder::exe_lake_build_spec(dp, e));
+                input_exe_dag_seeds.push(crate::module_builder::exe_lake_default_spec(dp, e));
             }
         }
     }
@@ -4278,7 +4296,7 @@ pub(crate) fn lake_input_seed_plan(
     unsupported_input_exes_with_reasons.sort();
     unsupported_input_exes_with_reasons.dedup();
     if !unsupported_input_exes_with_reasons.is_empty() {
-        // The deferral has no fix inside this run: it clears only when the named dependency
+        // The deferral has no fix inside this run: it clears only when the named package
         // config changes, so the message carries the reader's reason (the duplicate root and
         // the config path) rather than an actionless "deferring".
         let detail: Vec<String> = unsupported_input_exes_with_reasons
@@ -4286,7 +4304,7 @@ pub(crate) fn lake_input_seed_plan(
             .map(|(spec, why)| if why.is_empty() { spec.clone() } else { format!("{spec}: {why}") })
             .collect();
         eprintln!(
-            "[turbo-lean] Lake file inputs changed: input-bearing executables with unsupported configs cannot be refreshed, so the inputs digest stays deferred and every later check repeats this refresh until the named dependency config is fixed ({})",
+            "[turbo-lean] Lake file inputs changed: input-bearing executables with unsupported configs cannot be refreshed, so the inputs digest stays deferred and every later check repeats this refresh until the named package config is fixed ({})",
             detail.join("; ")
         );
     }

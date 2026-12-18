@@ -9927,18 +9927,28 @@ fn exe_lake_target_base(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
     format!("@{}/{}", pkg_target_base_name(pkg), exe.name)
 }
 
+/// Whether the reader took `exe`'s configuration like Lake would: `unsupported` is the one
+/// refusal record, so this is the one admission predicate behind [`pkg_exe_lake_build_specs`].
+/// A caller that needs the refused complement partitions on `!exe_has_lake_build_spec(..)`,
+/// which names exactly the executables that iterator drops. A future refusal class belongs in
+/// this predicate, never in a caller's own filter, or a seed list and its deferral complement
+/// drift apart.
+pub(crate) fn exe_has_lake_build_spec(exe: &LeanExeConfig) -> bool {
+    exe.unsupported.is_none()
+}
+
 /// The `(:exe, :default)` Lake build keys of every executable of `pkg` that `filter` admits,
 /// in declaration order, skipping executables whose configuration the reader could not fully
-/// read (`unsupported`, e.g. a duplicate root in a dependency): their keys would have Lake
-/// evaluate what the reader refused. The one spec source for every seed and refresh list, so
-/// no caller hand-rolls the spelling or forgets the filter.
+/// read ([`exe_has_lake_build_spec`]; e.g. a duplicate root in a dependency): their keys would
+/// have Lake evaluate what the reader refused. The one spec source for every seed and refresh
+/// list, so no caller hand-rolls the spelling or forgets the filter.
 pub(crate) fn pkg_exe_lake_build_specs<'a>(
     pkg: &'a PackageConfig,
     filter: impl Fn(&LeanExeConfig) -> bool + 'a,
 ) -> impl Iterator<Item = (String, String)> + 'a {
     pkg.exes
         .iter()
-        .filter(move |e| e.unsupported.is_none() && filter(e))
+        .filter(move |e| exe_has_lake_build_spec(e) && filter(e))
         .map(move |e| (exe_lake_build_spec(pkg, e), exe_lake_default_spec(pkg, e)))
 }
 
