@@ -840,7 +840,7 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
         module: "Mathlib.Tactic.Says",
         source_blake3: "111f41061681a8db5ec8442c1c1d744c45236bcf48324ee8cdcbe86bfabc3f6c",
         invoked_by: &["says"],
-        host_helpers: &[],
+        host_helpers: &[("says", "Mathlib.Tactic.Says")],
         review: "mathlib b19a33db. Own elaboration: no host read (`register_option says.verify`, \
             `says.no_verify_in_CI`; `initialize` registers the `says` kind with Batteries' unreachable-tactic \
             linter, in-memory). Direct read - `IO.getEnv \"CI\"` in the anonymous `elab_rules` of the `says` \
@@ -848,7 +848,28 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             proof term, otherwise by `Y`'s, so an importer USING `says` can produce a different `.olean` per \
             host environment (invoked_by keeps it tainted); output - suggestions and errors. \
             `evalTacticCapturingTryThis` runs a given tactic and reads no host state; no other public \
-            definition reads host state.",
+            definition reads host state. The syntax kind `Mathlib.Tactic.Says.says` is a helper too \
+            (programmatic syntax construction).",
+    },
+    AuditedPinnedModule {
+        module: "Mathlib.Tactic.Linter.UnusedTactic",
+        source_blake3: "490624a09517b6692fab6f1c9f6ae9766097d86030db70102466f059f471652a",
+        invoked_by: &[],
+        host_helpers: &[
+            ("ignoreTacticKindsRef", "Mathlib.Linter.UnusedTactic"),
+            ("initialAllowedUnusedTactics", "Mathlib.Linter.UnusedTactic"),
+            ("allowedUnusedTacticExt", "Mathlib.Linter.UnusedTactic"),
+        ],
+        review: "mathlib b19a33db (imported by `Mathlib.Init`). Own elaboration: no host read \
+            (`register_option linter.unusedTactic`; `initialize` of an environment extension, an `IO.Ref` \
+            and the linter registration, all in-memory). It names the syntax kind \
+            `Mathlib.Tactic.Says.says` (a `Says` helper since review CA-B05-03) only as data: a member \
+            of `initialAllowedUnusedTactics` and of `ignoreTacticKindsRef`, sets the registered \
+            `unusedTacticLinter` consults to skip nodes; nothing here constructs or elaborates syntax of \
+            that kind. Linter output: `Linter.logLint` warnings; the linter runner restores the command \
+            state except messages and trace state, so diagnostics and build success only. Helpers: the \
+            three containers holding the kind name (an importer reading one could rebuild the kind). \
+            `#show_kind` and `allow_unused_tactic` read no host state.",
     },
     AuditedPinnedModule {
         module: "Plausible.Testable",
@@ -867,14 +888,15 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
     AuditedPinnedModule {
         module: "Plausible.Tactic",
         source_blake3: "36d44f1ee6e923ed1c96e02112ab8d387a7cf47f27cc35ba13d4ffa1461a7e19",
-        invoked_by: &["plausible", "#test"],
+        invoked_by: &["plausible", "#test", "plausibleSyntax"],
         host_helpers: &[],
         review: "plausible a8bf4891. Own elaboration: no host read (`syntax plausibleSyntax`, one anonymous \
             `elab_rules`; the rest is comments). The `plausible` tactic, at the user's elaboration, evaluates \
             `Testable.check` (`unsafe evalExpr`; RNG from `IO.stdGenRef`, see `Plausible.Testable`) and then \
             `admitGoal` (or throws on a counterexample, or admits when no `Testable` instance and \
             `sorryIfNoTestable`): the proof term is `sorryAx` either way, the host decides diagnostics and \
-            build success. No named public definition.",
+            build success. No named public definition; the syntax kind `plausibleSyntax` counts as invoking \
+            syntax (programmatic construction).",
     },
     AuditedPinnedModule {
         module: "LeanSearchClient.Syntax",
@@ -885,6 +907,9 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             ("getLeanSearchQueryJson", "LeanSearchClient"), ("getStateSearchQueryJson", "LeanSearchClient"),
             ("queryLeanSearch", "LeanSearchClient"), ("queryStateSearch", "LeanSearchClient"),
             ("leanSearchServer", "LeanSearchClient"),
+            // Review B05-03 / CA-B05-02: the type itself (`(default : SearchServer)` destructured
+            // positionally) and its generated `Inhabited` instance both yield `query`.
+            ("SearchServer", "LeanSearchClient"), ("instInhabitedSearchServer", "LeanSearchClient"),
             ("query", "LeanSearchClient.SearchServer"), ("getCommandSuggestions", "LeanSearchClient.SearchServer"),
             ("getTermSuggestions", "LeanSearchClient.SearchServer"), ("getTacticSuggestionGroups", "LeanSearchClient.SearchServer"),
             ("searchCommandSuggestions", "LeanSearchClient.SearchServer"), ("searchTermSuggestions", "LeanSearchClient.SearchServer"),
@@ -903,7 +928,9 @@ const AUDITED_PINNED_MODULES_BUILTIN: &[AuditedPinnedModule] = &[
             elaborate to `defaultTerm` - `sorryAx` or `True.intro` - and tactic suggestions are checked \
             `withoutModifyingState`), or the listed helpers: the query functions, the `SearchServer` methods \
             and its `query` field (reached by dot notation on `leanSearchServer` or the `Inhabited` instance, \
-            which needs the `SearchServer` type named), and the elaborator implementations. `useragent`, \
+            which needs the `SearchServer` type or the generated `instInhabitedSearchServer` named, so both \
+            are helpers too: positional destructuring of the default value reaches `query` without \
+            naming it), and the elaborator implementations. `useragent`, \
             `defaultTerm`, `checkTactic`, `incompleteSearchQuery` and `SearchResult` read no host state. \
             Only syntax names and listed helpers count: `import LeanSearchClient` alone names no helper.",
     },
@@ -1005,7 +1032,7 @@ fn policy_identity_of(kernel_policy: &str) -> String {
 /// anywhere in the file: fail closed).
 fn invokes_audited_host_effects(unquoted: &str) -> bool {
     audited_pinned_modules().iter().any(|a| {
-        a.invoked_by.iter().any(|t| contains_lean_word(unquoted, t))
+        a.invoked_by.iter().any(|t| contains_lean_token(unquoted, t))
             || a.host_helpers.iter().any(|(name, ns)| {
                 contains_lean_ident_segment(unquoted, name) && ns.split('.').all(|seg| contains_lean_ident_segment(unquoted, seg))
             })
@@ -3963,6 +3990,15 @@ pub(crate) fn contains_lean_word(haystack: &str, word: &str) -> bool {
     lean_word_ends(haystack, word, true).next().is_some()
 }
 
+/// Whether comment-, string- and guillemet-free `haystack` may use the syntax token `token`. A
+/// `#`-prefixed token is an atom of Lean's symbol trie (longest match), not an identifier: it is
+/// lexed even when glued to an identifier on the left (`from#leansearch`, `#check#leansearch`,
+/// `1#test`) or followed by other characters (`#loogle?x`, `#test!false`), so any occurrence
+/// counts (review B05-02). Other tokens keep identifier word boundaries.
+pub(crate) fn contains_lean_token(haystack: &str, token: &str) -> bool {
+    if token.starts_with('#') { haystack.contains(token) } else { contains_lean_word(haystack, token) }
+}
+
 /// Match an identifier component even when qualified by a namespace prefix/suffix (e.g. `IO.getEnv`
 /// or `System.FilePath` as well as bare `getEnv` under `open IO`).
 pub(crate) fn contains_lean_ident_segment(haystack: &str, seg: &str) -> bool {
@@ -5119,7 +5155,7 @@ pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     }
     if ["#eval", "#eval!"]
         .iter()
-        .any(|w| contains_lean_word(&unquoted, w))
+        .any(|w| contains_lean_token(&unquoted, w))
     {
         return true;
     }
@@ -5372,7 +5408,7 @@ pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     if include_escapes_package(&comment_free, &unquoted)
         || ["#eval", "#eval!"]
             .iter()
-            .any(|w| contains_lean_word(&unquoted, w))
+            .any(|w| contains_lean_token(&unquoted, w))
     {
         return true;
     }

@@ -8824,6 +8824,7 @@ pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<Namespa
         if let Some(rest) = line.strip_prefix("package ") {
             if rest.contains(['{', ':']) || !(rest.trim_end().ends_with("where") || words(rest).len() == 1) { return None; }
             if lakefile_block_fields(&lines[n + 1..])?.iter().any(|(k, _)| matches!(k.as_str(), "buildDir" | "leanLibDir")) { return None; }
+            if !lakefile_next_line_starts_command(lakefile_after_block(&lines[n + 1..])) { return None; }
         }
         if !ws.iter().any(|(_, w)| w == "lean_lib" || w == "lean_exe") { continue; }
         let mut head = *line;
@@ -8837,6 +8838,8 @@ pub(super) fn lakefile_lean_import_namespaces(path: &Path) -> Option<Vec<Namespa
         let name = take_lake_decl_name_token(rest).trim();
         let after = rest.trim_start().get(name.len()..).unwrap_or("").trim();
         if name.is_empty() || !(after.is_empty() || after == "where") { return None; }
+        // B05-01: no column-0 continuation (`where`, `{ ... }`, a field) can change its name fields.
+        if !lakefile_next_line_starts_command(lakefile_after_block(&lines[n + 1..])) { return None; }
         headers.push((n, is_lib, name.to_string()));
     }
     // Pass 2: each header's indented body (up to the next column-0 line) holds its name fields.
@@ -8945,11 +8948,15 @@ fn lakefile_lean_text_keeps_default_output_dirs(raw: &str) -> bool {
                 let bare = after.trim().is_empty();
                 let with_where = after.starts_with(char::is_whitespace) && after.trim() == "where";
                 if !(bare || with_where) { return false; }
-                // A bare `package <name>` must end there: an indented continuation (`where`, `{ ... }`,
-                // `with`, ...) on a following line could set an output directory.
-                if bare && lines[n + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.starts_with(char::is_whitespace)) { return false; }
+                // Review B05-01: Lake reads a continuation in any column (`where`, `{ ... }`, a field
+                // after `where`), so the declaration must be followed by a new top-level command.
+                // A bare `package <name>` must be followed by one at once; `where` by its indented
+                // field body (possibly empty) and then one.
+                let body = &lines[n + 1..];
+                if !lakefile_next_line_starts_command(if with_where { lakefile_after_block(body) } else { body }) { return false; }
                 if with_where {
-                    let Some(fields) = lakefile_block_fields(&lines[n + 1..]) else { return false };
+                    // An empty body is valid Lake (verso 6674cf83: `package verso where` then `@[...]`).
+                    let Some(fields) = lakefile_block_fields(body) else { return false };
                     for (key, val) in fields {
                         if OUTPUT_FIELDS.contains(&key.as_str()) { return false; }
                         let known = READ_FIELDS.contains(&key.as_str())
@@ -8957,6 +8964,15 @@ fn lakefile_lean_text_keeps_default_output_dirs(raw: &str) -> bool {
                         if !known { return false; }
                     }
                 }
+            }
+        }
+        // Defence in depth (B05-01): an output field assigned anywhere (a field, structure instance or
+        // update) refuses; only a local `let`/`have` binding of that name is not a package field.
+        let ws = words(line);
+        for (k, (at, w)) in ws.iter().enumerate() {
+            if OUTPUT_FIELDS.contains(&w.as_str()) && line[at + w.len()..].trim_start().starts_with(":=") {
+                let binder = k > 0 && matches!(ws[k - 1].1.as_str(), "let" | "have" | "mut");
+                if !binder { return false; }
             }
         }
         if let Some(m) = line.strip_prefix("import ") {
@@ -9044,7 +9060,8 @@ const AUDITED_LEFT_OUT_LAKEFILES_BUILTIN: &[AuditedLeftOutLakefile] = &[AuditedL
         leanOptionsExists` declare `package «subverso»` with only `precompileModules := false` and \
         `leanOptions` (`experimental.module` or none): Lake's default output directories. Remaining \
         declarations are targets and facets (`lean_lib SubVerso`, five `lean_exe`, `highlighted` \
-        module/library/package facets writing under the workspace root's `buildDir / highlighted`, \
+        module/library/package facets writing under the workspace root's `buildDir / highlighted` and \
+        `buildDir / highlighted-setup`, \
         `orphanMods`), which run only when Lake builds them.",
 }];
 
@@ -9098,10 +9115,37 @@ pub(crate) fn audited_left_out_lakefiles_policy() -> String {
     h.finalize().to_hex().to_string()
 }
 
+/// Lean/Lake commands that may begin a top-level line after a declaration (B05-01). Anything else at
+/// the next significant line (`where`, `{`, `with`, a `field := value`, ...) could continue it.
+const LAKEFILE_COMMAND_STARTS: &[&str] = &[
+    "package", "require", "lean_lib", "lean_exe", "extern_lib", "target", "input_file", "input_dir", "script",
+    "package_facet", "library_facet", "module_facet", "post_update", "def", "abbrev", "theorem", "instance",
+    "structure", "inductive", "class", "open", "namespace", "end", "section", "variable", "universe",
+    "set_option", "private", "protected", "noncomputable", "partial", "unsafe", "nonrec", "example", "export",
+    "mutual", "deriving", "meta", "attribute", "macro", "macro_rules", "syntax", "elab", "elab_rules",
+    "notation", "initialize", "builtin_initialize", "run_cmd", "local", "scoped",
+];
+
+/// The lines after a declaration's indented (or blank) body.
+pub(super) fn lakefile_after_block<'a, 'b>(body: &'a [&'b str]) -> &'a [&'b str] {
+    &body[body.iter().take_while(|l| l.starts_with(char::is_whitespace) || l.trim().is_empty()).count()..]
+}
+
+/// Whether the next significant (non-blank) line of comment- and string-stripped `rest` begins a new
+/// top-level command at column 0 (or there is none).
+pub(super) fn lakefile_next_line_starts_command(rest: &[&str]) -> bool {
+    let Some(line) = rest.iter().find(|l| !l.trim().is_empty()) else { return true };
+    if line.starts_with(char::is_whitespace) { return false; }
+    if line.starts_with("@[") || line.starts_with('#') && !line.starts_with("#[") { return true; }
+    let word = line.split(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+    LAKEFILE_COMMAND_STARTS.contains(&word) && line[word.len()..].starts_with(|c: char| c.is_whitespace())
+}
+
 /// The fields of a `where` declaration body (comment- and string-stripped lines after its header,
 /// up to the next column-0 line): `(key, Some(value))` for a field whose value ends on its line,
 /// `(key, None)` for one continued on later lines. `None` (fail closed, B02-01) unless every
-/// top-level line is positively a `key := ...` field with an identifier key and brackets balance:
+/// top-level line is positively a `key := ...` field with an identifier key, no line holds a `;`
+/// (B05-04), and brackets balance:
 /// a split `roots\n  := ...`, a bare continuation or a stray statement is never "absent".
 pub(super) fn lakefile_block_fields(body: &[&str]) -> Option<Vec<(String, Option<String>)>> {
     let delta = |l: &str| l.chars().map(|c| match c { '(' | '[' | '{' | '⟨' => 1i64, ')' | ']' | '}' | '⟩' => -1, _ => 0 }).sum::<i64>();
@@ -9109,6 +9153,8 @@ pub(super) fn lakefile_block_fields(body: &[&str]) -> Option<Vec<(String, Option
     for line in body.iter().take_while(|l| l.starts_with(char::is_whitespace) || l.trim().is_empty()) {
         let t = line.trim();
         if t.is_empty() { continue; }
+        // Review B05-04: `a := x; buildDir := y` is two fields on one line.
+        if t.contains(';') { return None; }
         if depth == 0 {
             let (key, val) = t.split_once(":=")?;
             let key = key.trim();

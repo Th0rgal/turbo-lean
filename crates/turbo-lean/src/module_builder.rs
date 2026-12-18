@@ -1014,6 +1014,52 @@ mod tests {
         Ok(())
     }
 
+    /// Review B05-05: an intermediate module that forwards an audited module's host capability (a
+    /// helper alias, or a macro expanding to its invoking syntax) is refused on its own account, and a
+    /// consumer that names neither the original helper nor the syntax is refused with it, so no
+    /// importer of a forwarding facade can reuse an unverified closure.
+    #[test]
+    fn forwarding_facades_of_audited_modules_refuse_their_consumers_hb13() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "");
+        let dir = make_temp_test_dir("hb13_forwarding_facades");
+        let (proj, _dep) = make_git_pinned_lint_dep_project(
+            &dir,
+            &[
+                ("Facade", "meta def lookupSuggestion := LeanSearchClient.queryLeanSearch\n"),
+                ("Consumer", "import DepLint.Facade\nrun_meta do\n  discard <| lookupSuggestion \"successor is monotone.\" 1\n"),
+                ("Macro", "macro \"lookup\" : command => `(#leansearch \"successor is monotone.\")\nmacro \"auto\" : tactic => `(tactic| simp? says simp)\n"),
+                ("MacroUser", "import DepLint.Macro\nlookup\ntheorem t : True := by auto\n"),
+            ],
+        )?;
+        fs::write(proj.join("App/Use.lean"), "import DepLint.Consumer\nimport DepLint.MacroUser\ndef x : Nat := 1\n")?;
+        let res = (|| -> Result<()> {
+            let cfg = resolve_project_config(&proj)?;
+            let msg = format!(
+                "{:#}",
+                purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")])
+                    .expect_err("forwarding facades and their consumers must be refused")
+            );
+            assert!(msg.contains("4 dependency module(s) are refused"), "{msg}");
+            assert!(msg.contains("`DepLint.Facade`") && msg.contains("`DepLint.Macro`"), "the facades are root causes: {msg}");
+            Ok(())
+        })();
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
     /// The `trust` array of the `[host_effects]` snippet in `msg`, parsed as TOML.
     fn printed_trust_list(msg: &str) -> Vec<String> {
         let start = msg.find("[host_effects]\ntrust = [").expect("snippet");
@@ -23232,6 +23278,46 @@ lean_lib «Analysis» where
                 assert!(at("dg", &src, "doc-gen4", true)?.is_none(), "{case} must fail closed");
             }
             assert!(at("dg", &docgen.replacen("package «doc-gen4»\n", "package «doc-gen4» where\n  precompileModules := false\n", 1), "doc-gen4", true)?.is_some());
+            // Review B05-01 / B05-04 (Lake 4.36 accepts each and moves the directory): column-0
+            // continuations of a bare or `where` package, and `;`-separated fields, for every output
+            // field, also across blank lines and comments.
+            for field in ["buildDir", "leanLibDir", "nativeLibDir", "binDir", "irDir"] {
+                for gap in ["", "\n", "\n-- note\n", "\n/- block\n   comment -/\n"] {
+                    for (case, decl) in [
+                        ("column-0 where", format!("package «doc-gen4»{gap}\nwhere\n  {field} := \"out\"")),
+                        ("column-0 braces", format!("package «doc-gen4»{gap}\n{{ {field} := \"out\" }}")),
+                        ("column-0 field after where", format!("package «doc-gen4» where{gap}\n{field} := \"out\"")),
+                        ("field after an allowed field", format!("package «doc-gen4» where\n  precompileModules := false{gap}\n{field} := \"out\"")),
+                        ("semicolon fields", format!("package «doc-gen4» where{gap}\n  precompileModules := false; {field} := \"out\"")),
+                        ("column-0 with", format!("package «doc-gen4»{gap}\nwith {field} := \"out\"")),
+                    ] {
+                        let src = docgen.replacen("package «doc-gen4»\n", &format!("{decl}\n"), 1);
+                        assert_ne!(src, docgen);
+                        assert!(at("dg", &src, "doc-gen4", true)?.is_none(), "{case} / {field} / gap {gap:?} must fail closed");
+                    }
+                }
+                // Defence in depth: any assignment of an output field that is not a local binding.
+                let elsewhere = format!("{docgen}\ndef cfg : PackageConfig := {{ {field} := \"out\" }}\n");
+                assert!(at("dg", &elsewhere, "doc-gen4", true)?.is_none(), "{field} in a structure instance");
+                assert!(at("dg", &format!("{docgen}\ndef f : IO Unit := do\n  let {field} := 1\n  pure ()\n"), "doc-gen4", true)?.is_some(), "a local `let {field}` is fine");
+            }
+            // Each layer on its own (the output-field check above cannot see these): a continuation
+            // that sets the directories positionally, without naming them, and a `;` hiding an unknown
+            // field behind a known one.
+            for gap in ["", "\n", "\n-- note\n"] {
+                for decl in [
+                    format!("package «doc-gen4»{gap}\n{{ myCfg with }}"),
+                    format!("package «doc-gen4»{gap}\nwhere\n  toPackageConfig := myCfg"),
+                    format!("package «doc-gen4» where{gap}\n  precompileModules := false; futureDir := \"out\""),
+                ] {
+                    let src = docgen.replacen("package «doc-gen4»\n", &format!("{decl}\n"), 1);
+                    assert!(at("dg", &src, "doc-gen4", true)?.is_none(), "{decl:?} must fail closed");
+                }
+            }
+            // An empty `where` body followed by a command is fine (verso 6674cf83 has one).
+            assert!(at("dg", &docgen.replacen("package «doc-gen4»\n", "package «doc-gen4» where\n", 1), "doc-gen4", true)?.is_some());
+            let verso = fs::read_to_string(fixtures.join("verso-6674cf83-lakefile.lean"))?;
+            assert!(at("vs", &verso, "verso", true)?.is_some());
             // End to end, analysis' shape: four unimported, refused lakefiles.
             let ws = dir.join("ws");
             let entry = |n: &str| format!(r#"{{"type": "path", "scope": "", "name": "{n}", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/{n}", "configFile": "lakefile.lean"}}"#);
@@ -23490,6 +23576,32 @@ lean_lib «Analysis» where
                 // A visible edit fails the clean-pin check itself.
                 run(&dep, &["update-index", "--no-assume-unchanged", "widget/a.js"])?;
                 assert!(!verdict()?, "a dirty partial clone is refused");
+                // Review B05-06: the pinned asset's blob genuinely absent from the partial clone (its
+                // pack removed; the checkout stays stat-clean): refused, and nothing is fetched.
+                run(&dep, &["checkout", "-q", "--", "widget/a.js"])?;
+                compile()?;
+                assert!(verdict()?, "restored: admitted again");
+                let oid = run(&dep, &["rev-parse", &format!("{rev}:widget/a.js")])?;
+                let has_blob = || -> Result<bool> {
+                    Ok(Command::new(&new).env("GIT_NO_LAZY_FETCH", "1").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .current_dir(&dep).args(["cat-file", "-e", &oid]).output()?.status.success())
+                };
+                assert!(has_blob()?);
+                let mut removed = 0;
+                for entry in fs::read_dir(dep.join(".git/objects/pack"))? {
+                    let idx = entry?.path();
+                    if idx.extension().is_none_or(|e| e != "idx") { continue; }
+                    if !run(&dep, &["verify-pack", "-v", &idx.to_string_lossy()])?.contains(&oid) { continue; }
+                    for ext in ["idx", "pack", "promisor", "rev"] {
+                        let _ = fs::remove_file(idx.with_extension(ext));
+                    }
+                    removed += 1;
+                }
+                let loose = dep.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+                if loose.exists() { fs::remove_file(&loose)?; removed += 1; }
+                assert!(removed > 0 && !has_blob()?, "the pinned blob is gone locally");
+                assert!(!verdict()?, "a missing pinned blob fails closed");
+                assert!(!has_blob()?, "and is never lazily fetched");
                 Ok(())
             })?;
             Ok(())
@@ -23509,6 +23621,8 @@ lean_lib «Analysis» where
         let mut tactic_src = String::new();
         for (module, file) in [
             ("Mathlib.Tactic.Says", "mathlib-b19a33db-Tactic-Says.lean"),
+            // CA-B05-03 makes the `says` kind a helper; `Mathlib.Init`'s UnusedTactic names it as data.
+            ("Mathlib.Tactic.Linter.UnusedTactic", "mathlib-b19a33db-Linter-UnusedTactic.lean"),
             ("Plausible.Testable", "plausible-a8bf4891-Testable.lean"),
             ("Plausible.Tactic", "plausible-a8bf4891-Tactic.lean"),
             ("LeanSearchClient.Syntax", "leansearchclient-bb1df0f7-Syntax.lean"),
@@ -23520,6 +23634,9 @@ lean_lib «Analysis» where
             assert!(crate::splitter::audited_pinned_module("Other.Module", blake3::hash(src.as_bytes()).as_bytes()).is_none(), "{module}: per module");
             if module == "Plausible.Tactic" { tactic_src = src; }
         }
+        let unused = fs::read_to_string(fixtures.join("mathlib-b19a33db-Linter-UnusedTactic.lean"))?;
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state(&unused), "UnusedTactic names the `says` kind: needs its own entry");
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state("open Mathlib.Linter.UnusedTactic in\ndef k := ignoreTacticKindsRef"));
         // The pair is needed: `Plausible.Tactic` names `Testable.check` under `open Plausible`.
         assert!(crate::splitter::pinned_dep_source_may_read_host_state(&tactic_src), "Plausible.Tactic can resolve Testable's helper");
         for src in [
@@ -23538,6 +23655,19 @@ lean_lib «Analysis» where
             "open LeanSearchClient in\ndef h (s : SearchServer) := s.query \"x\" 1",
             "open LeanSearchClient SearchServer in\ndef k := getTermSuggestions",
             "def l := LeanSearchClient.getLoogleQueryJson \"x\"",
+            // Review B05-02 (Lean 4.36 lexes `#` atoms by longest match, glued on either side).
+            "example := show True from#leansearch \"successor is monotone?\"",
+            "#check#leansearch \"successor is monotone.\"",
+            "def a : Nat := 1#test true",
+            "#loogle?x",
+            "#test!false",
+            "def b : Nat := a#eval IO.println \"x\"",
+            // Review B05-03 / CA-B05-02: the capability through the default instance.
+            "open LeanSearchClient in\nmeta def s := do\n  let ⟨_, _, _, f, _⟩ := (default : SearchServer)\n  f \"x.\" 1",
+            "open LeanSearchClient in\nmeta def t := instInhabitedSearchServer.default.query \"x.\" 1",
+            // CA-B05-03: programmatic syntax kinds.
+            "def k := mkNode `Mathlib.Tactic.Says.says #[]",
+            "def p := mkNode ``plausibleSyntax #[]",
         ] {
             assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
             assert!(crate::splitter::source_may_read_host_state(src), "{src}");
