@@ -25311,6 +25311,19 @@ lean_lib «Analysis» where
         fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\n\nmeta if get_config? env = some \"dev\" then\nrequire «doc-gen4» from git\n  \"https://github.com/leanprover/doc-gen4\" @ \"v4.36.0\"\n\npackage app\n\nlean_lib App\n")?;
         fs::write(dir.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "doc-gen4", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/doc-gen4", "configFile": "lakefile.toml"}]}"#)?;
         fs::write(dir.join("App.lean"), "def a := 1\n")?;
+        // Age every input past the stat trust window so the resolutions below are
+        // memo-ELIGIBLE: on fresh files `PROJECT_CONFIG_MEMO` stores no config at all, and
+        // every `walks()` assertion would pass whether or not `meta if` configs are excluded
+        // from the memo. Skip visibly where this filesystem's stat signatures are never
+        // memo-trusted.
+        age_past_stat_trust_window();
+        let lf_sig = path_regular_stat_sig_nofollow(&dir.join("lakefile.lean"))
+            .ok_or_else(|| anyhow::anyhow!("stat sig missing"))?;
+        if !crate::zygote::dev_records_subsecond_timestamps(&lf_sig) {
+            eprintln!("SKIP meta_if_config_is_not_memoized_past_a_new_conditional_import: no subsecond timestamps here, so the config memo never stores");
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        }
         clear_project_config_memo();
         let walks = || super::dag::META_IF_SOURCE_WALKS.with(|c| c.get());
         let w0 = walks();
@@ -25323,6 +25336,10 @@ lean_lib «Analysis» where
         assert!(walks() > w1, "a `meta if` config is never memoized: the unchanged second resolution re-reads the sources (SourceImports' stat-guarded memo keeps that cheap)");
         let w2 = walks();
         fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
+        // Re-age, so the refusing resolution is denied a memo hit by the `meta if` exclusion
+        // alone, never by the rewrite's own fresh timestamp. `App.lean` is exactly what the
+        // memo's watch list omits, so without this a stale config could ride the memo here.
+        age_past_stat_trust_window();
         let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
         assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
         assert!(walks() > w2, "the refusing resolution re-reads the sources too");
