@@ -420,12 +420,88 @@ pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
     let Ok(src_raw) = fs::read_to_string(src_path) else {
         return true;
     };
-    !std::iter::once(&cfg.root_pkg)
+    let covered = std::iter::once(&cfg.root_pkg)
         .chain(cfg.dep_pkgs.iter())
         .find(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon))
         .is_some_and(|pkg| {
             module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, &src_raw)
-        })
+        });
+    // Mechanism A judges exactly the bytes the analysis describes (same verdict as the raw path).
+    !(covered
+        || (clean_pinned
+            && *blake3::hash(src_raw.as_bytes()).as_bytes() == analysis.blake3
+            && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root_canon, module_name, src_path, &src_raw)))
+}
+
+/// H-B11a' Mechanism A: whether every file a clean git-pinned dependency module embeds with
+/// `include_str` is provably the content its Lake `.olean` was built with, although Lake's trace does
+/// not record it. Each site must be a plain `include_str` of literal segments resolved from the source
+/// directory to a regular, git-tracked file inside the package (not under `.lake`, no symlink on the
+/// way); the `.olean` must contain that exact content as a Lean string object (persistent header, tag
+/// 249, size = capacity = bytes + 1, UTF-8 length, bytes, NUL); and the file must be no newer than the
+/// `.olean`, so a local `.olean` left stale by an asset-only revision update is refused even if the
+/// new content happens to appear in it. `false` (fail closed) otherwise.
+pub(crate) fn pinned_includes_embedded_in_lake_olean(
+    cfg: &ProjectConfig,
+    canon_pkg_root: &Path,
+    module_name: &str,
+    src_path: &Path,
+    src_raw: &str,
+) -> bool {
+    let Some(rels) = crate::splitter::extract_include_str_paths_strict(src_raw) else { return false };
+    if rels.is_empty() || !pkg_root_is_clean_git_pinned_dep(cfg, canon_pkg_root) { return false; }
+    let Some(pkg) = cfg.dep_pkgs.iter().find(|p| canonicalize_dir_cached(&p.pkg_root).is_some_and(|r| r == canon_pkg_root)) else { return false };
+    let Some(spec) = resolve_module_in_package(pkg, false, module_name) else { return false };
+    let olean = spec_olean_path(&spec);
+    let (Ok(olean_meta), Ok(olean_bytes)) = (fs::symlink_metadata(&olean), fs::read(&olean)) else { return false };
+    let Ok(olean_mtime) = olean_meta.modified() else { return false };
+    let Some(src_dir) = src_path.parent().and_then(|d| d.canonicalize().ok()) else { return false };
+    let mut tracked = Vec::new();
+    for rel in &rels {
+        // Lexical resolution (Lean resolves `..` textually from the source directory).
+        let mut lexical = src_dir.clone();
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(seg) => lexical.push(seg),
+                std::path::Component::ParentDir => { if !lexical.pop() { return false; } }
+                std::path::Component::CurDir => {}
+                _ => return false,
+            }
+        }
+        let Ok(rel_to_pkg) = lexical.strip_prefix(canon_pkg_root) else { return false };
+        if rel_to_pkg.components().next().is_some_and(|c| c.as_os_str() == ".lake") { return false; }
+        let canonical_ok = fs::canonicalize(&lexical).is_ok_and(|c| c == lexical);
+        let Ok(meta) = fs::symlink_metadata(&lexical) else { return false };
+        let Ok(mtime) = meta.modified() else { return false };
+        if !canonical_ok || !meta.is_file() || mtime > olean_mtime { return false; }
+        let Ok(content) = fs::read(&lexical) else { return false };
+        if !olean_embeds_lean_string(&olean_bytes, &content) { return false; }
+        tracked.push(rel_to_pkg.to_path_buf());
+    }
+    // Every embedded file is tracked at the pinned revision (the checkout is clean, so its bytes are
+    // the pinned blob); an ignored or untracked file is not pinned content.
+    let Ok(mut git) = crate::trusted_tools::git(canon_pkg_root) else { return false };
+    git.arg("-C").arg(canon_pkg_root).args(["ls-files", "--error-unmatch", "--"]).args(&tracked);
+    git.output().is_ok_and(|o| o.status.success())
+}
+
+/// Whether `olean` holds `content` as a persistent Lean string object.
+pub(crate) fn olean_embeds_lean_string(olean: &[u8], content: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(content) else { return false };
+    let size = (content.len() as u64 + 1).to_le_bytes();
+    let mut needle = Vec::with_capacity(content.len() + 25);
+    needle.extend_from_slice(&size);
+    needle.extend_from_slice(&size);
+    needle.extend_from_slice(&(text.chars().count() as u64).to_le_bytes());
+    needle.extend_from_slice(content);
+    needle.push(0);
+    let mut from = 0;
+    while let Some(i) = olean.get(from..).and_then(|h| h.windows(needle.len()).position(|w| w == needle.as_slice())) {
+        let at = from + i;
+        if at >= 8 && olean[at - 8..at - 4] == [0, 0, 0, 0] && olean[at - 1] == 249 { return true; }
+        from = at + 1;
+    }
+    false
 }
 
 pub(crate) fn source_ineligible_for_stamp_reuse(
@@ -455,12 +531,13 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
         crate::splitter::source_may_read_host_state(src_raw)
     };
     reads_host
-        || !std::iter::once(&cfg.root_pkg)
+        || !(std::iter::once(&cfg.root_pkg)
             .chain(cfg.dep_pkgs.iter())
             .find(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|root| root == pkg_root))
             .is_some_and(|pkg| {
                 module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, src_raw)
             })
+            || (clean_pinned && pinned_includes_embedded_in_lake_olean(cfg, &pkg_root, module_name, src_path, src_raw)))
 }
 
 /// `canon_pkg_root` (already canonical) is a non-root dependency whose checkout is a clean Git

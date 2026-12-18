@@ -5325,6 +5325,18 @@ pub(crate) fn extract_include_relative_paths(src_raw: &str) -> Option<Vec<std::p
     Some(out)
 }
 
+/// The paths of a source's `include_str` sites when every embedding site is a plain `include_str`
+/// with literal segments (H-B11a' Mechanism A). `None` for any `include_bin`, `include_str?` or
+/// `include_bin?`, or a non-literal / absolute argument.
+pub(crate) fn extract_include_str_paths_strict(src_raw: &str) -> Option<Vec<std::path::PathBuf>> {
+    let comment_free = strip_lean_comments(src_raw);
+    let unquoted = strip_string_literals_inner(&comment_free, true).replace(['«', '»'], "");
+    if ["include_bin", "include_str?", "include_bin?"].iter().any(|kw| contains_lean_ident_segment(&unquoted, kw)) {
+        return None;
+    }
+    extract_include_relative_paths(src_raw)
+}
+
 fn parse_include_literal_segments(tail: &str) -> Option<Vec<String>> {
     let mut chars = tail.chars().peekable();
     let mut lits = Vec::new();
