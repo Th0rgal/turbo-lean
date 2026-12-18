@@ -109,6 +109,9 @@ Every entry records: **ID**, **Program / Epoch**, **Base SHA & Corpus**, **Hypot
 ### `EXP-A06` — Deferred CAS, dispatch priority, compiler reservations and audit recovery
 - **PARTIAL**: `4dca3bbc` → `3a37638b` ([receipt](programs/cold-build/EXP-A06.md), [75 observations](programs/cold-build/EXP-A06.csv)). All Cedar audits passed. Combined fast and audit arms each won 6/12 pairs. Same-thread deferral shifted stalls; retire spare-thread grants and isolate the other mechanisms.
 
+### `EXP-A08` — Grouped CAS and path handoff
+- **PARTIAL**: `5ba7a076` → `5417bd5e`. [Receipt](programs/cold-build/EXP-A08.md), [78 runs](programs/cold-build/EXP-A08.csv), [pairs and traces](programs/cold-build/EXP-A08.json). G won 10/12 fast pairs but Cedar 16j regressed 13.53% wall and 18.24% CPU. Keep opt-in. One VM destroyed, $0.50 closed.
+
 ### `EXP-A07` — Background CAS, remaining-depth priority and joined audit recovery
 - **PARTIAL**: `50348b72` → `6e97a8e3` plus signed import fix `c1442a3a`. [Receipt](programs/cold-build/EXP-A07.md), [54 primary runs + 7 diagnostics](programs/cold-build/EXP-A07.csv), [trace sums](programs/cold-build/EXP-A07.json). Async CAS won all six 16-job fast pairs but increased CPU and regressed Cedar 4j by 10.12%. Depth ordering and joined audit were mixed. Keep opt-in; investigate blob installation and scheduler backpressure. One Boat VM destroyed, $0.60 closed.
 
