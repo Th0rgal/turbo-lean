@@ -874,6 +874,12 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn attempt_outcome",
             "fn ensure_live_closure_unchanged",
             "fn materialize_bound_audit_closure",
+            // C05 selection extraction: which modules get rows, and from which pass.
+            "fn audit_compiled_modules_with_zygote_snapshot",
+            "fn replay_and_audit_modules_with_zygote_snapshot",
+            "fn kernel_replay_modules_with_zygote",
+            "impl SnapshotRecordPlan",
+            "fn ensure_live_closure_matches_snapshot",
         ],
     ),
     (
@@ -894,7 +900,13 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
     (
         "zygote/dispatch.rs",
         include_str!("dispatch.rs"),
-        &["impl CowAuditPolicy", "fn plan_pool_gate_authority", "fn gate_cow_pool_worktree_sources"],
+        &[
+            "impl CowAuditPolicy",
+            "fn plan_pool_gate_authority",
+            "fn gate_cow_pool_worktree_sources",
+            // C05 selection extraction: pool-gate rows, audit rows only under the ambient policy.
+            "fn audit_cow_pool_closure_oleans",
+        ],
     ),
     (
         "zygote/worker.rs",
@@ -942,6 +954,8 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn validate_untrusted_sandbox_search_paths",
             "impl ChildCancel",
             "fn run_command_with_timeout_pinned_fd_observed",
+            // C05 selection extraction: whether a pool-gate module needs a policy audit.
+            "fn imported_module_needs_policy_audit",
         ],
     ),
     (
@@ -967,9 +981,24 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
             "fn axiom_allowed_under",
             "fn allow_macro_cmd_enabled",
             "fn glob_match",
+            // C05 selection extraction: modules never granted rows.
+            "fn hygiene_negative_control_module",
+            "fn module_has_allowed_ffi",
         ],
     ),
     ("zygote/budget.rs", include_str!("budget.rs"), &["fn is_strict_standard_axioms_env"]),
+    // C05 selection extraction: replay rows a dependency-cone install or a pack import grants.
+    (
+        "module_builder/dep_cone.rs",
+        include_str!("../module_builder/dep_cone.rs"),
+        &["fn record_dep_cone_authority"],
+    ),
+    ("pack/archive.rs", include_str!("../pack/archive.rs"), &["fn import_pack_replay_authority"]),
+    (
+        "pack/manifest.rs",
+        include_str!("../pack/manifest.rs"),
+        &["fn pack_manifest_has_verified_ed25519", "fn verify_pack_manifest_ed25519"],
+    ),
     ("trusted_tools.rs", include_str!("../trusted_tools.rs"), &["fn trusted_sys_path"]),
     (
         "zygote/recovery.rs",
@@ -5718,6 +5747,9 @@ mod worker_embed_tests {
                 "module_builder/dag.rs",
                 "splitter.rs",
                 "zygote/budget.rs",
+                "module_builder/dep_cone.rs",
+                "pack/archive.rs",
+                "pack/manifest.rs",
                 "trusted_tools.rs",
                 "zygote/recovery.rs",
                 "authority_pack.rs",
@@ -5773,67 +5805,96 @@ mod worker_embed_tests {
     /// defines more than once (methods such as `new`, `from`); it is pinned by name only.
     const REVIEWED_DIRECT_CALLEES: &[&str] = &[
         "zygote/spine.rs::abort", "?::acquire", "zygote/audit.rs::acquire_bounded",
-        "zygote/audit.rs::acquire_with", "zygote/budget.rs::append_memory_kill_note",
-        "zygote/budget.rs::apply_worker_rlimit", "module_builder/freshness.rs::artifact_hash_shm_allowed",
-        "?::as_ref", "?::as_str", "zygote/stall.rs::assess", "zygote/budget.rs::audit_timeout_ms",
-        "splitter.rs::audited_pinned_modules_policy", "db.rs::authority_row_mac", "?::begin",
-        "zygote/audit.rs::bind_audit_closure", "zygote/closure.rs::bind_failure_detail", "?::binding",
-        "db.rs::bytes", "zygote/audit.rs::cancel_all", "zygote/audit.rs::cancel_token",
-        "module_builder/host_effects.rs::cancelled", "module_builder/freshness.rs::canonicalize_dir_cached",
+        "zygote/audit.rs::acquire_with", "splitter.rs::allowed_ffi_c_symbols_for_module",
+        "zygote/budget.rs::append_memory_kill_note", "zygote/dispatch.rs::apply",
+        "zygote/budget.rs::apply_worker_rlimit",
+        "module_builder/freshness.rs::artifact_hash_shm_allowed", "?::as_ref", "?::as_str",
+        "zygote/stall.rs::assess", "zygote/audit.rs::audit_batch_size",
+        "zygote/audit.rs::audit_compiled_module_batch_exec_pinned",
+        "zygote/budget.rs::audit_timeout_ms", "splitter.rs::audited_pinned_modules_policy",
+        "db.rs::authority_row_mac", "?::begin", "zygote/audit.rs::bind_audit_closure",
+        "zygote/closure.rs::bind_failure_detail", "?::binding",
+        "zygote/dispatch.rs::build_synthetic_project_config", "db.rs::bytes",
+        "zygote/audit.rs::cancel_all", "zygote/audit.rs::cancel_token",
+        "module_builder/host_effects.rs::cancelled",
+        "module_builder/freshness.rs::canonicalize_dir_cached",
         "module_builder/host_effects.rs::canonicalize_path_with_missing_tail",
         "authority_pack.rs::check_bundle_bounds", "zygote/budget.rs::child_rlimit_mb",
-        "zygote/spine.rs::child_status", "zygote/closure.rs::clear", "module_builder/freshness.rs::clone",
-        "zygote/closure.rs::closure_cache_base", "zygote/worker.rs::code", "zygote/spine.rs::collect",
-        "?::command", "lake_build/build.rs::commit", "zygote/worker.rs::compiler_failure",
-        "db.rs::compute_import_cone_mac", "db.rs::compute_kernel_authority_mac", "zygote/spine.rs::confirm",
-        "zygote/closure.rs::ctime_ns", "splitter.rs::current_policy_identity",
-        "pack/manifest.rs::decode_hex_fixed", "?::default", "module_builder/host_effects.rs::deliver",
-        "module_builder/host_effects.rs::delivered", "?::drop", "phase_timing.rs::elapsed",
-        "db.rs::emit_replay_skip_note", "zygote/worker.rs::ensure_zygote_binary_at",
-        "zygote/budget.rs::error_names_memory_cap", "splitter.rs::extra_allowed_axiom_patterns",
-        "db.rs::extract_file_stat_tuple", "?::field", "zygote/spine.rs::finish_one",
-        "zygote/recovery.rs::for_attempt", "shm_cache.rs::forgive_child_exit_status", "?::from",
-        "zygote/closure.rs::from_meta", "zygote/recovery.rs::from_private_counters", "kernel.rs::from_str",
-        "?::get", "db.rs::get_or_create_verified_replay_hmac_key_checked",
-        "zygote/budget.rs::inbound_setting", "trusted_tools.rs::invalidate_git_filter_memo", "?::is_empty",
-        "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
+        "zygote/spine.rs::child_status", "zygote/closure.rs::clear",
+        "module_builder/freshness.rs::clone", "zygote/closure.rs::closure_cache_base",
+        "zygote/worker.rs::code", "zygote/spine.rs::collect", "?::command",
+        "lake_build/build.rs::commit", "zygote/worker.rs::compiler_failure",
+        "db.rs::compute_import_cone_mac", "db.rs::compute_kernel_authority_mac",
+        "module_builder/freshness.rs::compute_module_artifact_tier_digests_with_policy",
+        "pack/manifest.rs::compute_pack_attestation_digest_with_version",
+        "zygote/spine.rs::confirm", "zygote/closure.rs::ctime_ns",
+        "splitter.rs::current_policy_identity", "pack/manifest.rs::decode_hex_fixed", "?::default",
+        "module_builder/host_effects.rs::deliver", "module_builder/host_effects.rs::delivered",
+        "module_builder/dep_cone.rs::dep_cone_set",
+        "module_builder/dag.rs::discover_host_installed_lean_githashes", "?::drop",
+        "phase_timing.rs::elapsed", "db.rs::emit_replay_skip_note",
+        "zygote/worker.rs::ensure_zygote_binary_at", "?::enter",
+        "zygote/budget.rs::error_names_memory_cap",
+        "zygote/dispatch.rs::evict_idle_singleflight_locks",
+        "splitter.rs::extra_allowed_axiom_patterns", "db.rs::extract_file_stat_tuple", "?::field",
+        "zygote/spine.rs::finish_one", "zygote/recovery.rs::for_attempt",
+        "shm_cache.rs::forgive_child_exit_status", "?::from", "zygote/closure.rs::from_meta",
+        "zygote/recovery.rs::from_private_counters", "kernel.rs::from_str", "?::get",
+        "db.rs::get_or_create_verified_replay_hmac_key_checked",
+        "zygote/budget.rs::inbound_setting", "trusted_tools.rs::invalidate_git_filter_memo",
+        "?::is_empty", "zygote/closure.rs::is_resolved_toolchain_builtin_with_githash",
         "db.rs::is_store_outside_disallowed_roots", "zygote/closure.rs::is_toolchain_dir_match",
-        "db.rs::is_well_formed", "zygote/audit.rs::live_children", "?::load", "zygote/spine.rs::lock",
-        "db.rs::mac_eq", "zygote/closure.rs::materialize", "zygote/budget.rs::memory_kill_note",
-        "zygote/dispatch.rs::module_name_to_lean_paths", "module_builder/dag.rs::module_name_to_rel_slash",
-        "?::new", "?::next", "zygote/dispatch.rs::normalized_policy_csv", "db.rs::note_authority_row",
-        "db.rs::now_unix", "zygote/audit.rs::observe", "zygote/audit.rs::observed_mb", "?::of",
-        "module_builder/dag.rs::olean_root_ptr_offset", "mcp.rs::parse",
+        "db.rs::is_well_formed", "module_builder/dep_cone.rs::lib_dirs",
+        "zygote/audit.rs::live_children", "?::load", "zygote/spine.rs::lock", "db.rs::mac_eq",
+        "zygote/closure.rs::materialize", "zygote/budget.rs::memory_kill_note",
+        "zygote/dispatch.rs::module_name_to_lean_paths",
+        "module_builder/dag.rs::module_name_to_rel_slash", "?::new", "?::next",
+        "zygote/dispatch.rs::normalized_policy_csv", "splitter.rs::normalized_policy_env_vec",
+        "db.rs::note_authority_row", "db.rs::now_unix", "zygote/audit.rs::observe",
+        "zygote/audit.rs::observed_mb", "?::of", "module_builder/dag.rs::olean_root_ptr_offset",
+        "?::open", "module_builder/dep_cone.rs::owner", "mcp.rs::parse",
+        "kernel.rs::parse_compiled_csimp_observation_json",
         "zygote/audit.rs::plan_memory_weighted_replay_slices", "zygote/audit.rs::preemption_victim",
         "zygote/audit.rs::preempts", "module_builder/host_effects.rs::probe_bwrap_sandbox",
-        "zygote/closure.rs::probe_ctime_fence", "?::read", "zygote/closure.rs::read_file_digest_opts",
+        "zygote/closure.rs::probe_ctime_fence", "?::read",
+        "zygote/closure.rs::read_file_digest_opts",
         "module_builder/freshness.rs::read_olean_binary_imports_cached",
-        "module_builder/dag.rs::read_olean_header_prefix", "zygote/budget.rs::reader_timeout_context",
-        "zygote/closure.rs::rebind", "shm_cache.rs::record_child_exit_status",
-        "splitter.rs::reject_checking_weakening_for_module", "zygote/audit.rs::release", "?::replay",
-        "zygote/audit.rs::replay_batch_byte_budget", "zygote/audit.rs::replay_closure_batch_size",
-        "zygote/budget.rs::replay_jobs_env", "zygote/audit.rs::replay_memory_budget_mb",
-        "zygote/audit.rs::replay_module_cost_lookup", "zygote/audit.rs::replay_preemption_enabled",
-        "zygote/spine.rs::replay_spine_enabled", "zygote/audit.rs::replay_stall_window_s",
+        "module_builder/dag.rs::read_olean_header_prefix",
+        "zygote/budget.rs::reader_timeout_context", "zygote/closure.rs::rebind",
+        "zygote/audit.rs::record", "shm_cache.rs::record_child_exit_status",
+        "splitter.rs::reject_checking_weakening_for_module", "zygote/audit.rs::release",
+        "?::replay", "zygote/audit.rs::replay_batch_byte_budget",
+        "zygote/audit.rs::replay_closure_batch_size", "zygote/budget.rs::replay_jobs_env",
+        "zygote/audit.rs::replay_memory_budget_mb", "zygote/audit.rs::replay_module_cost_lookup",
+        "zygote/audit.rs::replay_preemption_enabled", "zygote/spine.rs::replay_spine_enabled",
+        "zygote/audit.rs::replay_stall_window_s",
         "zygote/budget.rs::replay_worker_budget_with_jobs", "zygote/budget.rs::request_policy",
-        "module_builder/host_effects.rs::requested",
+        "module_builder/host_effects.rs::requested", "?::resolve",
         "module_builder/freshness.rs::resolve_artifact_bundle_hashes",
-        "module_builder/dag.rs::resolve_olean_along_search_dirs", "?::retire", "zygote/spine.rs::routes",
-        "zygote/closure.rs::run", "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
+        "module_builder/dag.rs::resolve_olean_along_search_dirs",
+        "module_builder/dag.rs::resolve_project_config", "?::retire", "zygote/spine.rs::routes",
+        "zygote/closure.rs::run",
+        "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
         "zygote/closure.rs::run_digest_test_hook", "?::send", "zygote/audit.rs::set_pid",
         "zygote/audit.rs::set_resident", "zygote/daemon.rs::signal",
-        "db.rs::skipped_replay_attestations_note", "?::spawn", "zygote/closure.rs::split_lean_path",
-        "splitter.rs::split_lean_source_fast_no_cone", "?::start", "zygote/spine.rs::submit",
-        "zygote/closure.rs::take", "module_builder/host_effects.rs::try_build_lean_search_path",
-        "c_abi.rs::turbo_spec_verify_hygiene_item_admitted", "module_builder/freshness.rs::update_lp",
-        "db.rs::upsert", "zygote/spine.rs::wait_exit", "zygote/audit.rs::with_idle_headroom",
-        "zygote/audit.rs::with_preemption_mb", "zygote/spine.rs::with_server", "?::write", "db.rs::write_tx",
-        "zygote/worker.rs::zygote_scratch_lean_path", "zygote/worker.rs::zygote_scratch_olean_path",
-        "zygote/worker.rs::zygote_verifier_digest",
+        "db.rs::skipped_replay_attestations_note", "zygote/dispatch.rs::snapshot_cone_digests",
+        "?::spawn", "zygote/closure.rs::split_lean_path",
+        "splitter.rs::split_lean_source_fast_no_cone", "?::start",
+        "module_builder/dep_cone.rs::store_csimp_observation_bytes", "zygote/spine.rs::submit",
+        "zygote/closure.rs::take", "zygote/dispatch.rs::toolchain_lib_dir",
+        "module_builder/host_effects.rs::try_build_lean_search_path",
+        "c_abi.rs::turbo_spec_verify_hygiene_item_admitted",
+        "module_builder/freshness.rs::update_lp", "db.rs::upsert",
+        "zygote/audit.rs::validate_untrusted_audit_caller_paths", "lake_build/build.rs::verify",
+        "module_builder/host_effects.rs::verify_package_module_source_hygiene",
+        "zygote/spine.rs::wait_exit", "zygote/audit.rs::with_idle_headroom",
+        "zygote/audit.rs::with_preemption_mb", "zygote/spine.rs::with_server", "?::write",
+        "db.rs::write_tx", "zygote/worker.rs::zygote_scratch_lean_path",
+        "zygote/worker.rs::zygote_scratch_olean_path", "zygote/worker.rs::zygote_verifier_digest",
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "36e5672301986df92ec60abd2d811c005491089f46e1530596c304fed8d68704";
+        "284cc2a7e0946f76ca09fff3d899afbb4a8624cbe456087be1aa2d150c4df764";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.
@@ -5881,12 +5942,26 @@ mod worker_embed_tests {
     /// Calls that write authority rows. Every call site in production code must lie **inside the
     /// byte span of a hashed boundary item of the same file** (by position, not by name).
     ///
+    /// Besides the sink, the list names the hashed writers whose callers decide **which** rows
+    /// get written (C05 selection extraction): every such caller is a hashed item too, so a
+    /// selection change invalidates the rows it granted. The ten unhashed callers the extension
+    /// found (`dep_cone.rs`, `pack/archive.rs` x2, `publish.rs`, `audit.rs` x5, `dispatch.rs`)
+    /// are now `record_dep_cone_authority`, `import_pack_replay_authority`,
+    /// `impl SnapshotRecordPlan`, the three audit entry points and `audit_cow_pool_closure_oleans`.
+    ///
     /// At the #896 integration this list grows with its grouped sinks
     /// (`install_authority_rows_inner`, `install_verified_group_rows`), **and** with the selection
     /// and dispatch calls an inner sink check cannot see: `snapshot_authority_preparer` (selection,
     /// `publish.rs:9024`) and `publish_verified_group` (dispatch, `publish.rs:7079`). That forces
     /// those two sites out of `build_project_modules_native_inner` into named, hashed functions.
-    const AUTHORITY_ROW_CALLS: &[&str] = &["install_authority_rows"];
+    const AUTHORITY_ROW_CALLS: &[&str] = &[
+        "install_authority_rows",
+        "record_kernel_replayed_olean",
+        "record_kernel_audited_olean",
+        "import_attested_replayed_oleans",
+        "record_snapshot_modules_in_store",
+        "snapshot_authority_recorder",
+    ];
 
     /// `src` with comments, string, raw-string, byte-string and char literals blanked by spaces
     /// (newlines kept), so byte offsets and lines are unchanged and only code remains.
@@ -6079,6 +6154,27 @@ mod worker_embed_tests {
             assert!(all.iter().any(|c| c.starts_with(expected)), "{expected} writes rows: {all:#?}");
         }
         assert!(all.len() >= 4, "{all:#?}");
+    }
+
+    /// C05 selection extraction, on the real production files: re-inlining any guarded writer
+    /// into an unhashed function of a file whose selection was extracted is caught at that line.
+    #[test]
+    fn authority_row_writer_guard_catches_reinlined_selection_in_real_files() {
+        let files = production_sources();
+        let probe = "\nfn c05_reinlined_probe(store: &S) {\n    let _ = store.WRITER(&[], &[]);\n}\n";
+        let extracted = ["module_builder/dep_cone.rs", "pack/archive.rs", "module_builder/publish.rs", "zygote/audit.rs", "zygote/dispatch.rs"];
+        for path in extracted {
+            for writer in AUTHORITY_ROW_CALLS {
+                let mut mutated = files.clone();
+                let (_, text) = mutated.iter_mut().find(|(p, _)| p == path).expect(path);
+                let line = text.matches('\n').count() + 3;
+                text.push_str(&probe.replace("WRITER", writer));
+                assert_eq!(
+                    unhashed_row_calls(VERIFIER_RUST_BOUNDARY, &mutated, AUTHORITY_ROW_CALLS),
+                    [format!("{path}:{line} {writer}")],
+                );
+            }
+        }
     }
 
     /// Mutation tests of the row-writer guard, on synthetic files:

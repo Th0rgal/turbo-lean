@@ -13663,3 +13663,71 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert_eq!(i128::from(ctime_ns), real.ctime_ns());
         assert!(i128::from(ctime_ns) + STAT_TRUST_WINDOW_NS < i128::from(seen_at + 1) * 1_000_000_000);
     }
+
+/// C05 selection extraction: `SnapshotRecordPlan`, moved out of the unhashed native build
+/// scheduler into a hashed item, selects exactly as before, gate by gate: a kernel-audit build,
+/// a trusted project, never a hygiene negative control, only the halves the snapshot authority
+/// asks for, grouped by snapshot. `record` writes nothing outside a kernel-audit build.
+#[test]
+fn snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules() -> Result<()> {
+    let _env_guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let key = crate::splitter::HYGIENE_NEGATIVE_CONTROL_MODULES_ENV;
+    let saved = std::env::var_os(key);
+    std::env::set_var(key, "Neg.*");
+    let snap = |digest: &str| {
+        std::sync::Arc::new(ClosureSnapshot {
+            lean_path: String::new(),
+            toolchain_lib: None,
+            digest: digest.to_string(),
+            complete: true,
+            entries: Default::default(),
+            taken_at_ns: 0,
+            fences: Default::default(),
+            materialized: None,
+            materialize_changed: false,
+            materialize_error: None,
+            materialize_io_error: None,
+            live_links_lease: None,
+        })
+    };
+    let (a, b) = (snap("a"), snap("b"));
+    let (pa, pb) = (std::sync::Arc::as_ptr(&a) as usize, std::sync::Arc::as_ptr(&b) as usize);
+    let s = |v: &[&str]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+    let mut plan = SnapshotRecordPlan::default();
+    // Each gate, closed alone, selects nothing.
+    plan.accept(false, false, "M.NoKernelAudit", &(a.clone(), true, true));
+    plan.accept(true, true, "M.Untrusted", &(a.clone(), true, true));
+    plan.accept(true, false, "Neg.Control", &(a.clone(), true, true));
+    plan.accept(true, false, "M.NoFlags", &(a.clone(), false, false));
+    assert!(plan.is_empty(), "{:?}", plan.selected());
+    // Open gates: only the flagged halves, grouped by snapshot in first-seen order.
+    plan.accept(true, false, "M.Replay", &(a.clone(), true, false));
+    plan.accept(true, false, "M.Audit", &(b.clone(), false, true));
+    plan.accept(true, false, "M.Both", &(a.clone(), true, true));
+    assert_eq!(
+        plan.selected(),
+        [(pa, s(&["M.Replay", "M.Both"]), s(&["M.Both"])), (pb, s(&[]), s(&["M.Audit"]))]
+    );
+    // Outside a kernel-audit build `record` writes nothing (and touches no snapshot).
+    let dir = std::env::temp_dir().join(format!("turbo_lean_c05_record_plan_{}", next_tmp_id()));
+    let store = TurboStore::open(Some(&dir))?;
+    let cfg = super::dispatch::build_synthetic_project_config(
+        Path::new("/nonexistent-wt"),
+        "leanprover/lean4:v4.0.0",
+        Path::new("/nonexistent/bin/lean"),
+        &[],
+    );
+    plan.record(false, &store, &cfg, "")?;
+    let rows: i64 = store.conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM kernel_replayed_oleans_auth) + (SELECT COUNT(*) FROM kernel_audited_oleans_auth)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(rows, 0);
+    match saved {
+        Some(v) => std::env::set_var(key, v),
+        None => std::env::remove_var(key),
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

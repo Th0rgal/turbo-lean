@@ -544,6 +544,79 @@ pub(crate) fn record_snapshot_modules_in_store(
     )
 }
 
+/// Snapshot authority a native build grants, collected per accepted module and written once
+/// the scheduler drains (C05 selection extraction, hashed in `VERIFIER_RUST_BOUNDARY`; it was
+/// inline in `build_project_modules_native_inner`). A module is collected only in a kernel-audit
+/// build of a trusted project, never for a hygiene negative control, and only for the replay and
+/// audit halves its snapshot authority asks to record; modules are grouped by snapshot.
+#[derive(Default)]
+pub(crate) struct SnapshotRecordPlan {
+    groups: Vec<(usize, std::sync::Arc<ClosureSnapshot>, Vec<String>, Vec<String>)>,
+}
+
+impl SnapshotRecordPlan {
+    /// Collects `module`, whose compile step was accepted under snapshot authority `auth`
+    /// (`(snapshot, record_replay, record_audit)`).
+    pub(crate) fn accept(
+        &mut self,
+        kernel_audit: bool,
+        is_untrusted: bool,
+        module: &str,
+        auth: &(std::sync::Arc<ClosureSnapshot>, bool, bool),
+    ) {
+        let (snap, record_rep, record_aud) = auth;
+        if !kernel_audit
+            || is_untrusted
+            || crate::splitter::hygiene_negative_control_module(module)
+            || !(*record_rep || *record_aud)
+        {
+            return;
+        }
+        let ptr = std::sync::Arc::as_ptr(snap) as usize;
+        let idx = match self.groups.iter().position(|(p, _, _, _)| *p == ptr) {
+            Some(idx) => idx,
+            None => {
+                self.groups.push((ptr, std::sync::Arc::clone(snap), Vec::new(), Vec::new()));
+                self.groups.len() - 1
+            }
+        };
+        if *record_rep {
+            self.groups[idx].2.push(module.to_string());
+        }
+        if *record_aud {
+            self.groups[idx].3.push(module.to_string());
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// Per group: snapshot identity, replay modules, audit modules.
+    #[cfg(test)]
+    pub(crate) fn selected(&self) -> Vec<(usize, Vec<String>, Vec<String>)> {
+        self.groups.iter().map(|(p, _, r, a)| (*p, r.clone(), a.clone())).collect()
+    }
+
+    /// Writes the collected rows, one snapshot at a time, stopping at the first error. Nothing
+    /// is written unless this is a kernel-audit build.
+    pub(crate) fn record(
+        self,
+        kernel_audit: bool,
+        store: &TurboStore,
+        cfg: &crate::module_builder::ProjectConfig,
+        live_lean_path_env: &str,
+    ) -> Result<()> {
+        if !kernel_audit {
+            return Ok(());
+        }
+        for (_, snap, replayed, audited) in self.groups {
+            record_snapshot_modules_in_store(store, cfg, &snap, &replayed, &audited, live_lean_path_env, None)?;
+        }
+        Ok(())
+    }
+}
+
 /// The identity under which authority for snapshot module `m` is recorded and looked up: its
 /// `.olean` inside the bound snapshot (`snap_batch` searches the snapshot's own directory, so its
 /// artifact and transitive environment digests are of the snapshot bytes), and whether it binds

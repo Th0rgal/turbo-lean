@@ -1509,6 +1509,27 @@ pub(crate) fn try_stateless_warm_import_with_domain_and_epoch(
     }
 }
 
+/// Replay-authority rows a pack import grants, the one selection every pack import path uses
+/// (C05 selection extraction, hashed in `VERIFIER_RUST_BOUNDARY`). Rows are imported only into
+/// the trusted domain, only from a manifest whose Ed25519 attestation verifies against the
+/// trusted key, and only the attestations `import_attested_replayed_oleans` accepts for a
+/// toolchain installed on this host. Returns the number of rows installed.
+pub(crate) fn import_pack_replay_authority(
+    store: &mut TurboStore,
+    manifest: &PackManifest,
+    td: &str,
+    trusted_pubkey: Option<&str>,
+) -> Result<usize> {
+    if td != "trusted"
+        || manifest.replayed_oleans.is_empty()
+        || !pack_manifest_has_verified_ed25519(manifest, trusted_pubkey)
+    {
+        return Ok(0);
+    }
+    let allowed_githashes = crate::module_builder::discover_host_installed_lean_githashes();
+    store.import_attested_replayed_oleans(&manifest.replayed_oleans, td, &allowed_githashes, &[])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
     store: &mut TurboStore,
@@ -1599,20 +1620,7 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
     }
 
     let has_pending_deferred = !list_pending_deferred_pack_files(&locks_dir)?.is_empty();
-    let installed_replayed = if td == "trusted"
-        && !manifest.replayed_oleans.is_empty()
-        && pack_manifest_has_verified_ed25519(manifest, trusted_pubkey)
-    {
-        let allowed_githashes = crate::module_builder::discover_host_installed_lean_githashes();
-        store.import_attested_replayed_oleans(
-            &manifest.replayed_oleans,
-            td,
-            &allowed_githashes,
-            &[],
-        )?
-    } else {
-        0
-    };
+    let installed_replayed = import_pack_replay_authority(store, manifest, td, trusted_pubkey)?;
     if effective_newly_written == 0 && !has_pending_deferred && !manifest.actions.is_empty() {
         let existing_completed: i64 = store
             .conn
@@ -2076,20 +2084,7 @@ pub fn import_pack_bytes_with_policy(
     }
     sync_created_parents(&mut created_parents)?;
 
-    let installed_replayed = if td == "trusted"
-        && !manifest.replayed_oleans.is_empty()
-        && pack_manifest_has_verified_ed25519(&manifest, trusted_pubkey)
-    {
-        let allowed_githashes = crate::module_builder::discover_host_installed_lean_githashes();
-        store.import_attested_replayed_oleans(
-            &manifest.replayed_oleans,
-            td,
-            &allowed_githashes,
-            &[],
-        )?
-    } else {
-        0
-    };
+    let installed_replayed = import_pack_replay_authority(store, &manifest, td, trusted_pubkey)?;
 
     if total_newly_written == 0 && !manifest.actions.is_empty() {
         let existing_completed: i64 = store

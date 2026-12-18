@@ -4641,7 +4641,7 @@ fn is_toolchain_module_name(m: &str) -> bool {
         || m.starts_with("Lake.")
 }
 
-fn build_synthetic_project_config(
+pub(super) fn build_synthetic_project_config(
     canon_wt: &Path,
     toolchain: &str,
     lean_bin: &Path,

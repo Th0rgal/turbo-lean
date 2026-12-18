@@ -3421,3 +3421,85 @@ fn test_export_refuses_silent_empty_pack_over_local_unaudited_store() -> Result<
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// C05 selection extraction: `import_pack_replay_authority`, the one selection every pack import
+/// path uses, with each gate closed alone. Rows are installed only from a manifest whose Ed25519
+/// attestation verifies against the trusted key (never the key it embeds; decided by this
+/// selection only), only into the trusted domain (this selection and the hashed sink both
+/// refuse), and only for attestations naming a toolchain installed here (the sink).
+#[test]
+fn import_pack_replay_authority_gates_domain_signature_and_toolchain() -> Result<()> {
+    let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let saved_pk = std::env::var_os("TURBO_LEAN_PACK_TRUSTED_PUBKEY");
+    std::env::remove_var("TURBO_LEAN_PACK_TRUSTED_PUBKEY");
+    let dir = std::env::temp_dir().join(format!("turbo_lean_c05_pack_selection_{}", next_tmp_id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let result = (|| -> Result<()> {
+        let Some(gh) = crate::module_builder::discover_host_installed_lean_githashes().into_iter().next() else {
+            eprintln!("skip: no installed Lean toolchain on this host");
+            return Ok(());
+        };
+        let sk_hex = "8888888888888888888888888888888888888888888888888888888888888888";
+        let pk_hex = crate::receipt::ed25519_verifying_key_hex(&[0x88u8; 32]);
+        let other_pk = crate::receipt::ed25519_verifying_key_hex(&[0x99u8; 32]);
+        let att = |module: &str, toolchain: &str| AttestedOleanReplay {
+            artifact_digest: "a1".repeat(32),
+            environment_digest: "e1".repeat(32),
+            replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
+            toolchain_hash: toolchain.to_string(),
+            module_name: module.to_string(),
+        };
+        let signed = |replayed: Vec<AttestedOleanReplay>| -> Result<PackManifest> {
+            let mut m = PackManifest {
+                format_version: 2,
+                host_arch: std::env::consts::ARCH.into(),
+                created_at: 3000,
+                actions: Vec::new(),
+                blobs: Vec::new(),
+                ed25519_pubkey: None,
+                ed25519_signature: None,
+                replayed_oleans: replayed,
+                base_attestation: None,
+            };
+            sign_pack_manifest_ed25519(&mut m, sk_hex)?;
+            Ok(m)
+        };
+        let granted = signed(vec![att("Dep.Granted", &gh)])?;
+        let mut n = 0;
+        let mut run = |m: &PackManifest, td: &str, pk: Option<&str>| -> Result<(usize, i64)> {
+            n += 1;
+            let mut store = TurboStore::open(Some(&dir.join(format!("s{n}"))))?;
+            let installed = import_pack_replay_authority(&mut store, m, td, pk)?;
+            let rows: i64 = store.conn.query_row("SELECT COUNT(*) FROM kernel_replayed_oleans_auth", [], |r| r.get(0))?;
+            Ok((installed, rows))
+        };
+        // Every gate passes: the row is installed.
+        assert_eq!(run(&granted, "trusted", Some(&pk_hex))?, (1, 1));
+        // Domain gate (selection and sink).
+        assert_eq!(run(&granted, "untrusted", Some(&pk_hex))?, (0, 0), "untrusted domain");
+        // Signature gate: no trusted key (the key the manifest embeds never stands in), another
+        // key, a stripped signature, a row changed after signing.
+        assert_eq!(run(&granted, "trusted", None)?, (0, 0), "no trusted key");
+        assert_eq!(run(&granted, "trusted", Some(&other_pk))?, (0, 0), "another key");
+        let mut unsigned = granted.clone();
+        unsigned.ed25519_signature = None;
+        unsigned.ed25519_pubkey = None;
+        assert_eq!(run(&unsigned, "trusted", Some(&pk_hex))?, (0, 0), "unsigned manifest");
+        let mut tampered = granted.clone();
+        tampered.replayed_oleans[0].module_name = "Dep.Forged".into();
+        assert_eq!(run(&tampered, "trusted", Some(&pk_hex))?, (0, 0), "row changed after signing");
+        // Toolchain gate (sink): an attestation for a toolchain not installed here.
+        let foreign = signed(vec![att("Dep.Foreign", "not_installed_toolchain_githash_c05")])?;
+        assert_eq!(run(&foreign, "trusted", Some(&pk_hex))?, (0, 0), "foreign toolchain");
+        // Empty list: nothing to grant.
+        assert_eq!(run(&signed(Vec::new())?, "trusted", Some(&pk_hex))?, (0, 0));
+        Ok(())
+    })();
+    match saved_pk {
+        Some(v) => std::env::set_var("TURBO_LEAN_PACK_TRUSTED_PUBKEY", v),
+        None => std::env::remove_var("TURBO_LEAN_PACK_TRUSTED_PUBKEY"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+    result
+}

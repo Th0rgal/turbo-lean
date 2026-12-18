@@ -1134,11 +1134,28 @@ pub(crate) fn install_dep_cones(
         crate::db::write_in_dir_fd_nofollow(&key_fd, None, "index.json", 0o644, true, |df| df.write_all(&idx_bytes))?;
         report.cones += 1;
     }
+    record_dep_cone_authority(store, cfg, source, &installed_modules, csimp_domains, &mut report)?;
+    Ok(report)
+}
+
+/// Replay authority and `csimp` observations a dependency-cone install grants (C05 selection
+/// extraction, hashed in `VERIFIER_RUST_BOUNDARY`). Decides which installed cone modules get a
+/// replay row: only from a pinned source; only a module the cone set owns that has no allowed
+/// FFI; only when its replay closure resolves entirely to cone files and its environment digest
+/// equals the one the producer published.
+fn record_dep_cone_authority(
+    store: &mut TurboStore,
+    cfg: &ProjectConfig,
+    source: DepConeSource,
+    installed_modules: &[(String, PathBuf, Option<Vec<u8>>, Option<String>)],
+    csimp_domains: &[&str],
+    report: &mut DepConeInstallReport,
+) -> Result<()> {
     // Only a pinned source vouches for authority: a local install's source was chosen by the
     // working tree, and replay authority is global to the store, so its modules stay replayed.
     if installed_modules.is_empty() || source != DepConeSource::Pinned {
         report.modules_without_authority += installed_modules.len();
-        return Ok(report);
+        return Ok(());
     }
     // Replay authority: the producer replayed (or audited) each module against the closure whose
     // environment digest it published. Record it only when this closure resolves entirely to
@@ -1152,7 +1169,7 @@ pub(crate) fn install_dep_cones(
         .to_string();
     let disallowed = project_disallowed_replay_store_roots(cfg);
     let mut replay = ReplayLookupBatchCache::new(store, cfg, &lean_path);
-    for (module, olean, csimp, producer_env) in &installed_modules {
+    for (module, olean, csimp, producer_env) in installed_modules {
         if set.owner(module).ok().flatten().is_none()
             || crate::splitter::module_has_allowed_ffi(module)
         {
@@ -1192,7 +1209,7 @@ pub(crate) fn install_dep_cones(
             report.csimp_observations += 1;
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 pub(crate) fn store_csimp_observation_bytes(

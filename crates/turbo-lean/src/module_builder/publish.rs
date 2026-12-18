@@ -7862,12 +7862,7 @@ fn build_project_modules_native_inner(
                             audited_waiting_ancestors.insert(mod_name, mod_outcome);
                         }
                     }
-                    let mut pending_snap_records: Vec<(
-                        usize,
-                        std::sync::Arc<crate::zygote::ClosureSnapshot>,
-                        Vec<String>,
-                        Vec<String>,
-                    )> = Vec::new();
+                    let mut pending_snap_records = crate::zygote::SnapshotRecordPlan::default();
                     while let Some((mod_name, (mod_audit_res, snap_auth_opt))) =
                         finalize_queue.pop_front()
                     {
@@ -8403,43 +8398,8 @@ fn build_project_modules_native_inner(
 
                         match step_res {
                             Ok(Some((accepted_dig, cas_req_opt))) => {
-                                if kernel_audit
-                                    && !is_untrusted
-                                    && !crate::splitter::hygiene_negative_control_module(&mod_name)
-                                {
-                                    if let Some(ModuleAuditAuthority::Snapshot((
-                                        ref snap,
-                                        record_rep,
-                                        record_aud,
-                                    ))) = snap_auth_opt
-                                    {
-                                        if record_rep || record_aud {
-                                            let ptr = std::sync::Arc::as_ptr(snap) as usize;
-                                            let entry_idx = pending_snap_records
-                                                .iter()
-                                                .position(|(p, _, _, _)| *p == ptr)
-                                                .unwrap_or_else(|| {
-                                                    let idx = pending_snap_records.len();
-                                                    pending_snap_records.push((
-                                                        ptr,
-                                                        std::sync::Arc::clone(snap),
-                                                        Vec::new(),
-                                                        Vec::new(),
-                                                    ));
-                                                    idx
-                                                });
-                                            if record_rep {
-                                                pending_snap_records[entry_idx]
-                                                    .2
-                                                    .push(mod_name.clone());
-                                            }
-                                            if record_aud {
-                                                pending_snap_records[entry_idx]
-                                                    .3
-                                                    .push(mod_name.clone());
-                                            }
-                                        }
-                                    }
+                                if let Some(ModuleAuditAuthority::Snapshot(ref auth)) = snap_auth_opt {
+                                    pending_snap_records.accept(kernel_audit, is_untrusted, &mod_name, auth);
                                 }
                                 let mod_csimp_obs_pair = pending_csimp_obs.remove(&mod_name);
                                 if let Some((ref obs, ref raw_entries)) = mod_csimp_obs_pair {
@@ -8692,19 +8652,8 @@ fn build_project_modules_native_inner(
                         }
                     }
                     if kernel_audit && fatal_err.is_none() && !pending_snap_records.is_empty() {
-                        for (_, snap, rep_mods, aud_mods) in pending_snap_records {
-                            if let Err(e) = crate::zygote::record_snapshot_modules_in_store(
-                                store,
-                                &cfg,
-                                &snap,
-                                &rep_mods,
-                                &aud_mods,
-                                &lean_path_env,
-                                None,
-                            ) {
-                                fatal_err = Some(e);
-                                break;
-                            }
+                        if let Err(e) = pending_snap_records.record(kernel_audit, store, &cfg, &lean_path_env) {
+                            fatal_err = Some(e);
                         }
                         replay_batch.invalidate_memo();
                     }

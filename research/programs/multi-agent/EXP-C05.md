@@ -216,7 +216,32 @@ Both sites sit in the unhashed `build_project_modules_native_inner`, so the guar
 - `publish.rs::build_project_modules_native_inner` (line 8696) → `record_snapshot_modules_in_store`;
 - `audit_cow_pool_closure_oleans` (`dispatch.rs`), `replay_and_audit_modules_with_zygote_snapshot` and `kernel_replay_modules_with_zygote` (`audit.rs`) → `snapshot_authority_recorder`.
 
-Adding these writers to `AUTHORITY_ROW_CALLS` would make the guard fail on all of them. Several sit in very large functions, so the fix is to extract their selection steps into named hashed functions, as for #896. That is proposed for the integration and awaits a decision.
+Adding these writers to `AUTHORITY_ROW_CALLS` would make the guard fail on all of them. Several sit in very large functions, so the fix is to extract their selection steps into named hashed functions, as for #896.
+
+**Resolved: selection extraction (Director-approved; local, no VM).** `AUTHORITY_ROW_CALLS` now lists all six writers: `install_authority_rows`, `record_kernel_replayed_olean`, `record_kernel_audited_olean`, `import_attested_replayed_oleans`, `record_snapshot_modules_in_store` and `snapshot_authority_recorder`. Before the change, the guard reported exactly the ten sites above. Each now lies in a hashed item:
+
+| Site(s) | Now | How |
+| --- | --- | --- |
+| `dep_cone.rs:1176` | `fn record_dep_cone_authority` | Extracted verbatim: pinned source only; owned, non-FFI module; closure entirely in cones; producer environment digest equal. |
+| `pack/archive.rs:1607`, `:2084` | `fn import_pack_replay_authority` | The two identical copies became one: trusted domain, non-empty list, manifest Ed25519 verified against the trusted key. `pack_manifest_has_verified_ed25519` and `verify_pack_manifest_ed25519` are boundary items too. |
+| `publish.rs:8696` | `impl SnapshotRecordPlan` (in `audit.rs`) | Per accepted module: kernel-audit build, trusted, not a hygiene negative control, only the flagged halves, grouped by snapshot; `record` writes only in a kernel-audit build. |
+| `audit.rs:1072`, `:1116`, `:1171` | `fn audit_compiled_modules_with_zygote_snapshot` | Hashed whole (227 lines): every chunk branch is audit, re-check, `should_record_chunk`, record. |
+| `audit.rs:1251` | `fn replay_and_audit_modules_with_zygote_snapshot` | Hashed whole (38 lines). |
+| `audit.rs:2889` | `fn kernel_replay_modules_with_zygote` | Hashed whole (30 lines): the `record(slice, &[])` wiring decides that replay slices get no audit rows. |
+| `dispatch.rs:5207` | `fn audit_cow_pool_closure_oleans` | Hashed whole (189 lines): audit rows only under `policy.matches_ambient`, plus the memo and cone-memo skips. |
+
+**Why whole functions for the audit and dispatch entry points.** A narrower helper would take its gates (`is_untrusted`, extra binds, `matches_ambient`) as parameters, chosen by unhashed code. Hashing the whole entry point leaves no unhashed wiring. The cost is a one-time authority invalidation when someone edits their scheduling code.
+
+**Helpers that decide selection** became boundary items instead of tripwire entries: `ensure_live_closure_matches_snapshot`, `imported_module_needs_policy_audit`, `hygiene_negative_control_module`, `module_has_allowed_ffi`. The other 25 new direct callees are wiring, configuration resolution and digest helpers. They are re-pinned under the tripwire (142 → 167 names, digest `284cc2a7…f764`).
+
+**Mutation tests:**
+- `authority_row_writer_guard_catches_reinlined_selection_in_real_files`: on the real production files, re-inlining any of the six writers into an unhashed function of each extracted file is reported at that line.
+- `db::tests::authority_rows_follow_every_verifier_boundary_item` iterates the live boundary, so it now also proves that an edit inside each new item makes replay, audit and import-cone rows miss.
+- `import_pack_replay_authority_gates_domain_signature_and_toolchain`: each gate closed alone installs nothing. A trial deletion of the signature gate fails the test ("no trusted key" granted a row). A trial deletion of the domain gate passes, because the hashed sink `import_attested_replayed_oleans` refuses non-trusted domains itself: the domain check is defense in depth.
+- `snapshot_record_plan_selects_only_flagged_trusted_kernel_audited_modules`: each gate closed alone selects nothing; the grouping is unchanged. A trial deletion of the negative-control gate fails it.
+- The existing dep-cone authority tests (`test_dep_cone_*`) and pack import tests run unchanged against the extracted code.
+
+**Residual (not changed here).** Which modules carry `record_replay`/`record_audit` flags in their `ModuleAuditAuthority::Snapshot` is set by the batch orchestration in `module_builder/host_effects.rs`, five constructors near lines 4065–4393. Each sets a flag only after a hashed replay or audit exec returned `Ok`, but the orchestration itself is unhashed. Likewise, the native scheduler decides which steps count as accepted (the `Ok(Some)` arm). The same extraction applies: one hashed constructor for snapshot authority from a passed exec. Proposed next, with #896.
 
 **Mutation tests (on this branch):**
 - `verifier_boundary_extracted_helper_is_flagged_then_bound` reproduces the #896 pattern on a synthetic crate:
@@ -225,7 +250,7 @@ Adding these writers to `AUTHORITY_ROW_CALLS` would make the guard fail on all o
   - once it is an item, the same edit changes the digest, and an edit of an unrelated function does not.
 - `db::tests::authority_rows_follow_every_verifier_boundary_item`, end to end on a real store:
   - records replay, audit and import-cone rows;
-  - an edit inside each hashed entry (86 now: 85 Rust items plus the whole-file Lean spec) makes all three rows miss;
+  - an edit inside each hashed entry (123 now: 122 Rust items plus the whole-file Lean spec) makes all three rows miss;
   - edits outside every item of every boundary file keep all three.
   The test iterates the live boundary, so items added at integration are mutation-tested automatically.
 
