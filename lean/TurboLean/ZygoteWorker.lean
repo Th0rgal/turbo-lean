@@ -2262,6 +2262,55 @@ private def auditSample (phase : String) (n start : Nat) : IO Unit := do
   if (← IO.getEnv "TURBO_LEAN_AUDIT_CPU") == some "1" then
     IO.eprintln s!"[audit-cpu] {phase} {n} {(← auditTicks) - start}"
 
+/-- Replay the complete module data `fullModules` onto `base` (shared by the single-module, closure
+    and spine replays, so all three report identical diagnostics). A constant already in `base` must
+    be identical to its module's (or a provable duplicate theorem); `admitImported modName name` runs
+    first and may refuse it. `insertImported` also hands such constants to the kernel replay (the
+    single-module semantics). -/
+def replayFullModulesOnto (base : Environment) (fullModules : Array (Name × ModuleData))
+    (insertImported : Bool := false) (admitImported : Name → Name → IO Unit := fun _ _ => pure ()) :
+    IO Unit := do
+  let mut constants : Std.HashMap Name ConstantInfo := {}
+  let mut dupProofChecks : Array (Name × TheoremVal) := #[]
+  for (modName, full) in fullModules do
+    for name in full.constNames, ci in full.constants do
+      if let some existing := base.find? name then
+        admitImported modName name
+        if eqConstantInfo ci existing then
+          pure ()
+        else if dupTheoremMatch ci existing then
+          if let .thmInfo info := ci then
+            dupProofChecks := dupProofChecks.push (modName, info)
+        else
+          throw <| IO.userError s!"`{modName}` redeclares imported constant `{name}`"
+        if insertImported then
+          constants := constants.insert name ci
+      else if let some prev := constants[name]? then
+        if eqConstantInfo ci prev then
+          pure ()
+        else if dupTheoremMatch ci prev then
+          if let .thmInfo info := ci then
+            if let .thmInfo prevInfo := prev then
+              dupProofChecks := dupProofChecks.push (modName, prevInfo)
+            dupProofChecks := dupProofChecks.push (modName, info)
+          constants := constants.insert name ci
+        else
+          throw <| IO.userError s!"`{modName}` redeclares closure constant `{name}`"
+      else
+        constants := constants.insert name ci
+  let tReplay ← auditTicks
+  let kenv ← replayKernelConstants constants base
+  auditSample "kernel" fullModules.size tReplay
+  for i in [:dupProofChecks.size] do
+    let (modName, tv) := dupProofChecks[i]!
+    let freshName := Name.mkNum (Name.mkStr `_turbo_dup_check (toString modName)) i
+    let decl := Declaration.thmDecl { tv with name := freshName, all := [freshName] }
+    match checkKernelDecl kenv decl with
+    | .ok _ => pure ()
+    | .error ex =>
+      let msg ← ex.toMessageData {} |>.toString
+      throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{modName}` failed kernel check: {msg}"
+
 def replayAuditedModule (moduleName : Name) : IO Unit := do
   let (mod, full) ← readAuditedModuleParts moduleName
   let tImport ← auditTicks
@@ -2270,30 +2319,7 @@ def replayAuditedModule (moduleName : Name) : IO Unit := do
   auditSample "frontier" 1 tImport
   if (base.getModuleIdx? moduleName).isSome then
     throw <| IO.userError s!"`{moduleName}` appears in its own transitive import closure"
-  let mut constants : Std.HashMap Name ConstantInfo := {}
-  let mut dupProofChecks : Array TheoremVal := #[]
-  for name in full.constNames, ci in full.constants do
-    if let some existing := base.find? name then
-      if eqConstantInfo ci existing then
-        pure ()
-      else if dupTheoremMatch ci existing then
-        if let .thmInfo info := ci then
-          dupProofChecks := dupProofChecks.push info
-      else
-        throw <| IO.userError s!"`{moduleName}` redeclares imported constant `{name}`"
-    constants := constants.insert name ci
-  let tReplay ← auditTicks
-  let kenv ← replayKernelConstants constants base
-  auditSample "kernel" 1 tReplay
-  for i in [:dupProofChecks.size] do
-    let tv := dupProofChecks[i]!
-    let freshName := Name.mkNum (Name.mkStr `_turbo_dup_check (toString moduleName)) i
-    let decl := Declaration.thmDecl { tv with name := freshName, all := [freshName] }
-    match checkKernelDecl kenv decl with
-    | .ok _ => pure ()
-    | .error ex =>
-      let msg ← ex.toMessageData {} |>.toString
-      throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{moduleName}` failed kernel check: {msg}"
+  replayFullModulesOnto base #[(moduleName, full)] (insertImported := true)
 
 /-- Recheck a contiguous topological slice of modules against only their frontier imports outside
     `moduleNames`, verifying fail-closed that none of `moduleNames` was imported into `base`
@@ -2326,43 +2352,170 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
   for modName in moduleNames do
     if (base.getModuleIdx? modName).isSome then
       throw <| IO.userError s!"replay closure topological invariant violated: `{modName}` imported into base environment"
-  let mut constants : Std.HashMap Name ConstantInfo := {}
-  let mut dupProofChecks : Array (Name × TheoremVal) := #[]
-  for (modName, full) in fullModules do
-    for name in full.constNames, ci in full.constants do
-      if let some existing := base.find? name then
-        if eqConstantInfo ci existing then
-          pure ()
-        else if dupTheoremMatch ci existing then
-          if let .thmInfo info := ci then
-            dupProofChecks := dupProofChecks.push (modName, info)
-        else
-          throw <| IO.userError s!"`{modName}` redeclares imported constant `{name}`"
-      else if let some prev := constants[name]? then
-        if eqConstantInfo ci prev then
-          pure ()
-        else if dupTheoremMatch ci prev then
-          if let .thmInfo info := ci then
-            if let .thmInfo prevInfo := prev then
-              dupProofChecks := dupProofChecks.push (modName, prevInfo)
-            dupProofChecks := dupProofChecks.push (modName, info)
-          constants := constants.insert name ci
-        else
-          throw <| IO.userError s!"`{modName}` redeclares closure constant `{name}`"
-      else
-        constants := constants.insert name ci
-  let tReplay ← auditTicks
-  let kenv ← replayKernelConstants constants base
-  auditSample "kernel" moduleNames.size tReplay
-  for i in [:dupProofChecks.size] do
-    let (modName, tv) := dupProofChecks[i]!
-    let freshName := Name.mkNum (Name.mkStr `_turbo_dup_check (toString modName)) i
-    let decl := Declaration.thmDecl { tv with name := freshName, all := [freshName] }
-    match checkKernelDecl kenv decl with
-    | .ok _ => pure ()
-    | .error ex =>
-      let msg ← ex.toMessageData {} |>.toString
-      throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{modName}` failed kernel check: {msg}"
+  replayFullModulesOnto base fullModules
+
+/-! ### Spine replay (EXP-C04 H-C4c, opt-in `TURBO_LEAN_REPLAY_SPINE=1`)
+
+A `--kernel-replay-spine-server` imports a spine module set once and serves slice replays in CoW
+`fork()` children, so heavy slices stop deserializing their import closure privately. Replaying
+against a superset environment must never accept what the slice's own closure would reject:
+- (a) every import of a slice module is a slice member or a spine module (the spine is import-closed);
+- (b) every name a slice constant's kernel term refers to is declared by that module, by a slice
+  member it transitively imports, or by a spine module in its transitive import closure;
+- (c) no slice module is already in the spine;
+- a constant a slice module shares with the spine must come from its own import closure.
+Refusals (a, c) make the orchestrator use the classic per-slice child; violations of (b) and kernel
+errors fail the child, and the orchestrator then also re-runs the classic child for the diagnostics. -/
+
+/-- Names the kernel resolves while checking `ci`: constants, projected structures, the `Nat` /
+    `String` types of literals, and the inductive-family structure names. -/
+def kernelRefsOf (ci : ConstantInfo) : IO NameSet := do
+  let acc ← IO.mkRef ({} : NameSet)
+  let add (n : Name) : IO Unit := acc.modify (·.insert n)
+  let visit (e : Expr) : IO Unit :=
+    e.forEachWhere (fun e => e.isConst || e.isProj || e.isLit) fun
+      | .const n _ => add n
+      | .proj s _ _ => add s
+      | .lit (.natVal _) => add `Nat
+      | .lit (.strVal _) => add `String
+      | _ => pure ()
+  visit ci.type
+  match ci with
+  | .defnInfo v => visit v.value
+  | .thmInfo v => visit v.value
+  | .opaqueInfo v => visit v.value
+  | .inductInfo v => (v.all ++ v.ctors).forM add
+  | .ctorInfo v => add v.induct
+  | .recInfo v =>
+    v.all.forM add
+    for r in v.rules do
+      add r.ctor
+      visit r.rhs
+  | _ => pure ()
+  acc.get
+
+/-- The transitive imports of slice module `m`: spine module indices and slice members. Fails with
+    the refusal reason when an import is neither (check a) or `m` imports itself. -/
+def spineSliceImportClosure (spine : Environment) (sliceImports : Std.HashMap Name (Array Import))
+    (m : Name) : Except String (Std.HashSet Nat × NameSet) := Id.run do
+  let mut idxs : Std.HashSet Nat := {}
+  let mut members : NameSet := {}
+  let mut work : Array Name := (sliceImports.getD m #[]).map (·.module)
+  repeat
+    let some n := work.back? | break
+    work := work.pop
+    if n == m then
+      return .error s!"`{m}` appears in its own transitive import closure"
+    if let some imps := sliceImports[n]? then
+      if !members.contains n then
+        members := members.insert n
+        work := work ++ imps.map (·.module)
+    else if let some i := spine.getModuleIdx? n then
+      if !idxs.contains i.toNat then
+        idxs := idxs.insert i.toNat
+        work := work ++ ((spine.header.moduleData[i.toNat]?).map (·.imports.map (·.module))).getD #[]
+    else
+      return .error s!"`{m}` imports `{n}`, which is outside the spine"
+  return .ok (idxs, members)
+
+/-- Replay `moduleNames` against the imported `spine` with checks (a)–(c) (see above); `some reason`
+    refuses the slice without replaying it. -/
+def replaySliceAgainstSpine (spine : Environment) (moduleNames : Array Name) : IO (Option String) := do
+  if moduleNames.isEmpty then
+    return some "empty slice"
+  let mut sliceImports : Std.HashMap Name (Array Import) := {}
+  let mut fullModules : Array (Name × ModuleData) := #[]
+  for m in moduleNames do
+    if m.isAnonymous then
+      return some "invalid empty/anonymous module name"
+    if sliceImports.contains m then
+      return some s!"`{m}` is named twice"
+    if (spine.getModuleIdx? m).isSome then
+      return some s!"`{m}` is already in the spine"
+    let (mod, full) ← readAuditedModuleParts m
+    sliceImports := sliceImports.insert m mod.imports
+    fullModules := fullModules.push (m, full)
+  let mut closures : Std.HashMap Name (Std.HashSet Nat × NameSet) := {}
+  for m in moduleNames do
+    match spineSliceImportClosure spine sliceImports m with
+    | .ok c => closures := closures.insert m c
+    | .error reason => return some reason
+  let mut declarers : Std.HashMap Name (Array Name) := {}
+  for (m, full) in fullModules do
+    for n in full.constNames do
+      declarers := declarers.insert n ((declarers.getD n #[]).push m)
+  for (m, full) in fullModules do
+    let (idxs, members) := closures.getD m ({}, {})
+    let own : NameSet := full.constNames.foldl (·.insert ·) {}
+    for ci in full.constants do
+      for r in ← kernelRefsOf ci do
+        let inClosure := own.contains r || (declarers.getD r #[]).any members.contains ||
+          (spine.getModuleIdxFor? r).any (idxs.contains ·.toNat)
+        if !inClosure then
+          throw <| IO.userError s!"[TurboLean.SpineReplay] `{ci.name}` in `{m}` refers to `{r}`, which is outside the import closure of `{m}`"
+  replayFullModulesOnto spine fullModules (insertImported := moduleNames.size == 1) fun m name => do
+    let idxs := (closures.getD m ({}, {})).1
+    if !(spine.getModuleIdxFor? name).any (idxs.contains ·.toNat) then
+      throw <| IO.userError s!"[TurboLean.SpineReplay] `{m}` declares `{name}`, which a spine module outside the import closure of `{m}` also declares"
+  return none
+
+/-- A forked spine child: replay `mods`, print one verdict line on its (socket) stdout, or the
+    error on its stderr like an uncaught exception of the classic child. Returns the exit code. -/
+def spineReplayChild (spine : Environment) (mods : Array Name) : IO UInt32 := do
+  try
+    let line := match ← replaySliceAgainstSpine spine mods with
+      | none => "spine-replay ok"
+      | some reason => s!"spine-replay refused\t{reason.replace "\n" " "}"
+    let stdout ← IO.getStdout
+    stdout.putStrLn line
+    stdout.flush
+    return 0
+  catch e =>
+    let stderr ← IO.getStderr
+    stderr.putStrLn s!"uncaught exception: {e}"
+    stderr.flush
+    return 1
+
+/-- `--kernel-replay-spine-server <module>...`: import the spine once (persistent, so forked
+    children share its pages copy-on-write without reference-count writes), print
+    `spine-ready <n>`, then for each stdin line `replay\t<socket>\t<module>...` fork a child whose
+    stdout/stdin and stderr are connected to `<socket>` and `<socket>.err` (as `fork_clone:`), and
+    answer `forked <pid>`. EOF on stdin ends the server. -/
+def kernelReplaySpineServer (spineMods : Array Name) : IO Unit := do
+  if spineMods.isEmpty || spineMods.any (·.isAnonymous) then
+    throw <| IO.userError "--kernel-replay-spine-server requires at least one module"
+  let imports : Array Import := spineMods.map fun m => { module := m }
+  let (_, st) ← importModulesCore imports |>.run
+  let spine ← finalizeImport st imports {} 0 true false (isModule := true)
+  let stdin ← IO.getStdin
+  let stdout ← IO.getStdout
+  stdout.putStrLn s!"spine-ready {spine.header.moduleNames.size}"
+  stdout.flush
+  let mut clones : Array UInt32 := #[]
+  repeat
+    let line ← stdin.getLine
+    if line.isEmpty then
+      break
+    match line.trimAscii.toString.splitOn "\t" with
+    | "replay" :: path :: mods@(_ :: _) =>
+      clones ← TurboLean.ZygoteFork.reapClones clones
+      TurboLean.ZygoteFork.finalizeTaskManager
+      let pid ← try TurboLean.ZygoteFork.posixForkRaw catch e =>
+        TurboLean.ZygoteFork.initTaskManager
+        throw e
+      if pid == 0 then
+        let code ← try
+            TurboLean.ZygoteFork.connectCloneChannel path 0
+            TurboLean.ZygoteFork.connectCloneChannel (path ++ ".err") 2
+            TurboLean.ZygoteFork.initTaskManagerUsing 2
+            spineReplayChild spine (mods.toArray.map parseModuleName)
+          catch _ => pure 1
+        TurboLean.ZygoteFork.posixExitImmediate code
+      TurboLean.ZygoteFork.initTaskManager
+      clones := clones.push pid
+      stdout.putStrLn s!"forked {pid}"
+    | _ => stdout.putStrLn "error malformed spine request"
+    stdout.flush
 
 /-- Evaluate the captured output of a `--kernel-replay-module` child process.
     Exit 0 with runtime panic output on stderr or stdout (direct replay emits no JSON)
@@ -4022,6 +4175,9 @@ def main (args : List String) : IO Unit := do
       (TurboLean.ZygoteWorker.parseModuleName moduleName)
       (System.FilePath.mk oldPath)
       (System.FilePath.mk newPath)
+    return
+  | "--kernel-replay-spine-server" :: moduleNames =>
+    TurboLean.ZygoteWorker.kernelReplaySpineServer (moduleNames.toArray.map TurboLean.ZygoteWorker.parseModuleName)
     return
   | "--kernel-replay-closure" :: moduleNames =>
     if moduleNames.isEmpty then

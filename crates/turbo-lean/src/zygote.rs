@@ -5,6 +5,7 @@ mod digest_index;
 mod daemon;
 mod dispatch;
 mod sandbox;
+mod spine;
 mod worker;
 
 pub use self::audit::*;

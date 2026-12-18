@@ -10680,7 +10680,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     /// Compiles `proj/<src>` into `out` with the project's own toolchain, the way the closure-swap
     /// test above builds its fixtures. `lean_path` resolves the module's imports.
     #[cfg(unix)]
-    fn compile_fixture_olean(
+    pub(super) fn compile_fixture_olean(
         cfg: &crate::module_builder::ProjectConfig,
         proj: &Path,
         src: &str,
