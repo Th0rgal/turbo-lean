@@ -1,5 +1,7 @@
 # EXP-A07 — Background CAS, depth priority and joined audit
 
+**Closeout clarification (Epoch 8):** The Director confirmed a preventative 30-minute extension at 01:53 UTC, accounting for the 03:00:22 expiry in the closing record below.
+
 **PARTIAL. Keep all three switches opt-in.** Background CAS won every 16-job fast pair but spent more CPU and lost two of three Cedar 4-job pairs. The handoff target was missed. Depth priority and joined audit had no consistent advantage across workloads. Lake remained faster than the fast controls in all nine pairs.
 
 ## Design and provenance
