@@ -1029,12 +1029,17 @@ fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
-    sqlite_busy_retry(|| {
+    let start = crate::module_builder::BUILD_CLOCK.get().map(|_| std::time::Instant::now());
+    let result = sqlite_busy_retry(|| {
         Ok(rusqlite::Transaction::new_unchecked(
             conn,
             rusqlite::TransactionBehavior::Immediate,
         )?)
-    })
+    });
+    if let Some(start) = start {
+        crate::module_builder::timeline!("sqlite_tx_wait_us", (start.elapsed().as_micros(), format!("{:?}", std::thread::current().id()), result.is_ok()));
+    }
+    result
 }
 
 fn begin_bulk_write<'a>(
@@ -2270,6 +2275,7 @@ impl TurboStore {
         loop {
             match try_flock_fd(&dir, true) {
                 Ok(()) => {
+                    crate::module_builder::timeline!("ingest_guard_wait_us", (start.elapsed().as_micros(), format!("{:?}", std::thread::current().id())));
                     self.rollback_cas_journal(false);
                     return Ok(dir);
                 }
@@ -6279,7 +6285,7 @@ impl Drop for SyncPool {
 }
 impl SyncPool {
     fn sync(&mut self, files: Vec<File>) -> Result<()> {
-        let count = files.len().min(6);
+        let count = files.len().min(4);
         while self.0.len() < count {
             let (send, input) = std::sync::mpsc::channel::<Vec<File>>();
             let (output, done) = std::sync::mpsc::channel();
@@ -6293,6 +6299,7 @@ impl SyncPool {
                 }
             })?;
             self.0.push(SyncLane { send, done, worker });
+            crate::module_builder::timeline!("sync_lane_started", self.0.len());
         }
         let mut batches = vec![];
         batches.resize_with(count, Vec::new);
@@ -10101,8 +10108,14 @@ mod tests {
             let (reader, _) = std::os::unix::net::UnixStream::pair()?;
             files[i] = File::from(std::os::fd::OwnedFd::from(reader));
         }
-        assert!(sync_stages(files).is_err());
-        sync_stages(wave()?)?;
+        let mut pool = SyncPool::default();
+        assert!(pool.sync(files).is_err());
+        let ids = |pool: &SyncPool| pool.0.iter().map(|lane| lane.worker.thread().id()).collect::<Vec<_>>();
+        let workers = ids(&pool);
+        assert_eq!(workers.len(), 4);
+        pool.sync(wave()?)?;
+        assert_eq!(ids(&pool), workers);
+        drop(pool);
         drop(store);
         fs::remove_dir_all(dir)?;
         Ok(())

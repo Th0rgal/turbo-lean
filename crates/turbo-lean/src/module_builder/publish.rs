@@ -5232,6 +5232,39 @@ fn cas_read_budget() -> u64 {
     48 << 20
 }
 
+// One deadline from first pickup, never a fresh timeout for each arrival.
+// Dropping the sole sender wakes recv_timeout and leaves queued jobs readable.
+fn next_group_item<T>(
+    rx: &std::sync::mpsc::Receiver<T>, deadline: Instant, count: usize, bytes: u64,
+) -> Option<T> {
+    match rx.try_recv() {
+        Ok(item) => Some(item),
+        Err(std::sync::mpsc::TryRecvError::Empty) if count < 8 && bytes < (16 << 20) => {
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            rx.recv_timeout(remaining).ok()
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn cas_window_stops_waiting_at_deadline_limits_and_drain() {
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let expired = Instant::now();
+    let later = expired + Duration::from_secs(2);
+    assert_eq!(next_group_item(&rx, expired, 1, 0), None);
+    assert_eq!(next_group_item(&rx, later, 8, 0), None);
+    assert_eq!(next_group_item(&rx, later, 1, 16 << 20), None);
+    tx.send(1).unwrap();
+    tx.send(2).unwrap();
+    drop(tx);
+    assert_eq!(next_group_item(&rx, expired, 8, 0), Some(1));
+    assert_eq!(next_group_item(&rx, later, 1, 0), Some(2));
+    assert_eq!(next_group_item(&rx, later, 2, 0), None);
+    assert!(Instant::now() < later, "drain consumed the wait window");
+}
+
 pub(super) fn read_consistent_module_cas_blobs_locked(
     canon_project_dir: &Path,
     node: &ModuleNode,
@@ -6862,27 +6895,42 @@ fn build_project_modules_native_inner(
         }
 
         let (cas_tx, cas_rx) = std::sync::mpsc::channel::<CasHashJob>();
+        timeline!("cas_scheduler_thread", format!("{:?}", std::thread::current().id()));
+        let mut cas_tx = Some(cas_tx);
         {
             let tx = event_tx.clone();
             let (nodes, project, toolchain) = (&dag.nodes, &canon_dir, &cfg.toolchain);
             s.spawn(move || {
+                timeline!("cas_writer_thread", format!("{:?}", std::thread::current().id()));
                 let file_count = |job: &CasHashJob| job.snapshot.as_ref().map_or(0, |(id, _)| id.len())
                     + job.raw_items.len() + usize::from(job.observation.is_some());
                 let weight = |job: &CasHashJob| job.snapshot.iter().flat_map(|(id, _)| id.iter().map(|x| x.2.size))
                     .chain(job.raw_items.iter().map(|x| x.4)).chain(job.observation.iter().map(|(_, b)| b.len() as u64))
                     .fold(0u64, u64::saturating_add);
                 let mut pending = None;
+                let mut histogram = [0usize; 33];
                 while let Some(first) = pending.take().or_else(|| cas_rx.recv().ok()) {
                     let mut size = weight(&first);
                     let mut files = file_count(&first);
                     let mut jobs = vec![first];
-                    while async_cas && jobs.len() < 32 {
-                        let Ok(next) = cas_rx.try_recv() else { break };
-                        let total = size.saturating_add(weight(&next));
-                        if total > cas_read_budget() || files + file_count(&next) > 128 { pending = Some(next); break; }
-                        files += file_count(&next);
-                        jobs.push(next);
-                        size = total;
+                    if async_cas {
+                        let opened = Instant::now();
+                        let deadline = opened + std::time::Duration::from_millis(12);
+                        let budget = cas_read_budget();
+                        while jobs.len() < 32 && files < 128 && size < budget {
+                            let Some(next) = next_group_item(&cas_rx, deadline, jobs.len(), size) else { break };
+                            let total = size.saturating_add(weight(&next));
+                            let next_files = files + file_count(&next);
+                            if total > budget || next_files > 128 {
+                                pending = Some(next);
+                                break;
+                            }
+                            files = next_files;
+                            jobs.push(next);
+                            size = total;
+                        }
+                        timeline!("coalesce_wait_us", opened.elapsed().as_micros());
+                        timeline!("cas_batch_sealed", (jobs.len(), size, files));
                     }
                     let mut skipped = vec![false; jobs.len()];
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
@@ -6938,6 +6986,7 @@ fn build_project_modules_native_inner(
                                 Err(_) => (),
                             }
                             timeline!("cas_group", (group.len(), size));
+                            histogram[group.len()] += 1;
                             timeline!("cas_metadata", (observations.len(), rows.len(), files));
                             writer.publish_verified_group(group, observations, &rows, toolchain, trust_domain, pin_level)?;
                         }
@@ -6953,6 +7002,7 @@ fn build_project_modules_native_inner(
                         });
                     }
                 }
+                if async_cas { timeline!("group_size_hist", &histogram[..]); }
             });
         }
 
@@ -7811,16 +7861,18 @@ fn build_project_modules_native_inner(
                 }
             }
 
-            let all_idle = in_flight_compiles == 0
+            let producers_idle = in_flight_compiles == 0
                 && in_flight_audits == 0
-                && in_flight_cas == 0
                 && !in_flight_ext_replay
                 && (fatal_err.is_some()
                     || (ready_to_evaluate.is_empty()
                         && ready_compile_heap.is_empty()
                         && pending_audit_queue.is_empty()));
-            if all_idle {
-                break;
+            if producers_idle {
+                // CAS completions cannot schedule new producers. Disconnect now,
+                // before waiting for outstanding publication acknowledgements.
+                if cas_tx.take().is_some() { timeline!("cas_drain_start", in_flight_cas); }
+                if in_flight_cas == 0 { break; }
             }
 
             let ev = match event_rx.recv() {
@@ -8751,11 +8803,11 @@ fn build_project_modules_native_inner(
                                                 timeline!("cas_prepared", job.mod_key);
                                             } else {
                                                 timeline!("cas_enqueue", cas_key);
-                                                if cas_tx.send(CasHashJob {
+                                                if cas_tx.as_ref().is_none_or(|tx| tx.send(CasHashJob {
                                                     authority: Vec::new(), observation: None, snapshot,
                                                     mod_name: mod_name.clone(), mod_key: cas_key,
                                                     dur_ms: cas_dur_ms, raw_items,
-                                                }).is_err() {
+                                                }).is_err()) {
                                                     fatal_err = Some(anyhow::anyhow!("Background CAS hashing worker terminated unexpectedly"));
                                                     break;
                                                 }
@@ -8904,7 +8956,7 @@ fn build_project_modules_native_inner(
                         for job in accepted_jobs {
                             if job.snapshot.is_some() { timeline!("cas_enqueue", job.mod_key); }
                             else if job.authority.is_empty() && job.observation.is_none() { continue; }
-                            if cas_tx.send(job).is_err() {
+                            if cas_tx.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
                                 fatal_err = Some(anyhow::anyhow!("Background CAS writer terminated"));
                                 break;
                             }
