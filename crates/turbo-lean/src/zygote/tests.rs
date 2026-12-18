@@ -11223,6 +11223,318 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
+    /// Compiled fixture `Cv` (lean v4.36.0) for the per-module replay validator
+    /// (`replayValidatedModules` in `ZygoteWorker.lean`): a diamond `Base <- Mid, Side <- Top`,
+    /// `Extra` (imports `Base`, declares `Cv.secret` and `Cv.pt : Cv.Pt`), `UsesExtra` (imports
+    /// `Extra`), `Leak` and `ProjLeak` (compiled against a `Base` that also declared `Cv.secret` and
+    /// `Cv.pt`, so their `.olean`s import only `Base` but refer to `Cv.secret`, resp. to `Cv.pt` only
+    /// as the operand of a raw `Expr.proj Cv.Pt 0`), and `Short` / `Renamed`: `Mid`'s module data
+    /// re-saved with `constNames` one name short, resp. with `constNames[0]` renamed.
+    #[cfg(unix)]
+    struct CvFixture {
+        tmp: PathBuf,
+        cfg: crate::module_builder::ProjectConfig,
+        lean_path_env: String,
+        store_root: PathBuf,
+        olean_dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Drop for CvFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    #[cfg(unix)]
+    fn cv_fixture() -> Option<CvFixture> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_lean_replay_validator_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        fs::create_dir_all(proj.join("Cv")).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"cv_pkg\"\ndefaultTargets = [\"Cv\"]\n[[lean_lib]]\nname = \"Cv\"\nroots = [\"Cv.Base\"]\n",
+        )
+        .unwrap();
+        let base = "structure Cv.Pt where\n  x : Nat\ndef baseVal : Nat := 1\ntheorem cv_base : baseVal = 1 := rfl\n";
+        let secret = "def Cv.secret : Nat := 5\ndef Cv.pt : Cv.Pt := ⟨5⟩\n";
+        let sources = [
+            ("Base", base.to_string()),
+            ("Mid", "import Cv.Base\ntheorem cv_mid : baseVal + 1 = 2 := rfl\n".into()),
+            ("Side", "import Cv.Base\ntheorem cv_side : baseVal = 1 := cv_base\n".into()),
+            ("Top", "import Cv.Mid\nimport Cv.Side\ntheorem cv_top : baseVal = 1 := cv_side\n".into()),
+            ("Extra", format!("import Cv.Base\n{secret}")),
+            ("UsesExtra", "import Cv.Extra\ntheorem cv_uses : Cv.secret = 5 := rfl\n".into()),
+            ("Leak", "import Cv.Base\ntheorem cv_leak : Cv.secret = 5 := rfl\n".into()),
+            (
+                "ProjLeak",
+                "import Lean\nimport Cv.Base\nopen Lean in\nrun_cmd Elab.Command.liftCoreM do\n  \
+                 let value := Expr.proj `Cv.Pt 0 (mkConst `Cv.pt)\n  \
+                 addDecl (Declaration.defnDecl\n    \
+                 { name := `cv_proj, levelParams := [], type := mkConst `Nat, value := value,\n      \
+                 hints := ReducibilityHints.opaque, safety := DefinitionSafety.safe })\n"
+                    .into(),
+            ),
+        ];
+        for (m, src) in &sources {
+            fs::write(proj.join(format!("Cv/{m}.lean")), src).unwrap();
+        }
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
+            eprintln!("skipped: no usable Lean toolchain for the fixture project");
+            let _ = fs::remove_dir_all(&tmp);
+            return None;
+        };
+        let tc = cfg.toolchain_lib_lean.to_string_lossy().to_string();
+        let olean_dir = proj.join(".lake/build/lib/lean/Cv");
+        let fat = tmp.join("fat");
+        fs::create_dir_all(fat.join("Cv")).unwrap();
+        fs::write(fat.join("Cv/Base.lean"), format!("{base}{secret}")).unwrap();
+        let fat_out = tmp.join("fat_out");
+        compile_fixture_olean(&cfg, &fat, "Cv/Base.lean", &fat_out.join("Cv/Base.olean"), &tc);
+        for m in ["Leak", "ProjLeak"] {
+            compile_fixture_olean(
+                &cfg,
+                &proj,
+                &format!("Cv/{m}.lean"),
+                &olean_dir.join(format!("{m}.olean")),
+                &format!("{}:{tc}", fat_out.display()),
+            );
+        }
+        compile_fixture_olean(&cfg, &proj, "Cv/Base.lean", &olean_dir.join("Base.olean"), &tc);
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        for m in ["Mid", "Side", "Top", "Extra", "UsesExtra"] {
+            compile_fixture_olean(
+                &cfg,
+                &proj,
+                &format!("Cv/{m}.lean"),
+                &olean_dir.join(format!("{m}.olean")),
+                &lean_path_env,
+            );
+        }
+        // Forge `Short` and `Renamed` from `Mid`'s module data with the toolchain's own writer.
+        let craft = tmp.join("craft/Craft.lean");
+        fs::create_dir_all(craft.parent().unwrap()).unwrap();
+        fs::write(
+            &craft,
+            "import Lean\nopen Lean\ndef main (args : List String) : IO Unit := do\n  \
+             let [inp, out, mode] := args | throw <| IO.userError \"usage\"\n  \
+             let (d, _) ← readModuleData inp\n  \
+             let d := if mode == \"size\" then { d with constNames := d.constNames.pop }\n    \
+             else { d with constNames := d.constNames.set! 0 `cv_forged }\n  \
+             saveModuleData out `Cv.Forged d\n",
+        )
+        .unwrap();
+        let ld = build_auditor_bootstrap_env(&cfg).get("LD_LIBRARY_PATH").cloned().unwrap_or_default();
+        for (m, mode) in [("Short", "size"), ("Renamed", "rename")] {
+            let out = Command::new(&cfg.lean_bin)
+                .current_dir(craft.parent().unwrap())
+                .arg("--run")
+                .arg(&craft)
+                .arg(olean_dir.join("Mid.olean"))
+                .arg(olean_dir.join(format!("{m}.olean")))
+                .arg(mode)
+                .env("LEAN_PATH", &tc)
+                .env("LD_LIBRARY_PATH", &ld)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "forging {m} failed: {out:?}");
+        }
+        let store_root = tmp.join("store");
+        fs::create_dir_all(&store_root).unwrap();
+        Some(CvFixture { tmp, cfg, lean_path_env, store_root, olean_dir })
+    }
+
+    const CV_LEAK: &str =
+        "`cv_leak` in `Cv.Leak` refers to `Cv.secret`, which is outside the import closure of `Cv.Leak`";
+    const CV_PROJ_LEAK: &str =
+        "`cv_proj` in `Cv.ProjLeak` refers to `Cv.pt`, which is outside the import closure of `Cv.ProjLeak`";
+    const CV_SHORT: &str = "`Cv.Short` has malformed module data: 0 constNames but 1 constants";
+    const CV_RENAMED: &str =
+        "`Cv.Renamed` has malformed module data: constNames[0] is `cv_forged` but constants[0] is `cv_mid`";
+
+    /// C04-02/03/08: the classic `--kernel-replay-closure` / `--kernel-replay-module` children,
+    /// the spine children and the orchestrator all run the same per-module validator. A module
+    /// referring to a constant that only another slice member declares (`Leak` batched with
+    /// `Extra`, or with `Extra` and a module importing it, in either order), a reference reachable
+    /// only through a projection operand (`ProjLeak`), and inconsistent `constNames` / `constants`
+    /// arrays (`Short`, `Renamed`) are rejected on every path; the diamond and a sound chain over
+    /// `Extra` still pass; no authority is recorded for a rejected module.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replay_validator_rejects_cross_module_leaks_and_malformed_module_data_on_every_path() {
+        let _env_guard = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard =
+            crate::module_builder::BWRAP_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(fx) = cv_fixture() else { return };
+        let keys = [
+            "TURBO_LEAN_REPLAY_SPINE",
+            "TURBO_LEAN_MAX_MEMORY_MB",
+            "TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE",
+            "TURBO_LEAN_REPLAY_JOBS",
+        ];
+        let _restore_env: Vec<_> = keys.iter().map(|k| EnvVarGuard::capture(k)).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        let names = |ms: &[&str]| -> Vec<String> { ms.iter().map(|m| m.to_string()).collect() };
+
+        // 1) The worker's classic arms, argv as the orchestrator sends it.
+        let worker = |arm: &str, mods: &[&str]| {
+            let (mut cmd, _) =
+                kernel_reader_command(&fx.store_root, &fx.cfg, &fx.lean_path_env, &[], false).unwrap();
+            let out = cmd.arg(arm).args(mods).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+        for (mods, needle) in [
+            (&["Cv.Leak"][..], CV_LEAK),
+            (&["Cv.Leak", "Cv.Extra"], CV_LEAK),
+            (&["Cv.Extra", "Cv.Leak"], CV_LEAK),
+            (&["Cv.Extra", "Cv.UsesExtra", "Cv.Leak"], CV_LEAK),
+            (&["Cv.Leak", "Cv.UsesExtra", "Cv.Extra"], CV_LEAK),
+            (&["Cv.Base", "Cv.Extra", "Cv.Leak"], CV_LEAK),
+            (&["Cv.ProjLeak"], CV_PROJ_LEAK),
+            (&["Cv.Extra", "Cv.ProjLeak"], CV_PROJ_LEAK),
+            (&["Cv.ProjLeak", "Cv.Extra"], CV_PROJ_LEAK),
+            (&["Cv.Short"], CV_SHORT),
+            (&["Cv.Base", "Cv.Short"], CV_SHORT),
+            (&["Cv.Renamed"], CV_RENAMED),
+            (&["Cv.Base", "Cv.Renamed"], CV_RENAMED),
+        ] {
+            let (ok, err) = worker("--kernel-replay-closure", mods);
+            assert!(!ok && err.contains(needle), "closure {mods:?} must fail with {needle:?}: {err}");
+            if let [m] = mods {
+                let (ok, err) = worker("--kernel-replay-module", &[m]);
+                assert!(!ok && err.contains(needle), "module {m} must fail with {needle:?}: {err}");
+            }
+        }
+        for mods in [
+            &["Cv.Base", "Cv.Mid", "Cv.Side", "Cv.Top"][..],
+            &["Cv.Top", "Cv.Side", "Cv.Mid", "Cv.Base"],
+            &["Cv.Mid", "Cv.Side", "Cv.Top"],
+            &["Cv.Extra", "Cv.UsesExtra"],
+            &["Cv.Base", "Cv.Extra", "Cv.UsesExtra"],
+        ] {
+            let (ok, err) = worker("--kernel-replay-closure", mods);
+            assert!(ok, "closure {mods:?} must replay: {err}");
+        }
+        for m in ["Cv.Top", "Cv.Mid", "Cv.UsesExtra"] {
+            let (ok, err) = worker("--kernel-replay-module", &[m]);
+            assert!(ok, "module {m} must replay: {err}");
+        }
+
+        // 2) Spine children: the same verdicts with the slice replayed in a fork of the spine.
+        let lookup = |m: &str| match m {
+            "Cv.Base" => super::audit::ModuleCost::Known(vec!["Init".into()], 1),
+            "Cv.Mid" | "Cv.Side" | "Cv.Extra" | "Cv.Leak" | "Cv.Short" | "Cv.Renamed" => {
+                super::audit::ModuleCost::Known(vec!["Cv.Base".into()], 1)
+            }
+            "Cv.Top" => super::audit::ModuleCost::Known(vec!["Cv.Mid".into(), "Cv.Side".into()], 1),
+            "Cv.UsesExtra" => super::audit::ModuleCost::Known(vec!["Cv.Extra".into()], 1),
+            "Cv.ProjLeak" => super::audit::ModuleCost::Known(vec!["Lean".into(), "Cv.Base".into()], 1),
+            _ => super::audit::ModuleCost::Toolchain,
+        };
+        let spine_verdicts = |batches: &[&[&str]]| -> Vec<super::spine::SpineOutcome> {
+            let batches: Vec<Vec<String>> = batches.iter().map(|b| names(b)).collect();
+            let routing = super::spine::SpineRouting::start(
+                &fx.store_root,
+                &fx.cfg,
+                &fx.lean_path_env,
+                &batches,
+                8192,
+                None,
+                std::time::Duration::from_secs(300),
+                lookup,
+            )
+            .expect("the spine starts");
+            let mut roots = names(&["Cv.Base"]);
+            if batches.iter().flatten().any(|m| m == "Cv.ProjLeak") {
+                roots.push("Lean".into());
+            }
+            assert_eq!(routing.plan.roots, roots, "the spine is the slices' own frontier");
+            (0..batches.len())
+                .map(|i| {
+                    assert!(routing.routes(i), "slice {:?} is routed", batches[i]);
+                    routing.replay(&batches[i], std::time::Duration::from_secs(300))
+                })
+                .collect()
+        };
+        let failed_with = |o: &super::spine::SpineOutcome, needle: &str| {
+            assert!(
+                matches!(o, super::spine::SpineOutcome::Failed(e) if e.contains(needle)),
+                "expected a spine failure containing {needle:?}, got {o:?}"
+            );
+        };
+        let v = spine_verdicts(&[
+            &["Cv.Extra", "Cv.Leak"],
+            &["Cv.Short"],
+            &["Cv.Renamed"],
+            &["Cv.Mid", "Cv.Side", "Cv.Top"],
+        ]);
+        failed_with(&v[0], CV_LEAK);
+        failed_with(&v[1], CV_SHORT);
+        failed_with(&v[2], CV_RENAMED);
+        assert!(matches!(v[3], super::spine::SpineOutcome::Passed), "{:?}", v[3]);
+        let v = spine_verdicts(&[&["Cv.Leak", "Cv.UsesExtra", "Cv.Extra"]]);
+        failed_with(&v[0], CV_LEAK);
+        let v = spine_verdicts(&[&["Cv.Extra", "Cv.UsesExtra"]]);
+        assert!(matches!(v[0], super::spine::SpineOutcome::Passed), "{:?}", v[0]);
+        let v = spine_verdicts(&[&["Cv.ProjLeak", "Cv.Extra"]]);
+        failed_with(&v[0], CV_PROJ_LEAK);
+
+        // 3) The orchestrator, spine disabled and enabled: the batched slice holding `Leak` and
+        //    `Extra` (a classic closure child, resp. a spine fork and then that child) fails, and no
+        //    replay authority row is recorded for `Leak`.
+        let argv_log = fx.tmp.join("worker-argv.log");
+        let kill_marker = fx.tmp.join("never-kill");
+        fs::write(&argv_log, "").unwrap();
+        install_worker_argv_spy(&fx.store_root, &fx.cfg, &argv_log, &kill_marker);
+        let store = TurboStore::open(Some(&fx.store_root)).unwrap();
+        let replayed = |m: &str| {
+            crate::module_builder::ReplayLookupBatchCache::new(&store, &fx.cfg, &fx.lean_path_env)
+                .is_replayed_in_store(
+                    &store,
+                    &fx.cfg,
+                    &fx.lean_path_env,
+                    &format!("Cv.{m}"),
+                    &fx.olean_dir.join(format!("{m}.olean")),
+                )
+        };
+        std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", "8192");
+        std::env::set_var("TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE", "8");
+        std::env::set_var("TURBO_LEAN_REPLAY_JOBS", "1");
+        for spine in ["0", "1"] {
+            std::env::set_var("TURBO_LEAN_REPLAY_SPINE", spine);
+            store.conn.execute("DELETE FROM kernel_replayed_oleans_auth", []).unwrap();
+            fs::write(&argv_log, "").unwrap();
+            let err = kernel_replay_modules_with_zygote(
+                &store,
+                &fx.cfg,
+                &names(&["Cv.Base", "Cv.Extra", "Cv.Leak"]),
+                &fx.lean_path_env,
+            )
+            .expect_err("a module leaking a slice member's constant fails the replay");
+            assert!(format!("{err:#}").contains(CV_LEAK), "spine={spine}: {err:#}");
+            let argv = fs::read_to_string(&argv_log).unwrap();
+            assert!(
+                argv.lines().any(|l| l.starts_with("--kernel-replay-closure ") && l.contains("Cv.Leak") && l.contains("Cv.Extra")),
+                "spine={spine}: Leak and Extra must share a closure child: {argv}"
+            );
+            assert_eq!(
+                argv.lines().any(|l| l.starts_with("--kernel-replay-spine-server ")),
+                spine == "1",
+                "spine={spine}: {argv}"
+            );
+            assert!(!replayed("Leak"), "spine={spine}: a rejected module was recorded");
+        }
+        drop(store);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_audit_compiled_modules_ancestor_aba_swap_fails_closed_without_poisoning_store() {
@@ -12231,8 +12543,9 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = std::mem::size_of::<crate::zygote::ZygoteImportUnavailable>();
 
         assert_eq!(crate::zygote::ZYGOTE_SCANNER_VERSION, 6);
-        assert_eq!(crate::zygote::ZYGOTE_REPLAY_VERSION, 4);
-        assert!(crate::zygote::verifier_provenance_ok(6, 4));
+        assert_eq!(crate::zygote::ZYGOTE_REPLAY_VERSION, 5);
+        assert!(crate::zygote::verifier_provenance_ok(6, 5));
+        assert!(!crate::zygote::verifier_provenance_ok(6, 4));
         assert!(!crate::zygote::PINNED_FFI_PACKAGES.is_empty());
         assert_eq!(crate::zygote::REQUEST_POLICY_KEYS.len(), 5);
         assert_eq!(crate::zygote::MCP_RUNTIME_POLICY_KEYS.len(), 6);
