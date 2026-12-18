@@ -76,7 +76,7 @@ pub(crate) fn seed_project_theorem_shards_for_targets(
     anyhow::ensure!(!trust_domain.starts_with("untrusted"), "untrusted theorem shard seeding is unsupported: fail-closed");
     let lean_files: Vec<PathBuf> = if has_lake_config(canon_dir) {
         let cfg = crate::module_builder::resolve_project_config_with_trust(canon_dir, false)?;
-        let (exe_t, prep_t) = crate::module_builder::resolve_requested_exe_link_targets(&cfg, targets);
+        let (exe_t, prep_t) = crate::module_builder::resolve_requested_exe_link_targets(&cfg, targets)?;
         let (_, cone) = collect_workspace_target_cone(&cfg, &prep_t, &exe_t)?;
         let manifest_opt = if require_olean {
             let Some(m) = load_verified_project_manifest(canon_dir) else { return Ok((0, 0, 0)); };
@@ -1859,7 +1859,7 @@ fn run_build(
             crate::module_builder::build_module_dag_with_trust(&cfg, &targets, true)?;
             anyhow::bail!("untrusted builds cannot seed shards");
         }
-        let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets) };
+        let (exe_t, prep_t) = if is_untrusted { (Vec::new(), targets.clone()) } else { crate::module_builder::resolve_requested_exe_link_targets(&cfg, &targets)? };
         anyhow::ensure!(!preserve || targets.is_empty() || exe_t.is_empty(), "cannot link explicit executable in a read-only worktree");
         if is_untrusted || (!targets.is_empty() && exe_t.is_empty()) {
             let planned = (!is_untrusted).then(|| BuildCoverage::plan(&cfg, &targets, effective_audit, trusted_audit)).transpose()?;

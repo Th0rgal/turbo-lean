@@ -2157,7 +2157,7 @@ lean_exe paretoTests where
         fs::write(dir.join("lean-toolchain"), tc)?;
         fs::write(dir.join("Tree.Ring.lean"), "def main : IO Unit := pure ()\n")?;
         let cfg_b3a = resolve_project_config(&dir)?;
-        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[]).0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
+        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[])?.0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
         assert!(build_module_dag(&cfg_b3a, &["«Tree.In»".into()]).is_ok() && build_module_dag(&cfg_b3a, &["«Tree.In»:olean".into()]).is_err());
         assert!(freshness::package_gitlink_touches_lean(Path::new("Tree.Ring"), &pkg_b4) && !freshness::package_gitlink_touches_lean(Path::new("«Tree"), &pkg_b4));
         let st_mods = crate::pr_verify::statement_source_modules_with_trust(&dir, &pkg_b4, None, false)?;
@@ -2202,8 +2202,8 @@ lean_exe paretoTests where
         fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "#eval IO.FS.readFile \"/etc/hostname\"\ndef v := 1\n")?;
         fs::write(ws.join("lake-manifest.json"), "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"«dep.alias»\",\"inherited\":false,\"dir\":\".lake/packages/dep.alias\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep-b\",\"inherited\":true,\"dir\":\".lake/packages/dep-b\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"vdep\",\"inherited\":false,\"dir\":\"vendor/dep\",\"configFile\":\"lakefile.toml\"}]}")?;
         let cfg = resolve_project_config(&ws)?;
-        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()]).0.is_empty());
-        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()]).0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
+        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()])?.0.is_empty());
+        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()])?.0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
         assert!(build_module_dag(&cfg, &["«dep.alias»".into()])?.nodes.is_empty());
         for bad_sel in ["@dep.alias", "dep.alias", "@dep.alias/«DepA.Mod»"] {
             assert!(build_module_dag(&cfg, &[bad_sel.into()]).is_err(), "{bad_sel}");
@@ -2295,7 +2295,7 @@ lean_exe paretoTests where
             clear_project_config_memo();
             let dt_cfg = resolve_project_config(&dt_dir)?;
             assert_eq!(dt_cfg.root_pkg.default_targets, vec![exp_dt.to_string()], "{hdr}");
-            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[]).0.is_empty(), "{hdr}");
+            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[])?.0.is_empty(), "{hdr}");
             assert!(build_module_dag(&dt_cfg, &[])?.nodes.is_empty(), "{hdr}");
         }
         fs::remove_dir_all(dt_dir)?;
@@ -6394,7 +6394,7 @@ lean_lib Smoke where
             "{error}"
         );
         assert!(
-            !resolve_requested_exe_link_targets(&cfg, &["lean-sys-core".into()])
+            !resolve_requested_exe_link_targets(&cfg, &["lean-sys-core".into()])?
                 .0
                 .is_empty()
         );

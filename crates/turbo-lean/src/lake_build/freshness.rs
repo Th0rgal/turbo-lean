@@ -2200,7 +2200,7 @@ pub(super) fn lake_build_modules_opts(
     let check_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None);
     if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
         crate::module_builder::ensure_lake_may_load_workspace(&cfg)?;
-        let (_, prep) = crate::module_builder::resolve_requested_exe_link_targets(&cfg, modules);
+        let (_, prep) = crate::module_builder::resolve_requested_exe_link_targets(&cfg, modules)?;
         match crate::module_builder::build_module_dag(&cfg, &prep) {
             Ok(dag) => validate_module_outputs(&cfg, &dag)?,
             // Lake reports an unbuildable target itself; still check every declared output first.
@@ -4398,14 +4398,9 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                         .filter(|l| !l.needs.is_empty() && keep_root_lib(l))
                         .map(|l| l.name.clone()),
                 );
-                for e in cfg
-                    .root_pkg
-                    .exes
-                    .iter()
-                    .filter(|e| !e.needs.is_empty() && keep_root_exe(e))
-                {
-                    input_exes.push(format!("@{}/{}:exe", root_base, e.name));
-                    input_exe_dag_seeds.push(format!("@{}/{}:default", root_base, e.name));
+                for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(&cfg.root_pkg, |e| !e.needs.is_empty() && keep_root_exe(e)) {
+                    input_exes.push(exe);
+                    input_exe_dag_seeds.push(default);
                 }
             }
             for dp in &cfg.dep_pkgs {
@@ -4419,9 +4414,11 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                             input_libs.push(name);
                         }
                     }
-                    for e in dp.exes.iter().filter(|e| !e.needs.is_empty()) {
-                        input_exes.push(format!("@{}/{}:exe", dp_base, e.name));
-                        input_exe_dag_seeds.push(format!("@{}/{}:default", dp_base, e.name));
+                    // One spec source, so an `unsupported` executable (a duplicate root in a
+                    // dependency) never lands in the refresh or seed lists.
+                    for (exe, default) in crate::module_builder::pkg_exe_lake_build_specs(dp, |e| !e.needs.is_empty()) {
+                        input_exes.push(exe);
+                        input_exe_dag_seeds.push(default);
                     }
                 }
             }
@@ -4468,11 +4465,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                     .collect();
                 dag_seeds.extend(input_libs.iter().filter(|l| !partly_excluded.contains_key(l.as_str())).cloned());
                 dag_seeds.extend(
-                    cfg.root_pkg
-                        .exes
-                        .iter()
-                        .filter(|e| keep_root_exe(e))
-                        .map(|e| format!("@{}/{}:default", root_base, e.name)),
+                    crate::module_builder::pkg_exe_lake_build_specs(&cfg.root_pkg, |e| keep_root_exe(e)).map(|(_, default)| default),
                 );
                 dag_seeds.extend(input_exe_dag_seeds);
                 dag_seeds.sort();
