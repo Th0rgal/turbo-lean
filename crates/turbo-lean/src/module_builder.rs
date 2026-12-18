@@ -24784,7 +24784,10 @@ end Fixture
         fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "import Lean.Parser\ndef p := 1\n")?;
         let literal = format!("{}@[default_target]\nlean_lib Verso where\n  srcDir := \"src/verso\"\n  roots := #[`Verso]\nlean_lib Tests where\n  globs := #[Glob.andSubmodules `VersoTests]\nlean_exe «verso-cli» where\n  root := `Cli.Main\n", refused_cfg.replace("macro \"m\" : command => `(def y := 1)\n", ""));
         fs::write(dep.join("lakefile.lean"), &literal)?;
-        for unrelated in ["import Lean\n", "import Lean.Parser\n", "import Doc\n", "import Cli\n", "import VersoX\n"] {
+        // The last entry leaves only import heads ({all, Lean}): with the claims enumerable,
+        // heads get the two targeted probes, never a tree walk that would meet
+        // `Verso/Parser/Lean.lean` by stem (#819's false positive).
+        for unrelated in ["import Lean\n", "import Lean.Parser\n", "import Doc\n", "import Cli\n", "import VersoX\n", "import all Lean.Elab\n"] {
             assert!(!refused(unrelated)?, "{unrelated}");
         }
         for importer in ["import Verso\n", "import Verso.Parser.Lean\n", "import VersoTests.A\n", "import Tests\n", "import Cli.Main.X\n", "public import all Verso.Doc\n"] {
