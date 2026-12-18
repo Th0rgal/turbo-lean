@@ -6,7 +6,7 @@
 //! name never carries another name's authority. Import reads the bundle as a bounded regular
 //! file, verifies the signature against the pack trust root (`--trusted-pubkey` /
 //! `TURBO_LEAN_PACK_TRUSTED_PUBKEY`, fail closed when unset), the header against the local
-//! toolchain, replay version and verifier build epoch, and then grants a local HMAC row to an
+//! toolchain, replay version and verifier digest (`zygote_verifier_digest`), and then grants a local HMAC row to an
 //! entry only when one bound, immutable snapshot of the local closure (`ClosureSnapshot`) gives
 //! the module exactly that replay digest and transitive environment digest (the function the
 //! replay lookup uses); an audit entry additionally needs the locally computed
@@ -27,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub(crate) const AUTHORITY_BUNDLE_FORMAT: &str = "turbo-lean-replay-authority-v1";
+/// v2 binds the verifier digest instead of the exporter's build epoch (H-C4a); v1 is refused.
+pub(crate) const AUTHORITY_BUNDLE_FORMAT: &str = "turbo-lean-replay-authority-v2";
 /// Largest bundle file read (and written): parsing is bounded before the signature is checked.
 pub(crate) const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
 /// Most entries a bundle may carry (two per module: replay and audit).
@@ -80,8 +81,9 @@ pub(crate) struct AuthorityHeader {
     /// Lean githash; the `toolchain_hash` column of the authority rows.
     pub toolchain_hash: String,
     pub replay_version: u32,
-    /// `TURBO_LEAN_BUILD_EPOCH` of the exporter: row MACs bind it, so import requires equality.
-    pub exporter_build_epoch: String,
+    /// `zygote_verifier_digest(toolchain_hash)` of the exporter: row MACs bind it, so import
+    /// requires equality. Builds that differ only outside the verifier share it.
+    pub verifier_digest: String,
     /// BLAKE3 of the exporting executable (informational, signed).
     pub exporter_bin_digest: String,
     pub created: i64,
@@ -143,11 +145,11 @@ fn lp(h: &mut blake3::Hasher, s: &str) {
 /// Signed digest: a length-prefixed encoding of the header and the sorted, unique entries.
 fn canonical_digest(header: &AuthorityHeader, entries: &[AuthorityEntry]) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-replay-authority-sig-v1\n");
+    h.update(b"turbo-lean-replay-authority-sig-v2\n");
     lp(&mut h, &header.format);
     lp(&mut h, &header.toolchain_hash);
     h.update(&header.replay_version.to_le_bytes());
-    lp(&mut h, &header.exporter_build_epoch);
+    lp(&mut h, &header.verifier_digest);
     lp(&mut h, &header.exporter_bin_digest);
     h.update(&header.created.to_le_bytes());
     h.update(&(entries.len() as u64).to_le_bytes());
@@ -236,7 +238,7 @@ pub(crate) fn verify_bundle(bundle: &AuthorityBundle, trusted_pubkey_hex: &str) 
 /// Format-level size limits, checked before any signature or digest work.
 fn check_bundle_bounds(bundle: &AuthorityBundle) -> Result<()> {
     let h = &bundle.header;
-    let mut fields = [&h.format, &h.toolchain_hash, &h.exporter_build_epoch, &h.exporter_bin_digest]
+    let mut fields = [&h.format, &h.toolchain_hash, &h.verifier_digest, &h.exporter_bin_digest]
         .into_iter()
         .chain(bundle.entries.iter().map(|e| &e.module_name));
     anyhow::ensure!(
@@ -283,7 +285,7 @@ pub(crate) fn read_bundle_file(input: &Path) -> Result<AuthorityBundle> {
     Ok(bundle)
 }
 
-/// Header checks against this host: format, replay version, Lean toolchain, verifier epoch.
+/// Header checks against this host: format, replay version, Lean toolchain, verifier digest.
 fn check_header(header: &AuthorityHeader, cfg: &ProjectConfig) -> Result<()> {
     anyhow::ensure!(
         header.format == AUTHORITY_BUNDLE_FORMAT,
@@ -302,11 +304,11 @@ fn check_header(header: &AuthorityHeader, cfg: &ProjectConfig) -> Result<()> {
         header.toolchain_hash,
         cfg.lean_githash
     );
+    let local = crate::zygote::zygote_verifier_digest(&cfg.lean_githash);
     anyhow::ensure!(
-        header.exporter_build_epoch == crate::TURBO_LEAN_BUILD_EPOCH,
-        "Authority bundle was produced by verifier build epoch `{}`, this binary is `{}`: refusing",
-        header.exporter_build_epoch,
-        crate::TURBO_LEAN_BUILD_EPOCH
+        header.verifier_digest == local,
+        "Authority bundle was produced by verifier `{}`, this binary's verifier is `{local}`: refusing",
+        header.verifier_digest
     );
     Ok(())
 }
@@ -364,7 +366,7 @@ pub(crate) fn export_bundle(
         format: AUTHORITY_BUNDLE_FORMAT.to_string(),
         toolchain_hash: cfg.lean_githash.clone(),
         replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
-        exporter_build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        verifier_digest: crate::zygote::zygote_verifier_digest(&cfg.lean_githash),
         exporter_bin_digest: exe_digest(),
         created: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -881,7 +883,7 @@ mod tests {
             format: AUTHORITY_BUNDLE_FORMAT.to_string(),
             toolchain_hash: cfg.lean_githash.clone(),
             replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
-            exporter_build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            verifier_digest: crate::zygote::zygote_verifier_digest(&cfg.lean_githash),
             exporter_bin_digest: String::new(),
             created: 1,
         };
@@ -1109,7 +1111,7 @@ mod tests {
             format: AUTHORITY_BUNDLE_FORMAT.into(),
             toolchain_hash: "ab".repeat(20),
             replay_version: crate::zygote::ZYGOTE_REPLAY_VERSION,
-            exporter_build_epoch: crate::TURBO_LEAN_BUILD_EPOCH.into(),
+            verifier_digest: crate::zygote::zygote_verifier_digest(&"ab".repeat(20)),
             exporter_bin_digest: String::new(),
             created: 1,
         };
@@ -1256,6 +1258,52 @@ mod tests {
         assert_eq!(import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk)?, full);
         assert_eq!(import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk)?, full);
         assert_eq!(row_counts(&dst), (2, 2));
+        Ok(())
+    }
+
+    /// H-C4a: a bundle carries the exporter's verifier digest. A build with the same verifier
+    /// (any other Rust code) imports it in full; a build whose verifier sources or protocol
+    /// versions differ refuses it, in either direction.
+    #[test]
+    fn authority_bundle_imports_across_builds_with_equal_verifier_digest_only() -> Result<()> {
+        use crate::zygote::{
+            verifier_modules_with_edit, with_simulated_verifier, VERIFIER_VERSIONS as V,
+            ZYGOTE_EMBEDDED_MODULES as MODS,
+        };
+        let Some(fx) = fixture("verifier") else { return Ok(()) };
+        let pk = pubkey(SK_A);
+        assert_eq!(fx.bundle.header.verifier_digest, crate::zygote::zygote_verifier_digest(&fx.cfg.lean_githash));
+        let edited = verifier_modules_with_edit(MODS.len() - 1, "\n-- edited\n");
+        let bumped = (V.0, V.1, V.2 + 1);
+        // Refused by builds with another verifier: nothing installed.
+        for (tag, versions, mods) in [("source", V, edited.as_slice()), ("version", bumped, MODS)] {
+            let mut dst = TurboStore::open(Some(&fx.dir.join(format!("store_{tag}"))))?;
+            let err = with_simulated_verifier(versions, mods, || import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk))
+                .expect_err(tag);
+            assert!(format!("{err:#}").contains("verifier"), "{tag}: {err:#}");
+            assert_eq!(row_counts(&dst), (0, 0), "{tag}");
+        }
+        // Accepted by another build with the same verifier, whose lookups then hit.
+        let mut dst = TurboStore::open(Some(&fx.dir.join("store_same")))?;
+        let (report, after) = with_simulated_verifier(V, &MODS.to_vec(), || {
+            let r = import_bundle(&mut dst, &fx.cfg, &fx.bundle, &pk);
+            (r, (hits(&dst, &fx.cfg, &fx.proj, "Leaf"), hits(&dst, &fx.cfg, &fx.proj, "Top")))
+        });
+        assert_eq!((report?.verified_inserted, after), (2, ((true, true), (true, true))));
+        // A bundle exported by a build with an edited verifier is refused here.
+        let src = TurboStore::open(Some(&fx.dir.join("store_src_edited")))?;
+        let foreign = with_simulated_verifier(V, &edited, || -> Result<AuthorityBundle> {
+            seed_rows(&src, &fx.cfg, &fx.proj)?;
+            export_bundle(&src, &fx.cfg, "all", SK_A)
+        })?;
+        assert_eq!(foreign.entries.len(), 4);
+        assert_ne!(foreign.header.verifier_digest, fx.bundle.header.verifier_digest);
+        let mut dst = TurboStore::open(Some(&fx.dir.join("store_foreign")))?;
+        assert!(import_bundle(&mut dst, &fx.cfg, &foreign, &pk).is_err());
+        assert_eq!(row_counts(&dst), (0, 0));
+        // That store's rows are not authority for this build either.
+        assert_eq!(hits(&src, &fx.cfg, &fx.proj, "Top"), (false, false));
+        assert!(export_bundle(&src, &fx.cfg, "all", SK_A)?.entries.is_empty());
         Ok(())
     }
 }

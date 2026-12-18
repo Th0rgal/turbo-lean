@@ -773,6 +773,138 @@ pub(crate) fn verifier_provenance_ok(scanner_version: u32, replay_version: u32) 
     scanner_version == ZYGOTE_SCANNER_VERSION && replay_version == ZYGOTE_REPLAY_VERSION
 }
 
+/// Version of the Rust code that takes part in a kernel-replay / audit authority verdict without
+/// being one of the embedded verifier sources hashed by [`zygote_verifier_digest`]. Bump it by
+/// hand whenever a change could accept a module that an older build refused, or changes what an
+/// authority row attests:
+/// - acceptance of worker replies and exits: `check_module_diagnostics`, audit JSON / violation
+///   parsing and the bisect/retry acceptance in `zygote/audit.rs`;
+/// - the arguments and environment handed to the replay/audit worker: `--skip-child-replay`,
+///   `--audit-modules`, policy hooks, `pinned_ffi_allow_args`, `KERNEL_AUDIT_CLEARED_ALLOW_ENVS`;
+/// - the worker compile/link recipe in this file (`compile_embedded_zygote_modules`,
+///   `zygote_compile_env`), which builds the binary from the hashed sources;
+/// - what a row binds or how it is granted: `snapshot_authority_recorder`, the CoW pool gate's
+///   lookups, the import-cone check, and the replay / environment digests
+///   (`compute_replayed_olean_ilean_digest`, `transitive_env_digest`).
+///
+/// Unrelated Rust edits must not bump it: they keep stored and portable authority valid.
+pub(crate) const AUTHORITY_SEMANTICS_VERSION: u32 = 1;
+
+/// Digest of the verifier: what decides a kernel-replay / audit verdict besides the module bytes,
+/// closure and policy that each authority row binds itself. Length-prefixed, it covers
+/// [`AUTHORITY_SEMANTICS_VERSION`], [`ZYGOTE_REPLAY_VERSION`], [`ZYGOTE_SCANNER_VERSION`], every
+/// `ZYGOTE_EMBEDDED_MODULES` entry the worker binary is compiled from (module, path, `.olean`
+/// emission, C optimization level and source text, in link order) and the Lean toolchain githash.
+/// It replaces the CLI build epoch in replay/audit authority (row MACs, import-cone MACs and
+/// portable bundles): a CLI rebuilt from other Rust sources keeps its authority, and any change
+/// of these inputs invalidates it (fail closed).
+pub(crate) fn zygote_verifier_digest(toolchain_hash: &str) -> String {
+    #[cfg(test)]
+    if let Some(sources) = VERIFIER_SOURCES_DIGEST_OVERRIDE.with(|o| o.borrow().clone()) {
+        return verifier_digest_with_toolchain(&sources, toolchain_hash);
+    }
+    static SOURCES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let sources = SOURCES.get_or_init(|| {
+        verifier_sources_digest(
+            AUTHORITY_SEMANTICS_VERSION,
+            ZYGOTE_REPLAY_VERSION,
+            ZYGOTE_SCANNER_VERSION,
+            ZYGOTE_EMBEDDED_MODULES,
+        )
+    });
+    verifier_digest_with_toolchain(sources, toolchain_hash)
+}
+
+/// [`zygote_verifier_digest`] over explicit inputs.
+#[cfg(test)]
+pub(crate) fn zygote_verifier_digest_from(
+    semantics_version: u32,
+    replay_version: u32,
+    scanner_version: u32,
+    modules: &[EmbeddedZygoteModule],
+    toolchain_hash: &str,
+) -> String {
+    let sources = verifier_sources_digest(semantics_version, replay_version, scanner_version, modules);
+    verifier_digest_with_toolchain(&sources, toolchain_hash)
+}
+
+fn verifier_sources_digest(
+    semantics_version: u32,
+    replay_version: u32,
+    scanner_version: u32,
+    modules: &[EmbeddedZygoteModule],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    let mut field = |bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
+    };
+    field(b"turbo-lean-zygote-verifier-sources-v1");
+    for v in [semantics_version, replay_version, scanner_version] {
+        field(&v.to_le_bytes());
+    }
+    field(&(modules.len() as u64).to_le_bytes());
+    for m in modules {
+        field(m.module.as_bytes());
+        field(m.rel_path.as_bytes());
+        field(&[u8::from(m.emit_olean)]);
+        field(m.c_opt.as_bytes());
+        field(m.src.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn verifier_digest_with_toolchain(sources_digest: &str, toolchain_hash: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    for part in [b"turbo-lean-zygote-verifier-v1".as_slice(), sources_digest.as_bytes(), toolchain_hash.as_bytes()] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only stand-in for this build's verifier sources digest, so one test process can play
+    /// several builds with the same or a different verifier.
+    static VERIFIER_SOURCES_DIGEST_OVERRIDE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` as a build whose verifier is built from `modules` under the given versions
+/// (`(semantics, replay, scanner)`): this thread's [`zygote_verifier_digest`] follows them.
+#[cfg(test)]
+pub(crate) fn with_simulated_verifier<R>(
+    versions: (u32, u32, u32),
+    modules: &[EmbeddedZygoteModule],
+    f: impl FnOnce() -> R,
+) -> R {
+    let sources = verifier_sources_digest(versions.0, versions.1, versions.2, modules);
+    let prev = VERIFIER_SOURCES_DIGEST_OVERRIDE.with(|o| o.replace(Some(sources)));
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            VERIFIER_SOURCES_DIGEST_OVERRIDE.with(|o| *o.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(prev);
+    f()
+}
+
+/// The (semantics, replay, scanner) versions of this build.
+#[cfg(test)]
+pub(crate) const VERIFIER_VERSIONS: (u32, u32, u32) =
+    (AUTHORITY_SEMANTICS_VERSION, ZYGOTE_REPLAY_VERSION, ZYGOTE_SCANNER_VERSION);
+
+/// This build's embedded verifier modules with `suffix` appended to the source of module `idx`.
+#[cfg(test)]
+pub(crate) fn verifier_modules_with_edit(idx: usize, suffix: &str) -> Vec<EmbeddedZygoteModule> {
+    let mut mods = ZYGOTE_EMBEDDED_MODULES.to_vec();
+    mods[idx].src = Box::leak(format!("{}{suffix}", mods[idx].src).into_boxed_str());
+    mods
+}
+
 struct LeanNativeCoreWorkerHandle {
     bin_path: PathBuf,
     bin_digest: String,
@@ -5114,6 +5246,45 @@ mod worker_embed_tests {
                 "1-byte edit in {rel} must change the zygote binary cache key"
             );
         }
+    }
+
+    /// H-C4a: the verifier digest is exactly a function of the verifier inputs. Every embedded
+    /// module field, the module order, each protocol/semantics version and the toolchain hash
+    /// change it; the CLI build epoch (any Rust-only edit) is not an input.
+    #[test]
+    fn zygote_verifier_digest_changes_with_every_verifier_input_only() {
+        let (s, r, c) = VERIFIER_VERSIONS;
+        let mods = ZYGOTE_EMBEDDED_MODULES;
+        let base = zygote_verifier_digest_from(s, r, c, mods, "tc");
+        assert_eq!(base, zygote_verifier_digest("tc"), "no input beyond the explicit ones");
+        assert_eq!(base, zygote_verifier_digest_from(s, r, c, &mods.to_vec(), "tc"));
+        assert_eq!(base, with_simulated_verifier(VERIFIER_VERSIONS, mods, || zygote_verifier_digest("tc")));
+        assert!(!base.contains(crate::TURBO_LEAN_BUILD_EPOCH));
+        let mut seen = std::collections::HashSet::from([base]);
+        let mut distinct = |d: String, what: &str| assert!(seen.insert(d), "{what} must change the verifier digest");
+        distinct(zygote_verifier_digest_from(s, r, c, mods, "tc2"), "toolchain hash");
+        distinct(zygote_verifier_digest_from(s + 1, r, c, mods, "tc"), "AUTHORITY_SEMANTICS_VERSION");
+        distinct(zygote_verifier_digest_from(s, r + 1, c, mods, "tc"), "ZYGOTE_REPLAY_VERSION");
+        distinct(zygote_verifier_digest_from(s, r, c + 1, mods, "tc"), "ZYGOTE_SCANNER_VERSION");
+        let edits: [(&str, fn(&mut EmbeddedZygoteModule)); 5] = [
+            ("module name", |m| m.module = "TurboLean.Other"),
+            ("module path", |m| m.rel_path = "TurboLean/Other.lean"),
+            ("olean emission", |m| m.emit_olean = !m.emit_olean),
+            ("C optimization level", |m| m.c_opt = "-O1"),
+            ("module source", |m| m.src = "-- edited"),
+        ];
+        for idx in [0, mods.len() / 2, mods.len() - 1] {
+            for (what, edit) in edits {
+                let mut mutated = mods.to_vec();
+                edit(&mut mutated[idx]);
+                distinct(zygote_verifier_digest_from(s, r, c, &mutated, "tc"), &format!("{what} of module {idx}"));
+            }
+            distinct(zygote_verifier_digest_from(s, r, c, &verifier_modules_with_edit(idx, " "), "tc"), "one appended byte");
+        }
+        let mut reordered = mods.to_vec();
+        reordered.swap(0, 1);
+        distinct(zygote_verifier_digest_from(s, r, c, &reordered, "tc"), "module order");
+        distinct(zygote_verifier_digest_from(s, r, c, &mods[..mods.len() - 1], "tc"), "a dropped module");
     }
 
     /// The worker cache key is complete: changing any input of the worker binary (recipe
