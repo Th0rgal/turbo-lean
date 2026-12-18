@@ -244,7 +244,7 @@ pub(super) fn executable_closure_is_fresh(
         }
     }
     let read_lake_hex = |p: &Path| -> Option<String> {
-        let d = format!("{:016x}", crate::module_builder::lake_hash_bytes(&fs::read(p).ok()?));
+        let d = lake_hex_of(p).ok()?;
         (fs::read_to_string(format!("{}.hash", p.display())).ok()?.trim() == d).then_some(d)
     };
     for exe_t in exe_targets {
@@ -1677,9 +1677,13 @@ pub(super) fn executable_link_cache_key(
     for st in stamps { put(st.as_bytes()); }
     for (object, c_file) in &closure {
         let Ok(rel) = object.strip_prefix(project) else { return Ok(None) };
-        let Some(c) = regular(c_file)? else { return Ok(None) };
+        match fs::symlink_metadata(c_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(m) => anyhow::ensure!(m.is_file(), "ambiguous executable link input {}", c_file.display()),
+        }
         put(rel.to_string_lossy().as_bytes());
-        put(blake3::hash(&c).as_bytes());
+        put(&crate::module_builder::hash_single_artifact_file_cached(c_file, false, true)?.blake3);
     }
     Ok(Some(h.finalize().to_hex().to_string()))
 }
@@ -1732,6 +1736,12 @@ pub(super) fn link_args_confined(args: &[String], tc_root: &Path, project: &Path
             roots.iter().any(|r| p.starts_with(r))
         })
     })
+}
+
+/// Lake's 64-bit content hash of a regular file, through the stat-validated artifact hash cache, so the
+/// executable freshness check, the link-contract check and a later build reuse one read (H-B4'').
+fn lake_hex_of(path: &Path) -> Result<String> {
+    Ok(format!("{:016x}", crate::module_builder::hash_single_artifact_file_cached(path, false, true)?.lake_hash))
 }
 
 /// Every file of `target`'s Lake link, as [`linked_executable_paths`] publishes it.
@@ -1909,7 +1919,7 @@ pub(super) fn linked_executable_paths(
     let args: BTreeSet<PathBuf> = ordered.iter().cloned().collect();
     anyhow::ensure!(args.len() == ordered.len() && args == expected && ordered == traced && traced.len() == expected.len(), "unsupported executable object set for {}", target.lake_spec);
     let (file, hash) = (checked(&binary, "")?, checked(&binary, ".hash")?);
-    let digest = format!("{:016x}", lake_hash_bytes(&fs::read(&file)?));
+    let digest = lake_hex_of(&file)?;
     anyhow::ensure!(link["outputs"] == format!("{digest}{}", std::env::consts::EXE_SUFFIX) && fs::read_to_string(&hash)?.trim() == digest, "inconsistent executable {}", file.display());
     let mut paths = vec![file, hash, trace, rsp];
     for entry in objects {
@@ -1937,7 +1947,7 @@ pub(super) fn linked_executable_paths(
             return Ok(None);
         }
         let (file, hash) = (checked(&object, "")?, checked(&object, ".hash")?);
-        let d = format!("{:016x}", lake_hash_bytes(&fs::read(&file)?));
+        let d = lake_hex_of(&file)?;
         anyhow::ensure!(entry[1] == d && fs::read_to_string(&hash)?.trim() == d && meta["outputs"] == format!("{d}.o"), "inconsistent link object {}", file.display());
         if meta["synthetic"] != false { return Ok(None); }
         paths.extend([file, hash, trace]);
@@ -2322,11 +2332,17 @@ fn run_build(
         if exe_targets.is_empty() || is_untrusted || (targets.is_empty() && worktree_auto_link_disabled(&canon_dir)) { return Ok(0); }
         let (mut misses, mut restored) = (Vec::new(), 0usize);
         for t in exe_targets {
+            let t_key = std::time::Instant::now();
             let key = if exe_cache_enabled {
                 executable_link_cache_key(cfg, &toolchain, t).unwrap_or_else(|e| { eprintln!("[turbo-lean] executable cache key for `{}` unavailable: {e:#}", t.lake_spec); None })
             } else { None };
             if let Some(k) = &key {
-                match restore_cached_executable(store, &canon_dir, &project_name, cfg, k, &effective_trust_domain, t) {
+                let t_restore = std::time::Instant::now();
+                let restored_now = restore_cached_executable(store, &canon_dir, &project_name, cfg, k, &effective_trust_domain, t);
+                if std::env::var("TURBO_LEAN_PROFILE_PHASES").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")) {
+                    eprintln!("[turbo-lean][profile] exe_link {}: key={}ms restore={}ms ({:?})", t.lake_spec, t_key.elapsed().saturating_sub(t_restore.elapsed()).as_millis(), t_restore.elapsed().as_millis(), restored_now.as_ref().map_err(|e| e.to_string()));
+                }
+                match restored_now {
                     Ok(true) => { restored += 1; continue; }
                     Ok(false) => {}
                     Err(e) => eprintln!("[turbo-lean] executable cache restore of `{}` failed; relinking with Lake: {e:#}", t.lake_spec),
