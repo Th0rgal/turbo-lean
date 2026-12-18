@@ -1655,9 +1655,10 @@ mod check_ownership {
             let a_olean = proj.join(".lake/build/lib/lean/Lib/A.olean");
             fs::write(dep.join("Data/x.txt"), "two")?;
             assert!(lake_inputs_changed_since_manifest(&proj));
-            // Cold: the cone's own `.olean`s do not exist yet (review B06-02: the pre-refresh snapshot
-            // reads no build output, so the first refresh is attested and warm #1 reuses it).
-            fs::remove_dir_all(proj.join(".lake/build/lib/lean/Lib"))?;
+            // Cold (review B06-02, the reviewer's exact repro): `Lib/A.olean` does not exist before the
+            // first check. The pre-refresh snapshot reads no build output, so the first refresh is
+            // attested and warm #1 reuses it.
+            fs::remove_file(&a_olean)?;
             let c0 = counts();
             check()?;
             assert_eq!(counts(), (c0.0 + 1, c0.1 + 1), "the cone is refreshed and replayed once");
@@ -1695,6 +1696,7 @@ mod check_ownership {
                 bytes.push(0);
                 Ok(fs::write(&a_olean, bytes)?)
             })?;
+            refreshes("a missing cone .olean (all of the cone's own outputs)", &|| Ok(fs::remove_dir_all(proj.join(".lake/build/lib/lean/Lib"))?))?;
             refreshes("the project config", &|| Ok(fs::write(proj.join("lakefile.toml"), format!("{lakefile}moreLeanArgs = [\"-DmaxRecDepth=600\"]\n"))?))?;
             // A fresh store never attested anything: refresh and replay again.
             let fresh = TurboStore::open(Some(&tmp.join("store-fresh")))?;
