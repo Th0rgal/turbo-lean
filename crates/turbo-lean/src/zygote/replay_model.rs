@@ -170,104 +170,7 @@ pub(crate) fn admit(cap: &Capacity, running: &[Running], predicted_mb: u64) -> b
 // Recovery: stall diagnosis
 // ----------------------------------------------------------------------------------------------
 
-/// One telemetry sample of the job scope and its replay children.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Sample {
-    pub t_s: u64,
-    /// Cumulative `memory.events` `high` of the binding level (`None`: unreadable).
-    pub high_events: Option<u64>,
-    /// `memory.pressure` `full avg10` (`None`: no PSI).
-    pub psi_full_avg10: Option<f64>,
-    /// Cumulative slices (or units) completed.
-    pub completions: u64,
-    /// Cumulative *user* CPU ticks (USER_HZ 100) of the running children. Reclaim burns system
-    /// time, so a child stuck in reclaim makes no user progress. `None`: unreadable.
-    pub children_utime: Option<u64>,
-    pub running: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Health {
-    /// Completions in the window.
-    Progressing,
-    /// No completions, but either no sustained pressure or user CPU advancing: slow, healthy work.
-    SlowHealthy,
-    /// Sustained pressure while user CPU still advances: no action.
-    Pressure,
-    /// Sustained pressure and no progress over the whole window.
-    Stalled,
-    /// Neither high events nor PSI available: stalls cannot be diagnosed (the replay timeout is
-    /// the only bound).
-    Undiagnosable,
-}
-
-/// Stall rule.
-///
-/// Over a full window, *sustained pressure* means one of:
-/// - `memory.events` `high` rose between every pair of consecutive samples;
-/// - PSI `full avg10` was at least the threshold in every sample.
-///
-/// *No progress* means no completion and the children's user CPU advanced less than
-/// `min_user_share` of one CPU per running child.
-///
-/// A stall is sustained pressure plus no progress. With one of the two pressure sources missing,
-/// the window doubles.
-pub(crate) struct StallDetector {
-    window_s: u64,
-    psi_threshold: f64,
-    min_user_share: f64,
-    samples: VecDeque<Sample>,
-}
-
-impl StallDetector {
-    pub fn new(window_s: u64) -> Self {
-        Self { window_s, psi_threshold: 20.0, min_user_share: 0.10, samples: VecDeque::new() }
-    }
-
-    /// Start a fresh window (after recovery acted).
-    pub fn reset(&mut self) {
-        self.samples.clear();
-    }
-
-    pub fn observe(&mut self, s: Sample) -> Health {
-        let events = s.high_events.is_some();
-        let psi = s.psi_full_avg10.is_some();
-        let window = if events && psi { self.window_s } else { self.window_s * 2 };
-        self.samples.push_back(s);
-        let last_t = self.samples.back().unwrap().t_s;
-        while self.samples.len() > 1 && self.samples[1].t_s + window <= last_t {
-            self.samples.pop_front();
-        }
-        let (first, last) = (self.samples.front().unwrap(), self.samples.back().unwrap());
-        let completed = last.completions > first.completions;
-        if completed {
-            return Health::Progressing;
-        }
-        if !events && !psi {
-            return Health::Undiagnosable;
-        }
-        let span = last.t_s - first.t_s;
-        if span < window {
-            return Health::SlowHealthy;
-        }
-        let user_progress = match (first.children_utime, last.children_utime) {
-            (Some(a), Some(b)) => {
-                let need = (self.min_user_share * span as f64 * 100.0 * last.running.max(1) as f64) as u64;
-                b.saturating_sub(a) >= need
-            }
-            _ => false,
-        };
-        let pairs: Vec<(&Sample, &Sample)> = self.samples.iter().zip(self.samples.iter().skip(1)).collect();
-        let events_sustained =
-            events && !pairs.is_empty() && pairs.iter().all(|(a, b)| matches!((a.high_events, b.high_events), (Some(x), Some(y)) if y > x));
-        let psi_sustained = psi && self.samples.iter().all(|x| x.psi_full_avg10.is_some_and(|p| p >= self.psi_threshold));
-        match (events_sustained || psi_sustained, user_progress) {
-            (true, false) => Health::Stalled,
-            (true, true) => Health::Pressure,
-            (false, _) => Health::SlowHealthy,
-        }
-    }
-}
+pub(crate) use super::stall::{Health, Sample, StallDetector};
 
 /// A running child as recovery sees it; `id` is its admission order (larger = younger).
 #[derive(Clone, Copy, Debug)]
@@ -622,7 +525,7 @@ pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
         }
         // 4. Recovery.
         if cfg.recovery && !running.is_empty() {
-            let health = detector.observe(Sample {
+            let health = detector.assess(Sample {
                 t_s: t,
                 high_events: cfg.events.then_some(high_events),
                 psi_full_avg10: cfg.psi.then_some(psi_full),
@@ -866,44 +769,44 @@ mod tests {
     fn stall_requires_sustained_pressure_and_no_progress() {
         let mut d = StallDetector::new(120);
         for t in (0..=110).step_by(10) {
-            assert_ne!(d.observe(sample(t, Some(t * 30), Some(60.0), 5, 1_000)), Health::Stalled, "not before a full window");
+            assert_ne!(d.assess(sample(t, Some(t * 30), Some(60.0), 5, 1_000)), Health::Stalled, "not before a full window");
         }
-        assert_eq!(d.observe(sample(120, Some(3_600), Some(60.0), 5, 1_000)), Health::Stalled);
+        assert_eq!(d.assess(sample(120, Some(3_600), Some(60.0), 5, 1_000)), Health::Stalled);
         // Slow healthy: no completions for long, no pressure, user CPU advancing.
         let mut d = StallDetector::new(120);
         let mut h = Health::Progressing;
         for t in (0..=600).step_by(10) {
-            h = d.observe(sample(t, Some(0), Some(0.0), 0, t * 200));
+            h = d.assess(sample(t, Some(0), Some(0.0), 0, t * 200));
         }
         assert_eq!(h, Health::SlowHealthy);
         // Pressure while user CPU still advances (above 10% per child): no stall.
         let mut d = StallDetector::new(120);
         for t in (0..=240).step_by(10) {
-            h = d.observe(sample(t, Some(t), Some(60.0), 0, t * 50));
+            h = d.assess(sample(t, Some(t), Some(60.0), 0, t * 50));
         }
         assert_eq!(h, Health::Pressure);
         // A burst of high events with quiet samples between: not sustained.
         let mut d = StallDetector::new(120);
         for t in (0..=240).step_by(10) {
-            h = d.observe(sample(t, Some(if t % 40 == 0 { t } else { t.saturating_sub(10) }), Some(5.0), 0, 0));
+            h = d.assess(sample(t, Some(if t % 40 == 0 { t } else { t.saturating_sub(10) }), Some(5.0), 0, 0));
         }
         assert_ne!(h, Health::Stalled);
         // Only high events (no PSI): the window doubles.
         let mut d = StallDetector::new(120);
         for t in (0..=230).step_by(10) {
-            assert_ne!(d.observe(sample(t, Some(t), None, 0, 0)), Health::Stalled, "t={t}");
+            assert_ne!(d.assess(sample(t, Some(t), None, 0, 0)), Health::Stalled, "t={t}");
         }
-        assert_eq!(d.observe(sample(240, Some(240), None, 0, 0)), Health::Stalled);
+        assert_eq!(d.assess(sample(240, Some(240), None, 0, 0)), Health::Stalled);
         // Neither source: never diagnosed (the replay timeout is the only bound).
         let mut d = StallDetector::new(120);
         for t in (0..=1_000).step_by(10) {
-            h = d.observe(sample(t, None, None, 0, 0));
+            h = d.assess(sample(t, None, None, 0, 0));
         }
         assert_eq!(h, Health::Undiagnosable);
         // Completions mean progress whatever the pressure.
         let mut d = StallDetector::new(120);
         for t in (0..=240).step_by(10) {
-            h = d.observe(sample(t, Some(t), Some(90.0), t / 100, 0));
+            h = d.assess(sample(t, Some(t), Some(90.0), t / 100, 0));
         }
         assert_eq!(h, Health::Progressing);
     }

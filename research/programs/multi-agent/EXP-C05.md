@@ -252,6 +252,8 @@ The largest child was pid 177111, a slice headed by `Mathlib.MeasureTheory.Measu
 
 ## 6. D05-01: memory admission on observed RSS, with preemption (local; no VM; for review)
 
+> **HOLD (Director) on `85b0d53`, repaired locally in §6a.** In this version, a slot selected for preemption made *any* attempt `ReplayPreempted` (`audit.rs:2423`), even when the kill was not delivered, or when the child had already exited with a real rejection or I/O error. It also killed by pid with a cmdline-only ownership check. The table below describes `85b0d53` as it was.
+
 **What Stage 1 showed.** The two final slices were admitted on estimates (4,799 + 4,145 MiB, inside the 17,359 MiB anon share) and grew to 34,081 and 11,876 MiB. Admission charged each child its estimate for life, so nothing reacted. The pair held the cgroup at `memory.high`, and replay made no progress, with no kill and no error.
 
 **Change.**
@@ -272,11 +274,36 @@ The parallel scheduling loop moved into `drive_replay_slices`, a generic driver 
 | --- | --- |
 | `observed_rss_charges_the_slot_and_blocks_admission` | Using the Stage 1 numbers, a child at 34,081 MiB keeps newcomers out. |
 | `preemption_keeps_the_largest_child_and_takes_one_younger_victim_at_a_time` | The Stage 1 pair keeps the 34,081 MiB child and preempts its 11,876 MiB sibling. No preemption below the threshold, alone, or when disabled. |
-| `driver_replays_the_stage1_tail_without_coresident_peaks` | The real driver on the simulated Stage 1 tail (two heavy slices plus six small, 4 workers): every slice recorded exactly once, only from a successful attempt; the 34 GiB slice never preempted; the sibling preempted and replayed after the parallel phase; at most 2 attempts per slice; no co-resident completion. With preemption off (the Stage 1 build), the two heavy slices complete side by side, as on the VM. Passed 5 of 5 repeats. |
+| `driver_replays_the_stage1_tail_without_coresident_peaks` | The real driver on the simulated Stage 1 tail (two heavy slices plus six small, 4 workers): every slice recorded exactly once, only from a successful attempt; the 34 GiB slice never preempted; the sibling preempted and replayed after the parallel phase; at most 2 attempts per slice; no co-resident completion. With preemption off, the two heavy slices run side by side to their peaks. The simulation has no memory ceiling, so there they complete; **on the VM they did not complete**: the same co-residence pinned the job scope at `memory.high` and replay stalled (§5). That stall is what the stall stop (§6a) addresses. Passed 5 of 5 repeats. |
 | `driver_fails_closed_on_errors_and_never_records_a_preempted_attempt` | A rejection still cancels the run, and no later slice is recorded. A preempted slice is recorded once, after its solo replay. |
 | `preemption_kill_reaches_only_kernel_replay_children` | On real processes: the RSS sampler works, and the kill refuses a non-replay process. |
 
 Regression: the unit suites pass 197/197 (verifier, mutation, closure, scope, spine, admission, authority, replay), and `p5_cow_zygote_pool` passes 15/15 with real replay children running through the new driver. The tripwire now pins 116 names: 96 with body digest and 20 name-only.
+
+### 6a. D05-01 repair (after the HOLD): verdicts preserved; cancellation through the owning wait loop; stall stop; preemption off by default
+
+| Defect in `85b0d53` | Repair |
+| --- | --- |
+| A selected victim made any attempt `ReplayPreempted` | `attempt_outcome` returns `ReplayPreempted` **only** when the cancellation was delivered **and** the reaped child terminated by `SIGKILL`. Success, a real rejection, a crash, an I/O error and a timeout all stay the attempt's actual result, even when a cancellation was requested or delivered. |
+| The sampler killed by pid; ownership rested on a `/proc/<pid>/cmdline` check | Cancellation is a request on the slot's `ChildCancel` token. The **owning wait loop**, the only code holding the child unreaped (so its pid and process group cannot have been reused), delivers `SIGKILL` to the child's process group once per child and records whether `kill` succeeded. The sampler never signals; the pid is telemetry only. `kill_replay_child_group` is removed. |
+| No answer to a stall | **Stall stop, on by default** (`TURBO_LEAN_REPLAY_STALL_STOP=0` disables it; window `TURBO_LEAN_REPLAY_STALL_WINDOW_SECS`, default 120 s). Every 5 s the monitor samples three things. **Effective ancestor pressure:** `memory.events` `high` summed over the replay cgroup and every ancestor, so a rise anywhere counts, plus the largest PSI `full avg10`. **Completions.** **Children's cumulative user CPU** (`/proc/<pid>/stat` utime). A stall is sustained pressure plus no progress over the window (`stall.rs`, the same detector as the Stage 2 model). On a stall the run **stops**, a single child included: the stall error is set first, every child is cancelled through its wait loop, reaped and released, nothing is retried and nothing is recorded for the stalled slices. Single-worker runs now go through the same monitored driver. |
+| Preemption on by default | **Off by default pending evidence** (`TURBO_LEAN_REPLAY_PREEMPT=1` enables it). When enabled, a cancelled slice replays after the parallel phase in a monitored one-worker pass; a second cancellation there is a fail-closed error. |
+
+**Tests (repair).** 31 tests, which passed 6 of 6 repeats.
+
+| Test | What it shows |
+| --- | --- |
+| `owning_wait_loop_cancels_only_what_it_killed` (real processes) | A delivered cancel ends in `SIGKILL` and is cancelled, and the child is reaped (`ECHILD`) before the slot is released. A **failed delivery** leaves the child's real success. An **I/O error** (spawn failure) stays an error. A `SIGKILL` we did not deliver, and a rejection after a delivered request, stay failures. **Race:** 30 requests timed against a fast `exit 3`: either the rejection stands, or the child really died of our delivered `SIGKILL`, never a real exit turned into a cancellation. |
+| `driver_preserves_a_rejection_that_raced_a_cancellation` | With preemption on, a slice cancelled by request that ends with a real rejection fails the run with that rejection; it is not replayed and not recorded. |
+| `stall_stop_cancels_a_single_stalled_child` | With 1 worker and with 3 workers: a stall error, every child cancelled, nothing retried or recorded, no slot left. |
+| `stall_stop_leaves_slow_healthy_work_alone` (controls) | A long child without completions is left alone with no pressure, with pressure but user CPU advancing, and with no pressure telemetry (well past the window in virtual time). |
+| `driver_concurrent_cancellation_has_no_deadlock_and_no_stale_rows` | Correctness failure during cancellation: 10 s watchdog, all slots released, only successful attempts recorded. |
+| `preemption_keeps_the_largest_child_and_requests_one_younger_cancellation_at_a_time` | Requests only; never the anchor; one at a time; never a lone child; off by default (environment). |
+| `ancestor_pressure_sums_events_and_takes_the_largest_psi` | The ancestor walk on a fake cgroup tree; a tree without files gives no telemetry. |
+
+**Regression.** Unit suites 216/216; `p5_cow_zygote_pool` 15/15 (real replay children through the repaired driver). One unrelated test, `test_dep_cone_publish_install_and_untrusted_build`, fails on this host's fail-closed sandbox gate because `bwrap` is not installed.
+
+**Verifier boundary** (101 entries) now hashes `attempt_outcome`, `drive_replay_pass`, `impl ChildCancel` and the owning wait loop (`run_command_with_timeout_pinned_fd_observed`). The tripwire pins 135 names: 114 with body digest and 21 name-only. `StallDetector::observe` was renamed `assess` so that `MemoryAdmission::observe` keeps its body digest.
 
 **What this does not establish.**
 - Whether the inferred ~32-module slice (HWM 34,081 MiB) completes alone under 45 GiB. On the VM it held flat at 34,078 MiB while throttled.

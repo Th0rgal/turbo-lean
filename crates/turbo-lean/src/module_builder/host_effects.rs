@@ -1084,17 +1084,90 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
 ) -> Result<std::process::Output> {
-    run_command_with_timeout_pinned_fd_observed(cmd, timeout, is_untrusted, pinned_dir_raw_fd, &|_| {})
+    run_command_with_timeout_pinned_fd_observed(cmd, timeout, is_untrusted, pinned_dir_raw_fd, &|_| {}, None)
+}
+
+/// Cancellation of a child, coordinated through its owning wait loop (D05-01 repair). The wait
+/// loop is the only place holding the child unreaped, so its pid and process group cannot have
+/// been reused. A request is only a flag. The loop, finding the child still unreaped, sends
+/// `SIGKILL` to its process group once and records whether delivery succeeded. An attempt counts
+/// as cancelled ([`Self::cancelled`]) only when delivery succeeded **and** the reaped status is
+/// termination by that signal. Anything else (a normal exit, a real rejection, a crash, an I/O
+/// error or a timeout) is the attempt's actual result.
+#[derive(Default)]
+pub(crate) struct ChildCancel {
+    requested: std::sync::atomic::AtomicBool,
+    /// Delivery to the current child succeeded (reset at each spawn).
+    delivered: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_delivery: std::sync::atomic::AtomicBool,
+}
+
+impl ChildCancel {
+    /// Ask the owning wait loop to cancel its current child (and any later one).
+    pub(crate) fn request(&self) {
+        self.requested.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn requested(&self) -> bool {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether `SIGKILL` reached the current child's process group.
+    pub(crate) fn delivered(&self) -> bool {
+        self.delivered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether `status` is this cancellation's result: delivered, and the child died of `SIGKILL`.
+    pub(crate) fn cancelled(&self, status: &std::process::ExitStatus) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            self.delivered() && status.signal() == Some(libc::SIGKILL)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = status;
+            false
+        }
+    }
+
+    /// Test hook: record a successful delivery without a child (fake children in driver tests).
+    #[cfg(test)]
+    pub(crate) fn mark_delivered_for_test(&self) {
+        self.delivered.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test hook: make delivery fail (as if `kill` returned an error).
+    #[cfg(test)]
+    pub(crate) fn fail_delivery_for_test(&self) {
+        self.fail_delivery.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Called by the owning wait loop while the child is unreaped.
+    #[cfg(unix)]
+    fn deliver(&self, pgid: i32) {
+        #[cfg(test)]
+        if self.fail_delivery.load(std::sync::atomic::Ordering::SeqCst) {
+            self.delivered.store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        // SAFETY: plain signal delivery to the process group of our own unreaped child.
+        let rc = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        self.delivered.store(rc == 0, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// [`run_command_with_timeout_pinned_fd`], calling `on_spawn` with the child's pid (its process
-/// group id) right after it starts (D05-01: memory sampling and preemption of replay children).
+/// group id) right after it starts (D05-01: memory telemetry only). If `cancel` is requested while
+/// the child is unreaped, the wait loop delivers `SIGKILL` to its process group, once per child.
 pub(crate) fn run_command_with_timeout_pinned_fd_observed(
     cmd: &mut Command,
     timeout: std::time::Duration,
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
     on_spawn: &dyn Fn(u32),
+    cancel: Option<&ChildCancel>,
 ) -> Result<std::process::Output> {
     struct InvalidateGitMemoOnDrop;
     impl Drop for InvalidateGitMemoOnDrop {
@@ -1188,6 +1261,9 @@ pub(crate) fn run_command_with_timeout_pinned_fd_observed(
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
+    if let Some(c) = cancel {
+        c.delivered.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     on_spawn(child.id());
     #[cfg(target_os = "linux")]
     drop(_inherited_dir_fd);
@@ -1209,6 +1285,7 @@ pub(crate) fn run_command_with_timeout_pinned_fd_observed(
     });
     let start = Instant::now();
     let mut poll_iter = 0u32;
+    let mut cancel_sent = false;
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
@@ -1230,6 +1307,14 @@ pub(crate) fn run_command_with_timeout_pinned_fd_observed(
                 stdout,
                 stderr,
             });
+        }
+        // Still unreaped: a requested cancellation is delivered here, by the owner of the child.
+        #[cfg(unix)]
+        if let Some(c) = cancel.filter(|c| !cancel_sent && c.requested()) {
+            cancel_sent = true;
+            if let Ok(pgid) = i32::try_from(child.id()) {
+                c.deliver(pgid);
+            }
         }
         if start.elapsed() >= timeout {
             #[cfg(unix)]

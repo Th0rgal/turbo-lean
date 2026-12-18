@@ -1656,9 +1656,11 @@ pub(super) fn plan_replay_slices_with(
 /// 11,876 MiB sibling and pinned the cgroup at
 /// `memory.high`). So each admitted child is charged the larger of its estimate and its observed
 /// anonymous RSS ([`Self::observe`]): a grown child holds the budget it really uses and blocks
-/// further admissions. Above the preemption threshold ([`Self::with_preemption_mb`]) with two or
-/// more children running, [`Self::preemption_victim`] names the youngest child to kill; its slice
-/// is replayed again later, alone ([`ReplayPreempted`]).
+/// further admissions. Above the preemption threshold ([`Self::with_preemption_mb`], off by
+/// default pending evidence) with two or more children running, [`Self::preemption_victim`]
+/// requests the cancellation of one child. The request goes through the child's owning wait
+/// loop ([`crate::module_builder::ChildCancel`]). Only an attempt that cancellation actually
+/// ended is replayed again later, alone ([`ReplayPreempted`], [`attempt_outcome`]).
 pub(super) struct MemoryAdmission {
     budget_mb: u64,
     /// Running children above this total (charges plus reserved plus resident) preempt the
@@ -1683,14 +1685,15 @@ struct AdmissionState {
     next_id: u64,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct SlotCharge {
     est_mb: u64,
     /// Peak observed anonymous RSS of the slot's children.
     observed_mb: u64,
-    /// The child currently running for the slot (its process group leader).
+    /// The child currently running for the slot: telemetry only, never used to signal.
     pid: Option<i32>,
-    preempted: bool,
+    /// Cancellation of the slot's children, delivered by their owning wait loop.
+    cancel: std::sync::Arc<crate::module_builder::ChildCancel>,
 }
 
 impl SlotCharge {
@@ -1711,16 +1714,15 @@ pub(super) struct AdmissionSlot<'a> {
 }
 
 impl AdmissionSlot<'_> {
-    /// The child now running for this slot (process group leader), or `None` once it exited:
-    /// the memory sampler reads and may preempt only the current child.
+    /// The child now running for this slot, or `None` once it exited. Used for memory and CPU
+    /// telemetry only; cancellation goes through [`Self::cancel_token`].
     pub(super) fn set_pid(&self, pid: Option<i32>) {
         self.admission.with_slot(self.id, |c| c.pid = pid);
     }
 
-    /// Whether the sampler preempted this slot's child: the attempt is no verdict (neither a pass
-    /// nor a failure) and the slice must be replayed again.
-    pub(super) fn preempted(&self) -> bool {
-        self.admission.with_slot(self.id, |c| c.preempted).unwrap_or(false)
+    /// The cancellation token the slot's children run under (passed to their owning wait loop).
+    pub(super) fn cancel_token(&self) -> std::sync::Arc<crate::module_builder::ChildCancel> {
+        self.admission.with_slot(self.id, |c| c.cancel.clone()).unwrap_or_default()
     }
 
     /// Peak observed anonymous RSS of this slot's children (MiB).
@@ -1781,18 +1783,18 @@ impl MemoryAdmission {
         g.slots.iter().filter_map(|(id, c)| c.pid.map(|p| (*id, p))).collect()
     }
 
-    /// With two or more slots and the total above the preemption threshold, mark a victim
-    /// preempted and return its child's pid (to kill). The slot with the largest charge is the
+    /// With two or more slots and the total above the preemption threshold, request the
+    /// cancellation of a victim and return its slot id. The slot with the largest charge is the
     /// anchor and keeps running, as it would alone; the victim is the youngest other slot with a
     /// running child, so the least work is lost and the anchor's charge then keeps new children
     /// out. One at a time: `None` while an earlier victim's slot is still held. A slot running
     /// alone is never preempted (it is bounded by the cgroup, as before).
-    pub(super) fn preemption_victim(&self) -> Option<i32> {
+    pub(super) fn preemption_victim(&self) -> Option<u64> {
         if self.preempt_mb == 0 {
             return None;
         }
-        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if g.slots.len() < 2 || g.slots.values().any(|c| c.preempted) {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.slots.len() < 2 || g.slots.values().any(|c| c.cancel.requested()) {
             return None;
         }
         let total = g
@@ -1804,9 +1806,17 @@ impl MemoryAdmission {
         }
         // Largest charge; the oldest among equals.
         let anchor = g.slots.iter().rev().max_by_key(|(_, c)| c.charge_mb()).map(|(id, _)| *id)?;
-        let (_, victim) = g.slots.iter_mut().rev().find(|(id, c)| **id != anchor && c.pid.is_some())?;
-        victim.preempted = true;
-        victim.pid
+        let (id, victim) = g.slots.iter().rev().find(|(id, c)| **id != anchor && c.pid.is_some())?;
+        victim.cancel.request();
+        Some(*id)
+    }
+
+    /// Request the cancellation of every slot's children (a stopped run).
+    pub(super) fn cancel_all(&self) {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for c in g.slots.values() {
+            c.cancel.request();
+        }
     }
 
     pub(super) fn set_resident(&self, mb: u64) {
@@ -1905,9 +1915,42 @@ impl std::fmt::Display for ReplayPreempted {
 
 impl std::error::Error for ReplayPreempted {}
 
-/// Whether D05-01 preemption is enabled (`TURBO_LEAN_REPLAY_PREEMPT=0` disables it).
+/// Whether D05-01 threshold preemption is enabled: off by default pending VM evidence
+/// (`TURBO_LEAN_REPLAY_PREEMPT=1` enables it). The stall stop does not depend on it.
 pub(super) fn replay_preemption_enabled() -> bool {
-    std::env::var("TURBO_LEAN_REPLAY_PREEMPT").map_or(true, |v| v.trim() != "0")
+    std::env::var("TURBO_LEAN_REPLAY_PREEMPT").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Stall window (s) of the replay stall stop, or `None` when disabled
+/// (`TURBO_LEAN_REPLAY_STALL_STOP=0`). `TURBO_LEAN_REPLAY_STALL_WINDOW_SECS` (default 120).
+pub(super) fn replay_stall_window_s() -> Option<u64> {
+    if std::env::var("TURBO_LEAN_REPLAY_STALL_STOP").is_ok_and(|v| v.trim() == "0") {
+        return None;
+    }
+    Some(
+        std::env::var("TURBO_LEAN_REPLAY_STALL_WINDOW_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&s| s >= 10)
+            .unwrap_or(120),
+    )
+}
+
+/// The result of one replay child attempt (D05-01 repair). It is [`ReplayPreempted`] only when
+/// the owning wait loop delivered the cancellation **and** the reaped child terminated by that
+/// signal. Otherwise (success, a real rejection, a crash, an I/O or timeout error) it is the
+/// attempt's actual result, even if a cancellation was requested.
+pub(super) fn attempt_outcome(
+    out: Result<std::process::Output>,
+    cancel: Option<&crate::module_builder::ChildCancel>,
+) -> Result<std::process::Output> {
+    match (out, cancel) {
+        (Ok(o), Some(c)) if c.cancelled(&o.status) => {
+            crate::shm_cache::forgive_child_exit_status(&o.status);
+            Err(anyhow::Error::new(ReplayPreempted))
+        }
+        (out, _) => out,
+    }
 }
 
 /// Anonymous RSS (MiB) of process `pid`, from `/proc/<pid>/status`.
@@ -1917,28 +1960,45 @@ pub(super) fn process_anon_rss_mb(pid: i32) -> Option<u64> {
     Some(kb / 1024)
 }
 
-/// Kill the process group of replay child `pid`, only if `pid` still is a kernel replay child
-/// (guards against a reused pid).
-pub(super) fn kill_replay_child_group(pid: i32) {
-    let is_replay = fs::read(format!("/proc/{pid}/cmdline"))
-        .is_ok_and(|c| c.split(|b| *b == 0).any(|a| a.starts_with(b"--kernel-replay")));
-    if is_replay {
-        #[cfg(unix)]
-        // SAFETY: plain signal delivery to a process group; no memory is shared.
-        unsafe {
-            let _ = libc::kill(-pid, libc::SIGKILL);
-        }
-    }
+/// Telemetry and stall policy of [`drive_replay_slices`].
+pub(super) struct ReplayMonitor<'m> {
+    /// Anonymous RSS (MiB) of a running child (admission charges).
+    pub sample_anon: &'m (dyn Fn(i32) -> Option<u64> + Sync),
+    /// User CPU ticks of a running child (progress).
+    pub sample_utime: &'m (dyn Fn(i32) -> Option<u64> + Sync),
+    /// Effective ancestor memory pressure.
+    pub pressure: &'m (dyn Fn() -> super::stall::Pressure + Sync),
+    /// Monotonic seconds.
+    pub now_s: &'m (dyn Fn() -> u64 + Sync),
+    pub tick: std::time::Duration,
+    /// The stall detector samples every this many ticks.
+    pub sample_every: u32,
+    /// Stall window (s); `None` disables the stall stop.
+    pub stall_window_s: Option<u64>,
 }
 
-/// D05-01 parallel slice driver. Up to `parallelism` workers take slices in `order`, admit each
-/// with `est` and run it with `run`. The first error cancels the rest (no later admission). A
-/// slice whose attempt ends in [`ReplayPreempted`] is set aside and replayed after the parallel
-/// phase, one at a time with nothing else running (so never preempted twice). `record` sees every
-/// slice that replayed successfully exactly once, on the calling thread, as soon as it completes;
-/// after the first recording error no later slice is recorded. While workers run and `admission`
-/// preempts, a sampler reads every running child's anonymous RSS with `sample` each `tick`, and
-/// kills the [`MemoryAdmission::preemption_victim`] with `kill`.
+/// D05-01 parallel slice driver.
+///
+/// **Scheduling.** Up to `parallelism` workers take slices in `order`, admit each with `est` and
+/// run it with `run`. The first error cancels the rest: no later admission.
+///
+/// **Retries.** A slice whose attempt ends in [`ReplayPreempted`] (a delivered and observed
+/// cancellation, see [`attempt_outcome`]) is set aside and replayed after the parallel phase,
+/// alone. Any other result is the slice's verdict.
+///
+/// **Recording.** `record` sees every slice that replayed successfully exactly once, on the
+/// calling thread, as soon as it completes. After the first recording error no later slice is
+/// recorded.
+///
+/// **Monitoring.** While workers run, a monitor thread:
+/// - charges every running child its observed anonymous RSS;
+/// - with preemption enabled (off by default), requests the cancellation of the
+///   [`MemoryAdmission::preemption_victim`];
+/// - feeds the [`super::stall::StallDetector`] with effective ancestor pressure, completions and
+///   the children's user CPU. On a diagnosed stall (sustained pressure, no progress), it stops the
+///   run, one child included: the stall error is set first, every running child is then
+///   cancelled through its owning wait loop (reaped before its slot is released), and the run
+///   returns the error without retrying anything.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drive_replay_slices<'a>(
     order: &[usize],
@@ -1947,11 +2007,33 @@ pub(super) fn drive_replay_slices<'a>(
     est: &(dyn Fn(usize) -> u64 + Sync),
     retire: &(dyn Fn() + Sync),
     run: &(dyn Fn(usize, Option<AdmissionSlot<'a>>, &dyn Fn() -> bool) -> Result<()> + Sync),
-    sample: &(dyn Fn(i32) -> Option<u64> + Sync),
-    kill: &(dyn Fn(i32) + Sync),
-    tick: std::time::Duration,
+    monitor: &ReplayMonitor<'_>,
     record: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<()> {
+    let deferred = drive_replay_pass(order, parallelism, admission, est, retire, run, monitor, record)?;
+    if deferred.is_empty() {
+        return Ok(());
+    }
+    eprintln!("[turbo-lean] kernel replay: replaying {} cancelled slice(s) alone", deferred.len());
+    // Alone, one worker, still monitored (the stall stop covers a lone child). Nothing can be
+    // cancelled for retry here: preemption needs two running slots, and a stall stop is an error.
+    let again = drive_replay_pass(&deferred, 1, admission, est, retire, run, monitor, record)?;
+    anyhow::ensure!(again.is_empty(), "kernel replay: a slice was cancelled in its solo replay: fail-closed");
+    Ok(())
+}
+
+/// One pass of [`drive_replay_slices`]: the slices whose attempt was cancelled (to replay alone).
+#[allow(clippy::too_many_arguments)]
+fn drive_replay_pass<'a>(
+    order: &[usize],
+    parallelism: usize,
+    admission: &'a MemoryAdmission,
+    est: &(dyn Fn(usize) -> u64 + Sync),
+    retire: &(dyn Fn() + Sync),
+    run: &(dyn Fn(usize, Option<AdmissionSlot<'a>>, &dyn Fn() -> bool) -> Result<()> + Sync),
+    monitor: &ReplayMonitor<'_>,
+    record: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Vec<usize>> {
     let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
     let set_err = |e: anyhow::Error| {
@@ -1961,11 +2043,13 @@ pub(super) fn drive_replay_slices<'a>(
     };
     let deferred: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let workers_done = std::sync::atomic::AtomicBool::new(false);
+    let completions = std::sync::atomic::AtomicU64::new(0);
     let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
     std::thread::scope(|s| {
-        for _ in 0..parallelism {
+        for _ in 0..parallelism.max(1) {
             let done_tx = done_tx.clone();
-            let (next_idx, first_err, set_err, deferred) = (&next_idx, &first_err, &set_err, &deferred);
+            let (next_idx, first_err, set_err, deferred, completions) =
+                (&next_idx, &first_err, &set_err, &deferred, &completions);
             s.spawn(move || loop {
                 let failed = || first_err.lock().map(|g| g.is_some()).unwrap_or(true);
                 if failed() {
@@ -1981,6 +2065,7 @@ pub(super) fn drive_replay_slices<'a>(
                 };
                 match run(idx, Some(slot), &failed) {
                     Ok(()) => {
+                        completions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let _ = done_tx.send(idx);
                     }
                     Err(e) if e.is::<ReplayPreempted>() => {
@@ -1994,30 +2079,67 @@ pub(super) fn drive_replay_slices<'a>(
             });
         }
         drop(done_tx);
-        // Stops the sampler when the workers are done, and also when the recorder panics.
+        // Stops the monitor when the workers are done, and also when the recorder panics.
         struct SetOnDrop<'b>(&'b std::sync::atomic::AtomicBool);
         impl Drop for SetOnDrop<'_> {
             fn drop(&mut self) {
                 self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        let _sampler_stop = SetOnDrop(&workers_done);
-        if admission.preempts() {
-            let workers_done = &workers_done;
+        let _monitor_stop = SetOnDrop(&workers_done);
+        if admission.preempts() || monitor.stall_window_s.is_some() {
+            let (workers_done, set_err, completions) = (&workers_done, &set_err, &completions);
             s.spawn(move || {
+                let mut detector = monitor.stall_window_s.map(super::stall::StallDetector::new);
+                let mut utime_seen: std::collections::HashMap<i32, u64> = std::collections::HashMap::new();
+                let mut utime_total = 0u64;
+                let mut utime_known = false;
+                let mut stopped = false;
+                let mut tick = 0u32;
                 while !workers_done.load(std::sync::atomic::Ordering::SeqCst) {
-                    for (id, pid) in admission.live_children() {
-                        if let Some(mb) = sample(pid) {
+                    let live = admission.live_children();
+                    for &(id, pid) in &live {
+                        if let Some(mb) = (monitor.sample_anon)(pid) {
                             admission.observe(id, mb);
                         }
                     }
-                    if let Some(pid) = admission.preemption_victim() {
-                        eprintln!(
-                            "[turbo-lean] kernel replay: running children exceed the memory budget; preempting the youngest (pid {pid}); its slice replays again alone"
-                        );
-                        kill(pid);
+                    if !stopped {
+                        if let Some(id) = admission.preemption_victim() {
+                            eprintln!(
+                                "[turbo-lean] kernel replay: running children exceed the memory budget; cancelling slot {id} through its wait loop"
+                            );
+                        }
                     }
-                    std::thread::sleep(tick);
+                    tick = tick.wrapping_add(1);
+                    if let Some(d) = detector.as_mut().filter(|_| !stopped && tick % monitor.sample_every.max(1) == 0) {
+                        // Cumulative user ticks over every child seen (a new child counts from 0).
+                        for &(_, pid) in &live {
+                            if let Some(u) = (monitor.sample_utime)(pid) {
+                                let prev = utime_seen.insert(pid, u).unwrap_or(0);
+                                utime_total = utime_total.saturating_add(u.saturating_sub(prev));
+                                utime_known = true;
+                            }
+                        }
+                        let p = (monitor.pressure)();
+                        let health = d.assess(super::stall::Sample {
+                            t_s: (monitor.now_s)(),
+                            high_events: p.high_events,
+                            psi_full_avg10: p.psi_full_avg10,
+                            completions: completions.load(std::sync::atomic::Ordering::SeqCst),
+                            children_utime: utime_known.then_some(utime_total),
+                            running: live.len(),
+                        });
+                        if health == super::stall::Health::Stalled && !live.is_empty() {
+                            stopped = true;
+                            set_err(anyhow::anyhow!(
+                                "[TurboLean.KernelReplay] kernel replay stalled: sustained memory pressure (cgroup `memory.high` events / PSI) without progress for {} s with {} child(ren) running; stopping (infeasible at this capacity, nothing recorded for the stalled slices)",
+                                monitor.stall_window_s.unwrap_or(0),
+                                live.len()
+                            ));
+                            admission.cancel_all();
+                        }
+                    }
+                    std::thread::sleep(monitor.tick);
                 }
             });
         }
@@ -2050,16 +2172,7 @@ pub(super) fn drive_replay_slices<'a>(
     }
     let mut deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
     deferred.sort_unstable();
-    if !deferred.is_empty() {
-        eprintln!("[turbo-lean] kernel replay: replaying {} preempted slice(s) alone", deferred.len());
-    }
-    for idx in deferred {
-        // Alone: the workers and the sampler have stopped, so this attempt is never preempted.
-        let slot = admission.acquire_with(est(idx), &|| false, retire);
-        run(idx, slot, &|| false)?;
-        record(idx)?;
-    }
-    Ok(())
+    Ok(deferred)
 }
 
 /// One-shot release of a resident process's admission share (D04-01): `release` always ends the
@@ -2411,9 +2524,12 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             top.join(", ")
         );
     }
-    // One child of `slice` under `slot`: the sampler sees its pid while it runs; a preempted child
-    // is no verdict (D05-01), whatever it printed or however it ended.
+    // One child of `slice` under `slot`. The monitor sees its pid for telemetry. A cancellation
+    // is delivered by the child's owning wait loop, and the attempt is "cancelled" only when that
+    // delivery succeeded and the child died of it; otherwise its actual result stands
+    // (`attempt_outcome`, D05-01 repair).
     let run_child = |cmd: &mut Command, timeout: std::time::Duration, slot: Option<&AdmissionSlot<'_>>| {
+        let cancel = slot.map(AdmissionSlot::cancel_token);
         let out = crate::module_builder::run_command_with_timeout_pinned_fd_observed(
             cmd,
             timeout,
@@ -2424,17 +2540,12 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                     s.set_pid(i32::try_from(pid).ok());
                 }
             },
+            cancel.as_deref(),
         );
         if let Some(s) = slot {
             s.set_pid(None);
-            if s.preempted() {
-                if let Ok(o) = &out {
-                    crate::shm_cache::forgive_child_exit_status(&o.status);
-                }
-                return Err(anyhow::Error::new(ReplayPreempted));
-            }
         }
-        out
+        attempt_outcome(out, cancel.as_deref())
     };
     let run_replay_slice = |slice: &[String], slot: Option<&AdmissionSlot<'_>>| -> Result<()> {
         let (mut cmd, base_timeout) =
@@ -2572,19 +2683,23 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         drop(slot);
         res
     };
-    if parallelism <= 1 {
-        for (idx, batch) in batches.iter().enumerate() {
-            // Never cancelled; a lone slice is admitted unless it must first stop the spine.
-            let slot = admission.acquire_with(slot_est_mb(idx), &|| false, &retire_spine);
-            run_routed(idx, slot, &|| false)?;
-            if let Some(f) = on_slice_replayed.as_mut() {
-                f(batch)?;
-            }
-        }
-        return Ok(());
+    if parallelism > 1 {
+        let bootstrap_env = build_auditor_bootstrap_env(cfg);
+        let _ = ensure_zygote_binary_at(store_root, &cfg.lean_bin, &bootstrap_env)?;
     }
-    let bootstrap_env = build_auditor_bootstrap_env(cfg);
-    let _ = ensure_zygote_binary_at(store_root, &cfg.lean_bin, &bootstrap_env)?;
+    // One worker keeps the batch order; several take the heaviest first. Either way the monitor
+    // runs, so the stall stop also covers a lone child.
+    let order: Vec<usize> = if parallelism <= 1 { (0..batches.len()).collect() } else { order };
+    let started = std::time::Instant::now();
+    let monitor = ReplayMonitor {
+        sample_anon: &process_anon_rss_mb,
+        sample_utime: &super::stall::process_user_ticks,
+        pressure: &super::stall::ancestor_pressure,
+        now_s: &|| started.elapsed().as_secs(),
+        tick: std::time::Duration::from_millis(500),
+        sample_every: 10,
+        stall_window_s: replay_stall_window_s(),
+    };
     let mut record = |idx: usize| -> Result<()> {
         match on_slice_replayed.as_mut() {
             Some(f) => f(&batches[idx]),
@@ -2598,9 +2713,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         &slot_est_mb,
         &retire_spine,
         &run_routed,
-        &process_anon_rss_mb,
-        &kill_replay_child_group,
-        std::time::Duration::from_millis(500),
+        &monitor,
         &mut record,
     )
 }
@@ -4987,11 +5100,11 @@ mod memory_admission_tests {
         assert!(!free.preempts());
     }
 
-    /// D05-01: preemption only above the threshold, never of a child running alone, one victim
-    /// at a time, and never the anchor (largest charge): the Stage 1 pair keeps the 34,081 MiB child
-    /// and preempts its 11,876 MiB sibling.
+    /// D05-01: preemption only above the threshold, never of a child running alone, one request
+    /// at a time, and never the anchor (largest charge). It only *requests* cancellation (no pid
+    /// is signalled here), and it is off by default.
     #[test]
-    fn preemption_keeps_the_largest_child_and_takes_one_younger_victim_at_a_time() {
+    fn preemption_keeps_the_largest_child_and_requests_one_younger_cancellation_at_a_time() {
         let adm = MemoryAdmission::new(17_359).with_preemption_mb(34_719);
         let a = adm.acquire(4_799, &|| false).unwrap();
         let b = adm.acquire(4_145, &|| false).unwrap();
@@ -5003,14 +5116,13 @@ mod memory_admission_tests {
         assert_eq!(adm.preemption_victim(), None, "31,000 MiB is under the 34,719 MiB threshold");
         adm.observe(id(1), 34_081);
         adm.observe(id(2), 11_876);
-        assert_eq!(adm.preemption_victim(), Some(2), "the sibling, not the anchor");
-        assert_eq!(adm.preemption_victim(), None, "one victim at a time");
-        assert!(b.preempted() && !a.preempted());
+        assert_eq!(adm.preemption_victim(), Some(id(2)), "the sibling, not the anchor");
+        assert_eq!(adm.preemption_victim(), None, "one request at a time");
+        assert!(b.cancel_token().requested() && !a.cancel_token().requested());
         drop(b);
         adm.observe(id(1), 45_000);
         assert_eq!(adm.preemption_victim(), None, "a child running alone is never preempted");
         drop(a);
-        // The anchor is the largest charge even when it is the youngest.
         let adm = MemoryAdmission::new(17_359).with_preemption_mb(34_719);
         let (old, young) = (adm.acquire(1_000, &|| false).unwrap(), adm.acquire(1_000, &|| false).unwrap());
         old.set_pid(Some(1));
@@ -5018,24 +5130,92 @@ mod memory_admission_tests {
         let id = |pid: i32| adm.live_children().into_iter().find(|(_, p)| *p == pid).unwrap().0;
         adm.observe(id(1), 20_000);
         adm.observe(id(2), 46_000);
-        assert_eq!(adm.preemption_victim(), Some(1), "the older, smaller child goes");
-        assert!(old.preempted() && !young.preempted());
+        assert_eq!(adm.preemption_victim(), Some(id(1)), "the anchor may be the youngest");
         let off = MemoryAdmission::new(17_359).with_preemption_mb(0);
         let (x, y) = (off.acquire(1, &|| false).unwrap(), off.acquire(1, &|| false).unwrap());
         x.set_pid(Some(1));
         y.set_pid(Some(2));
         off.observe(0, 50_000);
         assert_eq!(off.preemption_victim(), None, "preemption disabled");
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_REPLAY_PREEMPT");
+        std::env::remove_var("TURBO_LEAN_REPLAY_PREEMPT");
+        assert!(!replay_preemption_enabled(), "off by default pending evidence");
+        std::env::set_var("TURBO_LEAN_REPLAY_PREEMPT", "1");
+        assert!(replay_preemption_enabled());
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_REPLAY_PREEMPT", v),
+            None => std::env::remove_var("TURBO_LEAN_REPLAY_PREEMPT"),
+        }
+    }
+
+    /// What the executor's `run_child` returns for a fake child ending with wait status `raw`
+    /// (exit code `c` is `c << 8`, a signal `n` is `n`), the cancellation having been delivered
+    /// or not. The real [`attempt_outcome`] decides; a failing status is a rejection.
+    fn fake_end(slot: &AdmissionSlot<'_>, raw: i32, delivered: bool) -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+        let tok = slot.cancel_token();
+        if delivered {
+            tok.mark_delivered_for_test();
+        }
+        let out = std::process::Output { status: std::process::ExitStatus::from_raw(raw), stdout: Vec::new(), stderr: Vec::new() };
+        let out = attempt_outcome(Ok(out), Some(&tok))?;
+        anyhow::ensure!(out.status.success(), "kernel replay rejected `S` (status {:?})", out.status);
+        Ok(())
+    }
+
+    /// A monitor over fake telemetry: virtual time advances 5 s per stall sample, one sample per
+    /// 1 ms tick.
+    struct FakeTelemetry {
+        rss: std::sync::Mutex<std::collections::HashMap<i32, u64>>,
+        utime: std::sync::Mutex<std::collections::HashMap<i32, u64>>,
+        clock: std::sync::atomic::AtomicU64,
+        events: std::sync::atomic::AtomicU64,
+        /// `(events rise per sample, PSI full avg10)`; `None`: no pressure telemetry.
+        pressure: Option<(u64, f64)>,
+    }
+
+    impl FakeTelemetry {
+        fn new(pressure: Option<(u64, f64)>) -> Self {
+            Self {
+                rss: Default::default(),
+                utime: Default::default(),
+                clock: Default::default(),
+                events: Default::default(),
+                pressure,
+            }
+        }
+    }
+
+    fn with_monitor<R>(t: &FakeTelemetry, stall_window_s: Option<u64>, f: impl FnOnce(&ReplayMonitor<'_>) -> R) -> R {
+        let sample_anon = |pid: i32| t.rss.lock().unwrap().get(&pid).copied();
+        let sample_utime = |pid: i32| t.utime.lock().unwrap().get(&pid).copied();
+        let pressure = || match t.pressure {
+            Some((rise, psi)) => super::super::stall::Pressure {
+                high_events: Some(t.events.fetch_add(rise, std::sync::atomic::Ordering::SeqCst) + rise),
+                psi_full_avg10: Some(psi),
+            },
+            None => super::super::stall::Pressure::default(),
+        };
+        let now_s = || t.clock.fetch_add(5, std::sync::atomic::Ordering::SeqCst) + 5;
+        f(&ReplayMonitor {
+            sample_anon: &sample_anon,
+            sample_utime: &sample_utime,
+            pressure: &pressure,
+            now_s: &now_s,
+            tick: std::time::Duration::from_millis(1),
+            sample_every: 1,
+            stall_window_s,
+        })
     }
 
     /// Simulated replay of the EXP-C05 Stage 1 tail through the real driver: slice 0 grows to
     /// 34,081 MiB and slice 1 to 11,876 MiB (estimates 4,799 / 4,145), beside six small slices;
-    /// 4 workers, anon budget 17,359 MiB, preemption above 34,719 MiB.
+    /// 4 workers, anon budget 17,359 MiB, preemption above 34,719 MiB. A fake child that sees its
+    /// cancellation requested ends as the owning wait loop would: delivered and killed.
     struct Sim {
-        /// Slices recorded, in order.
         records: Vec<usize>,
         attempts: Vec<u32>,
-        /// Logical-clock span of each slice's successful attempt.
         ok_spans: Vec<(u64, u64)>,
     }
 
@@ -5045,8 +5225,7 @@ mod memory_admission_tests {
         let n = peaks.len();
         let adm = MemoryAdmission::new(17_359).with_preemption_mb(preempt_mb);
         let clock = std::sync::atomic::AtomicU64::new(0);
-        let rss: std::sync::Mutex<std::collections::HashMap<i32, u64>> = Default::default();
-        let killed: std::sync::Mutex<std::collections::HashSet<i32>> = Default::default();
+        let t = FakeTelemetry::new(None);
         let attempts = std::sync::Mutex::new(vec![0u32; n]);
         let ok_spans = std::sync::Mutex::new(vec![(0u64, 0u64); n]);
         let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _failed: &dyn Fn() -> bool| -> Result<()> {
@@ -5061,88 +5240,188 @@ mod memory_admission_tests {
             let start = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             const STEPS: u64 = 100;
             for k in 1..=STEPS {
-                rss.lock().unwrap().insert(pid, peaks[idx] * k / STEPS);
+                t.rss.lock().unwrap().insert(pid, peaks[idx] * k / STEPS);
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                if killed.lock().unwrap().contains(&pid) {
-                    rss.lock().unwrap().remove(&pid);
+                if slot.cancel_token().requested() {
+                    t.rss.lock().unwrap().remove(&pid);
                     slot.set_pid(None);
-                    anyhow::ensure!(slot.preempted(), "killed without preemption");
-                    return Err(anyhow::Error::new(ReplayPreempted));
+                    return fake_end(&slot, libc::SIGKILL, true);
                 }
             }
-            rss.lock().unwrap().remove(&pid);
+            t.rss.lock().unwrap().remove(&pid);
             slot.set_pid(None);
-            if slot.preempted() {
-                return Err(anyhow::Error::new(ReplayPreempted));
-            }
+            fake_end(&slot, 0, false)?;
             ok_spans.lock().unwrap()[idx] = (start, clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
             Ok(())
         };
         let mut records = Vec::new();
         let order: Vec<usize> = (0..n).collect();
-        drive_replay_slices(
-            &order,
-            4,
-            &adm,
-            &|i| ests[i],
-            &|| {},
-            &run,
-            &|pid| rss.lock().unwrap().get(&pid).copied(),
-            &|pid| {
-                killed.lock().unwrap().insert(pid);
-            },
-            std::time::Duration::from_millis(1),
-            &mut |idx| {
+        with_monitor(&t, None, |m| {
+            drive_replay_slices(&order, 4, &adm, &|i| ests[i], &|| {}, &run, m, &mut |idx| {
                 records.push(idx);
                 Ok(())
-            },
-        )
+            })
+        })
         .unwrap();
         Sim { records, attempts: attempts.into_inner().unwrap(), ok_spans: ok_spans.into_inner().unwrap() }
     }
 
-    /// D05-01 helpers on real processes: the sampler reads a child's anonymous RSS, and the
-    /// preemption kill reaches only a process group whose leader is a kernel replay child (a
-    /// reused pid running something else is left alone).
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn preemption_kill_reaches_only_kernel_replay_children() {
-        use std::os::unix::process::CommandExt;
-        let spawn = |marker: &str| {
-            Command::new("sh")
-                .args(["-c", "sleep 30; true", marker, "Some.Module"])
-                .process_group(0)
-                .spawn()
-                .unwrap()
-        };
-        let mut replay = spawn("--kernel-replay-closure");
-        let mut other = spawn("--not-a-replay");
-        let pid = |c: &std::process::Child| i32::try_from(c.id()).unwrap();
-        assert!(process_anon_rss_mb(pid(&replay)).is_some());
-        kill_replay_child_group(pid(&other));
-        kill_replay_child_group(pid(&replay));
-        let status = replay.wait().unwrap();
-        assert!(!status.success(), "the replay child's group was killed");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(other.try_wait().unwrap().is_none(), "a non-replay process is never killed");
-        let _ = other.kill();
-        let _ = other.wait();
+    fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+        a.0 < b.1 && b.0 < a.1
     }
 
-    /// Stage 2 (real driver, real threads): a correctness failure while another child is being
-    /// preempted. The driver returns, with no deadlock (10 s watchdog), the rejection's error. Every
-    /// slot is released. Only slices whose attempt succeeded are recorded: never the rejected one,
-    /// never a preempted attempt, and no deferred slice runs after the failure.
+    /// D05-01 on the Stage 1 tail, preemption enabled explicitly. Every slice is recorded exactly
+    /// once, only from a successful attempt; the 34,081 MiB anchor is never cancelled; its
+    /// 11,876 MiB sibling is, and replays after the parallel phase, so the two never complete side
+    /// by side; no slice runs more than twice. Without preemption the two heavy slices run side
+    /// by side to their peaks: the simulation has no memory ceiling, so there they complete. On the
+    /// VM the same co-residence pinned the job scope at `memory.high` and stalled; that is what
+    /// the stall stop below addresses.
+    #[test]
+    fn driver_replays_the_stage1_tail_without_coresident_peaks() {
+        let with = simulate_stage1_tail(34_719);
+        let mut recorded = with.records.clone();
+        recorded.sort_unstable();
+        assert_eq!(recorded, (0..8).collect::<Vec<_>>(), "every slice recorded exactly once");
+        assert_eq!(with.attempts[0], 1, "the anchor is never cancelled");
+        assert_eq!(with.attempts[1], 2, "the sibling is cancelled and replayed again");
+        assert!(with.attempts.iter().all(|&a| (1..=2).contains(&a)), "{:?}", with.attempts);
+        assert!(!overlap(with.ok_spans[0], with.ok_spans[1]), "the heavy slices never complete side by side");
+        let pos = |i: usize| with.records.iter().position(|&r| r == i).unwrap();
+        let (once, twice): (Vec<usize>, Vec<usize>) = (0..8).partition(|&i| with.attempts[i] == 1);
+        assert!(once.iter().all(|&a| twice.iter().all(|&b| pos(a) < pos(b))), "{:?} {:?}", with.records, with.attempts);
+        let without = simulate_stage1_tail(0);
+        assert!(without.attempts.iter().all(|&a| a == 1));
+        assert!(overlap(without.ok_spans[0], without.ok_spans[1]), "co-resident peaks (no ceiling in the simulation)");
+    }
+
+    /// A rejection that raced a requested (even delivered) cancellation is the slice's verdict:
+    /// the run fails with it, the slice is not replayed, and nothing is recorded for it.
+    #[test]
+    fn driver_preserves_a_rejection_that_raced_a_cancellation() {
+        let adm = MemoryAdmission::new(17_359).with_preemption_mb(34_719);
+        let t = FakeTelemetry::new(None);
+        let attempts = std::sync::Mutex::new(vec![0u32; 2]);
+        let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            let slot = slot.unwrap();
+            attempts.lock().unwrap()[idx] += 1;
+            let pid = idx as i32 + 1;
+            slot.set_pid(Some(pid));
+            for k in 1..=2_000u64 {
+                t.rss.lock().unwrap().insert(pid, if idx == 0 { 34_081 } else { 11_876 } * k.min(50) / 50);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                if idx == 1 && slot.cancel_token().requested() {
+                    // The child exited with a real rejection before the signal landed.
+                    return fake_end(&slot, 1 << 8, true);
+                }
+                if idx == 0 && k > 200 {
+                    break;
+                }
+            }
+            fake_end(&slot, 0, false)
+        };
+        let mut recorded = Vec::new();
+        let err = with_monitor(&t, None, |m| {
+            drive_replay_slices(&[0, 1], 2, &adm, &|i| [4_799, 4_145][i], &|| {}, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("rejected"), "{err:#}");
+        assert!(!err.is::<ReplayPreempted>());
+        assert_eq!(attempts.lock().unwrap()[1], 1, "never replayed");
+        assert!(!recorded.contains(&1));
+        assert_eq!(adm.slot_count(), 0);
+    }
+
+    /// The stall stop (default on): sustained effective ancestor pressure without progress stops
+    /// the run, a single child included. The stall error wins, the child is cancelled through its
+    /// owning wait loop, nothing is retried or recorded, and every slot is released.
+    #[test]
+    fn stall_stop_cancels_a_single_stalled_child() {
+        for workers in [1usize, 3] {
+            let adm = MemoryAdmission::new(17_359);
+            let t = FakeTelemetry::new(Some((7, 60.0)));
+            let attempts = std::sync::atomic::AtomicU32::new(0);
+            let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+                let slot = slot.unwrap();
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let pid = idx as i32 + 1;
+                slot.set_pid(Some(pid));
+                t.utime.lock().unwrap().insert(pid, 100);
+                for _ in 0..10_000 {
+                    if slot.cancel_token().requested() {
+                        slot.set_pid(None);
+                        return fake_end(&slot, libc::SIGKILL, true);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                anyhow::bail!("test child never cancelled")
+            };
+            let order: Vec<usize> = (0..workers).collect();
+            let mut recorded = Vec::new();
+            let err = with_monitor(&t, Some(120), |m| {
+                drive_replay_slices(&order, workers, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+                    recorded.push(i);
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("kernel replay stalled"), "{err:#}");
+            assert!(format!("{err:#}").contains(&format!("{workers} child(ren)")), "{err:#}");
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst) as usize, workers, "nothing retried");
+            assert!(recorded.is_empty());
+            assert_eq!(adm.slot_count(), 0);
+        }
+    }
+
+    /// Controls: slow but healthy work is never stopped. Each case runs a long child without a
+    /// completion:
+    /// - no pressure;
+    /// - sustained pressure while user CPU advances;
+    /// - no pressure telemetry at all (undiagnosable).
+    #[test]
+    fn stall_stop_leaves_slow_healthy_work_alone() {
+        for (pressure, user_ticks_per_ms) in [(Some((0, 0.0)), 0u64), (Some((7, 60.0)), 500), (None, 0)] {
+            let adm = MemoryAdmission::new(17_359);
+            let t = FakeTelemetry::new(pressure);
+            let run = |_idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+                let slot = slot.unwrap();
+                slot.set_pid(Some(1));
+                for k in 0..600u64 {
+                    t.utime.lock().unwrap().insert(1, k * user_ticks_per_ms);
+                    anyhow::ensure!(!slot.cancel_token().requested(), "cancelled healthy work");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                slot.set_pid(None);
+                fake_end(&slot, 0, false)
+            };
+            let mut recorded = Vec::new();
+            with_monitor(&t, Some(120), |m| {
+                drive_replay_slices(&[0], 1, &adm, &|_| 1_000, &|| {}, &run, m, &mut |i| {
+                    recorded.push(i);
+                    Ok(())
+                })
+            })
+            .unwrap_or_else(|e| panic!("{pressure:?}: {e:#}"));
+            assert_eq!(recorded, vec![0]);
+            assert!(t.clock.load(std::sync::atomic::Ordering::SeqCst) > 1_000, "well past the window in virtual time");
+        }
+    }
+
+    /// Correctness failure during cancellation (real driver, real threads, preemption on): no
+    /// deadlock (10 s watchdog), the rejection is the error, every slot is released, only
+    /// successful attempts are recorded, and no cancelled slice replays after the failure.
     #[test]
     fn driver_concurrent_cancellation_has_no_deadlock_and_no_stale_rows() {
         for round in 0..5 {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let adm = MemoryAdmission::new(10_000).with_preemption_mb(20_000);
-                let rss: std::sync::Mutex<std::collections::HashMap<i32, u64>> = Default::default();
-                let killed: std::sync::Mutex<std::collections::HashSet<i32>> = Default::default();
+                let t = FakeTelemetry::new(None);
                 let succeeded: std::sync::Mutex<Vec<usize>> = Default::default();
-                let preempted: std::sync::Mutex<Vec<usize>> = Default::default();
+                let cancelled: std::sync::Mutex<Vec<usize>> = Default::default();
                 let attempts = std::sync::atomic::AtomicI32::new(0);
                 let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
                     let slot = slot.expect("admitted");
@@ -5150,182 +5429,199 @@ mod memory_admission_tests {
                     slot.set_pid(Some(pid));
                     let peak: u64 = if idx < 2 { 12_000 } else { 500 };
                     for k in 1..=40u64 {
-                        rss.lock().unwrap().insert(pid, peak * k / 40);
+                        t.rss.lock().unwrap().insert(pid, peak * k / 40);
                         std::thread::sleep(std::time::Duration::from_millis(1));
                         if idx == 2 && k == 10 + round {
-                            rss.lock().unwrap().remove(&pid);
-                            anyhow::bail!("kernel replay rejected `S2`");
+                            t.rss.lock().unwrap().remove(&pid);
+                            return fake_end(&slot, 1 << 8, false);
                         }
-                        if killed.lock().unwrap().contains(&pid) {
-                            rss.lock().unwrap().remove(&pid);
+                        if slot.cancel_token().requested() {
+                            t.rss.lock().unwrap().remove(&pid);
                             slot.set_pid(None);
-                            anyhow::ensure!(slot.preempted(), "killed without preemption");
-                            preempted.lock().unwrap().push(idx);
-                            return Err(anyhow::Error::new(ReplayPreempted));
+                            cancelled.lock().unwrap().push(idx);
+                            return fake_end(&slot, libc::SIGKILL, true);
                         }
                     }
-                    rss.lock().unwrap().remove(&pid);
+                    t.rss.lock().unwrap().remove(&pid);
                     slot.set_pid(None);
-                    if slot.preempted() {
-                        preempted.lock().unwrap().push(idx);
-                        return Err(anyhow::Error::new(ReplayPreempted));
-                    }
+                    fake_end(&slot, 0, false)?;
                     succeeded.lock().unwrap().push(idx);
                     Ok(())
                 };
                 let order: Vec<usize> = (0..6).collect();
                 let mut recorded = Vec::new();
-                let res = drive_replay_slices(
-                    &order,
-                    4,
-                    &adm,
-                    &|i| if i < 2 { 4_000 } else { 400 },
-                    &|| {},
-                    &run,
-                    &|pid| rss.lock().unwrap().get(&pid).copied(),
-                    &|pid| {
-                        killed.lock().unwrap().insert(pid);
-                    },
-                    std::time::Duration::from_millis(1),
-                    &mut |i| {
+                let res = with_monitor(&t, Some(120), |m| {
+                    drive_replay_slices(&order, 4, &adm, &|i| if i < 2 { 4_000 } else { 400 }, &|| {}, &run, m, &mut |i| {
                         recorded.push(i);
                         Ok(())
-                    },
-                );
+                    })
+                });
                 let _ = tx.send((
                     res.map_err(|e| format!("{e:#}")),
                     recorded,
                     succeeded.into_inner().unwrap(),
-                    preempted.into_inner().unwrap(),
+                    cancelled.into_inner().unwrap(),
                     adm.slot_count(),
                 ));
             });
-            let (res, recorded, succeeded, preempted, slots) =
+            let (res, recorded, succeeded, cancelled, slots) =
                 rx.recv_timeout(std::time::Duration::from_secs(10)).expect("driver deadlocked");
-            assert!(res.unwrap_err().contains("rejected `S2`"), "round {round}");
+            assert!(res.unwrap_err().contains("rejected `S`"), "round {round}");
             assert_eq!(slots, 0, "every slot released");
             assert!(!recorded.contains(&2), "the rejected slice has no authority");
             assert!(recorded.iter().all(|i| succeeded.contains(i)), "only successful attempts: {recorded:?} {succeeded:?}");
-            for p in &preempted {
-                assert_eq!(succeeded.iter().filter(|s| *s == p).count(), 0, "a preempted slice never re-ran after the failure");
-                assert!(!recorded.contains(p), "no stale row for a preempted attempt");
+            for c in &cancelled {
+                assert!(!succeeded.contains(c), "a cancelled slice never re-ran after the failure");
+                assert!(!recorded.contains(c), "no stale row for a cancelled attempt");
             }
         }
     }
 
-    /// Stage 2 cancellation order on a real process: when the observed runner returns from a
-    /// killed child, that child has already been reaped (`waitpid` finds no such child); the
-    /// admission slot is still held and is released only afterwards.
+    /// The owning wait loop, on real processes:
+    /// - a requested cancellation is delivered to the unreaped child, the child dies of `SIGKILL`,
+    ///   and the attempt is cancelled. The child is reaped before the runner returns, and the slot
+    ///   is released only afterwards;
+    /// - a failed delivery leaves the child's actual (successful) result;
+    /// - an I/O error stays an error;
+    /// - a `SIGKILL` we did not deliver, or a rejection after a delivered request, stays a failure;
+    /// - racing a request against a fast exit never turns a real exit into a cancellation.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_cancelled_child_is_reaped_before_its_slot_is_released() {
-        let adm = MemoryAdmission::new(1_000).with_preemption_mb(1);
-        let slot = adm.acquire(10, &|| false).unwrap();
-        let spawned = std::sync::Mutex::new(None::<i32>);
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30; true", "--kernel-replay-closure", "Some.Module"]);
-        let killer = std::thread::scope(|s| {
-            let h = s.spawn(|| loop {
-                if let Some(pid) = *spawned.lock().unwrap() {
-                    kill_replay_child_group(pid);
-                    return pid;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            });
-            let out = crate::module_builder::run_command_with_timeout_pinned_fd_observed(
+    fn owning_wait_loop_cancels_only_what_it_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        let run = |script: &str, cancel: &crate::module_builder::ChildCancel, request_on_spawn: bool, slot: Option<&AdmissionSlot<'_>>| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            crate::module_builder::run_command_with_timeout_pinned_fd_observed(
                 &mut cmd,
                 std::time::Duration::from_secs(20),
                 false,
                 None,
                 &|pid| {
-                    let pid = i32::try_from(pid).unwrap();
-                    slot.set_pid(Some(pid));
-                    *spawned.lock().unwrap() = Some(pid);
+                    if let Some(s) = slot {
+                        s.set_pid(i32::try_from(pid).ok());
+                    }
+                    if request_on_spawn {
+                        cancel.request();
+                    }
                 },
+                Some(cancel),
             )
-            .unwrap();
-            assert!(!out.status.success());
-            h.join().unwrap()
-        });
-        // SAFETY: a non-blocking wait on our own (already reaped) child.
-        let rc = unsafe { libc::waitpid(killer, std::ptr::null_mut(), libc::WNOHANG) };
+        };
+        // Delivered and observed: cancelled; reaped before return; slot released after.
+        let adm = MemoryAdmission::new(1_000);
+        let slot = adm.acquire(10, &|| false).unwrap();
+        let tok = slot.cancel_token();
+        let out = run("sleep 30; true", &tok, true, Some(&slot));
+        let pid = adm.live_children()[0].1;
+        let status = out.as_ref().unwrap().status;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(tok.delivered());
+        assert!(attempt_outcome(out, Some(&tok)).unwrap_err().is::<ReplayPreempted>());
+        // SAFETY: non-blocking wait on our own (already reaped) child.
+        let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
         assert_eq!((rc, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::ECHILD)), "reaped before return");
         assert_eq!(adm.slot_count(), 1, "the slot is still held after the reap");
-        slot.set_pid(None);
         drop(slot);
         assert_eq!(adm.slot_count(), 0, "released only afterwards");
-    }
 
-    fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
-        a.0 < b.1 && b.0 < a.1
-    }
+        // Failed delivery: the child's own result stands.
+        let tok = crate::module_builder::ChildCancel::default();
+        tok.fail_delivery_for_test();
+        let out = run("sleep 0.2; exit 0", &tok, true, None);
+        assert!(!tok.delivered());
+        assert!(attempt_outcome(out, Some(&tok)).unwrap().status.success());
 
-    /// D05-01 correctness and bounded concurrency on the Stage 1 tail. Every slice is recorded
-    /// exactly once, only from a successful attempt; the 34,081 MiB slice is never preempted; its
-    /// 11,876 MiB sibling is, and replays after the parallel phase, so the two never complete
-    /// side by side; no slice runs more than twice. Without preemption (the Stage 1 build) the
-    /// two heavy slices run side by side to their peaks, as on the VM.
-    #[test]
-    fn driver_replays_the_stage1_tail_without_coresident_peaks() {
-        let with = simulate_stage1_tail(34_719);
-        let mut recorded = with.records.clone();
-        recorded.sort_unstable();
-        assert_eq!(recorded, (0..8).collect::<Vec<_>>(), "every slice recorded exactly once");
-        assert_eq!(with.attempts[0], 1, "the anchor is never preempted");
-        assert_eq!(with.attempts[1], 2, "the sibling is preempted and replayed again");
-        assert!(with.attempts.iter().all(|&a| (1..=2).contains(&a)), "{:?}", with.attempts);
-        assert!(!overlap(with.ok_spans[0], with.ok_spans[1]), "the heavy slices never complete side by side");
-        // Preempted slices replay after the parallel phase: after every slice that was not.
-        let pos = |i: usize| with.records.iter().position(|&r| r == i).unwrap();
-        let (once, twice): (Vec<usize>, Vec<usize>) = (0..8).partition(|&i| with.attempts[i] == 1);
-        assert!(once.iter().all(|&a| twice.iter().all(|&b| pos(a) < pos(b))), "{:?} {:?}", with.records, with.attempts);
+        // An I/O error (spawn failure) stays an error.
+        let tok = crate::module_builder::ChildCancel::default();
+        tok.request();
+        let mut cmd = Command::new("/nonexistent/turbo-lean-replay-child");
+        let out = crate::module_builder::run_command_with_timeout_pinned_fd_observed(&mut cmd, std::time::Duration::from_secs(5), false, None, &|_| {}, Some(&tok));
+        let err = attempt_outcome(out, Some(&tok)).unwrap_err();
+        assert!(!err.is::<ReplayPreempted>(), "{err:#}");
 
-        let without = simulate_stage1_tail(0);
-        assert!(without.attempts.iter().all(|&a| a == 1));
-        assert!(overlap(without.ok_spans[0], without.ok_spans[1]), "Stage 1 behaviour: co-resident peaks");
-    }
+        // A SIGKILL we did not deliver (an OOM kill) and a rejection after a delivered request
+        // both stay failures.
+        let synthetic = |raw: i32| Ok(std::process::Output { status: std::process::ExitStatus::from_raw(raw), stdout: Vec::new(), stderr: Vec::new() });
+        let tok = crate::module_builder::ChildCancel::default();
+        tok.request();
+        assert_eq!(attempt_outcome(synthetic(libc::SIGKILL), Some(&tok)).unwrap().status.signal(), Some(libc::SIGKILL));
+        tok.mark_delivered_for_test();
+        assert_eq!(attempt_outcome(synthetic(3 << 8), Some(&tok)).unwrap().status.code(), Some(3));
 
-    /// D05-01: a replay error other than preemption still cancels the run (fail closed), and a
-    /// preempted attempt is never handed to the recorder.
-    #[test]
-    fn driver_fails_closed_on_errors_and_never_records_a_preempted_attempt() {
-        let adm = MemoryAdmission::new(1_000).with_preemption_mb(2_000);
-        let order: Vec<usize> = (0..4).collect();
-        let seen = std::sync::Mutex::new(Vec::new());
-        let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
-            seen.lock().unwrap().push(idx);
-            drop(slot);
-            if idx == 2 {
-                anyhow::bail!("kernel replay rejected `M{idx}`");
+        // Race a request against a fast real rejection: either the rejection stands, or the
+        // child really died of our delivered SIGKILL; never a real exit turned into a cancel.
+        let (mut stood, mut killed) = (0, 0);
+        for i in 0..30u64 {
+            let tok = std::sync::Arc::new(crate::module_builder::ChildCancel::default());
+            let t2 = tok.clone();
+            let h = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_micros(i * 150));
+                t2.request();
+            });
+            let out = run("echo rejected >&2; exit 3", &tok, false, None).unwrap();
+            h.join().unwrap();
+            let status = out.status;
+            match attempt_outcome(Ok(out), Some(&tok)) {
+                Err(e) => {
+                    assert!(e.is::<ReplayPreempted>());
+                    assert!(tok.delivered() && status.signal() == Some(libc::SIGKILL));
+                    killed += 1;
+                }
+                Ok(o) => {
+                    assert_eq!(o.status.code(), Some(3), "the real rejection stands");
+                    stood += 1;
+                }
             }
-            Ok(())
+        }
+        assert_eq!(stood + killed, 30);
+    }
+
+    /// D05-01: a replay error other than cancellation still cancels the run (fail closed), and a
+    /// cancelled attempt is never handed to the recorder.
+    #[test]
+    fn driver_fails_closed_on_errors_and_never_records_a_cancelled_attempt() {
+        let adm = MemoryAdmission::new(1_000).with_preemption_mb(2_000);
+        let t = FakeTelemetry::new(None);
+        let order: Vec<usize> = (0..4).collect();
+        let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            let slot = slot.unwrap();
+            if idx == 2 {
+                return fake_end(&slot, 1 << 8, false);
+            }
+            fake_end(&slot, 0, false)
         };
         let mut recorded = Vec::new();
-        let err = drive_replay_slices(&order, 1, &adm, &|_| 10, &|| {}, &run, &|_| None, &|_| {}, std::time::Duration::from_millis(1), &mut |i| {
-            recorded.push(i);
-            Ok(())
+        let err = with_monitor(&t, Some(120), |m| {
+            drive_replay_slices(&order, 1, &adm, &|_| 10, &|| {}, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
         })
         .unwrap_err();
-        assert!(format!("{err:#}").contains("rejected `M2`"), "{err:#}");
+        assert!(format!("{err:#}").contains("rejected"), "{err:#}");
         assert!(!recorded.contains(&2) && !recorded.contains(&3), "{recorded:?}");
 
-        // A slice preempted in the parallel phase is recorded once, after its solo replay.
+        // A slice cancelled in the parallel phase is recorded once, after its solo replay.
         let tries = std::sync::Mutex::new(std::collections::HashMap::<usize, u32>::new());
         let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            let slot = slot.unwrap();
             let n = {
                 let mut t = tries.lock().unwrap();
                 *t.entry(idx).and_modify(|v| *v += 1).or_insert(1)
             };
-            drop(slot);
             if idx == 1 && n == 1 {
-                return Err(anyhow::Error::new(ReplayPreempted));
+                slot.cancel_token().request();
+                return fake_end(&slot, libc::SIGKILL, true);
             }
-            Ok(())
+            fake_end(&slot, 0, false)
         };
         let mut recorded = Vec::new();
-        drive_replay_slices(&order, 2, &adm, &|_| 10, &|| {}, &run, &|_| None, &|_| {}, std::time::Duration::from_millis(1), &mut |i| {
-            recorded.push(i);
-            Ok(())
+        with_monitor(&t, Some(120), |m| {
+            drive_replay_slices(&order, 2, &adm, &|_| 10, &|| {}, &run, m, &mut |i| {
+                recorded.push(i);
+                Ok(())
+            })
         })
         .unwrap();
         assert_eq!(recorded.iter().filter(|&&i| i == 1).count(), 1);

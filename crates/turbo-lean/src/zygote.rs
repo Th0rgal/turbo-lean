@@ -6,6 +6,7 @@ mod daemon;
 mod dispatch;
 mod sandbox;
 mod spine;
+mod stall;
 mod worker;
 
 pub use self::audit::*;
