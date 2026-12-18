@@ -1821,7 +1821,11 @@ pub(super) fn build_module_compile_command_with_priority(
             "LEAN_STACK_SIZE_KB",
             &stack_kb,
         ]);
-        if !ld_library_path_env.is_empty() {
+        #[cfg(target_os = "linux")]
+        let landlock = crate::zygote::use_landlock();
+        #[cfg(not(target_os = "linux"))]
+        let landlock = false;
+        if !landlock && !ld_library_path_env.is_empty() {
             c.args(["--setenv", "LD_LIBRARY_PATH", ld_library_path_env]);
         }
         c.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
@@ -1856,59 +1860,17 @@ pub(super) fn build_module_compile_command_with_priority(
         }
         c.arg("--bind").arg(tmp_dir).arg(tmp_dir);
         c.arg("--chdir").arg(&node.pkg_root);
+        #[cfg(target_os = "linux")]
+        if landlock {
+            let mut ro = vec![Path::new("/nix"), Path::new("/run/current-system/sw"),
+                tc_prefix, cfg.root_pkg.pkg_root.as_path()];
+            ro.extend(cfg.dep_pkgs.iter().map(|dp| dp.pkg_root.as_path()));
+            ro.extend(poison_plugin.as_ref().and_then(|p| p.parent()));
+            crate::zygote::append_landlock_launcher(&mut c, &ro, Some(tmp_dir), ld_library_path_env)?;
+            c.arg("--");
+        }
         c.arg(&cfg.lean_bin);
         scrub_untrusted_env(&mut c);
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::{fs::MetadataExt, process::CommandExt};
-            let explicit_ll = crate::zygote::parse_landlock_mode_from(
-                std::env::var(crate::zygote::SANDBOX_LANDLOCK_ENV)
-                    .ok()
-                    .as_deref(),
-            );
-            let non_setuid = fs::metadata(bwrap_path).is_ok_and(|m| (m.mode() & 0o4000) == 0);
-            let enable_ll = match explicit_ll {
-                Some(false) => false,
-                Some(true) => non_setuid,
-                None => non_setuid && !is_test_bwrap_override_active(),
-            };
-            if enable_ll && crate::zygote::probe_landlock_abi().is_some() {
-                let mut ro_paths: Vec<&Path> = vec![
-                    bwrap_path,
-                    Path::new("/usr"),
-                    Path::new("/bin"),
-                    Path::new("/lib"),
-                    Path::new("/lib64"),
-                    Path::new("/nix"),
-                    Path::new("/run/current-system/sw"),
-                    Path::new("/etc"),
-                    tc_prefix,
-                    cfg.root_pkg.pkg_root.as_path(),
-                ];
-                for dp in &cfg.dep_pkgs {
-                    ro_paths.push(dp.pkg_root.as_path());
-                }
-                if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
-                    ro_paths.push(plugin_dir);
-                }
-                let rw_paths: [&Path; 4] = [
-                    tmp_dir,
-                    Path::new("/tmp"),
-                    Path::new("/proc"),
-                    Path::new("/dev"),
-                ];
-                if let Ok(policy) =
-                    crate::zygote::PreparedLandlockPolicy::build(&ro_paths, &rw_paths, true)
-                {
-                    unsafe {
-                        c.pre_exec(move || {
-                            let _ = policy.apply_in_child()?;
-                            Ok(())
-                        });
-                    }
-                }
-            }
-        }
         c
     } else {
         let mut c = Command::new(&cfg.lean_bin);

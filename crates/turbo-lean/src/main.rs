@@ -666,6 +666,13 @@ enum DaemonCommands {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(zygote::LANDLOCK_EXEC)) {
+            return zygote::landlock_exec(args);
+        }
+    }
     let process_t0 = std::time::Instant::now();
     module_builder::start_build_timeline(process_t0);
     let cli = Cli::parse();

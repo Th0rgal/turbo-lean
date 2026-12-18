@@ -201,6 +201,7 @@ pub fn probe_landlock_abi() -> Option<u32> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn parse_landlock_mode_from(raw: Option<&str>) -> Option<bool> {
     match raw.map(str::trim) {
         None | Some("") => None,
@@ -374,6 +375,71 @@ impl PreparedLandlockPolicy {
     }
 }
 
+// A filesystem-restricted process cannot perform bubblewrap's mount operations.
+// Let bubblewrap finish first, then resolve the policy paths in its new namespace.
+// Keep the launcher separate from the workload's library search path.
+#[cfg(target_os = "linux")]
+pub(crate) fn use_landlock() -> bool {
+    parse_landlock_mode_from(std::env::var(SANDBOX_LANDLOCK_ENV).ok().as_deref())
+        .unwrap_or_else(|| !crate::module_builder::is_test_bwrap_override_active())
+        && probe_landlock_abi().is_some()
+}
+
+#[cfg(target_os = "linux")]
+const LAUNCHER: &str = "/.turbo-lean-landlock";
+#[cfg(target_os = "linux")]
+pub(crate) const LANDLOCK_EXEC: &str = "__landlock-exec";
+
+/// Caller appends `-- PROGRAM ARGS...`. Only mount the executable, never its parent.
+#[cfg(target_os = "linux")]
+pub(crate) fn append_landlock_launcher(
+    cmd: &mut Command,
+    ro: &[&Path],
+    scratch: Option<&Path>,
+    library_path: &str,
+) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    // Cargo's unit test harness cannot dispatch private CLI commands.
+    #[cfg(test)]
+    let exe = exe.ancestors().skip(1)
+        .map(|dir| dir.join("turbo-lean"))
+        .find(|path| path.is_file())
+        .context("build the launcher first with cargo build -p turbo-lean")?;
+    ensure!(exe.is_file(), "missing sandbox launcher {}", exe.display());
+    cmd.arg("--ro-bind").arg(exe).arg(LAUNCHER)
+        .args(["--", LAUNCHER, LANDLOCK_EXEC, library_path])
+        .arg(scratch.unwrap_or(Path::new("")))
+        .args(ro);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn landlock_exec(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let library_path = args.next().context("missing library path")?;
+    let scratch = args.next().context("missing scratch path")?;
+    let roots: Vec<_> = args.by_ref().take_while(|a| a != "--").collect();
+    let program = args.next().context("missing Landlock workload")?;
+    ensure!(Path::new(&program).is_absolute(), "expected absolute workload path");
+    let mut ro = vec![Path::new("/usr"), Path::new("/bin"), Path::new("/lib"),
+        Path::new("/lib64"), Path::new("/etc")];
+    ro.extend(roots.iter().map(Path::new));
+    let mut rw = vec![Path::new("/tmp"), Path::new("/proc"), Path::new("/dev")];
+    if !scratch.is_empty() {
+        rw.push(Path::new(&scratch));
+    }
+    let policy = PreparedLandlockPolicy::build(&ro, &rw, true)?;
+    ensure!(
+        matches!(policy.apply_in_child()?, LandlockOutcome::Enforced { .. }),
+        "Landlock unavailable inside sandbox after successful host probe"
+    );
+    let mut child = Command::new(program);
+    if !library_path.is_empty() {
+        child.env("LD_LIBRARY_PATH", library_path);
+    }
+    Err(child.args(args).exec()).context("launch Landlock workload")
+}
+
 /// Only the verified closure, toolchain, worker and runtime libraries cross
 /// the boundary. Never fall back to a live project tree on snapshot failure.
 #[allow(clippy::too_many_arguments)]
@@ -499,42 +565,14 @@ pub(super) fn sandboxed_zygote_command(
             mounted.push(path);
         }
     }
-    cmd.args(["--chdir", "/tmp", "--"]).arg(zygote);
+    cmd.args(["--chdir", "/tmp"]);
     #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::{fs::MetadataExt, process::CommandExt};
-        let explicit_mode =
-            parse_landlock_mode_from(std::env::var(SANDBOX_LANDLOCK_ENV).ok().as_deref());
-        let using_test_bwrap = crate::module_builder::is_test_bwrap_override_active();
-        let bwrap_non_setuid = fs::metadata(&bwrap).is_ok_and(|m| (m.mode() & 0o4000) == 0);
-        let enable_landlock = match explicit_mode {
-            Some(false) => false,
-            Some(true) => bwrap_non_setuid,
-            None => bwrap_non_setuid && !using_test_bwrap,
-        };
-        if enable_landlock && probe_landlock_abi().is_some() {
-            let mut ro_refs: Vec<&Path> = vec![
-                bwrap.as_path(),
-                Path::new("/usr"),
-                Path::new("/bin"),
-                Path::new("/lib"),
-                Path::new("/lib64"),
-                Path::new("/etc"),
-                Path::new("/nix/store"),
-            ];
-            for m in &mounted {
-                ro_refs.push(m.as_path());
-            }
-            let rw_refs: [&Path; 3] = [Path::new("/tmp"), Path::new("/proc"), Path::new("/dev")];
-            let policy = PreparedLandlockPolicy::build(&ro_refs, &rw_refs, true)?;
-            unsafe {
-                cmd.pre_exec(move || {
-                    let _ = policy.apply_in_child()?;
-                    Ok(())
-                });
-            }
-        }
+    if use_landlock() {
+        let mut ro = vec![Path::new("/nix/store")];
+        ro.extend(mounted.iter().map(PathBuf::as_path));
+        append_landlock_launcher(&mut cmd, &ro, None, "")?;
     }
+    cmd.arg("--").arg(zygote);
     Ok(cmd)
 }
 
@@ -736,6 +774,63 @@ wait
             }
         }
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn landlock_launcher_runs_after_bubblewrap_mounts() -> Result<()> {
+        let _lock = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if probe_landlock_abi().is_none() {
+            eprintln!("kernel does not support Landlock");
+            return Ok(());
+        }
+        let project = std::env::current_dir()?;
+        let bwrap = crate::module_builder::probe_bwrap_sandbox(&project);
+        let mut cmd = Command::new(bwrap.as_deref().unwrap_or(Path::new("bwrap")));
+        cmd.env_clear().args([
+            "--unshare-all", "--new-session", "--die-with-parent", "--clearenv",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+        ]);
+        for dir in ["/usr", "/bin", "/lib", "/lib64", "/nix/store", "/etc/ld.so.cache"] {
+            cmd.args(["--ro-bind-try", dir, dir]);
+        }
+        // Identical writable tmpfs mounts. Only /scratch is in the Landlock policy.
+        cmd.args(["--tmpfs", "/scratch", "--tmpfs", "/unlisted", "--chdir", "/tmp"]);
+        append_landlock_launcher(
+            &mut cmd,
+            &[Path::new("/nix/store")],
+            Some(Path::new("/scratch")),
+            "/usr/lib",
+        )?;
+        cmd.args([
+            "--", "/bin/sh", "-ec",
+            r#"test "$LD_LIBRARY_PATH" = /usr/lib
+               test "$1" = "two words"
+               echo ok > /tmp/ok
+               echo ok > /scratch/ok
+               test -d /unlisted
+               if (echo unexpected > /unlisted/probe) 2>/dev/null; then
+                   echo "unlisted tmpfs was writable" >&2
+                   exit 1
+               fi
+               echo ready"#,
+            "sh", "two words",
+        ]);
+        let args: Vec<_> = cmd.get_args().collect();
+        let sep = args.iter().position(|a| *a == "--").unwrap();
+        assert_eq!(args[sep + 1], LAUNCHER);
+        assert_eq!(args[sep + 2], LANDLOCK_EXEC);
+        assert!(args[..sep].contains(&std::ffi::OsStr::new("--tmpfs")));
+        if bwrap.is_none() {
+            ensure!(std::env::var_os("GITHUB_ACTIONS").is_none(), "CI requires real bubblewrap");
+            eprintln!("bubblewrap unavailable for combined startup test");
+            return Ok(());
+        }
+        let output = cmd.output()?;
+        ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"ready\n");
         Ok(())
     }
 
