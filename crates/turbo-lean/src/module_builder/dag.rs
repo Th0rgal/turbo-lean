@@ -8986,12 +8986,16 @@ pub(crate) fn snapshot_import_config(project_dir: &Path) -> Result<ProjectConfig
 /// `.git` and `.lake/packages`), with `names` the file stem and every directory between. Returns
 /// false if a directory could not be read (a missing `dir` reads as empty).
 pub(super) fn walk_lean_names(dir: &Path, f: &mut dyn FnMut(&Path, &[String])) -> bool {
-    walk_lean_names_watched(dir, f, &mut None)
+    walk_lean_names_watched(dir, f, &mut None, false)
 }
 
-/// `walk_lean_names`, also recording every directory it reads into `dirs`.
-pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
-    fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>) -> bool {
+/// `walk_lean_names`, also recording every directory it reads into `dirs`. `skip_lake_build`
+/// leaves the package's own `.lake/build` tree out: `of_packages` watches every directory it
+/// reads, and a build writes artifact directories there that hold no source, so watching them
+/// invalidates its memo on every build; `may_name_module_under` keeps the tree, since a
+/// prebuilt `.olean` under it may be the module an import names.
+pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>, skip_lake_build: bool) -> bool {
+    fn go(d: &Path, names: &mut Vec<String>, seen: &mut HashSet<PathBuf>, f: &mut dyn FnMut(&Path, &[String]), dirs: &mut Option<&mut Vec<PathBuf>>, skip_lake_build: bool) -> bool {
         // Only a confirmed absence reads as "nothing here" (B02-02); any other canonicalization,
         // listing or inspection failure makes the walk incomplete. Cycle detection is separate.
         let not_found = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
@@ -9005,7 +9009,7 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
         for p in rd.map(|e| e.map(|e| e.path())) {
             let Ok(p) = p else { ok = false; continue };
             let n = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if n == ".git" || (n == "packages" && names.last().is_some_and(|l| l == ".lake")) { continue; }
+            if n == ".git" || ((n == "packages" || (skip_lake_build && n == "build")) && names.last().is_some_and(|l| l == ".lake")) { continue; }
             // A dangling symlink is a confirmed absence (`fs::metadata` follows it to a target
             // that is not there), like a missing directory above: a stale `.venv/bin/python3` or
             // an editor's lock link must not read the whole walk as incomplete. Any other
@@ -9016,7 +9020,7 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
                 Err(_) => { ok = false; continue }
             };
             let is_dir = meta.is_dir();
-            if is_dir { names.push(n); ok &= go(&p, names, seen, f, dirs); names.pop(); }
+            if is_dir { names.push(n); ok &= go(&p, names, seen, f, dirs, skip_lake_build); names.pop(); }
             else if p.extension().is_some_and(|e| e == "lean" || e == "olean") {
                 names.push(p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
                 f(&p, names); names.pop();
@@ -9024,7 +9028,7 @@ pub(super) fn walk_lean_names_watched(dir: &Path, f: &mut dyn FnMut(&Path, &[Str
         }
         ok
     }
-    go(dir, &mut Vec::new(), &mut HashSet::new(), f, dirs)
+    go(dir, &mut Vec::new(), &mut HashSet::new(), f, dirs, skip_lake_build)
 }
 
 /// Whether some identifier piece (split at anything but a letter, digit, `_`, `'`, `!`, `?`) of
@@ -9066,7 +9070,9 @@ impl SourceImports {
         let started = crate::zygote::wall_clock_ns();
         for root in &roots {
             let (mut ok, mut dirs, mut files) = (true, Vec::new(), Vec::new());
-            ok &= walk_lean_names_watched(root, &mut |f, _| { ok &= out.add_file(f); if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); } }, &mut Some(&mut dirs));
+            // `.lake/build` holds no sources, and its artifact churn would re-read the memo
+            // after every build; `may_name_module_under` still probes it for prebuilt modules.
+            ok &= walk_lean_names_watched(root, &mut |f, _| { ok &= out.add_file(f); if f.extension().is_some_and(|e| e == "lean") { files.push(f.to_path_buf()); } }, &mut Some(&mut dirs), true);
             out.read_all &= ok;
             watched.extend(dirs.into_iter().chain(files));
         }
@@ -16419,6 +16425,32 @@ mod tests {
         fs::write(dep.join("Dep-Extra/X.lean"), "def x := 1\n")?;
         let si2 = SourceImports::of_packages([src.as_path()]);
         assert!(si2.may_import_package(&dep, None), "a piece-named source under the package counts");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The watched walk can leave `.lake/build` out (`of_packages` must neither read nor watch
+    /// the build tree), while the default walk keeps it for prebuilt `.olean` probing.
+    #[test]
+    fn watched_walk_skips_lake_build_only_when_asked() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("tl-walk-lb-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
+        fs::create_dir_all(dir.join(".lake/build/lib/lean"))?;
+        fs::create_dir_all(dir.join(".lake/packages/dep"))?;
+        fs::write(dir.join("A.lean"), "def a := 1\n")?;
+        fs::write(dir.join(".lake/build/lib/lean/B.olean"), b"")?;
+        fs::write(dir.join(".lake/packages/dep/C.lean"), "def c := 1\n")?;
+        let walk = |skip: bool| {
+            let (mut seen, mut dirs) = (Vec::new(), Vec::new());
+            assert!(walk_lean_names_watched(&dir, &mut |f, _| seen.push(f.to_path_buf()), &mut Some(&mut dirs), skip));
+            (seen, dirs)
+        };
+        let (seen, dirs) = walk(false);
+        assert!(seen.iter().any(|p| p.ends_with("B.olean")), "{seen:?}");
+        assert!(!seen.iter().any(|p| p.ends_with("C.lean")), "`.lake/packages` stays skipped: {seen:?}");
+        assert!(dirs.iter().any(|d| d.ends_with(".lake/build/lib/lean")), "{dirs:?}");
+        let (seen, dirs) = walk(true);
+        assert_eq!(seen.len(), 1, "only the source remains: {seen:?}");
+        assert!(!dirs.iter().any(|d| d.ends_with("build")), "{dirs:?}");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
