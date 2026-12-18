@@ -1326,15 +1326,17 @@ mod tests {
         let (cfg, proj) = (&fx.cfg, &fx.proj);
         let (lp, _) = try_build_lean_search_path(cfg, false)?;
         let names: Vec<String> = ["Leaf", "Mid", "Top"].iter().map(|m| format!("Ch.{m}")).collect();
-        let mods: Vec<(String, PathBuf)> =
-            names.iter().map(|n| (n.clone(), olean_in(proj, "Ch", &n[3..]))).collect();
         // `Ch.Leaf` stands for a pinned dependency (replay only); `Mid` and `Top` need audits.
         let needs_audit: std::collections::BTreeSet<String> = names[1..].iter().cloned().collect();
         let store = TurboStore::open(Some(&fx.dir.join("store_resume")))?;
-        let plan = |usable: bool| plan_pool_gate_authority(&store, cfg, &lp, &mods, &needs_audit, usable, |_, _| false);
+        // Each gate run binds its own snapshot of the live closure and plans against it.
+        let plan = |usable: bool| -> Result<PoolGatePlan> {
+            let snap = materialize_bound_audit_closure(cfg, &names, &lp)?;
+            plan_pool_gate_authority(&store, cfg, &snap, &lp, &needs_audit, usable, |_, _| false)
+        };
         let s = |v: &[&str]| v.iter().map(|m| format!("Ch.{m}")).collect::<Vec<_>>();
         let cold = PoolGatePlan { pending: names.clone(), pending_audit: s(&["Mid", "Top"]), ..Default::default() };
-        assert_eq!(plan(true), cold);
+        assert_eq!(plan(true)?, cold);
         // Interrupted run: slices `[Top]` then `[Mid]` replayed and recorded through the
         // snapshot recorder, then the process died (no `Leaf` row, no audit rows).
         let snap = materialize_bound_audit_closure(cfg, &names, &lp)?;
@@ -1353,19 +1355,120 @@ mod tests {
             pending_audit: s(&["Mid", "Top"]),
             ..Default::default()
         };
-        assert_eq!(plan(true), resumed);
+        assert_eq!(plan(true)?, resumed);
         // Without usable audit rows (request policy differs from the store's), the same.
-        assert_eq!(plan(false), resumed);
+        assert_eq!(plan(false)?, resumed);
         // The resumed run completes: `Leaf` replayed, `Mid` and `Top` audited.
         let snap = materialize_bound_audit_closure(cfg, &names, &lp)?;
         record_snapshot_modules_in_store(&store, cfg, &snap, &s(&["Leaf"]), &s(&["Mid", "Top"]), &lp, None)?;
         drop(snap);
-        assert_eq!(plan(true), PoolGatePlan { store_hits: 3, ..Default::default() });
-        assert_eq!(plan(false), PoolGatePlan { store_hits: 1, replay_rows_for_audit: 2, pending_audit: s(&["Mid", "Top"]), ..Default::default() });
+        assert_eq!(plan(true)?, PoolGatePlan { store_hits: 3, ..Default::default() });
+        assert_eq!(plan(false)?, PoolGatePlan { store_hits: 1, replay_rows_for_audit: 2, pending_audit: s(&["Mid", "Top"]), ..Default::default() });
         // Other `Ch.Leaf` bytes: no row verifies for it or for its dependents.
         let leaf = olean_in(proj, "Ch", "Leaf");
         fs::write(&leaf, &other_leaf)?;
-        assert_eq!(plan(true), cold);
+        assert_eq!(plan(true)?, cold);
+        Ok(())
+    }
+
+    /// C04-01: pool-gate authority is established against the bound snapshot, never the live
+    /// files. After the bind, live `Ch.Leaf` (a transitive dependency of `Mid` and `Top`) is
+    /// replaced by bytes whose whole closure holds replay and audit authority: none of it reaches
+    /// the snapshot, whose own bytes all still replay (and audit), and planning publishes nothing.
+    #[test]
+    fn pool_gate_authority_is_bound_to_the_snapshot_not_the_live_closure() -> Result<()> {
+        use crate::zygote::{
+            materialize_bound_audit_closure, plan_pool_gate_authority, record_snapshot_modules_in_store,
+            PoolGatePlan,
+        };
+        let Some((fx, other_leaf)) = chain_fixture("snapbind") else { return Ok(()) };
+        let (cfg, proj) = (&fx.cfg, &fx.proj);
+        let (lp, _) = try_build_lean_search_path(cfg, false)?;
+        let names: Vec<String> = ["Leaf", "Mid", "Top"].iter().map(|m| format!("Ch.{m}")).collect();
+        let needs_audit: BTreeSet<String> = names[1..].iter().cloned().collect();
+        let store = TurboStore::open(Some(&fx.dir.join("store_snapbind")))?;
+        let plan = |snap: &crate::zygote::ClosureSnapshot| {
+            plan_pool_gate_authority(&store, cfg, snap, &lp, &needs_audit, true, |_, _| false)
+        };
+        let leaf = olean_in(proj, "Ch", "Leaf");
+        let orig_leaf = fs::read(&leaf)?;
+        // Full authority for the closure with the other leaf.
+        fs::write(&leaf, &other_leaf)?;
+        let authorized = materialize_bound_audit_closure(cfg, &names, &lp)?;
+        record_snapshot_modules_in_store(&store, cfg, &authorized, &names, &names[1..], &lp, None)?;
+        let settled = PoolGatePlan { store_hits: 3, ..Default::default() };
+        assert_eq!(plan(&authorized)?, settled);
+        drop(authorized);
+        // The snapshot binds the original bytes; then the live leaf becomes the authorized one.
+        fs::write(&leaf, &orig_leaf)?;
+        let snap = materialize_bound_audit_closure(cfg, &names, &lp)?;
+        fs::write(&leaf, &other_leaf)?;
+        for m in ["Leaf", "Mid", "Top"] {
+            let live = hits_as(&store, cfg, &olean_in(proj, "Ch", m), &format!("Ch.{m}"));
+            assert_eq!(live, (true, m != "Leaf"), "the live `Ch.{m}` holds authority");
+        }
+        let cold = PoolGatePlan { pending: names.clone(), pending_audit: names[1..].to_vec(), ..Default::default() };
+        assert_eq!(plan(&snap)?, cold, "live authority must not settle other snapshot bytes");
+        assert_eq!(row_counts(&store), (3, 2), "planning publishes no row");
+        // Once the snapshot's own bytes passed and were recorded, they settle it.
+        record_snapshot_modules_in_store(&store, cfg, &snap, &names, &names[1..], &lp, None)?;
+        assert_eq!(plan(&snap)?, settled);
+        Ok(())
+    }
+
+    /// C04-01 / review 3.1: the resumed (replay-row-reused) policy-audited module still runs the
+    /// real `--audit-modules --skip-child-replay` worker on the snapshot: a disallowed axiom fails
+    /// the gate and gains no audit row, while a clean module in the same position passes.
+    #[test]
+    fn pool_gate_resumed_replay_row_still_fails_policy_audit() -> Result<()> {
+        use crate::zygote::{
+            materialize_bound_audit_closure, plan_pool_gate_authority, record_snapshot_modules_in_store,
+            replay_and_audit_on_bound_snapshot, snapshot_authority_recorder, PoolGatePlan,
+        };
+        let _env = crate::pack::tests::env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmp_dir("policy_resume");
+        let mods = [
+            ("Base", "theorem pvBase : True := trivial\n"),
+            ("Bad", "import Pv.Base\naxiom pvAx : 1 = 2\ntheorem pvBad : 1 = 2 := pvAx\n"),
+            ("Good", "import Pv.Base\ntheorem pvGood : True := pvBase\n"),
+        ];
+        let Some((_proj, cfg)) = build_lib(&dir, "Pv", &mods) else {
+            eprintln!("skipped: `lake` (Lean v4.36.0 toolchain) unavailable for the policy fixture");
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        };
+        let (lp, _) = try_build_lean_search_path(&cfg, false)?;
+        let names: Vec<String> = mods.iter().map(|(m, _)| format!("Pv.{m}")).collect();
+        let needs_audit: BTreeSet<String> = ["Pv.Bad", "Pv.Good"].iter().map(|m| m.to_string()).collect();
+        let store = TurboStore::open(Some(&dir.join("store")))?;
+        let snap = materialize_bound_audit_closure(&cfg, &names, &lp)?;
+        // Interrupted run: every module replayed and recorded, the audit phase never ran.
+        record_snapshot_modules_in_store(&store, &cfg, &snap, &names, &[], &lp, None)?;
+        let plan = || plan_pool_gate_authority(&store, &cfg, &snap, &lp, &needs_audit, true, |_, _| false);
+        let resumed = PoolGatePlan {
+            store_hits: 1,
+            replay_rows_for_audit: 2,
+            pending_audit: vec!["Pv.Bad".into(), "Pv.Good".into()],
+            ..Default::default()
+        };
+        assert_eq!(plan()?, resumed);
+        let audit = |m: &str| {
+            let mut record = snapshot_authority_recorder(&store, &cfg, &snap, &lp, None)?;
+            replay_and_audit_on_bound_snapshot(&store.root, &cfg, &snap, &[], &[m.to_string()], 32, None, &mut record)
+        };
+        audit("Pv.Good")?;
+        assert_eq!(row_counts(&store), (3, 1));
+        let err = audit("Pv.Bad").expect_err("a disallowed axiom must fail the resumed module's audit");
+        assert_eq!(row_counts(&store), (3, 1), "a failed audit records nothing: {err:#}");
+        let still = PoolGatePlan {
+            store_hits: 2,
+            replay_rows_for_audit: 1,
+            pending_audit: vec!["Pv.Bad".into()],
+            ..Default::default()
+        };
+        assert_eq!(plan()?, still);
+        drop(snap);
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

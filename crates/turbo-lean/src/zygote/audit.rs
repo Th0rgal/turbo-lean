@@ -543,6 +543,25 @@ pub(crate) fn record_snapshot_modules_in_store(
     )
 }
 
+/// The identity under which authority for snapshot module `m` is recorded and looked up: its
+/// `.olean` inside the bound snapshot (`snap_batch` searches the snapshot's own directory, so its
+/// artifact and transitive environment digests are of the snapshot bytes), and whether it binds
+/// the kernel policy, decided by its original live identity (root package or dependency).
+pub(crate) fn snapshot_module_authority_identity(
+    snap: &ClosureSnapshot,
+    snap_batch: &mut crate::module_builder::ReplayLookupBatchCache,
+    live_batch: &crate::module_builder::ReplayLookupBatchCache,
+    m: &str,
+) -> Result<(PathBuf, bool)> {
+    let Some(snap_olean) = snap_batch.resolve_module_olean(m) else {
+        anyhow::bail!("Verified module `{m}` missing `.olean` in bound closure snapshot: fail-closed");
+    };
+    let Some((ref orig_olean, _)) = snap.entries.get(m).and_then(|e| e.as_ref()) else {
+        anyhow::bail!("Verified module `{m}` missing origin entry in bound closure snapshot: fail-closed");
+    };
+    Ok((snap_olean, live_batch.is_root_module_olean(orig_olean)))
+}
+
 /// Records replay / audit authority for modules verified against `snap`, one batch per call.
 /// Built once per snapshot, so its digest memos serve every batch recorded through it.
 pub(crate) fn snapshot_authority_recorder<'a>(
@@ -566,32 +585,12 @@ pub(crate) fn snapshot_authority_recorder<'a>(
         &parent_snap_lp,
         extra_root_lib,
     );
-    fn resolve_binds_policy(
-        snap: &ClosureSnapshot,
-        snap_batch: &mut crate::module_builder::ReplayLookupBatchCache,
-        live_batch: &crate::module_builder::ReplayLookupBatchCache,
-        m: &str,
-    ) -> Result<(PathBuf, bool)> {
-        let Some(snap_olean) = snap_batch.resolve_module_olean(m) else {
-            anyhow::bail!(
-                "Verified module `{}` missing `.olean` in bound closure snapshot: fail-closed",
-                m
-            );
-        };
-        let Some((ref orig_olean, _)) = snap.entries.get(m).and_then(|e| e.as_ref()) else {
-            anyhow::bail!(
-                "Verified module `{}` missing origin entry in bound closure snapshot: fail-closed",
-                m
-            );
-        };
-        Ok((snap_olean, live_batch.is_root_module_olean(orig_olean)))
-    }
     let record = move |replayed: &[String], audited: &[String]| -> Result<()> {
         let mods = replayed.iter().map(|m| (m, false));
         let mut rows = Vec::with_capacity(replayed.len() + audited.len());
         for (m, is_audit) in mods.chain(audited.iter().map(|m| (m, true))) {
             let (snap_olean, binds_policy) =
-                resolve_binds_policy(snap, &mut snap_batch, &live_batch, m)?;
+                snapshot_module_authority_identity(snap, &mut snap_batch, &live_batch, m)?;
             let dig = crate::module_builder::compute_replayed_olean_ilean_digest(&snap_olean)
                 .with_context(|| {
                     format!(

@@ -295,6 +295,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
         return Err(());
     }
     let pre = OleanFileStatSig::from_meta(&pre_meta);
+    run_digest_test_hook("file_digest_after_open");
     let is_olean = canon.extension().is_some_and(|e| e == "olean");
     let parse_deps = need_olean_deps && is_olean;
     let key = (canon.clone(), pre.dev, pre.ino);
@@ -308,7 +309,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
             .filter(|hit| hit.sig == pre && (!parse_deps || hit.deps.is_some()))
             .or_else(|| {
                 // Persistent index (H-C4b): same key and full `fstat` tuple, trust rule re-checked.
-                let hit = persisted_digest_lookup(&key, &pre, parse_deps)?;
+                let hit = persisted_digest_lookup(&key, &pre, parse_deps, &file)?;
                 if let Ok(mut g) = memo.lock() {
                     if g.len() >= 65536 {
                         g.clear();
@@ -355,7 +356,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
             deps: deps.clone(),
             parsed_imports: parsed_imports.clone(),
         };
-        persisted_digest_record(&key, &entry);
+        persisted_digest_record(&key, &entry, &file);
         if let Ok(mut g) = memo.lock() {
             if g.len() >= 65536 {
                 g.clear();

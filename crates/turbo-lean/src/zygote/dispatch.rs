@@ -4923,8 +4923,14 @@ pub(crate) struct PoolGatePlan {
     pub(crate) pending_audit: Vec<String>,
 }
 
-/// Plans the CoW pool gate over `mods` (in closure order) from the memo (`memo_hit(module,
-/// needs_audit)`) and the store's replay/audit authority, looked up along `lean_path`.
+/// Plans the CoW pool gate over the modules of the bound snapshot `snap` (in closure order) from
+/// the memo (`memo_hit(module, needs_audit)`) and the store's replay/audit authority.
+///
+/// Authority is looked up only under the snapshot's own identity (C04-01): each module's artifact
+/// and transitive environment digests are of the snapshot bytes the subsequent replay and
+/// `--audit-modules --skip-child-replay` read, exactly as `snapshot_authority_recorder` records
+/// them; `live_lean_path` only classifies a module as root package or dependency. A live file
+/// changed after the bind can therefore never lend its authority to other snapshot bytes.
 ///
 /// A module needing a policy audit is settled only by an audit row (and only when
 /// `audit_rows_usable`: the store's ambient policy is the gate's). Without one, its replay row
@@ -4936,22 +4942,28 @@ pub(crate) struct PoolGatePlan {
 pub(crate) fn plan_pool_gate_authority(
     store: &TurboStore,
     cfg: &crate::module_builder::ProjectConfig,
-    lean_path: &str,
-    mods: &[(String, PathBuf)],
+    snap: &ClosureSnapshot,
+    live_lean_path: &str,
     needs_audit: &std::collections::BTreeSet<String>,
     audit_rows_usable: bool,
     mut memo_hit: impl FnMut(&str, bool) -> bool,
-) -> PoolGatePlan {
-    let mut lookup = crate::module_builder::ReplayLookupBatchCache::new(store, cfg, lean_path);
+) -> Result<PoolGatePlan> {
+    let (snap_lp, _) = ensure_bound_audit_closure(snap, "cow_pool_authority_plan")?;
+    let parent_snap_lp = snapshot_parent_search_path(snap).unwrap_or(snap_lp);
+    let live = crate::module_builder::ReplayLookupBatchCache::new(store, cfg, live_lean_path);
+    let mut lookup = crate::module_builder::ReplayLookupBatchCache::new(store, cfg, &parent_snap_lp);
     lookup.set_batch_read_only(true);
     let mut plan = PoolGatePlan::default();
-    for (m, path) in mods {
+    for m in snap.entries.iter().filter_map(|(m, e)| e.as_ref().map(|_| m)) {
         let audit = needs_audit.contains(m);
         if memo_hit(m, audit) {
             plan.memo_hits += 1;
-        } else if audit && audit_rows_usable && lookup.is_audited_in_store(store, cfg, lean_path, m, path) {
+            continue;
+        }
+        let (olean, binds) = snapshot_module_authority_identity(snap, &mut lookup, &live, m)?;
+        if audit && audit_rows_usable && lookup.is_audited_in_store_with_binds_policy(store, cfg, m, &olean, binds) {
             plan.store_hits += 1;
-        } else if lookup.is_replayed_in_store(store, cfg, lean_path, m, path) {
+        } else if lookup.is_replayed_in_store_with_binds_policy(store, cfg, m, &olean, binds) {
             if audit {
                 plan.replay_rows_for_audit += 1;
                 plan.pending_audit.push(m.clone());
@@ -4965,7 +4977,7 @@ pub(crate) fn plan_pool_gate_authority(
             }
         }
     }
-    plan
+    Ok(plan)
 }
 
 /// Fail-closed kernel-replay + source-hygiene gate for every non-toolchain `.olean` of a bound
@@ -5104,15 +5116,16 @@ fn audit_cow_pool_closure_oleans(
         return Ok(());
     }
 
-    // Store authority attests the live files: they must still be the snapshot's bytes.
+    // Authority is looked up on the snapshot's own bytes; the live closure must still match it,
+    // as at every other phase.
     ensure_live_closure_matches_snapshot(snap, "cow_pool_authority_lookup")?;
     let cones = snapshot_cone_digests(snap);
     let cone_memo = COW_AUDITED_CONES.get_or_init(Default::default);
     let plan = plan_pool_gate_authority(
         store,
         &cfg,
+        snap,
         effective_lean_path,
-        &mods,
         &needs_audit,
         policy.matches_ambient,
         |m, audit| {
@@ -5122,7 +5135,7 @@ fn audit_cow_pool_closure_oleans(
                     || (!audit && g.contains(&(d.clone(), policy.digest.clone(), false)))
             })
         },
-    );
+    )?;
     let PoolGatePlan { memo_hits, store_hits, replay_rows_for_audit, pending, pending_audit } = plan;
     eprintln!(
         "[turbo-lean] pool gate `{}`: {} module(s), {} policy-audited; reused {} (memo) + {} (store authority) + {} replay row(s) of policy-audited modules; replaying {}, auditing {}",
