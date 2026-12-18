@@ -11537,34 +11537,37 @@ mod tests {
             canonical_config_digest: "canon_test".to_string(),
             is_untrusted: false,
         };
-        use PinnedTrustRefusal::{ExternLibRecipe, ImportsOutsidePackage, UnreadModules};
+        use PinnedTrustRefusal::{ExternLibRecipe, NotOwnTarget, PackageQualified, UnreadModules};
         // `None`: the candidate has no `target_needs` (matched by hash); else what the pinned
         // grant's read of the module's targets says.
         type Read = Option<Result<(), PinnedTrustRefusal>>;
-        let not_own: Read = Some(Err(PinnedTrustRefusal::NotOwnTarget));
-        let qualified: Read = Some(Err(PinnedTrustRefusal::PackageQualified));
+        let not_own: Read = Some(Err(NotOwnTarget));
+        let qualified: Read = Some(Err(PackageQualified));
         let (none, own): (Read, Read) = (None, Some(Ok(())));
         let mut got = Vec::new();
         let mut expected = Vec::new();
-        let rows: [(&str, Read); 16] = [
-            ("Base", none),
-            ("Slash", not_own),
-            ("Plus", not_own),
-            ("Undeclared", not_own),
-            ("Through", not_own),
-            ("Own", own),
-            ("OwnFacet", not_own),
-            ("OwnModuleFacet", not_own),
-            ("OtherModule", not_own),
-            ("QualifiedModuleFacet", qualified),
-            ("Unread", none),
-            ("NeedsUnread", Some(Err(UnreadModules))),
-            ("NeedsExtern", Some(Err(ExternLibRecipe))),
-            ("ViaExtern", Some(Err(ExternLibRecipe))),
-            ("ThroughFacet", not_own),
-            ("ViaThroughFacet", not_own),
+        // Both expected columns are STATED per row: the package's named refusal (which follows
+        // only the names, never the module reads), then the per-candidate read. A future row
+        // writes its own two expectations instead of reworking a copied production split.
+        let rows: [(&str, Option<PinnedTrustRefusal>, Read); 16] = [
+            ("Base", None, none),
+            ("Slash", Some(NotOwnTarget), not_own),
+            ("Plus", Some(NotOwnTarget), not_own),
+            ("Undeclared", Some(NotOwnTarget), not_own),
+            ("Through", Some(NotOwnTarget), not_own),
+            ("Own", None, own),
+            ("OwnFacet", Some(NotOwnTarget), not_own),
+            ("OwnModuleFacet", Some(NotOwnTarget), not_own),
+            ("OtherModule", Some(NotOwnTarget), not_own),
+            ("QualifiedModuleFacet", Some(PackageQualified), qualified),
+            ("Unread", None, none),
+            ("NeedsUnread", None, Some(Err(UnreadModules))),
+            ("NeedsExtern", Some(ExternLibRecipe), Some(Err(ExternLibRecipe))),
+            ("ViaExtern", Some(ExternLibRecipe), Some(Err(ExternLibRecipe))),
+            ("ThroughFacet", Some(NotOwnTarget), not_own),
+            ("ViaThroughFacet", Some(NotOwnTarget), not_own),
         ];
-        for (module, trust) in rows {
+        for (module, named, trust) in rows {
             let candidates = resolve_trace_target_candidates(
                 &cfg,
                 &root,
@@ -11587,15 +11590,6 @@ mod tests {
                     (c.target_name, read)
                 })
                 .collect();
-            // The package's refusals follow only the names; what a needed target's modules
-            // import is read for the candidate.
-            let named = match trust {
-                Some(Err(UnreadModules))
-                | Some(Err(ImportsOutsidePackage))
-                | None
-                | Some(Ok(())) => None,
-                Some(Err(reason)) => Some(reason),
-            };
             got.push((module, refusals.get(module).copied(), flags));
             expected.push((module, named, vec![(module.to_string(), trust)]));
         }
@@ -11845,6 +11839,33 @@ mod tests {
             "after {} cached refusals the cap branch must have run and kept entries: {len}",
             OWN_TARGETS_MEMO_CAP + 8
         );
+        // The key keeps `pkg.pkg_root`: a fresh root whose `Sib.lean` reads cleanly answers
+        // `Ok` right after the misses above cached their refusals. A key without the package
+        // root would make every `missing_{i}` call share one entry, serve its cached `Err`
+        // here, and keep `len` at 1 through the cap assertion.
+        let readable = root.join("readable_sib");
+        fs::create_dir_all(&readable).unwrap();
+        fs::write(readable.join("Sib.lean"), "prelude\n").unwrap();
+        let mut fresh = pkg.clone();
+        fresh.pkg_root = readable;
+        assert_eq!(
+            own_targets_refusal_memo(&plain_cfg, &fresh, &refusals, &["Sib"]),
+            Ok(()),
+            "a readable root must not be served another root's cached refusal"
+        );
+        // The cap branch EVICTS (the map is cleared at the cap, so `missing_0`'s entry is gone
+        // after {CAP}+8 distinct inserts): made readable, the first root recomputes `Ok`
+        // instead of being served its stale refusal.
+        let first_root = root.join("missing_0");
+        fs::create_dir_all(&first_root).unwrap();
+        fs::write(first_root.join("Sib.lean"), "prelude\n").unwrap();
+        let mut first = pkg.clone();
+        first.pkg_root = first_root;
+        assert_eq!(
+            own_targets_refusal_memo(&plain_cfg, &first, &refusals, &["Sib"]),
+            Ok(()),
+            "an entry the cap evicted recomputes instead of serving the stale refusal"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -11944,12 +11965,9 @@ mod tests {
             )
             .unwrap();
         }
-        // A config field this test sets through the stored form, so it reads the same at a tip
-        // that predates the field (where it is ignored).
-        let with_unread = |lib: LeanLibConfig, why: &str| -> LeanLibConfig {
-            let mut v = serde_json::to_value(&lib).unwrap();
-            v["unread_field"] = serde_json::json!(why);
-            serde_json::from_value(v).unwrap()
+        let with_unread = |mut lib: LeanLibConfig, why: &str| -> LeanLibConfig {
+            lib.unread_field = Some(why.to_string());
+            lib
         };
         let lib = |name: &str, glob: &str, target_needs: &[&str]| {
             let mut l = make_test_lean_lib(name, vec![GlobSpec::One(glob.to_string())], vec![]);
@@ -12035,6 +12053,9 @@ mod tests {
         cust_tool.name = "CustTool".to_string();
         cust_tool.root = "CustTool".to_string();
         cust_tool.target_needs = vec!["widgetJsAll".to_string()];
+        // The clone carries `CandTool`'s `unsupported` record; this row's refusal must come
+        // from its own `target_needs`, not a fixture leftover.
+        cust_tool.unsupported = None;
         base_pkg.exes.push(e9);
         base_pkg.exes.push(e10);
         base_pkg.exes.push(cust_tool);
@@ -12161,6 +12182,7 @@ mod tests {
             "HasTargetNeeds",
             "spec_in_clean_git_pinned_manifest_package",
             "target_needs_trust",
+            "matchable_by_hash",
         ];
         let mut item = String::from("<file>");
         let mut out = Vec::new();
@@ -12196,14 +12218,17 @@ mod tests {
     /// compiler holds that for every other file), and the `HasTargetNeeds` marker is named only
     /// where it is made (the enum, `needs_marker`, the candidates' builder) and by the grant. The
     /// candidate's marker field is private, so another file reads it only through
-    /// `matchable_by_hash`, and in this file it is read only there and by the grant. A new site
-    /// that names any of them fails this test; the planted controls prove it fires. The files
-    /// read are the fixed list below, so a new submodule is not read until it is added to it.
+    /// `matchable_by_hash` - whose callers are therefore census tokens too, pinned per file
+    /// below: a wrapper that grants on `!matchable_by_hash()` is a second grant site, and the
+    /// token names it wherever it appears. A new site that names any of them fails this test;
+    /// the planted controls prove it fires. The files read are the fixed list below, so a new
+    /// submodule is not read until it is added to it.
     #[test]
     fn pinned_trust_is_granted_in_one_place() {
         let freshness = include_str!("freshness.rs");
         let want = [
             "TraceTargetCandidate: target_needs_trust",
+            "TraceTargetCandidate: matchable_by_hash",
             "TraceTargetCandidate: target_needs_trust",
             "TargetNeedsTrust: HasTargetNeeds",
             "resolve_trace_target_candidates: target_needs_trust",
@@ -12216,40 +12241,59 @@ mod tests {
             "pinned_trust_grant: HasTargetNeeds",
             "pinned_trust_grant: target_needs_trust",
             "pinned_trust_grant: spec_in_clean_git_pinned_manifest_package",
+            "lake_closure_export_info_inner: matchable_by_hash",
+            "lake_closure_export_info_inner: matchable_by_hash",
+            "find_dirty_modules_in_otherwise_fresh_dag_with_diag: matchable_by_hash",
+            "find_dirty_modules_in_otherwise_fresh_dag_with_diag: matchable_by_hash",
+            "probe_warm_on_disk_module_candidate: matchable_by_hash",
+            "probe_warm_on_disk_module_candidate: matchable_by_hash",
         ];
         assert_eq!(pin_trust_census(freshness), want);
         // Every other file of the module builder and its readers, `host_effects.rs` and
-        // `dep_cone.rs` included.
-        for (file, src) in [
-            ("module_builder.rs", include_str!("../module_builder.rs")),
-            ("dag.rs", include_str!("dag.rs")),
-            ("dep_cone.rs", include_str!("dep_cone.rs")),
-            ("host_effects.rs", include_str!("host_effects.rs")),
-            ("publish.rs", include_str!("publish.rs")),
-            ("pr_verify.rs", include_str!("../pr_verify.rs")),
+        // `dep_cone.rs` included, each with its PINNED caller list (empty for most): a new
+        // reader of the marker, by any name, moves its file's list.
+        for (file, src, want) in [
+            ("module_builder.rs", include_str!("../module_builder.rs"), &[][..]),
+            ("dag.rs", include_str!("dag.rs"), &[][..]),
+            ("dep_cone.rs", include_str!("dep_cone.rs"), &[][..]),
+            ("host_effects.rs", include_str!("host_effects.rs"), &[][..]),
+            (
+                "publish.rs",
+                include_str!("publish.rs"),
+                &[
+                    "seed_verified_fresh_modules_into_disposable_snapshot_with_diag: matchable_by_hash",
+                    "seed_verified_fresh_modules_into_disposable_snapshot_with_diag: matchable_by_hash",
+                ][..],
+            ),
+            ("pr_verify.rs", include_str!("../pr_verify.rs"), &[][..]),
             (
                 "lake_build/build.rs",
                 include_str!("../lake_build/build.rs"),
+                &[][..],
             ),
             (
                 "lake_build/cache.rs",
                 include_str!("../lake_build/cache.rs"),
+                &[][..],
             ),
-            ("lake_build/env.rs", include_str!("../lake_build/env.rs")),
+            ("lake_build/env.rs", include_str!("../lake_build/env.rs"), &[][..]),
             (
                 "lake_build/freshness.rs",
                 include_str!("../lake_build/freshness.rs"),
+                &[][..],
             ),
             (
                 "lake_build/impact.rs",
                 include_str!("../lake_build/impact.rs"),
+                &[][..],
             ),
             (
                 "lake_build/policy.rs",
                 include_str!("../lake_build/policy.rs"),
+                &[][..],
             ),
         ] {
-            assert_eq!(pin_trust_census(src), Vec::<String>::new(), "{file}");
+            assert_eq!(pin_trust_census(src), want, "{file}");
         }
         // Must-fail controls: a new reader of the marker, a reader that compares the field with
         // `NoTargetNeeds` only, and a second pin decision in the closure export, each change the
@@ -12274,8 +12318,13 @@ mod tests {
             "{prod}\nfn planted_shape(c: &TraceTargetCandidate) -> bool {{\n    \
              c.target_needs_trust != TargetNeedsTrust::NoTargetNeeds\n}}\n{marker}{rest}"
         );
+        // The wrapper route: `!matchable_by_hash()` reads the same marker without naming it.
+        let planted_wrapper = format!(
+            "{prod}\nfn planted_wrapper(c: &TraceTargetCandidate) -> bool {{\n    \
+             !c.matchable_by_hash()\n}}\n{marker}{rest}"
+        );
         assert_ne!(planted_decision, freshness, "the closure export head");
-        for planted in [planted_reader, planted_shape, planted_decision] {
+        for planted in [planted_reader, planted_shape, planted_wrapper, planted_decision] {
             assert_ne!(pin_trust_census(&planted), want);
         }
     }
