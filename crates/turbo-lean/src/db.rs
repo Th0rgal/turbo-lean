@@ -1029,12 +1029,17 @@ fn sqlite_busy_retry<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
 }
 
 fn write_tx(conn: &Connection) -> Result<rusqlite::Transaction<'_>> {
-    sqlite_busy_retry(|| {
+    let start = crate::module_builder::BUILD_CLOCK.get().map(|_| std::time::Instant::now());
+    let result = sqlite_busy_retry(|| {
         Ok(rusqlite::Transaction::new_unchecked(
             conn,
             rusqlite::TransactionBehavior::Immediate,
         )?)
-    })
+    });
+    if let Some(start) = start {
+        crate::module_builder::timeline!("sqlite_tx_wait_us", (start.elapsed().as_micros(), format!("{:?}", std::thread::current().id()), result.is_ok()));
+    }
+    result
 }
 
 fn begin_bulk_write<'a>(
@@ -2270,6 +2275,7 @@ impl TurboStore {
         loop {
             match try_flock_fd(&dir, true) {
                 Ok(()) => {
+                    crate::module_builder::timeline!("ingest_guard_wait_us", (start.elapsed().as_micros(), format!("{:?}", std::thread::current().id())));
                     self.rollback_cas_journal(false);
                     return Ok(dir);
                 }
@@ -2413,6 +2419,10 @@ impl TurboStore {
     }
 
     fn reusable_cas_inode(&self, dest: &Path, hash: &str, expected_len: u64, allow_committed_row: bool) -> Result<Option<i64>> {
+        self.reusable_cas_inode_inner(dest, hash, expected_len, allow_committed_row, None)
+    }
+
+    fn reusable_cas_inode_inner(&self, dest: &Path, hash: &str, expected_len: u64, allow_committed_row: bool, dirs: Option<&mut std::collections::BTreeSet<PathBuf>>) -> Result<Option<i64>> {
         let (mut file, meta) = match open_store_regular_nofollow(&self.root, dest) {
             Ok(pair) => pair,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2427,8 +2437,13 @@ impl TurboStore {
         durability_barrier(&file)?;
         if let Some(parent) = dest.parent() {
             let ancestors = ensure_dir_tracking(parent, &self.root)?;
-            sync_store_dir(&self.root, parent)?;
-            for dir in ancestors { sync_store_dir(&self.root, &dir)?; }
+            if let Some(dirs) = dirs {
+                dirs.insert(parent.to_owned());
+                dirs.extend(ancestors);
+            } else {
+                sync_store_dir(&self.root, parent)?;
+                for dir in ancestors { sync_store_dir(&self.root, &dir)?; }
+            }
         }
         Ok(Some(ino))
     }
@@ -2539,9 +2554,86 @@ impl TurboStore {
         pin_level: i64,
         ingest: Option<(&File, &mut SingleflightLease)>,
     ) -> Result<Vec<BlobEntry>> {
+        self.stage_batch_inner(items, trust_domain, pin_level, ingest, &[], &[])
+    }
+
+    #[cfg(test)]
+    fn publish_module_group(
+        &mut self, jobs: Vec<(String, i64, Vec<(String, Vec<u8>, String, String, u64)>)>,
+        toolchain: &str, domain: &str, pin: i64,
+    ) -> Result<()> {
+        self.publish_verified_group(jobs, Default::default(), &[], toolchain, domain, pin)
+    }
+
+    /// Sort both kinds of lease before taking publication, ingest and DB locks.
+    /// Snapshot-only hits still commit their independently verified authority.
+    /// For changed outputs the writer omits both authority and observations.
+    /// Already queued groups drain even after a scheduler failure; a single
+    /// job exceeding the file limit fails closed rather than splitting a module.
+    pub(crate) fn publish_verified_group(
+        &mut self, jobs: Vec<(String, i64, Vec<(String, Vec<u8>, String, String, u64)>)>,
+        observations: std::collections::BTreeMap<String, Vec<u8>>,
+        rows: &[crate::zygote::VerifiedAuthorityRow], toolchain: &str, domain: &str, pin: i64,
+    ) -> Result<()> {
+        anyhow::ensure!(jobs.len() <= 32 && observations.len() <= 32, "oversized CAS group");
+        anyhow::ensure!(domain == "trusted" || (observations.is_empty() && rows.is_empty()), "Untrusted authority group");
+        let mut jobs: Vec<_> = jobs.into_iter().map(|(key, ms, blobs)| (key, ms, blobs, "module_unit")).collect();
+        for (key, bytes) in observations {
+            crate::kernel::parse_compiled_csimp_observation_json(&bytes)?;
+            let size = bytes.len() as u64;
+            jobs.push((key, 0, vec![(String::new(), bytes, "csimp_posture".into(), "thm:csimp_posture".into(), size)], "csimp_obs"));
+        }
+        jobs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        anyhow::ensure!(jobs.windows(2).all(|p| p[0].0 != p[1].0), "duplicate CAS action");
+        let mut actions = Vec::new();
+        let mut items = Vec::new();
+        for (key, duration, blobs, kind) in jobs {
+            anyhow::ensure!(!blobs.is_empty(), "empty module action");
+            if kind == "module_unit" { crate::module_builder::timeline!("cas_start", key); }
+            if let SingleflightOutcome::Leader(lease) = self.acquire_singleflight(&key, toolchain, kind, domain)? {
+                let start = items.len();
+                items.extend(blobs);
+                actions.push((lease, duration, start..items.len()));
+            }
+        }
+        if actions.is_empty() && rows.is_empty() { return Ok(()); }
+        anyhow::ensure!(items.len() <= 128, "CAS group exceeds file limit");
+        ensure_checked_integrity_pragmas(&self.conn)?;
+        if actions.is_empty() {
+            return self.install_verified_group_rows(rows, None);
+        }
+        let _guard = acquire_cas_publication_guard(&self.root)?;
+        crate::module_builder::timeline!("ingest_wait", actions.len());
+        let _ingest = (domain == "trusted").then(|| self.native_ingest_guard()).transpose()?;
+        crate::module_builder::timeline!("ingest_ready", actions.len());
+        let result = self.stage_batch_inner(&items, domain, pin, None, &actions, rows);
+        if !rows.is_empty() { self.reset_authority_snapshot(); }
+        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
+        if result.is_err() {
+            for (lease, _, _) in &actions { self.remove_singleflight_done(&lease.action_key); }
+        }
+        let entries = result?;
+        for (lease, _, range) in &actions {
+            if lease.kind == "module_unit" { crate::module_builder::timeline!("cas_committed", lease.action_key); }
+            if domain == "trusted" {
+                self.write_singleflight_done(&lease.action_key, &entries[range.clone()])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_batch_inner(
+        &mut self, items: &[(String, Vec<u8>, String, String, u64)], trust_domain: &str,
+        pin_level: i64, ingest: Option<(&File, &mut SingleflightLease)>,
+        actions: &[(SingleflightLease, i64, std::ops::Range<usize>)],
+        rows: &[crate::zygote::VerifiedAuthorityRow],
+    ) -> Result<Vec<BlobEntry>> {
         if items.is_empty() { return Ok(Vec::new()); }
         let _pub_guard = acquire_cas_publication_guard(&self.root)?;
-        let (now, guarded) = (now_unix(), ingest.is_some() && trust_domain == "trusted");
+        let grouped = !actions.is_empty();
+        let (now, guarded) = (now_unix(), (grouped || ingest.is_some()) && trust_domain == "trusted");
+        let mut dirs = grouped.then(std::collections::BTreeSet::new);
+        let mut files = Vec::new();
         let mut entries = Vec::with_capacity(items.len());
         let mut plan: Vec<(String, &[u8], String, Option<PrivateStagedCasBlob>)> = Vec::new();
         let (mut planned_seen, mut borrowed, mut kinds) = (
@@ -2565,12 +2657,22 @@ impl TurboStore {
                 }
             }
             if !planned_seen.contains(&hash) && !borrowed.contains(&hash) {
-                if guarded && self.reference_native_blob(&hash, kind, rel_path, bytes, None)? {
+                if guarded && self.reference_native_blob(&hash, kind, rel_path, bytes, dirs.as_mut())? {
                     borrowed.insert(hash.clone());
                 } else {
                     validate_cas_digest_gate(&hash)?;
                     let dest = self.blob_path(&hash);
-                    let st = self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)?;
+                    crate::module_builder::timeline!("blob_write_start", bytes.len());
+                    let st = if grouped {
+                        if self.reusable_cas_inode_inner(&dest, &hash, bytes.len() as u64, !guarded, dirs.as_mut())?.is_some() {
+                            None
+                        } else {
+                            let (stage, file) = PrivateStagedCasBlob::write_sealed(&self.root, &dest, &hash, bytes, false)?;
+                            files.push(file);
+                            Some(stage)
+                        }
+                    } else { self.prestage_cas_if_needed(&dest, &hash, bytes, !guarded)? };
+                    crate::module_builder::timeline!("blob_write_end", bytes.len());
                     plan.push((hash.clone(), bytes.as_slice(), kind.clone(), st));
                     planned_seen.insert(hash.clone());
                 }
@@ -2579,20 +2681,48 @@ impl TurboStore {
             entries.push(BlobEntry { blob_hash: hash, kind: kind.clone(), size_bytes: actual_size, rel_path: normalize_curdir_rel_path(rel_path) });
         }
 
+        if grouped {
+            crate::module_builder::timeline!("group_sync_files", files.len());
+            sync_stages(files)?;
+            for (_, _, range) in actions {
+                entries[range.clone()].sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            }
+        }
+        let waiters: Vec<_> = actions.iter().map(|(lease, _, _)| self.seal_singleflight_waiters(&lease.action_key)).collect();
+        crate::module_builder::timeline!("stage_tx_wait", entries.len());
         let tx = write_tx(&self.conn)?;
+        crate::module_builder::timeline!("stage_tx_begin", entries.len());
         let stripe_locks = {
             let r = self.lock_cas_stripes_for_hashes(entries.iter().map(|e| e.blob_hash.as_str()));
             if guarded { r.context("Unit CAS shard busy")? } else { r? }
         };
         let mut stage = UnitStage { pin: pin_level, ..Default::default() };
+        crate::module_builder::timeline!("stage_stripes", entries.len());
         let mut seen_blobs: std::collections::HashMap<String, (i64, i64, String)> =
             std::collections::HashMap::with_capacity(plan.len());
         let mut rb_entries = Vec::new();
-        let body = (|| -> Result<()> {
+        let publish = || -> Result<()> {
             for (hash, bytes, kind, staged_opt) in plan {
                 let dest = self.blob_path(&hash);
-                let ino = self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, &mut rb_entries)?;
+                let ino = if grouped {
+                    if let Some(ino) = self.reusable_cas_inode_inner(&dest, &hash, bytes.len() as u64, !guarded, dirs.as_mut())? {
+                        ino
+                    } else {
+                        // A peer may have disappeared after the optimistic reuse probe.
+                        let stage = match staged_opt {
+                            Some(st) => st,
+                            None => PrivateStagedCasBlob::create(&self.root, &dest, &hash, bytes, false)?,
+                        };
+                        stage.install_inner(&dest, &hash, false, &mut rb_entries, dirs.as_mut())?
+                    }
+                } else { self.resolve_or_install_cas_blob(&dest, &hash, bytes, staged_opt, !guarded, &mut rb_entries)? };
                 seen_blobs.insert(hash, (ino, bytes.len() as i64, kind));
+            }
+            if let Some(dirs) = dirs {
+                crate::module_builder::timeline!("group_sync_dirs", dirs.len());
+                // Every descendant sorts after its ancestor. Synchronize all
+                // prefix directories before blobs, then the root, under stripes.
+                for dir in dirs.iter().rev() { sync_store_dir(&self.root, dir)?; }
             }
             if guarded {
                 for out in &entries {
@@ -2605,6 +2735,7 @@ impl TurboStore {
                     stage.inodes.insert(hash.clone(), meta.ino());
                 }
             }
+            crate::module_builder::timeline!("stage_installed", entries.len());
             for hash in &borrowed {
                 let count = tx.execute(
                     "UPDATE blobs SET pin_level=MAX(pin_level,?1), last_accessed=?2
@@ -2617,20 +2748,41 @@ impl TurboStore {
             for (hash, (inode, size, kind)) in &seen_blobs {
                 ins_blob.execute(params![hash, kind, size, inode, now, pin_level, trust_domain])?;
             }
+            drop(ins_blob);
+            stage.borrowed = borrowed;
+            self.install_verified_group_rows(rows, Some(&tx))?;
+            for ((lease, duration, range), count) in actions.iter().zip(waiters) {
+                let outputs = &entries[range.clone()];
+                let manifest = self.validate_manifest(lease, outputs)?;
+                if guarded {
+                    for out in outputs { self.check_unit_output(out, &stage)?; }
+                }
+                let updated = Self::insert_action(&tx, lease, outputs, *duration, 0, 0, trust_domain, &manifest, count)?;
+                anyhow::ensure!(!guarded || updated == 1, "Trusted action not published");
+            }
+            #[cfg(test)]
+            if grouped && guarded {
+                BEFORE_UNIT_COMMIT.with(|h| { if let Some(run) = h.take() { run(); } });
+            }
             Ok(())
-        })();
+        };
+        // Keep the rollback journal and stripe guards alive across writer unwinding.
+        let body = if grouped {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(publish))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("CAS group transaction panicked")))
+        } else { publish() };
         let commit_res = self.finish_cas_tx(tx, body, rb_entries, true);
+        crate::module_builder::timeline!("stage_tx_end", entries.len());
         drop(stripe_locks);
         commit_res?;
         if let Some((_, lease)) = ingest {
-            stage.borrowed = borrowed;
             lease.unit_stage = Some(stage);
         }
         #[cfg(test)]
         if guarded {
             AFTER_UNIT_STAGE.with(|hook| { if let Some(run) = hook.take() { run(); } });
         }
-        entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        if !grouped { entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path)); }
         Ok(entries)
     }
 
@@ -3191,6 +3343,34 @@ impl TurboStore {
         } else {
             None
         };
+        let manifest_hash = self.validate_manifest(lease, outputs)?;
+        let waiters = self.seal_singleflight_waiters(&lease.action_key);
+        let _pragma_guard = (!checked).then(|| lower_bulk_integrity_pragmas(&self.conn));
+        let tx = write_tx(&self.conn)?;
+        let shards = if let Some(stage) = stage {
+            let locks = self.lock_unit_shards(outputs)?;
+            for out in outputs { self.check_unit_output(out, stage)?; }
+            locks
+        } else { Vec::new() };
+        let act_updated = Self::insert_action(&tx, lease, outputs, duration_ms, peak_pss_bytes, heartbeats, trust_domain, &manifest_hash, waiters)?;
+        #[cfg(test)]
+        if checked {
+            BEFORE_UNIT_COMMIT.with(|hook| {
+                if let Some(run) = hook.take() { run(); }
+            });
+        }
+        let commit_res = tx.commit();
+        drop(shards);
+        drop(_pragma_guard);
+        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
+        commit_res?;
+        if trust_domain == "trusted" && act_updated > 0 {
+            self.write_singleflight_done(&lease.action_key, outputs)?;
+        }
+        Ok(manifest_hash)
+    }
+
+    fn validate_manifest(&self, lease: &SingleflightLease, outputs: &[BlobEntry]) -> Result<String> {
         for o in outputs {
             if !matches!(
                 probe_blob_digest(&self.blob_path(&o.blob_hash), &o.blob_hash, o.size_bytes),
@@ -3211,21 +3391,14 @@ impl TurboStore {
             manifest_hasher.update(o.blob_hash.as_bytes());
             manifest_hasher.update(b"\n");
         }
-        let manifest_hash = manifest_hasher.finalize().to_hex().to_string();
-        let waiters = self.seal_singleflight_waiters(&lease.action_key);
+        Ok(manifest_hasher.finalize().to_hex().to_string())
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn insert_action(tx: &rusqlite::Transaction<'_>, lease: &SingleflightLease,
+        outputs: &[BlobEntry], duration_ms: i64, peak_pss_bytes: i64, heartbeats: i64,
+        trust_domain: &str, manifest_hash: &str, waiters: i64) -> Result<usize> {
         let now = now_unix();
-        let _pragma_guard = (!checked).then(|| lower_bulk_integrity_pragmas(&self.conn));
-        let tx = write_tx(&self.conn)?;
-        let shards = if let Some(stage) = stage {
-            let locks = self.lock_unit_shards(outputs)?;
-            for out in outputs {
-                self.check_unit_output(out, stage)?;
-            }
-            locks
-        } else {
-            Vec::new()
-        };
         tx.execute(
             "UPDATE meta_counters SET val = val + 1 WHERE name = 'fencing_seq'",
             [],
@@ -3289,23 +3462,7 @@ impl TurboStore {
             )?;
         }
 
-        #[cfg(test)]
-        if checked {
-            BEFORE_UNIT_COMMIT.with(|hook| {
-                if let Some(run) = hook.take() {
-                    run();
-                }
-            });
-        }
-        let commit_res = tx.commit();
-        drop(shards);
-        drop(_pragma_guard);
-        let _ = unlink_in_store_subdir(&self.root, "locks", "cached_portable_manifest.json", false);
-        commit_res?;
-        if trust_domain == "trusted" && act_updated > 0 {
-            self.write_singleflight_done(&lease.action_key, outputs)?;
-        }
-        Ok(manifest_hash)
+        Ok(act_updated)
     }
 
     /// Stage an immutable CAS blob and fence-publish its single-output action in one atomic SQLite transaction.
@@ -3450,6 +3607,21 @@ impl TurboStore {
         rows: &[AuthorityRow<'_>],
         disallowed_roots: &[PathBuf],
     ) -> Result<Option<(usize, usize)>> {
+        self.install_authority_rows_inner(rows, disallowed_roots, None)
+    }
+
+    fn install_verified_group_rows(&self, rows: &[crate::zygote::VerifiedAuthorityRow], outer: Option<&rusqlite::Transaction<'_>>) -> Result<()> {
+        let Some(first) = rows.first() else { return Ok(()); };
+        anyhow::ensure!(rows.iter().all(|row| row.roots == first.roots), "Mixed authority roots");
+        let borrowed: Vec<_> = rows.iter().map(|row| row.as_row()).collect();
+        self.install_authority_rows_inner(&borrowed, &first.roots, outer)?;
+        Ok(())
+    }
+
+    fn install_authority_rows_inner(
+        &self, rows: &[AuthorityRow<'_>], disallowed_roots: &[PathBuf],
+        outer: Option<&rusqlite::Transaction<'_>>,
+    ) -> Result<Option<(usize, usize)>> {
         anyhow::ensure!(
             rows.iter().all(AuthorityRow::is_well_formed),
             "Refusing to record an empty or unnamed kernel-replay/audit authority row (fail-closed)"
@@ -3471,7 +3643,8 @@ impl TurboStore {
         };
         let macs: Vec<String> = rows.iter().map(|r| compute_kernel_authority_mac(&key, r)).collect();
         let now = now_unix();
-        let tx = write_tx(&self.conn)?;
+        let owned = outer.is_none().then(|| write_tx(&self.conn)).transpose()?;
+        let tx = outer.or(owned.as_ref()).context("Missing authority transaction")?;
         let (mut replay, mut audit) = (0usize, 0usize);
         {
             let mut ins_replay = tx.prepare_cached(
@@ -3510,7 +3683,10 @@ impl TurboStore {
                 }
             }
         }
-        tx.commit()?;
+        // The group owner resets the memo after commit or rollback. Never
+        // expose a provisional authority MAC through the connection cache.
+        let Some(owned) = owned else { return Ok(Some((replay, audit))); };
+        owned.commit()?;
         for (r, mac) in rows.iter().zip(macs) {
             self.note_authority_row(r, mac);
         }
@@ -3653,6 +3829,7 @@ impl TurboStore {
 
     /// Records one audit authority row through `install_authority_rows` (`Ok(false)`: declined).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(crate) fn record_kernel_audited_olean(
         &self,
         artifact_digest: &str,
@@ -6092,6 +6269,68 @@ fn backup_displaced_cas_blob(store_root: &Path, dest: &Path, hash: &str) -> std:
 }
 
 struct PrivateStagedCasBlob { store_root: PathBuf, staging_path: PathBuf, key: (u64, u64), created_dirs: Vec<PathBuf>, published: bool }
+
+// Only a pending stage owns a writable descriptor. No pending stage can be
+// installed until the whole file-barrier wave succeeds and releases its FDs.
+// Reuse lanes for the lifetime of the writer. Each wave transfers ownership,
+// closes all FDs before acknowledging and joins every result, even on failure.
+struct SyncLane {
+    send: std::sync::mpsc::Sender<Vec<File>>,
+    done: std::sync::mpsc::Receiver<Result<()>>,
+    worker: std::thread::JoinHandle<()>,
+}
+#[derive(Default)]
+struct SyncPool(Vec<SyncLane>);
+impl Drop for SyncPool {
+    fn drop(&mut self) {
+        for lane in self.0.drain(..) {
+            drop(lane.send);
+            let _ = lane.worker.join();
+        }
+    }
+}
+impl SyncPool {
+    fn sync(&mut self, files: Vec<File>) -> Result<()> {
+        let count = files.len().min(4);
+        while self.0.len() < count {
+            let (send, input) = std::sync::mpsc::channel::<Vec<File>>();
+            let (output, done) = std::sync::mpsc::channel();
+            let worker = std::thread::Builder::new().spawn(move || {
+                for batch in input {
+                    let result = std::panic::catch_unwind(|| batch.iter().try_for_each(durability_barrier))
+                        .map_err(|_| anyhow::anyhow!("CAS sync worker panicked"))
+                        .and_then(|r| r.map_err(Into::into));
+                    drop(batch);
+                    if output.send(result).is_err() { break; }
+                }
+            })?;
+            self.0.push(SyncLane { send, done, worker });
+            crate::module_builder::timeline!("sync_lane_started", self.0.len());
+        }
+        let mut batches = vec![];
+        batches.resize_with(count, Vec::new);
+        for (i, file) in files.into_iter().enumerate() { batches[i % count].push(file); }
+        let mut pending = Vec::new();
+        let mut result = Ok(());
+        for (lane, batch) in self.0.iter().zip(batches) {
+            if lane.send.send(batch).is_ok() { pending.push(lane); }
+            else { result = Err(anyhow::anyhow!("CAS sync lane unavailable")); }
+        }
+        for lane in pending {
+            let reply = lane.done.recv().unwrap_or_else(|_| Err(anyhow::anyhow!("CAS sync lane exited")));
+            result = result.and(reply);
+        }
+        result
+    }
+}
+fn sync_stages(files: Vec<File>) -> Result<()> {
+    if files.len() < 2 || DURABILITY_HOOK.with(|h| h.borrow().is_some()) {
+        for f in &files { durability_barrier(f)?; }
+        return Ok(());
+    }
+    thread_local! { static LANES: std::cell::RefCell<SyncPool> = Default::default(); }
+    LANES.with(|pool| pool.borrow_mut().sync(files))
+}
 impl Drop for PrivateStagedCasBlob {
     fn drop(&mut self) {
         let _ = unlink_store_nofollow(&self.store_root, &self.staging_path);
@@ -6101,6 +6340,12 @@ impl Drop for PrivateStagedCasBlob {
 
 impl PrivateStagedCasBlob {
     fn create(store_root: &Path, dest: &Path, hash: &str, bytes: &[u8], allow_tlz1: bool) -> Result<Self> {
+        let (stage, file) = Self::write_sealed(store_root, dest, hash, bytes, allow_tlz1)?;
+        durability_barrier(&file)?;
+        Ok(stage)
+    }
+
+    fn write_sealed(store_root: &Path, dest: &Path, hash: &str, bytes: &[u8], allow_tlz1: bool) -> Result<(Self, File)> {
         if allow_tlz1 { verify_blob_payload_matches_hash(hash, bytes)?; }
         else if blake3::hash(bytes).to_hex().as_str() != hash {
             anyhow::bail!("Refusing to publish CAS blob {hash}: raw payload digest does not match supplied hash");
@@ -6113,11 +6358,14 @@ impl PrivateStagedCasBlob {
         let mut out = Self { store_root: store_root.to_path_buf(), staging_path, key: (0, 0), created_dirs, published: false };
         f.write_all(bytes)?;
         out.key = seal_exclusively_created_cas_inode_mode(Some(store_root), &f, &out.staging_path, 0o444, hash, false)?;
-        durability_barrier(&f)?;
-        Ok(out)
+        Ok((out, f))
     }
 
-    fn install_onto(mut self, dest: &Path, hash: &str, force_replace: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+    fn install_onto(self, dest: &Path, hash: &str, force_replace: bool, rb_out: &mut Vec<CasRollbackEntry>) -> Result<i64> {
+        self.install_inner(dest, hash, force_replace, rb_out, None)
+    }
+
+    fn install_inner(mut self, dest: &Path, hash: &str, force_replace: bool, rb_out: &mut Vec<CasRollbackEntry>, dirs: Option<&mut std::collections::BTreeSet<PathBuf>>) -> Result<i64> {
         let mut finish_link = |s: &mut Self| {
             update_sealed_cas_anchor(s.key, Some(&s.staging_path), dest);
             let _ = unlink_store_nofollow(&s.store_root, &s.staging_path);
@@ -6151,7 +6399,12 @@ impl PrivateStagedCasBlob {
         }
         let (_, dm) = open_store_regular_nofollow(&self.store_root, dest)?;
         anyhow::ensure!((dm.dev(), dm.ino()) == self.key, "Lost CAS publication ownership");
-        sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs)?;
+        if let Some(dirs) = dirs {
+            dirs.insert(dest.parent().context("missing CAS shard")?.to_owned());
+            dirs.extend(self.created_dirs.drain(..));
+        } else {
+            sync_published_anchored(Some(&self.store_root), dest, &self.created_dirs)?;
+        }
         Ok(self.key.1 as i64)
     }
 }
@@ -10086,6 +10339,89 @@ mod tests {
             .execute_batch("DROP TRIGGER temp.abort_inflight_test;")?;
 
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_sync_failure_drains_all_lanes_before_reuse() -> Result<()> {
+        let (dir, store) = tmp_store("sync_lanes")?;
+        let wave = || (0..6).map(|i| File::create(dir.join(format!("stage{i}")))).collect::<std::io::Result<Vec<_>>>();
+        let mut files = wave()?;
+        // A socket cannot be fsynced. The other replies must not leak into
+        // the next wave, including when a later lane fails too.
+        for i in [0, 5] {
+            let (reader, _) = std::os::unix::net::UnixStream::pair()?;
+            files[i] = File::from(std::os::fd::OwnedFd::from(reader));
+        }
+        let mut pool = SyncPool::default();
+        assert!(pool.sync(files).is_err());
+        let ids = |pool: &SyncPool| pool.0.iter().map(|lane| lane.worker.thread().id()).collect::<Vec<_>>();
+        let workers = ids(&pool);
+        assert_eq!(workers.len(), 4);
+        pool.sync(wave()?)?;
+        assert_eq!(ids(&pool), workers);
+        drop(pool);
+        drop(store);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_module_barriers_and_atomic_failure() -> Result<()> {
+        let (dir, mut store) = tmp_store("group_commit")?;
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let jobs = || (0..3).map(|i| {
+            let bytes = format!("payload-{i}").into_bytes();
+            (format!("group-{i}"), i, vec![
+                (String::new(), bytes, "olean".into(), format!("M{i}.olean"), 9),
+                (String::new(), b"shared".to_vec(), "ir".into(), format!("M{i}.ir"), 6),
+            ])
+        }).collect::<Vec<_>>();
+        let hashes: std::collections::BTreeSet<_> = jobs().iter().flat_map(|j| j.2.iter().map(|b| blake3::hash(&b.1).to_hex().to_string())).collect();
+        let mut oversized = jobs();
+        let item = oversized[0].2[0].clone();
+        oversized[0].2.resize(125, item);
+        assert!(store.publish_module_group(oversized, "tc", "trusted", 1).unwrap_err().to_string().contains("file limit"));
+        let rows = |store: &TurboStore| store.conn.query_row(
+            "SELECT (SELECT count(*) FROM actions), (SELECT count(*) FROM blobs), (SELECT count(*) FROM action_outputs)",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)));
+        for fault in [Some("file:"), Some("dir:blobs"), None] {
+            if fault.is_none() {
+                store.conn.execute_batch("CREATE TEMP TRIGGER reject_last BEFORE INSERT ON actions WHEN NEW.action_key='group-2' BEGIN SELECT RAISE(ABORT,'last action rejected'); END;")?;
+            }
+            set_durability_recorder_with_fault(log.clone(), fault);
+            let result = store.publish_module_group(jobs(), "tc", "trusted", 1);
+            clear_durability_recorder();
+            let msg = format!("{:#}", result.unwrap_err());
+            assert!(msg.contains(if fault.is_some() { "injected durability" } else { "last action rejected" }), "{msg}");
+            assert_eq!(rows(&store)?, (0,0,0));
+            assert!(hashes.iter().all(|h| !store.blob_path(h).exists()));
+            assert!(jobs().iter().all(|j| !dir.join(format!("locks/{}.done", j.0)).exists()));
+        }
+        store.conn.execute_batch("DROP TRIGGER reject_last")?;
+        BEFORE_UNIT_COMMIT.with(|h| h.set(Some(Box::new(|| panic!("injected precommit panic")))));
+        let err = store.publish_module_group(jobs(), "tc", "trusted", 1).unwrap_err();
+        assert!(err.to_string().contains("transaction panicked"));
+        assert_eq!(rows(&store)?, (0,0,0));
+        assert!(hashes.iter().all(|h| !store.blob_path(h).exists()));
+        log.lock().unwrap().clear();
+        set_durability_recorder(log.clone());
+        let result = store.publish_module_group(jobs(), "tc", "trusted", 1);
+        clear_durability_recorder();
+        result?;
+        assert_eq!(rows(&store)?, (3,4,6));
+        let events = log.lock().unwrap();
+        let root = format!("dir:{}", dir.file_name().unwrap().to_string_lossy());
+        let end = events.iter().position(|v| v == "dir:blobs").unwrap();
+        assert_eq!(events[end + 1], root);
+        let prefixes: std::collections::BTreeSet<_> = hashes.iter().map(|h| format!("dir:{}", &h[..2])).collect();
+        let start = end - prefixes.len();
+        assert_eq!(events[start..end].iter().cloned().collect::<std::collections::BTreeSet<_>>(), prefixes);
+        assert!(events[start-4..start].iter().all(|v| v.starts_with("file:")), "{events:?}");
+        assert!(hashes.iter().all(|h| fs::metadata(store.blob_path(h)).unwrap().mode() & 0o777 == 0o444));
+        assert!(jobs().iter().all(|j| dir.join(format!("locks/{}.done", j.0)).exists()));
+        drop(store);
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
