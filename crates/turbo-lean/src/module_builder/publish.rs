@@ -313,7 +313,7 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                 let dst_src_h = lake_hash_text(&dst_src_raw);
                 let dep_matched = actual_dep_h.is_some_and(|actual| {
                     candidates.iter().any(|cand| {
-                        !cand.has_custom_target_needs
+                        cand.matchable_by_hash()
                             && compute_expected_lake_module_dep_hash_for_candidate(
                                 &dst_cfg,
                                 &node.pkg_name,
@@ -358,7 +358,7 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                     continue;
                 };
                 let cand_matched = candidates.iter().any(|cand| {
-                    if cand.has_custom_target_needs {
+                    if !cand.matchable_by_hash() {
                         return false;
                     }
                     let Some(base_idx) = verify_full_lake_trace_platform_entry(

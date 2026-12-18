@@ -2048,8 +2048,10 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Quoted (`«»`) Lake names parse like Lake 4.36: canonicalization, name hashes, rel-path
+    /// round-trips, and TOML glob parsing.
     #[test]
-    fn quoted_findings_1_to_5_and_b1_to_b5_lake_436_parity() -> Result<()> {
+    fn quoted_lake_names_canonicalize_hash_and_glob_parse() -> Result<()> {
         let _guard = native_build_env_guard();
         for (raw, canonical, hash) in [
             ("Tree.Ring", "Tree.Ring", 0x2846f807b5c37ea2),
@@ -2059,13 +2061,13 @@ lean_exe paretoTests where
             ("0Foo", "«0Foo»", 0xe380ee592308f1eb),
             ("«123»", "«123»", 0x12db83b2a7129588),
         ] {
-            assert_eq!(lake_module_ident(raw)?, canonical);
-            assert_eq!(lake_hash_name(canonical), hash);
-            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(canonical)), canonical);
+            assert_eq!(lake_module_ident(raw)?, canonical, "{raw}");
+            assert_eq!(lake_hash_name(canonical), hash, "{raw}");
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(canonical)), canonical, "{raw}");
         }
         for ok_seg in ["«Foo.'Bar»", "«Foo.-Bar»", "Sub.«Foo.-Bar»"] {
-            assert_eq!(lake_module_name(ok_seg)?, ok_seg);
-            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(ok_seg)), ok_seg);
+            assert_eq!(lake_module_name(ok_seg)?, ok_seg, "{ok_seg}");
+            assert_eq!(rel_slash_to_module_name(&module_name_to_rel_slash(ok_seg)), ok_seg, "{ok_seg}");
         }
         assert!(lake_module_name("Foo.-Bar").is_err() && lake_module_name("Sub.Foo.-Bar").is_err());
         assert_eq!(lake_module_ident("Foo-Bar.X")?, "«Foo-Bar.X»");
@@ -2078,7 +2080,15 @@ lean_exe paretoTests where
             assert!(parse_toml_globs(bad_glob).is_err(), "{bad_glob}");
         }
         assert_eq!(parse_toml_globs("[\"123\", \"123.+\", \"A.123.*\"]")?, vec![GlobSpec::One("123".into()), GlobSpec::Submodules("123".into()), GlobSpec::AndSubmodules("A.123".into())]);
+        Ok(())
+    }
 
+    /// Quoted target declarations parse like Lake 4.36: executable binary paths, duplicate-target
+    /// refusals, package base names, multi-line `needs` on quoted inputs, and module selection by
+    /// quoted name through the resolved config.
+    #[test]
+    fn quoted_target_declarations_dedupe_and_resolve() -> Result<()> {
+        let _guard = native_build_env_guard();
         let dir = make_temp_test_dir("quoted_b2345");
         let (lf, tf, tc) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"), include_str!("../../../lean/lean-toolchain"));
         let parse_lean = |body: &str| -> Result<_> {
@@ -2119,11 +2129,11 @@ lean_exe paretoTests where
         fs::write(dir.join("lean-toolchain"), tc)?;
         fs::write(dir.join("Tree.Ring.lean"), "def main : IO Unit := pure ()\n")?;
         let cfg_b3a = resolve_project_config(&dir)?;
-        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[]).0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
+        assert_eq!(resolve_requested_exe_link_targets(&cfg_b3a, &[])?.0[0].lake_spec, "@«Tree.Ring»/«Tree.Ring»:exe");
         assert!(build_module_dag(&cfg_b3a, &["«Tree.In»".into()]).is_ok() && build_module_dag(&cfg_b3a, &["«Tree.In»:olean".into()]).is_err());
         assert!(freshness::package_gitlink_touches_lean(Path::new("Tree.Ring"), &pkg_b4) && !freshness::package_gitlink_touches_lean(Path::new("«Tree"), &pkg_b4));
         let st_mods = crate::pr_verify::statement_source_modules_with_trust(&dir, &pkg_b4, None, false)?;
-        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, true, &HashSet::new(), true);
+        let (lake_tgts, st_alone) = crate::pr_verify::compute_stock_statement_lake_targets(&dir, &pkg_b4, st_mods, None, crate::pr_verify::Trust::Untrusted, &HashSet::new(), crate::pr_verify::StockTargets::WithDefaults);
         assert!(st_alone.is_empty() && lake_tgts.contains(&"«Foo.-Bar»".to_string()) && lake_tgts.contains(&"+«Foo.-Bar»:olean".to_string()), "{lake_tgts:?}");
         fs::remove_file(&lf)?;
         fs::write(dir.join("123.lean"), "def n := 1\n")?;
@@ -2135,8 +2145,16 @@ lean_exe paretoTests where
         assert!(build_module_dag(&cfg_b2b, &["Lib".into()]).is_err() && build_module_dag(&cfg_b2b, &["+«123»".into()]).is_err());
         assert!(build_module_dag(&cfg_b2b, &["+Sub.«Foo.-Bar»".into()]).is_ok() && build_module_dag(&cfg_b2b, &["+Sub.Foo.-Bar".into()]).is_err());
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
-        // Defects 1, 2(a/c) & 4(b): custom pruned/symlinked/excluded dep srcDirs, prebuilt olean taint + exe C sidecar, input_file «dep.alias» precedence.
+    /// Custom pruned, symlinked and excluded dependency `srcDir`s; prebuilt-`.olean` taint and
+    /// the executable C sidecar; `input_file «dep.alias»` precedence over the same-named package
+    /// selector; and interface keys that move when any dependency or vendored source changes.
+    #[test]
+    fn quoted_dep_src_dirs_prebuilt_oleans_and_interface_keys() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let tc = include_str!("../../../lean/lean-toolchain");
         let ws = make_temp_test_dir("quoted_d124");
         let (dep_a, dep_b, ext_src, vendor_dep) = (ws.join(".lake/packages/dep.alias"), ws.join(".lake/packages/dep-b"), ws.join("ext_src"), ws.join("vendor/dep"));
         for p in [&dep_a, &dep_b.join("target"), &ext_src, &vendor_dep.join(".src")] { fs::create_dir_all(p)?; }
@@ -2156,8 +2174,8 @@ lean_exe paretoTests where
         fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "#eval IO.FS.readFile \"/etc/hostname\"\ndef v := 1\n")?;
         fs::write(ws.join("lake-manifest.json"), "{\"version\":\"1.1.0\",\"packagesDir\":\".lake/packages\",\"packages\":[{\"type\":\"path\",\"scope\":\"\",\"name\":\"«dep.alias»\",\"inherited\":false,\"dir\":\".lake/packages/dep.alias\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"dep-b\",\"inherited\":true,\"dir\":\".lake/packages/dep-b\",\"configFile\":\"lakefile.toml\"},{\"type\":\"path\",\"scope\":\"\",\"name\":\"vdep\",\"inherited\":false,\"dir\":\"vendor/dep\",\"configFile\":\"lakefile.toml\"}]}")?;
         let cfg = resolve_project_config(&ws)?;
-        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()]).0.is_empty());
-        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()]).0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
+        assert!(resolve_requested_exe_link_targets(&cfg, &["«dep.alias»".into()])?.0.is_empty());
+        assert_eq!(resolve_requested_exe_link_targets(&cfg, &["@«dep.alias»".into()])?.0[0].lake_spec, "@«dep.alias»/«DepA.Exe»:exe");
         assert!(build_module_dag(&cfg, &["«dep.alias»".into()])?.nodes.is_empty());
         for bad_sel in ["@dep.alias", "dep.alias", "@dep.alias/«DepA.Mod»"] {
             assert!(build_module_dag(&cfg, &[bad_sel.into()]).is_err(), "{bad_sel}");
@@ -2175,19 +2193,23 @@ lean_exe paretoTests where
         assert!(crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
         fs::remove_file(canon_ws.join(".lake/build/ir/Foo-Bar.c"))?;
         assert!(!crate::lake_build::verify_project_module_entry_and_sidecars(&canon_ws, "Foo-Bar.lean", &fb_hash, &man));
-        std::env::set_var(crate::splitter::EXCLUDE_ENV, "vendor/**");
-        std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_ws);
         let key_for = |s: &crate::TurboStore| crate::lake_build::compute_project_interface_key_fast_summary(s, &canon_ws, tc.trim(), &["«Foo-Bar»".into()], "trusted").map(|r| r.0);
-        let k0 = key_for(&store)?;
-        fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v2\"\n")?;
-        let k1 = key_for(&store)?;
-        fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg ++ \"!\"\n")?;
-        let k2 = key_for(&store)?;
-        fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "def v := 2\n")?;
-        let k3 = key_for(&store)?;
-        std::env::remove_var(crate::splitter::EXCLUDE_ENV);
-        std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV);
-        assert!(k0 != k1 && k1 != k2 && k2 != k3, "Defect 1 stale key: {k0} {k1} {k2} {k3}");
+        {
+            // Scoped guards: an early `?` return must not leave the exclusion settings behind
+            // for later tests in this binary, and whatever values the environment carried come
+            // back when the block ends (before the symlink-cycle check below).
+            let _exclude = ScopedEnvVar::set(crate::splitter::EXCLUDE_ENV, "vendor/**");
+            let _exclude_root =
+                ScopedEnvVar::set(crate::splitter::EXCLUDE_ROOT_ENV, &canon_ws.to_string_lossy());
+            let k0 = key_for(&store)?;
+            fs::write(dep_b.join("target/DepB.Mod.lean"), "def depMsg := \"v2\"\n")?;
+            let k1 = key_for(&store)?;
+            fs::write(ext_src.join("DepA.Mod.lean"), "import «DepB.Mod»\ndef depWrap := depMsg ++ \"!\"\n")?;
+            let k2 = key_for(&store)?;
+            fs::write(vendor_dep.join(".src/Vendor-Bar.lean"), "def v := 2\n")?;
+            let k3 = key_for(&store)?;
+            assert!(k0 != k1 && k1 != k2 && k2 != k3, "stale interface key: {k0} {k1} {k2} {k3}");
+        }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(".", vendor_dep.join(".src/loop"))?;
@@ -2196,8 +2218,15 @@ lean_exe paretoTests where
         }
         let _ = fs::remove_dir_all(&store.root);
         fs::remove_dir_all(ws)?;
+        Ok(())
+    }
 
-        // quotefull4 Repros 1–3: cas_module_name non-regression, lakeless ensure_statement_lake_project TOML roots without globs, and @[default_target] on input_file/input_dir/extern_lib.
+    /// `cas_module_name` reads a quoted module name out of an artifact path, and a lakeless
+    /// project's generated statement config builds quoted module names without globs.
+    #[test]
+    fn quoted_cas_module_names_and_lakeless_projects() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let tc = include_str!("../../../lean/lean-toolchain");
         assert_eq!(crate::cache_sync::cas_module_name(&[crate::db::BlobEntry { blob_hash: "0".into(), kind: "olean".into(), size_bytes: 1, rel_path: ".lake/build/lib/lean/Foo-Bar.olean".into() }]), "Foo-Bar");
         let lk = make_temp_test_dir("quoted_lakeless");
         fs::create_dir_all(lk.join("Sub"))?;
@@ -2211,7 +2240,15 @@ lean_exe paretoTests where
         let lk_dag = build_module_dag(&lk_cfg, &[])?;
         for m in ["«Foo-Bar»", "«Tree.Ring»", "«123»", "Sub.«A.B»"] { assert!(lk_dag.nodes.contains_key(m), "{m}"); }
         fs::remove_dir_all(lk)?;
+        Ok(())
+    }
 
+    /// `@[default_target]` (stacked attributes included) on `input_file` / `input_dir` /
+    /// `extern_lib` declarations selects that target and never links an executable.
+    #[test]
+    fn quoted_default_target_attrs_on_inputs_and_extern_libs() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let tc = include_str!("../../../lean/lean-toolchain");
         let dt_dir = make_temp_test_dir("quoted_dt_inputs_ext");
         fs::create_dir_all(dt_dir.join("Tree.Dir"))?;
         fs::write(dt_dir.join("lean-toolchain"), tc)?;
@@ -2230,7 +2267,7 @@ lean_exe paretoTests where
             clear_project_config_memo();
             let dt_cfg = resolve_project_config(&dt_dir)?;
             assert_eq!(dt_cfg.root_pkg.default_targets, vec![exp_dt.to_string()], "{hdr}");
-            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[]).0.is_empty(), "{hdr}");
+            assert!(resolve_requested_exe_link_targets(&dt_cfg, &[])?.0.is_empty(), "{hdr}");
             assert!(build_module_dag(&dt_cfg, &[])?.nodes.is_empty(), "{hdr}");
         }
         fs::remove_dir_all(dt_dir)?;
@@ -2551,6 +2588,1866 @@ lean_lib Later where
         .unwrap();
         assert!(parse_lakefile_lean(&dir, &lf, false).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bare `needs` entry is a constant reference in Lake (the target's declaration, coerced to
+    /// a build key), so it can only name an input or target declared above it: Lake itself
+    /// reports an unknown identifier for a later one. Such a forward entry fails closed in every
+    /// reading; the same entry after the declaration is a sibling target in a dependency.
+    #[test]
+    fn test_bare_needs_entries_name_only_declarations_above_them() {
+        let dir = make_temp_test_dir("needs_forward_names");
+        let lf = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL\npackage demo\n";
+        let test = "lean_lib test where\n  needs := #[Demos]\n";
+        for target in ["lean_lib Demos\n", "lean_exe Demos\n"] {
+            fs::write(&lf, format!("{head}{test}{target}")).unwrap();
+            for root in [false, true] {
+                let err = format!("{:#}", parse_lakefile_lean(&dir, &lf, root).unwrap_err());
+                assert!(
+                    err.contains("`Demos`") && err.contains("fail-closed"),
+                    "{target} root={root}: {err}"
+                );
+            }
+            assert!(resolve_as_dependency(&dir).is_err(), "{target}");
+            fs::write(&lf, format!("{head}{target}{test}")).unwrap();
+            let pkg = resolve_as_dependency(&dir).unwrap();
+            let lib = pkg.libs.iter().find(|l| l.name == "test").unwrap();
+            assert_eq!(lib.target_needs, vec!["Demos"], "{target}");
+            assert!(lib.unsupported.is_some(), "{target}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Lake accepts a `needs` entry naming one of the package's own `extern_lib`s declared above
+    /// it (and, as for every bare entry, refuses one declared below it). A dependency records such
+    /// an entry like a sibling target, marking the needing library unsupported, instead of failing
+    /// the workspace; the root reading and a forward entry still fail closed.
+    #[test]
+    fn test_dependency_needs_may_name_an_extern_lib_declared_above() {
+        let dir = make_temp_test_dir("needs_extern_lib");
+        let lf = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL\npackage demo\n";
+        let ext = "extern_lib ext pkg := pure (Job.pure (pkg.dir / \"libext.a\"))\n";
+        let test = "lean_lib test where\n  needs := #[ext]\n";
+        fs::write(&lf, format!("{head}{ext}{test}")).unwrap();
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        assert_eq!(pkg.extern_libs[0].name, "ext");
+        assert_eq!(pkg.libs[0].target_needs, vec!["ext"]);
+        let why = pkg.libs[0].unsupported.as_deref().unwrap();
+        assert!(why.contains("`needs` extern_lib `ext`"), "{why}");
+        let err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(
+            err.contains("`ext`") && err.contains("fail-closed"),
+            "{err}"
+        );
+        fs::write(&lf, format!("{head}{test}{ext}")).unwrap();
+        assert!(resolve_as_dependency(&dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A dependency target with a field the reader does not read records that field as its
+    /// reason, also when its `needs` comes first, so a target recorded only for its `needs` is one
+    /// whose other fields were all read (the pinned-package trust follows such a target and
+    /// refuses any other).
+    #[test]
+    fn test_dependency_unread_field_after_needs_is_the_recorded_reason() {
+        let dir = make_temp_test_dir("needs_then_unread_field");
+        let lf = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Base\n";
+        let (needs, extra, facet) = (
+            "  needs := #[Base]\n",
+            "  extraDepTargets := #[`Base]\n",
+            "  defaultFacets := #[`odd]\n",
+        );
+        for (block, expect_unread) in [
+            (format!("lean_lib test where\n{needs}{extra}"), Some("extraDepTargets")),
+            (format!("lean_lib test where\n{extra}{needs}"), Some("extraDepTargets")),
+            (format!("lean_lib test where\n{needs}{facet}"), Some("defaultFacet `odd")),
+            (format!("lean_exe tool where\n{needs}{extra}"), Some("extraDepTargets")),
+            (format!("lean_lib test where\n{needs}"), None),
+        ] {
+            fs::write(&lf, format!("{head}{block}")).unwrap();
+            let pkg = resolve_as_dependency(&dir).unwrap();
+            // The target is unsupported whichever field came first; the unread field is the
+            // typed record (its reason text names the unread field, or the facet it was
+            // refused for), and `unsupported` keeps its first reason.
+            let (why, unread_field) = match pkg.libs.get(1) {
+                Some(lib) => (lib.unsupported.clone(), lib.unread_field.clone()),
+                None => (
+                    pkg.exes[0].unsupported.clone(),
+                    pkg.exes[0].unread_field.clone(),
+                ),
+            };
+            let why = why.unwrap();
+            match expect_unread {
+                Some(field) => assert!(
+                    unread_field.as_deref().is_some_and(|f| f.contains(field)),
+                    "{block}=> expected unread field `{field}`, got {unread_field:?} ({why})"
+                ),
+                None => assert!(unread_field.is_none(), "{block}=> {unread_field:?} ({why})"),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every line of a `needs` value is matched against the lines where the lexical guard admitted
+    /// a `«»` reference, so no such line may hold another statement. A `;` in a target's fields,
+    /// on a continuation line of a `needs` value included, fails the plainness check, and a
+    /// lakefile that fails the check while it has a `needs` token fails closed in every reading.
+    /// A `;` on a value's continuation line also fails closed inside a declaration block in a
+    /// dependency with no `needs` at all, and the root's lexical gate refuses every `;` outside
+    /// a recipe body by itself, naming its line; the same passive multi-line value with no `;`
+    /// still reads everywhere. (A dotted helper definition does not fail the check: see
+    /// `test_dependency_needs_may_name_package_qualified_targets`.)
+    #[test]
+    fn test_a_semicolon_fails_closed_in_any_lakefile_with_needs() {
+        let dir = make_temp_test_dir("needs_semicolon_continuation");
+        let lf = dir.join("lakefile.lean");
+        let head = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Base\nlean_lib test where\n";
+        let needs = "  needs := #[Base,\n    Base]; srcDir := \".\"\n";
+        let passive = "  libName := (\"a\"\n    ++ \"b\"); srcDir := \".\"\n";
+        let other = "lean_lib other where\n  needs := #[Base]\n";
+        for (text, dep_why) in [
+            (format!("{head}{needs}"), "is not plain"),
+            // With no `needs` token the plainness bail does not fire, but the `;` on the
+            // value's continuation line fails closed inside the declaration block.
+            (format!("{head}{passive}"), "`;` inside declaration block"),
+            (format!("{head}{passive}{other}"), "is not plain"),
+        ] {
+            fs::write(&lf, &text).unwrap();
+            let refused = |read: Result<PackageConfig>, why: &str| {
+                let err = format!("{:#}", read.unwrap_err());
+                assert!(err.contains(why), "{text}: {err}");
+            };
+            refused(parse_lakefile_lean(&dir, &lf, false), dep_why);
+            refused(resolve_as_dependency(&dir), dep_why);
+            // The root's lexical gate refuses every `;` outside a recipe body by itself,
+            // naming its line (each fixture's `;` sits on line 7).
+            refused(parse_lakefile_lean(&dir, &lf, true), "`;` (line 7): fail-closed");
+        }
+        // The accepted complement: the same passive multi-line value with no `;` reads in
+        // every role (the continuation lines are fine; the `;` is what fails closed).
+        fs::write(&lf, format!("{head}  libName := (\"a\"\n    ++ \"b\")\n")).unwrap();
+        assert!(parse_lakefile_lean(&dir, &lf, false).is_ok());
+        assert!(resolve_as_dependency(&dir).is_ok());
+        assert!(parse_lakefile_lean(&dir, &lf, true).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Reads `dir` as `resolve_project_config` reads a dependency it reached, from a private
+    /// workspace root of its own (never the shared temp directory, whose other entries belong to
+    /// other processes).
+    fn resolve_as_dependency(dir: &Path) -> Result<PackageConfig> {
+        let root = make_temp_test_dir("dependency_root");
+        let read = resolve_reached_package_config_file(&root, dir, None);
+        let _ = fs::remove_dir_all(&root);
+        read
+    }
+
+    /// A dependency's `needs` may name a target or module facet of another package with a
+    /// package-qualified reference (`@pkg/target`, `@pkg/+Module:facet`), and a target name that is
+    /// not a plain identifier is written in `«»` there (a dependency lakefile that declares targets
+    /// with guillemet identifiers does both). The needing library is recorded as unsupported; the
+    /// root package and every other `«»` position still fail closed.
+    #[test]
+    fn test_dependency_needs_may_name_package_qualified_targets() {
+        let dir = make_temp_test_dir("needs_target_keys");
+        let lf = dir.join("lakefile.lean");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::write(dir.join("web/index.txt"), "asset").unwrap();
+        let base = concat!(
+            "import Lake\nopen System Lake DSL\n",
+            "package «demo-slides» where\n  version := v!\"0.1.0\"\n",
+            "input_dir webAssets where\n  path := \"web\"\n",
+            "lean_lib Slides where\n  needs := #[webAssets, `@helper/«helper-tool»]\n",
+            "lean_lib Code where\n  needs := #[`@helper/+Helper.Code:highlighted]\n",
+            "@[default_target] lean_exe «demo-main» where\n  root := `Main\n",
+            "  needs := #[`@helper/«helper-tool»]\n",
+        );
+        fs::write(&lf, base).unwrap();
+        assert!(lakefile_lexical_guard(base, true).is_ok());
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        let lib = |n: &str| pkg.libs.iter().find(|l| l.name == n).unwrap();
+        // The input stays an input; each package-qualified reference is recorded as written.
+        assert_eq!(lib("Slides").needs, vec!["webAssets"]);
+        assert_eq!(lib("Slides").target_needs, vec!["@helper/helper-tool"]);
+        assert!(lib("Code").needs.is_empty());
+        assert_eq!(
+            lib("Code").target_needs,
+            vec!["@helper/+Helper.Code:highlighted"]
+        );
+        let why = lib("Slides").unsupported.as_deref().unwrap();
+        assert!(
+            why.contains("package-qualified target `@helper/helper-tool`"),
+            "{why}"
+        );
+        assert!(lib("Code").unsupported.is_some() && pkg.unsupported.is_none());
+        assert_eq!(pkg.exes[0].target_needs, vec!["@helper/helper-tool"]);
+        assert!(pkg.exes[0].needs.is_empty() && pkg.exes[0].unsupported.is_some());
+        // The root package fails closed on the same shape.
+        let err = parse_lakefile_lean(&dir, &lf, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`@helper/helper-tool`") && err.contains("fail-closed"),
+            "{err}"
+        );
+        // A `needs` array that continues on the next line is read whole, reference included.
+        let multi_line = concat!(
+            "import Lake\nopen Lake DSL\npackage demo\n",
+            "lean_lib Slides where\n  needs := #[\n    `@helper/«helper-tool»]\n",
+        );
+        fs::write(&lf, multi_line).unwrap();
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        assert_eq!(pkg.libs[0].target_needs, vec!["@helper/helper-tool"]);
+        assert!(pkg.libs[0].unsupported.is_some());
+        // A dependency lakefile whose only non-plain trigger is a dotted helper is still read; any
+        // other non-plain construct (here a `namespace`) keeps failing closed.
+        let dotted = concat!(
+            "import Lake\nopen Lake DSL System\npackage demo where\n",
+            "nonrec def Lake.Package.widgetDir (pkg : Package) : FilePath :=\n",
+            "  pkg.dir / \"widget\"\n",
+            "lean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+        );
+        fs::write(&lf, dotted).unwrap();
+        assert!(resolve_as_dependency(&dir).unwrap().libs[0]
+            .unsupported
+            .is_some());
+        let scoped = concat!(
+            "import Lake\nopen Lake DSL System\npackage demo where\n",
+            "lean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+            "namespace Tools\nend Tools\n",
+        );
+        fs::write(&lf, scoped).unwrap();
+        let err = resolve_as_dependency(&dir).unwrap_err().to_string();
+        assert!(err.contains("is not plain"), "{err}");
+        // Malformed references and every other `«»` position still fail closed: a reference is
+        // read only in a `needs` array, so one in a helper's value or another field (even a
+        // string that only looks like one) is refused in every role.
+        let needs = |entry: &str| {
+            format!(
+                "import Lake\nopen Lake DSL\npackage demo\n\
+                 lean_lib Slides where\n  needs := #[{entry}]\n"
+            )
+        };
+        let bad = [
+            needs("«helper-tool»"),
+            needs("`@helper/«bad name»"),
+            needs("`@helper/«»"),
+            needs("`@helper/«a.b»"),
+            needs("`@helper/«a»b"),
+            needs("`@helper/«a--b»"),
+            // A key delimiter inside `«»` would otherwise read as a second component or a facet.
+            needs("`@helper/«a/b»"),
+            needs("`@helper/«a:b»"),
+            needs("`@helper/«a+b»"),
+            // The same components in the package and module positions: `+«Helper.Code»` would
+            // otherwise read as the two-component module `Helper.Code`.
+            needs("`@«bad name»/tool"),
+            needs("`@«»/tool"),
+            needs("`@«a.b»/tool"),
+            needs("`@«a»b/tool"),
+            needs("`@«a--b»/tool"),
+            needs("`@helper/+«bad name»"),
+            needs("`@helper/+«»"),
+            needs("`@helper/+«Helper.Code»"),
+            needs("`@helper/+«a»b"),
+            needs("`@helper/+«a--b»"),
+            needs("`@helper/+Helper.«a.b»"),
+            needs("`@helper/"),
+            needs("`@/tool"),
+            needs("`@helper/tool:"),
+            needs("`@helper/+"),
+            needs("`@helper/tool extra"),
+            needs("`@helper/tool:facet:more"),
+            needs("`helper/tool"),
+        ]
+        .into_iter()
+        .chain(
+            [
+                "lean_lib A where\n  defaultFacets := #[`@helper/«x»]\n",
+                "def «helper» : Nat := 1\nlean_lib A where\n",
+                "def p : FilePath := \"x\"/«b»\nlean_lib A where\n",
+                "def p : FilePath := \"a `@b\"/«c»\nlean_lib A where\n",
+                "def x : Lean.Name := `@helper/«x»\nlean_lib A where\n",
+            ]
+            .map(|rest| format!("import Lake\nopen Lake DSL System\npackage demo\n{rest}")),
+        );
+        for src in bad {
+            fs::write(&lf, &src).unwrap();
+            for root in [false, true] {
+                let err = parse_lakefile_lean(&dir, &lf, root)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("fail-closed"), "root={root}: {src}\n=> {err}");
+            }
+            let err = resolve_as_dependency(&dir).unwrap_err().to_string();
+            assert!(err.contains("fail-closed"), "dependency: {src}\n=> {err}");
+        }
+        // A `roots` entry is a module name, so its own reader refuses a reference there first.
+        fs::write(
+            &lf,
+            concat!(
+                "import Lake\nopen Lake DSL\npackage demo\n",
+                "lean_lib A where\n  roots := #[`@helper/«x»]\n",
+            ),
+        )
+        .unwrap();
+        let roots_reader = |read: Result<PackageConfig>| {
+            let err = format!("{:#}", read.unwrap_err());
+            assert!(err.contains("non-literal name ``@helper/«x»`"), "{err}");
+        };
+        for root in [false, true] {
+            roots_reader(parse_lakefile_lean(&dir, &lf, root));
+        }
+        roots_reader(resolve_as_dependency(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every `«»` position a package-qualified `needs` reference may use (the package, the target
+    /// and each component of the module) is read, and the recorded key is exactly what
+    /// `clean_lake_ident` strips from the entry. A `«»` facet is refused by the lexical guard and
+    /// by the key reader alike.
+    #[test]
+    fn test_package_qualified_needs_guillemet_positions() {
+        let dir = make_temp_test_dir("needs_target_key_guillemets");
+        let lf = dir.join("lakefile.lean");
+        let src = |entry: &str| {
+            format!(
+                "import Lake\nopen Lake DSL\npackage demo\n\
+                 lean_lib Slides where\n  needs := #[{entry}]\n"
+            )
+        };
+        let good = [
+            ("`@«helper-pkg»/tool", "@helper-pkg/tool"),
+            ("`@helper/«helper-tool»", "@helper/helper-tool"),
+            (
+                "`@«helper-pkg»/«helper-tool»:exe",
+                "@helper-pkg/helper-tool:exe",
+            ),
+            ("`@helper/+«Helper-Code»", "@helper/+Helper-Code"),
+            (
+                "`@helper/+Helper.«code-x»:highlighted",
+                "@helper/+Helper.code-x:highlighted",
+            ),
+        ];
+        for (entry, recorded) in good {
+            assert!(
+                lakefile_lexical_guard(&src(entry), false).is_ok(),
+                "{entry}"
+            );
+            assert!(is_package_qualified_build_key(entry), "{entry}");
+            assert_eq!(clean_lake_ident(entry), recorded, "{entry}");
+            fs::write(&lf, src(entry)).unwrap();
+            let pkg = resolve_as_dependency(&dir).unwrap();
+            assert_eq!(pkg.libs[0].target_needs, vec![recorded], "{entry}");
+            assert!(pkg.libs[0].unsupported.is_some(), "{entry}");
+        }
+        for entry in [
+            "`@helper/+Helper.Code:«high-lighted»",
+            "`@helper/tool:«exe»",
+            "`@helper/tool:exe.«bad»",
+        ] {
+            // The lexical guard itself refuses a `«»` after the facet's `:` (the reference
+            // machine resets there), dotted facet components included, so the build-key
+            // grammar's plain-facet rule never sees one.
+            assert!(
+                lakefile_lexical_guard(&src(entry), false).is_err(),
+                "{entry}"
+            );
+            fs::write(&lf, src(entry)).unwrap();
+            let err = resolve_as_dependency(&dir).unwrap_err().to_string();
+            assert!(err.contains("fail-closed"), "{entry}\n=> {err}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A dotted `«»` component of a package-qualified reference is admitted only through the
+    /// reference machine, which records its line: outside a `needs` array (here an unread
+    /// field's value) the recorded line is not claimed and the lakefile fails closed, instead
+    /// of the `«»` passing as an ordinary dotted name literal.
+    #[test]
+    fn test_dotted_guillemet_reference_outside_needs_fails_closed() {
+        let dir = make_temp_test_dir("needs_dotted_guillemet_lines");
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            concat!(
+                "import Lake\nopen Lake DSL\npackage demo\n",
+                "lean_lib Slides where\n  extraDepTargets := #[`@helper/+Helper.«code-x»]\n",
+            ),
+        )
+        .unwrap();
+        let err = resolve_as_dependency(&dir).unwrap_err().to_string();
+        assert!(
+            err.contains("outside a `needs` array") && err.contains("fail-closed"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A facet in a package-qualified build key is a plain (dotted) name: the lexical guard
+    /// admits no `«»` after the `:` (the reference machine resets there, so a dotted facet
+    /// component gets no reference admission either), and the key reader agrees with it.
+    #[test]
+    fn test_package_qualified_build_key_facet_is_a_plain_name() {
+        for entry in [
+            "`@helper/+Helper.Code:«high-lighted»",
+            "`@helper/tool:«exe»",
+            "`@helper/tool:exe.«bad»",
+        ] {
+            assert!(!is_package_qualified_build_key(entry), "{entry}");
+            let src = format!(
+                "import Lake\nopen Lake DSL\npackage demo\n\
+                 lean_lib Slides where\n  needs := #[{entry}]\n"
+            );
+            assert!(lakefile_lexical_guard(&src, false).is_err(), "{entry}");
+        }
+        for entry in ["`@helper/+Helper.Code:highlighted", "`@helper/tool:exe.lib"] {
+            assert!(is_package_qualified_build_key(entry), "{entry}");
+        }
+    }
+
+    /// Lake also resolves a `pkg/target` key written without `@` and a `+Module` key across the
+    /// workspace, but its DSL spells a package target only as `` `@pkg/target ``. The reader
+    /// records no other shape, so none of these reaches `target_needs`: each fails closed in a
+    /// dependency, as a package-only key does, and so does a facet or module key on one of the
+    /// package's own targets.
+    #[test]
+    fn test_dependency_needs_refuses_other_cross_package_key_shapes() {
+        let dir = make_temp_test_dir("needs_other_key_shapes");
+        let lf = dir.join("lakefile.lean");
+        for entry in [
+            "helper/tool",
+            "`helper/tool",
+            "\"helper/tool\"",
+            "`+Helper.Mod",
+            "`+Helper.Mod:c",
+            "`@helper",
+            "Base:static",
+            "`Base:static",
+            "`@/Base:static",
+            "`+Base.Mod:c",
+        ] {
+            // `Base` is declared first, so a facet or module key on it cannot be refused as a
+            // self-need or a forward entry instead.
+            let src = format!(
+                "import Lake\nopen Lake DSL\npackage demo\nlean_lib Base\n\
+                 lean_lib Slides where\n  needs := #[{entry}]\n"
+            );
+            fs::write(&lf, src).unwrap();
+            let err = format!("{:#}", resolve_as_dependency(&dir).unwrap_err());
+            assert!(
+                err.contains("fail-closed") && !err.contains("the needing target itself"),
+                "{entry}\n=> {err}"
+            );
+        }
+        // The control: a declared sibling is recorded on the needing target, the `«»`-declared
+        // one exactly like the plain one (the dependency reading records sibling targets, it
+        // does not fail the parse on them).
+        let src = |decl: &str| {
+            format!(
+                "import Lake\nopen Lake DSL\npackage demo\nlean_lib {decl}\n\
+                 lean_lib Slides where\n  needs := #[{decl}]\n"
+            )
+        };
+        fs::write(&lf, src("Base")).unwrap();
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        let slides = pkg.libs.iter().find(|l| l.name == "Slides").unwrap();
+        assert_eq!(slides.target_needs, vec!["Base".to_string()]);
+        fs::write(&lf, src("«my-base»")).unwrap();
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        let slides = pkg.libs.iter().find(|l| l.name == "Slides").unwrap();
+        assert_eq!(slides.target_needs, vec!["«my-base»".to_string()]);
+        let why = slides.unsupported.as_deref().unwrap_or_default();
+        assert!(why.contains("Unsupported `needs` sibling target `«my-base»`"), "{why}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A target that needs itself (`needs := #[test]`, plain or as a backtick name) is recorded in
+    /// a dependency like a sibling it names, for a library and an executable: Lake cannot load
+    /// such a `needs` (`Unknown identifier`, or a `Name` where a build key is expected), but the
+    /// workspace resolves as it did before target names were read, the target is unsupported, and
+    /// the pinned trust refuses the self-reference as a cycle.
+    #[test]
+    fn test_dependency_self_needing_target_is_recorded_and_refused_as_a_cycle() {
+        let dir = make_temp_test_dir("needs_self");
+        let head = "import Lake\nopen Lake DSL\npackage demo\n";
+        let mut got = Vec::new();
+        for (target, name) in [
+            ("lean_lib test where\n  needs := #[test]\n", "test"),
+            ("lean_lib test where\n  needs := #[`test]\n", "test"),
+            ("lean_exe tool where\n  needs := #[tool]\n", "tool"),
+            ("lean_exe tool where\n  needs := #[`tool]\n", "tool"),
+        ] {
+            fs::write(dir.join("lakefile.lean"), format!("{head}{target}")).unwrap();
+            let read = match resolve_as_dependency(&dir) {
+                Err(e) => format!("error: {e:#}"),
+                Ok(pkg) => {
+                    let recorded = pkg
+                        .libs
+                        .iter()
+                        .map(|l| (&l.name, &l.target_needs, l.unsupported.is_some()))
+                        .chain(
+                            pkg.exes
+                                .iter()
+                                .map(|e| (&e.name, &e.target_needs, e.unsupported.is_some())),
+                        )
+                        .find(|(n, _, _)| n.as_str() == name)
+                        .map(|(_, needs, unsupported)| format!("{needs:?} {unsupported}"));
+                    let refusal = pinned_trust_refusals(&pkg).get(name).copied();
+                    format!("{recorded:?} {refusal:?}")
+                }
+            };
+            got.push((target, read));
+        }
+        let want = |name: &str| format!("Some(\"[\\\"{name}\\\"] true\") Some(Cycle)");
+        assert_eq!(
+            got,
+            vec![
+                ("lean_lib test where\n  needs := #[test]\n", want("test")),
+                ("lean_lib test where\n  needs := #[`test]\n", want("test")),
+                ("lean_exe tool where\n  needs := #[tool]\n", want("tool")),
+                ("lean_exe tool where\n  needs := #[`tool]\n", want("tool")),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A project root read with `is_root_pkg = false` (pr-verify's working-tree resolve and
+    /// `try_resolve_lean_args_for_path` do so) is not a dependency of the workspace: they see only
+    /// the resolved config, which would carry a prerequisite that nothing hashes. So every shape of
+    /// package-qualified `needs` fails closed there exactly as it does in the root.
+    #[test]
+    fn test_root_directory_resolve_refuses_package_qualified_needs() {
+        let dir = make_temp_test_dir("needs_target_keys_root_dir");
+        let lf = dir.join("lakefile.lean");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::write(dir.join("web/index.txt"), "asset").unwrap();
+        let shapes = [
+            "lean_lib Slides where\n  needs := #[webAssets, `@helper/«helper-tool»]\n",
+            "lean_lib Code where\n  needs := #[`@helper/+Helper.Code:highlighted]\n",
+            "lean_lib Tool where\n  needs := #[`@helper/tool:exe]\n",
+            "lean_exe «demo-main» where\n  root := `Main\n  needs := #[`@helper/«helper-tool»]\n",
+        ];
+        for shape in shapes {
+            let src = format!(
+                "import Lake\nopen System Lake DSL\npackage demo\n\
+                 input_dir webAssets where\n  path := \"web\"\n{shape}"
+            );
+            fs::write(&lf, &src).unwrap();
+            let refusals = [
+                parse_lakefile_lean(&dir, &lf, false),
+                parse_lakefile_lean_without_disk_inputs(&dir, &lf, false),
+                resolve_package_config(&dir, false),
+                parse_lakefile_lean(&dir, &lf, true),
+            ]
+            .map(|r| r.map(|pkg| format!("resolved: {:?}", pkg.libs)))
+            .into_iter()
+            .chain([try_resolve_lean_args_for_path(&dir, None).map(|a| format!("{a:?}"))]);
+            for refusal in refusals {
+                let err = format!("{:#}", refusal.unwrap_err());
+                assert!(
+                    err.contains("`@helper/") && err.contains("fail-closed"),
+                    "{shape}\n=> {err}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The gap this test used to pin is closed: `optional_package_config` (and with it
+    /// `try_resolve_lean_args_for_path`) and the cache action key read a root directory as the
+    /// root, so a `needs` on one of the root's own libraries or executables fails closed in every
+    /// root-directory reading. Only an explicit standalone read still records the sibling entry
+    /// in `target_needs` and marks the needing library unsupported.
+    #[test]
+    fn test_root_directory_readings_refuse_sibling_target_needs() {
+        let dir = make_temp_test_dir("needs_sibling_root_dir");
+        let lf = dir.join("lakefile.lean");
+        for sibling in ["lean_lib Main\n", "lean_exe Main\n"] {
+            let src = format!(
+                "import Lake\nopen Lake DSL\npackage demo\n{sibling}\
+                 lean_lib test where\n  needs := #[Main]\n"
+            );
+            fs::write(&lf, &src).unwrap();
+            let pkg = resolve_package_config(&dir, false).unwrap();
+            let test = pkg.libs.iter().find(|l| l.name == "test").unwrap();
+            assert!(test.needs.is_empty(), "{sibling}");
+            assert_eq!(test.target_needs, vec!["Main"], "{sibling}");
+            let why = test.unsupported.as_deref().unwrap();
+            assert!(why.contains("sibling target `Main`"), "{why}");
+            let root_readings = [
+                resolve_package_config(&dir, true),
+                resolve_project_config(&dir).map(|cfg| cfg.root_pkg),
+                try_resolve_lean_args_for_path(&dir, None).map(|_| unreachable!()),
+            ];
+            for refusal in root_readings {
+                let err = format!("{:#}", refusal.unwrap_err());
+                assert!(
+                    err.contains("`Main`") && err.contains("fail-closed"),
+                    "{err}"
+                );
+            }
+        }
+        // A `needs` entry that names no declared target still fails closed in every reading.
+        fs::write(
+            &lf,
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib test where\n  needs := #[Main]\n",
+        )
+        .unwrap();
+        assert!(resolve_package_config(&dir, false).is_err());
+        assert!(try_resolve_lean_args_for_path(&dir, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The renamed `target_needs` field keeps its serialized name, so stored configs written
+    /// before the rename read back unchanged.
+    #[test]
+    fn test_target_needs_keeps_its_serialized_name() {
+        let dir = make_temp_test_dir("needs_target_keys_serde");
+        fs::write(
+            dir.join("lakefile.lean"),
+            concat!(
+                "import Lake\nopen Lake DSL\npackage demo\n",
+                "lean_lib Slides where\n  needs := #[`@helper/tool]\n",
+                "lean_exe app where\n  needs := #[`@helper/+Helper.Code:c]\n",
+            ),
+        )
+        .unwrap();
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        let lib = serde_json::to_value(&pkg.libs[0]).unwrap();
+        let exe = serde_json::to_value(&pkg.exes[0]).unwrap();
+        for (value, recorded) in [(&lib, "@helper/tool"), (&exe, "@helper/+Helper.Code:c")] {
+            assert_eq!(value["custom_target_needs"], serde_json::json!([recorded]));
+            assert!(value.get("target_needs").is_none(), "{value}");
+        }
+        assert_eq!(
+            serde_json::from_value::<LeanLibConfig>(lib).unwrap(),
+            pkg.libs[0]
+        );
+        assert_eq!(
+            serde_json::from_value::<LeanExeConfig>(exe).unwrap(),
+            pkg.exes[0]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A clean, git-pinned dependency's library whose `needs` names another package's target or
+    /// module facet (`` `@helper/«helper-tool» ``, `` `@helper/+Helper:c ``), directly or through a
+    /// sibling library that does, never
+    /// takes the trust that the package's own pin gives a library needing one of the package's own
+    /// targets: the pin says nothing about `helper` (here a `path` dependency), whose output Lake
+    /// builds before the library's modules. So a recorded `depHash` or `extraDep` that turbo-lean
+    /// cannot reproduce fails closed for both, while the same traces on a library that needs a
+    /// sibling target without such an entry are still trusted. A needed sibling whose modules
+    /// import `helper`, through the package's own modules or from an executable's root, refuses
+    /// the trust the same way; one whose modules import only the package's own modules keeps it,
+    /// an executable's included, while a sibling whose module imports a library with a
+    /// package-qualified `needs` refuses it (Lake builds that library's `needs` first). The DAG
+    /// verifier and the warm probe do not reach any of these libraries: the module DAG they read is
+    /// refused for each.
+    #[test]
+    fn test_package_qualified_needs_never_take_the_pinned_package_trust() -> Result<()> {
+        let dir = make_temp_test_dir("needs_qualified_pinned_trust");
+        let root = dir.as_path();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+        fs::write(
+            root.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app where\n\
+             @[default_target]\nlean_lib App where\n",
+        )?;
+        fs::write(root.join("App.lean"), "prelude\ndef app : Nat := 1\n")?;
+        let helper = root.join(".lake/packages/helper");
+        fs::create_dir_all(&helper)?;
+        fs::write(
+            helper.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage helper where\nlean_lib Helper\n",
+        )?;
+        fs::write(
+            helper.join("Helper.lean"),
+            "prelude\ndef helper : Nat := 1\n",
+        )?;
+        let slides = root.join(".lake/packages/slides");
+        fs::create_dir_all(&slides)?;
+        fs::write(
+            slides.join("lakefile.lean"),
+            concat!(
+                "import Lake\nopen Lake DSL\npackage slides where\nlean_lib Base\n",
+                "lean_lib Own where\n  needs := #[Base]\n",
+                "lean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+                "lean_lib Deck where\n  needs := #[Slides]\n",
+                "lean_lib Gen where\n  needs := #[`@helper/+Helper:c]\n",
+                "lean_lib Mid\nlean_lib Chain where\n  needs := #[Mid]\n",
+                "lean_lib Inner\nlean_lib Bridge\nlean_lib Uses where\n  needs := #[Bridge]\n",
+                "lean_exe Tool\nlean_lib Runs where\n  needs := #[Tool]\n",
+                "lean_exe Tool2\nlean_lib Runs2 where\n  needs := #[Tool2]\n",
+                "lean_lib Mid2\nlean_lib Chain2 where\n  needs := #[Mid2]\n",
+            ),
+        )?;
+        let src = |module: &str| format!("prelude\ndef v{module} : Nat := 1\n");
+        for module in [
+            "Base", "Own", "Slides", "Deck", "Gen", "Chain", "Uses", "Runs", "Runs2", "Chain2",
+        ] {
+            fs::write(slides.join(format!("{module}.lean")), src(module))?;
+        }
+        // The modules Lake builds for a needed sibling: `Mid` imports only the package's own
+        // `Base`; `Bridge` reaches `helper` through the package's own `Inner`, and the root of the
+        // executable `Tool` imports it directly. The root of `Tool2` imports only `Base` (the
+        // workspace declares no `extern_lib` Lake would link into it); `Mid2` imports `Slides`,
+        // whose library's `needs` Lake builds before it.
+        for (module, import) in [
+            ("Mid", "Base"),
+            ("Inner", "Helper"),
+            ("Bridge", "Inner"),
+            ("Tool", "Helper"),
+            ("Tool2", "Base"),
+            ("Mid2", "Slides"),
+        ] {
+            let text = format!("prelude\nimport {import}\ndef v{module} : Nat := 1\n");
+            fs::write(slides.join(format!("{module}.lean")), text)?;
+        }
+        // A `.git`-less trusted snapshot of the pinned revision, as the other git-pinned fixtures
+        // use, so the clean-pin status does not depend on the host Git version.
+        let rev = "3333333333333333333333333333333333333333";
+        mark_trusted_snapshot_git_pinned_dir(&slides, rev);
+        fs::write(
+            root.join("lake-manifest.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "git",
+                        "name": "slides",
+                        "rev": rev,
+                        "url": "https://example.invalid/slides",
+                        "inherited": false,
+                        "configFile": "lakefile.lean"
+                    },
+                    {
+                        "type": "path",
+                        "scope": "",
+                        "name": "helper",
+                        "inherited": false,
+                        "dir": ".lake/packages/helper",
+                        "configFile": "lakefile.lean"
+                    }
+                ]
+            }))?,
+        )?;
+        let mut cfg = resolve_project_config_with_trust(root, false)?;
+        let fake_githash = "0123456789abcdef0123456789abcdef01234567";
+        cfg.lean_githash = fake_githash.to_string();
+        cfg.lean_bin = PathBuf::from("/bin/true");
+        cfg.toolchain_lib_lean = PathBuf::new();
+        let pkg = cfg
+            .dep_pkgs
+            .iter()
+            .find(|p| p.name == "slides")
+            .unwrap()
+            .clone();
+        let lib = |name: &str| pkg.libs.iter().find(|l| l.name == name).unwrap();
+        assert_eq!(lib("Own").target_needs, vec!["Base"]);
+        assert_eq!(lib("Slides").target_needs, vec!["@helper/helper-tool"]);
+        assert_eq!(lib("Deck").target_needs, vec!["Slides"]);
+        assert_eq!(lib("Gen").target_needs, vec!["@helper/+Helper:c"]);
+        assert_eq!(lib("Chain").target_needs, vec!["Mid"]);
+        assert_eq!(lib("Uses").target_needs, vec!["Bridge"]);
+        assert_eq!(lib("Runs").target_needs, vec!["Tool"]);
+        assert_eq!(lib("Runs2").target_needs, vec!["Tool2"]);
+        assert_eq!(lib("Chain2").target_needs, vec!["Mid2"]);
+        // Lake-style artifacts whose trace turbo-lean cannot reproduce: a `depHash` that no
+        // candidate computes, or full `inputs` whose `extraDep` holds the needed target's output.
+        let write_artifacts = |olean: &Path, inputs: Option<serde_json::Value>| -> Result<()> {
+            fs::create_dir_all(olean.parent().unwrap())?;
+            let mut olean_bytes = vec![0u8; 88];
+            olean_bytes[0..5].copy_from_slice(b"olean");
+            olean_bytes[5] = 2;
+            olean_bytes[6] = 1;
+            olean_bytes[7..13].copy_from_slice(b"4.31.0");
+            olean_bytes[40..80].copy_from_slice(fake_githash.as_bytes());
+            fs::write(olean, &olean_bytes)?;
+            let ilean = olean.with_extension("ilean");
+            fs::write(&ilean, b"{}")?;
+            let (o_h, i_h) = (lake_hash_bytes(&olean_bytes), lake_hash_bytes(b"{}"));
+            fs::write(format!("{}.hash", olean.display()), format!("{o_h:016x}"))?;
+            fs::write(format!("{}.hash", ilean.display()), format!("{i_h:016x}"))?;
+            let dep_h = match &inputs {
+                Some(v) => lake_input_hash(v)?,
+                None => 0x1234_5678_9abc_def0,
+            };
+            let mut trace = serde_json::json!({
+                "schemaVersion": "2025-09-10",
+                "depHash": format!("{dep_h:016x}"),
+                "outputs": {
+                    "m": false,
+                    "o": [format!("{o_h:016x}.olean")],
+                    "i": format!("{i_h:016x}.ilean")
+                }
+            });
+            if let Some(v) = inputs {
+                trace["inputs"] = v;
+            }
+            fs::write(olean.with_extension("trace"), serde_json::to_vec(&trace)?)?;
+            Ok(())
+        };
+        let nil = "00000000000006bb";
+        let full_inputs = |module: &str, src_path: &Path, need: &str| {
+            serde_json::json!([
+                [
+                    format!("{module}:deps"),
+                    [
+                        [
+                            "deps",
+                            [
+                                [
+                                    format!("slides/{module}:extraDep"),
+                                    [["@slides:extraDep", nil], [need, "fedcba9876543210"]]
+                                ],
+                                ["imports", nil]
+                            ]
+                        ],
+                        [
+                            "libs",
+                            [
+                                ["import dynlibs", nil],
+                                ["package external libraries", nil],
+                                ["module dynlibs", nil],
+                                ["module plugins", nil]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    format!("Lean 4.31.0, commit {fake_githash}"),
+                    format!("{:016x}", lake_hash_bytes(fake_githash.as_bytes()))
+                ],
+                [
+                    src_path.to_string_lossy(),
+                    format!("{:016x}", lake_hash_text(&src(module)))
+                ],
+                ["options", nil],
+                [
+                    "isModule: false",
+                    format!("{:016x}", lake_mix_hash(LAKE_NIL_HASH, 13))
+                ],
+                [
+                    format!("Module.name: {module}"),
+                    format!("{:016x}", lake_hash_name(module))
+                ],
+                [
+                    "Package.id?: (some slides)",
+                    format!("{:016x}", lake_hash_pkg_id("slides"))
+                ],
+                ["Module.leanArgs: #[]", nil]
+            ])
+        };
+        // Each trace is checked at both trust sites: the `depHash` check (a trace without
+        // `inputs`) and the `extraDep` check (a full trace).
+        let mut verified = Vec::new();
+        let mut expected = Vec::new();
+        for (module, need, trusted) in [
+            ("Own", "slides/Base", true),
+            ("Slides", "helper/helper-tool", false),
+            ("Deck", "slides/Slides", false),
+            ("Gen", "helper/+Helper:c", false),
+            ("Chain", "slides/Mid", true),
+            ("Uses", "slides/Bridge", false),
+            ("Runs", "slides/Tool", false),
+            ("Runs2", "slides/Tool2", true),
+            ("Chain2", "slides/Mid2", false),
+        ] {
+            let spec = resolve_module_in_package(&pkg, false, module).expect("module spec");
+            let olean = spec_olean_path(&spec);
+            for inputs in [None, Some(full_inputs(module, &spec.src_path, need))] {
+                let label = format!("{module}, full trace: {}", inputs.is_some());
+                write_artifacts(&olean, inputs)?;
+                let mut cache = LakeClosureCache {
+                    ignore_mtime_skew: true,
+                    ..Default::default()
+                };
+                let mut visiting = HashSet::new();
+                let ok = lake_closure_export_info(&cfg, &spec, true, &mut cache, &mut visiting)
+                    .is_some();
+                // The DAG verifier and the warm probe never read these modules: the DAG that
+                // both take is refused for a module of a library recorded as unsupported, so the
+                // closure export above is the only reader that can trust one.
+                let dag_refused = build_module_dag(&cfg, &[module.to_string()])
+                    .err()
+                    .is_some_and(|e| {
+                        let e = format!("{e:#}");
+                        e.contains(&format!("Cannot build module `{module}`"))
+                            && e.contains("fail-closed")
+                    });
+                verified.push((label.clone(), ok, dag_refused));
+                expected.push((label, trusted, true));
+            }
+        }
+        assert_eq!(verified, expected);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The library whose module is reused (the candidate) passes the same refusals as a library it
+    /// needs: an unread field of its own (`extraDepTargets`, Lake builds it before the module), a
+    /// field line the reader cannot read written after its `needs` (a needed sibling's too), and
+    /// an unread field of its package (every library's `extraDep` builds the package's) each
+    /// refuse the pinned trust, so the closure export does not verify the module and an importer's
+    /// DAG does not reuse it. A candidate that needs only a clean sibling is still reused.
+    #[test]
+    fn test_candidate_config_takes_the_reached_target_refusals_end_to_end() -> Result<()> {
+        // (importer, candidate, reused without a package-level field, reused with one)
+        let rows = [
+            ("A0", "OwnC", true, false),
+            ("A1", "ExtraC", false, false),
+            ("A2", "PrecC", false, false),
+            ("A3", "UsesStmtA", false, false),
+            ("A4", "UsesStmtB", false, false),
+            ("A5", "UsesExtraN", false, false),
+            ("A6", "UsesStmtC", false, false),
+            ("A7", "StmtC", false, false),
+        ];
+        for pkg_extra in [false, true] {
+            let tag = if pkg_extra {
+                "cand_cfg_pkgextra"
+            } else {
+                "cand_cfg_plain"
+            };
+            let dir = make_temp_test_dir(tag);
+            let root = dir.as_path();
+            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+            let mut root_lf = String::from("import Lake\nopen Lake DSL\npackage app where\n");
+            for (a, imp, _, _) in rows {
+                root_lf.push_str(&format!("lean_lib {a}\n"));
+                let text = format!("prelude\nimport {imp}\ndef v{a} : Nat := 1\n");
+                fs::write(root.join(format!("{a}.lean")), text)?;
+            }
+            fs::write(root.join("lakefile.lean"), root_lf)?;
+            let slides = root.join(".lake/packages/slides");
+            fs::create_dir_all(&slides)?;
+            let head = if pkg_extra {
+                "import Lake\nopen Lake DSL\npackage slides where\n  extraDepTargets := #[`Base]\n"
+            } else {
+                "import Lake\nopen Lake DSL\npackage slides where\n"
+            };
+            let body = concat!(
+                "lean_lib Base\n",
+                "lean_lib OwnC where\n  needs := #[Base]\n",
+                "lean_lib ExtraC where\n  needs := #[Base]\n  extraDepTargets := #[`Base]\n",
+                "lean_lib ExtraN where\n  extraDepTargets := #[`Base]\n",
+                "lean_lib UsesExtraN where\n  needs := #[ExtraN]\n",
+                "lean_lib PrecC where\n  needs := #[Base]\n  precompileModules := true\n",
+                "lean_lib StmtA where\n  needs := #[Base]\n  extraDepTargets\n",
+                "lean_lib StmtB where\n  extraDepTargets\n  needs := #[Base]\n",
+                "lean_lib StmtC where\n  needs := #[Base]\n  moreLinkObjs\n",
+                "lean_lib UsesStmtA where\n  needs := #[StmtA]\n",
+                "lean_lib UsesStmtB where\n  needs := #[StmtB]\n",
+                "lean_lib UsesStmtC where\n  needs := #[StmtC]\n",
+            );
+            fs::write(slides.join("lakefile.lean"), format!("{head}{body}"))?;
+            let src = |module: &str| format!("prelude\ndef v{module} : Nat := 1\n");
+            for module in [
+                "Base",
+                "OwnC",
+                "ExtraC",
+                "ExtraN",
+                "UsesExtraN",
+                "PrecC",
+                "StmtA",
+                "StmtB",
+                "StmtC",
+                "UsesStmtA",
+                "UsesStmtB",
+                "UsesStmtC",
+            ] {
+                fs::write(slides.join(format!("{module}.lean")), src(module))?;
+            }
+            let rev = "3333333333333333333333333333333333333333";
+            mark_trusted_snapshot_git_pinned_dir(&slides, rev);
+            fs::write(
+                root.join("lake-manifest.json"),
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "version": "1.1.0",
+                    "packagesDir": ".lake/packages",
+                    "packages": [{
+                        "type": "git",
+                        "name": "slides",
+                        "rev": rev,
+                        "url": "https://example.invalid/slides",
+                        "inherited": false,
+                        "configFile": "lakefile.lean"
+                    }]
+                }))?,
+            )?;
+            let mut cfg = resolve_project_config_with_trust(root, false)?;
+            let fake_githash = "0123456789abcdef0123456789abcdef01234567";
+            cfg.lean_githash = fake_githash.to_string();
+            cfg.lean_bin = PathBuf::from("/bin/true");
+            cfg.toolchain_lib_lean = PathBuf::new();
+            let pkg = cfg
+                .dep_pkgs
+                .iter()
+                .find(|p| p.name == "slides")
+                .unwrap()
+                .clone();
+            let olean_bytes = {
+                let mut b = vec![0u8; 88];
+                b[0..5].copy_from_slice(b"olean");
+                b[5] = 2;
+                b[6] = 1;
+                b[7..13].copy_from_slice(b"4.31.0");
+                b[40..80].copy_from_slice(fake_githash.as_bytes());
+                b
+            };
+            // A Lake-style `.olean` whose trace no candidate reproduces: only the pinned trust
+            // can verify it.
+            for (_, module, _, _) in rows {
+                let spec = resolve_module_in_package(&pkg, false, module).expect("module spec");
+                let olean = spec_olean_path(&spec);
+                fs::create_dir_all(olean.parent().unwrap())?;
+                fs::write(&olean, &olean_bytes)?;
+                let ilean = olean.with_extension("ilean");
+                fs::write(&ilean, b"{}")?;
+                let (o_h, i_h) = (lake_hash_bytes(&olean_bytes), lake_hash_bytes(b"{}"));
+                fs::write(format!("{}.hash", olean.display()), format!("{o_h:016x}"))?;
+                fs::write(format!("{}.hash", ilean.display()), format!("{i_h:016x}"))?;
+                let trace = serde_json::json!({
+                    "schemaVersion": "2025-09-10",
+                    "depHash": "123456789abcdef0",
+                    "outputs": {
+                        "m": false,
+                        "o": [format!("{o_h:016x}.olean")],
+                        "i": format!("{i_h:016x}.ilean")
+                    }
+                });
+                fs::write(olean.with_extension("trace"), serde_json::to_vec(&trace)?)?;
+            }
+            let mut got = Vec::new();
+            let mut want = Vec::new();
+            for (a, module, plain, extra) in rows {
+                let reused = if pkg_extra { extra } else { plain };
+                let spec = resolve_module_in_package(&pkg, false, module).expect("module spec");
+                let mut cache = LakeClosureCache {
+                    ignore_mtime_skew: true,
+                    ..Default::default()
+                };
+                let mut visiting = HashSet::new();
+                let verified =
+                    lake_closure_export_info(&cfg, &spec, true, &mut cache, &mut visiting)
+                        .is_some();
+                let admitted = build_module_dag(&cfg, &[a.to_string()]).is_ok_and(|dag| {
+                    dag.nodes
+                        .get(a)
+                        .is_some_and(|n| n.external_olean_deps.iter().any(|(m, _)| m == module))
+                });
+                // The precompiling candidate's row is decided by the closure export's own
+                // native-artifact check, which needs a `.c` this fixture does not write, not by
+                // the pinned trust: the trust keeps its pin for such a candidate
+                // (`test_pinned_trust_cell_sf1_keeps_the_pin_for_a_precompiling_library`).
+                got.push((tag, module, verified, admitted));
+                want.push((tag, module, reused, reused));
+            }
+            assert_eq!(got, want);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// The pinned trust reads every library that can build the module, not only the candidate
+    /// whose `target_needs` allow it: a dual-homed module whose other covering library has a field
+    /// the reader did not read is not verified on the pin, whichever of the two is declared last
+    /// (the one Lake builds it under, by this repository's model), while a module whose covering
+    /// libraries are all clean, and a module with one covering library, still are.
+    #[test]
+    fn test_pinned_trust_reads_every_library_that_can_build_the_module() -> Result<()> {
+        let dir = make_temp_test_dir("pinned_trust_every_covering_lib");
+        let root = dir.as_path();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+        fs::write(
+            root.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app where\nlean_lib App\n",
+        )?;
+        fs::write(root.join("App.lean"), "prelude\ndef vApp : Nat := 1\n")?;
+        let slides = root.join(".lake/packages/slides");
+        fs::create_dir_all(&slides)?;
+        let body = concat!(
+            "import Lake\nopen Lake DSL\npackage slides where\n",
+            "lean_lib Base\n",
+            // The clean candidate first, the unread co-covering library last.
+            "lean_lib DualA where\n  roots := #[`Dual]\n  needs := #[Base]\n",
+            "lean_lib DualB where\n  roots := #[`Dual]\n  extraDepTargets := #[`Base]\n",
+            // The unread co-covering library first, the clean candidate last.
+            "lean_lib FirstB where\n  roots := #[`First]\n  extraDepTargets := #[`Base]\n",
+            "lean_lib FirstA where\n  roots := #[`First]\n  needs := #[Base]\n",
+            // Two clean covering libraries.
+            "lean_lib PairA where\n  roots := #[`Pair]\n  needs := #[Base]\n",
+            "lean_lib PairB where\n  roots := #[`Pair]\n",
+            // One covering library.
+            "lean_lib Solo where\n  needs := #[Base]\n",
+        );
+        fs::write(slides.join("lakefile.lean"), body)?;
+        for module in ["Base", "Dual", "First", "Pair", "Solo"] {
+            let src = format!("prelude\ndef v{module} : Nat := 1\n");
+            fs::write(slides.join(format!("{module}.lean")), src)?;
+        }
+        let rev = "4444444444444444444444444444444444444444";
+        mark_trusted_snapshot_git_pinned_dir(&slides, rev);
+        fs::write(
+            root.join("lake-manifest.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "packages": [{
+                    "type": "git",
+                    "name": "slides",
+                    "rev": rev,
+                    "url": "https://example.invalid/slides",
+                    "inherited": false,
+                    "configFile": "lakefile.lean"
+                }]
+            }))?,
+        )?;
+        let mut cfg = resolve_project_config_with_trust(root, false)?;
+        let fake_githash = "0123456789abcdef0123456789abcdef01234567";
+        cfg.lean_githash = fake_githash.to_string();
+        cfg.lean_bin = PathBuf::from("/bin/true");
+        cfg.toolchain_lib_lean = PathBuf::new();
+        let pkg = cfg
+            .dep_pkgs
+            .iter()
+            .find(|p| p.name == "slides")
+            .unwrap()
+            .clone();
+        let olean_bytes = {
+            let mut b = vec![0u8; 88];
+            b[0..5].copy_from_slice(b"olean");
+            b[5] = 2;
+            b[6] = 1;
+            b[7..13].copy_from_slice(b"4.31.0");
+            b[40..80].copy_from_slice(fake_githash.as_bytes());
+            b
+        };
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        for (module, builder, reused) in [
+            ("Dual", "DualB", false),
+            ("First", "FirstA", false),
+            ("Pair", "PairB", true),
+            ("Solo", "Solo", true),
+        ] {
+            let spec = resolve_module_in_package(&pkg, false, module).expect("module spec");
+            // A Lake-style `.olean` whose trace no candidate reproduces: only the pinned trust
+            // can verify it.
+            let olean = spec_olean_path(&spec);
+            fs::create_dir_all(olean.parent().unwrap())?;
+            fs::write(&olean, &olean_bytes)?;
+            let ilean = olean.with_extension("ilean");
+            fs::write(&ilean, b"{}")?;
+            let (o_h, i_h) = (lake_hash_bytes(&olean_bytes), lake_hash_bytes(b"{}"));
+            fs::write(format!("{}.hash", olean.display()), format!("{o_h:016x}"))?;
+            fs::write(format!("{}.hash", ilean.display()), format!("{i_h:016x}"))?;
+            let trace = serde_json::json!({
+                "schemaVersion": "2025-09-10",
+                "depHash": "123456789abcdef0",
+                "outputs": {
+                    "m": false,
+                    "o": [format!("{o_h:016x}.olean")],
+                    "i": format!("{i_h:016x}.ilean")
+                }
+            });
+            fs::write(olean.with_extension("trace"), serde_json::to_vec(&trace)?)?;
+            let mut cache = LakeClosureCache {
+                ignore_mtime_skew: true,
+                ..Default::default()
+            };
+            let mut visiting = HashSet::new();
+            let verified =
+                lake_closure_export_info(&cfg, &spec, true, &mut cache, &mut visiting).is_some();
+            got.push((module, spec.target_name.clone(), verified));
+            want.push((module, builder.to_string(), reused));
+        }
+        assert_eq!(got, want);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Lake builds an executable's root as the one module of a library made from the
+    /// executable's config, its `needs` included, and that build writes the same `.olean` an
+    /// import of the module reads. So the pinned trust for a module a library covers also reads
+    /// every executable whose root is the module: a module whose executable needs another
+    /// package's target is not verified on the pin, whether the spec is the import's (the
+    /// library) or the executable's. The test asserts only these refusals: whether Lake would
+    /// keep the `.olean` of the other modules is not decided by anything this synthetic
+    /// toolchain runs, so no row here expects the trust to admit one.
+    #[test]
+    fn test_pinned_trust_reads_every_executable_whose_root_is_the_module() -> Result<()> {
+        let dir = make_temp_test_dir("pinned_trust_exe_root");
+        let root = dir.as_path();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+        fs::write(
+            root.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app where\nlean_lib App\n",
+        )?;
+        fs::write(root.join("App.lean"), "prelude\ndef vApp : Nat := 1\n")?;
+        let slides = root.join(".lake/packages/slides");
+        fs::create_dir_all(&slides)?;
+        let body = concat!(
+            "import Lake\nopen Lake DSL\npackage slides where\n",
+            "lean_lib Base\n",
+            // The executable whose root the library covers needs another package's target.
+            "lean_lib Lx where\n  roots := #[`X]\n  needs := #[Base]\n",
+            "lean_exe Ex where\n  root := `X\n  needs := #[`@helper/«helper-tool»]\n",
+            // The executable needs nothing.
+            "lean_lib Ly where\n  roots := #[`Y]\n  needs := #[Base]\n",
+            "lean_exe Ey where\n  root := `Y\n",
+            // The executable needs a sibling library.
+            "lean_lib Lz where\n  roots := #[`Z]\n  needs := #[Base]\n",
+            "lean_exe Ez where\n  root := `Z\n  needs := #[Base]\n",
+        );
+        fs::write(slides.join("lakefile.lean"), body)?;
+        for module in ["Base", "X", "Y", "Z"] {
+            let src = format!("prelude\ndef v{module} : Nat := 1\n");
+            fs::write(slides.join(format!("{module}.lean")), src)?;
+        }
+        let rev = "4444444444444444444444444444444444444444";
+        mark_trusted_snapshot_git_pinned_dir(&slides, rev);
+        fs::write(
+            root.join("lake-manifest.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "packages": [{
+                    "type": "git",
+                    "name": "slides",
+                    "rev": rev,
+                    "url": "https://example.invalid/slides",
+                    "inherited": false,
+                    "configFile": "lakefile.lean"
+                }]
+            }))?,
+        )?;
+        let mut cfg = resolve_project_config_with_trust(root, false)?;
+        let fake_githash = "0123456789abcdef0123456789abcdef01234567";
+        cfg.lean_githash = fake_githash.to_string();
+        cfg.lean_bin = PathBuf::from("/bin/true");
+        cfg.toolchain_lib_lean = PathBuf::new();
+        let pkg = cfg
+            .dep_pkgs
+            .iter()
+            .find(|p| p.name == "slides")
+            .unwrap()
+            .clone();
+        let olean_bytes = {
+            let mut b = vec![0u8; 88];
+            b[0..5].copy_from_slice(b"olean");
+            b[5] = 2;
+            b[6] = 1;
+            b[7..13].copy_from_slice(b"4.31.0");
+            b[40..80].copy_from_slice(fake_githash.as_bytes());
+            b
+        };
+        let mut got = Vec::new();
+        let mut want = Vec::new();
+        // (module, the spec is the import's (`findModule?`), the spec's target, verified)
+        for (module, importable, target, reused) in
+            [("X", true, "Lx", false), ("X", false, "Ex", false)]
+        {
+            let spec = if importable {
+                resolve_importable_module_in_package(&pkg, false, module)
+            } else {
+                resolve_module_in_package(&pkg, false, module)
+            }
+            .expect("module spec");
+            // A Lake-style `.olean` whose trace no candidate reproduces: only the pinned trust
+            // can verify it.
+            let olean = spec_olean_path(&spec);
+            fs::create_dir_all(olean.parent().unwrap())?;
+            fs::write(&olean, &olean_bytes)?;
+            let ilean = olean.with_extension("ilean");
+            fs::write(&ilean, b"{}")?;
+            let (o_h, i_h) = (lake_hash_bytes(&olean_bytes), lake_hash_bytes(b"{}"));
+            fs::write(format!("{}.hash", olean.display()), format!("{o_h:016x}"))?;
+            fs::write(format!("{}.hash", ilean.display()), format!("{i_h:016x}"))?;
+            let trace = serde_json::json!({
+                "schemaVersion": "2025-09-10",
+                "depHash": "123456789abcdef0",
+                "outputs": {
+                    "m": false,
+                    "o": [format!("{o_h:016x}.olean")],
+                    "i": format!("{i_h:016x}.ilean")
+                }
+            });
+            fs::write(olean.with_extension("trace"), serde_json::to_vec(&trace)?)?;
+            let mut cache = LakeClosureCache {
+                ignore_mtime_skew: true,
+                ..Default::default()
+            };
+            let mut visiting = HashSet::new();
+            let verified =
+                lake_closure_export_info(&cfg, &spec, true, &mut cache, &mut visiting).is_some();
+            got.push((module, spec.target_name.clone(), verified));
+            want.push((module, target.to_string(), reused));
+        }
+        assert_eq!(got, want);
+        // WHY the rows refuse, and the positive control the fixture's other declarations are
+        // for: the refusal layer itself admits `Ey` (its executable needs nothing) and `Ez`
+        // (it needs a sibling library, followed and read clean), and refuses both of `X`'s
+        // specs for the package-qualified target `Ex` needs. A broken fixture (a wrong header
+        // offset, a malformed trace) cannot forge these reads: they never touch the `.olean`s.
+        for (module, target, is_exe, read) in [
+            ("X", "Lx", false, Err(PinnedTrustRefusal::PackageQualified)),
+            ("X", "Ex", true, Err(PinnedTrustRefusal::PackageQualified)),
+            ("Y", "Ey", true, Ok(())),
+            ("Z", "Ez", true, Ok(())),
+        ] {
+            assert_eq!(
+                pinned_trust_targets_refusal(&cfg, &pkg.pkg_root, target, is_exe, module),
+                read,
+                "{module}/{target}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// One project with one pinned dependency `slides` whose lakefile declares `lean_lib Base`
+    /// and then `extra`, an importer `R` of `module`, and a Lake-style `.olean` for `module`
+    /// whose trace no candidate reproduces (with a `.c` and its sidecar, so the native check
+    /// does not decide the row). Returns the pinned trust's answer for the module's spec (the
+    /// import's when `importable`, else the target's), whether the closure verifier accepts it,
+    /// and whether the importer's DAG admits it.
+    fn pinned_trust_cell_row(
+        cell: &str,
+        extra: &str,
+        module: &str,
+        importable: bool,
+    ) -> Result<String> {
+        let dir = make_temp_test_dir(&format!("pinned_trust_cell_{cell}"));
+        let root = dir.as_path();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.31.0\n")?;
+        fs::write(
+            root.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app where\nlean_lib R\n",
+        )?;
+        fs::write(
+            root.join("R.lean"),
+            format!("prelude\nimport {module}\ndef vR : Nat := 1\n"),
+        )?;
+        let slides = root.join(".lake/packages/slides");
+        fs::create_dir_all(&slides)?;
+        let body =
+            format!("import Lake\nopen Lake DSL\npackage slides where\nlean_lib Base\n{extra}");
+        fs::write(slides.join("lakefile.lean"), body)?;
+        for m in ["Base", module, "Mid2"] {
+            fs::write(
+                slides.join(format!("{m}.lean")),
+                format!("prelude\ndef v{m} : Nat := 1\n"),
+            )?;
+        }
+        let rev = "5555555555555555555555555555555555555555";
+        mark_trusted_snapshot_git_pinned_dir(&slides, rev);
+        fs::write(
+            root.join("lake-manifest.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "packages": [{
+                    "type": "git",
+                    "name": "slides",
+                    "rev": rev,
+                    "url": "https://example.invalid/slides",
+                    "inherited": false,
+                    "configFile": "lakefile.lean"
+                }]
+            }))?,
+        )?;
+        let fake_githash = "0123456789abcdef0123456789abcdef01234567";
+        let mut cfg = resolve_project_config_with_trust(root, false)?;
+        cfg.lean_githash = fake_githash.to_string();
+        cfg.lean_bin = PathBuf::from("/bin/true");
+        cfg.toolchain_lib_lean = PathBuf::new();
+        let pkg = cfg
+            .dep_pkgs
+            .iter()
+            .find(|p| p.name == "slides")
+            .unwrap()
+            .clone();
+        let spec = if importable {
+            resolve_importable_module_in_package(&pkg, false, module)
+        } else {
+            resolve_module_in_package(&pkg, false, module)
+        }
+        .expect("module spec");
+        let olean_bytes = {
+            let mut b = vec![0u8; 88];
+            b[0..5].copy_from_slice(b"olean");
+            b[5] = 2;
+            b[6] = 1;
+            b[7..13].copy_from_slice(b"4.31.0");
+            b[40..80].copy_from_slice(fake_githash.as_bytes());
+            b
+        };
+        let olean = spec_olean_path(&spec);
+        fs::create_dir_all(olean.parent().unwrap())?;
+        fs::write(&olean, &olean_bytes)?;
+        let ilean = olean.with_extension("ilean");
+        fs::write(&ilean, b"{}")?;
+        let (o_h, i_h) = (lake_hash_bytes(&olean_bytes), lake_hash_bytes(b"{}"));
+        fs::write(format!("{}.hash", olean.display()), format!("{o_h:016x}"))?;
+        fs::write(format!("{}.hash", ilean.display()), format!("{i_h:016x}"))?;
+        let c_bytes = b"/* cell */\n";
+        let c_h = lake_hash_bytes(c_bytes);
+        let c_path = spec
+            .build_ir_dir
+            .join(format!("{}.c", module_name_to_rel_slash(module)));
+        fs::create_dir_all(c_path.parent().unwrap())?;
+        fs::write(&c_path, c_bytes)?;
+        fs::write(format!("{}.hash", c_path.display()), format!("{c_h:016x}"))?;
+        let trace = serde_json::json!({
+            "schemaVersion": "2025-09-10",
+            "depHash": "123456789abcdef0",
+            "outputs": {
+                "m": false,
+                "o": [format!("{o_h:016x}.olean")],
+                "i": format!("{i_h:016x}.ilean"),
+                "c": format!("{c_h:016x}.c")
+            }
+        });
+        fs::write(olean.with_extension("trace"), serde_json::to_vec(&trace)?)?;
+        let grant = pinned_trust_targets_refusal(
+            &cfg,
+            &spec.pkg_root,
+            &spec.target_name,
+            spec.is_exe_target,
+            &spec.module_name,
+        );
+        let mut cache = LakeClosureCache {
+            ignore_mtime_skew: true,
+            ..Default::default()
+        };
+        let mut visiting = HashSet::new();
+        let verified =
+            lake_closure_export_info(&cfg, &spec, true, &mut cache, &mut visiting).is_some();
+        let admitted = build_module_dag(&cfg, &["R".to_string()]).is_ok_and(|dag| {
+            dag.nodes
+                .get("R")
+                .is_some_and(|n| n.external_olean_deps.iter().any(|(m, _)| m == module))
+        });
+        let _ = fs::remove_dir_all(&dir);
+        Ok(format!(
+            "{module} target={} exe={} grant={grant:?} verified={verified} admitted={admitted}",
+            spec.target_name, spec.is_exe_target
+        ))
+    }
+
+    /// SF1: a precompiling library that needs a sibling library, and no other target that can
+    /// build the module. The trust keeps its pin, as before: built with Lake 4.36.0, such a
+    /// module's `.olean` and trace are left as they are when Lake then builds an importer (it
+    /// builds only the native side for the import), so Lake keeps that build too. The importer is
+    /// still not admitted here, where the toolchain is a stand-in.
+    #[test]
+    fn test_pinned_trust_cell_sf1_keeps_the_pin_for_a_precompiling_library() -> Result<()> {
+        let row = pinned_trust_cell_row(
+            "sf1",
+            "lean_lib PrecC where\n  needs := #[Base]\n  precompileModules := true\n",
+            "PrecC",
+            true,
+        )?;
+        assert_eq!(
+            row,
+            "PrecC target=PrecC exe=false grant=Ok(()) verified=true admitted=false"
+        );
+        Ok(())
+    }
+
+    /// SF2a1: the module a needing library covers is also the root of an executable with
+    /// `extraDepTargets`, a field the reader does not read.
+    #[test]
+    fn test_pinned_trust_cell_sf2a1_refuses_an_exe_root_with_an_unread_field() -> Result<()> {
+        let row = pinned_trust_cell_row(
+            "sf2a1",
+            "lean_lib La where\n  roots := #[`Xa]\n  needs := #[Base]\nlean_exe Ea where\n  root := `Xa\n  extraDepTargets := #[`Base]\n",
+            "Xa",
+            true,
+        )?;
+        assert_eq!(
+            row,
+            "Xa target=La exe=false grant=Err(UnreadTargetConfig) verified=false admitted=false"
+        );
+        Ok(())
+    }
+
+    /// SF2a2: the module a needing library covers is also the root of an executable that passes
+    /// Lake other arguments, so the `.olean` on disk may be the executable's build.
+    #[test]
+    fn test_pinned_trust_cell_sf2a2_refuses_an_exe_root_with_other_arguments() -> Result<()> {
+        let row = pinned_trust_cell_row(
+            "sf2a2",
+            "lean_lib La where\n  roots := #[`Xa]\n  needs := #[Base]\nlean_exe Ea where\n  root := `Xa\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n",
+            "Xa",
+            true,
+        )?;
+        assert_eq!(
+            row,
+            "Xa target=La exe=false grant=Err(DivergentBuildConfig) verified=false admitted=false"
+        );
+        Ok(())
+    }
+
+    /// SF2b: the module is the root of an executable that needs a library with
+    /// `extraDepTargets`.
+    #[test]
+    fn test_pinned_trust_cell_sf2b_refuses_an_exe_needing_an_unread_library() -> Result<()> {
+        let row = pinned_trust_cell_row(
+            "sf2b",
+            "lean_lib Mid2 where\n  needs := #[Base]\n  extraDepTargets := #[`Base]\nlean_lib Lb where\n  roots := #[`Xb]\n  needs := #[Base]\nlean_exe Eb where\n  root := `Xb\n  needs := #[Mid2]\n",
+            "Xb",
+            true,
+        )?;
+        assert_eq!(
+            row,
+            "Xb target=Lb exe=false grant=Err(UnreadTargetConfig) verified=false admitted=false"
+        );
+        Ok(())
+    }
+
+    /// SF2b-exe: the same project, read with the executable's own spec.
+    #[test]
+    fn test_pinned_trust_cell_sf2b_exe_refuses_the_executable_spec() -> Result<()> {
+        let row = pinned_trust_cell_row(
+            "sf2b_exe",
+            "lean_lib Mid2 where\n  needs := #[Base]\n  extraDepTargets := #[`Base]\nlean_lib Lb where\n  roots := #[`Xb]\n  needs := #[Base]\nlean_exe Eb where\n  root := `Xb\n  needs := #[Mid2]\n",
+            "Xb",
+            false,
+        )?;
+        assert_eq!(
+            row,
+            "Xb target=Eb exe=true grant=Err(UnreadTargetConfig) verified=false admitted=false"
+        );
+        Ok(())
+    }
+
+    /// SF2c: two libraries cover the module and the last one needs another package's target.
+    #[test]
+    fn test_pinned_trust_cell_sf2c_refuses_a_package_qualified_need() -> Result<()> {
+        let row = pinned_trust_cell_row(
+            "sf2c",
+            "lean_lib Lc1 where\n  roots := #[`Xc]\n  needs := #[Base]\nlean_lib Lc2 where\n  roots := #[`Xc]\n  needs := #[`@helper/«helper-tool»]\n",
+            "Xc",
+            true,
+        )?;
+        assert_eq!(
+            row,
+            "Xc target=Lc2 exe=false grant=Err(PackageQualified) verified=false admitted=false"
+        );
+        Ok(())
+    }
+
+    /// A package-qualified name written without `«»` is plain Lean, so the lexical guard does not
+    /// track it as a reference, and in a helper's value (``def tool : Lean.Name := `@helper/tool``)
+    /// it is never read as a `needs` entry: the root refuses the helper as a top-level
+    /// declaration when the lakefile references it, a `needs` that names the helper is refused
+    /// as no declared input, and a package whose `needs` names only its input reads that input
+    /// and records no target (the unreferenced helper is inert on the root).
+    #[test]
+    fn test_plain_package_qualified_name_in_a_helper_is_never_recorded() {
+        let dir = make_temp_test_dir("needs_plain_reference_in_def");
+        let lf = dir.join("lakefile.lean");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::write(dir.join("web/index.txt"), "asset").unwrap();
+        let src = |needs: &str| {
+            format!(
+                "import Lake\nopen Lake DSL\npackage demo\n\
+                 input_dir webAssets where\n  path := \"web\"\n\
+                 def tool : Lean.Name := `@helper/tool\n\
+                 lean_lib A where\n  needs := #[{needs}]\n"
+            )
+        };
+        fs::write(&lf, src("tool")).unwrap();
+        let err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(err.contains("top-level declaration `def tool"), "{err}");
+        // With nothing referencing the helper, the root reads the lakefile and the helper is
+        // nowhere recorded: the input is read, and no needs/target/custom list names `tool`.
+        fs::write(&lf, src("webAssets")).unwrap();
+        let pkg = parse_lakefile_lean(&dir, &lf, true).unwrap();
+        assert_eq!(pkg.libs[0].needs, vec!["webAssets"]);
+        assert!(pkg.libs[0].target_needs.is_empty() && pkg.libs[0].unsupported.is_none());
+        assert!(pkg.custom_targets.is_empty() && pkg.exes.is_empty());
+        fs::write(&lf, src("tool")).unwrap();
+        for read in [
+            parse_lakefile_lean(&dir, &lf, false),
+            resolve_as_dependency(&dir),
+        ] {
+            let err = format!("{:#}", read.unwrap_err());
+            assert!(
+                err.contains("`needs` entry `tool`") && err.contains("not a previously declared"),
+                "{err}"
+            );
+        }
+        fs::write(&lf, src("webAssets")).unwrap();
+        for read in [
+            parse_lakefile_lean(&dir, &lf, false),
+            resolve_as_dependency(&dir),
+        ] {
+            let pkg = read.unwrap();
+            assert_eq!(pkg.libs[0].needs, vec!["webAssets"]);
+            assert!(pkg.libs[0].target_needs.is_empty() && pkg.libs[0].unsupported.is_none());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A reached package directory is read as a workspace dependency only when it and the root
+    /// both canonicalize and differ. The same lakefile, with a package-qualified `needs`, is read
+    /// as a dependency from another root, and the read fails closed before any parse — never
+    /// falling back to a standalone read — when the root cannot be canonicalized (it no longer
+    /// exists) or when the root is a symlink that canonicalizes to the package directory itself.
+    #[test]
+    fn test_reached_package_is_a_dependency_only_for_two_distinct_canonical_dirs() {
+        let dir = make_temp_test_dir("needs_reached_uncanonical");
+        let pkg_dir = dir.join("dep");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("lakefile.lean"),
+            concat!(
+                "import Lake\nopen Lake DSL\npackage dep\n",
+                "lean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+            ),
+        )
+        .unwrap();
+        let pkg = resolve_reached_package_config_file(&dir, &pkg_dir, None).unwrap();
+        assert_eq!(pkg.libs[0].target_needs, vec!["@helper/helper-tool"]);
+        let err = format!(
+            "{:#}",
+            resolve_reached_package_config_file(&dir.join("missing-root"), &pkg_dir, None)
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("Unresolvable package directory") && err.contains("fail-closed"),
+            "{err}"
+        );
+        #[cfg(unix)]
+        {
+            let alias = dir.join("alias-of-dep");
+            std::os::unix::fs::symlink(&pkg_dir, &alias).unwrap();
+            let err = format!(
+                "{:#}",
+                resolve_reached_package_config_file(&alias, &pkg_dir, None).unwrap_err()
+            );
+            assert!(
+                err.contains("aliases the workspace root") && err.contains("fail-closed"),
+                "{err}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A reference written in a comment is not code: comments are blanked before the guard tracks
+    /// references and before `needs` is read, so it is neither recorded nor refused, in the root, a
+    /// standalone read and a dependency alike.
+    #[test]
+    fn test_package_qualified_reference_in_a_comment_is_not_read() {
+        let dir = make_temp_test_dir("needs_reference_in_comment");
+        let lf = dir.join("lakefile.lean");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::write(dir.join("web/index.txt"), "asset").unwrap();
+        for spoof in [
+            "lean_lib A where\n  -- needs := #[`@h/«x»]\n",
+            "lean_lib A where\n  /- needs := #[`@h/«x»] -/\n",
+            "/- lean_lib B where\n  needs := #[`@h/«x»]\n-/\nlean_lib A where\n",
+            "lean_lib A where\n  needs := #[webAssets] -- , `@h/«x»]\n",
+            "lean_lib A where\n  needs := #[webAssets /- , `@h/«x» -/]\n",
+        ] {
+            let src = format!(
+                "import Lake\nopen Lake DSL\npackage demo\n\
+                 input_dir webAssets where\n  path := \"web\"\n{spoof}"
+            );
+            fs::write(&lf, &src).unwrap();
+            let readings = [
+                parse_lakefile_lean(&dir, &lf, true),
+                parse_lakefile_lean(&dir, &lf, false),
+                resolve_as_dependency(&dir),
+            ];
+            for pkg in readings {
+                let pkg = pkg.unwrap_or_else(|e| panic!("{spoof}\n=> {e:#}"));
+                assert_eq!(pkg.libs.len(), 1, "{spoof}");
+                let lib = &pkg.libs[0];
+                assert!(lib.target_needs.is_empty(), "{spoof}");
+                assert!(lib.unsupported.is_none(), "{spoof}");
+                assert!(lib.needs.iter().all(|n| n == "webAssets"), "{spoof}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An executable's `needs` may name a sibling target of a dependency exactly as a library's
+    /// may: the entry is recorded in `target_needs`, the executable is marked unsupported, and the
+    /// root fails closed.
+    #[test]
+    fn test_dependency_executable_needs_may_name_a_sibling_target() {
+        let dir = make_temp_test_dir("needs_exe_sibling");
+        let lf = dir.join("lakefile.lean");
+        fs::write(
+            &lf,
+            concat!(
+                "import Lake\nopen Lake DSL\npackage demo\nlean_lib Base\n",
+                "lean_exe tool where\n  root := `Main\n  needs := #[Base]\n",
+            ),
+        )
+        .unwrap();
+        let pkg = resolve_as_dependency(&dir).unwrap();
+        let exe = &pkg.exes[0];
+        assert!(exe.needs.is_empty());
+        assert_eq!(exe.target_needs, vec!["Base"]);
+        let why = exe.unsupported.as_deref().unwrap();
+        assert!(
+            why.contains("sibling target `Base`") && why.contains("executable `tool`"),
+            "{why}"
+        );
+        let err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(
+            err.contains("`Base`") && err.contains("fail-closed"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A manifest entry that leads back to the project root under another spelling (here `.`
+    /// with its own config file) is not a dependency: the workspace fails closed on the aliasing
+    /// entry itself — never reading it standalone, and never deferring it like an unreadable
+    /// dependency checkout — so its config cannot shadow the root package or record another
+    /// package's target.
+    #[test]
+    fn test_manifest_entry_aliasing_the_root_refuses_package_qualified_needs() {
+        let dir = make_temp_test_dir("needs_target_keys_root_alias");
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage app\nlean_lib App\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("alias.lean"),
+            concat!(
+                "import Lake\nopen Lake DSL\npackage aliased where\n  buildDir := \"out\"\n",
+                "lean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("lake-manifest.json"),
+            concat!(
+                r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": "#,
+                r#"[{"type": "path", "scope": "", "name": "aliased", "inherited": false, "#,
+                r#""dir": ".", "configFile": "alias.lean"}]}"#,
+            ),
+        )
+        .unwrap();
+        let err = format!("{:#}", resolve_project_config(&dir).unwrap_err());
+        assert!(
+            err.contains("aliases the workspace root") && err.contains("fail-closed"),
+            "{err}"
+        );
+        // The `.olean` directory reader agrees: the aliasing read fails closed, so it falls back
+        // to Lake's default directory instead of the alias's own.
+        assert_eq!(
+            resolve_package_lean_lib_dir(&dir, &dir, Some("alias.lean")),
+            dir.join(".lake/build/lib/lean")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The `.olean` directory of a dependency whose `needs` names another package's target is the
+    /// package's own (`buildDir` / `leanLibDir`), as `resolve_project_config` reads it, not Lake's
+    /// default directory, whichever spelling of the project root a caller passes (the root is
+    /// canonicalized before the two directories are compared).
+    #[test]
+    fn test_dependency_lean_lib_dir_reads_package_qualified_needs() {
+        let dir = make_temp_test_dir("needs_target_keys_lib_dir");
+        let dep = dir.join(".lake/packages/dep_pkg");
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(
+            dep.join("lakefile.lean"),
+            concat!(
+                "import Lake\nopen Lake DSL\n",
+                "package dep_pkg where\n  buildDir := \"out\"\n  leanLibDir := \"olean\"\n",
+                "lean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+            ),
+        )
+        .unwrap();
+        for root in [dir.clone(), dir.join("."), dep.join("../../..")] {
+            assert_eq!(
+                resolve_package_lean_lib_dir(&root, &dep, None),
+                dep.join("out/olean"),
+                "{}",
+                root.display()
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// End to end: a dependency library that needs another package's target resolves, only that
+    /// library's modules are refused, and a sibling library of the same package still builds.
+    #[test]
+    fn test_package_qualified_needs_refuse_only_the_needing_library() -> Result<()> {
+        let dir = make_temp_test_dir("needs_target_keys_dag");
+        let proj = dir.join("proj");
+        let dep = proj.join(".lake/packages/dep_pkg");
+        fs::create_dir_all(&dep)?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dep.join("lakefile.lean"),
+            concat!(
+                "import Lake\nopen Lake DSL\npackage dep_pkg\nlean_lib Plain\n",
+                "lean_lib Slides where\n  needs := #[`@helper/«helper-tool»]\n",
+            ),
+        )?;
+        fs::write(dep.join("Plain.lean"), "prelude\ndef plain : Nat := 1\n")?;
+        fs::write(dep.join("Slides.lean"), "prelude\ndef slides : Nat := 2\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            r#"name = "app"
+defaultTargets = ["App"]
+[[require]]
+name = "dep_pkg"
+path = ".lake/packages/dep_pkg"
+[[lean_lib]]
+name = "App"
+[[lean_lib]]
+name = "AppSlides"
+"#,
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            concat!(
+                r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": "#,
+                r#"[{"type": "path", "scope": "", "name": "dep_pkg", "inherited": false, "#,
+                r#""dir": ".lake/packages/dep_pkg", "configFile": "lakefile.lean"}]}"#,
+            ),
+        )?;
+        fs::write(
+            proj.join("App.lean"),
+            "prelude\nimport Plain\ndef app : Nat := plain\n",
+        )?;
+        fs::write(
+            proj.join("AppSlides.lean"),
+            "prelude\nimport Slides\ndef appSlides : Nat := slides\n",
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        build_module_dag(&cfg, &["App".to_string()])?;
+        let err = build_module_dag(&cfg, &["AppSlides".to_string()])
+            .expect_err("the library that needs another package's target is refused")
+            .to_string();
+        assert!(
+            err.contains("on library `Slides`")
+                && err.contains("package-qualified target `@helper/helper-tool`")
+                && err.contains("fail-closed"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -5358,13 +7255,21 @@ lean_lib Smoke where
     #[test]
     fn provenance_b1_indented_facets_semicolons_and_unknown_decls() -> Result<()> {
         let dir = make_temp_test_dir("prov_b1");
-        fs::write(dir.join("A.lean"), "def a := 1\n")?; fs::write(dir.join("B.lean"), "def b := 1\n")?;
+        fs::write(dir.join("A.lean"), "def a := 1\n")?;
+        fs::write(dir.join("B.lean"), "def b := 1\n")?;
         let (lf, tf) = (dir.join("lakefile.lean"), dir.join("lakefile.toml"));
         for (also_root, ok_src) in [
             (false, "package d\nrequire a from git\n  \"https://example.invalid/a\" @ \"main\" / \"sub\"\n  with NameMap.empty\ndef helper : Array String := #[\n  \"-O2\"\n]\npost_update pkg do\n  let _ := pkg.dir\n  let x : String := let a := \"ok\"\n    a\n  let _ := x\n  if true then\n    return ()\n  pure ()\nscript s (args) do\n  let mut r := 0\n  dbg_trace \"ok\"\n  assert! true\n  pure r\nlean_lib A\n"), (false, "package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure (pkg.dir / \"x\"))\ndef multi\n  : Array String := #[\n    \"-O2\"\n  ] ++\n    #[\"-O3\"]\n@[default_target] @[test_driver] lean_lib A where\n  needs := #[gen]\n"), (true, "/-- Package doc -/\npackage d where\n  releaseRepo? := get_config? repo\n  description := toString `Foo.«Bar» ++ toString ``Nat.add\n/-! Module doc -/\n/-- Lib doc -/\nlean_lib A\n"), (true, "package d where\n  description := if let some x := some \"\" then x else \"\"\n  homepage := if let some x := some \"\"\n    then x\n    else \"\"\nlean_lib A\n"), (true, "package d where\n  releaseRepo? := do pure \"x\"\n  buildArchive? := do\n    pure \"y\"\n  description := id \"\" ..\n  testDriver := (fun _ : UInt32 -> UInt32 => \"\") <| fun m => ~~~m\n  lintDriver := toString `with ++ toString `do ++ toString `where ++ toString `Foo.+ ++ toString `Foo.*\n  homepage := (\"\").with\n  moreLeanArgs := #[\n    \"-DautoImplicit=false\"\n  ]\nlean_lib A\n"), (true, "package d where\n  releaseRepo? := /- αααααα -/ do\n                                  pure \"x\"\n  buildArchive? := /- αααααα -/ do pure \"x\"\n                                   pure \"y\"\nlean_lib A\n"),
             (true, "package d where\n  releaseRepo? := do\n    let some x := get_config? repo | return none\n    return some x\n  buildArchive? := do\n    let some x := if true then some \"a\" else none | return none\n    let some y ← pure (some x) | return none\n    return some y\n  description := do\n    let f : Unit -> Option String\n      | () =>\n        let a : Option String := none\n        a\n    let g : Nat -> Nat\n      | 0 => 1\n      | n => n\n    let _ := g 0\n    f ()\n  homepage := let x :\n    let T : Type := String\n    T := \"ok\"\n    x\nlean_lib A\n"),
             (false, "package d\ndef h1 := (\"\").with\ndef h2 (m : UInt32) : UInt32 := ~~~m\ndef h3 := 1...5\ndef h4 :=\n  id \"\"\n    ..\ndef h5 : Nat := 1+\n  2\ndef h6 : Nat -> Nat := id ∘\n  id\ndef h7 : String := \"a\" ++do\n  return \"b\"\ndef h8 := fun\n  x => let y:\n    Nat := 1\n  x + y\ndef h9 (x : Nat) := match x with\n  | 0\n    => 1\n  | n => n\ndef h10 : String := assert! true\n  \"ok\"\ndef h11 : String := dbg_trace \"hi\"\n  \"ok\"\ndef h12 : Nat := let a := let b := 1\n    b + 1\n  a + 1\ndef h13 (c : Bool) : Nat := if c then let x := 1\n  x\nelse 0\ndef h14 : Lean.Name := `Foo++do\n  return `Bar\ndef h15 (foodecl_name : Nat) : Nat := foodecl_name%\n  2\ndef h16 := (decl_name%)\ndef h17 := decl_name%\ndef h18 : True := suffices h : True from True.intro\n  h\ndef h19 : True := suffices True by trivial\n  this\ndef h20 : True := suffices h : True\n  from True.intro\n  h\ndef h21 : True :=\n  suffices h : True\n    by trivial\n  h\ndef h22 : Prop := forall x,\n  True\ndef h23 : Prop := forall\n  (x : Nat), x = x\ndef h24 : Prop := exists\n  x : Nat, x = x\ndef h25 : Id Nat :=\n  do let x := 1\n     dbg_trace \"ok\"\n     assert! true\n     pure x\ndef h26 : Id Unit :=\n  let a : Id Unit := do\n    pure ()\n  a\ndef h27 (c1 c2 : Bool) : Id String :=\n  if c1 then\n  do if c2 then pure ()\n     pure \"a\"\nelse\n  pure \"b\"\ndef h28 (c : Bool) : String :=\n  if c then match 0 with\n    | _ => \"\"\n  else \"b\"\ndef h29 : Prop :=\n  forall _x :\n    let rec T : Type := Prop, U : Type := Prop\n    T,\n    True\ndef h30 (c : Bool) (y : Nat) : String :=\n  let a := if c then 1\n    else 2\n  let b := match y\n    with | _ => a\n  let s := id\n      \"ok\"\n  let _ := b\n  s\ndef h31 : Id Unit := do\n  letI x : Id Unit := do\n    pure ()\n    pure ()\n  x\ndef h32 : Id Unit := do\n  let mut u : Unit := ()\n  u ← dbg_trace \"hi\"\n  ← pure (pure ())\ndef h33 (y : Nat) : Id Unit :=\n  match y with\n  | 0 => do\n    let _x := 1\n  | 1 => do\n  let _x : Nat := 1\n  | 2 => do\n  let _y ← pure 1\n  | 3 => do\n  let some _z := some 1\n  | return ()\n  | _ => pure ()\ndef h34 : Id Unit := do\n  let mut xs : List Nat := [1]\n  while let _ :: tl := xs do\n    xs := tl\n  repeat\n    if true then break\n    xs := []\n  if true then do\n    pure ()\ndef h35 : Nat := let f x\n  | 0 => x\n  | n => n\n  f 1 0\npost_update pkg do\n  try\n    pure ()\n  catch e\n    => pure ()\nlean_lib A\n"),
-        ] { fs::write(&lf, format!("import Lake\nopen Lake DSL\n{ok_src}"))?; assert!(parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known && (!also_root || parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known), "{ok_src}"); }
+        ] {
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{ok_src}"))?;
+            assert!(
+                parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known
+                    && (!also_root || parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known),
+                "{ok_src}"
+            );
+        }
         for open_ok in ["open scoped Lake.DSL", "open Lake\nopen scoped DSL", "open Lake\nopen DSL", "open Lake.DSL hiding packageDeclName", "open Lake.DSL (packageDeclName)\nopen Lake DSL", "open Lake.DSL renaming packageDeclName -> pkgName\nopen Lake DSL"] {
             fs::write(&lf, format!("import Lake\n{open_ok}\npackage d\nlean_lib A\n"))?;
             assert!(parse_lakefile_lean(&dir, &lf, true)?.output_ownership_known && parse_lakefile_lean(&dir, &lf, false)?.output_ownership_known, "{open_ok}");
@@ -5400,7 +7305,19 @@ lean_lib Smoke where
             assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && !dep.output_ownership_known && dep.unsupported.is_some() && dep.default_targets.is_empty() && !dep.libs[0].is_default_target && dep.extern_libs.is_empty() && dep.custom_targets.is_empty(), "{semi_dt}: {dep:?}");
         }
         for (src, exp) in [("toString `«a»lean_exe HiddenExe", vec!["toString", "lean_exe", "HiddenExe"]), ("id `a...Lean.Name.«anonymous»lean_exe HiddenExe", vec!["id", "Lean.Name", "«anonymous»", "lean_exe", "HiddenExe"]), ("id `a...*future_cmd Foo", vec!["id", "future_cmd", "Foo"]), ("toString ```lean_exe HiddenExe", vec!["toString", "lean_exe", "HiddenExe"]), ("toString 1future_cmd Foo 0b1def Bar 0xdef", vec!["toString", "future_cmd", "Foo", "def", "Bar"])] { assert_eq!(dag::lean_tokens_by_line(src), vec![exp]); }
-        assert!(!dag::has_trailing_op("id \"\" ..") && !dag::has_trailing_op("fun m => ~~~m") && !dag::has_trailing_op("foo~m") && !dag::has_trailing_op("toString `Foo.+") && !dag::has_trailing_op("toString `Foo.*") && !dag::has_trailing_op("a...*") && !dag::has_trailing_op("decl_name%") && !dag::has_trailing_op("(decl_name%") && !dag::has_trailing_op("x := decl_name%") && !dag::has_trailing_op("\"a,\"") && ["a ~m", "1...", "1+", "(fun _ : String => \"\")$", "(\"a\" : System.FilePath)/", "let x:", "forall x,", "f ∘", "(f)∘", "a•", "x⊕", "5%", "foodecl_name%", "Foo.decl_name%", "`decl_name%"].iter().all(|s| dag::has_trailing_op(s)) && ["\"a\" ++do", "x +do", "`Foo++do", "`+Foo++do"].iter().all(|s| dag::has_open_block(s)) && !dag::has_open_block("toString `with") && !dag::has_open_block("toString `do") && !dag::has_open_block("toString `where") && !dag::has_open_block("toString `+do") && !dag::has_open_block("toString `Foo.+") && !dag::has_open_block("x.with") && !dag::has_open_block("x.do") && dag::scan_top_expr("id \"\" ..", false, true) == Some(true));
+        for no_op in ["id \"\" ..", "fun m => ~~~m", "foo~m", "toString `Foo.+", "toString `Foo.*", "a...*", "decl_name%", "(decl_name%", "x := decl_name%", "\"a,\""] {
+            assert!(!dag::has_trailing_op(no_op), "has_trailing_op must not fire: {no_op}");
+        }
+        for op in ["a ~m", "1...", "1+", "(fun _ : String => \"\")$", "(\"a\" : System.FilePath)/", "let x:", "forall x,", "f ∘", "(f)∘", "a•", "x⊕", "5%", "foodecl_name%", "Foo.decl_name%", "`decl_name%"] {
+            assert!(dag::has_trailing_op(op), "has_trailing_op must fire: {op}");
+        }
+        for open_block in ["\"a\" ++do", "x +do", "`Foo++do", "`+Foo++do"] {
+            assert!(dag::has_open_block(open_block), "has_open_block must fire: {open_block}");
+        }
+        for closed in ["toString `with", "toString `do", "toString `where", "toString `+do", "toString `Foo.+", "x.with", "x.do"] {
+            assert!(!dag::has_open_block(closed), "has_open_block must not fire: {closed}");
+        }
+        assert_eq!(dag::scan_top_expr("id \"\" ..", false, true), Some(true));
         for inc in ["fun", "fun x", "λ x", "forall", "forall x", "∀ x", "exists x", "∃ x", "Σ x", "Σ' x", "forall x,", "| 0", "match x with | 0", "match x with", "try pure () catch e", "let x", "let x:", "let x : Nat", "let x := 1", "dbg_trace \"hi\"", "idbg 1", "assert! true", "debug_assert! true", "dbg_trace \"a\"; assert! true", "do letI x := 1", "do haveI x := 1", "do let_fun x := 1", "do let_delayed x := 1", "do let_tmp x := 1", "do clear% x", "do suffices True from True.intro", "do pure <| dbg_trace \"hi\"", "do return assert! true", "do let x := let a := 1", "do let y := if true then 1", "do letI x := 1; dbg_trace \"hi\"", "do while let some x := some 1", "do while let some x := some 1 do", "by", "by exact", "by apply", "by refine", "suffices True", "suffices True from True.intro", "show Nat", "if true", "if true then 1", "if let some x := some \"\"", "`Foo++do", "foodecl_name%", "\"a\" ++do", "x +do", "1+", "(fun _ : String => \"\")$", "f ∘"] { assert!(!dag::ExprState::from_rhs(inc, 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()), "{inc}"); }
         for comp in ["if let some x := some \"\" then x else \"\"", "let x := 1; x", "dbg_trace \"a\"; assert! true; 1", "do let x := 1", "do have x := 1", "do dbg_trace \"hi\"", "do assert! true", "do let x := 1; dbg_trace \"hi\"", "do letI x := 1; dbg_trace \"hi\"; pure x", "do let x ← dbg_trace \"hi\"", "do pure <| ← dbg_trace \"hi\"", "do while let some x := some 1 do pure x", "by trivial", "by exact 0", "forall x : Nat, x = x", "forall {α : Type} [Inhabited α] (x : α), x = x", "exists x : Nat, x = x", "Σ x : Type, x", "decl_name%", "(decl_name%)"] { assert!(dag::ExprState::from_rhs(comp, 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()), "{comp}"); }
         for capped_ok in ["get_config? repo", "println! \"hi\"", "nat_lit 0", "eval_prec max", "eval_prio default", "throwError \"e\"", "throwErrorAt s \"e\"", "by? exact 0", "include_str \"a\"", "trace[Meta.debug] \"hi\"", "Macro.trace[Meta.debug] \"hi\"", "reportIssue! \"hi\"", "json% null", "~~~0"] {
@@ -5409,7 +7326,8 @@ lean_lib Smoke where
         }
         for bad_expr in ["toString `«a»lean_exe HiddenExe", "id `a...Lean.Name.«anonymous»lean_exe HiddenExe", "id `a...*future_cmd Foo", "toString ```lean_exe HiddenExe", "id \"\"future_cmd Foo", "id (\"\")future_cmd Foo", "toString ()future_cmd Foo", "toString #[0]future_cmd Foo", "toString 1future_cmd Foo", "1future_zero_cmd", "0x", "1e", "1_future_cmd", "foo~m", "id \"\".."] { assert_eq!(dag::scan_top_expr(bad_expr, false, true), None, "{bad_expr}"); }
         let assert_bad_lean = |body: &str| -> Result<()> {
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{body}"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err(), "root must reject: {body}");
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\n{body}"))?;
+            assert!(parse_lakefile_lean(&dir, &lf, true).is_err(), "root must reject: {body}");
             if let Ok(dep) = parse_lakefile_lean(&dir, &lf, false) { assert!(!dep.output_ownership_known && dep.unsupported.is_some(), "dep must clear provenance: {body}"); }
             Ok(())
         };
@@ -5424,23 +7342,43 @@ lean_lib Smoke where
         ] { assert_bad_lean(bad)?; }
         let (d36_if, d36_else, d36_m) = ("if true then ".repeat(36), " else 0".repeat(36), "match 0 with | _ => ".repeat(36));
         assert!(dag::ExprState::from_rhs(&format!("{d36_if}1{d36_else}"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && !dag::ExprState::from_rhs(&format!("{d36_if}1{}", " else 0".repeat(35)), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && dag::ExprState::from_rhs(&format!("do {d36_if}pure ()"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && dag::ExprState::from_rhs(&format!("{d36_m}1"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()) && !dag::ExprState::from_rhs(&format!("{d36_m}match 0 with"), 0, 0, 0, false, true).flatten().is_some_and(|e| e.is_complete()));
-        fs::write(&lf, "import Lake\npackage d\nlean_lib A\n")?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_ok_and(|d| !d.output_ownership_known && d.unsupported.is_some() && d.libs.is_empty()));
+        fs::write(&lf, "import Lake\npackage d\nlean_lib A\n")?;
+        assert!(
+            parse_lakefile_lean(&dir, &lf, true).is_err()
+                && parse_lakefile_lean(&dir, &lf, false)
+                    .is_ok_and(|d| !d.output_ownership_known && d.unsupported.is_some() && d.libs.is_empty())
+        );
         for kw_stmt in [
             "module_facet mf (m : Module) : Unit := pure (Job.pure ())", "package_facet pf (p : Package) : Unit := pure (Job.pure ())", "library_facet lf (l : LeanLib) : Unit := pure (Job.pure ())", "data_type mykind : ULift Nat", "configuration MyCfg where", "coinductive Co : Prop where", "recall a", "recall? a", "with_weak_namespace Ns def z := 1", "unlock_limits", "docs_to_verso a", "deprecated_module", "register_tactic_tag t \"t\"", "tactic_extension t", "recommended_spelling \"a\" for \"b\" in [a]", "register_option myOpt : Bool := { defValue := false, descr := \"x\" }", "register_builtin_option myOpt : Bool := { defValue := false, descr := \"x\" }", "register_linter_set mySet := {}", "register_simp_attr my_simp", "register_label_attr my_lbl", "register_grind_attr my_grind", "register_sym_simp_attr my_sym", "seal Nat.add", "unseal Nat.add", "grind_pattern Nat.add_comm => a + b", "init_grind_norm", "grind_annotated \"2026-01-01\"", "reset_grind_attrs%", "simproc_decl my_sp (_) := fun _ => pure .continue", "dsimproc_decl my_dsp (_) := fun _ => pure .continue", "cbv_simproc_decl my_csp (_) := fun _ => pure .continue", "grind_propagator my_prop ↑And := fun _ => pure ()", "builtin_grind_propagator my_bprop ↑And := fun _ => pure ()", "unif_hint (x : Nat) where |- x =?= x", "register_sym_simp my_ss", "register_sym_dsimp my_sds", "norm_cast_add_elim foo", "register_try?_tactic (priority := 100) trivial", "set_library_suggestions (fun _ _ => pure #[])", "def_eval_config_item cfg_i", "declare_config_elab elabCfg MyCfg", "elab_stx_quot Term.ident", "gen_injective_theorems% Nat", "reprove Nat.add_comm by rfl", "test_extern Nat.add 1 2", "show_panel_widgets [local GoalTypePanel]", "aux_def aux1 : Nat := 1", "ensure_eval_expr_instance Nat", "derive_eval_expr_instance_using_meta_eval Nat", "postprocess_traces (fun _ => pure ())", "store_traces_as my_tr",
-        ] { assert_bad_lean(&format!("package d\n{kw_stmt}\nlean_lib A\n"))?; assert_bad_lean(&format!("package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  {kw_stmt}\nlean_lib A\n"))?; }
+        ] {
+            assert_bad_lean(&format!("package d\n{kw_stmt}\nlean_lib A\n"))?;
+            assert_bad_lean(&format!("package d\ntarget gen pkg : System.FilePath := do\n  pure (Job.pure pkg.dir)\n  {kw_stmt}\nlean_lib A\n"))?;
+        }
         assert!(parse_lakefile_lean(&dir, &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mathlib-0df444a3-lakefile.lean"), false)?.output_ownership_known);
         fs::write(&tf, "name = \"d\"\nbuildType = \"debug\"\n[[lean_lib]]\nname = \"A\"\n")?;
-        let co = parse_lakefile_toml(&dir, &tf, false)?; assert!(co.output_ownership_known && co.unsupported.is_some());
+        let co = parse_lakefile_toml(&dir, &tf, false)?;
+        assert!(co.output_ownership_known && co.unsupported.is_some());
         for bad_toml in [
             "name = \"d\"\nbuildType = \"debug\"\nunknownKey = 1\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nunknownKey = 1\nbuildType = \"debug\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\n[[lean_lib]]\nname = \"A\"\ndefaultFacets = [\"custom_facet\"]\n", "name = \"d\"\ndescription = \"unclosed\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\n\"\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nkeywords = [\"\"\" \" \"\"\"]\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\nmoreLinkArgs = [\"\"\" \" \"\"\"]\n[[lean_lib]]\nname = \"A\"\n", "name = \"d\"\nkeywords = [''' ' ''']\n[[lean_exe]]\nname = \"HiddenExe\"\nroot = \"A\"\nmoreLinkArgs = [''' ' ''']\n[[lean_lib]]\nname = \"A\"\n",
-        ] { fs::write(&tf, bad_toml)?; assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && !parse_lakefile_toml(&dir, &tf, false).is_ok_and(|p| p.output_ownership_known), "{bad_toml}"); }
+        ] {
+            fs::write(&tf, bad_toml)?;
+            assert!(
+                parse_lakefile_toml(&dir, &tf, true).is_err()
+                    && !parse_lakefile_toml(&dir, &tf, false).is_ok_and(|p| p.output_ownership_known),
+                "{bad_toml}"
+            );
+        }
         for closed in ["[\"\"\" \" \"\"\"]", "[''' ' ''']", "\"\"\"\"\"\"", "''''''", "[\"\"\"a\"\"\"\" , '''b'''']"] { assert!(!dag::toml_expr_is_unclosed(closed), "{closed}"); }
         for unclosed in ["\"\"\" \" ", "''' ' ", "[\"\"\" \" \"\"\",", "\"a\\"] { assert!(dag::toml_expr_is_unclosed(unclosed), "{unclosed}"); }
         assert_eq!(dag::split_top_level_comma("\"\"\" \" , ] \"\"\", ''' ' , ] ''', \"\"\"\"\"\"")?, vec!["\"\"\" \" , ] \"\"\"", "''' ' , ] '''", "\"\"\"\"\"\""]);
         assert_eq!((dag::parse_toml_string("\"\"\" \" \"\"\"")?, dag::parse_toml_string("''' ' '''")?, dag::parse_toml_string("\"\"\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"\"")?), (" \" ".into(), " ' ".into(), "".into(), "a\"".into(), "a\"\"".into()));
         assert!(dag::parse_toml_string("\"\"\"\"\"\"\"\"\"").is_err() && crate::shm_cache::strip_toml_comment("k = [\"\"\" \" # in \"\"\", ''' ' # in '''] # out").trim() == "k = [\"\"\" \" # in \"\"\", ''' ' # in ''']");
-        let mut tq = 0u8; assert_eq!(crate::shm_cache::strip_toml_comment_state("d = \"\"\" # s1", &mut tq), "d = \"\"\" # s1");
-        assert_eq!((tq, crate::shm_cache::strip_toml_comment_state("# \"\"\" # out", &mut tq)), (2, "# \"\"\" ")); assert_eq!(tq, 0); fs::remove_dir_all(dir)?; Ok(())
+        let mut tq = 0u8;
+        assert_eq!(crate::shm_cache::strip_toml_comment_state("d = \"\"\" # s1", &mut tq), "d = \"\"\" # s1");
+        assert_eq!((tq, crate::shm_cache::strip_toml_comment_state("# \"\"\" # out", &mut tq)), (2, "# \"\"\" "));
+        assert_eq!(tq, 0);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn provenance_b2_b3_b4_and_defaults() -> Result<()> {
@@ -5473,13 +7411,49 @@ lean_lib Smoke where
         fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"custom_a\"\n")?;
         let p_lean_ln = parse_lakefile_lean(&dir, &lf, true)?;
         assert!(p_lean_ln.output_ownership_known && p_lean_ln.libs[0].lib_name.as_deref() == Some("custom_a") && p_lean_ln.libs[0].link_unsupported.is_some());
-        for bad_ln in ["/lean/../../../../../victim", "../victim", "a\\..\\victim", "sub/lib", "."] {
+        // Containment-refused stems record (`lib_name = None` + `link_unsupported`); the
+        // single-stem gate stays a root hard error and records on a dependency.
+        for (bad_ln, stem_gate) in [
+            ("/lean/../../../../../victim", false),
+            ("../victim", false),
+            ("a\\..\\victim", false),
+            ("sub/lib", true),
+            (".", true),
+        ] {
             let esc = bad_ln.replace('\\', "\\\\");
-            fs::write(&tf, format!("name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"{esc}\"\n"))?; assert!(parse_lakefile_toml(&dir, &tf, true).is_err() && parse_lakefile_toml(&dir, &tf, false).is_err(), "{bad_ln}");
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"{esc}\"\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{bad_ln}");
+            fs::write(&tf, format!("name = \"d\"\n[[lean_lib]]\nname = \"A\"\nlibName = \"{esc}\"\n"))?;
+            fs::write(&lf, format!("import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"{esc}\"\n"))?;
+            for is_root in [true, false] {
+                for parsed in [parse_lakefile_toml(&dir, &tf, is_root), parse_lakefile_lean(&dir, &lf, is_root)] {
+                    if stem_gate && is_root {
+                        let err = parsed.unwrap_err().to_string();
+                        assert!(err.contains("must be a single relative file-name stem"), "{bad_ln}: {err}");
+                        continue;
+                    }
+                    let mut pkg = parsed?;
+                    let lib_a = pkg.libs.remove(0);
+                    assert!(lib_a.lib_name.is_none(), "{bad_ln}");
+                    let why = if stem_gate { &lib_a.unsupported } else { &lib_a.link_unsupported };
+                    let text = if stem_gate { "single relative file-name stem" } else { "Custom `libName`" };
+                    assert!(why.as_deref().unwrap_or_default().contains(text), "{bad_ln}: {why:?}");
+                }
+            }
         }
-        for expr_ln in ["helper", "\"a\" ++ \"b\""] {
-            fs::write(&lf, format!("import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := {expr_ln}\n"))?; assert!(parse_lakefile_lean(&dir, &lf, true).is_err() && parse_lakefile_lean(&dir, &lf, false).is_err(), "{expr_ln}");
+        // The expression class is Passive (`lib_name` unset, `link_unsupported` records) in
+        // every reading that tolerates the lakefile. The bound-name form rides a top-level
+        // helper `def`, which the root's stricter gate refuses outright once the lakefile
+        // references it, so only the dependency reading carries the record there.
+        fs::write(&lf, "import Lake\nopen Lake DSL\ndef helper := \"x\"\npackage d\nlean_lib A where\n  libName := helper\n")?;
+        let helper_err = format!("{:#}", parse_lakefile_lean(&dir, &lf, true).unwrap_err());
+        assert!(helper_err.contains("Unsupported top-level declaration `def helper"), "{helper_err}");
+        let mut pkg = parse_lakefile_lean(&dir, &lf, false)?;
+        let lib_a = pkg.libs.remove(0);
+        assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "helper");
+        fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A where\n  libName := \"a\" ++ \"b\"\n")?;
+        for is_root in [true, false] {
+            let mut pkg = parse_lakefile_lean(&dir, &lf, is_root)?;
+            let lib_a = pkg.libs.remove(0);
+            assert!(lib_a.lib_name.is_none() && lib_a.link_unsupported.as_deref().unwrap_or_default().contains("Custom `libName`"), "expr");
         }
         fs::write(&tf, "name = \"d\"\n[[lean_lib]]\nname = \"A\"\n")?; fs::write(&lf, "import Lake\nopen Lake DSL\npackage d\nlean_lib A\n")?;
         assert!(!dag::parse_lakefile_toml_without_disk_inputs(&dir, &tf, true)?.output_ownership_known && !dag::parse_lakefile_lean_without_disk_inputs(&dir, &lf, true)?.output_ownership_known);
@@ -5491,7 +7465,8 @@ lean_lib Smoke where
     #[test]
     fn provenance_neon_open_in_pending_hdr_scope_header_and_attr_in() -> Result<()> {
         let dir = make_temp_test_dir("prov_neon");
-        fs::write(dir.join("A.lean"), "def a := 1\n")?; fs::write(dir.join("foo-bar"), "x\n")?;
+        fs::write(dir.join("A.lean"), "def a := 1\n")?;
+        fs::write(dir.join("foo-bar"), "x\n")?;
         let lf = dir.join("lakefile.lean");
         let parse = |src: &str, root: bool| { fs::write(&lf, format!("import Lake\n{src}")).map_err(anyhow::Error::from).and_then(|_| parse_lakefile_lean(&dir, &lf, root)) };
         let fail_closed = |src: &str| parse(src, true).is_err() && !parse(src, false).is_ok_and(|p| p.output_ownership_known);
@@ -5506,8 +7481,10 @@ lean_lib Smoke where
         for (first, want) in [("AB", "AB"), ("«A.B»", "«A.B»")] {
             let hdr = format!("open Lake DSL\npackage d\n@[default_target]\ntarget {first} pkg := do\n  pure (Job.pure ())\n");
             let src = format!("{hdr}open Lake in\n@[default_target]\n{c}");
-            if parse(&hdr, true).is_err() { assert!(fail_closed(&src), "{src}"); continue; } // guillemet target names need c-quotefull
-            let pb = parse(&src, true)?; eprintln!("NEON(b) default_targets={:?}", pb.default_targets);
+            // A regression that stops the header parsing at all must fail here, not pass through
+            // a fail-closed hedge (a broken parser also fails closed).
+            assert!(parse(&hdr, true).is_ok(), "{hdr}");
+            let pb = parse(&src, true)?;
             assert!(pb.output_ownership_known && pb.default_targets == [want, "C"], "{src}");
         }
         // (c) `open ... in` / `open ...\nin` inside `namespace N` / `section S` pops cleanly and keeps the enclosing `open Lake DSL`.
@@ -5517,7 +7494,8 @@ lean_lib Smoke where
         } }
         // (d) `@[default_target]\nin` is a syntax error: fail closed.
         assert!(fail_closed("open Lake DSL\n@[default_target]\nin\nlean_lib A\n"));
-        fs::remove_dir_all(dir)?; Ok(())
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
     #[test]
     fn provenance_recipe_materialization_tags_only_recipe_outputs() -> Result<()> {
@@ -6015,7 +7993,7 @@ lean_lib Smoke where
             "{error}"
         );
         assert!(
-            !resolve_requested_exe_link_targets(&cfg, &["lean-sys-core".into()])
+            !resolve_requested_exe_link_targets(&cfg, &["lean-sys-core".into()])?
                 .0
                 .is_empty()
         );
@@ -19711,10 +21689,7 @@ globs = ["Down.+"]
             pw_pkg.custom_targets,
             vec!["widgetJsAll".to_string(), "widgetJsAllDev".to_string()]
         );
-        assert_eq!(
-            pw_pkg.libs[0].custom_target_needs,
-            vec!["widgetJsAll".to_string()]
-        );
+        assert_eq!(pw_pkg.libs[0].target_needs, vec!["widgetJsAll".to_string()]);
         assert!(!workspace_lake_inputs_digest(&cfg)?.is_empty());
 
         let write_fake_leantar_artifacts = |olean_path: &Path, dep_h: u64| -> Result<()> {
@@ -21542,7 +23517,17 @@ end Fixture
         std::thread::sleep(std::time::Duration::from_nanos(ns));
     }
 
-    /// [`IMPORT_PREFETCH_FIXTURE`] built with Lake once per test process, for each test to copy.
+    /// [`IMPORT_PREFETCH_FIXTURE`] built with Lake once, for each test to copy. The built
+    /// template lives at a stable fixture-keyed path under the cargo target directory and is
+    /// reused across runs and processes, so a run leaks no built Lean project into the system
+    /// temp dir and a one-process-per-test runner pays the Lake build at most once per fixture
+    /// change. One lifecycle story: the stable dir and its `.build-*` siblings belong to the
+    /// locked sweep; an in-parent `.private-*` sibling (the flock-no-op arm, a parked publish)
+    /// is owned by its creator's lifetime flock and reclaimed by the sweep's unowned-dir arm
+    /// or by `cargo clean`; the one build outside the parent (a failed lock take builds in the
+    /// system temp dir, because the stable parent is exactly what refused the lock) is the OS
+    /// temp reaper's. A filesystem with no usable flock never runs the locked sweep, so its
+    /// `Ok(None)`-arm dirs wait for `cargo clean`.
     enum PrefetchTemplate {
         Built(PathBuf),
         /// No `lake` runs in the fixture's `app/`, for this reason.
@@ -21550,42 +23535,391 @@ end Fixture
         Failed(String),
     }
 
-    /// Left in place for the life of the test process.
+    /// Resolved once per process; the directory itself persists across processes.
     static IMPORT_PREFETCH_TEMPLATE: std::sync::OnceLock<PrefetchTemplate> = std::sync::OnceLock::new();
 
-    fn build_import_prefetch_template() -> PrefetchTemplate {
-        let dir = make_temp_test_dir("import_prefetch_template");
-        let built = (|| -> Result<Option<String>> {
-            for (rel, body) in IMPORT_PREFETCH_FIXTURE {
-                let path = dir.join(rel);
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(path, body)?;
-            }
-            // From `app/`, so that elan resolves the fixture's own `lean-toolchain`, not whatever
-            // the test process's directory or the default toolchain would select.
-            match Command::new("lake").arg("--version").current_dir(dir.join("app")).output() {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    return Ok(Some(format!("`lake --version` failed ({}): {}", out.status, stderr.trim())));
-                }
-                Err(e) => return Ok(Some(format!("no `lake` on PATH ({e})"))),
-            }
-            let out = Command::new("lake")
-                .args(["build", "App"])
-                .env("LEAN_NUM_THREADS", "2")
-                .current_dir(dir.join("app"))
-                .output()?;
-            anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
-            Ok(None)
-        })();
-        if !matches!(built, Ok(None)) {
-            let _ = fs::remove_dir_all(&dir);
+    /// Where the built template lives: keyed by a hash of [`IMPORT_PREFETCH_FIXTURE`], so a
+    /// fixture change builds a fresh template instead of reusing a stale one. Stale keys go with
+    /// the target directory (`cargo clean`).
+    fn import_prefetch_template_dir() -> PathBuf {
+        let mut fixture = blake3::Hasher::new();
+        for (rel, body) in IMPORT_PREFETCH_FIXTURE {
+            fixture.update(rel.as_bytes());
+            fixture.update(&[0]);
+            fixture.update(body.as_bytes());
+            fixture.update(&[0]);
         }
+        // A recipe change or a host toolchain swap must build a fresh template (a stale key
+        // would silently reuse another recipe's or another Lean's artifacts), and a host that
+        // LOSES `lake` must re-reach the NoLake skip instead of a marker-served Built.
+        fixture.update(PREFETCH_TEMPLATE_RECIPE_VERSION.as_bytes());
+        fixture.update(&[0]);
+        fixture.update(lake_version_for_template_key().as_bytes());
+        fixture.update(&[0]);
+        let hex = fixture.finalize().to_hex();
+        prefetch_template_base().join(format!("import_prefetch_template_{}", &hex.as_str()[..16]))
+    }
+
+    /// Where the template and every scratch beside it live, so residue goes with the target
+    /// directory (`cargo clean`) and never lingers in the system temp dir.
+    fn prefetch_template_base() -> PathBuf {
+        // CARGO_TARGET_TMPDIR is a compile-time constant cargo sets for integration tests and
+        // benches only, never in a running test's environment, so it is read with `option_env!`.
+        // A relative CARGO_TARGET_DIR resolves against the cwd cargo was invoked from, which a
+        // test process cannot know (its own cwd would land the template inside the source
+        // tree): take the manifest-relative fallback for any relative value.
+        let manifest_target = || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        match option_env!("CARGO_TARGET_TMPDIR") {
+            Some(t) => PathBuf::from(t),
+            None => std::env::var_os("CARGO_TARGET_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(manifest_target)
+                .join("tmp"),
+        }
+    }
+
+    /// The template recipe's version: bump on any change to the fixture-write/build steps OR
+    /// to the sibling-dir protocol, so an old key never serves a template an older recipe
+    /// built and two protocols never share one name prefix (v3: `.private-*` dirs carry their
+    /// owner's lifetime flock, and the locked sweep's unowned-dir arm trusts that - a
+    /// pre-v3 binary's private dirs, which hold no such lock, stay under their own prefix).
+    const PREFETCH_TEMPLATE_RECIPE_VERSION: &str = "prefetch-template-recipe-v3";
+
+    /// `lake --version` on this host, one spawn per test process, for the template key. Probed
+    /// from a scratch directory carrying the FIXTURE's `lean-toolchain`, the same toolchain
+    /// `build_prefetch_template_into` builds with (it runs from `app/` for exactly that reason):
+    /// keyed on the default toolchain's lake instead, a default bump would rebuild an identical
+    /// template, and uninstalling the fixture toolchain while a default remains would keep
+    /// serving a stale `Built` marker where the build now reaches the NoLake skip.
+    fn lake_version_for_template_key() -> &'static str {
+        static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        V.get_or_init(|| {
+            let toolchain = IMPORT_PREFETCH_FIXTURE
+                .iter()
+                .find(|(rel, _)| *rel == "app/lean-toolchain")
+                .map(|(_, body)| *body)
+                .unwrap_or_default();
+            let probe = prefetch_template_base().join(format!(
+                "import_prefetch_lakev_probe_{}_{}",
+                std::process::id(),
+                crate::pack::next_tmp_id()
+            ));
+            let ver = (|| -> std::io::Result<String> {
+                fs::create_dir_all(&probe)?;
+                fs::write(probe.join("lean-toolchain"), toolchain)?;
+                let o = Command::new("lake").arg("--version").current_dir(&probe).output()?;
+                Ok(if o.status.success() {
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                } else {
+                    format!("lake-version-exit-{}", o.status)
+                })
+            })()
+            .unwrap_or_else(|e| format!("no-lake-{:?}", e.kind()));
+            let _ = fs::remove_dir_all(&probe);
+            ver
+        })
+    }
+
+    /// Writes the fixture into `dir`, runs the Lake build there, and writes the ok marker.
+    /// `Ok(None)` = built; `Ok(Some(why))` = no usable `lake` (the NoLake skip); `Err` = failed.
+    fn build_prefetch_template_into(dir: &Path) -> Result<Option<String>> {
+        fs::create_dir_all(dir)?;
+        for (rel, body) in IMPORT_PREFETCH_FIXTURE {
+            let path = dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
+        // From `app/`, so that elan resolves the fixture's own `lean-toolchain`, not whatever
+        // the test process's directory or the default toolchain would select.
+        match Command::new("lake").arg("--version").current_dir(dir.join("app")).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Ok(Some(format!("`lake --version` failed ({}): {}", out.status, stderr.trim())));
+            }
+            Err(e) => return Ok(Some(format!("no `lake` on PATH ({e})"))),
+        }
+        let out = Command::new("lake")
+            .args(["build", "App"])
+            .env("LEAN_NUM_THREADS", "2")
+            .current_dir(dir.join("app"))
+            .output()?;
+        anyhow::ensure!(out.status.success(), "lake build App: {}", String::from_utf8_lossy(&out.stderr));
+        fs::write(dir.join(".template-ok"), "built\n")?;
+        Ok(None)
+    }
+
+    /// A fresh `.private-*` sibling NAME beside the stable template: pid + a per-process
+    /// counter + a random nonce. Pids and counters both COLLIDE across pid namespaces sharing
+    /// one target directory (every bwrap `--unshare-pid` sandbox can get the same small pid
+    /// and the same counter sequence), so the nonce is what keeps one process off another's
+    /// live dir, and the claim is `create_dir` - never `create_dir_all`, never a pre-remove -
+    /// so even a full collision surfaces as `EEXIST` instead of deleting a dir nobody proved
+    /// unowned.
+    fn private_sibling_name(stable_name: &str) -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        format!(
+            "{stable_name}.private-{}-{}-{nonce:016x}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        )
+    }
+
+    /// The one (parent, name) reading behind every process-private `.private-*` sibling of the
+    /// stable template (the suffix sits outside the locked sweep's `{name}.build-*` prefix; the
+    /// owner holds a shared flock on [`PRIVATE_OWNER_LOCK`] inside it for the process's
+    /// lifetime; the sweep removes only what an exclusive try-take proves unowned; `cargo
+    /// clean` reclaims the rest). `None` for a stable path with no real parent or no UTF-8
+    /// file name, so no caller can fall back to `.` and park into the process CWD while its
+    /// sibling arm returns `Failed` for the same shape.
+    fn private_parent_and_name(stable: &Path) -> Option<(&Path, &str)> {
+        let parent = stable.parent().filter(|p| !p.as_os_str().is_empty())?;
+        Some((parent, stable.file_name().and_then(|n| n.to_str())?))
+    }
+
+    /// A stable path with no real parent must refuse (`None`), never read as `.`: the park arm
+    /// would otherwise rename a finished build into the process CWD while
+    /// [`build_private_prefetch_template`] returns `Failed` for the same stable.
+    #[test]
+    fn private_template_parent_and_name_refuses_parentless_stables() {
+        assert_eq!(private_parent_and_name(Path::new("a/b")), Some((Path::new("a"), "b")));
+        assert!(private_parent_and_name(Path::new("bare")).is_none(), "an empty parent means the CWD, which no arm may adopt");
+        assert!(private_parent_and_name(Path::new("/")).is_none());
+        let failed = matches!(
+            build_private_prefetch_template(Path::new("/")),
+            PrefetchTemplate::Failed(why) if why.contains("no parent directory")
+        );
+        assert!(failed, "a parentless stable must fail with the no-parent cause");
+    }
+
+    /// The ownership lock inside every `.private-*` dir: held SHARED by the creating process
+    /// for its lifetime from before anything is built there; the locked sweep's exclusive
+    /// try-take is what tests it.
+    const PRIVATE_OWNER_LOCK: &str = ".owner-lock";
+
+    /// Builds into a fresh process-private `.private-*` directory under `base`, first OWNING
+    /// it: the name is claimed with `create_dir` (a collision is a fresh-name retry, never a
+    /// removal), and a shared flock on [`PRIVATE_OWNER_LOCK`] inside it is held until process
+    /// exit (the guard is forgotten; one private build per process, through the template
+    /// `OnceLock`, so one fd). There is no creation race with the locked sweep to guard
+    /// against here: an in-parent private build runs only from the template lock's `Ok(None)`
+    /// arm, a domain where flock never works so no locked sweep runs at all, and the publish
+    /// park claims its dir under the very lock the sweep needs. (Two independent reviews
+    /// converged on that trace; a heterogeneous-flock mount pair would break the stable
+    /// template lock itself, which this whole file presumes uniform.)
+    fn build_private_prefetch_template_in(base: &Path, stable_name: &str) -> PrefetchTemplate {
+        let mut private = None;
+        for _ in 0..16 {
+            let candidate = base.join(private_sibling_name(stable_name));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    private = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return PrefetchTemplate::Failed(format!(
+                        "private template dir {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        let Some(private) = private else {
+            return PrefetchTemplate::Failed(format!(
+                "private template dir under {}: sixteen fresh names already existed",
+                base.display()
+            ));
+        };
+        match crate::shm_cache::acquire_flock(&private.join(PRIVATE_OWNER_LOCK), false, false) {
+            Ok(Some(guard)) => {
+                // One stat after the take: a locked sweep that won the race unlinked this dir
+                // (and its lock file) while the open fd blocked, so the lock landed on an
+                // unlinked inode. Unreachable by the trace in the doc above; the stat keeps
+                // the never-adopt-a-swept-dir invariant local instead of resting on it.
+                if !private.join(PRIVATE_OWNER_LOCK).exists() {
+                    return PrefetchTemplate::Failed(format!(
+                        "private template dir {} was swept while its owner lock was being taken",
+                        private.display()
+                    ));
+                }
+                std::mem::forget(guard);
+            }
+            // No flock on this filesystem: the sweeper's try-take answers the same, so it
+            // keeps everything here and ownership is moot.
+            Ok(None) => {}
+            Err(e) => {
+                return PrefetchTemplate::Failed(format!(
+                    "private template owner lock {}: {e}",
+                    private.join(PRIVATE_OWNER_LOCK).display()
+                ));
+            }
+        }
+        match build_prefetch_template_into(&private) {
+            Ok(None) => PrefetchTemplate::Built(private),
+            Ok(Some(why)) => {
+                let _ = fs::remove_dir_all(&private);
+                PrefetchTemplate::NoLake(why)
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&private);
+                PrefetchTemplate::Failed(format!("{e:#}"))
+            }
+        }
+    }
+
+    /// [`build_private_prefetch_template_in`] in the stable template's own parent: the
+    /// flock-no-op arm lands here, where the unowned-dir sweep arm or `cargo clean` reclaims
+    /// it.
+    fn build_private_prefetch_template(stable: &Path) -> PrefetchTemplate {
+        match private_parent_and_name(stable) {
+            Some((parent, name)) => build_private_prefetch_template_in(parent, name),
+            None => PrefetchTemplate::Failed(format!(
+                "private template dir beside {}: no parent directory",
+                stable.display()
+            )),
+        }
+    }
+
+    fn build_import_prefetch_template() -> PrefetchTemplate {
+        let stable = import_prefetch_template_dir();
+        let ok_marker = |d: &Path| d.join(".template-ok");
+        if ok_marker(&stable).is_file() {
+            return PrefetchTemplate::Built(stable);
+        }
+        // The lock file lives beside `stable`, whose parent cargo creates only for integration
+        // tests and benches: make it before locking, or `--lib` runs and relocated target dirs
+        // fail at the lock open.
+        if let Some(parent) = stable.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return PrefetchTemplate::Failed(format!("template dir {}: {e}", parent.display()));
+            }
+        }
+        // One Lake build per fixture change across processes: hold an exclusive flock around the
+        // build, re-check the marker under it, and sweep the `.build-*` siblings killed builders
+        // left (safe ONLY while the lock is held: any such sibling is then unowned). A platform
+        // whose flock is a no-op (`Ok(None)`) or a failed lock take gets a process-private build
+        // instead - never a sweep, never a publish, without the lock.
+        let lock_path = stable.with_extension("lock");
+        let lock_guard = match crate::shm_cache::acquire_flock(&lock_path, true, false) {
+            Ok(Some(g)) => g,
+            Ok(None) => return build_private_prefetch_template(&stable),
+            Err(e) => {
+                // The lock open failed INSIDE the stable parent (an unwritable target dir,
+                // say), so a `.private-*` sibling there would fail the same way: the private
+                // build goes to the system temp dir, which keeps the run going with the cause
+                // visible, and the OS temp reaper owns the cleanup (`cargo clean` cannot see
+                // it there). The flock-no-op arm above keeps the in-parent sibling: that
+                // parent is writable, its flock just does nothing.
+                eprintln!("prefetch template lock {}: {e:#}; building process-private in the system temp dir", lock_path.display());
+                let name = private_parent_and_name(&stable).map_or("import_prefetch_template", |(_, n)| n);
+                return build_private_prefetch_template_in(&std::env::temp_dir(), name);
+            }
+        };
+        let _held = lock_guard;
+        if ok_marker(&stable).is_file() {
+            return PrefetchTemplate::Built(stable);
+        }
+        if let (Some(parent), Some(name)) = (stable.parent(), stable.file_name().and_then(|n| n.to_str())) {
+            if let Ok(rd) = fs::read_dir(parent) {
+                let build_prefix = format!("{name}.build-");
+                let private_prefix = format!("{name}.private-");
+                for p in rd.flatten().map(|e| e.path()) {
+                    let Some(n) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                    if n.starts_with(&build_prefix) {
+                        // `.build-*` siblings are unowned outright under the lock.
+                        let _ = fs::remove_dir_all(&p);
+                    } else if n.starts_with(&private_prefix) {
+                        // A `.private-*` sibling is owned by its creator's lifetime shared
+                        // flock (otherwise a one-process-per-test runner piles up one built
+                        // Lake project per process): removal only under a non-blocking
+                        // EXCLUSIVE take HELD ACROSS the delete, so the unowned proof cannot
+                        // go stale between the test and the removal, and a creator blocked
+                        // on this very take lands its lock on an unlinked inode, which its
+                        // post-take stat detects (it bails rather than adopt a half-removed
+                        // dir). Namespace- and host-independent by
+                        // flock's own semantics, where a pid probe reads a foreign-namespace
+                        // owner as dead. An unsupported flock (`Ok(None)`) and every error
+                        // KEEP the entry.
+                        if let Ok(Some(_own)) = crate::shm_cache::acquire_flock(&p.join(PRIVATE_OWNER_LOCK), true, true) {
+                            let _ = fs::remove_dir_all(&p);
+                        }
+                    }
+                }
+            }
+        }
+        // Build in a process-private sibling and move it into place, so a concurrent test
+        // process never reads a half-built template.
+        let dir = stable.with_extension(format!("build-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let built = build_prefetch_template_into(&dir);
         match built {
-            Ok(None) => PrefetchTemplate::Built(dir),
-            Ok(Some(why)) => PrefetchTemplate::NoLake(why),
-            Err(e) => PrefetchTemplate::Failed(format!("{e:#}")),
+            Ok(None) => {
+                // Under the one template lock (every binary that computes this stable path
+                // derives the same lock file beside it, and the fixture key changes the path
+                // whenever the recipe changes), the marker re-check above leaves two states:
+                // `stable` is absent, or it is a stale half-build with no marker. Clear it and
+                // move the fresh build into place.
+                let _ = fs::remove_dir_all(&stable);
+                if fs::rename(&dir, &stable).is_ok() {
+                    PrefetchTemplate::Built(stable)
+                } else {
+                    // The stale dir would not clear (a foreign-owned entry, say), so the
+                    // rename keeps failing. Never hand out a `.build-<pid>` path: it outlives
+                    // this lock, and the next process's locked sweep would delete it mid-use.
+                    // Park the finished build under a FRESH `.private-*` sibling outside the
+                    // sweep's `.build-*` prefix (one rename inside one directory, so no
+                    // cross-device move can bite; a fresh nonce name, never a cleared one, so
+                    // no live dir is removed), and own it like any private build: its owner
+                    // lock keeps it alive until this process exits, and the unowned-dir sweep
+                    // arm reclaims it after. No race with a sweeper: parking happens under
+                    // the very template lock the sweep needs.
+                    let mut parked = Err(std::io::Error::new(std::io::ErrorKind::Other, "no parent directory to park beside"));
+                    for _ in 0..2 {
+                        let Some((park_parent, park_name)) = private_parent_and_name(&stable) else { break };
+                        let candidate = park_parent.join(private_sibling_name(park_name));
+                        match fs::rename(&dir, &candidate) {
+                            Ok(()) => {
+                                parked = Ok(candidate);
+                                break;
+                            }
+                            Err(e) => parked = Err(e),
+                        }
+                    }
+                    match parked {
+                        Ok(private) => {
+                            match crate::shm_cache::acquire_flock(&private.join(PRIVATE_OWNER_LOCK), false, true) {
+                                Ok(Some(guard)) => {
+                                    std::mem::forget(guard);
+                                    PrefetchTemplate::Built(private)
+                                }
+                                Ok(None) => PrefetchTemplate::Built(private),
+                                Err(e) => PrefetchTemplate::Failed(format!(
+                                    "template park owner lock {}: {e}",
+                                    private.join(PRIVATE_OWNER_LOCK).display()
+                                )),
+                            }
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_dir_all(&dir);
+                            PrefetchTemplate::Failed(format!(
+                                "template park beside {}: {e}",
+                                stable.display()
+                            ))
+                        }
+                    }
+                }
+            }
+            Ok(Some(why)) => {
+                let _ = fs::remove_dir_all(&dir);
+                PrefetchTemplate::NoLake(why)
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&dir);
+                PrefetchTemplate::Failed(format!("{e:#}"))
+            }
         }
     }
 
@@ -22803,7 +25137,10 @@ end Fixture
         fs::write(dep.join("src/verso/Verso/Parser/Lean.lean"), "import Lean.Parser\ndef p := 1\n")?;
         let literal = format!("{}@[default_target]\nlean_lib Verso where\n  srcDir := \"src/verso\"\n  roots := #[`Verso]\nlean_lib Tests where\n  globs := #[Glob.andSubmodules `VersoTests]\nlean_exe «verso-cli» where\n  root := `Cli.Main\n", refused_cfg.replace("macro \"m\" : command => `(def y := 1)\n", ""));
         fs::write(dep.join("lakefile.lean"), &literal)?;
-        for unrelated in ["import Lean\n", "import Lean.Parser\n", "import Doc\n", "import Cli\n", "import VersoX\n"] {
+        // The last entry leaves only import heads ({all, Lean}): with the claims enumerable,
+        // heads get the two targeted probes, never a tree walk that would meet
+        // `Verso/Parser/Lean.lean` by stem (#819's false positive).
+        for unrelated in ["import Lean\n", "import Lean.Parser\n", "import Doc\n", "import Cli\n", "import VersoX\n", "import all Lean.Elab\n"] {
             assert!(!refused(unrelated)?, "{unrelated}");
         }
         for importer in ["import Verso\n", "import Verso.Parser.Lean\n", "import VersoTests.A\n", "import Tests\n", "import Cli.Main.X\n", "public import all Verso.Doc\n"] {
@@ -22815,6 +25152,7 @@ end Fixture
         assert!(refused("import Lean\n")?);
         fs::remove_file(dep.join(".lake/build/lib/lean/Lean.olean"))?;
         // B02-02: a prebuilt lookup that cannot be answered (permission) is not an absence.
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let lib = dep.join(".lake/build/lib/lean");
@@ -22830,7 +25168,12 @@ end Fixture
             "run_cmd pure ()\n", "#eval 1\n", "lean_lib Dyn := {}\n", "lean_lib Multi where\n  roots := #[`A,\n    `B]\n", "import Mathlib\n", "package verso where\n  buildDir := \"o\"\n",
             // B02-01: Lake reads a field split before `:=`; the namespace reader must not treat it as absent.
             "lean_lib Split where\n  roots\n    := #[`Hidden]\n", "lean_lib SplitG where\n  globs\n    := #[`Hidden]\n", "lean_exe splitexe where\n  root\n    := `Hidden\n",
-            "lean_lib Stray where\n  srcDir := \"x\"\n  precompileModules\n", "package verso where\n  buildDir\n    := \"o\"\n"] {
+            "lean_lib Stray where\n  srcDir := \"x\"\n  precompileModules\n", "package verso where\n  buildDir\n    := \"o\"\n",
+            // B02-07: a second field behind a depth-0 `;` (Lake's `sepByIndentSemicolon`), and a
+            // column-0 continuation line.
+            "lean_lib Semi where\n  srcDir := \"x\"; roots := #[`Hidden]\n",
+            "package verso where\n  srcDir := \"src/verso\"; buildDir := \"o\"\n",
+            "roots := #[`Hidden]\n"] {
             let cfg = if dynamic.starts_with("package ") { literal.replace("package verso where\n  srcDir := \"src/verso\"\n", dynamic) } else { format!("{literal}{dynamic}") };
             fs::write(dep.join("lakefile.lean"), cfg)?;
             assert!(refused("import Lean\n")?, "{dynamic}");
@@ -23100,11 +25443,14 @@ lean_lib «Analysis» where
         Ok(())
     }
 
-    /// B02-05: a project config whose root `meta if ... require` gate read workspace source imports
-    /// is not served from `PROJECT_CONFIG_MEMO` (whose watch list omits those sources): adding an
-    /// import of the conditional package between two trusted resolutions in one memo window refuses.
+    /// B02-05: a project config whose root `meta if ... require` gate read workspace source
+    /// imports is NEVER served from `PROJECT_CONFIG_MEMO` (whose watch list omits those
+    /// sources): every resolution re-reads them, by design (`SourceImports`' own stat-guarded
+    /// memo is what keeps the repeat cheap), so an import of the conditional package added
+    /// between two resolutions refuses instead of riding a stale config.
     #[test]
     fn meta_if_config_is_not_memoized_past_a_new_conditional_import() -> Result<()> {
+        let _env = native_build_env_guard();
         let dir = make_temp_test_dir("meta_if_memo");
         let dg = dir.join(".lake/packages/doc-gen4");
         fs::create_dir_all(dg.join("DocGen4"))?;
@@ -23114,13 +25460,38 @@ lean_lib «Analysis» where
         fs::write(dir.join("lakefile.lean"), "import Lake\nopen Lake DSL\n\nmeta if get_config? env = some \"dev\" then\nrequire «doc-gen4» from git\n  \"https://github.com/leanprover/doc-gen4\" @ \"v4.36.0\"\n\npackage app\n\nlean_lib App\n")?;
         fs::write(dir.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "doc-gen4", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/doc-gen4", "configFile": "lakefile.toml"}]}"#)?;
         fs::write(dir.join("App.lean"), "def a := 1\n")?;
-        // Age every input past the stat trust window so the first resolution is memo-eligible.
-        std::thread::sleep(std::time::Duration::from_millis(2300));
+        // Age every input past the stat trust window so the resolutions below are
+        // memo-ELIGIBLE: on fresh files `PROJECT_CONFIG_MEMO` stores no config at all, and
+        // every `walks()` assertion would pass whether or not `meta if` configs are excluded
+        // from the memo. Skip visibly where this filesystem's stat signatures are never
+        // memo-trusted.
+        age_past_stat_trust_window();
+        let lf_sig = path_regular_stat_sig_nofollow(&dir.join("lakefile.lean"))
+            .ok_or_else(|| anyhow::anyhow!("stat sig missing"))?;
+        if !crate::zygote::dev_records_subsecond_timestamps(&lf_sig) {
+            eprintln!("SKIP meta_if_config_is_not_memoized_past_a_new_conditional_import: no subsecond timestamps here, so the config memo never stores");
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+        clear_project_config_memo();
+        let walks = || super::dag::META_IF_SOURCE_WALKS.with(|c| c.get());
+        let w0 = walks();
         let first = resolve_project_config(&dir);
         assert!(first.is_ok(), "nothing imports the conditional package yet: {:?}", first.err());
+        assert!(walks() > w0, "positive control: the first resolution's `meta if` gate must consult workspace source imports");
+        let w1 = walks();
+        let again = resolve_project_config(&dir);
+        assert!(again.is_ok(), "{:?}", again.err());
+        assert!(walks() > w1, "a `meta if` config is never memoized: the unchanged second resolution re-reads the sources (SourceImports' stat-guarded memo keeps that cheap)");
+        let w2 = walks();
         fs::write(dir.join("App.lean"), "import DocGen4.Output\ndef a := 1\n")?;
+        // Re-age, so the refusing resolution is denied a memo hit by the `meta if` exclusion
+        // alone, never by the rewrite's own fresh timestamp. `App.lean` is exactly what the
+        // memo's watch list omits, so without this a stale config could ride the memo here.
+        age_past_stat_trust_window();
         let err = format!("{:#}", resolve_project_config(&dir).expect_err("a new import of the `meta if` package must refuse"));
         assert!(err.contains("`meta if` in") && err.contains("may be imported"), "{err}");
+        assert!(walks() > w2, "the refusing resolution re-reads the sources too");
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

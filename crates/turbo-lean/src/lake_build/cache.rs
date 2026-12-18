@@ -1907,7 +1907,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         let (exe_targets, prep_targets) = if is_untrusted {
             (Vec::new(), effective_targets.clone())
         } else {
-            crate::module_builder::resolve_requested_exe_link_targets(&cfg, &effective_targets)
+            crate::module_builder::resolve_requested_exe_link_targets(&cfg, &effective_targets)?
         };
         let _ = crate::module_builder::build_module_dag_with_trust(&cfg, &prep_targets, is_untrusted)?;
         if !is_untrusted {
