@@ -21949,9 +21949,12 @@ end Fixture
     /// template lives at a stable fixture-keyed path under the cargo target directory and is
     /// reused across runs and processes, so a run leaks no built Lean project into the system
     /// temp dir and a one-process-per-test runner pays the Lake build at most once per fixture
-    /// change. A process that cannot hold the template lock builds a `.private-*` sibling of
-    /// the stable path instead (outside the locked sweep's `.build-*` prefix, never scanned
-    /// without the lock), which also goes with the target directory.
+    /// change. One lifecycle story: the stable dir and its `.build-*` siblings belong to the
+    /// locked sweep; an in-parent `.private-*` sibling (the flock-no-op arm, a parked publish)
+    /// is reclaimed by the sweep's dead-pid arm or by `cargo clean`; the one build outside the
+    /// parent (a failed lock take builds in the system temp dir, because the stable parent is
+    /// exactly what refused the lock) is the OS temp reaper's. A filesystem with no usable
+    /// flock never runs the locked sweep, so its `Ok(None)`-arm dirs wait for `cargo clean`.
     enum PrefetchTemplate {
         Built(PathBuf),
         /// No `lake` runs in the fixture's `app/`, for this reason.
@@ -22072,10 +22075,9 @@ end Fixture
     }
 
     /// A process-private sibling of the stable template. Its `.private-*` suffix sits outside
-    /// the locked sweep's `{name}.build-*` prefix, so it is never scanned or deleted by a
-    /// process that holds the lock, which keeps it safe to build and use WITHOUT the lock; and
-    /// it lives in the template's own parent, so `cargo clean` removes it instead of it
-    /// lingering in the system temp dir.
+    /// the locked sweep's `{name}.build-*` prefix, so no lock holder deletes it MID-USE (a
+    /// live pid keeps it); it is reclaimed once its creating process is gone (the sweep's
+    /// dead-pid arm) or with the target directory (`cargo clean`).
     fn private_prefetch_template_dir(stable: &Path) -> PathBuf {
         stable.with_extension(format!(
             "private-{}-{}",
@@ -22084,10 +22086,36 @@ end Fixture
         ))
     }
 
-    /// Builds into a process-private `.private-*` sibling: a path no other process's locked
-    /// sweep scans, for platforms or states where the template lock cannot be held.
-    fn build_private_prefetch_template(stable: &Path) -> PrefetchTemplate {
-        let private = private_prefetch_template_dir(stable);
+    /// Whether `name` is a `{stable name}.private-<pid>-*` sibling whose creating process is
+    /// DEAD, so the directory is unowned (a private dir is only ever used by its creator).
+    /// `kill(pid, 0)` answering `ESRCH` is the one removal verdict; a live pid, `EPERM`
+    /// (alive, another user's), a pid-reuse hit (reads as alive) and an unparsable name all
+    /// KEEP the entry. Meaningful only under the template lock, like the `.build-*` sweep
+    /// beside it; non-unix hosts have no cheap liveness probe here, so they keep everything.
+    fn private_pid_is_dead(name: &str, private_prefix: &str) -> bool {
+        let Some(rest) = name.strip_prefix(private_prefix) else { return false };
+        let Some(pid) = rest.split('-').next().and_then(|t| t.parse::<i32>().ok()) else { return false };
+        if pid <= 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: signal 0 performs error checking only; no signal is sent.
+            if unsafe { libc::kill(pid, 0) } == 0 {
+                return false;
+            }
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Builds into the process-private `.private-*` directory at `private`: a path no other
+    /// process's locked sweep deletes mid-use, for platforms or states where the template
+    /// lock cannot be held.
+    fn build_private_prefetch_template_at(private: PathBuf) -> PrefetchTemplate {
         let _ = fs::remove_dir_all(&private);
         match build_prefetch_template_into(&private) {
             Ok(None) => PrefetchTemplate::Built(private),
@@ -22100,6 +22128,13 @@ end Fixture
                 PrefetchTemplate::Failed(format!("{e:#}"))
             }
         }
+    }
+
+    /// [`build_private_prefetch_template_at`] in the stable template's own parent: the
+    /// flock-no-op arm and the publish park land here, where the dead-pid sweep arm or
+    /// `cargo clean` reclaims them.
+    fn build_private_prefetch_template(stable: &Path) -> PrefetchTemplate {
+        build_private_prefetch_template_at(private_prefetch_template_dir(stable))
     }
 
     fn build_import_prefetch_template() -> PrefetchTemplate {
@@ -22126,10 +22161,20 @@ end Fixture
             Ok(Some(g)) => g,
             Ok(None) => return build_private_prefetch_template(&stable),
             Err(e) => {
-                // A failed lock take used to surface as `Failed`; the private build keeps the
-                // run going, and the cause (a misconfigured target dir, say) stays visible.
-                eprintln!("prefetch template lock {}: {e:#}; building process-private", lock_path.display());
-                return build_private_prefetch_template(&stable);
+                // The base built in the system temp dir for this arm too; keep that location.
+                // The lock open failed INSIDE the stable parent (an unwritable target dir,
+                // say), so a `.private-*` sibling there would fail the same way; the private
+                // build in the temp dir keeps the run going, the cause stays visible, and the
+                // OS temp reaper owns the cleanup (`cargo clean` cannot see it there). The
+                // flock-no-op arm above keeps the in-parent sibling: that parent is writable,
+                // its flock just does nothing.
+                eprintln!("prefetch template lock {}: {e:#}; building process-private in the system temp dir", lock_path.display());
+                let name = stable.file_name().and_then(|n| n.to_str()).unwrap_or("import_prefetch_template");
+                return build_private_prefetch_template_at(std::env::temp_dir().join(format!(
+                    "{name}.private-{}-{}",
+                    std::process::id(),
+                    crate::pack::next_tmp_id()
+                )));
             }
         };
         let _held = lock_guard;
@@ -22138,8 +22183,15 @@ end Fixture
         }
         if let (Some(parent), Some(name)) = (stable.parent(), stable.file_name().and_then(|n| n.to_str())) {
             if let Ok(rd) = fs::read_dir(parent) {
+                let build_prefix = format!("{name}.build-");
+                let private_prefix = format!("{name}.private-");
                 for p in rd.flatten().map(|e| e.path()) {
-                    if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{name}.build-"))) {
+                    let Some(n) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                    // `.build-*` siblings are unowned outright under the lock; a `.private-*`
+                    // sibling is unowned once its creating process is dead (otherwise a
+                    // one-process-per-test runner on a flock-less filesystem piles up one
+                    // built Lake project per test process).
+                    if n.starts_with(&build_prefix) || private_pid_is_dead(n, &private_prefix) {
                         let _ = fs::remove_dir_all(&p);
                     }
                 }
@@ -22152,34 +22204,31 @@ end Fixture
         let built = build_prefetch_template_into(&dir);
         match built {
             Ok(None) => {
+                // Under the one template lock (every binary that computes this stable path
+                // derives the same lock file beside it, and the fixture key changes the path
+                // whenever the recipe changes), the marker re-check above leaves two states:
+                // `stable` is absent, or it is a stale half-build with no marker. Clear it and
+                // move the fresh build into place.
+                let _ = fs::remove_dir_all(&stable);
                 if fs::rename(&dir, &stable).is_ok() {
                     PrefetchTemplate::Built(stable)
-                } else if ok_marker(&stable).is_file() {
-                    // A builder on another lock file (an older binary) won the rename.
-                    let _ = fs::remove_dir_all(&dir);
-                    PrefetchTemplate::Built(stable)
                 } else {
-                    // The stable slot is unusable (a stale half-build with no marker): clear it
-                    // and move the fresh build into place, so nothing leaks a `.build-*` copy.
-                    let _ = fs::remove_dir_all(&stable);
-                    if fs::rename(&dir, &stable).is_ok() {
-                        PrefetchTemplate::Built(stable)
-                    } else {
-                        // Never hand out a `.build-<pid>` path: it outlives this lock, and the
-                        // next process's locked sweep would delete it mid-use. Park the finished
-                        // build under a `.private-*` sibling outside the sweep's prefix (one
-                        // rename inside one directory, so no cross-device move can bite).
-                        let private = private_prefetch_template_dir(&stable);
-                        let _ = fs::remove_dir_all(&private);
-                        match fs::rename(&dir, &private) {
-                            Ok(()) => PrefetchTemplate::Built(private),
-                            Err(e) => {
-                                let _ = fs::remove_dir_all(&dir);
-                                PrefetchTemplate::Failed(format!(
-                                    "template park {}: {e}",
-                                    private.display()
-                                ))
-                            }
+                    // The stale dir would not clear (a foreign-owned entry, say), so the
+                    // rename keeps failing. Never hand out a `.build-<pid>` path: it outlives
+                    // this lock, and the next process's locked sweep would delete it mid-use.
+                    // Park the finished build under a `.private-*` sibling outside the sweep's
+                    // `.build-*` prefix (one rename inside one directory, so no cross-device
+                    // move can bite); the dead-pid arm reclaims it later.
+                    let private = private_prefetch_template_dir(&stable);
+                    let _ = fs::remove_dir_all(&private);
+                    match fs::rename(&dir, &private) {
+                        Ok(()) => PrefetchTemplate::Built(private),
+                        Err(e) => {
+                            let _ = fs::remove_dir_all(&dir);
+                            PrefetchTemplate::Failed(format!(
+                                "template park {}: {e}",
+                                private.display()
+                            ))
                         }
                     }
                 }
