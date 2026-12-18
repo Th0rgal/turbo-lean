@@ -9383,6 +9383,9 @@ lean_lib Smoke where
             "pkg_config_digest": dep_pkg_cfg.config_digest,
             "workspace_config_digest": cfg_b.canonical_config_digest,
             "allowed_axioms": crate::splitter::allowed_axioms(),
+            // A manifest binds the policy identity it was written under (review B04-2B-01); an older
+            // manifest without one is stale, so the forgery must carry the current identity.
+            "kernel_policy_digest": crate::splitter::current_policy_identity(),
             "modules": {
                 "Std/Forge.lean": {
                     "src_blake3": blake3::hash(forge_src.as_bytes()).to_hex().to_string(),
