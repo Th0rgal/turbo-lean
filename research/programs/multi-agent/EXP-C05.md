@@ -283,3 +283,149 @@ Regression: the unit suites pass 197/197 (verifier, mutation, closure, scope, sp
 - Whether smaller slices (for example 4 modules, or singletons) would have lower peaks. That depends on where the RSS goes, which only a VM run with the new calibration logs can show.
 
 A Stage 2 VM would test both. It needs Director review first; no paid retry has been made.
+
+## 7. Stage 2 proposal: memory control (local model and tests only; for review before any paid work)
+
+**Status.** This is a deterministic model (`zygote/replay_model.rs`, test-only, not wired into replay) plus tests on real driver code. There is no VM and no spend. D05-01 (`85b0d53`, §6) is an interim mechanism; §7.8 lists what Stage 2 changes in it.
+
+**Corrected Stage 1 fact.** The earlier "one 4-module slice needed 34 GiB" was unsupported and is withdrawn (§5). The evidence: the stalled child (pid 177111) held a slice of **about 32 modules**. This is inferred, because the full argv was never retrieved: `wc -w` = 34 on its cmdline at seq 573/574, and `audit.rs:2116-2117` at `7fc24dd` builds binary + `--kernel-replay-closure` + one argument per module. Its observed HWM was **34,081 MiB (33.28 GiB)**. Its estimate was below a quarter of the budget, so the 4-module heavy split never applied.
+
+### 7.1 Separation
+
+| Layer | Decides | Inputs | Never does |
+| --- | --- | --- | --- |
+| Prediction | A slice's expected peak: the closure-size model, raised to a calibrated observed peak when one is known (`predict_mb`) | `.olean` closure bytes; D05-01 calibration log (observed vs estimated) | read live memory |
+| Admission | Whether a child may start now (`admit`) | effective capacity over all ancestors (§7.2); predictions; realized per-child memory | kill anything |
+| Recovery | What to do with running children that stall or fail (`StallDetector`, `stall_victim`, `classify`, `Ladder`) | pressure telemetry, completions, user CPU; child exits | admit children beside a solo retry |
+
+### 7.2 Capacity: every ancestor
+
+For each level from the job scope up to the root that has a limit:
+- **limit** = min(`memory.high`, `memory.max`);
+- **pinned** = `anon` + `file_mapped` + `shmem` from `memory.stat`. Each page is counted once, as the kernel counts it, and reclaimable page cache is excluded. Without `memory.stat`, all of `memory.current` counts (conservative);
+- **headroom** = limit − pinned.
+
+The effective headroom is the smallest, and that level binds; siblings under a shared parent count this way. An operator budget competes as one more level.
+
+Stage 1 had the job scope and its parent slice both at max 53,934,419,968 B and high 48,540,975,104 B, with every level above at `max`.
+
+### 7.3 Admission: reserve starts without double counting
+
+A child predicted at *p* starts only if the unrealized remainders of the running children's predictions, Σ max(0, pᵢ − ownᵢ), plus *p* fit the binding headroom.
+
+- Realized memory is already in the levels' pinned memory, so it is never added a second time.
+- *ownᵢ* is the child's proportional anonymous memory (`Pss_Anon` from `smaps_rollup`), so CoW-shared pages of spine forks are not counted per fork.
+- A child that has just started reserves its whole prediction until it realizes it.
+- Nothing running: the child is admitted; it runs alone, bounded by the cgroup, as today.
+
+### 7.4 Missing telemetry
+
+| Missing | Fallback |
+| --- | --- |
+| cgroup tree or limits | operator budget, then `MemAvailable`, then *unknown*: count-only, with slices predicted at ≥ 4,096 MiB run alone |
+| `memory.stat` | pinned = `memory.current` |
+| per-child `Pss_Anon` | `RssAnon`. Without either: the whole prediction stays pending, and the stall anchor is chosen by prediction |
+| PSI **or** `memory.events` | stall window doubles (2 × 120 s) |
+| PSI **and** `memory.events` | stalls are undiagnosable; the replay timeout is the bound (logged at plan time) |
+| `memory.events` `oom_kill` | an unattributed `SIGKILL` counts as a resource failure (bounded by the ladder) |
+
+### 7.5 Stall diagnosis: pressure plus no progress, not slowness
+
+Over a full window (120 s), a **stall** requires both:
+1. **Sustained pressure.** Either `memory.events` `high` rose between every pair of consecutive samples, or PSI `full avg10` ≥ 20% in every sample.
+2. **No progress.** No slice completed, and the children's **user** CPU advanced less than 10% of one CPU per running child. Reclaim burns system time, so a child stuck in reclaim makes no user progress; Stage 1's monitor measured user+system together and cannot separate the two.
+
+The other health states:
+
+| State | Condition | Action |
+| --- | --- | --- |
+| Progressing | completions in the window | none |
+| SlowHealthy | no completions and no sustained pressure | none |
+| Pressure | sustained pressure but user CPU advancing | none |
+| Undiagnosable | neither pressure source available | none (timeout is the bound) |
+
+A short burst of high events is not sustained pressure.
+
+### 7.6 Recovery: cancel, reap, release; bounded and resource-only
+
+**Victim.** With two or more children, the youngest child other than the anchor. The anchor has the largest realized memory, or the largest prediction without telemetry, and keeps running as it would alone. A lone stalled child is itself the victim.
+
+**Cancellation order.**
+1. `SIGKILL` its process group (only if `/proc/<pid>/cmdline` is still a `--kernel-replay` child).
+2. `waitpid` (reap).
+3. Only then release its admission slot and classic permit.
+4. Ladder bookkeeping.
+
+On a stop (correctness, timeout, unexplained, or infeasible), every running child is cancelled, reaped and released before the run returns its error, and nothing is recorded afterwards.
+
+**Failure classes (`classify`).**
+
+| Class | Cases | Retried |
+| --- | --- | --- |
+| Resource | cancelled by recovery; `SIGKILL` with an OOM kill in `memory.events` (or that telemetry missing); non-zero exit with an allocation-failure marker (`std::bad_alloc`, `out of memory`, …) | yes, down the ladder |
+| Correctness | any other non-zero exit; exit 0 with failing diagnostics | **never** |
+| Timeout | the replay timeout | never |
+| Unexplained | `SIGKILL` that telemetry says was not an OOM kill; other signals | never |
+
+**Ladder (`Ladder`), resource failures only.**
+1. Parallel.
+2. The whole slice alone.
+3. Its halves alone, serially.
+4. A failing half's singletons alone.
+5. A singleton failing for resources while alone is **infeasible at this capacity**: stop the attach with that module named and no authority.
+
+That is at most 2 + 2 + n child runs per slice. **Authority is atomic per slice**: recorded once, after every unit of the final rung passed, so a failed or cancelled slice leaves no partial authority.
+
+The current code (pre-dating C05) replays each module alone after **any** closure failure, correctness rejections included. That is still fail-closed, but it re-runs a correctness failure. Stage 2 removes it for every non-resource class.
+
+### 7.7 Tests
+
+All pass with no warnings. The two concurrency tests passed 8 of 8 repeats, each with 5 internal rounds.
+
+| Test | What it shows |
+| --- | --- |
+| `capacity_takes_the_smallest_headroom_over_all_ancestors` | binding level over ancestors (busy sibling), page cache not pinned, missing `memory.stat`, operator level, fallbacks |
+| `admission_reserves_starts_without_double_counting` | the Stage 1 pair admitted on estimates, nothing beside the grown pair, unrealized remainders only, no telemetry, unknown capacity |
+| `stall_requires_sustained_pressure_and_no_progress` | only after a full window; slow healthy; pressure with user progress; bursts; doubled window; undiagnosable; completions |
+| `stall_victim_keeps_the_anchor`, `only_resource_failures_are_retryable`, `ladder_is_bounded_resource_only_and_atomic` | victim, classes, ladder bound (≤ 2 + 2 + n), no run after a correctness failure, atomic commit |
+| `model_reproduces_the_stage1_stall_without_recovery` | two children growing after admission (34,081 / 11,876 MiB peaks, predicted 4,799 / 4,145, high 46,293 MiB) pin the scope until the horizon |
+| `model_recovers_the_stage1_tail` | after one window B (the younger non-anchor) is killed, reaped and then released; A completes alone; B replays alone; both recorded once |
+| `model_stops_on_an_infeasible_singleton` | the ladder walks to the singleton and stops; no partial authority; every child reaped and released |
+| `model_never_retries_a_correctness_failure` | stop at once; the others cancelled, reaped and released; nothing recorded after |
+| `model_leaves_slow_healthy_work_alone` | a 6,000 s slice and half-speed throttling are never cancelled |
+| `model_telemetry_fallbacks` | no PSI (later, doubled window), no per-child RSS (anchor by prediction), neither pressure source (no action; the timeout bounds) |
+| `driver_concurrent_cancellation_has_no_deadlock_and_no_stale_rows` (real driver, real threads) | correctness failure during preemption: returns within a 10 s watchdog, all slots released, records only successful attempts, never the rejected slice or a preempted attempt |
+| `a_cancelled_child_is_reaped_before_its_slot_is_released` (real process) | when the runner returns from a killed child, `waitpid` finds no such child, and the slot is released only after that |
+
+The tripwire's source scanner now skips `#[cfg(test)] mod x;` files, so the model's names cannot make production names ambiguous.
+
+### 7.8 What Stage 2 changes in the code (after review, before any VM)
+
+1. Replace D05-01's accounting (Σ per-child `RssAnon` against the replay budget) with §7.2/§7.3. D05-01 over-counts CoW-shared pages of spine forks and ignores siblings and ancestors.
+2. Replace D05-01's threshold preemption with §7.5 stall diagnosis. Add the PSI, `memory.events` and per-child user-CPU sampler.
+3. Replace the any-failure per-module fallback with `classify` plus the ladder. D05-01's deferred solo re-run becomes rung 2; halves, singletons and the infeasible stop are new.
+4. Keep the calibration log, and feed calibrated peaks into prediction.
+5. Each piece lands with its model test ported to the real executor; the verifier boundary and tripwire are re-pinned with review.
+
+### 7.9 Stage 2 VM (only after approval)
+
+**Machine.** One lean.ci `xlarge`, TTL ≤ 180 min (≤ $0.40; $0.66 of the epoch cap remains). Unmodified riemann-hypothesis `6825a872`; the SHA is frozen before launch.
+
+**Phases.**
+- **0:** capacity of every ancestor (high, max, current, `memory.stat`), telemetry availability (PSI, events, smaps).
+- **1:** tests.
+- **2:** cold attach with the Stage 2 controller.
+- **3–5:** as in EXP-C05, if time remains.
+
+**Phase 2 acceptance.** The attach completes: 15,930 replayed and the 819 selected modules audited, i.e. audit rows exist. No stall lasts longer than one window plus recovery, and every recovery action is logged with its class.
+
+**STOP rules** as in EXP-C05, plus an infeasible singleton.
+
+### 7.10 Phase custody protocol (in the launch prompt itself)
+
+Stage 1 showed that mid-run notes reach a worker only between turns, and that lean.ci can reap the VM with harvest unavailable. So every rule is in the prompt:
+1. **Frozen inputs.** The prompt carries the exact SHA and clone URL. Shim sources are attached (not rebuilt), and Phase 0 prints their sha256 and the binary's.
+2. **Receipts in the transcript.** After every phase, and every 10 min during long phases, the worker prints one line `RECEIPT <phase> <utc> sha256=<sha256 of results.json>` followed by that phase's compact JSON. Mission events persist this; it is the recovery channel.
+3. **Files.** `results.json` and logs stay world-readable. The parent attempts `harvest_managed_file` after each RECEIPT. On harvest failure, the parent extracts the persisted events into `receipts/` with sequence pointers.
+4. **Final message.** The full `results.json` inline with its sha256, plus `logs.tar.gz` sha256 and size.
+5. **On a reap.** Settle from persisted events; record "unverified" for anything never retrieved. No retry without review.

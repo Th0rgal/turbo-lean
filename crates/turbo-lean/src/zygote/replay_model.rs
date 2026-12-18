@@ -1,0 +1,1117 @@
+//! EXP-C05 Stage 2: deterministic model of kernel-replay memory control (test-only; not wired into
+//! replay). Prediction and admission (which children may start) are kept apart from recovery (what
+//! happens when running children stall or fail). A virtual clock and a simple kernel model let the
+//! Stage 2 rules be checked against the Stage 1 numbers before any paid run.
+//!
+//! Stage 1 (lean.ci `xlarge`, `7fc24dd`): two children admitted on estimates (4,799 and 4,145 MiB)
+//! grew to 34,081 MiB (a slice of about 32 modules, inferred from its argv word count) and
+//! 11,876 MiB. The job scope was then pinned at `memory.high` (45.21 GiB) with no kill and no error,
+//! and replay stopped advancing.
+
+use std::collections::VecDeque;
+
+// ----------------------------------------------------------------------------------------------
+// Capacity: every ancestor
+// ----------------------------------------------------------------------------------------------
+
+/// One cgroup level, from the job scope up to the root.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CgroupLevel {
+    pub path: String,
+    pub high_mb: Option<u64>,
+    pub max_mb: Option<u64>,
+    pub current_mb: u64,
+    /// `memory.stat`; `None` when unreadable.
+    pub stat: Option<LevelStat>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LevelStat {
+    pub anon_mb: u64,
+    pub file_mapped_mb: u64,
+    pub shmem_mb: u64,
+}
+
+impl CgroupLevel {
+    /// The level's limit: the smaller of `memory.high` and `memory.max` where set.
+    pub fn limit_mb(&self) -> Option<u64> {
+        match (self.high_mb, self.max_mb) {
+            (Some(h), Some(m)) => Some(h.min(m)),
+            (h, m) => h.or(m),
+        }
+    }
+
+    /// Memory reclaim cannot take without hurting the children: anonymous and shared memory plus
+    /// the file pages they have mapped (the `.olean` closure). Each page is counted once, as the
+    /// kernel counts it; reclaimable page cache is not pinned. Without `memory.stat`, all of
+    /// `memory.current` (conservative).
+    pub fn pinned_mb(&self) -> u64 {
+        self.stat.map_or(self.current_mb, |s| s.anon_mb + s.file_mapped_mb + s.shmem_mb)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CapacitySource {
+    Cgroup,
+    Operator,
+    MemAvailable,
+    /// Nothing known: count-only scheduling, heavy slices serialized.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Capacity {
+    pub limit_mb: u64,
+    pub headroom_mb: u64,
+    /// The level (or source) whose headroom is the smallest.
+    pub binding: String,
+    pub source: CapacitySource,
+}
+
+/// Effective capacity. At every ancestor that has a limit, headroom = limit − pinned memory; the
+/// effective headroom is the smallest, and that level binds. Siblings of the job under a shared
+/// parent are included this way. An operator budget competes as one more level (charged with the
+/// job scope's pinned memory).
+///
+/// Fallbacks:
+/// - with no limit anywhere, or the tree unreadable: the operator budget;
+/// - then `MemAvailable`;
+/// - otherwise [`CapacitySource::Unknown`].
+pub(crate) fn effective_capacity(
+    levels: Option<&[CgroupLevel]>,
+    operator_mb: Option<u64>,
+    mem_available_mb: Option<u64>,
+) -> Capacity {
+    let mut best: Option<Capacity> = None;
+    let mut consider = |c: Capacity| {
+        if best.as_ref().is_none_or(|b| c.headroom_mb < b.headroom_mb) {
+            best = Some(c);
+        }
+    };
+    let job_pinned = levels.and_then(|l| l.first()).map_or(0, CgroupLevel::pinned_mb);
+    for level in levels.unwrap_or(&[]) {
+        if let Some(limit) = level.limit_mb() {
+            consider(Capacity {
+                limit_mb: limit,
+                headroom_mb: limit.saturating_sub(level.pinned_mb()),
+                binding: level.path.clone(),
+                source: CapacitySource::Cgroup,
+            });
+        }
+    }
+    if let Some(op) = operator_mb {
+        consider(Capacity {
+            limit_mb: op,
+            headroom_mb: op.saturating_sub(job_pinned),
+            binding: "operator budget".into(),
+            source: CapacitySource::Operator,
+        });
+    }
+    if let Some(b) = best {
+        return b;
+    }
+    match mem_available_mb {
+        Some(avail) => Capacity {
+            limit_mb: avail,
+            headroom_mb: avail,
+            binding: "MemAvailable".into(),
+            source: CapacitySource::MemAvailable,
+        },
+        None => Capacity { limit_mb: 0, headroom_mb: 0, binding: "unknown".into(), source: CapacitySource::Unknown },
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Prediction and admission
+// ----------------------------------------------------------------------------------------------
+
+/// Prediction for a slice: the closure-size model's estimate, raised to an observed (calibrated)
+/// peak when one is known for these modules.
+pub(crate) fn predict_mb(model_est_mb: u64, calibrated_peak_mb: Option<u64>) -> u64 {
+    model_est_mb.max(calibrated_peak_mb.unwrap_or(0))
+}
+
+/// A running child as admission sees it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Running {
+    pub predicted_mb: u64,
+    /// Its own anonymous memory (proportional, `Pss_Anon`, so CoW-shared pages of forks are not
+    /// counted twice); `None` without per-process telemetry.
+    pub own_anon_mb: Option<u64>,
+}
+
+/// With an unknown capacity, a slice predicted at least this large runs alone.
+pub(crate) const COUNT_ONLY_HEAVY_MB: u64 = 4_096;
+
+/// Admission. A child predicted at `predicted_mb` starts only if the not-yet-realized part of every
+/// running child's prediction, plus the newcomer's prediction, fits the binding headroom.
+///
+/// - The running children's realized memory is already in the levels' pinned memory, counted once
+///   by the kernel, so it is not added again.
+/// - Without per-child telemetry, a running child's whole prediction stays pending (conservative).
+/// - Nothing running: admitted; the child runs alone, bounded by the cgroup, and recovery handles
+///   it.
+/// - Unknown capacity: admitted unless heavy and something else runs.
+pub(crate) fn admit(cap: &Capacity, running: &[Running], predicted_mb: u64) -> bool {
+    if running.is_empty() {
+        return true;
+    }
+    if cap.source == CapacitySource::Unknown {
+        return predicted_mb < COUNT_ONLY_HEAVY_MB && running.iter().all(|r| r.predicted_mb < COUNT_ONLY_HEAVY_MB);
+    }
+    let pending: u64 = running
+        .iter()
+        .map(|r| r.predicted_mb.saturating_sub(r.own_anon_mb.unwrap_or(0)))
+        .fold(0, u64::saturating_add);
+    pending.saturating_add(predicted_mb) <= cap.headroom_mb
+}
+
+// ----------------------------------------------------------------------------------------------
+// Recovery: stall diagnosis
+// ----------------------------------------------------------------------------------------------
+
+/// One telemetry sample of the job scope and its replay children.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Sample {
+    pub t_s: u64,
+    /// Cumulative `memory.events` `high` of the binding level (`None`: unreadable).
+    pub high_events: Option<u64>,
+    /// `memory.pressure` `full avg10` (`None`: no PSI).
+    pub psi_full_avg10: Option<f64>,
+    /// Cumulative slices (or units) completed.
+    pub completions: u64,
+    /// Cumulative *user* CPU ticks (USER_HZ 100) of the running children. Reclaim burns system
+    /// time, so a child stuck in reclaim makes no user progress. `None`: unreadable.
+    pub children_utime: Option<u64>,
+    pub running: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Health {
+    /// Completions in the window.
+    Progressing,
+    /// No completions, but either no sustained pressure or user CPU advancing: slow, healthy work.
+    SlowHealthy,
+    /// Sustained pressure while user CPU still advances: no action.
+    Pressure,
+    /// Sustained pressure and no progress over the whole window.
+    Stalled,
+    /// Neither high events nor PSI available: stalls cannot be diagnosed (the replay timeout is
+    /// the only bound).
+    Undiagnosable,
+}
+
+/// Stall rule.
+///
+/// Over a full window, *sustained pressure* means one of:
+/// - `memory.events` `high` rose between every pair of consecutive samples;
+/// - PSI `full avg10` was at least the threshold in every sample.
+///
+/// *No progress* means no completion and the children's user CPU advanced less than
+/// `min_user_share` of one CPU per running child.
+///
+/// A stall is sustained pressure plus no progress. With one of the two pressure sources missing,
+/// the window doubles.
+pub(crate) struct StallDetector {
+    window_s: u64,
+    psi_threshold: f64,
+    min_user_share: f64,
+    samples: VecDeque<Sample>,
+}
+
+impl StallDetector {
+    pub fn new(window_s: u64) -> Self {
+        Self { window_s, psi_threshold: 20.0, min_user_share: 0.10, samples: VecDeque::new() }
+    }
+
+    /// Start a fresh window (after recovery acted).
+    pub fn reset(&mut self) {
+        self.samples.clear();
+    }
+
+    pub fn observe(&mut self, s: Sample) -> Health {
+        let events = s.high_events.is_some();
+        let psi = s.psi_full_avg10.is_some();
+        let window = if events && psi { self.window_s } else { self.window_s * 2 };
+        self.samples.push_back(s);
+        let last_t = self.samples.back().unwrap().t_s;
+        while self.samples.len() > 1 && self.samples[1].t_s + window <= last_t {
+            self.samples.pop_front();
+        }
+        let (first, last) = (self.samples.front().unwrap(), self.samples.back().unwrap());
+        let completed = last.completions > first.completions;
+        if completed {
+            return Health::Progressing;
+        }
+        if !events && !psi {
+            return Health::Undiagnosable;
+        }
+        let span = last.t_s - first.t_s;
+        if span < window {
+            return Health::SlowHealthy;
+        }
+        let user_progress = match (first.children_utime, last.children_utime) {
+            (Some(a), Some(b)) => {
+                let need = (self.min_user_share * span as f64 * 100.0 * last.running.max(1) as f64) as u64;
+                b.saturating_sub(a) >= need
+            }
+            _ => false,
+        };
+        let pairs: Vec<(&Sample, &Sample)> = self.samples.iter().zip(self.samples.iter().skip(1)).collect();
+        let events_sustained =
+            events && !pairs.is_empty() && pairs.iter().all(|(a, b)| matches!((a.high_events, b.high_events), (Some(x), Some(y)) if y > x));
+        let psi_sustained = psi && self.samples.iter().all(|x| x.psi_full_avg10.is_some_and(|p| p >= self.psi_threshold));
+        match (events_sustained || psi_sustained, user_progress) {
+            (true, false) => Health::Stalled,
+            (true, true) => Health::Pressure,
+            (false, _) => Health::SlowHealthy,
+        }
+    }
+}
+
+/// A running child as recovery sees it; `id` is its admission order (larger = younger).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChildView {
+    pub id: u64,
+    pub predicted_mb: u64,
+    pub own_anon_mb: Option<u64>,
+}
+
+/// Who to cancel on a stall.
+///
+/// - Two or more children: the youngest other than the anchor. The anchor has the largest realized
+///   memory, or the largest prediction without telemetry; it keeps running, as it would alone.
+/// - A lone stalled child: itself (its slice failed for resources).
+pub(crate) fn stall_victim(children: &[ChildView]) -> Option<u64> {
+    let size = |c: &ChildView| c.own_anon_mb.unwrap_or(c.predicted_mb);
+    let anchor = children.iter().rev().max_by_key(|c| size(c))?.id;
+    if children.len() == 1 {
+        return Some(anchor);
+    }
+    children.iter().filter(|c| c.id != anchor).max_by_key(|c| c.id).map(|c| c.id)
+}
+
+// ----------------------------------------------------------------------------------------------
+// Recovery: failure classes and the bounded retry ladder
+// ----------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ChildEnd {
+    Exited(i32),
+    Signaled(i32),
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FailureClass {
+    /// Memory: retried down the ladder.
+    Resource,
+    /// The kernel or validator rejected a module: never retried.
+    Correctness,
+    /// The replay timeout: not retried.
+    Timeout,
+    /// A kill or crash nobody can attribute to memory: not retried.
+    Unexplained,
+}
+
+const RESOURCE_MARKERS: &[&str] = &["std::bad_alloc", "out of memory", "Cannot allocate memory", "memory exhausted"];
+
+/// Classify one child's end; `None` is success.
+///
+/// - Cancelled by recovery: resource.
+/// - Normal exit 0 with clean diagnostics: success. Exit 0 with failing diagnostics: correctness.
+/// - Non-zero exit: resource only with an allocation-failure marker, else correctness.
+/// - `SIGKILL`: resource when `memory.events` shows an OOM kill, or when that telemetry is missing
+///   (bounded by the ladder). A `SIGKILL` the telemetry says was not an OOM kill is unexplained.
+/// - Other signals: unexplained. Timeout: timeout.
+pub(crate) fn classify(end: ChildEnd, cancelled_by_recovery: bool, oom_kill_seen: Option<bool>, diagnostics_ok: bool, stderr: &str) -> Option<FailureClass> {
+    if cancelled_by_recovery {
+        return Some(FailureClass::Resource);
+    }
+    match end {
+        ChildEnd::Exited(0) if diagnostics_ok => None,
+        ChildEnd::Exited(0) => Some(FailureClass::Correctness),
+        ChildEnd::Exited(_) if RESOURCE_MARKERS.iter().any(|m| stderr.contains(m)) => Some(FailureClass::Resource),
+        ChildEnd::Exited(_) => Some(FailureClass::Correctness),
+        ChildEnd::Signaled(9) => match oom_kill_seen {
+            Some(true) | None => Some(FailureClass::Resource),
+            Some(false) => Some(FailureClass::Unexplained),
+        },
+        ChildEnd::Signaled(_) => Some(FailureClass::Unexplained),
+        ChildEnd::TimedOut => Some(FailureClass::Timeout),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Rung {
+    /// Admitted beside others.
+    Parallel,
+    /// The whole slice, alone.
+    SoloWhole,
+    /// Halves (and, below them, singletons), serially, each alone.
+    SoloParts,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Step {
+    /// Run `unit`; alone unless the rung is [`Rung::Parallel`].
+    Run { unit: Vec<String>, solo: bool },
+    /// Every unit passed: record the whole slice (atomically).
+    Commit,
+    /// A correctness, timeout or unexplained failure: stop the run, no authority.
+    Fail(String),
+    /// A single module failed for resources while alone: infeasible at this capacity.
+    Infeasible(String),
+}
+
+/// Bounded, resource-only retry for one slice.
+///
+/// 1. Parallel → the whole slice alone → its halves alone, serially → singletons of a failing half,
+///    alone.
+/// 2. A singleton failing for resources while alone is infeasible: stop.
+/// 3. Any other failure stops at once and is never retried.
+///
+/// Nothing is recorded until every unit of the final rung passed, so a failed slice leaves no
+/// partial authority. Child runs per slice are at most 2 + 2 + n.
+pub(crate) struct Ladder {
+    modules: Vec<String>,
+    rung: Rung,
+    units: VecDeque<Vec<String>>,
+    terminal: Option<Step>,
+    pub runs: usize,
+}
+
+impl Ladder {
+    pub fn new(modules: Vec<String>) -> Self {
+        let units = VecDeque::from([modules.clone()]);
+        Self { modules, rung: Rung::Parallel, units, terminal: None, runs: 0 }
+    }
+
+    pub fn rung(&self) -> Rung {
+        self.rung
+    }
+
+    pub fn next(&mut self) -> Step {
+        if let Some(t) = &self.terminal {
+            return t.clone();
+        }
+        match self.units.front() {
+            Some(u) => Step::Run { unit: u.clone(), solo: self.rung != Rung::Parallel },
+            None => Step::Commit,
+        }
+    }
+
+    pub fn started(&mut self) {
+        self.runs += 1;
+    }
+
+    pub fn on_success(&mut self) {
+        self.units.pop_front();
+    }
+
+    pub fn on_failure(&mut self, class: FailureClass, detail: &str) {
+        if class != FailureClass::Resource {
+            self.terminal = Some(Step::Fail(format!("{class:?}: {detail}")));
+            return;
+        }
+        let failed = self.units.pop_front().unwrap_or_default();
+        match self.rung {
+            Rung::Parallel => {
+                self.rung = Rung::SoloWhole;
+                self.units = VecDeque::from([self.modules.clone()]);
+            }
+            Rung::SoloWhole | Rung::SoloParts if failed.len() <= 1 => {
+                self.terminal = Some(Step::Infeasible(failed.first().cloned().unwrap_or_default()));
+            }
+            Rung::SoloWhole => {
+                self.rung = Rung::SoloParts;
+                let mid = failed.len() / 2;
+                self.units = VecDeque::from([failed[..mid].to_vec(), failed[mid..].to_vec()]);
+            }
+            Rung::SoloParts => {
+                for m in failed.into_iter().rev() {
+                    self.units.push_front(vec![m]);
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// Virtual-clock simulator
+// ----------------------------------------------------------------------------------------------
+
+/// A slice in the simulator: its child's memory is `base_mb` (the imported closure) plus the
+/// memory of its own modules, realized linearly with progress.
+#[derive(Clone, Debug)]
+pub(crate) struct SliceSpec {
+    pub modules: Vec<String>,
+    pub predicted_mb: u64,
+    pub base_mb: u64,
+    pub module_mb: Vec<u64>,
+    pub work_s_per_module: u64,
+    /// `(module, after_s)`: the kernel rejects `module` after `after_s` seconds of a unit holding it.
+    pub reject: Option<(String, u64)>,
+}
+
+impl SliceSpec {
+    fn unit_peak_mb(&self, unit: &[String]) -> u64 {
+        self.base_mb
+            + unit
+                .iter()
+                .map(|m| self.module_mb[self.modules.iter().position(|x| x == m).unwrap()])
+                .sum::<u64>()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SimConfig {
+    pub high_mb: u64,
+    pub max_mb: u64,
+    /// File pages the children keep mapped (the `.olean` closure).
+    pub file_mapped_mb: u64,
+    pub workers: usize,
+    pub horizon_s: u64,
+    /// Fraction of normal speed while the scope is above `memory.high`.
+    pub throttle_rate: f64,
+    pub recovery: bool,
+    pub psi: bool,
+    pub events: bool,
+    pub per_child_rss: bool,
+    pub window_s: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Event {
+    Start { child: u64, slice: usize, unit: Vec<String>, solo: bool },
+    Kill { child: u64 },
+    Reap { child: u64, class: Option<FailureClass> },
+    Release { child: u64 },
+    Record { slice: usize },
+    Stop(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct SimResult {
+    pub events: Vec<(u64, Event)>,
+    /// `Ok` when every slice committed; `Err` with the stop reason; `Err("horizon")` when time ran out.
+    pub outcome: Result<(), String>,
+    pub max_concurrent: usize,
+    pub runs: Vec<usize>,
+}
+
+struct Child {
+    id: u64,
+    slice: usize,
+    unit: Vec<String>,
+    progress_s: f64,
+    work_s: f64,
+    peak_mb: u64,
+    predicted_mb: u64,
+    utime: u64,
+    cancelled: bool,
+    end: Option<ChildEnd>,
+    oom: bool,
+}
+
+impl Child {
+    fn anon_mb(&self) -> u64 {
+        (self.peak_mb as f64 * (self.progress_s / self.work_s).min(1.0)) as u64
+    }
+}
+
+/// Run `slices` under `cfg`, one-second ticks.
+///
+/// Each tick:
+/// 1. The kernel: OOM-kill the largest child above `memory.max`, throttle above `memory.high`.
+/// 2. Reap ended children, then release their slots. Ladder bookkeeping follows; a slice commits
+///    atomically.
+/// 3. On a stop, cancel, reap and release every running child before returning.
+/// 4. Recovery: stall diagnosis and one cancellation (kill, reap, then release).
+/// 5. Admission: parallel-rung units on [`admit`]; retried units alone, after the parallel ones,
+///    serially.
+pub(crate) fn simulate(slices: &[SliceSpec], cfg: &SimConfig) -> SimResult {
+    let mut ladders: Vec<Ladder> = slices.iter().map(|s| Ladder::new(s.modules.clone())).collect();
+    let mut committed = vec![false; slices.len()];
+    let mut queue: VecDeque<usize> = (0..slices.len()).collect();
+    let mut solo_queue: VecDeque<usize> = VecDeque::new();
+    let mut running: Vec<Child> = Vec::new();
+    let mut events: Vec<(u64, Event)> = Vec::new();
+    let mut detector = StallDetector::new(cfg.window_s);
+    let (mut high_events, mut completions, mut next_id, mut max_concurrent) = (0u64, 0u64, 0u64, 0usize);
+    let mut utime_total = 0u64;
+    let stop_all = |running: &mut Vec<Child>, events: &mut Vec<(u64, Event)>, t: u64, why: String| {
+        events.push((t, Event::Stop(why.clone())));
+        for c in running.drain(..) {
+            events.push((t, Event::Kill { child: c.id }));
+            events.push((t, Event::Reap { child: c.id, class: None }));
+            events.push((t, Event::Release { child: c.id }));
+        }
+        Err(why)
+    };
+    for t in 0..cfg.horizon_s {
+        // 1. Kernel.
+        let used: u64 = running.iter().map(Child::anon_mb).sum::<u64>() + cfg.file_mapped_mb;
+        if used > cfg.max_mb {
+            if let Some(c) = running.iter_mut().filter(|c| c.end.is_none()).max_by_key(|c| c.anon_mb()) {
+                c.end = Some(ChildEnd::Signaled(9));
+                c.oom = true;
+            }
+        }
+        let throttled = used > cfg.high_mb;
+        if throttled {
+            high_events += 1 + running.len() as u64;
+        }
+        let psi_full = if throttled { 60.0 } else { 0.0 };
+        let rate = if throttled { cfg.throttle_rate } else { 1.0 };
+        for c in running.iter_mut().filter(|c| c.end.is_none()) {
+            c.progress_s += rate;
+            c.utime += (rate * 100.0) as u64;
+            utime_total += (rate * 100.0) as u64;
+            let spec = &slices[c.slice];
+            if let Some((m, after)) = &spec.reject {
+                if c.unit.contains(m) && c.progress_s >= *after as f64 {
+                    c.end = Some(ChildEnd::Exited(1));
+                    continue;
+                }
+            }
+            if c.progress_s >= c.work_s {
+                c.end = Some(ChildEnd::Exited(0));
+            }
+        }
+        // 2. Reap, then release; ladder bookkeeping.
+        let mut i = 0;
+        while i < running.len() {
+            let Some(end) = running[i].end else {
+                i += 1;
+                continue;
+            };
+            let c = running.remove(i);
+            let class = classify(end, c.cancelled, if cfg.events { Some(c.oom) } else { None }, true, "");
+            events.push((t, Event::Reap { child: c.id, class }));
+            events.push((t, Event::Release { child: c.id }));
+            let ladder = &mut ladders[c.slice];
+            match class {
+                None => {
+                    ladder.on_success();
+                    completions += 1;
+                }
+                Some(k) => ladder.on_failure(k, &format!("{:?}", c.unit)),
+            }
+            match ladder.next() {
+                Step::Commit => {
+                    committed[c.slice] = true;
+                    events.push((t, Event::Record { slice: c.slice }));
+                }
+                Step::Fail(why) => return finish(stop_all(&mut running, &mut events, t, why), events, max_concurrent, &ladders),
+                Step::Infeasible(m) => {
+                    let why = format!("infeasible at this capacity: `{m}` alone");
+                    return finish(stop_all(&mut running, &mut events, t, why), events, max_concurrent, &ladders);
+                }
+                Step::Run { .. } => {
+                    if ladder.rung() == Rung::Parallel {
+                        queue.push_front(c.slice);
+                    } else if !solo_queue.contains(&c.slice) {
+                        solo_queue.push_back(c.slice);
+                    }
+                }
+            }
+        }
+        if committed.iter().all(|&x| x) {
+            return finish(Ok(()), events, max_concurrent, &ladders);
+        }
+        // 4. Recovery.
+        if cfg.recovery && !running.is_empty() {
+            let health = detector.observe(Sample {
+                t_s: t,
+                high_events: cfg.events.then_some(high_events),
+                psi_full_avg10: cfg.psi.then_some(psi_full),
+                completions,
+                children_utime: Some(utime_total),
+                running: running.len(),
+            });
+            if health == Health::Stalled {
+                let views: Vec<ChildView> = running
+                    .iter()
+                    .map(|c| ChildView { id: c.id, predicted_mb: c.predicted_mb, own_anon_mb: cfg.per_child_rss.then(|| c.anon_mb()) })
+                    .collect();
+                if let Some(victim) = stall_victim(&views) {
+                    let c = running.iter_mut().find(|c| c.id == victim).unwrap();
+                    c.cancelled = true;
+                    c.end = Some(ChildEnd::Signaled(9));
+                    events.push((t, Event::Kill { child: victim }));
+                    detector.reset();
+                }
+            }
+        }
+        // 5. Admission.
+        let solo_running = running.iter().any(|c| ladders[c.slice].rung() != Rung::Parallel);
+        while !solo_running && running.len() < cfg.workers {
+            let Some(&slice) = queue.front() else { break };
+            let Step::Run { unit, .. } = ladders[slice].next() else {
+                queue.pop_front();
+                continue;
+            };
+            let level = CgroupLevel {
+                path: "job".into(),
+                high_mb: Some(cfg.high_mb),
+                max_mb: Some(cfg.max_mb),
+                current_mb: running.iter().map(Child::anon_mb).sum::<u64>() + cfg.file_mapped_mb,
+                stat: Some(LevelStat {
+                    anon_mb: running.iter().map(Child::anon_mb).sum(),
+                    file_mapped_mb: cfg.file_mapped_mb,
+                    shmem_mb: 0,
+                }),
+            };
+            let cap = effective_capacity(Some(std::slice::from_ref(&level)), None, None);
+            let views: Vec<Running> = running
+                .iter()
+                .map(|c| Running { predicted_mb: c.predicted_mb, own_anon_mb: cfg.per_child_rss.then(|| c.anon_mb()) })
+                .collect();
+            if !admit(&cap, &views, slices[slice].predicted_mb) {
+                break;
+            }
+            queue.pop_front();
+            running.push(start(slice, unit, false, &slices[slice], &mut next_id, &mut ladders[slice], &mut events, t));
+        }
+        if running.is_empty() && queue.is_empty() {
+            if let Some(slice) = solo_queue.pop_front() {
+                if let Step::Run { unit, .. } = ladders[slice].next() {
+                    // Re-queued by the reap step when its next unit is due.
+                    running.push(start(slice, unit, true, &slices[slice], &mut next_id, &mut ladders[slice], &mut events, t));
+                }
+            }
+        }
+        max_concurrent = max_concurrent.max(running.len());
+    }
+    finish(Err("horizon".into()), events, max_concurrent, &ladders)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start(
+    slice: usize,
+    unit: Vec<String>,
+    solo: bool,
+    spec: &SliceSpec,
+    next_id: &mut u64,
+    ladder: &mut Ladder,
+    events: &mut Vec<(u64, Event)>,
+    t: u64,
+) -> Child {
+    let id = *next_id;
+    *next_id += 1;
+    ladder.started();
+    events.push((t, Event::Start { child: id, slice, unit: unit.clone(), solo }));
+    Child {
+        id,
+        slice,
+        work_s: (spec.work_s_per_module * unit.len() as u64) as f64,
+        peak_mb: spec.unit_peak_mb(&unit),
+        predicted_mb: spec.predicted_mb,
+        unit,
+        progress_s: 0.0,
+        utime: 0,
+        cancelled: false,
+        end: None,
+        oom: false,
+    }
+}
+
+fn finish(outcome: Result<(), String>, events: Vec<(u64, Event)>, max_concurrent: usize, ladders: &[Ladder]) -> SimResult {
+    SimResult { events, outcome, max_concurrent, runs: ladders.iter().map(|l| l.runs).collect() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mods(prefix: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{prefix}.M{i}")).collect()
+    }
+
+    /// Stage 1 job scope: `memory.high` 48,540,975,104 B = 46,293 MiB; `memory.max`
+    /// 53,934,419,968 B = 51,435 MiB.
+    const HIGH: u64 = 46_293;
+    const MAX: u64 = 51_435;
+
+    fn stage1_cfg(recovery: bool) -> SimConfig {
+        SimConfig {
+            high_mb: HIGH,
+            max_mb: MAX,
+            file_mapped_mb: 1_000,
+            workers: 8,
+            horizon_s: 20_000,
+            throttle_rate: 0.0,
+            recovery,
+            psi: true,
+            events: true,
+            per_child_rss: true,
+            window_s: 120,
+        }
+    }
+
+    /// The Stage 1 tail. Slice A: 32 modules (inferred from the argv word count), closure base
+    /// 10,081 MiB + 32 × 750 MiB = a 34,081 MiB peak, predicted 4,799 MiB. Slice B: 32 modules,
+    /// 6,076 MiB + 32 × 181.25 MiB ≈ 11,876 MiB, predicted 4,145 MiB.
+    fn stage1_tail() -> Vec<SliceSpec> {
+        vec![
+            SliceSpec { modules: mods("A", 32), predicted_mb: 4_799, base_mb: 10_081, module_mb: vec![750; 32], work_s_per_module: 20, reject: None },
+            SliceSpec { modules: mods("B", 32), predicted_mb: 4_145, base_mb: 6_076, module_mb: vec![181; 32], work_s_per_module: 20, reject: None },
+        ]
+    }
+
+    fn kinds(r: &SimResult, pred: impl Fn(&Event) -> bool) -> Vec<(u64, Event)> {
+        r.events.iter().filter(|(_, e)| pred(e)).cloned().collect()
+    }
+
+    /// Every cancellation is kill, then reap, then release, in that order; every release follows
+    /// its reap; nothing is recorded after a stop.
+    fn assert_protocol(r: &SimResult) {
+        let mut reaped = std::collections::HashSet::new();
+        let mut stopped = false;
+        for (_, e) in &r.events {
+            match e {
+                Event::Reap { child, .. } => {
+                    reaped.insert(*child);
+                }
+                Event::Release { child } => assert!(reaped.contains(child), "release before reap: {child}"),
+                Event::Record { .. } => assert!(!stopped, "record after stop"),
+                Event::Stop(_) => stopped = true,
+                _ => {}
+            }
+        }
+        let starts = kinds(r, |e| matches!(e, Event::Start { .. })).len();
+        let releases = kinds(r, |e| matches!(e, Event::Release { .. })).len();
+        assert_eq!(starts, releases, "every started child is reaped and released");
+    }
+
+    #[test]
+    fn capacity_takes_the_smallest_headroom_over_all_ancestors() {
+        let job = CgroupLevel {
+            path: "job".into(),
+            high_mb: Some(HIGH),
+            max_mb: Some(MAX),
+            current_mb: 30_000,
+            stat: Some(LevelStat { anon_mb: 20_000, file_mapped_mb: 2_000, shmem_mb: 0 }),
+        };
+        let parent = CgroupLevel { path: "parent".into(), high_mb: None, max_mb: Some(MAX), current_mb: 31_000, stat: Some(LevelStat { anon_mb: 21_000, file_mapped_mb: 2_000, shmem_mb: 0 }) };
+        let root = CgroupLevel { path: "root".into(), ..CgroupLevel::default() };
+        let cap = effective_capacity(Some(&[job.clone(), parent.clone(), root.clone()]), None, None);
+        assert_eq!((cap.binding.as_str(), cap.headroom_mb), ("job", HIGH - 22_000), "reclaimable page cache is not pinned");
+        // A busy sibling under a tighter parent binds instead.
+        let busy = CgroupLevel { high_mb: Some(40_000), stat: Some(LevelStat { anon_mb: 30_000, file_mapped_mb: 2_000, shmem_mb: 0 }), ..parent.clone() };
+        let cap = effective_capacity(Some(&[job.clone(), busy, root.clone()]), None, None);
+        assert_eq!((cap.binding.as_str(), cap.headroom_mb), ("parent", 8_000));
+        // No memory.stat: all of memory.current counts.
+        let blind = CgroupLevel { stat: None, ..job.clone() };
+        assert_eq!(effective_capacity(Some(&[blind]), None, None).headroom_mb, HIGH - 30_000);
+        // An operator budget competes as one more level.
+        let cap = effective_capacity(Some(&[job.clone(), parent, root.clone()]), Some(25_000), None);
+        assert_eq!((cap.source, cap.headroom_mb), (CapacitySource::Operator, 3_000));
+        // Fallbacks: no limit anywhere, then MemAvailable, then unknown.
+        assert_eq!(effective_capacity(Some(&[root.clone()]), None, Some(60_000)).source, CapacitySource::MemAvailable);
+        assert_eq!(effective_capacity(None, None, None).source, CapacitySource::Unknown);
+    }
+
+    /// Admission counts realized memory once (in the cgroup) and only the unrealized remainder of
+    /// each running prediction: the Stage 1 pair is admitted on its estimates; once A has realized
+    /// 34,081 MiB nothing else starts.
+    #[test]
+    fn admission_reserves_starts_without_double_counting() {
+        let cap0 = effective_capacity(
+            Some(&[CgroupLevel { path: "job".into(), high_mb: Some(HIGH), max_mb: Some(MAX), current_mb: 1_000, stat: Some(LevelStat { anon_mb: 0, file_mapped_mb: 1_000, shmem_mb: 0 }) }]),
+            None,
+            None,
+        );
+        let a = Running { predicted_mb: 4_799, own_anon_mb: Some(0) };
+        assert!(admit(&cap0, &[], 4_799));
+        assert!(admit(&cap0, &[a], 4_145), "estimates fit");
+        // A realized 34,081 and B 11,876: both are in the cgroup's anon; pending is zero.
+        let cap1 = effective_capacity(
+            Some(&[CgroupLevel { path: "job".into(), high_mb: Some(HIGH), max_mb: Some(MAX), current_mb: 46_957, stat: Some(LevelStat { anon_mb: 45_957, file_mapped_mb: 1_000, shmem_mb: 0 }) }]),
+            None,
+            None,
+        );
+        let grown = [Running { predicted_mb: 4_799, own_anon_mb: Some(34_081) }, Running { predicted_mb: 4_145, own_anon_mb: Some(11_876) }];
+        assert_eq!(cap1.headroom_mb, 0);
+        assert!(!admit(&cap1, &grown, 600), "no room beside the grown pair");
+        // Double counting would charge 34,081 + 11,876 again; a just-started child reserves only
+        // its unrealized estimate.
+        let cap2 = effective_capacity(
+            Some(&[CgroupLevel { path: "job".into(), high_mb: Some(HIGH), max_mb: Some(MAX), current_mb: 21_000, stat: Some(LevelStat { anon_mb: 20_000, file_mapped_mb: 1_000, shmem_mb: 0 }) }]),
+            None,
+            None,
+        );
+        let fresh = [Running { predicted_mb: 20_000, own_anon_mb: Some(20_000) }, Running { predicted_mb: 4_000, own_anon_mb: Some(0) }];
+        assert!(admit(&cap2, &fresh, 21_000), "25,293 headroom ≥ 4,000 pending + 21,000");
+        assert!(!admit(&cap2, &fresh, 21_294));
+        // Without per-child telemetry the whole predictions stay pending.
+        let blind = [Running { predicted_mb: 20_000, own_anon_mb: None }, Running { predicted_mb: 4_000, own_anon_mb: None }];
+        assert!(!admit(&cap2, &blind, 2_000));
+        // Unknown capacity: heavy slices run alone.
+        let unknown = effective_capacity(None, None, None);
+        assert!(admit(&unknown, &[Running { predicted_mb: 1_000, own_anon_mb: None }], 1_000));
+        assert!(!admit(&unknown, &[Running { predicted_mb: 1_000, own_anon_mb: None }], 5_000));
+        assert_eq!(predict_mb(4_799, Some(34_081)), 34_081);
+    }
+
+    fn sample(t: u64, events: Option<u64>, psi: Option<f64>, completions: u64, utime: u64) -> Sample {
+        Sample { t_s: t, high_events: events, psi_full_avg10: psi, completions, children_utime: Some(utime), running: 2 }
+    }
+
+    /// A stall needs sustained pressure and no progress over the whole window; slow healthy work,
+    /// pressure with user progress, and a short burst are not stalls; a missing source doubles
+    /// the window; no source at all is undiagnosable.
+    #[test]
+    fn stall_requires_sustained_pressure_and_no_progress() {
+        let mut d = StallDetector::new(120);
+        for t in (0..=110).step_by(10) {
+            assert_ne!(d.observe(sample(t, Some(t * 30), Some(60.0), 5, 1_000)), Health::Stalled, "not before a full window");
+        }
+        assert_eq!(d.observe(sample(120, Some(3_600), Some(60.0), 5, 1_000)), Health::Stalled);
+        // Slow healthy: no completions for long, no pressure, user CPU advancing.
+        let mut d = StallDetector::new(120);
+        let mut h = Health::Progressing;
+        for t in (0..=600).step_by(10) {
+            h = d.observe(sample(t, Some(0), Some(0.0), 0, t * 200));
+        }
+        assert_eq!(h, Health::SlowHealthy);
+        // Pressure while user CPU still advances (above 10% per child): no stall.
+        let mut d = StallDetector::new(120);
+        for t in (0..=240).step_by(10) {
+            h = d.observe(sample(t, Some(t), Some(60.0), 0, t * 50));
+        }
+        assert_eq!(h, Health::Pressure);
+        // A burst of high events with quiet samples between: not sustained.
+        let mut d = StallDetector::new(120);
+        for t in (0..=240).step_by(10) {
+            h = d.observe(sample(t, Some(if t % 40 == 0 { t } else { t.saturating_sub(10) }), Some(5.0), 0, 0));
+        }
+        assert_ne!(h, Health::Stalled);
+        // Only high events (no PSI): the window doubles.
+        let mut d = StallDetector::new(120);
+        for t in (0..=230).step_by(10) {
+            assert_ne!(d.observe(sample(t, Some(t), None, 0, 0)), Health::Stalled, "t={t}");
+        }
+        assert_eq!(d.observe(sample(240, Some(240), None, 0, 0)), Health::Stalled);
+        // Neither source: never diagnosed (the replay timeout is the only bound).
+        let mut d = StallDetector::new(120);
+        for t in (0..=1_000).step_by(10) {
+            h = d.observe(sample(t, None, None, 0, 0));
+        }
+        assert_eq!(h, Health::Undiagnosable);
+        // Completions mean progress whatever the pressure.
+        let mut d = StallDetector::new(120);
+        for t in (0..=240).step_by(10) {
+            h = d.observe(sample(t, Some(t), Some(90.0), t / 100, 0));
+        }
+        assert_eq!(h, Health::Progressing);
+    }
+
+    #[test]
+    fn stall_victim_keeps_the_anchor() {
+        let c = |id, p, a| ChildView { id, predicted_mb: p, own_anon_mb: a };
+        assert_eq!(stall_victim(&[c(0, 4_799, Some(34_081)), c(1, 4_145, Some(11_876))]), Some(1));
+        assert_eq!(stall_victim(&[c(0, 4_799, Some(11_876)), c(1, 4_145, Some(34_081))]), Some(0), "the anchor may be the youngest");
+        assert_eq!(stall_victim(&[c(0, 4_799, Some(34_081)), c(1, 600, Some(900)), c(2, 600, Some(900))]), Some(2));
+        assert_eq!(stall_victim(&[c(5, 1, Some(1))]), Some(5), "a lone stalled child is the victim");
+        assert_eq!(stall_victim(&[c(0, 9_000, None), c(1, 1_000, None)]), Some(1), "by prediction without telemetry");
+        assert_eq!(stall_victim(&[]), None);
+    }
+
+    #[test]
+    fn only_resource_failures_are_retryable() {
+        use ChildEnd::*;
+        use FailureClass::*;
+        assert_eq!(classify(Exited(0), false, Some(false), true, ""), None);
+        assert_eq!(classify(Exited(0), false, Some(false), false, ""), Some(Correctness));
+        assert_eq!(classify(Exited(1), false, Some(false), true, "kernel exception: (kernel) declaration type mismatch"), Some(Correctness));
+        assert_eq!(classify(Exited(1), false, Some(false), true, "INTERNAL PANIC: std::bad_alloc"), Some(Resource));
+        assert_eq!(classify(Signaled(9), false, Some(true), true, ""), Some(Resource), "an OOM kill");
+        assert_eq!(classify(Signaled(9), false, None, true, ""), Some(Resource), "no memory.events: bounded by the ladder");
+        assert_eq!(classify(Signaled(9), false, Some(false), true, ""), Some(Unexplained));
+        assert_eq!(classify(Signaled(11), false, Some(false), true, ""), Some(Unexplained));
+        assert_eq!(classify(TimedOut, false, Some(false), true, ""), Some(Timeout));
+        assert_eq!(classify(Exited(1), true, Some(false), true, "kernel exception"), Some(Resource), "cancelled by recovery");
+    }
+
+    #[test]
+    fn ladder_is_bounded_resource_only_and_atomic() {
+        let m = mods("S", 8);
+        // Resource all the way down to an infeasible singleton.
+        let mut l = Ladder::new(m.clone());
+        let mut runs = 0;
+        loop {
+            match l.next() {
+                Step::Run { unit, solo } => {
+                    runs += 1;
+                    assert_eq!(solo, l.rung() != Rung::Parallel);
+                    if unit.contains(&"S.M5".to_string()) {
+                        l.on_failure(FailureClass::Resource, "oom");
+                    } else {
+                        l.on_success();
+                    }
+                }
+                Step::Infeasible(module) => {
+                    assert_eq!(module, "S.M5");
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // Parallel, whole alone, the passing half and the failing half, then its singletons up to
+        // M5: at most 2 + 2 + n runs.
+        assert!(runs <= 2 + 2 + m.len(), "{runs}");
+        assert_eq!(l.next(), Step::Infeasible("S.M5".into()), "terminal, no commit");
+        // Correctness at any rung: stop, never retried.
+        for fail_on_run in 1..=3 {
+            let mut l = Ladder::new(m.clone());
+            let mut n = 0;
+            let end = loop {
+                match l.next() {
+                    Step::Run { .. } => {
+                        n += 1;
+                        if n == fail_on_run {
+                            l.on_failure(FailureClass::Correctness, "rejected");
+                        } else {
+                            l.on_failure(FailureClass::Resource, "oom");
+                        }
+                    }
+                    s => break s,
+                }
+            };
+            assert!(matches!(end, Step::Fail(_)), "{end:?}");
+            assert_eq!(n, fail_on_run, "no run after a correctness failure");
+        }
+        // Resource then success: one commit, after every unit passed.
+        let mut l = Ladder::new(m.clone());
+        assert!(matches!(l.next(), Step::Run { solo: false, .. }));
+        l.on_failure(FailureClass::Resource, "stall");
+        assert_eq!(l.next(), Step::Run { unit: m.clone(), solo: true });
+        l.on_success();
+        assert_eq!(l.next(), Step::Commit);
+    }
+
+    /// Without recovery the model reproduces Stage 1: both children admitted on estimates, the
+    /// scope pinned at `memory.high`, nothing completes until the horizon.
+    #[test]
+    fn model_reproduces_the_stage1_stall_without_recovery() {
+        let r = simulate(&stage1_tail(), &stage1_cfg(false));
+        assert_eq!(r.outcome, Err("horizon".into()));
+        assert!(kinds(&r, |e| matches!(e, Event::Record { .. })).is_empty());
+        assert_eq!(kinds(&r, |e| matches!(e, Event::Start { .. })).len(), 2, "both admitted at t=0 on estimates");
+        assert_eq!(r.max_concurrent, 2);
+    }
+
+    /// With recovery: after a full window of pressure without progress, the younger non-anchor
+    /// child (B) is cancelled, reaped and only then released; A completes alone; B replays alone;
+    /// both slices are recorded once; nothing is recorded for the cancelled attempt.
+    #[test]
+    fn model_recovers_the_stage1_tail() {
+        let r = simulate(&stage1_tail(), &stage1_cfg(true));
+        assert_eq!(r.outcome, Ok(()), "{:?}", r.events);
+        assert_protocol(&r);
+        let kills = kinds(&r, |e| matches!(e, Event::Kill { .. }));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert_eq!(kills[0].1, Event::Kill { child: 1 }, "B, the younger non-anchor");
+        let records: Vec<usize> = kinds(&r, |e| matches!(e, Event::Record { .. }))
+            .into_iter()
+            .map(|(_, e)| if let Event::Record { slice } = e { slice } else { unreachable!() })
+            .collect();
+        assert_eq!(records, vec![0, 1], "A first, then B replayed alone");
+        assert_eq!(r.runs, vec![1, 2]);
+        let b_solo = kinds(&r, |e| matches!(e, Event::Start { slice: 1, solo: true, .. }));
+        assert_eq!(b_solo.len(), 1);
+        let a_record_t = r.events.iter().find(|(_, e)| *e == Event::Record { slice: 0 }).unwrap().0;
+        assert!(b_solo[0].0 >= a_record_t, "B's solo run starts after A completed");
+    }
+
+    /// A slice that is too big even alone walks the ladder (whole, halves, singletons) and stops on
+    /// the infeasible singleton; the slice gets no partial authority, every child is reaped and
+    /// released, and nothing is recorded after the stop.
+    #[test]
+    fn model_stops_on_an_infeasible_singleton() {
+        let mut big = mods("A", 8);
+        big.sort();
+        let mut module_mb = vec![500; 8];
+        module_mb[5] = 60_000;
+        let slices = vec![
+            SliceSpec { modules: big, predicted_mb: 4_000, base_mb: 5_000, module_mb, work_s_per_module: 10, reject: None },
+            SliceSpec { modules: mods("C", 2), predicted_mb: 1_000, base_mb: 1_000, module_mb: vec![100; 2], work_s_per_module: 5, reject: None },
+        ];
+        let r = simulate(&slices, &stage1_cfg(true));
+        let why = r.outcome.clone().unwrap_err();
+        assert!(why.contains("infeasible") && why.contains("A.M5"), "{why}");
+        assert_protocol(&r);
+        assert!(!kinds(&r, |e| matches!(e, Event::Record { .. })).contains(&(0, Event::Record { slice: 0 })));
+        assert!(r.events.iter().all(|(_, e)| *e != Event::Record { slice: 0 }), "no partial authority for the failed slice");
+        assert!(r.runs[0] <= 2 + 2 + 8, "{:?}", r.runs);
+    }
+
+    /// A correctness failure while others run stops at once: no retry, every running child is
+    /// cancelled, reaped and released, and nothing is recorded afterwards.
+    #[test]
+    fn model_never_retries_a_correctness_failure() {
+        let mut slices = stage1_tail();
+        slices.push(SliceSpec {
+            modules: mods("R", 4),
+            predicted_mb: 1_000,
+            base_mb: 1_000,
+            module_mb: vec![100; 4],
+            work_s_per_module: 30,
+            reject: Some(("R.M2".into(), 40)),
+        });
+        let mut cfg = stage1_cfg(true);
+        cfg.high_mb = 200_000;
+        cfg.max_mb = 200_000;
+        let r = simulate(&slices, &cfg);
+        assert!(r.outcome.clone().unwrap_err().starts_with("Correctness"), "{:?}", r.outcome);
+        assert_eq!(r.runs[2], 1, "never retried");
+        assert_protocol(&r);
+        assert!(r.events.iter().all(|(_, e)| *e != Event::Record { slice: 2 }));
+    }
+
+    /// Slow, healthy work (no pressure, no completions for a long time) is never cancelled, and
+    /// mild pressure with user progress is not a stall either.
+    #[test]
+    fn model_leaves_slow_healthy_work_alone() {
+        let slow = vec![SliceSpec { modules: mods("S", 2), predicted_mb: 2_000, base_mb: 2_000, module_mb: vec![1_000; 2], work_s_per_module: 3_000, reject: None }];
+        let r = simulate(&slow, &stage1_cfg(true));
+        assert_eq!(r.outcome, Ok(()));
+        assert!(kinds(&r, |e| matches!(e, Event::Kill { .. })).is_empty());
+        // Throttled at half speed (user CPU advancing): pressure, but no cancellation.
+        let mut cfg = stage1_cfg(true);
+        cfg.throttle_rate = 0.5;
+        let r = simulate(&stage1_tail(), &cfg);
+        assert_eq!(r.outcome, Ok(()));
+        assert!(kinds(&r, |e| matches!(e, Event::Kill { .. })).is_empty(), "slow under pressure is not a stall");
+    }
+
+    /// Telemetry fallbacks:
+    /// - no PSI: recovery still acts, after a doubled window;
+    /// - no per-child RSS: the anchor is chosen by prediction;
+    /// - neither high events nor PSI: no diagnosis, so the stall lasts until the horizon (the
+    ///   replay timeout is the bound).
+    #[test]
+    fn model_telemetry_fallbacks() {
+        let mut cfg = stage1_cfg(true);
+        cfg.psi = false;
+        let r = simulate(&stage1_tail(), &cfg);
+        assert_eq!(r.outcome, Ok(()));
+        let with_psi = simulate(&stage1_tail(), &stage1_cfg(true));
+        let kill_t = |r: &SimResult| r.events.iter().find(|(_, e)| matches!(e, Event::Kill { .. })).unwrap().0;
+        assert!(kill_t(&r) > kill_t(&with_psi), "doubled window");
+        let mut cfg = stage1_cfg(true);
+        cfg.per_child_rss = false;
+        let r = simulate(&stage1_tail(), &cfg);
+        assert_eq!(r.outcome, Ok(()));
+        assert!(kinds(&r, |e| *e == Event::Kill { child: 1 }).len() == 1, "by prediction, B (4,145) goes");
+        let mut cfg = stage1_cfg(true);
+        cfg.psi = false;
+        cfg.events = false;
+        cfg.horizon_s = 3_000;
+        let r = simulate(&stage1_tail(), &cfg);
+        assert_eq!(r.outcome, Err("horizon".into()));
+        assert!(kinds(&r, |e| matches!(e, Event::Kill { .. })).is_empty());
+    }
+}

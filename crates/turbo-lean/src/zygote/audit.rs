@@ -1824,6 +1824,12 @@ impl MemoryAdmission {
         self.cv.notify_all();
     }
 
+    /// Slots currently held (test inspection).
+    #[cfg(test)]
+    pub(super) fn slot_count(&self) -> usize {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).slots.len()
+    }
+
     #[cfg(test)]
     pub(super) fn set_reserved(&self, mb: u64) {
         let _g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -5121,6 +5127,133 @@ mod memory_admission_tests {
         assert!(other.try_wait().unwrap().is_none(), "a non-replay process is never killed");
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    /// Stage 2 (real driver, real threads): a correctness failure while another child is being
+    /// preempted. The driver returns, with no deadlock (10 s watchdog), the rejection's error. Every
+    /// slot is released. Only slices whose attempt succeeded are recorded: never the rejected one,
+    /// never a preempted attempt, and no deferred slice runs after the failure.
+    #[test]
+    fn driver_concurrent_cancellation_has_no_deadlock_and_no_stale_rows() {
+        for round in 0..5 {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let adm = MemoryAdmission::new(10_000).with_preemption_mb(20_000);
+                let rss: std::sync::Mutex<std::collections::HashMap<i32, u64>> = Default::default();
+                let killed: std::sync::Mutex<std::collections::HashSet<i32>> = Default::default();
+                let succeeded: std::sync::Mutex<Vec<usize>> = Default::default();
+                let preempted: std::sync::Mutex<Vec<usize>> = Default::default();
+                let attempts = std::sync::atomic::AtomicI32::new(0);
+                let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+                    let slot = slot.expect("admitted");
+                    let pid = 100 + attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    slot.set_pid(Some(pid));
+                    let peak: u64 = if idx < 2 { 12_000 } else { 500 };
+                    for k in 1..=40u64 {
+                        rss.lock().unwrap().insert(pid, peak * k / 40);
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        if idx == 2 && k == 10 + round {
+                            rss.lock().unwrap().remove(&pid);
+                            anyhow::bail!("kernel replay rejected `S2`");
+                        }
+                        if killed.lock().unwrap().contains(&pid) {
+                            rss.lock().unwrap().remove(&pid);
+                            slot.set_pid(None);
+                            anyhow::ensure!(slot.preempted(), "killed without preemption");
+                            preempted.lock().unwrap().push(idx);
+                            return Err(anyhow::Error::new(ReplayPreempted));
+                        }
+                    }
+                    rss.lock().unwrap().remove(&pid);
+                    slot.set_pid(None);
+                    if slot.preempted() {
+                        preempted.lock().unwrap().push(idx);
+                        return Err(anyhow::Error::new(ReplayPreempted));
+                    }
+                    succeeded.lock().unwrap().push(idx);
+                    Ok(())
+                };
+                let order: Vec<usize> = (0..6).collect();
+                let mut recorded = Vec::new();
+                let res = drive_replay_slices(
+                    &order,
+                    4,
+                    &adm,
+                    &|i| if i < 2 { 4_000 } else { 400 },
+                    &|| {},
+                    &run,
+                    &|pid| rss.lock().unwrap().get(&pid).copied(),
+                    &|pid| {
+                        killed.lock().unwrap().insert(pid);
+                    },
+                    std::time::Duration::from_millis(1),
+                    &mut |i| {
+                        recorded.push(i);
+                        Ok(())
+                    },
+                );
+                let _ = tx.send((
+                    res.map_err(|e| format!("{e:#}")),
+                    recorded,
+                    succeeded.into_inner().unwrap(),
+                    preempted.into_inner().unwrap(),
+                    adm.slot_count(),
+                ));
+            });
+            let (res, recorded, succeeded, preempted, slots) =
+                rx.recv_timeout(std::time::Duration::from_secs(10)).expect("driver deadlocked");
+            assert!(res.unwrap_err().contains("rejected `S2`"), "round {round}");
+            assert_eq!(slots, 0, "every slot released");
+            assert!(!recorded.contains(&2), "the rejected slice has no authority");
+            assert!(recorded.iter().all(|i| succeeded.contains(i)), "only successful attempts: {recorded:?} {succeeded:?}");
+            for p in &preempted {
+                assert_eq!(succeeded.iter().filter(|s| *s == p).count(), 0, "a preempted slice never re-ran after the failure");
+                assert!(!recorded.contains(p), "no stale row for a preempted attempt");
+            }
+        }
+    }
+
+    /// Stage 2 cancellation order on a real process: when the observed runner returns from a
+    /// killed child, that child has already been reaped (`waitpid` finds no such child); the
+    /// admission slot is still held and is released only afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_child_is_reaped_before_its_slot_is_released() {
+        let adm = MemoryAdmission::new(1_000).with_preemption_mb(1);
+        let slot = adm.acquire(10, &|| false).unwrap();
+        let spawned = std::sync::Mutex::new(None::<i32>);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30; true", "--kernel-replay-closure", "Some.Module"]);
+        let killer = std::thread::scope(|s| {
+            let h = s.spawn(|| loop {
+                if let Some(pid) = *spawned.lock().unwrap() {
+                    kill_replay_child_group(pid);
+                    return pid;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            });
+            let out = crate::module_builder::run_command_with_timeout_pinned_fd_observed(
+                &mut cmd,
+                std::time::Duration::from_secs(20),
+                false,
+                None,
+                &|pid| {
+                    let pid = i32::try_from(pid).unwrap();
+                    slot.set_pid(Some(pid));
+                    *spawned.lock().unwrap() = Some(pid);
+                },
+            )
+            .unwrap();
+            assert!(!out.status.success());
+            h.join().unwrap()
+        });
+        // SAFETY: a non-blocking wait on our own (already reaped) child.
+        let rc = unsafe { libc::waitpid(killer, std::ptr::null_mut(), libc::WNOHANG) };
+        assert_eq!((rc, std::io::Error::last_os_error().raw_os_error()), (-1, Some(libc::ECHILD)), "reaped before return");
+        assert_eq!(adm.slot_count(), 1, "the slot is still held after the reap");
+        slot.set_pid(None);
+        drop(slot);
+        assert_eq!(adm.slot_count(), 0, "released only afterwards");
     }
 
     fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {

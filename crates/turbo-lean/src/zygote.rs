@@ -17,4 +17,6 @@ pub use self::dispatch::*;
 pub use self::worker::*;
 
 #[cfg(test)]
+mod replay_model;
+#[cfg(test)]
 pub(crate) mod tests;

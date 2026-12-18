@@ -5828,15 +5828,34 @@ mod worker_embed_tests {
                 if p.is_dir() {
                     dirs.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") && p.file_name().is_some_and(|n| n != "tests.rs") {
-                    let mut text = fs::read_to_string(&p).unwrap();
-                    if let Some(i) = text.find("\n#[cfg(test)]\nmod ") {
-                        text.truncate(i);
-                    }
-                    files.push((p.strip_prefix(&src_dir).unwrap().to_string_lossy().into_owned(), text));
+                    files.push((p.strip_prefix(&src_dir).unwrap().to_string_lossy().into_owned(), fs::read_to_string(&p).unwrap()));
                 }
             }
         }
         files.sort();
+        // Modules declared `#[cfg(test)] mod name;` (e.g. `zygote/replay_model.rs`) are test-only:
+        // their names must not make production names ambiguous. Found on the full text, before
+        // the test tails are cut below.
+        let mut test_only: Vec<String> = Vec::new();
+        for (path, text) in &files {
+            let dir = path.strip_suffix(".rs").map(|d| if d == "main" { String::new() } else { format!("{d}/") }).unwrap_or_default();
+            for (i, _) in text.match_indices("#[cfg(test)]\n") {
+                let rest = text[i + "#[cfg(test)]\n".len()..].trim_start();
+                let rest = rest.strip_prefix("pub(crate) ").or_else(|| rest.strip_prefix("pub ")).unwrap_or(rest);
+                if let Some(decl) = rest.strip_prefix("mod ") {
+                    let name: String = decl.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                    if decl[name.len()..].starts_with(';') {
+                        test_only.push(format!("{dir}{name}.rs"));
+                    }
+                }
+            }
+        }
+        files.retain(|(path, _)| !test_only.contains(path));
+        for (_, text) in files.iter_mut() {
+            if let Some(i) = text.find("\n#[cfg(test)]\nmod ") {
+                text.truncate(i);
+            }
+        }
         files
     }
 
