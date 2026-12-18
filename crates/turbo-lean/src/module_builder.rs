@@ -23280,6 +23280,107 @@ lean_lib «Analysis» where
         res
     }
 
+    /// H-B11a' Mechanism B: a reviewed clean pinned module is reused only at exactly its reviewed
+    /// source digest, on both the cached and raw paths, never in untrusted mode; sources that use its
+    /// invoking syntax or call its host-reading helpers keep reading host state in both detectors.
+    #[test]
+    fn audited_pinned_module_reuse_is_digest_exact_and_keeps_importer_taint_hb11a() -> Result<()> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let header = fs::read_to_string(fixtures.join("mathlib-b19a33db-Linter-Header.lean"))?;
+        let frontend = fs::read_to_string(fixtures.join("batteries-18769424-Linter-Frontend.lean"))?;
+        assert!(crate::splitter::audited_pinned_module("Mathlib.Tactic.Linter.Header", blake3::hash(header.as_bytes()).as_bytes()).is_some());
+        assert!(crate::splitter::audited_pinned_module("Batteries.Linter.Frontend", blake3::hash(frontend.as_bytes()).as_bytes()).is_some());
+        assert!(crate::splitter::audited_pinned_module("Batteries.Linter.Frontend", blake3::hash(header.as_bytes()).as_bytes()).is_none(), "digest is per module");
+        assert!(crate::splitter::pinned_dep_source_may_read_host_state(&header), "unaudited, the source still reads host state");
+        // Importers keep the taint: invoking syntax or a helper call anywhere.
+        for src in ["#lint", "#list_linters in\ndef a := 1", "def f : IO Bool := isInLibraryRoot \"x\" `A", "run_cmd do let _ ← Mathlib.Linter.Style.Header.isInLibraryRoot \"Mathlib.lean\" `A"] {
+            assert!(crate::splitter::pinned_dep_source_may_read_host_state(src), "{src}");
+            assert!(crate::splitter::source_may_read_host_state(src), "{src}");
+        }
+        assert!(!crate::splitter::pinned_dep_source_may_read_host_state("def lint := 1\ntheorem t : True := trivial\n"), "a word is not the `#lint` command");
+        if crate::trusted_tools::discover_or_skip_trusted_git_for_test(&std::env::temp_dir())?.is_none() { return Ok(()); }
+        let dir = make_temp_test_dir("hb11a_audit");
+        let dep = dir.join(".lake/packages/mathlib");
+        let rel = "Mathlib/Tactic/Linter/Header.lean";
+        fs::create_dir_all(dep.join("Mathlib/Tactic/Linter"))?;
+        fs::write(dep.join("lakefile.toml"), "name = \"mathlib\"\n[[lean_lib]]\nname = \"Mathlib\"\nglobs = [\"Mathlib.+\"]\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join(".gitignore"), "/.lake/\n")?;
+        fs::write(dep.join(rel), &header)?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::trusted_tools::git(&dep)?.arg("-C").arg(&dep).args(args).output()?;
+            anyhow::ensure!(out.status.success(), "{args:?}: {out:?}");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        assert!(crate::trusted_tools::git(&dep)?.args(["init", "-q"]).arg(&dep).status()?.success());
+        let commit = |msg: &str| -> Result<String> {
+            git(&["add", "."])?;
+            git(&["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", msg])?;
+            git(&["rev-parse", "HEAD"])
+        };
+        let res = (|| -> Result<()> {
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(dir.join("lakefile.toml"), "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n")?;
+            fs::write(dir.join("App.lean"), "import Mathlib.Tactic.Linter.Header\n")?;
+            let pin = |rev: &str| fs::write(dir.join("lake-manifest.json"), format!(r#"{{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{{"type": "git", "name": "mathlib", "rev": "{rev}", "url": "https://example.invalid/mathlib", "inherited": false, "configFile": "lakefile.toml"}}]}}"#));
+            let verdict = |cfg: &ProjectConfig| -> Result<bool> {
+                crate::module_builder::clear_clean_git_pin_memo();
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let src = dep.join(rel);
+                let raw = fs::read_to_string(&src)?;
+                let an = load_source_analysis_cached(&src)?;
+                let cached = source_ineligible_for_stamp_reuse_from_analysis(cfg, &dep, "Mathlib.Tactic.Linter.Header", &src, &an);
+                let uncached = source_ineligible_for_stamp_reuse(cfg, &dep, "Mathlib.Tactic.Linter.Header", &src, &raw);
+                anyhow::ensure!(cached == uncached, "cached/raw verdicts diverge: {cached} vs {uncached}");
+                Ok(!cached)
+            };
+            pin(&commit("reviewed")?)?;
+            let cfg = resolve_project_config(&dir)?;
+            assert!(verdict(&cfg)?, "the reviewed source at its digest is reused");
+            let mut untrusted = cfg.clone();
+            untrusted.is_untrusted = true;
+            assert!(!verdict(&untrusted)?, "never in untrusted mode");
+            fs::write(dep.join(rel), format!("{header}\n-- one more line\n"))?;
+            pin(&commit("not the reviewed bytes")?)?;
+            let cfg2 = resolve_project_config(&dir)?;
+            assert!(!verdict(&cfg2)?, "any other source is judged by the detectors (still reads host state)");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_B3=<file,file,..>`): BLAKE3 of source files for audit entries.
+    #[test]
+    #[ignore]
+    fn diag_blake3_files_hb11a() -> Result<()> {
+        let Ok(files) = std::env::var("TL_DIAG_B3") else { return Ok(()) };
+        for f in files.split(',') { eprintln!("B3 {} {f}", blake3::hash(&fs::read(f)?).to_hex()); }
+        Ok(())
+    }
+
+    /// H-B11a' diagnostic (`TL_DIAG_CLOSURE=<project dir>`, `TL_DIAG_CLOSURE_ROOT=<module>`): the
+    /// dependency modules in a module's import closure that the host-effect gate refuses.
+    #[test]
+    #[ignore]
+    fn diag_refused_in_import_closure_hb11a() -> Result<()> {
+        let (Ok(dir), Ok(root)) = (std::env::var("TL_DIAG_CLOSURE"), std::env::var("TL_DIAG_CLOSURE_ROOT")) else { return Ok(()) };
+        let cfg = resolve_project_config(Path::new(&dir).canonicalize()?.as_path())?;
+        let (mut seen, mut todo, mut refused) = (std::collections::BTreeSet::new(), vec![root], Vec::new());
+        while let Some(m) = todo.pop() {
+            if !seen.insert(m.clone()) { continue; }
+            let Some(spec) = cfg.dep_pkgs.iter().find_map(|p| resolve_module_in_package(p, false, &m)) else { continue };
+            let src = fs::read_to_string(&spec.src_path)?;
+            if spec_source_has_disallowed_elab_host_effects(&cfg, &spec, &src) {
+                refused.push(format!("{m} (pinned_reads={} include={})", crate::splitter::pinned_dep_source_may_read_host_state(&src), freshness::source_uses_include_str(&src)));
+            }
+            todo.extend(parse_header_info(&src).imports);
+        }
+        eprintln!("CLOSURE modules={} refused={}", seen.len(), refused.len());
+        for r in refused { eprintln!("CLOSURE refused {r}"); }
+        Ok(())
+    }
+
     /// H-B11a' diagnostic (`TL_DIAG_D9=<project dir>`, `TL_DIAG_D9_MODS=A,B,..`): how the host-effect
     /// detectors classify given dependency modules of a real workspace.
     #[test]
