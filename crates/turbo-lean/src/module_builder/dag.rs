@@ -9686,14 +9686,22 @@ fn exe_lake_target_base(pkg: &PackageConfig, exe: &LeanExeConfig) -> String {
     format!("@{}/{}", pkg_target_base_name(pkg), exe.name)
 }
 
-/// Whether the reader took `exe`'s configuration like Lake would: `unsupported` is the one
-/// refusal record, so this is the one admission predicate behind [`pkg_exe_lake_build_specs`].
-/// A caller that needs the refused complement partitions on `!exe_has_lake_build_spec(..)`,
-/// which names exactly the executables that iterator drops. A future refusal class belongs in
-/// this predicate, never in a caller's own filter, or a seed list and its deferral complement
-/// drift apart.
+/// The reader's refusal record for `exe`, when it has one: the one reason string behind
+/// [`exe_has_lake_build_spec`] (the predicate is `reason.is_none()`), read by the link
+/// resolver's bail sites and the seed plan's deferral complements alike, so a refusal class
+/// added here reaches the admission test, the errors and the deferral reasons at once.
+pub(crate) fn exe_refusal_reason(exe: &LeanExeConfig) -> Option<&str> {
+    exe.unsupported.as_deref()
+}
+
+/// Whether the reader took `exe`'s configuration like Lake would
+/// ([`exe_refusal_reason`] is empty): the one admission predicate behind
+/// [`pkg_exe_lake_build_specs`]. A caller that needs the refused complement partitions on
+/// `!exe_has_lake_build_spec(..)`, which names exactly the executables that iterator drops.
+/// A future refusal class belongs in `exe_refusal_reason`, never in a caller's own filter,
+/// or a seed list and its deferral complement drift apart.
 pub(crate) fn exe_has_lake_build_spec(exe: &LeanExeConfig) -> bool {
-    exe.unsupported.is_none()
+    exe_refusal_reason(exe).is_none()
 }
 
 /// The `(:exe, :default)` Lake build keys of every executable of `pkg` that `filter` admits,
@@ -11127,9 +11135,10 @@ pub(crate) fn resolve_requested_exe_link_targets(
     let mut exe_targets: Vec<ResolvedExeLinkTarget> = Vec::new();
     let mut seen_specs: BTreeSet<String> = BTreeSet::new();
     let mut push_exe = |pkg: &PackageConfig, exe: &LeanExeConfig| {
-        // An executable whose configuration the reader could not fully read (`unsupported`,
-        // e.g. a duplicate root in a dependency) is never handed to Lake as a link target.
-        if exe.unsupported.is_some() { return; }
+        // An executable whose configuration the reader could not fully read
+        // ([`exe_has_lake_build_spec`], e.g. a duplicate root in a dependency) is never
+        // handed to Lake as a link target.
+        if !exe_has_lake_build_spec(exe) { return; }
         let lake_spec = exe_lake_build_spec(pkg, exe);
         if seen_specs.insert(lake_spec.clone()) {
             exe_targets.push(ResolvedExeLinkTarget {
@@ -11148,7 +11157,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                         // the same error as an explicit request: Lake would build and link it
                         // for this request, and a silent drop would report success without
                         // the binary.
-                        if let Some(why) = &exe.unsupported {
+                        if let Some(why) = exe_refusal_reason(exe) {
                             anyhow::bail!(
                                 "cannot build `{}` (a default target of `{}`): {why}",
                                 exe.name,
@@ -11164,7 +11173,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                 // one the reader refused errors exactly like a named default target above,
                 // never a silent drop that would report success without the binary.
                 for exe in &pkg.exes {
-                    if let Some(why) = &exe.unsupported {
+                    if let Some(why) = exe_refusal_reason(exe) {
                         anyhow::bail!(
                             "cannot build `{}` (selected by `{}`, which declares no default targets): {why}",
                             exe.name,
@@ -11247,7 +11256,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                         if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
                             // An explicit request for an executable the reader refused is an
                             // error carrying the reader's reason, never a silent skip.
-                            if let Some(why) = &exe.unsupported {
+                            if let Some(why) = exe_refusal_reason(exe) {
                                 anyhow::bail!("cannot build `{raw_trimmed}`: {why}");
                             }
                             push_exe(pkg, exe);
@@ -11274,7 +11283,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                 if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
                     // An explicit request for an executable the reader refused is an error
                     // carrying the reader's reason, never a silent skip.
-                    if let Some(why) = &exe.unsupported {
+                    if let Some(why) = exe_refusal_reason(exe) {
                         anyhow::bail!("cannot build `{raw_trimmed}`: {why}");
                     }
                     push_exe(pkg, exe);
