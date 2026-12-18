@@ -39,7 +39,7 @@ pub(crate) fn load_verified_project_manifest(
         || manifest.lake_inputs_digest != expected_inputs
         || manifest.workspace_config_digest != cfg.canonical_config_digest
         || manifest.allowed_axioms != crate::splitter::allowed_axioms()
-        || manifest.kernel_policy_digest != crate::splitter::current_kernel_policy_digest()
+        || manifest.kernel_policy_digest != crate::splitter::current_policy_identity()
     {
         return None;
     }

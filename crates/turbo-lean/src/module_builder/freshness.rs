@@ -646,7 +646,7 @@ pub(super) fn load_cached_pkg_manifest<'a>(
                                 || m.workspace_config_digest == cfg.canonical_config_digest)
                                 && m.allowed_axioms == crate::splitter::allowed_axioms()
                                 && m.kernel_policy_digest
-                                    == crate::splitter::current_kernel_policy_digest())) =>
+                                    == crate::splitter::current_policy_identity())) =>
                 {
                     Some(m.clone())
                 }
@@ -3001,7 +3001,7 @@ pub(super) fn lake_closure_export_info_inner(
                             && (!strict_policy
                                 || (m.allowed_axioms == crate::splitter::allowed_axioms()
                                     && m.kernel_policy_digest
-                                        == crate::splitter::current_kernel_policy_digest())) =>
+                                        == crate::splitter::current_policy_identity())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -3579,7 +3579,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
                             && (!strict_policy
                                 || (m.allowed_axioms == crate::splitter::allowed_axioms()
                                     && m.kernel_policy_digest
-                                        == crate::splitter::current_kernel_policy_digest())) =>
+                                        == crate::splitter::current_policy_identity())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -5000,7 +5000,7 @@ pub(super) fn is_dep_olean_fresh(
                     && m.pkg_config_digest == spec.pkg_config_digest
                     && m.allowed_axioms == crate::splitter::allowed_axioms()
                     && m.kernel_policy_digest
-                        == crate::splitter::current_kernel_policy_digest() =>
+                        == crate::splitter::current_policy_identity() =>
             {
                 m
             }
@@ -7781,7 +7781,7 @@ impl ReplayLookupBatchCache {
         } else {
             None
         };
-        let policy_dig = crate::splitter::current_kernel_policy_digest();
+        let policy_dig = crate::splitter::current_policy_identity();
         let canon_root_lib = {
             let p = cfg.root_pkg.build_root().join(&cfg.root_pkg.lean_lib_dir);
             canonicalize_dir_cached(&p).unwrap_or(p)
@@ -8566,7 +8566,7 @@ pub(crate) fn compute_olean_transitive_env_digest(
     let memo = OLEAN_TRANSITIVE_ENV_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
     let binds_policy = is_root_project_olean_path(cfg, olean_path);
     let policy_dig = if binds_policy {
-        crate::splitter::current_kernel_policy_digest()
+        crate::splitter::current_policy_identity()
     } else {
         String::new()
     };
@@ -9179,7 +9179,7 @@ pub(super) fn record_verified_dep_source_cached(
     let _ = fs::create_dir_all(&build_dir);
     let manifest_path = build_dir.join(".turbo_verified_sources.json");
     let allowed_axioms = crate::splitter::allowed_axioms();
-    let kernel_policy_digest = crate::splitter::current_kernel_policy_digest();
+    let kernel_policy_digest = crate::splitter::current_policy_identity();
     // Recorded alongside the entries so every reader can tell whether these `.olean` files were
     // elaborated against the Lake file inputs currently on disk. Workspace-wide, matching
     // `lake_build::load_verified_project_manifest`: a module of this package imports dependency
@@ -9452,7 +9452,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
             && (m.lake_inputs_digest == expected_ws_inputs || dep_closure_input_free)
             && (!node.is_root_pkg || m.workspace_config_digest == cfg.canonical_config_digest)
             && m.allowed_axioms == crate::splitter::allowed_axioms()
-            && m.kernel_policy_digest == crate::splitter::current_kernel_policy_digest()
+            && m.kernel_policy_digest == crate::splitter::current_policy_identity()
         {
             m.modules.get(&rel_src)
         } else {

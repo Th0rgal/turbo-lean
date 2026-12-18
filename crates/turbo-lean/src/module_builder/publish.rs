@@ -5365,7 +5365,7 @@ pub(crate) fn hydrate_project_traces_with_store(
     )?;
     let expected_lake_inputs = workspace_lake_inputs_digest(&cfg)?;
     let allowed_axioms = crate::splitter::allowed_axioms();
-    let kernel_policy_digest = crate::splitter::current_kernel_policy_digest();
+    let kernel_policy_digest = crate::splitter::current_policy_identity();
 
     let mut report = HydrateTracesReport::default();
     let mut scanned_pkgs: Vec<&PackageConfig> = Vec::new();
