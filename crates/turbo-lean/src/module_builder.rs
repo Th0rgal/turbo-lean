@@ -21938,7 +21938,11 @@ end Fixture
             fixture.update(&[0]);
         }
         let hex = fixture.finalize().to_hex();
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+        // Compile-time: cargo sets CARGO_TARGET_TMPDIR only when building integration tests and
+        // benches, so a runtime read is a dead arm in this lib's unit tests, and an inherited
+        // shell value could have redirected it. Unit tests take the runtime fallback: the target
+        // directory from CARGO_TARGET_DIR, else target/tmp derived from the manifest dir.
+        let base = option_env!("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
                 std::env::var_os("CARGO_TARGET_DIR")
@@ -21994,8 +21998,14 @@ end Fixture
                     let _ = fs::remove_dir_all(&dir);
                     PrefetchTemplate::Built(stable)
                 } else {
-                    // The stable slot is unusable (a stale half-build): keep the private copy.
-                    PrefetchTemplate::Built(dir)
+                    // The stable slot is unusable (a stale half-build with no ok marker):
+                    // replace it, so the per-pid build dir does not outlive this process set.
+                    let _ = fs::remove_dir_all(&stable);
+                    if fs::rename(&dir, &stable).is_ok() {
+                        PrefetchTemplate::Built(stable)
+                    } else {
+                        PrefetchTemplate::Built(dir)
+                    }
                 }
             }
             Ok(Some(why)) => {
