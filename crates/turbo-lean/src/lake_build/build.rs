@@ -2017,7 +2017,13 @@ impl BuildCoverage {
                 anyhow::ensure!(owners.next().is_none() && spec_olean_path(&spec) == *path && crate::module_builder::earlier_pkg_lib_shadows(cfg, Some(&spec.build_lib_lean_dir), name).is_none(), "ambiguous flattened module {name}");
                 plan.sources.push(spec.src_path.clone());
                 if spec.precompile_modules { plan.unsupported = true; continue; }
-                let (rel, header) = (module_name_to_rel_slash(name), crate::module_builder::parse_header_info(&fs::read_to_string(&spec.src_path)?));
+                let src_text = fs::read_to_string(&spec.src_path)?;
+                // A Lake `.olean` reused only because of H-B11a' Mechanism A/B is local evidence, never
+                // flattened into a trusted publication (review B04-p2a): keep the build local-only.
+                if trusted_audit && crate::module_builder::reuse_relies_on_host_effect_audits(cfg, &spec.pkg_root, name, &spec.src_path, &src_text) {
+                    plan.unsupported = true;
+                }
+                let (rel, header) = (module_name_to_rel_slash(name), crate::module_builder::parse_header_info(&src_text));
                 anyhow::ensure!(header.header_error.is_none(), "invalid header for {name}");
                 let mut members = vec![clean_path(path), clean_path(&path.with_extension("ilean"))];
                 if header.is_module { for ext in ["olean.server", "olean.private", "ir"] { members.push(clean_path(&path.with_extension(ext))); } }
