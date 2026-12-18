@@ -5932,10 +5932,12 @@ pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: String) 
     const EOF_ERRS: [&str; 2] = ["unterminated block comment", "dangling `/--` doc comment"];
     let (mut lines, mut out, mut err) = (src.split('\n').collect::<Vec<_>>(), Vec::new(), first);
     for _ in 0..16 {
-        // An end-of-input error is attributed to its construct's own opener and ends the
-        // derivation; when the opener scan finds no construct (a scanner/guard divergence), the
-        // prefix replay below is the fallback, as the scan's doc promises.
-        if EOF_ERRS.contains(&err.as_str()) {
+        // An end-of-input error is attributed to its construct's own opener; when the opener
+        // scan finds no construct (a scanner/guard divergence), the prefix replay below is the
+        // fallback for the line number. Either way the EOF error ENDS the derivation: blanking
+        // its line would turn the rest of the construct into code and manufacture follow-ups.
+        let eof = EOF_ERRS.contains(&err.as_str());
+        if eof {
             if let Some(n) = eof_guard_opener_line(&lines.join("\n"), &err) {
                 out.push(format!("{err} (line {n})"));
                 break;
@@ -5943,6 +5945,9 @@ pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: String) 
         }
         let line = (1..=lines.len()).find(|&k| lakefile_lexical_guard(&lines[..k].join("\n"), is_root_pkg).err().as_ref() == Some(&err));
         out.push(line.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
+        if eof {
+            break;
+        }
         let Some(n) = line else { break };
         lines[n - 1] = "";
         match lakefile_lexical_guard(&lines.join("\n"), is_root_pkg) { Err(e) => err = e, Ok(_) => break }
@@ -14846,10 +14851,12 @@ mod tests {
         assert_eq!(first, "dangling `/--` doc comment");
         assert_eq!(lexical_guard_errors(doc_pair, true, first), "dangling `/--` doc comment (line 3)");
         // On a scanner/guard divergence (no unclosed construct in the text handed in), the
-        // attribution falls back to prefix replay instead of dropping the line number.
-        let diverged = "import Lake\n/- fine\n-/\nlean_lib A\n";
+        // attribution falls back to prefix replay for the line number and still ends the
+        // derivation: the exact-equality assert fails on any manufactured follow-up (here the
+        // char literal that blanking line 2 would expose on line 3).
+        let diverged = "import Lake\n/- fine\n-/ def c := 'x'\nlean_lib A\n";
         let msg = lexical_guard_errors(diverged, true, "unterminated block comment".to_string());
-        assert!(msg.starts_with("unterminated block comment (line 2)"), "{msg}");
+        assert_eq!(msg, "unterminated block comment (line 2)");
         // A top-level char literal is refused by the guard itself, a non-end-of-input error, so
         // it can never precede a reachable end-of-input attribution.
         let char_lit = "import Lake\ndef q : Char := '\"'\n/- broken\n";
