@@ -6136,7 +6136,7 @@ fn build_project_modules_native_inner(
                             unverified_external_audit_deps.insert(ext_mod.clone());
                         }
                     } else if !replay_batch
-                        .is_replayed_in_store(store, &cfg, &lean_path_env, ext_path)
+                        .is_replayed_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
                     {
                         unverified_external_deps.insert(ext_mod.clone());
                     }
@@ -7548,6 +7548,7 @@ fn build_project_modules_native_inner(
                                     replay_batch.verify_replayed_in_store_authority(
                                         store,
                                         &cfg,
+                                        &m,
                                         &node.olean_path,
                                         binds_policy,
                                         expected_dig.clone(),

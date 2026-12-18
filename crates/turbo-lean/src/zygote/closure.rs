@@ -68,7 +68,7 @@ pub(super) fn has_active_digest_test_hook() -> bool {
 }
 
 #[inline(always)]
-pub(super) fn run_digest_test_hook(_name: &'static str) {
+pub(crate) fn run_digest_test_hook(_name: &'static str) {
     #[cfg(test)]
     digest_test_hooks::run(_name);
 }

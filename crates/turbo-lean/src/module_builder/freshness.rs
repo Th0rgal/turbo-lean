@@ -8025,8 +8025,15 @@ impl ReplayLookupBatchCache {
                         self.node_meta[uid] = None;
                         self.node_header_sigs[uid] = None;
                     }
+                    // Every frame above an unfinished node's `Exit` descends from it, so meeting it
+                    // again is a back-edge: a cyclic import graph has no topological closure
+                    // (H-C3a-03). Only `Exit` memoizes a node, after all its children completed,
+                    // so a failed walk leaves no partial closure behind for later reuse.
                     if !visiting.insert(uid) {
-                        continue;
+                        anyhow::bail!(
+                            "Cyclic binary import closure: `{}` transitively imports itself: fail-closed",
+                            self.node_pool[uid].display()
+                        );
                     }
                     let cur_path = self.node_pool[uid].clone();
                     let pre_sig = path_olean_stat_sig(&cur_path);
@@ -8096,6 +8103,13 @@ impl ReplayLookupBatchCache {
                 }
                 Frame::Exit(uid, child_ids, direct_resolved, direct_tc, direct_non_tc) => {
                     visiting.remove(&uid);
+                    if let Some(&cid) = child_ids.iter().find(|&&cid| self.node_meta[cid].is_none()) {
+                        anyhow::bail!(
+                            "Incomplete binary import closure: `{}` finished before its import `{}`: fail-closed",
+                            self.node_pool[uid].display(),
+                            self.node_pool[cid].display()
+                        );
+                    }
                     let reach_bits = merge_reach_bits(
                         uid,
                         child_ids
@@ -8358,17 +8372,28 @@ impl ReplayLookupBatchCache {
         &mut self,
         store: &TurboStore,
         cfg: &ProjectConfig,
+        mod_name: &str,
         olean_path: &Path,
         binds_policy: bool,
     ) -> bool {
-        self.verify_replayed_in_store_authority(store, cfg, olean_path, binds_policy, String::new())
-            .is_some()
+        self.verify_replayed_in_store_authority(
+            store,
+            cfg,
+            mod_name,
+            olean_path,
+            binds_policy,
+            String::new(),
+        )
+        .is_some()
     }
 
+    /// Replay authority of `olean_path` as module `mod_name`: rows are keyed and MAC-bound by
+    /// the canonical module name, so a row of another name never vouches for this one.
     pub(crate) fn verify_replayed_in_store_authority(
         &mut self,
         store: &TurboStore,
         cfg: &ProjectConfig,
+        mod_name: &str,
         olean_path: &Path,
         binds_policy: bool,
         artifact_digest: String,
@@ -8384,6 +8409,7 @@ impl ReplayLookupBatchCache {
             .ok()?;
         if !store.has_kernel_replayed_olean_with_key(
             &key,
+            mod_name,
             &dig,
             &env_dig,
             crate::zygote::ZYGOTE_REPLAY_VERSION,
@@ -8402,11 +8428,12 @@ impl ReplayLookupBatchCache {
         store: &TurboStore,
         cfg: &ProjectConfig,
         lean_path_env: &str,
+        mod_name: &str,
         olean_path: &Path,
     ) -> bool {
         let _ = lean_path_env;
         let binds_policy = self.is_root_olean(olean_path);
-        self.is_replayed_in_store_with_binds_policy(store, cfg, olean_path, binds_policy)
+        self.is_replayed_in_store_with_binds_policy(store, cfg, mod_name, olean_path, binds_policy)
     }
 
     pub(crate) fn is_audited_in_store_with_binds_policy(
@@ -8449,6 +8476,7 @@ impl ReplayLookupBatchCache {
         let policy_dig = crate::zygote::compute_module_audit_policy_digest(cfg, mod_name);
         if !store.has_kernel_audited_olean_with_key(
             &key,
+            mod_name,
             &dig,
             &env_dig,
             crate::zygote::ZYGOTE_REPLAY_VERSION,
@@ -8641,6 +8669,7 @@ pub(crate) fn is_olean_replayed_in_store(
     store: &TurboStore,
     cfg: &ProjectConfig,
     lean_path_env: &str,
+    mod_name: &str,
     olean_path: &Path,
 ) -> bool {
     if cfg.lean_githash.is_empty() {
@@ -8657,6 +8686,7 @@ pub(crate) fn is_olean_replayed_in_store(
         return false;
     };
     store.has_kernel_replayed_olean(
+        mod_name,
         &dig,
         &env_dig,
         crate::zygote::ZYGOTE_REPLAY_VERSION,

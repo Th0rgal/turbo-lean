@@ -207,7 +207,7 @@ fn stateless_imports_replayed_in_store(
         let dep_ok = if crate::splitter::module_has_allowed_ffi(&m) {
             replay_batch.is_audited_in_store(ro_store, &cfg, local_lean_path, &m, &path)
         } else {
-            replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &path)
+            replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &m, &path)
         };
         if !dep_ok {
             return false;

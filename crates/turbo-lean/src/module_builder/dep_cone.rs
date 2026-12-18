@@ -1170,15 +1170,15 @@ pub(crate) fn install_dep_cones(
             continue;
         }
         let dig = compute_replayed_olean_ilean_digest(olean)?;
-        store.record_kernel_replayed_olean(
+        // Count rows actually written: a store without replay authority declines them.
+        report.replay_authority_rows += usize::from(store.record_kernel_replayed_olean(
             &dig,
             &env_dig,
             crate::zygote::ZYGOTE_REPLAY_VERSION,
             &cfg.lean_githash,
             module,
             &disallowed,
-        )?;
-        report.replay_authority_rows += 1;
+        )?);
         if let Some(bytes) = csimp {
             if crate::kernel::parse_compiled_csimp_observation_json(bytes).is_err() {
                 continue;
@@ -1322,7 +1322,7 @@ pub(crate) fn collect_dep_cone_publications(
         if resolve_olean_along_search_dirs(&search_path, m).as_deref() != Some(olean.as_path()) {
             continue;
         }
-        if !replay.is_replayed_in_store(store, cfg, &lean_path, olean)
+        if !replay.is_replayed_in_store(store, cfg, &lean_path, m, olean)
             && !replay.is_audited_in_store(store, cfg, &lean_path, m, olean)
         {
             continue;
