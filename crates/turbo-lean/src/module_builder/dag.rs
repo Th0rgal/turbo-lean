@@ -2676,44 +2676,25 @@ pub(super) fn compute_package_config_digest(pkg: &PackageConfig, raw_config_hash
     h.finalize().to_hex().to_string()
 }
 use crate::shm_cache::{strip_toml_comment, strip_toml_comment_state};
-pub(super) fn toml_step_5state(b: &[u8], i: &mut usize, q: &mut u8, brk: &mut i32, brc: &mut i32) -> bool {
+/// One scan step over a single-line TOML expression: `q` is 0 (code), 1 (basic string) or
+/// 3 (literal string). Multi-line TOML strings never reach this scanner:
+/// `parse_lakefile_toml_inner` fails closed on any `"""` / `'''` in the file before any
+/// expression is read, so a triple quote here is a plain closed-and-reopened quote chain.
+pub(super) fn toml_step_3state(b: &[u8], i: &mut usize, q: &mut u8, brk: &mut i32, brc: &mut i32) -> bool {
     let c = b[*i];
     match *q {
-        0 if b[*i..].starts_with(b"\"\"\"") => { *q = 2; *i += 3; return true; }
-        0 if b[*i..].starts_with(b"'''") => { *q = 4; *i += 3; return true; }
         0 => match c {
             b'"' => *q = 1, b'\'' => *q = 3, b'[' => *brk += 1, b'{' => *brc += 1,
             b']' => { *brk -= 1; if *brk < 0 { return false; } }
             b'}' => { *brc -= 1; if *brc < 0 { return false; } }
             _ => {}
         },
-        1 | 2 if c == b'\\' => { *i += if *i + 1 < b.len() { 2 } else { 1 }; return true; }
+        1 if c == b'\\' => { *i += if *i + 1 < b.len() { 2 } else { 1 }; return true; }
         1 => { if matches!(c, b'\n' | b'\r') { return false; } if c == b'"' { *q = 0; } }
         3 => { if matches!(c, b'\n' | b'\r') { return false; } if c == b'\'' { *q = 0; } }
-        2 | 4 if c == (if *q == 2 { b'"' } else { b'\'' }) => {
-            let k = b[*i..].iter().take_while(|&&x| x == c).count();
-            if k > 5 { return false; } else if k >= 3 { *q = 0; }
-            *i += k; return true;
-        }
         _ => {}
     }
     *i += 1; true
-}
-pub(super) fn split_toml_comma_ml(s: &str) -> Result<Vec<String>> {
-    let (b, mut i, mut start, mut q, mut brk, mut brc, mut items) = (s.as_bytes(), 0, 0, 0u8, 0i32, 0i32, Vec::new());
-    while i < b.len() {
-        if q == 0 && brk == 0 && brc == 0 && b[i] == b',' {
-            let t = s[start..i].trim();
-            if !t.is_empty() { items.push(t.to_string()); }
-            i += 1; start = i;
-        } else if !toml_step_5state(b, &mut i, &mut q, &mut brk, &mut brc) {
-            anyhow::bail!("Malformed or unclosed literal in TOML expression: `{s}`");
-        }
-    }
-    anyhow::ensure!(q == 0 && brk == 0 && brc == 0, "Malformed or unclosed literal in TOML expression: `{s}`");
-    let t = s[start..].trim();
-    if !t.is_empty() { items.push(t.to_string()); }
-    Ok(items)
 }
 pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
     let mut items = Vec::new();
@@ -2727,7 +2708,6 @@ pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if i == 0 && (s.contains("\"\"\"") || s.contains("'''")) { return split_toml_comma_ml(s); }
         if in_double {
             cur.push(c);
             if c == '\\' && i + 1 < chars.len() {
@@ -2802,15 +2782,13 @@ pub(super) fn split_top_level_comma(s: &str) -> Result<Vec<String>> {
 }
 pub(super) fn parse_toml_string(val: &str) -> Result<String> {
     let (s, mut i, mut q, mut brk, mut brc) = (val.trim(), 0usize, 0u8, 0i32, 0i32);
-    anyhow::ensure!(s.starts_with(['"', '\'']) && toml_step_5state(s.as_bytes(), &mut i, &mut q, &mut brk, &mut brc), "Expected TOML string literal, found `{val}`");
+    anyhow::ensure!(s.starts_with(['"', '\'']) && toml_step_3state(s.as_bytes(), &mut i, &mut q, &mut brk, &mut brc), "Expected TOML string literal, found `{val}`");
     while i < s.len() && q != 0 {
-        anyhow::ensure!(toml_step_5state(s.as_bytes(), &mut i, &mut q, &mut brk, &mut brc), "Malformed TOML string literal `{val}`");
+        anyhow::ensure!(toml_step_3state(s.as_bytes(), &mut i, &mut q, &mut brk, &mut brc), "Malformed TOML string literal `{val}`");
     }
     anyhow::ensure!(q == 0 && i == s.len(), "Expected single TOML string literal, found `{val}`");
-    fn strip_nl(r: &str) -> &str { r.strip_prefix("\r\n").or_else(|| r.strip_prefix('\n')).unwrap_or(r) }
-    if let Some(inner) = s.strip_prefix("'''").and_then(|r| r.strip_suffix("'''")) { return Ok(strip_nl(inner).to_string()); }
     if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) { return Ok(inner.to_string()); }
-    let (inner, ml) = s.strip_prefix("\"\"\"").and_then(|r| r.strip_suffix("\"\"\"")).map_or((&s[1..s.len() - 1], false), |r| (strip_nl(r), true));
+    let inner = &s[1..s.len() - 1];
     let (chars, mut idx, mut out) = (inner.chars().collect::<Vec<_>>(), 0usize, String::with_capacity(inner.len()));
     while idx < chars.len() {
         if chars[idx] == '\\' && idx + 1 < chars.len() {
@@ -2825,11 +2803,6 @@ pub(super) fn parse_toml_string(val: &str) -> Result<String> {
                         anyhow::bail!("Invalid `\\{u}` escape in string `{val}`");
                     };
                     out.push(c); idx += len;
-                }
-                c if ml && matches!(c, ' ' | '\t' | '\r' | '\n') => {
-                    let mut saw_nl = matches!(c, '\r' | '\n');
-                    while idx + 1 < chars.len() && chars[idx + 1].is_ascii_whitespace() { idx += 1; saw_nl |= matches!(chars[idx], '\r' | '\n'); }
-                    anyhow::ensure!(saw_nl, "Invalid line-ending backslash in `{val}`");
                 }
                 other => anyhow::bail!("Unsupported escape `\\{other}` in string `{val}`"),
             }
@@ -2903,7 +2876,6 @@ pub(super) fn validate_toml_value_keys(val: &str) -> Result<()> {
     }
     Ok(())
 }
-#[allow(dead_code)]
 pub(super) fn parse_toml_inline_table(val: &str) -> Result<BTreeMap<String, String>> {
     validate_toml_value_keys(val)?;
     let s = val.trim();
@@ -3201,9 +3173,9 @@ pub(super) fn parse_toml_lean_options_value(val: &str, prefix: &[String]) -> Res
 pub(super) fn toml_expr_is_unclosed(s: &str) -> bool {
     let (b, mut i, mut q, mut bracket_depth, mut brace_depth) = (s.as_bytes(), 0usize, 0u8, 0i32, 0i32);
     while i < b.len() {
-        if !toml_step_5state(b, &mut i, &mut q, &mut bracket_depth, &mut brace_depth) { return false; }
+        if !toml_step_3state(b, &mut i, &mut q, &mut bracket_depth, &mut brace_depth) { return false; }
     }
-    matches!(q, 1..=4) || bracket_depth > 0 || brace_depth > 0
+    matches!(q, 1 | 3) || bracket_depth > 0 || brace_depth > 0
 }
 
 pub(super) fn parse_toml_glob_item(item: &str) -> Result<GlobSpec> {
@@ -3883,14 +3855,15 @@ pub(super) fn parse_lakefile_toml_inner(
             if idx >= lines.len() {
                 anyhow::bail!("Unclosed multi-line literal for key `{}` in {} starting at line {}", key, toml_path.display(), line_no);
             }
-            let was_str = matches!(tq, 2 | 4);
             let next_part = strip_toml_comment_state(lines[idx], &mut tq);
             idx += 1;
             if matches!(tq, 1 | 3) {
                 anyhow::bail!("Unterminated string for key `{}` in {} at line {}", key, toml_path.display(), idx);
             }
-            if was_str { val_accum.push('\n'); val_accum.push_str(next_part); }
-            else if !next_part.trim().is_empty() { val_accum.push(' '); val_accum.push_str(next_part.trim()); }
+            // Multi-line strings never get here (any `"""` / `'''` in the file fails closed
+            // before parsing), so a continued value is always a multi-line array or table,
+            // joined with a single space.
+            if !next_part.trim().is_empty() { val_accum.push(' '); val_accum.push_str(next_part.trim()); }
         }
         toml_elab
             .elab_keyval(&key_segs)

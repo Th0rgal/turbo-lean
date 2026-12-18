@@ -5761,11 +5761,27 @@ lean_lib Smoke where
                 "{bad_toml}"
             );
         }
-        for closed in ["[\"\"\" \" \"\"\"]", "[''' ' ''']", "\"\"\"\"\"\"", "''''''", "[\"\"\"a\"\"\"\" , '''b'''']"] { assert!(!dag::toml_expr_is_unclosed(closed), "{closed}"); }
-        for unclosed in ["\"\"\" \" ", "''' ' ", "[\"\"\" \" \"\"\",", "\"a\\"] { assert!(dag::toml_expr_is_unclosed(unclosed), "{unclosed}"); }
-        assert_eq!(dag::split_top_level_comma("\"\"\" \" , ] \"\"\", ''' ' , ] ''', \"\"\"\"\"\"")?, vec!["\"\"\" \" , ] \"\"\"", "''' ' , ] '''", "\"\"\"\"\"\""]);
-        assert_eq!((dag::parse_toml_string("\"\"\" \" \"\"\"")?, dag::parse_toml_string("''' ' '''")?, dag::parse_toml_string("\"\"\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"")?, dag::parse_toml_string("\"\"\"a\"\"\"\"\"")?), (" \" ".into(), " ' ".into(), "".into(), "a\"".into(), "a\"\"".into()));
+        // Multi-line TOML strings fail closed at file level (`parse_lakefile_toml_inner` bails on
+        // any `"""` / `'''` in the file), so the expression scanners model single-line strings
+        // only: a triple quote reads as a closed-and-reopened (or closed) quote chain.
+        for closed in ["[\"a\", 'b,c']", "\"a\\\"b\"", "\"\"\"\"\"\"", "''''''"] { assert!(!dag::toml_expr_is_unclosed(closed), "{closed}"); }
+        for unclosed in ["[\"\"\" \" \"\"\",", "\"a\\", "\"\"\"", "'''"] { assert!(dag::toml_expr_is_unclosed(unclosed), "{unclosed}"); }
+        // A primed Lean identifier (`x'''`) is a plain token to the splitter, never a TOML
+        // multi-line literal; single-quoted TOML strings still protect their commas.
+        assert_eq!(dag::split_top_level_comma("x''', y''z, «a'b»")?, vec!["x'''", "y''z", "«a'b»"]);
+        assert_eq!(dag::split_top_level_comma("'a,b', c")?, vec!["'a,b'", "c"]);
+        for ml_str in ["\"\"\" \" \"\"\"", "''' ' '''", "\"\"\"\"\"\"", "\"\"\"a\"\"\"\"", "'''\na'''"] {
+            assert!(dag::parse_toml_string(ml_str).is_err(), "{ml_str}");
+        }
         assert!(dag::parse_toml_string("\"\"\"\"\"\"\"\"\"").is_err() && crate::shm_cache::strip_toml_comment("k = [\"\"\" \" # in \"\"\", ''' ' # in '''] # out").trim() == "k = [\"\"\" \" # in \"\"\", ''' ' # in ''']");
+        // End to end: a primed `needs` entry parses (the removed shortcut used to send it to the
+        // multi-line TOML splitter, which failed closed on the primes).
+        let pd = make_temp_test_dir("primed_needs");
+        fs::write(pd.join("x'''"), "p")?;
+        fs::write(pd.join("lakefile.lean"), "import Lake\nopen Lake DSL\npackage d\ninput_file x'''\nlean_lib A where\n  needs := #[x''']\n")?;
+        let primed = parse_lakefile_lean(&pd, &pd.join("lakefile.lean"), true)?;
+        assert_eq!(primed.libs[0].needs, vec!["x'''"]);
+        fs::remove_dir_all(pd)?;
         let mut tq = 0u8;
         assert_eq!(crate::shm_cache::strip_toml_comment_state("d = \"\"\" # s1", &mut tq), "d = \"\"\" # s1");
         assert_eq!((tq, crate::shm_cache::strip_toml_comment_state("# \"\"\" # out", &mut tq)), (2, "# \"\"\" "));
