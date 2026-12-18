@@ -9577,16 +9577,20 @@ pub(crate) fn exe_lake_build_spec(pkg: &PackageConfig, exe: &LeanExeConfig) -> S
 /// `.lake/build/bin/<exe>` (`+<Mod>:olean` does not link either, and `@<pkg>/<exe>:olean` is not a
 /// valid `lean_exe` facet). Returning `@<pkg>/<exe>:exe` ensures Lake both evaluates `<exe>`'s own
 /// `extraDep` (`needs`) trace and relinks the executable binary.
+///
+/// An executable whose configuration the reader could not fully read (`unsupported`, e.g. a
+/// duplicate root in a dependency) is never returned: its build key would have Lake evaluate
+/// the very configuration the reader refused.
 pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
     let mut out = Vec::new();
     for exe in &cfg.root_pkg.exes {
-        if exe.root == mod_name {
+        if exe.unsupported.is_none() && exe.root == mod_name {
             out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
         }
     }
     for dp in &cfg.dep_pkgs {
         for exe in &dp.exes {
-            if exe.root == mod_name {
+            if exe.unsupported.is_none() && exe.root == mod_name {
                 out.push(exe_lake_build_spec(dp, exe));
             }
         }
@@ -9595,12 +9599,13 @@ pub(crate) fn exe_targets_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec
 }
 
 /// Every input-bearing `lean_exe` target (`!exe.needs.is_empty()`, formatted as `@<pkg>/<exe>:exe`)
-/// whose root module is `mod_name`.
+/// whose root module is `mod_name`; an `unsupported` executable is left out, as in
+/// [`exe_targets_for_module`].
 pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str) -> Vec<String> {
     let mut out = Vec::new();
     if !cfg.root_pkg.inputs.is_empty() {
         for exe in &cfg.root_pkg.exes {
-            if !exe.needs.is_empty() && exe.root == mod_name {
+            if exe.unsupported.is_none() && !exe.needs.is_empty() && exe.root == mod_name {
                 out.push(exe_lake_build_spec(&cfg.root_pkg, exe));
             }
         }
@@ -9610,7 +9615,7 @@ pub(crate) fn input_bearing_exes_for_module(cfg: &ProjectConfig, mod_name: &str)
             continue;
         }
         for exe in &dp.exes {
-            if !exe.needs.is_empty() && exe.root == mod_name {
+            if exe.unsupported.is_none() && !exe.needs.is_empty() && exe.root == mod_name {
                 out.push(exe_lake_build_spec(dp, exe));
             }
         }
@@ -10973,6 +10978,9 @@ pub(crate) fn resolve_requested_exe_link_targets(
     let mut exe_targets: Vec<ResolvedExeLinkTarget> = Vec::new();
     let mut seen_specs: BTreeSet<String> = BTreeSet::new();
     let mut push_exe = |pkg: &PackageConfig, exe: &LeanExeConfig| {
+        // An executable whose configuration the reader could not fully read (`unsupported`,
+        // e.g. a duplicate root in a dependency) is never handed to Lake as a link target.
+        if exe.unsupported.is_some() { return; }
         let lake_spec = exe_lake_build_spec(pkg, exe);
         if seen_specs.insert(lake_spec.clone()) {
             exe_targets.push(ResolvedExeLinkTarget {
@@ -11066,7 +11074,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
                     if !lib_shadows {
                         if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
                             push_exe(pkg, exe);
-                            if facet_opt == Some("exe") {
+                            if facet_opt == Some("exe") && exe.unsupported.is_none() {
                                 matched_exe_with_exe_facet = true;
                             }
                         }
@@ -11088,7 +11096,7 @@ pub(crate) fn resolve_requested_exe_link_targets(
             if !lib_shadows {
                 if let Some(exe) = pkg.exes.iter().find(|e| e.name == item_name) {
                     push_exe(pkg, exe);
-                    if facet_opt == Some("exe") {
+                    if facet_opt == Some("exe") && exe.unsupported.is_none() {
                         matched_exe_with_exe_facet = true;
                     }
                 }
@@ -14875,15 +14883,15 @@ mod tests {
 
     /// Lake accepts two `lean_exe`s sharing a root module; turbo-lean resolves an executable by
     /// its root module and cannot tell the pair apart, so the root package fails closed while a
-    /// dependency records the ambiguity on both executables and still resolves.
+    /// dependency records the ambiguity on both executables and still resolves, with neither
+    /// executable ever handed to Lake as a build or link target (a `@pkg/exe:exe` key would have
+    /// Lake evaluate the configuration this reader refused). A sibling library is untouched.
     #[test]
     fn duplicate_exe_roots_fail_only_the_executables_in_a_dependency() -> Result<()> {
         let dir = prescan_fixture()?;
         let lf = dir.0.join("lakefile.lean");
-        fs::write(
-            &lf,
-            "import Lake\nopen Lake DSL\npackage demo\nlean_exe first where\n  root := `Main\nlean_exe second where\n  root := `Main\n",
-        )?;
+        let dup = "import Lake\nopen Lake DSL\npackage demo\nlean_lib Lib\nlean_exe first where\n  root := `Main\nlean_exe second where\n  root := `Main\n";
+        fs::write(&lf, dup)?;
         let err = parse_lakefile_lean(&dir.0, &lf, true).unwrap_err().to_string();
         assert!(err.contains("Duplicate Lake executable root"), "{err}");
         let dep = parse_lakefile_lean(&dir.0, &lf, false)?;
@@ -14892,6 +14900,28 @@ mod tests {
             let why = exe.unsupported.as_deref().unwrap_or_default();
             assert!(why.contains("Duplicate Lake executable root `Main`"), "{}: {why}", exe.name);
         }
+        // Resolve a workspace that requires (and imports) the ambiguous package: the spec
+        // builders and the link-target resolver exclude both executables, the sibling library
+        // still resolves, and an explicit request is not rewritten to `:default`.
+        let root = dir.0.join("proj");
+        let dep_dir = root.join(".lake/packages/dup");
+        fs::create_dir_all(&root)?;
+        fs::create_dir_all(&dep_dir)?;
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(root.join("lakefile.toml"), "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dup\"\npath = \".lake/packages/dup\"\n[[lean_lib]]\nname = \"App\"\n")?;
+        fs::write(root.join("lake-manifest.json"), r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dup", "manifestFile": "lake-manifest.json", "inherited": false, "dir": ".lake/packages/dup", "configFile": "lakefile.lean"}]}"#)?;
+        fs::write(dep_dir.join("lakefile.lean"), dup)?;
+        fs::write(dep_dir.join("Lib.lean"), "def l := 1\n")?;
+        fs::write(dep_dir.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+        fs::write(root.join("App.lean"), "import Lib\n")?;
+        let cfg = crate::module_builder::resolve_project_config(&root)?;
+        assert_eq!(cfg.dep_pkgs.len(), 1, "the ambiguous dependency still resolves");
+        assert!(cfg.dep_pkgs[0].libs.iter().any(|l| l.name == "Lib" && l.unsupported.is_none()), "the sibling library is untouched");
+        assert!(crate::module_builder::exe_targets_for_module(&cfg, "Main").is_empty(), "no build key for an ambiguous executable");
+        assert!(crate::module_builder::input_bearing_exes_for_module(&cfg, "Main").is_empty());
+        let (exes, prep) = resolve_requested_exe_link_targets(&cfg, &["@dup/first:exe".to_string()]);
+        assert!(exes.is_empty(), "an ambiguous executable is never a link target");
+        assert_eq!(prep, vec!["@dup/first:exe".to_string()], "and its request is not rewritten to :default");
         Ok(())
     }
 
