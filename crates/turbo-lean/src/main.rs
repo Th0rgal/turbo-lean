@@ -666,6 +666,13 @@ enum DaemonCommands {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(zygote::LANDLOCK_EXEC)) {
+            return zygote::landlock_exec(args);
+        }
+    }
     let process_t0 = std::time::Instant::now();
     let cli = Cli::parse();
     if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
