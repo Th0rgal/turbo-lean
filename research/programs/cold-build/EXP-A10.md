@@ -18,6 +18,14 @@ A local Rust probe evaluated the `5b39eb4b` and `bf0cde02` versions of `source_m
 
 For a repeat, independently enumerate expected exclusions per corpus, pin and trust mode. Compare exact paths, unique completed rows and authority classes for every arm. Reject any unexplained difference. Preserve existing replay, audit, integrity and drain checks.
 
+## Repeat harness
+
+Run `python3 benchmarks/cold-build/prepare_a10.py exp-a10-receipt.tar.gz run.py` from the repository root with the archived receipt above. This writes a new runner without executing it. The generator verifies the original runner digest and refuses to overwrite an existing file. Use only with the original pins and targets.
+
+The expected publication sets come from all 56 Turbo records in the independent A09 archive below. Cedar retains all 306 eligible paths. Batteries removes exactly the two newly excluded lint paths from the previous 188. Each corpus has the same eligible set in fast and audit modes. The runner checks SHA-256 over sorted, newline-separated full relative paths without a trailing newline. It also checks unique keys, unique paths, completed status and the required authority class for each arm. The existing Lake path, replay, audit, trace and store checks remain in place.
+
+Offline validation accepted those 56 adjusted historical sets and both A10 fast baselines. Both baselines rejected each of five mutations (wrong authority, pending status, duplicate key, duplicate path and a same-count path substitution). No A10 audit run took place. This repair leaves the original stopped receipt intact.
+
 ## Prior evidence
 
 The following analysis uses [A09](EXP-A09.md), archive SHA-256 `c866fcb8071fb621a62251b92a18789f05cdcbe99c2fd2c5c3b28790dd722e83`. No A10 timing claim. Largest directly timed synchronous scheduler component in the C16 fast trace: **22.416 s staging module blobs**, including 13.174 s in blob preparation and 8.603 s between stripe acquisition and installation. This is a target, not a causal allocation of the 31.183 s round-three Lake gap.
