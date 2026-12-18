@@ -12161,6 +12161,52 @@ mod tests {
         Ok(())
     }
 
+    /// C05 / #896 integration: every hashed item of the Rust verifier boundary binds stored
+    /// authority. An edit inside any one item (or of the linked Lean spec gates) makes the replay,
+    /// audit and import-cone rows miss; edits outside every item of every boundary file (an
+    /// unrelated change) keep all of them.
+    #[test]
+    fn authority_rows_follow_every_verifier_boundary_item() -> Result<()> {
+        use crate::zygote::{
+            verifier_boundary_with_item_edit, verifier_boundary_with_outside_edits, with_simulated_rust_boundary,
+            VERIFIER_RUST_BOUNDARY as B,
+        };
+        let (dir, _) = tmp_store("authority_boundary_items")?;
+        let (a, e, tc) = ("11".repeat(32), "22".repeat(32), "tc");
+        let v = crate::zygote::ZYGOTE_REPLAY_VERSION;
+        with_simulated_rust_boundary(B, || -> Result<()> {
+            let store = TurboStore::open(Some(&dir))?;
+            assert!(store.record_kernel_replayed_olean(&a, &e, v, tc, "A.M", &[])?);
+            assert!(store.record_kernel_audited_olean(&a, &e, v, tc, "pol", "A.M", &[])?);
+            let key = store.load_verified_replay_hmac_key(&[]).unwrap();
+            store.record_verified_import_cone(&key, "cone", tc)
+        })?;
+        let observe = || {
+            let store = TurboStore::open(Some(&dir)).unwrap();
+            let key = store.load_verified_replay_hmac_key(&[]).unwrap();
+            (
+                store.has_kernel_replayed_olean_with_key(&key, "A.M", &a, &e, v, tc),
+                store.has_kernel_audited_olean_with_key(&key, "A.M", &a, &e, v, tc, "pol"),
+                store.has_verified_import_cone(&key, "cone", tc),
+            )
+        };
+        assert_eq!(observe(), (true, true, true), "the real build's boundary is the simulated one");
+        let outside = verifier_boundary_with_outside_edits();
+        assert_eq!(with_simulated_rust_boundary(&outside, || observe()), (true, true, true), "unrelated edits");
+        let mut items = 0;
+        for (fi, (path, _, headers)) in B.iter().enumerate() {
+            for header in *headers {
+                let edited = verifier_boundary_with_item_edit(fi, header);
+                assert_eq!(with_simulated_rust_boundary(&edited, || observe()), (false, false, false), "{path}: `{header}`");
+                items += 1;
+            }
+        }
+        assert!(items >= 66, "every hashed item was mutated: {items}");
+        assert_eq!(observe(), (true, true, true), "lookups under mutated verifiers changed nothing");
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     /// H-C4a migration: v9 authority rows (MACs bound to the build epoch) are dropped and the
     /// tables recreated; the rest of the store is kept.
     #[test]

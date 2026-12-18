@@ -1196,6 +1196,57 @@ pub(crate) fn verifier_modules_with_edit(idx: usize, suffix: &str) -> Vec<Embedd
     mods
 }
 
+/// A Rust verifier boundary: `(path, source, item headers)` per file.
+#[cfg(test)]
+pub(crate) type RustBoundary = Vec<(&'static str, &'static str, &'static [&'static str])>;
+
+/// Runs `f` as a build whose Rust verifier boundary is `boundary` (embedded modules and versions
+/// as built): this thread's [`zygote_verifier_digest`] follows it.
+#[cfg(test)]
+pub(crate) fn with_simulated_rust_boundary<R>(boundary: &[(&str, &str, &[&str])], f: impl FnOnce() -> R) -> R {
+    let (s, r, c) = VERIFIER_VERSIONS;
+    let sources =
+        verifier_sources_digest_with(s, r, c, &verifier_rust_boundary_digest(boundary), ZYGOTE_EMBEDDED_MODULES);
+    let prev = VERIFIER_SOURCES_DIGEST_OVERRIDE.with(|o| o.replace(Some(sources)));
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            VERIFIER_SOURCES_DIGEST_OVERRIDE.with(|o| *o.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(prev);
+    f()
+}
+
+/// This build's boundary with a comment added inside item `header` of file `file_idx`, just
+/// before its closing `}` or `;` (a whole-file entry gets a trailing Lean comment).
+#[cfg(test)]
+pub(crate) fn verifier_boundary_with_item_edit(file_idx: usize, header: &str) -> RustBoundary {
+    let mut b = VERIFIER_RUST_BOUNDARY.to_vec();
+    let src = b[file_idx].1;
+    let edited = if header == VERIFIER_BOUNDARY_WHOLE_FILE {
+        format!("{src}\n-- mutated\n")
+    } else {
+        let item = rust_item_text(src, header).expect("boundary header resolves");
+        let at = item.as_ptr() as usize - src.as_ptr() as usize + item.len() - 1;
+        format!("{}\n// mutated\n{}", &src[..at], &src[at..])
+    };
+    b[file_idx].1 = Box::leak(edited.into_boxed_str());
+    b
+}
+
+/// This build's boundary with every Rust file edited outside all of its items (a leading and a
+/// trailing comment): what an unrelated change to a boundary file looks like.
+#[cfg(test)]
+pub(crate) fn verifier_boundary_with_outside_edits() -> RustBoundary {
+    let mut b = VERIFIER_RUST_BOUNDARY.to_vec();
+    for entry in b.iter_mut().filter(|(p, _, _)| p.ends_with(".rs")) {
+        entry.1 = Box::leak(format!("// unrelated edit\n{}\n// unrelated edit\n", entry.1).into_boxed_str());
+    }
+    b
+}
+
 struct LeanNativeCoreWorkerHandle {
     bin_path: PathBuf,
     bin_digest: String,
@@ -5688,6 +5739,65 @@ mod worker_embed_tests {
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
         "bca622389206c32cb134af39014f685fcf1cd011223d2d1d83faadecfbff3ae4";
 
+    /// The crate functions that the Rust items of `boundary` call directly (`name(`, `.name(`,
+    /// `name::<..>(`) and that are not themselves boundary items: name -> `Some((file, text))` when
+    /// `files` define the name exactly once, `None` when more often (pinned by name only).
+    fn boundary_direct_callees<'a>(
+        boundary: &'a [(&'a str, &'a str, &'a [&'a str])],
+        files: &'a [(String, String)],
+    ) -> std::collections::BTreeMap<&'a str, Option<(usize, &'a str)>> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        let mut defs: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (fi, (_, text)) in files.iter().enumerate() {
+            let b = text.as_bytes();
+            for (i, _) in text.match_indices("fn ") {
+                let n = text[i + 3..].bytes().take_while(|&c| ident(c)).count();
+                if (i == 0 || !ident(b[i - 1])) && n > 0 {
+                    defs.entry(&text[i + 3..i + 3 + n]).or_default().push(fi);
+                }
+            }
+        }
+        let hashed: BTreeSet<&str> = boundary
+            .iter()
+            .flat_map(|(_, _, headers)| headers.iter().filter_map(|h| h.strip_prefix("fn ")))
+            .collect();
+        let mut callees: BTreeMap<&str, Option<(usize, &str)>> = BTreeMap::new();
+        for (_, src, headers) in boundary {
+            for header in headers.iter().filter(|h| **h != VERIFIER_BOUNDARY_WHOLE_FILE) {
+                let item = rust_item_text(src, header).unwrap();
+                let b = item.as_bytes();
+                let mut i = 0;
+                while i < b.len() {
+                    if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    while i < b.len() && ident(b[i]) {
+                        i += 1;
+                    }
+                    let name = &item[start..i];
+                    let mut j = i;
+                    if item[j..].starts_with("::<") {
+                        j += item[j..].find(">(").filter(|&k| k < 80).map_or(0, |k| k + 1);
+                    }
+                    if b.get(j) != Some(&b'(') || item[..start].ends_with("fn ") || hashed.contains(name) {
+                        continue;
+                    }
+                    if let Some(fis) = defs.get(name) {
+                        let resolved = match fis[..] {
+                            [fi] => rust_item_text(&files[fi].1, &format!("fn {name}")).map(|t| (fi, t)),
+                            _ => None,
+                        };
+                        callees.entry(name).or_insert(resolved);
+                    }
+                }
+            }
+        }
+        callees
+    }
+
     /// Transitive-helper tripwire: the crate functions the verifier boundary calls directly, and
     /// their text, are exactly the reviewed ones. A failure means a boundary item calls a new
     /// helper, or a reviewed helper changed: classify it (see [`AUTHORITY_SEMANTICS_VERSION`]),
@@ -5695,7 +5805,6 @@ mod worker_embed_tests {
     /// non-semantic with the values printed below.
     #[test]
     fn verifier_boundary_direct_callees_are_reviewed() {
-        use std::collections::{BTreeMap, BTreeSet};
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         // Production text of every crate source: `tests.rs` files and a top-level
         // `#[cfg(test)] mod` (and everything after it) are skipped.
@@ -5716,55 +5825,7 @@ mod worker_embed_tests {
             }
         }
         files.sort();
-        let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-        let mut defs: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (fi, (_, text)) in files.iter().enumerate() {
-            let b = text.as_bytes();
-            for (i, _) in text.match_indices("fn ") {
-                let n = text[i + 3..].bytes().take_while(|&c| ident(c)).count();
-                if (i == 0 || !ident(b[i - 1])) && n > 0 {
-                    defs.entry(&text[i + 3..i + 3 + n]).or_default().push(fi);
-                }
-            }
-        }
-        let boundary: BTreeSet<&str> = VERIFIER_RUST_BOUNDARY
-            .iter()
-            .flat_map(|(_, _, headers)| headers.iter().filter_map(|h| h.strip_prefix("fn ")))
-            .collect();
-        // name -> (file, text) when the crate defines it once, `None` when more often.
-        let mut callees: BTreeMap<&str, Option<(usize, &str)>> = BTreeMap::new();
-        for (_, src, headers) in VERIFIER_RUST_BOUNDARY {
-            for header in headers.iter().filter(|h| **h != VERIFIER_BOUNDARY_WHOLE_FILE) {
-                let item = rust_item_text(src, header).unwrap();
-                let b = item.as_bytes();
-                let mut i = 0;
-                while i < b.len() {
-                    if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
-                        i += 1;
-                        continue;
-                    }
-                    let start = i;
-                    while i < b.len() && ident(b[i]) {
-                        i += 1;
-                    }
-                    let name = &item[start..i];
-                    let mut j = i;
-                    if item[j..].starts_with("::<") {
-                        j += item[j..].find(">(").filter(|&k| k < 80).map_or(0, |k| k + 1);
-                    }
-                    if b.get(j) != Some(&b'(') || item[..start].ends_with("fn ") || boundary.contains(name) {
-                        continue;
-                    }
-                    if let Some(fis) = defs.get(name) {
-                        let resolved = match fis[..] {
-                            [fi] => rust_item_text(&files[fi].1, &format!("fn {name}")).map(|t| (fi, t)),
-                            _ => None,
-                        };
-                        callees.entry(name).or_insert(resolved);
-                    }
-                }
-            }
-        }
+        let callees = boundary_direct_callees(VERIFIER_RUST_BOUNDARY, &files);
         let listed: Vec<String> = callees
             .iter()
             .map(|(n, r)| match r {
@@ -5789,6 +5850,36 @@ mod worker_embed_tests {
         );
         assert_eq!(listed, REVIEWED_DIRECT_CALLEES, "{repin}");
         assert_eq!(digest, REVIEWED_DIRECT_CALLEES_DIGEST, "{repin}");
+    }
+
+    /// The #896 pattern: acceptance logic extracted from a hashed wrapper into a new helper. The
+    /// tripwire scanner names the extracted helper; while it is uncovered, an acceptance edit inside
+    /// it keeps the boundary digest (the gap the tripwire guards); once it is a boundary item, the
+    /// same edit changes the digest while an edit of an unrelated function does not.
+    #[test]
+    fn verifier_boundary_extracted_helper_is_flagged_then_bound() {
+        const BEFORE: &str = "fn recorder(r: &Row) -> bool {\n    r.ok && r.digest == expected(r)\n}\n\
+                              fn expected(r: &Row) -> u8 { r.d }\nfn unrelated() -> u8 { 1 }\n";
+        const AFTER: &str = "fn recorder(r: &Row) -> bool {\n    preparer(r)\n}\n\
+                             fn preparer(r: &Row) -> bool {\n    r.ok && r.digest == expected(r)\n}\n\
+                             fn expected(r: &Row) -> u8 { r.d }\nfn unrelated() -> u8 { 1 }\n";
+        const WRAPPERS: &[&str] = &["fn recorder", "fn expected"];
+        const COVERED: &[&str] = &["fn recorder", "fn preparer", "fn expected"];
+        let digest = |src: &str, headers: &[&str]| verifier_rust_boundary_digest(&[("a.rs", src, headers)]);
+        let callees = |src: &str| -> Vec<String> {
+            let files = vec![("a.rs".to_string(), src.to_string())];
+            let boundary: &[(&str, &str, &[&str])] = &[("a.rs", src, WRAPPERS)];
+            boundary_direct_callees(boundary, &files).keys().map(|k| k.to_string()).collect()
+        };
+        let weakened = AFTER.replacen("r.ok && ", "", 1);
+        let unrelated = AFTER.replacen("{ 1 }", "{ 2 }", 1);
+
+        assert_eq!(callees(BEFORE), Vec::<String>::new());
+        assert_eq!(callees(AFTER), ["preparer"], "the tripwire names the extracted helper");
+        assert_ne!(digest(AFTER, WRAPPERS), digest(BEFORE, WRAPPERS), "the extraction edits the wrapper");
+        assert_eq!(digest(&weakened, WRAPPERS), digest(AFTER, WRAPPERS), "uncovered: the gap");
+        assert_ne!(digest(&weakened, COVERED), digest(AFTER, COVERED), "covered: authority lost");
+        assert_eq!(digest(&unrelated, COVERED), digest(AFTER, COVERED), "unrelated edit: authority kept");
     }
 
     /// `rust_item_text` ends an item at its own closing brace or depth-0 `;`, skipping braces and

@@ -105,3 +105,37 @@ It fails on the old rule (`left: [] right: ["Dz.A"]`).
 | --- | --- |
 | Unit subset: validator, digest index, pool gate, authority, admission, spine, budget, cgroup, verifier, scope | 119/119 |
 | Equal-mtime test on the pre-fix rule | fails as expected |
+
+### Integration with #896 (`bf0cde02`, EXP-A09)
+
+#896 moves acceptance logic out of wrappers that the C05 boundary names:
+
+| Wrapper the C05 boundary names | Logic moved to (#896) |
+| --- | --- |
+| `snapshot_authority_recorder` (`zygote/audit.rs`) | `snapshot_authority_preparer`, `VerifiedAuthorityRow::as_row` |
+| `install_authority_rows` (`db.rs`) | `install_authority_rows_inner`, plus the grouped path `install_verified_group_rows` / `publish_verified_group` |
+| `kernel_replay_modules_exec_pinned` (`zygote/audit.rs`) | `replay_with_slot_limit` |
+
+A trial rebase of C05 onto `bf0cde02` conflicts in `kernel_replay_modules_exec_pinned`, which the spine, D3 and D04-01 commits rewrote. It was aborted; integration resolves it after #896 merges.
+
+**Rule at integration.** Each moved helper becomes a named boundary item:
+- `fn snapshot_authority_preparer`;
+- `impl VerifiedAuthorityRow`, or `fn as_row` if that name is unique in its file;
+- `fn install_authority_rows_inner`;
+- `fn replay_with_slot_limit`;
+- `fn install_verified_group_rows` and `fn publish_verified_group`, if they write or select authority rows (the row-writer rule).
+
+Moved logic that no item can name, such as a closure, is bound by bumping `AUTHORITY_SEMANTICS_VERSION` instead.
+
+**Enforcement, not memory.** On the rebase, the wrappers' text changes, so the digest changes once (a one-time invalidation). `verifier_boundary_direct_callees_are_reviewed` then fails and names every new direct callee, so the integration cannot land until each one is classified.
+
+**Mutation tests (on this branch):**
+- `verifier_boundary_extracted_helper_is_flagged_then_bound` reproduces the #896 pattern on a synthetic crate:
+  - the tripwire names the extracted helper;
+  - while the helper is uncovered, an acceptance edit inside it keeps the boundary digest (the gap);
+  - once it is an item, the same edit changes the digest, and an edit of an unrelated function does not.
+- `db::tests::authority_rows_follow_every_verifier_boundary_item`, end to end on a real store:
+  - records replay, audit and import-cone rows;
+  - an edit inside each of the 66 hashed entries (65 Rust items plus the whole-file Lean spec) makes all three rows miss;
+  - edits outside every item of every boundary file keep all three.
+  The test iterates the live boundary, so items added at integration are mutation-tested automatically.
