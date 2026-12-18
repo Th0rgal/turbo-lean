@@ -6688,6 +6688,10 @@ lean_lib «PrintAxioms» where
             fs::remove_dir_all(root.join(".lake/build/bin"))?;
             assert!(restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
             assert_eq!(fs::read(&bin)?, linked);
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(fs::metadata(&bin)?.permissions().mode() & 0o111 != 0, "restored binary is executable");
+            }
             // A foreign file set under the key is refused.
             let err = restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &other).unwrap_err();
             assert!(err.to_string().contains("does not match its link closure"), "{err:#}");
@@ -6696,21 +6700,34 @@ lean_lib «PrintAxioms» where
             let c_orig = fs::read(&c)?;
             fs::write(&c, [c_orig.as_slice(), b"\n/* changed */\n"].concat())?;
             assert_ne!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
-            // The stale entry materializes, but its object traces name the old `.c`: not fresh.
+            // The stale entry materializes, but its object traces name the old `.c`: not fresh, and
+            // the rejected restore leaves none of its outputs behind.
             assert!(!restore_cached_executable(&mut store, &root, "app", &cfg, &key, "local_unaudited", &tool)?);
+            assert!(!bin.exists() && !root.join(".lake/build/ir/App/A.c.o.export").exists(), "no residue");
             fs::write(&c, &c_orig)?;
             assert_eq!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
             let lakefile = fs::read_to_string(root.join("lakefile.toml"))?;
             fs::write(root.join("lakefile.toml"), format!("{lakefile}# moreLinkArgs edits change the key\n"))?;
             assert_ne!(executable_link_cache_key(&cfg, tc, &tool)?.as_deref(), Some(key.as_str()));
             fs::write(root.join("lakefile.toml"), &lakefile)?;
+            // An external compiler, or a compile setting turbo-lean does not mirror, is not cached.
             std::env::set_var("LEAN_CC", "/nonexistent/cc");
             let with_cc = executable_link_cache_key(&cfg, tc, &tool);
             std::env::remove_var("LEAN_CC");
-            assert_ne!(with_cc?.as_deref(), Some(key.as_str()));
+            assert_eq!(with_cc?, None);
+            let mut native = cfg.clone();
+            native.root_pkg.native_unsupported = Some("moreLeancArgs".into());
+            assert_eq!(executable_link_cache_key(&native, tc, &tool)?, None);
             // An edited source relinks and the new binary is correct.
             fs::write(root.join("App/A.lean"), "def a : Nat := 8\n")?;
             assert_eq!(run(&mut store)?, "11");
+            // An audited build neither publishes nor restores an executable link.
+            let mut audited = TurboStore::open(Some(&tmp.join("store-audit")))?;
+            fs::write(root.join("App/Eff.lean"), "def eff : Nat := 3\n")?; // KernelGate refuses `implemented_by` in an audit
+            fs::remove_dir_all(root.join(".lake/build"))?;
+            run_build_command_with_diagnostics_and_audit(&mut audited, true, Vec::new(), root.clone(), "trusted".into(), 1, false, None, true)?;
+            let key8 = executable_link_cache_key(&cfg, tc, &tool)?.context("key")?;
+            assert!(audited.get_cached_action(&key8, "trusted")?.is_none() && audited.get_cached_action(&key8, "local_unaudited")?.is_none());
             Ok(())
         })();
         let _ = fs::remove_dir_all(&tmp);
