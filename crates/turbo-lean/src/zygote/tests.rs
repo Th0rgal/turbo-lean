@@ -10779,6 +10779,8 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     /// invocation appends its argv as one line to `log`, then `exec`s the real worker, which still
     /// parses and runs that argv. While `kill_closure_marker` exists, a `--kernel-replay-closure`
     /// child dies of `SIGKILL` before doing any work instead, like an OOM-killed oversized slice.
+    /// While `<marker>.alloc` exists a closure child, while `<marker>.alloc-all` exists any child,
+    /// and exactly one child after `<marker>.once` is created, fails an allocation (exit 134).
     #[cfg(unix)]
     fn install_worker_argv_spy(
         store_root: &Path,
@@ -10801,7 +10803,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
         fs::rename(&worker, &real).unwrap();
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}.alloc' ]; then echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2; exit 134; fi\nexec '{real}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\nif mv '{marker}.once' '{marker}.taken' 2>/dev/null || [ -e '{marker}.alloc-all' ]; then echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2; exit 134; fi\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}.alloc' ]; then echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2; exit 134; fi\nexec '{real}' \"$@\"\n",
             log = log.display(),
             marker = kill_closure_marker.display(),
             real = real.display()
@@ -11251,22 +11253,72 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         crate::shm_cache::reset_recorded_child_exit_status();
         let alloc_marker = kill_marker.with_extension("alloc");
         fs::write(&alloc_marker, "").unwrap();
-        replay(&["Rc.Base", "Rc.Good"]).expect("members that replay alone recover an allocation failure");
+        replay(&["Rc.Base", "Rc.Good"]).expect("halves that replay alone recover an allocation failure");
         assert_eq!(
             take_argv(),
             [
                 "--kernel-replay-closure Rc.Base Rc.Good",
+                "--kernel-replay-closure Rc.Base Rc.Good",
                 "--kernel-replay-module Rc.Base",
                 "--kernel-replay-module Rc.Good",
             ],
-            "an allocation failure falls back to one child per member"
+            "the §7.6 ladder: the parallel attempt (one worker, so already alone), the whole slice \
+             alone, then its halves alone"
         );
         assert_ne!(
             crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.code()),
             Some(134),
-            "the recovered allocation failure must not stay in the failed-child ledger"
+            "the recovered allocation failures must not stay in the failed-child ledger"
         );
         fs::remove_file(&alloc_marker).unwrap();
+
+        // 2c-iii) Every child fails an allocation: the ladder climbs to the first singleton,
+        //         which failing alone is infeasible at this capacity. The run stops naming it,
+        //         nothing else starts, and the failure stays in the ledger.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let alloc_all = kill_marker.with_extension("alloc-all");
+        fs::write(&alloc_all, "").unwrap();
+        let err = format!("{:#}", replay(&["Rc.Base", "Rc.Good"]).expect_err("a singleton failing alone is infeasible"));
+        assert!(err.contains("infeasible at this capacity") && err.contains("`Rc.Base`") && err.contains("Resource"), "{err}");
+        assert_eq!(
+            take_argv(),
+            [
+                "--kernel-replay-closure Rc.Base Rc.Good",
+                "--kernel-replay-closure Rc.Base Rc.Good",
+                "--kernel-replay-module Rc.Base",
+            ],
+            "bounded: whole, whole alone, first half; no child after the infeasible stop"
+        );
+        assert_eq!(
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.code()),
+            Some(134),
+            "an infeasible stop keeps the failure in the ledger"
+        );
+        fs::remove_file(&alloc_all).unwrap();
+
+        // 2c-iv) Two workers, one slice per module: the first child fails an allocation once. Its
+        //        slice is deferred and replayed alone after the parallel pass (not beside the
+        //        other slice), and the recovered failure leaves the ledger.
+        {
+            let keys = ["TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE", "TURBO_LEAN_REPLAY_JOBS"];
+            let _restore_env: Vec<_> = keys.iter().map(|k| EnvVarGuard::capture(k)).collect();
+            std::env::set_var(keys[0], "1");
+            std::env::set_var(keys[1], "2");
+            crate::shm_cache::reset_recorded_child_exit_status();
+            fs::write(kill_marker.with_extension("once"), "").unwrap();
+            replay(&["Rc.Base", "Rc.Good"]).expect("a slice deferred to the solo pass recovers");
+            let argv = take_argv();
+            assert_eq!(argv.len(), 3, "{argv:?}");
+            assert_ne!(argv[0], argv[1], "both slices start in the parallel pass: {argv:?}");
+            assert!(argv[..2].contains(&argv[2]), "the failed slice runs again, last and alone: {argv:?}");
+            assert_ne!(
+                crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.code()),
+                Some(134),
+                "the recovered failure must not stay in the failed-child ledger"
+            );
+            assert!(kill_marker.with_extension("taken").exists() && !kill_marker.with_extension("once").exists());
+            fs::remove_file(kill_marker.with_extension("taken")).unwrap();
+        }
 
         // 3) `kernel_replay_modules_with_zygote` records authority per replayed slice, sequential
         //    or parallel: when one slice fails, the slices that replayed keep their rows (so an

@@ -2133,9 +2133,11 @@ pub(super) struct ReplayMonitor<'m> {
 /// **Scheduling.** Up to `parallelism` workers take slices in `order`, admit each with `est` and
 /// run it with `run`. The first error cancels the rest: no later admission.
 ///
-/// **Retries.** A slice whose attempt ends in [`ReplayPreempted`] (a delivered and observed
-/// cancellation, see [`attempt_outcome`]) is set aside and replayed after the parallel phase,
-/// alone. Any other result is the slice's verdict.
+/// **Retries.** A slice whose attempt ends in [`ReplayPreempted`] is set aside and run again
+/// after the parallel phase, alone. The executor returns it for a resource failure of the
+/// parallel attempt (a delivered and observed cancellation, see [`attempt_outcome`], or a resource
+/// end per `recovery::classify`); `run` then continues the slice's `recovery::Ladder` in the solo
+/// pass. Any other result is the slice's verdict.
 ///
 /// **Recording.** `record` sees every slice that replayed successfully exactly once, on the
 /// calling thread, as soon as it completes. After the first recording error no later slice is
@@ -2166,7 +2168,7 @@ pub(super) fn drive_replay_slices<'a>(
     if deferred.is_empty() {
         return Ok(());
     }
-    eprintln!("[turbo-lean] kernel replay: replaying {} cancelled slice(s) alone", deferred.len());
+    eprintln!("[turbo-lean] kernel replay: replaying {} deferred slice(s) alone", deferred.len());
     // Alone, one worker, still monitored (the stall stop covers a lone child). Nothing can be
     // cancelled for retry here: preemption needs two running slots, and a stall stop is an error.
     let again = drive_replay_pass(&deferred, 1, admission, est, retire, run, monitor, record)?;
@@ -2724,61 +2726,73 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         }
         attempt_outcome(out, cancel.as_deref())
     };
-    let run_replay_slice = |slice: &[String], slot: Option<&AdmissionSlot<'_>>| -> Result<()> {
+    // EXP-C05 §7.6: each slice climbs the one production ladder (`recovery::Ladder`, shared with
+    // the model): the parallel attempt; then, deferred to the solo pass, the whole slice alone,
+    // its halves alone, a failing half's singletons alone. A singleton failing for resources
+    // while alone is infeasible at this capacity. Only a resource failure (`recovery::classify`
+    // on the child's own end and report) climbs; anything else stops the run at once. A deferred
+    // slice's ladder and the exit statuses of its failed children wait here for the solo pass;
+    // the statuses are forgiven only once the slice commits, so a stop keeps them in the ledger.
+    let ladders: std::sync::Mutex<
+        std::collections::HashMap<usize, (super::recovery::Ladder, Vec<std::process::ExitStatus>)>,
+    > = Default::default();
+    enum UnitEnd {
+        Passed,
+        /// A typed batch-only incompatibility (reported before any replay): not a verdict.
+        Incompatible((String, String, String)),
+        /// A failed end for the ladder: its class, the child's status (none when admission
+        /// cancelled it before an end was observed) and the run's error text.
+        Failed { class: super::recovery::FailureClass, status: Option<std::process::ExitStatus>, detail: String },
+    }
+    // One child replaying `unit`. `Err` stops the run (spawn failure, timeout, failing
+    // diagnostics after a clean exit); a failed end goes to the ladder.
+    let run_unit = |unit: &[String], slot: Option<&AdmissionSlot<'_>>| -> Result<UnitEnd> {
         let (mut cmd, base_timeout) =
             kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
         if let Some(mb) = per_worker_rlimit_mb {
             ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
         }
-        let timeout = if slice.len() == 1 {
-            cmd.args(["--kernel-replay-module", &slice[0]]);
+        let timeout = if unit.len() == 1 {
+            cmd.args(["--kernel-replay-module", &unit[0]]);
             base_timeout
         } else {
             cmd.arg("--kernel-replay-closure");
-            cmd.args(slice.iter().map(|s| s.as_str()));
+            cmd.args(unit.iter().map(|s| s.as_str()));
             if is_untrusted {
                 base_timeout
             } else {
                 base_timeout.max(std::time::Duration::from_secs(600))
             }
         };
-        let out = run_child(&mut cmd, timeout, slot).map_err(|e| {
-            if e.is::<ReplayPreempted>() {
-                return e;
+        let out = match run_child(&mut cmd, timeout, slot) {
+            Ok(out) => out,
+            // A delivered and observed cancellation whose child's own report is a resource end
+            // (`attempt_outcome`): a resource failure of this unit.
+            Err(e) if e.is::<ReplayPreempted>() => {
+                return Ok(UnitEnd::Failed {
+                    class: super::recovery::FailureClass::Resource,
+                    status: None,
+                    detail: format!("kernel replay of {} module(s) from `{}` cancelled by memory admission", unit.len(), unit[0]),
+                })
             }
-            super::reader_timeout_context(
-                e,
-                &format!("independent kernel replay of {} module(s)", slice.len()),
-                timeout,
-                "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
-                "Failed to execute independent kernel replay",
-            )
-        })?;
+            Err(e) => {
+                return Err(super::reader_timeout_context(
+                    e,
+                    &format!("independent kernel replay of {} module(s)", unit.len()),
+                    timeout,
+                    "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
+                    "Failed to execute independent kernel replay",
+                ))
+            }
+        };
         if out.status.success() {
-            return check_replay_diagnostics(&out, slice);
+            check_replay_diagnostics(&out, unit)?;
+            return Ok(UnitEnd::Passed);
         }
-        if slice.len() == 1 {
-            anyhow::bail!(
-                "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
-                slice[0],
-                out.status,
-                String::from_utf8_lossy(&out.stderr).trim(),
-                ReplayWorkerBudget::memory_kill_note(
-                    &out.status,
-                    &String::from_utf8_lossy(&out.stderr),
-                    per_worker_rlimit_mb
-                )
-            );
+        if let Some(isolate) = replay_slice_incompatibility(&out, unit) {
+            return Ok(UnitEnd::Incompatible(isolate));
         }
-        // Replaying each member alone is a retry: only a resource failure on positive evidence
-        // may take it (`recovery::classify`). A rejection (also one mixed with an allocation
-        // marker), a timeout or an unexplained kill fails the slice as the closure child
-        // reported it. A closure-level rejection (for example a collision between members)
-        // must never be bypassed by replaying the members apart.
         let stderr = String::from_utf8_lossy(&out.stderr);
-        // A typed batch-only incompatibility (reported before any replay) isolates the members;
-        // it is not a verdict on any of them.
-        let isolate = replay_slice_incompatibility(&out, slice);
         let class = super::recovery::classify(
             super::recovery::ChildEnd::of(&out.status),
             slot.is_some_and(|s| s.cancel_token().delivered()),
@@ -2787,80 +2801,107 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             super::recovery::OomEvidence::for_attempt(None),
             true,
             &stderr,
-        );
-        if isolate.is_none() && class != Some(super::recovery::FailureClass::Resource) {
-            anyhow::bail!(
-                "[TurboLean.KernelReplay] independent kernel replay of {} module(s) [{}] failed ({}, exit={}); not retried:\n{}{}",
-                slice.len(),
-                slice.iter().take(8).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")
-                    + if slice.len() > 8 { ", …" } else { "" },
-                class.map_or("failure".to_string(), |c| format!("{c:?}")),
+        )
+        .unwrap_or(super::recovery::FailureClass::Unexplained);
+        let note = ReplayWorkerBudget::memory_kill_note(&out.status, &stderr, per_worker_rlimit_mb);
+        let detail = if unit.len() == 1 {
+            format!(
+                "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed ({class:?}, exit={}):\n{}{note}",
+                unit[0],
                 out.status,
-                stderr.trim(),
-                ReplayWorkerBudget::memory_kill_note(&out.status, &stderr, per_worker_rlimit_mb)
-            );
-        }
-        match &isolate {
-            Some((first, second, constant)) => eprintln!(
-                "[turbo-lean] kernel replay slice of {} module(s): `{first}` and `{second}` both declare `{constant}` and neither imports the other (batch-only); replaying each module alone",
-                slice.len()
-            ),
-            None => eprintln!(
-                "[turbo-lean] kernel replay closure of {} module(s) from `{}` failed for resources (exit={}); replaying each module alone",
-                slice.len(),
-                slice[0],
-                out.status
-            ),
-        }
-        for m in slice {
-            let (mut single_cmd, single_timeout) = kernel_reader_command(
-                store_root,
-                cfg,
-                lean_path_env,
-                extra_ro_binds,
-                is_untrusted,
-            )?;
-            if let Some(mb) = per_worker_rlimit_mb {
-                ReplayWorkerBudget::apply_worker_rlimit(&mut single_cmd, mb);
-            }
-            single_cmd.args(["--kernel-replay-module", m]);
-            let single_out = run_child(&mut single_cmd, single_timeout, slot).map_err(|e| {
-                if e.is::<ReplayPreempted>() {
-                    return e;
+                stderr.trim()
+            )
+        } else {
+            format!(
+                "[TurboLean.KernelReplay] independent kernel replay of {} module(s) [{}] failed ({class:?}, exit={}); not retried:\n{}{note}",
+                unit.len(),
+                unit.iter().take(8).map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")
+                    + if unit.len() > 8 { ", …" } else { "" },
+                out.status,
+                stderr.trim()
+            )
+        };
+        Ok(UnitEnd::Failed { class, status: Some(out.status), detail })
+    };
+    let run_replay_slice = |idx: usize, slot: Option<&AdmissionSlot<'_>>| -> Result<()> {
+        let slice = &batches[idx];
+        let resumed = ladders.lock().unwrap_or_else(|e| e.into_inner()).remove(&idx);
+        let first_pass = resumed.is_none();
+        let (mut ladder, mut failed_ends) =
+            resumed.unwrap_or_else(|| (super::recovery::Ladder::new(slice.clone()), Vec::new()));
+        let mut last_detail = String::new();
+        loop {
+            match ladder.next() {
+                super::recovery::Step::Commit => {
+                    // Every unit of the final rung passed: the failed children were recovered and
+                    // must not mark this run.
+                    for status in &failed_ends {
+                        crate::shm_cache::forgive_child_exit_status(status);
+                    }
+                    return Ok(());
                 }
-                super::reader_timeout_context(
-                    e,
-                    &format!("independent kernel replay of `{m}`"),
-                    single_timeout,
-                    "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
-                    "Failed to execute independent kernel replay (`--kernel-replay-module`)",
-                )
-            })?;
-            anyhow::ensure!(
-                single_out.status.success(),
-                "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
-                m,
-                single_out.status,
-                String::from_utf8_lossy(&single_out.stderr).trim(),
-                ReplayWorkerBudget::memory_kill_note(
-                    &single_out.status,
-                    &String::from_utf8_lossy(&single_out.stderr),
-                    per_worker_rlimit_mb
-                )
-            );
-            check_replay_diagnostics(&single_out, std::slice::from_ref(m))?;
+                super::recovery::Step::Fail(_) => anyhow::bail!("{last_detail}"),
+                super::recovery::Step::Infeasible(m) => anyhow::bail!(
+                    "[TurboLean.KernelReplay] kernel replay infeasible at this capacity: `{m}` failed for resources replaying alone (retry ladder of a slice of {} module(s), {} child run(s)); stopping, nothing recorded for the slice:\n{last_detail}",
+                    slice.len(),
+                    ladder.runs
+                ),
+                super::recovery::Step::Run { unit, solo } => {
+                    // "Alone" means nothing else of ours running: with several workers the slice
+                    // waits for the solo pass, which runs it with one worker.
+                    if solo && first_pass && parallelism > 1 {
+                        eprintln!(
+                            "[turbo-lean] kernel replay slice of {} module(s) from `{}` failed for resources; replaying it alone after the parallel pass",
+                            slice.len(),
+                            slice[0]
+                        );
+                        ladders.lock().unwrap_or_else(|e| e.into_inner()).insert(idx, (ladder, failed_ends));
+                        return Err(anyhow::Error::new(ReplayPreempted));
+                    }
+                    ladder.started();
+                    match run_unit(&unit, slot)? {
+                        UnitEnd::Passed => ladder.on_success(),
+                        UnitEnd::Incompatible((first, second, constant)) => {
+                            // Isolation, not a retry: each member alone, and any member's failure
+                            // is its verdict.
+                            eprintln!(
+                                "[turbo-lean] kernel replay slice of {} module(s): `{first}` and `{second}` both declare `{constant}` and neither imports the other (batch-only); replaying each module alone",
+                                unit.len()
+                            );
+                            for m in &unit {
+                                if let UnitEnd::Failed { detail, .. } = run_unit(std::slice::from_ref(m), slot)? {
+                                    anyhow::bail!("{detail}");
+                                }
+                            }
+                            ladder.on_success();
+                        }
+                        UnitEnd::Failed { class, status, detail } => {
+                            if class == super::recovery::FailureClass::Resource {
+                                eprintln!(
+                                    "[turbo-lean] kernel replay of {} module(s) from `{}` failed for resources ({:?}, run {}); climbing the retry ladder",
+                                    unit.len(),
+                                    unit[0],
+                                    ladder.rung(),
+                                    ladder.runs
+                                );
+                                failed_ends.extend(status);
+                            }
+                            last_detail = detail;
+                            ladder.on_failure(class, &last_detail);
+                        }
+                    }
+                }
+            }
         }
-        // Every module of the failed closure replayed alone: the closure child's failure (often
-        // an OOM `SIGKILL` of a too-large batch) was recovered and must not mark this run.
-        crate::shm_cache::forgive_child_exit_status(&out.status);
-        Ok(())
     };
     // A routed slice passes only on the spine's exact clean verdict; otherwise its fork slot is
     // traded for a classic one and the classic child decides (and reports) as without the spine.
     let run_routed = |idx: usize, slot: Option<AdmissionSlot<'_>>, failed: &dyn Fn() -> bool| -> Result<()> {
         let slice = &batches[idx];
         let mut slot = slot;
-        if let Some(sp) = spine.as_ref().filter(|sp| sp.routes(idx)) {
+        // A slice resumed on the retry ladder already left the spine.
+        let resumed = ladders.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&idx);
+        if let Some(sp) = spine.as_ref().filter(|sp| !resumed && sp.routes(idx)) {
             let timeout = std::time::Duration::from_millis(super::audit_timeout_ms(false))
                 .max(std::time::Duration::from_secs(if slice.len() > 1 { 600 } else { 0 }));
             let outcome = sp.replay(slice, timeout);
@@ -2886,7 +2927,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         }
         let res = {
             let _classic = classic_permits.acquire();
-            run_replay_slice(slice, slot.as_ref())
+            run_replay_slice(idx, slot.as_ref())
         };
         // D05-01 calibration: a slice that outgrew its estimate says by how much.
         if let Some(s) = &slot {

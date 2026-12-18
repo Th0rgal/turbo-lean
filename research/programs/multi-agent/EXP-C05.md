@@ -610,7 +610,20 @@ Results: unit suites 234/234, `p5_cow_zygote_pool` 15/15, focused 48 tests 6 of 
 
 That is at most 2 + 2 + n child runs per slice. **Authority is atomic per slice**: recorded once, after every unit of the final rung passed, so a failed or cancelled slice leaves no partial authority.
 
-The current code (pre-dating C05) replays each module alone after **any** closure failure, correctness rejections included. That is still fail-closed, but it re-runs a correctness failure. Stage 2 removes it for every non-resource class.
+**Ported to the executor (§7.8 item 3).** `Ladder`, `Rung` and `Step` moved from the test-only model into `zygote/recovery.rs` (`impl Ladder` is a boundary item). The model re-exports them, so the model and `kernel_replay_modules_exec_pinned` run one implementation. In the executor:
+- **Parallel attempt.** A resource end (`classify` on the child's own end and report, or a delivered and observed admission cancellation) moves the slice's ladder to *whole slice alone*. With several workers the slice is deferred: its ladder and failed exit statuses are parked, and `drive_replay_slices` runs it in the one-worker solo pass. With one worker it is already alone and continues in place.
+- **Solo pass.** The same ladder continues: whole slice, then halves, then a failing half's singletons, each alone. A singleton failing for resources alone stops the run as *infeasible at this capacity*, naming the module.
+- **Any other class** stops at once with the child's own report and is never retried.
+- **Ledger.** Failed exit statuses are forgiven only when the slice commits; a stop keeps them in the failed-child ledger.
+- **Atomicity.** Authority is recorded once per slice, after its final rung passed.
+- **Spine.** A resumed slice no longer goes back to the spine.
+- **Typed batch-only incompatibility** (`slice_incompatible`) is isolation, not a retry: each member alone, and any member's failure is its verdict.
+
+Tests on the real executor, through the argv spy (`test_kernel_replay_closure_argv_and_per_module_retry_ladder_end_to_end`):
+- an allocation failure climbs closure → closure alone → `Rc.Base`, `Rc.Good` alone, then commits with the ledger cleared;
+- every child failing an allocation stops after closure → closure alone → `Rc.Base`: infeasible, `Rc.Base` named, ledger kept, no further child;
+- with two workers, a one-time allocation failure defers its slice, which runs again last and alone, and the ledger is cleared;
+- the rejection and unexplained-kill cases are unchanged: one child, not retried.
 
 ### 7.7 Tests
 
@@ -651,7 +664,7 @@ The tripwire's source scanner now skips `#[cfg(test)] mod x;` files, so the mode
 
 1. Replace D05-01's accounting (Σ per-child `RssAnon` against the replay budget) with §7.2/§7.3. D05-01 over-counts CoW-shared pages of spine forks and ignores siblings and ancestors.
 2. Replace D05-01's threshold preemption with §7.5 stall diagnosis. Add the PSI, `memory.events` and per-child user-CPU sampler.
-3. Replace the any-failure per-module fallback with `classify` plus the ladder. D05-01's deferred solo re-run becomes rung 2; halves, singletons and the infeasible stop are new.
+3. Replace the any-failure per-module fallback with `classify` plus the ladder. D05-01's deferred solo re-run becomes rung 2; halves, singletons and the infeasible stop are new. **Done (local)**: see the §7.6 port note. Not yet ported: splitting a unit before its start when the idle-headroom probe reports known exhausted capacity (`Ladder::split_front_for_capacity`, used by the model). Until then the executor stops the run with no child started (§7.3a).
 4. Keep the calibration log, and feed calibrated peaks into prediction.
 5. Each piece lands with its model test ported to the real executor; the verifier boundary and tripwire are re-pinned with review.
 

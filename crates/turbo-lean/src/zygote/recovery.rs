@@ -132,6 +132,122 @@ pub(crate) fn classify(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Rung {
+    /// Admitted beside others.
+    Parallel,
+    /// The whole slice, alone.
+    SoloWhole,
+    /// Halves (and, below them, singletons), serially, each alone.
+    SoloParts,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Step {
+    /// Run `unit`; alone unless the rung is [`Rung::Parallel`].
+    Run { unit: Vec<String>, solo: bool },
+    /// Every unit passed: record the whole slice (atomically).
+    Commit,
+    /// A correctness, timeout or unexplained failure: stop the run, no authority.
+    Fail(String),
+    /// A single module failed for resources while alone: infeasible at this capacity.
+    Infeasible(String),
+}
+
+/// Bounded, resource-only retry for one slice (EXP-C05 §7.6), one implementation for the model
+/// (`replay_model`) and the replay executor (`kernel_replay_modules_exec_pinned`).
+///
+/// 1. Parallel → the whole slice alone → its halves alone, serially → singletons of a failing half,
+///    alone.
+/// 2. A singleton failing for resources while alone is infeasible: stop.
+/// 3. Any other failure stops at once and is never retried.
+///
+/// Nothing is recorded until every unit of the final rung passed, so a failed slice leaves no
+/// partial authority. Child runs per slice are at most 2 + 2 + n.
+pub(crate) struct Ladder {
+    modules: Vec<String>,
+    rung: Rung,
+    units: std::collections::VecDeque<Vec<String>>,
+    terminal: Option<Step>,
+    pub runs: usize,
+}
+
+impl Ladder {
+    pub fn new(modules: Vec<String>) -> Self {
+        let units = std::collections::VecDeque::from([modules.clone()]);
+        Self { modules, rung: Rung::Parallel, units, terminal: None, runs: 0 }
+    }
+
+    pub fn rung(&self) -> Rung {
+        self.rung
+    }
+
+    pub fn next(&mut self) -> Step {
+        if let Some(t) = &self.terminal {
+            return t.clone();
+        }
+        match self.units.front() {
+            Some(u) => Step::Run { unit: u.clone(), solo: self.rung != Rung::Parallel },
+            None => Step::Commit,
+        }
+    }
+
+    pub fn started(&mut self) {
+        self.runs += 1;
+    }
+
+    /// Split the next unit into halves before running it (known exhausted capacity). `false` for a
+    /// singleton (nothing left to split). The model uses it; the executor's capacity split is the
+    /// next §7.8 piece (until then, a start into known exhausted capacity stops the run).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn split_front_for_capacity(&mut self) -> bool {
+        match self.units.pop_front() {
+            Some(u) if u.len() > 1 => {
+                let mid = u.len() / 2;
+                self.units.push_front(u[mid..].to_vec());
+                self.units.push_front(u[..mid].to_vec());
+                true
+            }
+            Some(u) => {
+                self.units.push_front(u);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn on_success(&mut self) {
+        self.units.pop_front();
+    }
+
+    pub fn on_failure(&mut self, class: FailureClass, detail: &str) {
+        if class != FailureClass::Resource {
+            self.terminal = Some(Step::Fail(format!("{class:?}: {detail}")));
+            return;
+        }
+        let failed = self.units.pop_front().unwrap_or_default();
+        match self.rung {
+            Rung::Parallel => {
+                self.rung = Rung::SoloWhole;
+                self.units = std::collections::VecDeque::from([self.modules.clone()]);
+            }
+            Rung::SoloWhole | Rung::SoloParts if failed.len() <= 1 => {
+                self.terminal = Some(Step::Infeasible(failed.first().cloned().unwrap_or_default()));
+            }
+            Rung::SoloWhole => {
+                self.rung = Rung::SoloParts;
+                let mid = failed.len() / 2;
+                self.units = std::collections::VecDeque::from([failed[..mid].to_vec(), failed[mid..].to_vec()]);
+            }
+            Rung::SoloParts => {
+                for m in failed.into_iter().rev() {
+                    self.units.push_front(vec![m]);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1003,7 +1003,7 @@ pub(crate) const VERIFIER_RUST_BOUNDARY: &[(&str, &str, &[&str])] = &[
     (
         "zygote/recovery.rs",
         include_str!("recovery.rs"),
-        &["const REJECTION_MARKERS", "const ALLOCATION_MARKERS", "fn classify", "impl ChildEnd", "impl OomEvidence"],
+        &["const REJECTION_MARKERS", "const ALLOCATION_MARKERS", "fn classify", "impl ChildEnd", "impl OomEvidence", "impl Ladder"],
     ),
     (
         "authority_pack.rs",
@@ -5852,7 +5852,8 @@ mod worker_embed_tests {
         "zygote/dispatch.rs::normalized_policy_csv", "splitter.rs::normalized_policy_env_vec",
         "db.rs::note_authority_row", "db.rs::now_unix", "zygote/audit.rs::observe",
         "zygote/audit.rs::observed_mb", "?::of", "module_builder/dag.rs::olean_root_ptr_offset",
-        "?::open", "module_builder/dep_cone.rs::owner", "mcp.rs::parse",
+        "zygote/recovery.rs::on_failure", "zygote/recovery.rs::on_success", "?::open",
+        "module_builder/dep_cone.rs::owner", "mcp.rs::parse",
         "kernel.rs::parse_compiled_csimp_observation_json",
         "zygote/audit.rs::plan_memory_weighted_replay_slices", "zygote/audit.rs::preemption_victim",
         "zygote/audit.rs::preempts", "module_builder/host_effects.rs::probe_bwrap_sandbox",
@@ -5863,7 +5864,7 @@ mod worker_embed_tests {
         "zygote/budget.rs::reader_timeout_context", "zygote/closure.rs::rebind",
         "zygote/audit.rs::record", "shm_cache.rs::record_child_exit_status",
         "splitter.rs::reject_checking_weakening_for_module", "zygote/audit.rs::release",
-        "?::replay", "zygote/audit.rs::replay_batch_byte_budget",
+        "check/identity.rs::remove", "?::replay", "zygote/audit.rs::replay_batch_byte_budget",
         "zygote/audit.rs::replay_closure_batch_size", "zygote/budget.rs::replay_jobs_env",
         "zygote/audit.rs::replay_memory_budget_mb", "zygote/audit.rs::replay_module_cost_lookup",
         "zygote/audit.rs::replay_preemption_enabled", "zygote/spine.rs::replay_spine_enabled",
@@ -5875,11 +5876,11 @@ mod worker_embed_tests {
         "module_builder/dag.rs::resolve_project_config", "?::retire", "zygote/spine.rs::routes",
         "zygote/closure.rs::run",
         "module_builder/host_effects.rs::run_command_with_timeout_pinned_fd",
-        "zygote/closure.rs::run_digest_test_hook", "?::send", "zygote/audit.rs::set_pid",
-        "zygote/audit.rs::set_resident", "zygote/daemon.rs::signal",
+        "zygote/closure.rs::run_digest_test_hook", "zygote/recovery.rs::rung", "?::send",
+        "zygote/audit.rs::set_pid", "zygote/audit.rs::set_resident", "zygote/daemon.rs::signal",
         "db.rs::skipped_replay_attestations_note", "zygote/dispatch.rs::snapshot_cone_digests",
         "?::spawn", "zygote/closure.rs::split_lean_path",
-        "splitter.rs::split_lean_source_fast_no_cone", "?::start",
+        "splitter.rs::split_lean_source_fast_no_cone", "?::start", "zygote/recovery.rs::started",
         "module_builder/dep_cone.rs::store_csimp_observation_bytes", "zygote/spine.rs::submit",
         "zygote/closure.rs::take", "zygote/dispatch.rs::toolchain_lib_dir",
         "module_builder/host_effects.rs::try_build_lean_search_path",
@@ -5894,7 +5895,7 @@ mod worker_embed_tests {
     ];
     /// Digest of the text of every uniquely named entry of [`REVIEWED_DIRECT_CALLEES`].
     const REVIEWED_DIRECT_CALLEES_DIGEST: &str =
-        "284cc2a7e0946f76ca09fff3d899afbb4a8624cbe456087be1aa2d150c4df764";
+        "4eed61d5ac60511d78d72df56cc179127c6b66b43fafab29244619e3865a8390";
 
     /// Production text of every crate source, by path relative to `src/`: `tests.rs` files and a
     /// top-level `#[cfg(test)] mod` (and everything after it) are skipped.
