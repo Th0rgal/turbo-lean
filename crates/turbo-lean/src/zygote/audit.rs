@@ -1646,12 +1646,24 @@ pub(super) fn plan_replay_slices_with(
 }
 
 /// Admission of replay children by estimated RSS (D3): a child starts only when the running
-/// estimates plus its own fit the budget, or when nothing else runs (an over-budget slice runs
-/// alone, bounded by the cgroup, or by its `RLIMIT_DATA` under an operator budget), but never beside a resident process that it does not fit
-/// next to. A zero budget admits everything (count-only scheduling).
+/// charges plus its own estimate fit the budget, or when nothing else runs (an over-budget slice
+/// runs alone, bounded by the cgroup, or by its `RLIMIT_DATA` under an operator budget), but never
+/// beside a resident process that it does not fit next to. A zero budget admits everything
+/// (count-only scheduling).
+///
+/// D05-01 (EXP-C05 Stage 1): estimates can be far too low (a 32-module Mathlib slice estimated
+/// under 4.8 GiB peaked at 34 GiB beside an 11.9 GiB sibling and pinned the cgroup at
+/// `memory.high`). So each admitted child is charged the larger of its estimate and its observed
+/// anonymous RSS ([`Self::observe`]): a grown child holds the budget it really uses and blocks
+/// further admissions. Above the preemption threshold ([`Self::with_preemption_mb`]) with two or
+/// more children running, [`Self::preemption_victim`] names the youngest child to kill; its slice
+/// is replayed again later, alone ([`ReplayPreempted`]).
 pub(super) struct MemoryAdmission {
     budget_mb: u64,
-    in_use_mb: std::sync::Mutex<u64>,
+    /// Running children above this total (charges plus reserved plus resident) preempt the
+    /// youngest; 0 disables preemption.
+    preempt_mb: u64,
+    state: std::sync::Mutex<AdmissionState>,
     cv: std::sync::Condvar,
     /// Held outside any slot (budget shaping): counts against the budget but does not keep an
     /// over-budget slice from running alone.
@@ -1661,15 +1673,66 @@ pub(super) struct MemoryAdmission {
     resident_mb: std::sync::atomic::AtomicU64,
 }
 
+/// The admitted slots, by admission order (ids only grow).
+#[derive(Default)]
+struct AdmissionState {
+    /// Sum of the slots' charges.
+    in_use_mb: u64,
+    slots: std::collections::BTreeMap<u64, SlotCharge>,
+    next_id: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SlotCharge {
+    est_mb: u64,
+    /// Peak observed anonymous RSS of the slot's children.
+    observed_mb: u64,
+    /// The child currently running for the slot (its process group leader).
+    pid: Option<i32>,
+    preempted: bool,
+}
+
+impl SlotCharge {
+    fn charge_mb(&self) -> u64 {
+        self.est_mb.max(self.observed_mb)
+    }
+}
+
+impl AdmissionState {
+    fn recompute(&mut self) {
+        self.in_use_mb = self.slots.values().map(SlotCharge::charge_mb).fold(0, u64::saturating_add);
+    }
+}
+
 pub(super) struct AdmissionSlot<'a> {
     admission: &'a MemoryAdmission,
-    mb: u64,
+    id: u64,
+}
+
+impl AdmissionSlot<'_> {
+    /// The child now running for this slot (process group leader), or `None` once it exited:
+    /// the memory sampler reads and may preempt only the current child.
+    pub(super) fn set_pid(&self, pid: Option<i32>) {
+        self.admission.with_slot(self.id, |c| c.pid = pid);
+    }
+
+    /// Whether the sampler preempted this slot's child: the attempt is no verdict (neither a pass
+    /// nor a failure) and the slice must be replayed again.
+    pub(super) fn preempted(&self) -> bool {
+        self.admission.with_slot(self.id, |c| c.preempted).unwrap_or(false)
+    }
+
+    /// Peak observed anonymous RSS of this slot's children (MiB).
+    pub(super) fn observed_mb(&self) -> u64 {
+        self.admission.with_slot(self.id, |c| c.observed_mb).unwrap_or(0)
+    }
 }
 
 impl Drop for AdmissionSlot<'_> {
     fn drop(&mut self) {
-        let mut g = self.admission.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
-        *g = g.saturating_sub(self.mb);
+        let mut g = self.admission.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.slots.remove(&self.id);
+        g.recompute();
         drop(g);
         self.admission.cv.notify_all();
     }
@@ -1679,15 +1742,74 @@ impl MemoryAdmission {
     pub(super) fn new(budget_mb: u64) -> Self {
         Self {
             budget_mb,
-            in_use_mb: std::sync::Mutex::new(0),
+            preempt_mb: 0,
+            state: std::sync::Mutex::new(AdmissionState::default()),
             cv: std::sync::Condvar::new(),
             reserved_mb: std::sync::atomic::AtomicU64::new(0),
             resident_mb: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
+    /// Preempt above `preempt_mb` (0: never; ignored under a zero budget).
+    pub(super) fn with_preemption_mb(mut self, preempt_mb: u64) -> Self {
+        self.preempt_mb = if self.budget_mb == 0 { 0 } else { preempt_mb };
+        self
+    }
+
+    /// Whether children are sampled and may be preempted.
+    pub(super) fn preempts(&self) -> bool {
+        self.preempt_mb > 0
+    }
+
+    fn with_slot<R>(&self, id: u64, f: impl FnOnce(&mut SlotCharge) -> R) -> Option<R> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let r = g.slots.get_mut(&id).map(f);
+        g.recompute();
+        r
+    }
+
+    /// Record `rss_mb` of slot `id`'s current child: its charge becomes the peak observed RSS
+    /// when that exceeds its estimate.
+    pub(super) fn observe(&self, id: u64, rss_mb: u64) {
+        self.with_slot(id, |c| c.observed_mb = c.observed_mb.max(rss_mb));
+    }
+
+    /// `(slot id, pid)` of every running child.
+    pub(super) fn live_children(&self) -> Vec<(u64, i32)> {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.slots.iter().filter_map(|(id, c)| c.pid.map(|p| (*id, p))).collect()
+    }
+
+    /// With two or more slots and the total above the preemption threshold, mark a victim
+    /// preempted and return its child's pid (to kill). The slot with the largest charge is the
+    /// anchor and keeps running, as it would alone; the victim is the youngest other slot with a
+    /// running child, so the least work is lost and the anchor's charge then keeps new children
+    /// out. One at a time: `None` while an earlier victim's slot is still held. A slot running
+    /// alone is never preempted (it is bounded by the cgroup, as before).
+    pub(super) fn preemption_victim(&self) -> Option<i32> {
+        if self.preempt_mb == 0 {
+            return None;
+        }
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.slots.len() < 2 || g.slots.values().any(|c| c.preempted) {
+            return None;
+        }
+        let total = g
+            .in_use_mb
+            .saturating_add(self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst))
+            .saturating_add(self.resident_mb.load(std::sync::atomic::Ordering::SeqCst));
+        if total <= self.preempt_mb {
+            return None;
+        }
+        // Largest charge; the oldest among equals.
+        let anchor = g.slots.iter().rev().max_by_key(|(_, c)| c.charge_mb()).map(|(id, _)| *id)?;
+        let (_, victim) = g.slots.iter_mut().rev().find(|(id, c)| **id != anchor && c.pid.is_some())?;
+        victim.preempted = true;
+        victim.pid
+    }
+
     pub(super) fn set_resident(&self, mb: u64) {
-        let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.resident_mb.store(mb, std::sync::atomic::Ordering::SeqCst);
         self.cv.notify_all();
     }
@@ -1695,7 +1817,7 @@ impl MemoryAdmission {
     /// The resident process is gone: atomically drop its resident share and hold `reserved_mb`
     /// as plain budget shaping instead (D04-01).
     pub(super) fn transition_resident_to_reserved(&self, reserved_mb: u64) {
-        let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.resident_mb.store(0, std::sync::atomic::Ordering::SeqCst);
         self.reserved_mb.store(reserved_mb, std::sync::atomic::Ordering::SeqCst);
         self.cv.notify_all();
@@ -1703,7 +1825,7 @@ impl MemoryAdmission {
 
     #[cfg(test)]
     pub(super) fn set_reserved(&self, mb: u64) {
-        let _g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.reserved_mb.store(mb, std::sync::atomic::Ordering::SeqCst);
         self.cv.notify_all();
     }
@@ -1724,7 +1846,7 @@ impl MemoryAdmission {
         retire_resident: &dyn Fn(),
     ) -> Option<AdmissionSlot<'_>> {
         let est = if self.budget_mb == 0 { 0 } else { est_mb };
-        let mut g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut retired = false;
         loop {
             // Checked before every grant, also after a wake-up that found room (#D3-01).
@@ -1733,18 +1855,19 @@ impl MemoryAdmission {
             }
             let reserved = self.reserved_mb.load(std::sync::atomic::Ordering::SeqCst);
             let resident = self.resident_mb.load(std::sync::atomic::Ordering::SeqCst);
-            let alone = *g == 0 && (resident == 0 || est.saturating_add(resident) <= self.budget_mb);
+            let idle = g.slots.is_empty();
+            let alone = idle && (resident == 0 || est.saturating_add(resident) <= self.budget_mb);
             if self.budget_mb == 0
                 || alone
-                || g.saturating_add(est).saturating_add(reserved).saturating_add(resident) <= self.budget_mb
+                || g.in_use_mb.saturating_add(est).saturating_add(reserved).saturating_add(resident) <= self.budget_mb
             {
                 break;
             }
-            if *g == 0 && resident > 0 && !retired {
+            if idle && resident > 0 && !retired {
                 retired = true;
                 drop(g);
                 retire_resident();
-                g = self.in_use_mb.lock().unwrap_or_else(|e| e.into_inner());
+                g = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 continue;
             }
             g = self
@@ -1753,9 +1876,183 @@ impl MemoryAdmission {
                 .map(|(g, _)| g)
                 .unwrap_or_else(|e| e.into_inner().0);
         }
-        *g = g.saturating_add(est);
-        Some(AdmissionSlot { admission: self, mb: est })
+        let id = g.next_id;
+        g.next_id += 1;
+        g.slots.insert(id, SlotCharge { est_mb: est, ..SlotCharge::default() });
+        g.recompute();
+        Some(AdmissionSlot { admission: self, id })
     }
+}
+
+/// A replay attempt whose child the memory sampler killed to bring the running children back
+/// under the budget (D05-01). No verdict: nothing is recorded and nothing is reported as a
+/// failure; the slice is replayed again, alone.
+#[derive(Debug)]
+pub(super) struct ReplayPreempted;
+
+impl std::fmt::Display for ReplayPreempted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("kernel replay child preempted by memory admission")
+    }
+}
+
+impl std::error::Error for ReplayPreempted {}
+
+/// Whether D05-01 preemption is enabled (`TURBO_LEAN_REPLAY_PREEMPT=0` disables it).
+pub(super) fn replay_preemption_enabled() -> bool {
+    std::env::var("TURBO_LEAN_REPLAY_PREEMPT").map_or(true, |v| v.trim() != "0")
+}
+
+/// Anonymous RSS (MiB) of process `pid`, from `/proc/<pid>/status`.
+pub(super) fn process_anon_rss_mb(pid: i32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kb: u64 = status.lines().find_map(|l| l.strip_prefix("RssAnon:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb / 1024)
+}
+
+/// Kill the process group of replay child `pid`, only if `pid` still is a kernel replay child
+/// (guards against a reused pid).
+pub(super) fn kill_replay_child_group(pid: i32) {
+    let is_replay = fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|c| c.split(|b| *b == 0).any(|a| a.starts_with(b"--kernel-replay")));
+    if is_replay {
+        #[cfg(unix)]
+        // SAFETY: plain signal delivery to a process group; no memory is shared.
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// D05-01 parallel slice driver. Up to `parallelism` workers take slices in `order`, admit each
+/// with `est` and run it with `run`. The first error cancels the rest (no later admission). A
+/// slice whose attempt ends in [`ReplayPreempted`] is set aside and replayed after the parallel
+/// phase, one at a time with nothing else running (so never preempted twice). `record` sees every
+/// slice that replayed successfully exactly once, on the calling thread, as soon as it completes;
+/// after the first recording error no later slice is recorded. While workers run and `admission`
+/// preempts, a sampler reads every running child's anonymous RSS with `sample` each `tick`, and
+/// kills the [`MemoryAdmission::preemption_victim`] with `kill`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drive_replay_slices<'a>(
+    order: &[usize],
+    parallelism: usize,
+    admission: &'a MemoryAdmission,
+    est: &(dyn Fn(usize) -> u64 + Sync),
+    retire: &(dyn Fn() + Sync),
+    run: &(dyn Fn(usize, Option<AdmissionSlot<'a>>, &dyn Fn() -> bool) -> Result<()> + Sync),
+    sample: &(dyn Fn(i32) -> Option<u64> + Sync),
+    kill: &(dyn Fn(i32) + Sync),
+    tick: std::time::Duration,
+    record: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    let set_err = |e: anyhow::Error| {
+        if let Ok(mut g) = first_err.lock() {
+            g.get_or_insert(e);
+        }
+    };
+    let deferred: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let workers_done = std::sync::atomic::AtomicBool::new(false);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
+    std::thread::scope(|s| {
+        for _ in 0..parallelism {
+            let done_tx = done_tx.clone();
+            let (next_idx, first_err, set_err, deferred) = (&next_idx, &first_err, &set_err, &deferred);
+            s.spawn(move || loop {
+                let failed = || first_err.lock().map(|g| g.is_some()).unwrap_or(true);
+                if failed() {
+                    break;
+                }
+                let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if pos >= order.len() {
+                    break;
+                }
+                let idx = order[pos];
+                let Some(slot) = admission.acquire_with(est(idx), &failed, retire) else {
+                    break;
+                };
+                match run(idx, Some(slot), &failed) {
+                    Ok(()) => {
+                        let _ = done_tx.send(idx);
+                    }
+                    Err(e) if e.is::<ReplayPreempted>() => {
+                        deferred.lock().unwrap_or_else(|e| e.into_inner()).push(idx);
+                    }
+                    Err(e) => {
+                        set_err(e);
+                        break;
+                    }
+                }
+            });
+        }
+        drop(done_tx);
+        // Stops the sampler when the workers are done, and also when the recorder panics.
+        struct SetOnDrop<'b>(&'b std::sync::atomic::AtomicBool);
+        impl Drop for SetOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _sampler_stop = SetOnDrop(&workers_done);
+        if admission.preempts() {
+            let workers_done = &workers_done;
+            s.spawn(move || {
+                while !workers_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    for (id, pid) in admission.live_children() {
+                        if let Some(mb) = sample(pid) {
+                            admission.observe(id, mb);
+                        }
+                    }
+                    if let Some(pid) = admission.preemption_victim() {
+                        eprintln!(
+                            "[turbo-lean] kernel replay: running children exceed the memory budget; preempting the youngest (pid {pid}); its slice replays again alone"
+                        );
+                        kill(pid);
+                    }
+                    std::thread::sleep(tick);
+                }
+            });
+        }
+        // A panic in the recorder below must stop the workers now, not after they drain the
+        // remaining slices (minutes on a cold Mathlib closure) and `scope` re-raises it.
+        struct StopWorkersOnPanic<F: Fn()>(F);
+        impl<F: Fn()> Drop for StopWorkersOnPanic<F> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    (self.0)();
+                }
+            }
+        }
+        let _stop = StopWorkersOnPanic(|| {
+            set_err(anyhow::anyhow!("kernel replay slice recorder panicked"));
+        });
+        let mut recording_failed = false;
+        for idx in done_rx {
+            if recording_failed {
+                continue;
+            }
+            if let Err(e) = record(idx) {
+                recording_failed = true;
+                set_err(e);
+            }
+        }
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or(None) {
+        return Err(e);
+    }
+    let mut deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
+    deferred.sort_unstable();
+    if !deferred.is_empty() {
+        eprintln!("[turbo-lean] kernel replay: replaying {} preempted slice(s) alone", deferred.len());
+    }
+    for idx in deferred {
+        // Alone: the workers and the sampler have stopped, so this attempt is never preempted.
+        let slot = admission.acquire_with(est(idx), &|| false, retire);
+        run(idx, slot, &|| false)?;
+        record(idx)?;
+    }
+    Ok(())
 }
 
 /// One-shot release of a resident process's admission share (D04-01): `release` always ends the
@@ -2074,7 +2371,10 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             .max(anon_budget_mb),
         _ => anon_budget_mb,
     };
-    let admission = MemoryAdmission::new(spine_anon_mb);
+    // D05-01: children are charged their observed RSS, and above the whole replay budget the
+    // youngest of several running children is preempted and replayed again alone.
+    let preempt_mb = if replay_preemption_enabled() { mem_budget_mb.unwrap_or(0) } else { 0 };
+    let admission = MemoryAdmission::new(spine_anon_mb).with_preemption_mb(preempt_mb);
     if let Some(sp) = &spine {
         admission.set_resident(sp.spine_est_mb);
     }
@@ -2104,7 +2404,32 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             top.join(", ")
         );
     }
-    let run_replay_slice = |slice: &[String]| -> Result<()> {
+    // One child of `slice` under `slot`: the sampler sees its pid while it runs; a preempted child
+    // is no verdict (D05-01), whatever it printed or however it ended.
+    let run_child = |cmd: &mut Command, timeout: std::time::Duration, slot: Option<&AdmissionSlot<'_>>| {
+        let out = crate::module_builder::run_command_with_timeout_pinned_fd_observed(
+            cmd,
+            timeout,
+            is_untrusted,
+            pinned_dir_raw_fd,
+            &|pid| {
+                if let Some(s) = slot {
+                    s.set_pid(i32::try_from(pid).ok());
+                }
+            },
+        );
+        if let Some(s) = slot {
+            s.set_pid(None);
+            if s.preempted() {
+                if let Ok(o) = &out {
+                    crate::shm_cache::forgive_child_exit_status(&o.status);
+                }
+                return Err(anyhow::Error::new(ReplayPreempted));
+            }
+        }
+        out
+    };
+    let run_replay_slice = |slice: &[String], slot: Option<&AdmissionSlot<'_>>| -> Result<()> {
         let (mut cmd, base_timeout) =
             kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
         if let Some(mb) = per_worker_rlimit_mb {
@@ -2122,13 +2447,10 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 base_timeout.max(std::time::Duration::from_secs(600))
             }
         };
-        let out = crate::module_builder::run_command_with_timeout_pinned_fd(
-            &mut cmd,
-            timeout,
-            is_untrusted,
-            pinned_dir_raw_fd,
-        )
-        .map_err(|e| {
+        let out = run_child(&mut cmd, timeout, slot).map_err(|e| {
+            if e.is::<ReplayPreempted>() {
+                return e;
+            }
             super::reader_timeout_context(
                 e,
                 &format!("independent kernel replay of {} module(s)", slice.len()),
@@ -2165,13 +2487,10 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 ReplayWorkerBudget::apply_worker_rlimit(&mut single_cmd, mb);
             }
             single_cmd.args(["--kernel-replay-module", m]);
-            let single_out = crate::module_builder::run_command_with_timeout_pinned_fd(
-                &mut single_cmd,
-                single_timeout,
-                is_untrusted,
-                pinned_dir_raw_fd,
-            )
-            .map_err(|e| {
+            let single_out = run_child(&mut single_cmd, single_timeout, slot).map_err(|e| {
+                if e.is::<ReplayPreempted>() {
+                    return e;
+                }
                 super::reader_timeout_context(
                     e,
                     &format!("independent kernel replay of `{m}`"),
@@ -2230,8 +2549,19 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
         }
         let res = {
             let _classic = classic_permits.acquire();
-            run_replay_slice(slice)
+            run_replay_slice(slice, slot.as_ref())
         };
+        // D05-01 calibration: a slice that outgrew its estimate says by how much.
+        if let Some(s) = &slot {
+            let (observed, est) = (s.observed_mb(), slice_est_mb[idx]);
+            if observed > est && est > 0 {
+                eprintln!(
+                    "[turbo-lean] kernel replay slice peaked at {observed} MiB anon (estimate {est} MiB): {} module(s) from `{}`",
+                    slice.len(),
+                    slice[0]
+                );
+            }
+        }
         drop(slot);
         res
     };
@@ -2248,72 +2578,24 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     }
     let bootstrap_env = build_auditor_bootstrap_env(cfg);
     let _ = ensure_zygote_binary_at(store_root, &cfg.lean_bin, &bootstrap_env)?;
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
-    let first_err: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
-    let set_err = |e: anyhow::Error| {
-        if let Ok(mut g) = first_err.lock() {
-            g.get_or_insert(e);
+    let mut record = |idx: usize| -> Result<()> {
+        match on_slice_replayed.as_mut() {
+            Some(f) => f(&batches[idx]),
+            None => Ok(()),
         }
     };
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<usize>();
-    std::thread::scope(|s| {
-        for _ in 0..parallelism {
-            let (done_tx, run_routed, slot_est_mb, retire_spine) =
-                (done_tx.clone(), &run_routed, &slot_est_mb, &retire_spine);
-            let (next_idx, first_err, set_err) = (&next_idx, &first_err, &set_err);
-            let (order, admission) = (&order, &admission);
-            s.spawn(move || loop {
-                let failed = || first_err.lock().map(|g| g.is_some()).unwrap_or(true);
-                if failed() {
-                    break;
-                }
-                let pos = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if pos >= order.len() {
-                    break;
-                }
-                let idx = order[pos];
-                let Some(slot) = admission.acquire_with(slot_est_mb(idx), &failed, retire_spine) else {
-                    break;
-                };
-                if let Err(e) = run_routed(idx, Some(slot), &failed) {
-                    set_err(e);
-                    break;
-                }
-                let _ = done_tx.send(idx);
-            });
-        }
-        drop(done_tx);
-        // A panic in the callback below must stop the workers now, not after they drain the
-        // remaining slices (minutes on a cold Mathlib closure) and `scope` re-raises it.
-        struct StopWorkersOnPanic<F: Fn()>(F);
-        impl<F: Fn()> Drop for StopWorkersOnPanic<F> {
-            fn drop(&mut self) {
-                if std::thread::panicking() {
-                    (self.0)();
-                }
-            }
-        }
-        let _stop = StopWorkersOnPanic(|| {
-            set_err(anyhow::anyhow!("kernel replay slice recorder panicked"));
-        });
-        // Each slice that replayed successfully is handed to the caller here, on the calling
-        // thread, as soon as it completes (also after another slice failed). After the first
-        // recording error no later slice is recorded: the run already fails.
-        let mut recording_failed = false;
-        for idx in done_rx {
-            if recording_failed {
-                continue;
-            }
-            if let Some(Err(e)) = on_slice_replayed.as_mut().map(|f| f(&batches[idx])) {
-                recording_failed = true;
-                set_err(e);
-            }
-        }
-    });
-    if let Some(e) = first_err.into_inner().unwrap_or(None) {
-        return Err(e);
-    }
-    Ok(())
+    drive_replay_slices(
+        &order,
+        parallelism,
+        &admission,
+        &slot_est_mb,
+        &retire_spine,
+        &run_routed,
+        &process_anon_rss_mb,
+        &kill_replay_child_group,
+        std::time::Duration::from_millis(500),
+        &mut record,
+    )
 }
 
 /// Independent kernel replay (`--kernel-replay-closure` / `--kernel-replay-module`, one OS child
@@ -4666,6 +4948,256 @@ mod module_kernel_audit_reply_tests {
 #[cfg(test)]
 mod memory_admission_tests {
     use super::*;
+
+    /// Whether `adm` admits `est_mb` now (waits at most one 500 ms admission tick otherwise).
+    fn admits_now(adm: &MemoryAdmission, est_mb: u64) -> bool {
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        adm.acquire(est_mb, &|| asked.swap(true, std::sync::atomic::Ordering::SeqCst)).is_some()
+    }
+
+    /// D05-01, EXP-C05 Stage 1 numbers: two children admitted on estimates (4,799 + 4,145 of the
+    /// 17,359 MiB anon budget) are charged their observed RSS once it exceeds the estimate, so a
+    /// child at 34,081 MiB keeps every newcomer out; the slot's peak survives a smaller sample.
+    #[test]
+    fn observed_rss_charges_the_slot_and_blocks_admission() {
+        let adm = MemoryAdmission::new(17_359).with_preemption_mb(34_719);
+        let a = adm.acquire(4_799, &|| false).unwrap();
+        let b = adm.acquire(4_145, &|| false).unwrap();
+        a.set_pid(Some(177_111));
+        b.set_pid(Some(176_524));
+        assert!(admits_now(&adm, 1_000), "estimates alone leave room");
+        let ids: Vec<u64> = adm.live_children().into_iter().map(|(id, _)| id).collect();
+        adm.observe(ids[0], 34_081);
+        adm.observe(ids[0], 20_000);
+        assert_eq!(a.observed_mb(), 34_081, "the charge is the peak");
+        assert!(!admits_now(&adm, 1_000), "a grown child holds the budget it uses");
+        drop(b);
+        assert!(!admits_now(&adm, 1_000), "still over the budget beside the grown child");
+        drop(a);
+        assert!(admits_now(&adm, 1_000));
+        // Without a budget (count-only scheduling) nothing is charged or preempted.
+        let free = MemoryAdmission::new(0).with_preemption_mb(34_719);
+        assert!(!free.preempts());
+    }
+
+    /// D05-01: preemption only above the threshold, never of a child running alone, one victim
+    /// at a time, and never the anchor (largest charge): the Stage 1 pair keeps the 34 GiB child
+    /// and preempts its 11.9 GiB sibling.
+    #[test]
+    fn preemption_keeps_the_largest_child_and_takes_one_younger_victim_at_a_time() {
+        let adm = MemoryAdmission::new(17_359).with_preemption_mb(34_719);
+        let a = adm.acquire(4_799, &|| false).unwrap();
+        let b = adm.acquire(4_145, &|| false).unwrap();
+        a.set_pid(Some(1));
+        b.set_pid(Some(2));
+        let id = |pid: i32| adm.live_children().into_iter().find(|(_, p)| *p == pid).unwrap().0;
+        adm.observe(id(1), 20_000);
+        adm.observe(id(2), 11_000);
+        assert_eq!(adm.preemption_victim(), None, "31,000 MiB is under the 34,719 MiB threshold");
+        adm.observe(id(1), 34_081);
+        adm.observe(id(2), 11_876);
+        assert_eq!(adm.preemption_victim(), Some(2), "the sibling, not the anchor");
+        assert_eq!(adm.preemption_victim(), None, "one victim at a time");
+        assert!(b.preempted() && !a.preempted());
+        drop(b);
+        adm.observe(id(1), 45_000);
+        assert_eq!(adm.preemption_victim(), None, "a child running alone is never preempted");
+        drop(a);
+        // The anchor is the largest charge even when it is the youngest.
+        let adm = MemoryAdmission::new(17_359).with_preemption_mb(34_719);
+        let (old, young) = (adm.acquire(1_000, &|| false).unwrap(), adm.acquire(1_000, &|| false).unwrap());
+        old.set_pid(Some(1));
+        young.set_pid(Some(2));
+        let id = |pid: i32| adm.live_children().into_iter().find(|(_, p)| *p == pid).unwrap().0;
+        adm.observe(id(1), 20_000);
+        adm.observe(id(2), 46_000);
+        assert_eq!(adm.preemption_victim(), Some(1), "the older, smaller child goes");
+        assert!(old.preempted() && !young.preempted());
+        let off = MemoryAdmission::new(17_359).with_preemption_mb(0);
+        let (x, y) = (off.acquire(1, &|| false).unwrap(), off.acquire(1, &|| false).unwrap());
+        x.set_pid(Some(1));
+        y.set_pid(Some(2));
+        off.observe(0, 50_000);
+        assert_eq!(off.preemption_victim(), None, "preemption disabled");
+    }
+
+    /// Simulated replay of the EXP-C05 Stage 1 tail through the real driver: slice 0 grows to
+    /// 34,081 MiB and slice 1 to 11,876 MiB (estimates 4,799 / 4,145), beside six small slices;
+    /// 4 workers, anon budget 17,359 MiB, preemption above 34,719 MiB.
+    struct Sim {
+        /// Slices recorded, in order.
+        records: Vec<usize>,
+        attempts: Vec<u32>,
+        /// Logical-clock span of each slice's successful attempt.
+        ok_spans: Vec<(u64, u64)>,
+    }
+
+    fn simulate_stage1_tail(preempt_mb: u64) -> Sim {
+        let peaks: Vec<u64> = [34_081u64, 11_876].into_iter().chain(std::iter::repeat_n(900, 6)).collect();
+        let ests: Vec<u64> = [4_799u64, 4_145].into_iter().chain(std::iter::repeat_n(600, 6)).collect();
+        let n = peaks.len();
+        let adm = MemoryAdmission::new(17_359).with_preemption_mb(preempt_mb);
+        let clock = std::sync::atomic::AtomicU64::new(0);
+        let rss: std::sync::Mutex<std::collections::HashMap<i32, u64>> = Default::default();
+        let killed: std::sync::Mutex<std::collections::HashSet<i32>> = Default::default();
+        let attempts = std::sync::Mutex::new(vec![0u32; n]);
+        let ok_spans = std::sync::Mutex::new(vec![(0u64, 0u64); n]);
+        let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _failed: &dyn Fn() -> bool| -> Result<()> {
+            let slot = slot.expect("admitted");
+            let attempt = {
+                let mut a = attempts.lock().unwrap();
+                a[idx] += 1;
+                a[idx]
+            };
+            let pid = (idx as i32 + 1) * 10 + attempt as i32;
+            slot.set_pid(Some(pid));
+            let start = clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            const STEPS: u64 = 100;
+            for k in 1..=STEPS {
+                rss.lock().unwrap().insert(pid, peaks[idx] * k / STEPS);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                if killed.lock().unwrap().contains(&pid) {
+                    rss.lock().unwrap().remove(&pid);
+                    slot.set_pid(None);
+                    anyhow::ensure!(slot.preempted(), "killed without preemption");
+                    return Err(anyhow::Error::new(ReplayPreempted));
+                }
+            }
+            rss.lock().unwrap().remove(&pid);
+            slot.set_pid(None);
+            if slot.preempted() {
+                return Err(anyhow::Error::new(ReplayPreempted));
+            }
+            ok_spans.lock().unwrap()[idx] = (start, clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+            Ok(())
+        };
+        let mut records = Vec::new();
+        let order: Vec<usize> = (0..n).collect();
+        drive_replay_slices(
+            &order,
+            4,
+            &adm,
+            &|i| ests[i],
+            &|| {},
+            &run,
+            &|pid| rss.lock().unwrap().get(&pid).copied(),
+            &|pid| {
+                killed.lock().unwrap().insert(pid);
+            },
+            std::time::Duration::from_millis(1),
+            &mut |idx| {
+                records.push(idx);
+                Ok(())
+            },
+        )
+        .unwrap();
+        Sim { records, attempts: attempts.into_inner().unwrap(), ok_spans: ok_spans.into_inner().unwrap() }
+    }
+
+    /// D05-01 helpers on real processes: the sampler reads a child's anonymous RSS, and the
+    /// preemption kill reaches only a process group whose leader is a kernel replay child (a
+    /// reused pid running something else is left alone).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn preemption_kill_reaches_only_kernel_replay_children() {
+        use std::os::unix::process::CommandExt;
+        let spawn = |marker: &str| {
+            Command::new("sh")
+                .args(["-c", "sleep 30; true", marker, "Some.Module"])
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        let mut replay = spawn("--kernel-replay-closure");
+        let mut other = spawn("--not-a-replay");
+        let pid = |c: &std::process::Child| i32::try_from(c.id()).unwrap();
+        assert!(process_anon_rss_mb(pid(&replay)).is_some());
+        kill_replay_child_group(pid(&other));
+        kill_replay_child_group(pid(&replay));
+        let status = replay.wait().unwrap();
+        assert!(!status.success(), "the replay child's group was killed");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(other.try_wait().unwrap().is_none(), "a non-replay process is never killed");
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+        a.0 < b.1 && b.0 < a.1
+    }
+
+    /// D05-01 correctness and bounded concurrency on the Stage 1 tail. Every slice is recorded
+    /// exactly once, only from a successful attempt; the 34 GiB slice is never preempted; its
+    /// 11.9 GiB sibling is, and replays after the parallel phase, so the two never complete
+    /// side by side; no slice runs more than twice. Without preemption (the Stage 1 build) the
+    /// two heavy slices run side by side to their peaks, as on the VM.
+    #[test]
+    fn driver_replays_the_stage1_tail_without_coresident_peaks() {
+        let with = simulate_stage1_tail(34_719);
+        let mut recorded = with.records.clone();
+        recorded.sort_unstable();
+        assert_eq!(recorded, (0..8).collect::<Vec<_>>(), "every slice recorded exactly once");
+        assert_eq!(with.attempts[0], 1, "the anchor is never preempted");
+        assert_eq!(with.attempts[1], 2, "the sibling is preempted and replayed again");
+        assert!(with.attempts.iter().all(|&a| (1..=2).contains(&a)), "{:?}", with.attempts);
+        assert!(!overlap(with.ok_spans[0], with.ok_spans[1]), "the heavy slices never complete side by side");
+        // Preempted slices replay after the parallel phase: after every slice that was not.
+        let pos = |i: usize| with.records.iter().position(|&r| r == i).unwrap();
+        let (once, twice): (Vec<usize>, Vec<usize>) = (0..8).partition(|&i| with.attempts[i] == 1);
+        assert!(once.iter().all(|&a| twice.iter().all(|&b| pos(a) < pos(b))), "{:?} {:?}", with.records, with.attempts);
+
+        let without = simulate_stage1_tail(0);
+        assert!(without.attempts.iter().all(|&a| a == 1));
+        assert!(overlap(without.ok_spans[0], without.ok_spans[1]), "Stage 1 behaviour: co-resident peaks");
+    }
+
+    /// D05-01: a replay error other than preemption still cancels the run (fail closed), and a
+    /// preempted attempt is never handed to the recorder.
+    #[test]
+    fn driver_fails_closed_on_errors_and_never_records_a_preempted_attempt() {
+        let adm = MemoryAdmission::new(1_000).with_preemption_mb(2_000);
+        let order: Vec<usize> = (0..4).collect();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            seen.lock().unwrap().push(idx);
+            drop(slot);
+            if idx == 2 {
+                anyhow::bail!("kernel replay rejected `M{idx}`");
+            }
+            Ok(())
+        };
+        let mut recorded = Vec::new();
+        let err = drive_replay_slices(&order, 1, &adm, &|_| 10, &|| {}, &run, &|_| None, &|_| {}, std::time::Duration::from_millis(1), &mut |i| {
+            recorded.push(i);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("rejected `M2`"), "{err:#}");
+        assert!(!recorded.contains(&2) && !recorded.contains(&3), "{recorded:?}");
+
+        // A slice preempted in the parallel phase is recorded once, after its solo replay.
+        let tries = std::sync::Mutex::new(std::collections::HashMap::<usize, u32>::new());
+        let run = |idx: usize, slot: Option<AdmissionSlot<'_>>, _f: &dyn Fn() -> bool| -> Result<()> {
+            let n = {
+                let mut t = tries.lock().unwrap();
+                *t.entry(idx).and_modify(|v| *v += 1).or_insert(1)
+            };
+            drop(slot);
+            if idx == 1 && n == 1 {
+                return Err(anyhow::Error::new(ReplayPreempted));
+            }
+            Ok(())
+        };
+        let mut recorded = Vec::new();
+        drive_replay_slices(&order, 2, &adm, &|_| 10, &|| {}, &run, &|_| None, &|_| {}, std::time::Duration::from_millis(1), &mut |i| {
+            recorded.push(i);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(recorded.iter().filter(|&&i| i == 1).count(), 1);
+        assert_eq!(*recorded.last().unwrap(), 1);
+        assert_eq!(tries.lock().unwrap()[&1], 2);
+    }
 
     #[test]
     fn failed_spine_server_releases_resident_budget_for_oversized_classic_fallback() {

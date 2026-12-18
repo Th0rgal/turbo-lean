@@ -1084,6 +1084,18 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
 ) -> Result<std::process::Output> {
+    run_command_with_timeout_pinned_fd_observed(cmd, timeout, is_untrusted, pinned_dir_raw_fd, &|_| {})
+}
+
+/// [`run_command_with_timeout_pinned_fd`], calling `on_spawn` with the child's pid (its process
+/// group id) right after it starts (D05-01: memory sampling and preemption of replay children).
+pub(crate) fn run_command_with_timeout_pinned_fd_observed(
+    cmd: &mut Command,
+    timeout: std::time::Duration,
+    is_untrusted: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    on_spawn: &dyn Fn(u32),
+) -> Result<std::process::Output> {
     struct InvalidateGitMemoOnDrop;
     impl Drop for InvalidateGitMemoOnDrop {
         fn drop(&mut self) {
@@ -1176,6 +1188,7 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd.spawn()?;
+    on_spawn(child.id());
     #[cfg(target_os = "linux")]
     drop(_inherited_dir_fd);
     let mut stdout_pipe = child.stdout.take();

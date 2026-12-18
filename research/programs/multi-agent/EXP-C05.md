@@ -219,3 +219,37 @@ The largest child was pid 177111, a slice headed by `Mathlib.MeasureTheory.Measu
    - a stall detector (no rows within N minutes while pinned at `memory.high`) that fails the slice and re-plans it alone.
 2. **The rate before the stall is a new data point.** The run reached 15,866 rows in about 16 min (about 990 rows/min, against about 82 in EXP-C04 classic D3 v2). It is not comparable as a completion time, because the last 64 modules never finished.
 3. **Infrastructure.** lean.ci harvest was unavailable, and the reap came 46 min after T0. The next brief must print a compact `results.json` with its sha256 in the transcript after every phase (it was planned, but my receipt notes arrived only between the worker's turns).
+
+## 6. D05-01: memory admission on observed RSS, with preemption (local; no VM; for review)
+
+**What Stage 1 showed.** The two final slices were admitted on estimates (4,799 + 4,145 MiB, inside the 17,359 MiB anon share) and grew to 34,081 and 11,876 MiB. Admission charged each child its estimate for life, so nothing reacted. The pair held the cgroup at `memory.high`, and replay made no progress, with no kill and no error.
+
+**Change.**
+
+| Part | Behaviour |
+| --- | --- |
+| Charge | Each admitted slot is charged the larger of its estimate and its child's peak observed anonymous RSS (`RssAnon`, sampled every 500 ms). A grown child holds the budget it really uses and keeps newcomers out. |
+| Preemption | When two or more children run and their charges, plus reserved and resident memory, exceed the whole replay budget (34,719 MiB in Stage 1), one victim is killed (`SIGKILL` to its process group, and only if `/proc/<pid>/cmdline` is still a `--kernel-replay` child). The anchor, the largest charge, keeps running, as it would alone. The victim is the youngest other child; there is one victim at a time. A child running alone is never preempted, as before. |
+| Preempted attempt | No verdict: nothing is recorded, nothing is reported as a failure, and the exit status is forgiven. The slice is set aside and replayed after the parallel phase, one at a time, with nothing else running, so it is never preempted twice and each slice runs at most twice. If a solo run fails, the existing closure fallback (each module alone) applies. |
+| Calibration | A slice whose observed peak exceeded its estimate logs both numbers, as data for a per-module cost table. |
+| Opt-out | `TURBO_LEAN_REPLAY_PREEMPT=0`. Untrusted replay is single-worker and unaffected. |
+
+The parallel scheduling loop moved into `drive_replay_slices`, a generic driver that is now a hashed boundary item. It is the same loop as before: first error cancels; each successful slice is recorded once, on the calling thread; recording stops after a recording error; panic safety is unchanged. A spawn hook (`run_command_with_timeout_pinned_fd_observed`) exposes the child's pid to the sampler.
+
+**Tests.**
+
+| Test | What it checks |
+| --- | --- |
+| `observed_rss_charges_the_slot_and_blocks_admission` | Using the Stage 1 numbers, a child at 34,081 MiB keeps newcomers out. |
+| `preemption_keeps_the_largest_child_and_takes_one_younger_victim_at_a_time` | The Stage 1 pair keeps the 34 GiB child and preempts its 11.9 GiB sibling. No preemption below the threshold, alone, or when disabled. |
+| `driver_replays_the_stage1_tail_without_coresident_peaks` | The real driver on the simulated Stage 1 tail (two heavy slices plus six small, 4 workers): every slice recorded exactly once, only from a successful attempt; the 34 GiB slice never preempted; the sibling preempted and replayed after the parallel phase; at most 2 attempts per slice; no co-resident completion. With preemption off (the Stage 1 build), the two heavy slices complete side by side, as on the VM. Passed 5 of 5 repeats. |
+| `driver_fails_closed_on_errors_and_never_records_a_preempted_attempt` | A rejection still cancels the run, and no later slice is recorded. A preempted slice is recorded once, after its solo replay. |
+| `preemption_kill_reaches_only_kernel_replay_children` | On real processes: the RSS sampler works, and the kill refuses a non-replay process. |
+
+Regression: the unit suites pass 197/197 (verifier, mutation, closure, scope, spine, admission, authority, replay), and `p5_cow_zygote_pool` passes 15/15 with real replay children running through the new driver. The tripwire now pins 116 names: 96 with body digest and 20 name-only.
+
+**What this does not establish.**
+- Whether the 34 GiB slice completes alone under 45 GiB. On the VM it held flat at 34,078 MiB while throttled.
+- Whether 4-module or singleton slices would have lower peaks. That depends on where the RSS goes, which only a VM run with the new calibration logs can show.
+
+A Stage 2 VM would test both. It needs Director review first; no paid retry has been made.
