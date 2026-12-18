@@ -6967,6 +6967,9 @@ pub(crate) fn list_dir_entries_fd(dir_fd: &File) -> std::io::Result<Vec<(std::ff
     let (_guard, mut out) = (DirGuard(dirp), Vec::new());
     unsafe { libc::rewinddir(dirp); }
     loop {
+        #[cfg(target_vendor = "apple")]
+        unsafe { *libc::__error() = 0; }
+        #[cfg(not(target_vendor = "apple"))]
         unsafe { *libc::__errno_location() = 0; }
         let ent = unsafe { libc::readdir(dirp) };
         if ent.is_null() {

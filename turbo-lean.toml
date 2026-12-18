@@ -2,7 +2,7 @@
 
 [cache]
 auto_pull = true
-repo = "Th0rgal/turbo-lean"
+repo = "lfglabs-dev/turbo-lean"
 tag = "turbo-lean-cache"
 
 [verify]
