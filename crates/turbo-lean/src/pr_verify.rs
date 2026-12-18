@@ -16086,6 +16086,7 @@ mod pr_verify_tests {
             hasher.update(axioms.join(",").as_bytes());
             hasher.update(b"\n");
         }
+        hasher.update(format!(":host_effects_audits:{}\n", splitter::audited_pinned_modules_policy()).as_bytes());
         hasher.update(b"P/A.lean:");
         hasher.update(blake3::hash(source.as_bytes()).as_bytes());
         hasher.update(b"\n");
