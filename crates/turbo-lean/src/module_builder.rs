@@ -23122,6 +23122,93 @@ lean_lib «Analysis» where
         Ok(())
     }
 
+    /// H-B10b: a left-out refused `lakefile.lean` is placed only when its output directories are
+    /// provably Lake's defaults. The real verso `6674cf83` config qualifies; every way to move outputs
+    /// or declare another package fails closed, including #819's `semi-top` and future-field cases.
+    #[test]
+    fn left_out_lakefile_keeps_default_output_dirs_only_when_provable_hb10b() -> Result<()> {
+        let verso = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/verso-6674cf83-lakefile.lean"))?;
+        let dir = make_temp_test_dir("hb10b_reader");
+        let check = |src: &str| -> Result<bool> {
+            fs::write(dir.join("lakefile.lean"), src)?;
+            Ok(dag::lakefile_lean_keeps_default_output_dirs(&dir.join("lakefile.lean")))
+        };
+        let res = (|| -> Result<()> {
+            assert!(check(&verso)?, "verso 6674cf83 keeps the default output directories");
+            assert!(dag::resolve_package_config_file(&dir, false, None).is_err(), "the full static reader still refuses verso");
+            assert!(dag::left_out_package_output_dirs(&dir, None).is_some_and(|d| d[0] == dir.join(".lake/build") && d.len() == 5));
+            let in_pkg = |field: &str| verso.replacen("package verso where\n", &format!("package verso where\n  {field}\n"), 1);
+            for (case, src) in [
+                ("escaping buildDir", in_pkg("buildDir := \"../..\"")),
+                ("literal irDir", in_pkg("irDir := \"out/ir\"")),
+                ("future field", in_pkg("futureDir := \"x\"")),
+                ("split field", in_pkg("buildDir\n    := \"x\"")),
+                ("second package", format!("{verso}\npackage other\n")),
+                ("indented package", format!("{verso}\n  package other\n")),
+                ("package attribute", format!("{verso}\n@[package] def p : PackageConfig := {{}}\n")),
+                ("unknown attribute", format!("{verso}\n@[my_attr] def q := 1\n")),
+                ("#eval", format!("{verso}\n#eval (1 : Nat)\n")),
+                ("macro", format!("{verso}\nmacro \"m\" : command => `(def m := 1)\n")),
+                ("meta", format!("{verso}\nmeta def r := 1\n")),
+                ("local notation", format!("{verso}\nlocal notation \"x\" => 1\n")),
+                ("import", format!("import Foo\n{verso}")),
+                ("semi-top", format!("{verso}\ndef a : Nat := Id.run do let x := 1; pure x\n")),
+                ("braced package", verso.replacen("package verso where\n", "package verso := {}\n", 1)),
+                ("parenthesized package", verso.replacen("package verso where\n", "package verso (cfg)\n", 1)),
+                ("no package", verso.replacen("package verso where\n", "\n", 1)),
+            ] {
+                assert!(!check(&src)?, "{case} must fail closed");
+            }
+            // A `;` inside brackets, a doc comment, a string or an indented command body is not a
+            // column-0 separator.
+            assert!(check(&format!("{verso}\ndef e : IO Unit := do\n  let x ← pure 1; pure ()\n"))?);
+            assert!(check(&format!("{verso}\ndef b : List Nat := [1, 2]\n/-- a; b -/\ndef c := \"x; y\"\n"))?);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// H-B10b diagnostic (`TL_DIAG_REFUSED=<dir with *-lakefile.{lean,toml}>`): why the dependency-mode
+    /// parser refuses a real config.
+    #[test]
+    #[ignore]
+    fn diag_refused_dependency_configs_hb10b() -> Result<()> {
+        let Ok(src) = std::env::var("TL_DIAG_REFUSED") else { return Ok(()) };
+        for entry in fs::read_dir(&src)? {
+            let path = entry?.path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let Some((pkg, ext)) = name.split_once("-lakefile.") else { continue };
+            let dir = make_temp_test_dir(&format!("hb10b_{pkg}"));
+            fs::write(dir.join(format!("lakefile.{ext}")), fs::read(&path)?)?;
+            let r = dag::resolve_package_config_file(&dir, false, None);
+            match r {
+                Ok(c) => eprintln!("DIAG {pkg}: OK output_ownership_known={} output_dirs_known={} build_dir={:?} unsupported={:?}", c.output_ownership_known, c.output_dirs_known, c.build_dir, c.unsupported),
+                Err(e) => eprintln!("DIAG {pkg}: ERR {e:#}"),
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        Ok(())
+    }
+
+    /// H-B10b diagnostic (`TL_DIAG_PROJECT=<dir>`): config resolution and the check-layout preflight on
+    /// a real workspace tree.
+    #[test]
+    #[ignore]
+    fn diag_project_ownership_hb10b() -> Result<()> {
+        let Ok(dir) = std::env::var("TL_DIAG_PROJECT") else { return Ok(()) };
+        let dir = Path::new(&dir).canonicalize()?;
+        match resolve_project_config(&dir) {
+            Ok(cfg) => {
+                eprintln!("DIAG deps: {:?}", cfg.dep_pkgs.iter().map(|p| (p.name.clone(), p.output_ownership_known, p.output_dirs_known, p.unsupported.clone().map(|u| u.chars().take(120).collect::<String>()))).collect::<Vec<_>>());
+                eprintln!("DIAG manifest: {:?}", cfg.manifest_packages.iter().map(|m| m.name.clone()).collect::<Vec<_>>());
+            }
+            Err(e) => eprintln!("DIAG resolve ERR {e:#}"),
+        }
+        eprintln!("DIAG layout {:?}", crate::lake_build::validate_check_layout(&dir).map_err(|e| format!("{e:#}")));
+        Ok(())
+    }
+
     /// H-B10 (teorth/analysis): only dependencies whose modules are imported, transitively from the
     /// root, need their Lake recipes; verso's own dependencies (`MD4Lean`, `leansqlite`, ...) are not.
     #[test]
@@ -23191,11 +23278,17 @@ lean_lib «Analysis» where
         let sql_pkg = cfg.dep_pkgs.iter().find(|p| p.name == "leansqlite").context("leansqlite")?;
         assert!(sql_pkg.recipes_deferred.is_some() && cfg.root_pkg.recipes_deferred.is_none());
         assert!(dag::workspace_lake_inputs_digest(&cfg)?.contains("deferred:leansqlite"));
-        // Next blocker (Epoch 4, kept fail-closed): verso's refused config leaves its output
-        // directories unknown, so the output-ownership preflight cannot place it and refuses (the
-        // #819 `semi-top` rule). Config resolution, input digests and the DAG no longer stop here.
-        let layout = format!("{:#}", crate::lake_build::validate_check_layout(&dir).expect_err("a left-out refused package has unknown output ownership"));
-        assert!(layout.contains("cannot resolve Lake output ownership for all active packages"), "{layout}");
+        // H-B10b: verso's refused config still keeps Lake's default output directories, read without
+        // running anything, so the output-ownership preflight places it - confined to the package like
+        // a dependency's build root (a `.lake` symlinked out of it is refused).
+        crate::lake_build::validate_check_layout(&dir)?;
+        let outside = dir.join("outside-build");
+        fs::create_dir_all(outside.join("build"))?;
+        std::os::unix::fs::symlink(&outside, verso.join(".lake"))?;
+        let escaped = format!("{:#}", crate::lake_build::validate_check_layout(&dir).expect_err("an escaping left-out build root"));
+        assert!(escaped.contains("ownership"), "{escaped}");
+        fs::remove_file(verso.join(".lake"))?;
+        crate::lake_build::validate_check_layout(&dir)?;
         let dag = build_module_dag_with_trust(&cfg, &[], false)?;
         assert!(dag.nodes.contains_key("App") && dag.nodes.values().all(|n| n.pkg_root != sql_pkg.pkg_root));
         // An explicitly requested target in the deferred package is refused, not built without it.

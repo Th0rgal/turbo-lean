@@ -505,7 +505,18 @@ fn visit_workspace_outputs(
     let (mut protected, mut refresh) = (std::collections::HashSet::new(), BTreeSet::new());
     if let Some(cfg) = config {
         let all = || std::iter::once(&cfg.root_pkg).chain(&cfg.dep_pkgs);
-        anyhow::ensure!(packages == all().map(|p| p.pkg_root.clone()).collect(), "cannot resolve Lake output ownership for all active packages");
+        // Every configured package must be active. Another active package is one configuration
+        // resolution left out (a refused config nothing imports, H-B9/H-B10): it owns its subtree only
+        // when its output directories are known the way Lake reads them, and each must stay inside it
+        // like a dependency's (H-B10b; #819's unknown-output cases still refuse).
+        let configured: BTreeSet<PathBuf> = all().map(|p| p.pkg_root.clone()).collect();
+        anyhow::ensure!(configured.is_subset(&packages), "cannot resolve Lake output ownership for all active packages");
+        for extra in packages.difference(&configured) {
+            let entry = cfg.manifest_packages.iter().find(|m| m.dir.canonicalize().ok().as_ref() == Some(extra));
+            let dirs = entry.and_then(|m| crate::module_builder::left_out_package_output_dirs(extra, m.config_file.as_deref()));
+            let Some(dirs) = dirs.filter(|_| extra != project) else { anyhow::bail!("cannot resolve Lake output ownership for all active packages") };
+            for dir in &dirs { check_dir(extra, dir)?; }
+        }
         for pkg in all().filter(|p| p.pkg_root.starts_with(project)) {
             let root = pkg.pkg_root.as_path();
             check_metadata(root, true)?;
