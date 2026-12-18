@@ -5831,11 +5831,106 @@ pub(super) fn blank_inert_root_commands(raw: &str, pkg_root: &Path, lean_path: &
     Ok(out.join("\n"))
 }
 
-/// Every lexical-guard error of `src` (at most 16), each with its 1-based line: the guard runs
-/// again with each reported line blanked.
+/// The 1-based opening line of the construct behind an end-of-input lexical error: the outermost
+/// unclosed `/-` for "unterminated block comment", or the first `/--` doc comment with no code
+/// after it for the dangling case. A minimal mirror of [`lakefile_lexical_guard`]'s walk (line
+/// comments, nested block comments, string literals); `None` when the shape is not found, in
+/// which case the caller keeps its prefix-replay attribution.
+fn eof_guard_opener_line(src: &str, err: &str) -> Option<usize> {
+    let (mut chars, mut line) = (src.char_indices().peekable(), 1usize);
+    // (opening line, code seen after its close) per closed `/--` doc comment, in file order.
+    let mut docs: Vec<(usize, bool)> = Vec::new();
+    while let Some((_, c)) = chars.next() {
+        if c == '\n' {
+            line += 1;
+            continue;
+        }
+        let next = chars.peek().map(|&(_, d)| d);
+        if c == '-' && next == Some('-') {
+            while chars.peek().is_some_and(|&(_, d)| d != '\n') {
+                chars.next();
+            }
+            continue;
+        }
+        if c == '/' && next == Some('-') {
+            chars.next();
+            let open_line = line;
+            let doc_dash = chars.peek().is_some_and(|&(_, d)| d == '-');
+            if chars.peek().is_some_and(|&(_, d)| matches!(d, '-' | '!')) {
+                chars.next();
+            }
+            let mut depth = 1usize;
+            loop {
+                let Some((_, d)) = chars.next() else {
+                    // Unterminated at end of input: this opener is the construct's own line.
+                    return (err == "unterminated block comment").then_some(open_line);
+                };
+                if d == '\n' {
+                    line += 1;
+                    continue;
+                }
+                let e = chars.peek().map(|&(_, e)| e);
+                if d == '/' && e == Some('-') {
+                    chars.next();
+                    depth += 1;
+                } else if d == '-' && e == Some('/') {
+                    chars.next();
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            if doc_dash {
+                docs.push((open_line, false));
+            }
+            continue;
+        }
+        if c == '"' {
+            // A string literal is code for the dangling check.
+            if let Some(last) = docs.last_mut() {
+                last.1 = true;
+            }
+            loop {
+                let Some((_, d)) = chars.next() else { return None };
+                match d {
+                    '"' => break,
+                    '\\' => {
+                        chars.next();
+                    }
+                    '\n' => line += 1,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if !c.is_whitespace() {
+            if let Some(last) = docs.last_mut() {
+                last.1 = true;
+            }
+        }
+    }
+    if err == "dangling `/--` doc comment" {
+        return docs.iter().find(|(_, code_after)| !code_after).map(|&(l, _)| l);
+    }
+    None
+}
+
+/// Every lexical-guard error of `src` (at most 16), each with its 1-based line. A local error is
+/// attributed by prefix replay (the first prefix reproducing it) and then blanked so follow-on
+/// errors surface. An end-of-input error (unterminated block comment, dangling `/--` doc
+/// comment) is attributed to its construct's own opening line instead -- a prefix cut reproduces
+/// it from any earlier, still-open comment, blaming a valid line -- and ends the derivation:
+/// blanking the opener would turn the rest of the construct into code and manufacture follow-ups.
 pub(super) fn lexical_guard_errors(src: &str, is_root_pkg: bool, first: String) -> String {
+    const EOF_ERRS: [&str; 2] = ["unterminated block comment", "dangling `/--` doc comment"];
     let (mut lines, mut out, mut err) = (src.split('\n').collect::<Vec<_>>(), Vec::new(), first);
     for _ in 0..16 {
+        if EOF_ERRS.contains(&err.as_str()) {
+            let opener = eof_guard_opener_line(&lines.join("\n"), &err);
+            out.push(opener.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
+            break;
+        }
         let line = (1..=lines.len()).find(|&k| lakefile_lexical_guard(&lines[..k].join("\n"), is_root_pkg).err().as_ref() == Some(&err));
         out.push(line.map_or_else(|| err.clone(), |n| format!("{err} (line {n})")));
         let Some(n) = line else { break };
@@ -14576,6 +14671,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tl-prescan-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         fs::create_dir(&dir)?;
         Ok(TempDirGuard(dir))
+    }
+
+    /// An end-of-input error is attributed to its own opener, not to an earlier valid comment
+    /// that a prefix cut would leave open, and it ends the derivation instead of blanking the
+    /// opener and cascading bogus follow-ups.
+    #[test]
+    fn eof_lexical_errors_blame_their_own_opener() {
+        let src = "import Lake\nopen Lake DSL\n/- fine\n-/\npackage demo\nlean_lib A\n/- broken\nstill comment\n";
+        let first = lakefile_lexical_guard(src, true).unwrap_err();
+        assert_eq!(first, "unterminated block comment");
+        assert_eq!(lexical_guard_errors(src, true, first), "unterminated block comment (line 7)");
+        let dangling = "import Lake\nopen Lake DSL\n/-- doc -/\npackage demo\nlean_lib A\n/-- dangling -/\n";
+        let first = lakefile_lexical_guard(dangling, true).unwrap_err();
+        assert_eq!(first, "dangling `/--` doc comment");
+        assert_eq!(lexical_guard_errors(dangling, true, first), "dangling `/--` doc comment (line 6)");
     }
 
     /// The executable default-target loop must run before that check: with only a
