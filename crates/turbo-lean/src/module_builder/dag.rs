@@ -125,7 +125,12 @@ pub struct LeanLibConfig {
     pub link_unsupported: Option<String>,
     /// Raw `srcDir` of a root library the static gate refused (`target_src_dir`, e.g. `".."`):
     /// consumers that can prove containment (the CoW pool's source roots) resolve it relative to
-    /// the package `srcDir`; everything else keeps treating the target as unsupported.
+    /// the package `srcDir`; everything else keeps treating the target as unsupported. The value
+    /// is UNVALIDATED — it is exactly what the gate refused (possibly absolute or `..`-escaping),
+    /// and `Path::join` with an absolute right side REPLACES the base — so resolving it without a
+    /// containment proof is the escape the gate exists to stop. Recorded as the
+    /// resolved-and-joined expression text from every refused form (plain literal, bound name,
+    /// `/`-join), never only the plain-literal class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_src_dir: Option<PathBuf>,
 }
@@ -212,6 +217,10 @@ pub struct LeanExeConfig {
     pub native_unsupported: Option<String>,
     #[serde(default)]
     pub link_unsupported: Option<String>,
+    /// As [`LeanLibConfig::refused_src_dir`], for a root executable: the resolved-and-joined
+    /// `srcDir` expression text the static gate refused. UNVALIDATED the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_src_dir: Option<PathBuf>,
 }
 /// Static representation of an `extern_lib` declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4016,6 +4025,7 @@ pub(super) fn parse_lakefile_toml_inner(
                             native_unsupported: None,
                             link_unsupported: None,
                             unread_field: None,
+                            refused_src_dir: None,
                         });
                         section = Section::LeanExe(exe_idx);
                     }
@@ -4397,7 +4407,11 @@ pub(super) fn parse_lakefile_toml_inner(
                         let p = toml_path_field()?;
                         exe.exe_name = Some(p.to_string_lossy().replace('\\', "/"));
                     }
-                    "srcDir" => { exe.src_dir = target_src_dir(toml_path_field(), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
+                    "srcDir" => {
+                        exe.src_dir = target_src_dir(toml_path_field(), &mut exe.unsupported, is_root_pkg, &location)?;
+                        exe.src_dir_refused = exe.src_dir.is_none();
+                        exe.refused_src_dir = exe.src_dir_refused.then(|| parse_toml_string(&val_accum).ok().map(PathBuf::from)).flatten();
+                    }
                     "root" => exe.root = lake_module_name(&parse_toml_string(&val_accum)?)?,
                     "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                     "platformIndependent" => {
@@ -6051,7 +6065,14 @@ pub(super) fn lean_extension_filter(expr: &str) -> Option<(Option<String>, Optio
     Some((None, Some(exts)))
 }
 
-pub(super) fn parse_lean_path_literal_with_bindings(field: &str, expr: &str, bindings: Option<(&LakefileBindings, usize)>) -> Result<PathBuf> {
+/// The resolved-and-joined raw path string a path-class Lean expression denotes — what Lake
+/// itself would evaluate — BEFORE the [`lake_rel_path`] containment gate. The one producer
+/// behind [`parse_lean_path_literal_with_bindings`] and the `srcDir` refusal arms that record
+/// `refused_src_dir`, so the recorded raw can never drift from the bytes the gate refused.
+/// The join is textual (`/` between resolved segments): an absolute right-hand segment stays
+/// in the text instead of replacing the base the way `Path::join` would, which is one of the
+/// reasons the recorded value is UNVALIDATED for consumers.
+pub(super) fn lean_path_join_raw(expr: &str, bindings: Option<(&LakefileBindings, usize)>) -> Result<String> {
     let s = expr.trim();
     let parts = match lean_scan(s, "/") {
         Ok((parts, 0)) => parts,
@@ -6061,7 +6082,7 @@ pub(super) fn parse_lean_path_literal_with_bindings(field: &str, expr: &str, bin
     // must reach the segment loop below instead: `plain_string_literal` refuses the trailing
     // join, and returning its `?` here would fail the whole parse for a form Lake evaluates.
     if s.starts_with('"') && parts.len() <= 1 {
-        return lake_rel_path(field, &plain_string_literal(s)?);
+        return plain_string_literal(s);
     }
     if let Some((b, line)) = bindings {
         if !parts.is_empty() && (parts.len() > 1 || is_lake_ident(s)) {
@@ -6075,10 +6096,14 @@ pub(super) fn parse_lean_path_literal_with_bindings(field: &str, expr: &str, bin
                 if idx > 0 && !rel.ends_with('/') && !seg.is_empty() { rel.push('/'); }
                 rel.push_str(&seg);
             }
-            return lake_rel_path(field, &rel);
+            return Ok(rel);
         }
     }
     anyhow::bail!("Unsupported non-literal path expression `{expr}` in lakefile.lean")
+}
+
+pub(super) fn parse_lean_path_literal_with_bindings(field: &str, expr: &str, bindings: Option<(&LakefileBindings, usize)>) -> Result<PathBuf> {
+    lake_rel_path(field, &lean_path_join_raw(expr, bindings)?)
 }
 
 pub(super) fn parse_lean_path_literal(field: &str, expr: &str) -> Result<PathBuf> { parse_lean_path_literal_with_bindings(field, expr, None) }
@@ -6636,10 +6661,16 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, role:
                             // resolves nothing (the `leanOptions` policy).
                             "srcDir" => {
                                 let b = (!lean_option_bindings.scoped).then_some((&lean_option_bindings, line_no));
-                                lib.src_dir = target_src_dir(parse_lean_path_literal_with_bindings(key, &val_accum, b), &mut lib.unsupported, is_root_pkg, &location)?;
+                                // One join feeds both the gate and the refusal record, so a
+                                // refused bound-name or `/`-join form records what Lake would
+                                // see, not only a plain literal.
+                                let (gated, raw) = match lean_path_join_raw(&val_accum, b) {
+                                    Ok(raw) => (lake_rel_path(key, &raw), Some(raw)),
+                                    Err(e) => (Err(e), None),
+                                };
+                                lib.src_dir = target_src_dir(gated, &mut lib.unsupported, is_root_pkg, &location)?;
                                 lib.src_dir_refused = lib.src_dir.is_none();
-                                let raw = val_accum.trim();
-                                lib.refused_src_dir = (lib.src_dir_refused && raw.starts_with('"')).then(|| plain_string_literal(raw).ok().map(PathBuf::from)).flatten();
+                                lib.refused_src_dir = lib.src_dir_refused.then(|| raw.map(PathBuf::from)).flatten();
                             }
                             "roots" => {
                                 lib.roots = parse_lean_ident_array_expr(&val_accum)?;
@@ -6685,7 +6716,16 @@ pub(super) fn parse_lakefile_lean_inner(pkg_root: &Path, lean_path: &Path, role:
                             "exeName" => exe.exe_name = Some(parse_lean_path_literal(key, &val_accum)?.to_string_lossy().replace('\\', "/")),
                             // Bindings as on the library arm: a bound `srcDir := name`
                             // resolves like Lake; a non-plain lakefile resolves nothing.
-                            "srcDir" => { let b = (!lean_option_bindings.scoped).then_some((&lean_option_bindings, line_no)); exe.src_dir = target_src_dir(parse_lean_path_literal_with_bindings(key, &val_accum, b), &mut exe.unsupported, is_root_pkg, &location)?; exe.src_dir_refused = exe.src_dir.is_none(); }
+                            "srcDir" => {
+                                let b = (!lean_option_bindings.scoped).then_some((&lean_option_bindings, line_no));
+                                let (gated, raw) = match lean_path_join_raw(&val_accum, b) {
+                                    Ok(raw) => (lake_rel_path(key, &raw), Some(raw)),
+                                    Err(e) => (Err(e), None),
+                                };
+                                exe.src_dir = target_src_dir(gated, &mut exe.unsupported, is_root_pkg, &location)?;
+                                exe.src_dir_refused = exe.src_dir.is_none();
+                                exe.refused_src_dir = exe.src_dir_refused.then(|| raw.map(PathBuf::from)).flatten();
+                            }
                             "root" => exe.root = lake_name_literal(&val_accum, "root")?,
                             "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                             "platformIndependent" => exe.platform_independent = parse_lean_option_bool(&val_accum, &location)?,
@@ -6851,6 +6891,7 @@ pub(super) fn process_top_level_lake_decl(
             name: exe_name.clone(),
             exe_name: None, src_dir: None, root: exe_name, support_interpreter: false, more_lean_args: Vec::new(), weak_lean_args: Vec::new(),
             lean_options: BTreeMap::new(), platform_independent: None, is_default_target: is_def, needs: Vec::new(), target_needs: Vec::new(), unsupported: None, unread_field: None, native_unsupported: None, link_unsupported: None,
+            refused_src_dir: None,
         });
         if trimmed.split_whitespace().eq(["lean_exe", "where"]) { pkg.exes[idx].name.clear(); pkg.exes[idx].root.clear(); }
         *current_block = if has_block(trimmed) { DeclBlock::LeanExe { idx, braced: trimmed.ends_with('{') } } else { DeclBlock::None };

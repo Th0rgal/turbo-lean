@@ -11461,6 +11461,7 @@ mod tests {
             native_unsupported: None,
             link_unsupported: None,
             unread_field: None,
+            refused_src_dir: None,
         });
         use PinnedTrustRefusal::{Cycle, NotOwnTarget, PackageQualified};
         let refusals = pinned_trust_refusals(&pkg);
@@ -11725,6 +11726,7 @@ mod tests {
             native_unsupported: None,
             link_unsupported: None,
             unread_field: None,
+            refused_src_dir: None,
         });
         let mut helper_pkg = make_test_pkg(helper.clone(), vec![lib("Helper", &[])], Vec::new());
         helper_pkg.name = "helper".to_string();
@@ -12069,6 +12071,7 @@ mod tests {
             native_unsupported: None,
             link_unsupported: None,
             unread_field: None,
+            refused_src_dir: None,
         });
         let mut e9 = base_pkg.exes[0].clone();
         e9.name = "E9".to_string();
